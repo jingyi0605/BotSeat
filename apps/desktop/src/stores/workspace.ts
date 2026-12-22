@@ -139,7 +139,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [activeSection, setActiveSection] = useState<WorkspaceNavSection>("chat");
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(() => {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return !window.matchMedia("(max-width: 1023px)").matches;
+    }
+    return true;
+  });
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);

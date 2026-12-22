@@ -1081,19 +1081,20 @@ export function WorkspaceShell({
         {/* Top bar */}
         <header
           data-tauri-drag-region={desktopHost ? "" : undefined}
-          className="h-12 shrink-0 px-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3"
+          className="h-12 shrink-0 px-2 sm:px-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 sm:gap-3 overflow-hidden"
         >
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             {sidebarCollapsed && (
               <IconButton
                 label={t("expandSidebar")}
                 size="sm"
+                className="shrink-0"
                 onClick={() => setSidebarCollapsed(false)}
               >
                 <PanelLeft strokeWidth={1.75} />
               </IconButton>
             )}
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="text-h3 text-[var(--text-primary)] truncate">
                 {activeSection === "chat"
                   ? selectedBot?.name || selectedChannel?.name || t("navChat")
@@ -1107,13 +1108,19 @@ export function WorkspaceShell({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <Badge tone={streamTone} dot pulse={transport === "sse" && !enterprisePaused}>
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <Badge
+              tone={streamTone}
+              dot
+              pulse={transport === "sse" && !enterprisePaused}
+              className="hidden md:inline-flex"
+            >
               {t("syncStreamLabel")}: {enterprisePaused ? t("disconnected") : transport.toUpperCase()} · #{cursor}
             </Badge>
             <Button
               variant="secondary"
               size="xs"
+              className="hidden sm:inline-flex"
               leftIcon={<Monitor strokeWidth={1.75} />}
               onClick={() => {
                 setInspectorTab("vnc");
@@ -1125,6 +1132,7 @@ export function WorkspaceShell({
             <Button
               variant="secondary"
               size="xs"
+              className="hidden sm:inline-flex"
               leftIcon={<AudioLines strokeWidth={1.75} />}
               onClick={() => {
                 setInspectorTab("voice");

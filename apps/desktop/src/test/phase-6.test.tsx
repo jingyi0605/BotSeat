@@ -162,7 +162,7 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       writable: true,
       configurable: true,
       value: vi.fn().mockImplementation((query: string) => ({
-        matches: query === "(max-width: 767px)",
+        matches: query === "(max-width: 767px)" || query === "(max-width: 1023px)",
         media: query,
         onchange: null,
         addListener: vi.fn(),
@@ -195,8 +195,9 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
         </TooltipProvider>,
       );
 
-      // Mobile starts collapsed with an Expand sidebar IconButton carrying bs-touch-target
+      // Mobile starts with both sidebar and right inspector collapsed so main canvas is unobstructed
       expect(screen.queryByTestId("workspace-sidebar")).toBeNull();
+      expect(screen.queryByTestId("inspector-mobile-drawer")).toBeNull();
       const expandBtn = screen.getByRole("button", { name: "Expand sidebar" });
       expect(expandBtn.className).toContain("bs-touch-target");
       fireEvent.click(expandBtn);
