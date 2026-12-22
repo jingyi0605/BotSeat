@@ -35,7 +35,7 @@ export const keyLinks: Record<string, string> = {
   openai: "https://platform.openai.com/api-keys",
   anthropic: "https://console.anthropic.com/settings/keys",
   openrouter: "https://openrouter.ai/keys",
-  opencode: "https://opencode.ai/auth",
+  opencode: "https://opencode.ai/console",
 };
 
 export const protocols = [

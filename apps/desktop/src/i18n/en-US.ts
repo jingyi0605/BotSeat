@@ -688,7 +688,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   aiTerms: "Terms of use",
   aiZen: "Free providers may log prompts and responses for model improvement. Avoid sensitive data. Limits and models may change.",
   aiAgree: "I have read and accept the OpenCode Zen terms",
-  aiZenKey: "Enter public or your personal key manually.",
+  aiZenKey: "Create a personal API key in OpenCode Console (free-tier chat models only work inside OpenCode; use paid models or OpenCode Go here).",
   aiCustomEndpoint: "Custom endpoint",
   aiProtocol: "Protocol",
   aiOptional: "Optional",

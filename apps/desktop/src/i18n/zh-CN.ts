@@ -675,7 +675,7 @@ export const ZH_CN = {
   aiTerms: "使用条款",
   aiZen: "使用免费模型时，服务商可能记录提示词和回复用于改进模型。请勿发送敏感内容。额度和可用模型可能变化。",
   aiAgree: "我已阅读并同意 OpenCode Zen 使用条款",
-  aiZenKey: "手动输入 public 或你的个人密钥。",
+  aiZenKey: "请在 OpenCode Console 创建个人 API Key（免费对话模型仅限在官方 OpenCode 内使用，第三方客户端请使用付费模型或 OpenCode Go）。",
   aiCustomEndpoint: "自定义接口",
   aiProtocol: "接口协议",
   aiOptional: "可选",
