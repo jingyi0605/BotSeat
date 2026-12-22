@@ -4,9 +4,9 @@ import { App } from "../app/App";
 import { AuthGate } from "../app/AuthGate";
 import { TooltipProvider } from "../components/ui";
 import { APP_MESSAGES } from "../i18n";
-import { HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
+import { BotSeatApiError, HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
 import { EventStreamClient, parseSseChunk } from "../lib/event-stream";
-import { DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
+import { buildAuthScope, DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
 import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
 import { AuthProvider } from "../stores/auth";
 import { applyEventsToSnapshot, WorkspaceProvider } from "../stores/workspace";
@@ -621,5 +621,652 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     act(() => holder.trigger401?.());
 
     await waitFor(() => expect(keyring.size).toBe(0));
+  });
+
+  it("auto-logs into the last saved personal space on desktop startup", async () => {
+    const serverUrl = "http://127.0.0.1:5175";
+    const sessionScope = buildAuthScope({
+      spaceKind: "personal",
+      serverUrl,
+      userId: "session",
+    });
+    const keyring = new Map<string, string>([[sessionScope, "saved-personal-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+        authMode: "required",
+        user: { id: "u-1", username: "alice" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async writeAuthToken(scope, token) {
+        keyring.set(scope, token);
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+
+    const bootstrap: ClientBootstrapSnapshot = {
+      cursor: "42",
+      workspace: { userId: "u-1", username: "alice", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-1",
+          name: "Atlas",
+          status: "idle",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-1",
+          kind: "direct",
+          name: "Atlas",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    };
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "personal" as const,
+        space: { spaceKind: "personal" as const },
+      })),
+      getClientBootstrap: vi.fn(async () => bootstrap),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => ({
+        modelProviders: [],
+        tokenUsage: { status: "ready" as const, periodLabel: "2026-12" },
+        voiceNotes: { enabled: true, autoTranscribe: true, language: "zh-CN" },
+        serverRuntime: {
+          sandboxMode: "none" as const,
+          cloudDesktopResolution: "1440x900" as const,
+          remoteAccessMode: "local" as const,
+          instanceVersion: "v0.12.0",
+          desktopVersion: "v0.1.0",
+          updateTrack: "stable" as const,
+        },
+        webProviders: [],
+        notifications: { enabled: true, throttleSeconds: 5, soundEnabled: true, onlyWhenUnfocused: true },
+        localComputer: { deviceName: "TestMac", screenControlAuthorized: false },
+      })),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      getChannelDetail: vi.fn(async () => ({ channelId: "chan-1", messages: [] })),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByTestId("workspace-viewport");
+    expect(screen.queryByText("开始使用")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Atlas").length).toBeGreaterThan(0);
+    expect(keyring.get(sessionScope)).toBe("saved-personal-token");
+  });
+
+  it("keeps personal token on startup outage and automatically loads workspace when server recovers", async () => {
+    const serverUrl = "http://127.0.0.1:5175";
+    const sessionScope = buildAuthScope({
+      spaceKind: "personal",
+      serverUrl,
+      userId: "session",
+    });
+    const keyring = new Map<string, string>([[sessionScope, "offline-personal-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+        authMode: "required",
+        user: { id: "u-2", username: "bob" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async writeAuthToken(scope, token) {
+        keyring.set(scope, token);
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+
+    let serverOnline = false;
+    const bootstrap: ClientBootstrapSnapshot = {
+      cursor: "7",
+      workspace: { userId: "u-2", username: "bob", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-recover",
+          name: "RecoveredBot",
+          status: "idle",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-recover",
+          kind: "direct",
+          name: "RecoveredBot",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    };
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "network_unreachable",
+            message: "Server temporarily offline",
+            status: 0,
+          });
+        }
+        return {
+          mode: "required" as const,
+          serverKind: "personal" as const,
+          space: { spaceKind: "personal" as const },
+        };
+      }),
+      getClientBootstrap: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_503",
+            message: "Service unavailable (503)",
+            status: 503,
+          });
+        }
+        return bootstrap;
+      }),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      getChannelDetail: vi.fn(async () => ({ channelId: "chan-recover", messages: [] })),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    // Offline startup keeps the token and displays the connecting/error state instead of welcome
+    await screen.findByTestId("workspace-connecting");
+    await screen.findByText(/Service unavailable \(503\)/);
+    expect(keyring.get(sessionScope)).toBe("offline-personal-token");
+    expect(screen.queryByText("开始使用")).not.toBeInTheDocument();
+
+    // Server comes back online -> network online wakeup loads main workspace automatically
+    serverOnline = true;
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+
+    await screen.findByTestId("workspace-viewport");
+    expect(screen.getAllByText("RecoveredBot").length).toBeGreaterThan(0);
+  });
+
+  it("fails closed when enterprise Hub is offline at startup and auto-loads workspace after Hub recovers", async () => {
+    const hubUrl = "https://hub.enterprise.example";
+    const sessionScope = buildAuthScope({
+      spaceKind: "enterprise",
+      serverUrl: hubUrl,
+      enterpriseId: "ent-42",
+      userId: "session",
+    });
+    const keyring = new Map<string, string>([[sessionScope, "saved-enterprise-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl: hubUrl,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId: "ent-42",
+        enterpriseName: "星河科技",
+        mode: "live",
+        authMode: "required",
+        user: { id: "eu-1", username: "zhoumingyuan" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async writeAuthToken(scope, token) {
+        keyring.set(scope, token);
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+
+    let hubOnline = false;
+    const bootstrap: ClientBootstrapSnapshot = {
+      cursor: "15",
+      workspace: { userId: "eu-1", username: "zhoumingyuan", locationEnabled: false },
+      bots: [
+        {
+          id: "ent-bot-1",
+          name: "星河助理",
+          status: "idle",
+          spaceType: "enterprise",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "ent-chan-1",
+          kind: "direct",
+          name: "星河助理",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: true },
+      spaceContext: {
+        spaceType: "enterprise",
+        serverKind: "enterprise",
+        enterpriseId: "ent-42",
+        enterpriseName: "星河科技",
+        policyState: "active",
+      },
+    };
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => {
+        if (!hubOnline) {
+          throw new BotSeatApiError({
+            code: "network_unreachable",
+            message: "Hub unreachable",
+            status: 0,
+          });
+        }
+        return {
+          mode: "required" as const,
+          serverKind: "enterprise" as const,
+          space: {
+            spaceKind: "enterprise" as const,
+            enterpriseId: "ent-42",
+            enterpriseName: "星河科技",
+          },
+        };
+      }),
+      getClientBootstrap: vi.fn(async () => bootstrap),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getChannelDetail: vi.fn(async () => ({ channelId: "ent-chan-1", messages: [] })),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    // Enterprise Hub offline fails closed and retains stored token
+    await screen.findByTestId("enterprise-paused-offline-gate");
+    expect(keyring.get(sessionScope)).toBe("saved-enterprise-token");
+    expect(screen.queryByTestId("workspace-viewport")).not.toBeInTheDocument();
+
+    // Hub recovers -> online wakeup automatically restores the enterprise workspace
+    hubOnline = true;
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+
+    await screen.findByTestId("workspace-viewport");
+    expect(screen.getAllByText("星河助理").length).toBeGreaterThan(0);
+  });
+
+  it("lands cleanly on welcome when signed out and opens credentials directly when saved token is rejected with 401", async () => {
+    const serverUrl = "http://127.0.0.1:5175";
+    const sessionScope = buildAuthScope({
+      spaceKind: "personal",
+      serverUrl,
+      userId: "session",
+    });
+
+    // Case 1: signed out (no saved token) -> lands cleanly on welcome with last server hint
+    const signedOutBridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+      }),
+    });
+    const signedOutApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "personal" as const,
+        space: { spaceKind: "personal" as const },
+      })),
+    } as unknown as WorkspaceApi;
+
+    const first = render(
+      <TooltipProvider>
+        <AuthProvider bridge={signedOutBridge} createHttpApi={() => signedOutApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByText("开始使用");
+    expect(screen.getByText(/127\.0\.0\.1:5175/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    first.unmount();
+
+    // Case 2: saved token rejected with 401 -> clears token and opens credentials directly
+    const keyring = new Map<string, string>([[sessionScope, "expired-token"]]);
+    const expiredBridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+    const expiredApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "personal" as const,
+        space: { spaceKind: "personal" as const },
+      })),
+      getClientBootstrap: vi.fn(async () => {
+        throw new BotSeatApiError({
+          code: "unauthorized",
+          message: "Unauthorized",
+          status: 401,
+        });
+      }),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={expiredBridge} createHttpApi={() => expiredApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByLabelText("用户名");
+    expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
+    await waitFor(() => expect(keyring.size).toBe(0));
+  });
+
+  it("re-syncs workspace snapshot and reloads active chat after a mid-session stream disconnect recovers", async () => {
+    const serverUrl = "http://127.0.0.1:5175";
+    const sessionScope = buildAuthScope({
+      spaceKind: "personal",
+      serverUrl,
+      userId: "session",
+    });
+    const keyring = new Map<string, string>([[sessionScope, "live-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+        authMode: "required",
+        user: { id: "u-3", username: "carol" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+    });
+
+    let bootstrapCalls = 0;
+    const makeSnap = (botName: string, cursor: string): ClientBootstrapSnapshot => ({
+      cursor,
+      workspace: { userId: "u-3", username: "carol", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-sync",
+          name: botName,
+          status: "idle",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-sync",
+          kind: "direct",
+          name: botName,
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    });
+
+    const getClientBootstrap = vi.fn(async () => {
+      bootstrapCalls += 1;
+      return makeSnap(bootstrapCalls >= 3 ? "AfterReconnectBot" : "InitialBot", String(bootstrapCalls));
+    });
+    const getChannelDetail = vi.fn(async () => ({ channelId: "chan-sync", messages: [] }));
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "personal" as const,
+        space: { spaceKind: "personal" as const },
+      })),
+      getClientBootstrap,
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      getChannelDetail,
+    } as unknown as WorkspaceApi;
+
+    let sseAttempt = 0;
+    const streamHolder: { close: (() => void) | null } = { close: null };
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async () => {
+      sseAttempt += 1;
+      if (sseAttempt === 1) {
+        return new Response(null, { status: 503 });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+          streamHolder.close = () => controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      const view = render(
+        <TooltipProvider>
+          <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+            <WorkspaceProvider>
+              <AuthGate
+                locale="zh-CN"
+                appearance="light"
+                accent="black"
+                glassDisabled={false}
+                glassBackend="liquid-glass"
+                desktopHost
+                onChangeLocale={() => {}}
+                onChangeAppearance={() => {}}
+                onChangeAccent={() => {}}
+                onToggleGlassDisabled={() => {}}
+              />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </TooltipProvider>,
+      );
+
+      await screen.findByTestId("workspace-viewport");
+      await screen.findByText("与服务器的连接已断开");
+
+      // Nudge immediate reconnect once network recovers
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText("与服务器的连接已断开")).not.toBeInTheDocument();
+        expect(screen.getAllByText("AfterReconnectBot").length).toBeGreaterThan(0);
+      });
+      expect(getChannelDetail.mock.calls.length).toBeGreaterThanOrEqual(2);
+      streamHolder.close?.();
+      view.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
