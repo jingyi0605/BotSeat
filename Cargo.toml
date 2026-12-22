@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/botseat-core",
+    "crates/botseat-db",
+    "crates/botseat-cli",
+    "crates/botseat-server",
+    "crates/botseat-worker",
+    "crates/botseat-computer",
+    "crates/botseat-messaging",
+    "crates/botseat-plugins",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+license = "MIT"
+
+[workspace.dependencies]
+botseat-core = { version = "0.1.0", path = "crates/botseat-core" }
+botseat-db = { version = "0.1.0", path = "crates/botseat-db" }
+
+# Pure core dependencies (zero IO / zero async / zero DB)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v7", "v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+thiserror = "2"
+schemars = { version = "0.8", features = ["chrono", "uuid1"] }
+sha2 = "0.10"
+hex = "0.4"
+proptest = "1"
+
+# Database, async runtime, and cryptography dependencies
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "uuid", "chrono", "json", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util"] }
+tracing = "0.1"
+aes-gcm = "0.10"
+hkdf = "0.12"
+argon2 = "0.5"
+scrypt = "0.11"
+unicode-normalization = "0.1"
+base64 = "0.22"
+url = "2"
+tempfile = "3"

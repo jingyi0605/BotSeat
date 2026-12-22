@@ -40,12 +40,12 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-001` | Rust Cargo Workspace 单向分层骨架与 `cargo-deny` 质量/依赖门禁 | 基础架构 | `KEEP` | `cargo clippy` + `cargo deny check` + 循环依赖检查 | `TODO` |
-| `FP-002` | 纯领域类型、统一错误结构（`{code, message, retryable, details}`）与零 IO 状态机集合 | 基础架构 | `KEEP` | `botseat-core` 单测 + `proptest` 属性测试（≥90% 覆盖） | `TODO` |
-| `FP-003` | PostgreSQL 17 规范化原生 Schema（原 119 个模型无损映射至 `Spec 002` 定义的 **83 张独立物理表**）与 `sqlx` 内置自动迁移 | 基础数据 | `SIMPLIFY` | 临时 PG17 容器空库建表（精确 83 表计数）+ 重复迁移幂等测试 | `TODO` |
-| `FP-004` | 原生 PG `FOR UPDATE SKIP LOCKED` 持久作业队列（替代原 Node `pg-boss`）与 `LISTEN/NOTIFY` 唤醒 | 基础数据 | `SIMPLIFY` | 多并发 Worker 抢占无重复执行集成测试 | `TODO` |
-| `FP-005` | 请求幂等记录（`idempotency_keys`）与高副作用工具调用防重放记录（`run_side_effects`） | 基础数据 | `KEEP` | 重复提交与超时重试幂等黑盒测试 | `TODO` |
-| `FP-006` | `Portable Archive`（JSONL + SHA-256 资产清单）旧版全量无损导出/导入与备份还原 | 迁移与运维 | `KEEP` | 旧版测试库导出 → 新 Rust 实例导入逐表与 SHA-256 校验 | `TODO` |
+| `FP-001` | Rust Cargo Workspace 单向分层骨架与 `cargo-deny` 质量/依赖门禁 | 基础架构 | `KEEP` | `cargo clippy` + `cargo deny check` + 循环依赖检查 | `DONE` |
+| `FP-002` | 纯领域类型、统一错误结构（`{code, message, retryable, details}`）与零 IO 状态机集合 | 基础架构 | `KEEP` | `botseat-core` 单测 + `proptest` 属性测试（≥90% 覆盖） | `DONE` |
+| `FP-003` | PostgreSQL 17 规范化原生 Schema（原 119 个模型无损映射至 `Spec 002` 定义的 **83 张独立物理表**）与 `sqlx` 内置自动迁移 | 基础数据 | `SIMPLIFY` | 临时 PG17 容器空库建表（精确 83 表计数）+ 重复迁移幂等测试 | `DONE` |
+| `FP-004` | 原生 PG `FOR UPDATE SKIP LOCKED` 持久作业队列（替代原 Node `pg-boss`）与 `LISTEN/NOTIFY` 唤醒 | 基础数据 | `SIMPLIFY` | 多并发 Worker 抢占无重复执行集成测试 | `DONE` |
+| `FP-005` | 请求幂等记录（`idempotency_keys`）与高副作用工具调用防重放记录（`run_side_effects`） | 基础数据 | `KEEP` | 重复提交与超时重试幂等黑盒测试 | `DONE` |
+| `FP-006` | `Portable Archive`（JSONL + SHA-256 资产清单）旧版全量无损导出/导入与备份还原 | 迁移与运维 | `KEEP` | 旧版测试库导出 → 新 Rust 实例导入逐表与 SHA-256 校验 | `DONE` |
 
 ### `Spec 003`：单静态二进制 CLI 与双容器编排
 

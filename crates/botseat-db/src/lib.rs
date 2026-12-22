@@ -1,0 +1,39 @@
+//! PostgreSQL 17 storage layer, migrations, native SKIP LOCKED job queue,
+//! commit-ordered event log, idempotency store, and Portable Archive v1 for BotSeat.
+
+pub mod archive;
+pub mod crypto;
+pub mod error;
+pub mod events;
+pub mod idempotency;
+pub mod migrate;
+pub mod pool;
+pub mod queue;
+pub mod repos;
+
+pub use archive::legacy_v1::{
+    ALL_119_LEGACY_MODEL_TABLES, ALL_119_LEGACY_MODELS, LEGACY_EXPLICITLY_SKIPPED_MODELS,
+    all_handled_legacy_models,
+};
+pub use archive::{
+    ExportOptions, ExportSummary, ImportOptions, ImportSummary, PortableArchive,
+    TOPOLOGICAL_TABLE_ORDER, verify_workspace_digest,
+};
+pub use crypto::{
+    PasswordVerification, decrypt_secret, derive_dek, encrypt_secret, encryption_key_fingerprint,
+    hash_password_argon2id, hash_password_legacy_scrypt, reencrypt_secret,
+    verify_and_maybe_upgrade_password,
+};
+pub use error::DbError;
+pub use events::{
+    EVENTS_ADVISORY_LOCK_KEY1, EVENTS_ADVISORY_LOCK_KEY2, EVENTS_NOTIFY_CHANNEL, EventLogRepo,
+    EventWindow,
+};
+pub use idempotency::{IdempotencyAcquire, IdempotencyRepo, SideEffectCheck, SideEffectGuardRepo};
+pub use migrate::{EXPECTED_PHYSICAL_TABLE_COUNT, MigrationReport, run_migrations};
+pub use pool::{PgPoolFactory, validate_test_database_url};
+pub use queue::{JOBS_NOTIFY_CHANNEL, JobFailOutcome, JobQueueRepo};
+pub use repos::{
+    AutomationRepo, BotRepo, ChannelRepo, EnterpriseRepo, IdentityRepo, OutcomeRepo, PluginRepo,
+    RuntimeRepo,
+};

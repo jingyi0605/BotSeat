@@ -120,6 +120,8 @@
 
 ## 二、旧版 119 个 Prisma 模型 → 新版 83 张 PG17 表 100% 无损映射总表
 
+> **真实物理表名与列名约定**：旧版 119 个 Prisma 模型在 PostgreSQL 中统一以 `@@map("botseat_<snake_case>")` 物理表名存储（如 `User` → `botseat_user`、`Bot` → `botseat_bot`、`GroupTask` → `botseat_group_task`），多词列名采用 `camelCase`（如 `ownerUserId`、`enterpriseLifecycleStatus`）。导出器按真实 `botseat_*` 物理表读取并规范归一化为 `snake_case` 后执行显式列转换与折叠映射。
+
 | 旧版 Prisma 模型（共 119 个） | 目标 PG17 表（编号） | 字段与语义保留规则 |
 | --- | --- | --- |
 | `User`, `Account`, `Verification` | `01 users` | 保留原 `id`（TEXT）、`account_source` 与旧 `scrypt` 密码哈希（首次成功登录自动升级为 Argon2id）；`Verification` 临时验证态在迁移后失效重签 |
@@ -127,7 +129,7 @@
 | `ImageGenerationSettings`, `TaskSettings`, `WebSearchSettings`, `WebFetchSettings`, `WebToolProvider`, `AutomationWebhookSettings`, `MessagesAllowedRecipient`, `ComputerDisplaySettings`, `BrowserNetworkSettings`, `ComputerNetworkPolicy`, `ApnsSettings`, `UserLocation`, `UserTimeZoneSettings`, `FeatureSettings`, `NotificationPreferences`, `VoiceSettings`, `LibraryPreferences`（17 张配置表） | `03 system_settings` | 按强类型 `namespace` 键完整迁移为规范化 `JSONB` 并递增 `version` |
 | `NotificationPresence` | `06 notification_presences` | 按客户端独立行结构迁移 |
 | `IdempotencyRecord` | `05 idempotency_keys` | 完整保留复合主键 `(scope, key)` |
-| `Bot`, `BotConnectorState` | `07 bots` + `66 external_messaging_bindings` | Bot 全部 49 列映射至 `07 bots`（含冻结原因、隔离等级、默认目录、起草与推理配置）；连接状态迁移至绑定表 |
+| `Bot`, `BotConnectorState` | `07 bots` + `66 external_messaging_bindings` | 旧 `botseat_bot` 全部 47 列无损映射至 `07 bots` 27 个物理列 + 3 个结构化 JSONB 列，不额外扩充物理列：① 27 个核心物理列直接/重命名映射（含 `enterpriseLifecycleStatus` → `enterprise_lifecycle`、`frozenReason` → `freeze_reason`、`assignedComputerId` → `target_computer_id`、`defaultDirectory` → `default_working_directory`、`notificationsEnabled` → `notify_level`）；② `inferenceProvider`/`inferenceModel`/`inferenceReasoning`/`runtimeEngine`/`runtimeAdapterId`/`runtimeSessionId`/`runtimeSessionPath` 折叠入 `bots.inference_config`；③ `draftingDisabled`/`draftAllowedRecipients` 折叠入 `bots.drafting_policy`；④ `notificationsEnabled`/`imageGenerationEnabled`/`hiddenFromSidebar`/`avatarPath`/`libraryTrashedAt`/`onboardingVersion`/`onboardingCompletedAt`/`enterpriseId`/`activeHandoverId`/`transferredAt`/`requiredIsolationTier`/`directoryScope`/`memoryRevision` 折叠入 `bots.preferences`；⑤ 仅 2 个纯运行期瞬态缓冲列（`pendingMemoryExchanges`、`provisioningError`）有意不迁移。`BotConnectorState` 迁移并折叠至 `66 external_messaging_bindings` |
 | `BotIdentityRevision` | `08 bot_identity_revisions` | 1:1 迁移 |
 | `TodoItem` | `09 bot_todo_items` | 1:1 保留 `(bot_id, id)` 与 `position` |
 | `MemoryFact` | `10 memory_facts` | 1:1 迁移并保留 `visibility_class` 与 `logical_id` |
