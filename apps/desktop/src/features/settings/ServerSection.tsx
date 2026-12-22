@@ -179,7 +179,7 @@ export function ServerSection({
         <SettingsGroup>
           <SettingsRow
             title={`${t("settingsTabServer")} ${
-              sysVersion?.releaseVersion || settings?.serverRuntime.instanceVersion || ""
+              sysVersion?.releaseVersion || settings?.serverRuntime?.instanceVersion || ""
             }`}
             description={serverHost}
             control={
@@ -228,7 +228,7 @@ export function ServerSection({
               }
             />
           ) : null}
-          {!isEnterprise && settings ? (
+          {!isEnterprise && settings?.serverRuntime ? (
             <SettingsRow
               stackControl
               title={t("settingsServerSandboxLabel")}
@@ -239,7 +239,7 @@ export function ServerSection({
                       key={mode}
                       size="xs"
                       variant={
-                        settings.serverRuntime.sandboxMode === mode ? "primary" : "secondary"
+                        settings.serverRuntime?.sandboxMode === mode ? "primary" : "secondary"
                       }
                       onClick={() => {
                         if (!api) return;

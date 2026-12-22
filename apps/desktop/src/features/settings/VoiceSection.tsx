@@ -82,7 +82,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
       if (!active) return;
       if (trRes) setTr(trRes);
       if (voiceRes) setVoice(voiceRes);
-      if (modelsRes?.models) setLocalModels(modelsRes.models);
+      if (Array.isArray(modelsRes?.models)) setLocalModels(modelsRes.models);
     };
     void load();
     return () => {
@@ -257,7 +257,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   control={
                     <input
                       aria-label={t("settingsVoiceNotesBaseUrlLabel")}
-                      value={tr.baseUrl}
+                      value={tr.baseUrl ?? ""}
                       onChange={(e) => setTr({ ...tr, baseUrl: e.target.value })}
                       placeholder="http://audio-server:8000/v1"
                       className="bs-settings-input w-[240px]"
@@ -271,7 +271,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 control={
                   <input
                     aria-label={t("settingsVoiceNotesModelLabel")}
-                    value={tr.model}
+                    value={tr.model ?? ""}
                     onChange={(e) => setTr({ ...tr, model: e.target.value })}
                     placeholder="whisper-1"
                     className="bs-settings-input w-[210px]"
@@ -318,7 +318,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 control={
                   <input
                     aria-label={t("settingsVoiceNotesLanguageLabel")}
-                    value={tr.language}
+                    value={tr.language ?? ""}
                     onChange={(e) => setTr({ ...tr, language: e.target.value })}
                     placeholder="zh / en"
                     className="bs-settings-input w-[140px]"
@@ -531,7 +531,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   <select
                     aria-label={t("settingsVoiceSttProviderTitle")}
                     disabled={Boolean(voice.routing?.localOnly)}
-                    value={voice.routing?.stt.kind ?? voice.defaultProvider}
+                    value={voice.routing?.stt?.kind ?? voice.defaultProvider ?? "volcengine"}
                     onChange={(e) =>
                       setVoice({
                         ...voice,
@@ -556,7 +556,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     <option value="compatible">OpenAI-Compatible</option>
                   </select>
                   <input
-                    value={voice.routing?.stt.model ?? voice.sttModel}
+                    value={voice.routing?.stt?.model ?? voice.sttModel ?? ""}
                     onChange={(e) =>
                       setVoice({
                         ...voice,
@@ -581,7 +581,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                   <select
                     aria-label={t("settingsVoiceTtsProviderTitle")}
                     disabled={Boolean(voice.routing?.localOnly)}
-                    value={voice.routing?.tts.kind ?? voice.defaultProvider}
+                    value={voice.routing?.tts?.kind ?? voice.defaultProvider ?? "volcengine"}
                     onChange={(e) =>
                       setVoice({
                         ...voice,
@@ -606,7 +606,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                     <option value="compatible">OpenAI-Compatible</option>
                   </select>
                   <input
-                    value={voice.routing?.tts.voice ?? voice.voice}
+                    value={voice.routing?.tts?.voice ?? voice.voice ?? ""}
                     onChange={(e) =>
                       setVoice({
                         ...voice,
@@ -682,7 +682,7 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               title={t("settingsVoiceNarrationModelTitle")}
               control={
                 <input
-                  value={voice.narrationModel}
+                  value={voice.narrationModel ?? ""}
                   onChange={(e) => setVoice({ ...voice, narrationModel: e.target.value })}
                   placeholder={t("settingsModelUseGlobal")}
                   className="bs-settings-input w-[220px]"

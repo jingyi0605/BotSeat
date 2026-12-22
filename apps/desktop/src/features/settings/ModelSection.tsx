@@ -86,8 +86,8 @@ export function EnterpriseUsageSection({
     void load();
   }, [load]);
 
-  const inputTokens = usage?.inputTokens ?? settings?.tokenUsage.inputTokens ?? null;
-  const outputTokens = usage?.outputTokens ?? settings?.tokenUsage.outputTokens ?? null;
+  const inputTokens = usage?.inputTokens ?? settings?.tokenUsage?.inputTokens ?? null;
+  const outputTokens = usage?.outputTokens ?? settings?.tokenUsage?.outputTokens ?? null;
   const totalTokens =
     usage?.totalTokens ??
     (inputTokens != null && outputTokens != null ? inputTokens + outputTokens : null);
@@ -125,7 +125,7 @@ export function EnterpriseUsageSection({
           title={t("settingsUsageWindowLabel")}
           control={
             <Badge tone="enterprise" size="sm">
-              {usage?.windowLabel || settings?.tokenUsage.periodLabel || "current_month"}
+              {usage?.windowLabel || settings?.tokenUsage?.periodLabel || "current_month"}
             </Badge>
           }
         />
@@ -601,7 +601,7 @@ export function ModelSection({
           title={t("settingsModelModelRowTitle")}
           description={t("settingsModelModelRowDesc")}
           control={
-            infView && infView.models.length > 0 ? (
+            Array.isArray(infView?.models) && infView.models.length > 0 ? (
               <select
                 aria-label={t("settingsModelModelRowTitle")}
                 value={selectedModelId}
@@ -770,7 +770,7 @@ export function ModelSection({
       </SettingsGroup>
 
       {/* Configured Model Providers List (preserves Spec 012 provider test/toggle/add workflow) */}
-      {settings && settings.modelProviders.length > 0 ? (
+      {Array.isArray(settings?.modelProviders) && settings.modelProviders.length > 0 ? (
         <>
           <SectionLabel>{t("settingsModelCustomProvidersTitle")}</SectionLabel>
           <SettingsGroup>
@@ -1064,7 +1064,7 @@ export function ModelSection({
             <Banner tone="info">{t("settingsUsageEmpty")}</Banner>
           ) : usageTab === "period" ? (
             <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {usageDetails.byPeriod.map((b) => (
+              {(usageDetails.byPeriod ?? []).map((b) => (
                 <div key={b.bucketKey} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
                   <span className="font-mono text-[var(--text-primary)]">{b.bucketKey}</span>
                   <span className="text-[var(--text-secondary)]">
@@ -1075,7 +1075,7 @@ export function ModelSection({
             </div>
           ) : usageTab === "model" ? (
             <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {usageDetails.byModel.map((m, idx) => (
+              {(usageDetails.byModel ?? []).map((m, idx) => (
                 <div key={`${m.modelId}-${idx}`} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
                   <span className="text-[var(--text-primary)]">
                     {m.modelName || m.modelId || t("settingsUnknown")}
@@ -1091,7 +1091,7 @@ export function ModelSection({
             </div>
           ) : usageTab === "bot" ? (
             <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {usageDetails.byBot.map((b, idx) => (
+              {(usageDetails.byBot ?? []).map((b, idx) => (
                 <div key={`${b.botId}-${idx}`} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
                   <span className="text-[var(--text-primary)]">
                     {b.botName || t("settingsUsageTaskOther")}
@@ -1104,7 +1104,7 @@ export function ModelSection({
             </div>
           ) : (
             <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {usageDetails.byTaskType.map((item) => (
+              {(usageDetails.byTaskType ?? []).map((item) => (
                 <div key={item.taskType} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
                   <span className="text-[var(--text-primary)]">{taskTypeLabel(item.taskType)}</span>
                   <span className="font-mono text-[var(--text-secondary)]">

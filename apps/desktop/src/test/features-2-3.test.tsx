@@ -239,6 +239,60 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     await screen.findByTestId("settings-providers-panel");
   });
 
+  it("never crashes across any tab when connected to a real botseat-server returning root sidebar settings", async () => {
+    const liveLikeApi = new DemoWorkspaceApi("personal");
+    // Simulate real crates/botseat-server/src/settings/sidebar.rs `GET /api/v0/settings` shape
+    liveLikeApi.getSettingsWorkspace = async () =>
+      ({
+        sidebar: {},
+        activeAgentId: null,
+        features: { outcomesEnabled: true, streamBotReplies: true },
+        modelSettingsHidden: false,
+      }) as unknown as Awaited<ReturnType<DemoWorkspaceApi["getSettingsWorkspace"]>>;
+
+    const bridge = createTestBridge();
+    render(
+      <TooltipProvider>
+        <SettingsModal
+          open
+          onOpenChange={() => {}}
+          api={liveLikeApi}
+          bridge={bridge}
+          locale="zh-CN"
+          appearance="dark"
+          accent="black"
+          glassDisabled={false}
+          glassBackend="liquid-glass"
+          isEnterprise={false}
+          isHostedWeb={false}
+          enterprisePaused={false}
+          serverUrl="http://127.0.0.1:8787"
+          onChangeLocale={() => {}}
+          onChangeAppearance={() => {}}
+          onChangeAccent={() => {}}
+          onToggleGlassDisabled={() => {}}
+        />
+      </TooltipProvider>,
+    );
+
+    await screen.findByTestId("settings-floating-modal");
+    for (const tab of [
+      "general",
+      "keyboard",
+      "model",
+      "voice",
+      "cloud-computers",
+      "goals",
+      "server",
+      "providers",
+      "tools",
+      "updates",
+    ] as const) {
+      fireEvent.click(await screen.findByTestId(`settings-tab-${tab}`));
+    }
+    await screen.findByTestId("settings-updates-panel");
+  });
+
   it("blocks OS reserved shortcuts, Windows AltGr, ScreenBot conflicts, and duplicate bindings", () => {
     const macReserved = validateShortcutClient(
       "newChat",

@@ -953,7 +953,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async getPluginCenter(): Promise<PluginCenterSnapshot> {
-    return this.request<PluginCenterSnapshot>("/api/v0/plugins", { method: "GET" });
+    const raw = await this.request<Partial<PluginCenterSnapshot>>("/api/v0/plugins", {
+      method: "GET",
+    });
+    return {
+      plugins: Array.isArray(raw?.plugins) ? raw.plugins : [],
+      lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 16,
+      tools: Array.isArray(raw?.tools) ? raw.tools : [],
+    };
   }
 
   async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {
@@ -996,7 +1003,45 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot> {
-    return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings", { method: "GET" });
+    const raw = await this.request<Partial<SettingsWorkspaceSnapshot>>("/api/v0/settings", {
+      method: "GET",
+    });
+    return {
+      modelProviders: Array.isArray(raw?.modelProviders) ? raw.modelProviders : [],
+      tokenUsage: {
+        status: raw?.tokenUsage?.status ?? "unavailable",
+        periodLabel: raw?.tokenUsage?.periodLabel ?? "current_month",
+        inputTokens: raw?.tokenUsage?.inputTokens ?? null,
+        outputTokens: raw?.tokenUsage?.outputTokens ?? null,
+        totalRequests: raw?.tokenUsage?.totalRequests ?? null,
+        quotaLabel: raw?.tokenUsage?.quotaLabel ?? null,
+      },
+      voiceNotes: {
+        enabled: Boolean(raw?.voiceNotes?.enabled),
+        autoTranscribe: Boolean(raw?.voiceNotes?.autoTranscribe),
+        language: raw?.voiceNotes?.language ?? "zh-CN",
+        modelName: raw?.voiceNotes?.modelName ?? null,
+      },
+      serverRuntime: {
+        sandboxMode: raw?.serverRuntime?.sandboxMode ?? "docker",
+        cloudDesktopResolution: raw?.serverRuntime?.cloudDesktopResolution ?? "1280x800",
+        remoteAccessMode: raw?.serverRuntime?.remoteAccessMode ?? "local",
+        instanceVersion: raw?.serverRuntime?.instanceVersion ?? "v0.1.0",
+        desktopVersion: raw?.serverRuntime?.desktopVersion ?? "0.1.0",
+        updateTrack: raw?.serverRuntime?.updateTrack ?? "stable",
+      },
+      webProviders: Array.isArray(raw?.webProviders) ? raw.webProviders : [],
+      notifications: {
+        enabled: raw?.notifications?.enabled ?? true,
+        throttleSeconds: raw?.notifications?.throttleSeconds ?? 5,
+        soundEnabled: raw?.notifications?.soundEnabled ?? true,
+        onlyWhenUnfocused: raw?.notifications?.onlyWhenUnfocused ?? true,
+      },
+      localComputer: {
+        deviceName: raw?.localComputer?.deviceName ?? "Local Computer",
+        screenControlAuthorized: Boolean(raw?.localComputer?.screenControlAuthorized),
+      },
+    };
   }
 
   async saveModelProvider(provider: ModelProviderItem): Promise<SettingsWorkspaceSnapshot> {

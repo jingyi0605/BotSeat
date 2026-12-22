@@ -509,14 +509,14 @@ export function GeneralSection({
           }
         />
 
-        {settings ? (
+        {settings?.notifications ? (
           <>
             <SettingsRow
               title={t("settingsNotificationsEnableTitle")}
               description={t("settingsNotificationsEnableDesc")}
               control={
                 <Switch
-                  checked={settings.notifications.enabled}
+                  checked={Boolean(settings.notifications.enabled)}
                   ariaLabel={t("settingsNotificationsEnableTitle")}
                   onCheckedChange={(enabled) => {
                     if (!api) return;
@@ -529,7 +529,7 @@ export function GeneralSection({
               title={t("settingsNotificationsUnfocusedOnly")}
               control={
                 <Switch
-                  checked={settings.notifications.onlyWhenUnfocused}
+                  checked={Boolean(settings.notifications.onlyWhenUnfocused)}
                   ariaLabel={t("settingsNotificationsUnfocusedOnly")}
                   onCheckedChange={(onlyWhenUnfocused) => {
                     if (!api) return;

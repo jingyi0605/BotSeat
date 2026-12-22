@@ -81,8 +81,8 @@ export function ProvidersSection({
     setFeedback(null);
     setTypedKeys({});
     if (tool && view) {
-      setDraftProviders([...view[tool].providers]);
-      setStrategy(view[tool].strategy);
+      setDraftProviders([...(view[tool]?.providers ?? [])]);
+      setStrategy(view[tool]?.strategy ?? "failover");
     }
   };
 
@@ -93,7 +93,7 @@ export function ProvidersSection({
         <SettingsIntro>{t("settingsProvidersIntro")}</SettingsIntro>
         <SettingsGroup>
           {(["search", "fetch"] as const).map((tool) => {
-            const selectedId = view?.[tool].selected ?? view?.[tool].providers[0] ?? null;
+            const selectedId = view?.[tool]?.selected ?? view?.[tool]?.providers?.[0] ?? null;
             const info = CATALOG[tool].find((p) => p.id === selectedId);
             return (
               <button
@@ -340,7 +340,7 @@ export function ToolsSection({
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
-  if (!pluginTools) return null;
+  if (!pluginTools || !Array.isArray(pluginTools.tools)) return null;
 
   return (
     <div data-testid="settings-tools-panel" className="space-y-4">

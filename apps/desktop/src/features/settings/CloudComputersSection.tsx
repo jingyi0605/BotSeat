@@ -419,7 +419,7 @@ export function CloudComputersSection({
                 <div className="flex items-center gap-2">
                   <input
                     disabled
-                    value={settings?.localComputer.deviceName ?? "Local Computer"}
+                    value={settings?.localComputer?.deviceName ?? "Local Computer"}
                     className="bs-settings-input w-[180px]"
                   />
                   <Button variant="secondary" size="xs" disabled>
@@ -488,7 +488,7 @@ export function CloudComputersSection({
                   locale={locale}
                   control={
                     <Switch
-                      checked={Boolean(settings?.localComputer.screenControlAuthorized)}
+                      checked={Boolean(settings?.localComputer?.screenControlAuthorized)}
                       disabled
                       ariaLabel={t("settingsYourComputerScreenToggle")}
                       onCheckedChange={() => {}}
@@ -635,7 +635,11 @@ export function CloudComputersSection({
               />
               <SettingsRow
                 title={t("settingsCloudBrowserNetOrderTitle")}
-                description={browserNet?.sourceOrder.join(" → ") || "server"}
+                description={
+                  Array.isArray(browserNet?.sourceOrder) && browserNet.sourceOrder.length > 0
+                    ? browserNet.sourceOrder.join(" → ")
+                    : "server"
+                }
               />
             </SettingsGroup>
           </div>
