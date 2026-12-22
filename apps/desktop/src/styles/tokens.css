@@ -161,6 +161,7 @@
 
   /* Dedicated chat, code & diff semantic tokens */
   --chat-user-bg: var(--accent-soft);
+  --chat-bot-context-bg: rgba(17, 19, 24, 0.065);
   --code-block-bg: #f1f3f6;
   --inline-code-bg: rgba(17, 19, 24, 0.06);
   --tool-card-bg: #ffffff;
@@ -360,6 +361,7 @@
 
   /* Dedicated chat, code & diff semantic tokens */
   --chat-user-bg: rgba(255, 255, 255, 0.085);
+  --chat-bot-context-bg: rgba(255, 255, 255, 0.085);
   --code-block-bg: #131418;
   --inline-code-bg: rgba(255, 255, 255, 0.09);
   --tool-card-bg: #18191e;

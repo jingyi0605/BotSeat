@@ -58,3 +58,8 @@ export {
   type DropdownMenuItemProps,
   type DropdownMenuCheckboxItemProps,
 } from "./DropdownMenu";
+export {
+  ContextMenuPopover,
+  type ContextMenuItemSpec,
+  type ContextMenuPopoverProps,
+} from "./ContextMenu";

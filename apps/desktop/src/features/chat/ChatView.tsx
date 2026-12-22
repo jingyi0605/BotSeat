@@ -1,5 +1,6 @@
 import { BotAvatar } from "../../components/brand/BotAvatar";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -7,6 +8,7 @@ import {
   type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import {
@@ -15,12 +17,15 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  Copy,
   CornerUpLeft,
   Eye,
   FileText,
   OctagonX,
   Paperclip,
   RefreshCw,
+  Reply,
+  Share2,
   Sparkles,
   Target,
   Users,
@@ -32,10 +37,12 @@ import {
   Banner,
   Button,
   Card,
+  ContextMenuPopover,
   IconButton,
   MarkdownText,
   Spinner,
   StatusDot,
+  type ContextMenuItemSpec,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -80,6 +87,57 @@ function detectMentionQuery(text: string, caretPos: number): ActiveMentionQuery 
   const query = match[1] ?? "";
   const start = caretPos - query.length - 1;
   return { start, end: caretPos, query: query.toLocaleLowerCase("en-US") };
+}
+
+function getMessageCopyText(msg: ChatMessage): string {
+  const trimmed = msg.content.trim();
+  if (trimmed) return trimmed;
+  if (msg.attachments && msg.attachments.length > 0) {
+    return msg.attachments.map((att) => att.name).join("\n");
+  }
+  return "";
+}
+
+function formatMessageShareText(msg: ChatMessage, channelTitle: string): string {
+  const body = getMessageCopyText(msg);
+  if (!body) return "";
+  if (msg.senderKind === "bot") {
+    const header =
+      msg.senderName && msg.senderName !== channelTitle
+        ? `${msg.senderName} (${channelTitle})`
+        : msg.senderName || channelTitle;
+    return `${header}:\n${body}`;
+  }
+  return body;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  textarea.style.pointerEvents = "none";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    textarea.remove();
+  }
+  return ok;
 }
 
 export interface ChatViewProps {
@@ -134,9 +192,16 @@ export function ChatView({
   const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
+  const [contextMenu, setContextMenu] = useState<{
+    message: ChatMessage;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
   const localSchedulerRef = useRef<DurableSendScheduler | null>(null);
   const sharedDurableSend = useDurableSend();
 
@@ -294,6 +359,123 @@ export function ChatView({
       setDraft(queuedPrompt.text);
     }
   }, [queuedPrompt]);
+
+  useEffect(() => {
+    setContextMenu(null);
+  }, [channelId]);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showActionFeedback = useCallback((message: string) => {
+    setActionFeedback(message);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setActionFeedback(null);
+      feedbackTimerRef.current = null;
+    }, 1800);
+  }, []);
+
+  const closeContextMenu = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const handleOpenMessageContextMenu = useCallback(
+    (event: ReactMouseEvent, msg: ChatMessage) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, [contenteditable='true']")) {
+        return;
+      }
+      event.preventDefault();
+      setContextMenu({ message: msg, x: event.clientX, y: event.clientY });
+    },
+    [],
+  );
+
+  const handleReplyMessage = useCallback((msg: ChatMessage) => {
+    setReplyTo(msg);
+    window.requestAnimationFrame(() => {
+      composerInputRef.current?.focus();
+    });
+  }, []);
+
+  const handleCopyMessage = useCallback(
+    async (msg: ChatMessage) => {
+      const text = getMessageCopyText(msg);
+      if (!text) return;
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        showActionFeedback(translate(locale, "chatMessageCopied"));
+      }
+    },
+    [locale, showActionFeedback],
+  );
+
+  const handleShareMessage = useCallback(
+    async (msg: ChatMessage) => {
+      const text = formatMessageShareText(msg, channelTitle);
+      if (!text) return;
+      if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+        try {
+          await navigator.share({ title: channelTitle, text });
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return;
+          }
+          // Fall through to clipboard share when native share rejects or is unavailable.
+        }
+      }
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
+        showActionFeedback(translate(locale, "chatMessageSharedCopied"));
+      }
+    },
+    [channelTitle, locale, showActionFeedback],
+  );
+
+  const contextMenuItems = useMemo<ContextMenuItemSpec[]>(() => {
+    if (!contextMenu) return [];
+    const targetMsg = contextMenu.message;
+    const hasContent = getMessageCopyText(targetMsg).length > 0;
+    return [
+      {
+        id: "copy",
+        label: translate(locale, "chatMenuCopy"),
+        icon: <Copy strokeWidth={1.75} />,
+        disabled: !hasContent,
+        onSelect: () => void handleCopyMessage(targetMsg),
+      },
+      {
+        id: "share",
+        label: translate(locale, "chatMenuShare"),
+        icon: <Share2 strokeWidth={1.75} />,
+        disabled: !hasContent,
+        onSelect: () => void handleShareMessage(targetMsg),
+      },
+      {
+        id: "reply",
+        label: translate(locale, "chatMenuReply"),
+        icon: <Reply strokeWidth={1.75} />,
+        disabled: enterprisePaused,
+        onSelect: () => handleReplyMessage(targetMsg),
+      },
+    ];
+  }, [
+    contextMenu,
+    enterprisePaused,
+    handleCopyMessage,
+    handleReplyMessage,
+    handleShareMessage,
+    locale,
+  ]);
 
   // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel
   useEffect(() => {
@@ -491,7 +673,12 @@ export function ChatView({
       )}
 
       {/* Message Stream */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 pt-12 pb-4 bs-scroll-fade">
+      <div
+        className="flex-1 min-h-0 overflow-y-auto px-5 pt-12 pb-4 bs-scroll-fade"
+        onScroll={() => {
+          if (contextMenu) setContextMenu(null);
+        }}
+      >
         <div className="max-w-[760px] mx-auto space-y-5 pb-4">
           {/* Group Goal & Group Tasks Board */}
           {detail?.groupGoal && (
@@ -554,6 +741,8 @@ export function ChatView({
           {/* Conversation Messages */}
           {detail && detail.messages.length > 0 ? (
             detail.messages.map((msg) => {
+              const isContextMenuOpen = contextMenu?.message.id === msg.id;
+
               if (msg.senderKind === "user") {
                 return (
                   <div key={msg.id} className="flex flex-col items-end gap-1">
@@ -563,6 +752,10 @@ export function ChatView({
                       </div>
                     )}
                     <div
+                      data-testid={`chat-message-${msg.id}`}
+                      data-sender-kind="user"
+                      data-context-menu-open={isContextMenuOpen ? "true" : undefined}
+                      onContextMenu={(event) => handleOpenMessageContextMenu(event, msg)}
                       className="max-w-[78%] px-4 py-2.5 text-body text-[var(--text-primary)] border border-[var(--border-hairline)] space-y-2"
                       style={{
                         background: "var(--chat-user-bg)",
@@ -598,10 +791,11 @@ export function ChatView({
                         </div>
                       )}
                     </div>
-                    <div className="flex items-center gap-1 text-micro text-[var(--text-tertiary)] tabular-nums">
-                      <span>{msg.senderName}</span>
-                      {msg.readReceipt && <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.75} />}
-                    </div>
+                    {msg.readReceipt && (
+                      <div className="flex items-center gap-1 text-micro text-[var(--text-tertiary)] tabular-nums">
+                        <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -610,7 +804,14 @@ export function ChatView({
               const showThought = Boolean(expandedThinking[msg.id]);
 
               return (
-                <article key={msg.id} className="space-y-2.5">
+                <article
+                  key={msg.id}
+                  data-testid={`chat-message-${msg.id}`}
+                  data-sender-kind="bot"
+                  data-context-menu-open={isContextMenuOpen ? "true" : undefined}
+                  onContextMenu={(event) => handleOpenMessageContextMenu(event, msg)}
+                  className="bs-chat-bot-message space-y-2.5"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <BotAvatar icon={sender?.icon} color={sender?.color} size={24}>
@@ -630,7 +831,7 @@ export function ChatView({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setReplyTo(msg)}
+                      onClick={() => handleReplyMessage(msg)}
                       className="inline-flex items-center gap-1 text-micro text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <CornerUpLeft className="w-3 h-3" strokeWidth={1.75} />
@@ -1006,6 +1207,25 @@ export function ChatView({
           </div>
         </div>
       </form>
+
+      <ContextMenuPopover
+        open={contextMenu !== null}
+        anchor={contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null}
+        items={contextMenuItems}
+        ariaLabel={t("chatMessageMenuLabel")}
+        onClose={closeContextMenu}
+      />
+
+      {actionFeedback && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="chat-action-feedback"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[var(--z-toast)] px-3.5 py-1.5 rounded-full bs-glass-overlay text-caption text-[var(--text-primary)] pointer-events-none"
+        >
+          {actionFeedback}
+        </div>
+      )}
     </div>
   );
 }

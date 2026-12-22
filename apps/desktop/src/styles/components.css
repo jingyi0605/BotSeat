@@ -1256,6 +1256,26 @@
     background: var(--border-hairline);
   }
 
+  /* Context menu (cursor-anchored floating glass surface) */
+  .bs-context-menu {
+    position: fixed;
+    min-width: 176px;
+    transform-origin: top left;
+    --pop-from: translateY(-4px);
+    animation: bs-pop-in var(--duration-normal) var(--ease-spring);
+  }
+
+  /* Bot chat message: frameless by default, light-gray translucent backdrop only while context menu is open */
+  .bs-chat-bot-message {
+    background-color: transparent;
+    border-radius: var(--radius-md);
+    margin-inline: -12px;
+    padding: 8px 12px;
+    transition: background-color var(--duration-fast) var(--ease-standard);
+  }
+  .bs-chat-bot-message[data-context-menu-open="true"] {
+    background-color: var(--chat-bot-context-bg);
+  }
 
   /* ==========================================================================
    * Workspace Sidebars & Header Collapse/Expand Motion

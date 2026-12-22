@@ -359,6 +359,124 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     expect(screen.getByText("const ok = true;")).toBeInTheDocument();
   });
 
+  it("hides user sender label, enables copy/share/reply context menu for user & bot messages, and highlights bot message only while menu is open", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const bootstrap = await api.getClientBootstrap();
+    const detail = await api.getChannelDetail("chan-atlas");
+    const userMsg = detail.messages.find((m) => m.senderKind === "user");
+    const botMsg = detail.messages.find((m) => m.senderKind === "bot");
+    expect(userMsg).toBeDefined();
+    expect(botMsg).toBeDefined();
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    const originalShare = navigator.share;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    Object.defineProperty(navigator, "share", {
+      configurable: true,
+      value: undefined,
+    });
+
+    try {
+      render(
+        <TooltipProvider>
+          <ChatView
+            api={api}
+            channelId="chan-atlas"
+            channelTitle="项目管家 Atlas"
+            bots={bootstrap.bots}
+            enterprisePaused={false}
+            isEnterprise
+          />
+        </TooltipProvider>,
+      );
+
+      const userBubble = await screen.findByTestId(`chat-message-${userMsg!.id}`);
+      const botArticle = await screen.findByTestId(`chat-message-${botMsg!.id}`);
+
+      // 1. User message sender label (e.g. "user" / "周明远") is removed below user bubble
+      expect(screen.queryByText(userMsg!.senderName)).not.toBeInTheDocument();
+
+      // 3. Bot message starts without context-menu highlight
+      expect(botArticle).toHaveClass("bs-chat-bot-message");
+      expect(botArticle).not.toHaveAttribute("data-context-menu-open");
+
+      // 2a. Right-click user message -> opens Copy / Share / Reply menu
+      fireEvent.contextMenu(userBubble, { clientX: 160, clientY: 120 });
+      expect(screen.getByRole("menu", { name: "消息操作" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "复制" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "分享" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "回复" })).toBeInTheDocument();
+      expect(userBubble).toHaveAttribute("data-context-menu-open", "true");
+      expect(botArticle).not.toHaveAttribute("data-context-menu-open");
+
+      // Copy user message
+      fireEvent.click(screen.getByRole("menuitem", { name: "复制" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(userMsg!.content.trim()));
+      await screen.findByText("已复制消息");
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      expect(userBubble).not.toHaveAttribute("data-context-menu-open");
+
+      // Reply to user message via context menu
+      fireEvent.contextMenu(userBubble, { clientX: 160, clientY: 120 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "回复" }));
+      expect(
+        screen.getByText(new RegExp(`引用 ${userMsg!.senderName}:`)),
+      ).toBeInTheDocument();
+
+      // 2b + 3. Right-click bot message -> highlights bot message ONLY while menu is open
+      fireEvent.contextMenu(botArticle, { clientX: 200, clientY: 220 });
+      expect(screen.getByRole("menu", { name: "消息操作" })).toBeInTheDocument();
+      expect(botArticle).toHaveAttribute("data-context-menu-open", "true");
+
+      // Escape dismisses menu and immediately clears bot highlight
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+      expect(botArticle).not.toHaveAttribute("data-context-menu-open");
+
+      // Share bot message falls back to clipboard when navigator.share is unavailable
+      fireEvent.contextMenu(botArticle, { clientX: 200, clientY: 220 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "分享" }));
+      await waitFor(() =>
+        expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining(botMsg!.content.trim())),
+      );
+      await screen.findByText("已复制分享内容");
+      expect(botArticle).not.toHaveAttribute("data-context-menu-open");
+
+      // Share invokes native navigator.share when available
+      const shareMock = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "share", {
+        configurable: true,
+        value: shareMock,
+      });
+      fireEvent.contextMenu(botArticle, { clientX: 200, clientY: 220 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "分享" }));
+      await waitFor(() =>
+        expect(shareMock).toHaveBeenCalledWith({
+          title: "项目管家 Atlas",
+          text: expect.stringContaining(botMsg!.content.trim()),
+        }),
+      );
+
+      // Right-clicking inside an input inside a chat card must not open the message context menu
+      const secretField = screen.getByPlaceholderText(/输入敏感令牌或密码/);
+      fireEvent.contextMenu(secretField, { clientX: 120, clientY: 240 });
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+      Object.defineProperty(navigator, "share", {
+        configurable: true,
+        value: originalShare,
+      });
+    }
+  });
+
   it("enforces zero cross-feature circular imports across features/{chat,outcomes,workspace}", () => {
     const entries = Object.entries(FEATURE_SOURCES);
     expect(entries.length).toBeGreaterThanOrEqual(7);
