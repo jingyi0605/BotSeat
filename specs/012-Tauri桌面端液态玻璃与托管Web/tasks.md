@@ -402,7 +402,7 @@
 ## 阶段 5：一键本地部署、托盘管理、CLI 校验下载与桌面辅助生态（`FP-088`、`FP-100`）
 
 - [ ] 5.1 实现 CLI 与托管引擎资产专用 HTTP Range 断点续传校验下载器（`VerifiedDownloader`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（第 2 轮独立复核有条件通过：Range/`If-Range`/流式 SHA-256/Ed25519 `SHA256SUMS` 验签、编译期公钥 fail-closed 与原子换版代码已闭环；遗留条件 C1：待与 `.github/workflows/cli-release.yml` 对齐发布源/签名清单与注入 `BOTSEAT_RELEASE_PUBKEY_HEX`）
   - 这一步到底做什么：编写桌面端专用于下载独立静态 `botseat` CLI 载体与托管引擎资产（Lima / WSL2）的可信下载引擎，支持 `.part` 临时文件 + `.part.meta.json`（`ETag`/`Last-Modified`）的 `Range` / `If-Range` 断点续传、断网重连续传、`200`/`416` 异常回退，以及全文件流式 SHA-256 摘要比对 + Ed25519 / Sigstore 签名强制校验 + 原子 `rename` 换版；对 `404`/`410` 校验材料直接报 `ASSET_VERIFICATION_FAILED` 并清场（应用自更新统一交由 5.3 的 `tauri-plugin-updater`，职责不重叠）。
   - 做完你能看到什么：下载独立静态 `botseat` CLI 或托管引擎资产时，中途断网重启能接着上次字节继续下，任何损坏或被篡改的包都会被死死拦住绝不落位。
   - 先依赖什么：1.4
@@ -422,7 +422,7 @@
   - 对应设计：`design.md` §3.2.5、§4.2.3、§6.4、`docs/ipc-and-ui-contracts.md` §5
 
 - [ ] 5.2 实现一键本地部署、本地服务管理（含个人 `voice-local` 白名单）、系统代理探测与系统托盘常驻
-  - 状态：TODO
+  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环并通过真实 `botseat` CLI 契约验证，含 C2 `ResourcesSection` 按沙箱与脏字段精准提交收口；待真机 Docker/Windows WSL 端到端走查补齐后勾 DONE）
   - 这一步到底做什么：实现 `LocalDeployManager`（对接 `Spec 003` 单静态 `botseat` CLI，支持 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排——`docker` 为 `worker` + `computer` 双容器，`none`/云沙箱为 `worker` 单容器，并按需附加 `caddy` / 个人模式 `voice-local` 白名单，企业模式禁用 `voice-local`；串行互斥锁、回环本机安装校验、Windows NTFS/ReFS 盘符选择与 `installation-location.json`、`stdin` 专递凭据 + `aho-corasick` 多模式口令脱敏与正则掩码、取消先发标记后超时强杀树、跨 WSL 重启续跑）；实现系统代理探测（macOS `scutil --proxy` / Windows 注册表）与本地容器/日志/自启/性能资源/代理配置管理界面；实现 macOS/Windows 系统托盘图标、1.5s 超时同步右键菜单、首次关窗提示、关窗常驻与 Windows `WM_QUERYENDSESSION` 关机放行。
   - 做完你能看到什么：没装 Docker 的普通用户点几下按钮就能在自己电脑跑起双容器 BotSeat 并自动登录；任务栏托盘实时显示状态、一键进「本地服务管理」看核心与按需容器（含个人 `voice-local`）指标与脱敏日志、调内存/CPU、配代理并一键测通，关窗口不掉线、系统关机不卡住。
   - 先依赖什么：2.4、5.1
@@ -436,7 +436,7 @@
     - `apps/desktop/src/features/settings/{LocalDeployWizard.tsx,LocalServicesPanel.tsx,ContainerLogsDialog.tsx,ResourcesSection.tsx,ProxySection.tsx}`
   - 这一步先不做什么：不在桌面端直接拼 Docker/WSL/Lima 命令（全部由 `botseat` CLI 执行），也不为 Linux 增加托盘或托管引擎。
   - 怎么算完成：
-    1. 输入与服务白名单（`worker`/`computer`/`caddy`/个人 `voice-local`）、HMAC 口令脱敏、系统代理输出解析、托盘全状态菜单单测全部通过
+    1. 输入与服务白名单（`worker`/`computer`/`caddy`/个人 `voice-local`）、`aho-corasick` 多模式口令脱敏、系统代理输出解析、托盘全状态菜单单测全部通过
     2. 对接真实 `botseat` CLI 跑通部署→状态同步→单容器重启/日志→自启/资源/代理配置与测试→保留/彻底卸载闭环
     3. 托盘右键响应 `<= 1.5s`，本地部署/启停后立即同步不卡过期态；Windows 关机不拦截
   - 怎么验证：
@@ -445,7 +445,7 @@
   - 对应设计：`design.md` §2.3.5、§3.3.6、§5、§6.5
 
 - [ ] 5.3 实现桌面端插件 OAuth 回环回调、`botseat://` 深度链接与 `tauri-plugin-updater` 双轨自动更新
-  - 状态：TODO
+  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环；遗留跨 Spec/发布侧依赖：C3 服务端 `oauthCallbackMode=desktop` 换码接口待后端 Spec 补齐；C4 更新源发布与 `TAURI_SIGNING_PRIVATE_KEY` 公私钥注入并入阶段 6 正式打包流水线）
   - 这一步到底做什么：在 Rust 宿主实现 `DesktopPluginOAuth`（`127.0.0.1:<port>/callback` 临时 HTTP 服务，5 分钟超时、最多 8 并发、严格安全响应头、恒定时间 `state` 校验，仅将授权码转交当前选中服务端换 Token）；打通 `botseat://` 深度链接白名单路由（含直达 `settings?id=local-services` 与 OAuth 回调）；实现 `DesktopUpdater` 统一封装 **`tauri-plugin-updater`**（`stable`/`beta` 双轨检测、内置验签与平台原生安装重启、错误分类、Markdown Release Notes 限长 64,000 字符；自更新后若 CLI 载体版本不一致由 `VerifiedDownloader` 独立核对换版，避免两套应用更新机制并行）。
   - 做完你能看到什么：桌面端里连接需要 OAuth 的插件可直接拉起浏览器授权回流成功；点击更新能看见清晰的中英文更新说明、通过单一稳定的 Tauri 更新器验签安装，更新后本地服务更新代理依然稳妥可用。
   - 先依赖什么：5.1、5.2
@@ -465,7 +465,7 @@
   - 对应设计：`design.md` §1.3、§3.2.6、§3.3.6、§5.1、§6.4
 
 - [ ] 5.4 实现 `FP-100` 桌面辅助能力：Tailscale 管理 IPC、`link-favicons` 抓取与 `open-asset` 外部打开
-  - 状态：TODO
+  - 状态：IN_PROGRESS（第 2 轮独立复核代码级闭环：Tailscale 禁 Funnel 与全字段解析、`link-favicons` 全跳 SSRF 防护与消息链接芯片接入、`open-asset` Win32 `ShellExecuteW` 防注入与 macOS quarantine 均已通过；待双端真机打开文档与外部 Docker Tailscale 实测补齐）
   - 这一步到底做什么：在 Rust 宿主补齐 `FP-100` 三项桌面端能力（仅限 `main` 窗体）：
     1. `local_server_tailscale_{status,enable,disable}`：受回环本机安装校验与串行锁保护，调用 `botseat tailscale {status,enable,disable} --json`，严禁开启 Funnel，并在「设置 → 服务器 → 远程访问」展示节点、路由归属与公开就绪度；
     2. `link_favicon_fetch`（`link-favicons`）：校验仅公网 `http`/`https`、DNS/IP 拦截私网/回环/metadata 防 SSRF、限制重定向 `<= 3`、体积 `<= 256 KiB`、超时 `<= 5 s`、校验安全图片 MIME 并落地 TTL 缓存；
@@ -493,7 +493,7 @@
 ### 阶段 5 检查
 
 - [ ] 5.5 阶段 5 检查点（本地部署、托盘、更新器与 `FP-100` 闭环）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（已完成 2 轮独立复核并达“有条件通过”：Rust 59/59、前端 72/72、Clippy 零警告、`dist` 13.38 MiB、首屏 JS gzip ≈ 201 KiB；所有 4 项 P0 与 C2 已关闭，残余跨 Spec/发布侧条件 C1/C3/C4 与真机 E2E 已登记待收尾闭环）
   - 这一步到底做什么：验收“CLI/引擎下载验签 → 一键本地部署 → 托盘与 `voice-local` 运维 → OAuth → `tauri-plugin-updater` 自更新 → `FP-100`（Tailscale/`link-favicons`/`open-asset`）”整条桌面端本地生态主链路。
   - 做完你能看到什么：桌面客户端已具备完整的个人自托管全生命周期与桌面原生辅助体验。
   - 先依赖什么：5.1、5.2、5.3、5.4
