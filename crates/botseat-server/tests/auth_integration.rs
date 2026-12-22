@@ -1,6 +1,7 @@
 mod common;
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,7 +16,130 @@ use common::{ENTERPRISE_CAPS_HEADER, TestApp, response_json};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
+use std::net::SocketAddr;
 use tokio_util::sync::CancellationToken;
+
+fn local_request(path: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:5175")
+        .extension(ConnectInfo(
+            "127.0.0.1:43210".parse::<SocketAddr>().unwrap(),
+        ))
+}
+
+#[tokio::test]
+async fn first_owner_is_local_only_and_signs_in_exactly_once() {
+    let app = TestApp::new_personal().await;
+    let config = || {
+        local_request("/api/auth/config")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let setup = |username: &str| {
+        local_request("/api/auth/setup")
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "http://127.0.0.1:5175")
+            .body(Body::from(
+                json!({"username": username, "password": "example-pass"}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    assert_eq!(
+        response_json(app.send(config()).await).await["ownerSetup"],
+        "local"
+    );
+    let mut remote = config();
+    let mut remote_setup = setup("remote");
+    for req in [&mut remote, &mut remote_setup] {
+        req.extensions_mut().insert(ConnectInfo(
+            "192.0.2.10:43210".parse::<SocketAddr>().unwrap(),
+        ));
+    }
+    assert_eq!(
+        response_json(app.send(remote).await).await["ownerSetup"],
+        "remote"
+    );
+    assert_eq!(app.send(remote_setup).await.status(), StatusCode::FORBIDDEN);
+    let mut forwarded = setup("forwarded");
+    forwarded
+        .headers_mut()
+        .insert("x-forwarded-for", "192.0.2.10".parse().unwrap());
+    assert_eq!(app.send(forwarded).await.status(), StatusCode::FORBIDDEN);
+    let mut cross_site = setup("cross-site");
+    cross_site
+        .headers_mut()
+        .insert(header::ORIGIN, "https://example.com".parse().unwrap());
+    assert_eq!(app.send(cross_site).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(app.send(setup("a")).await.status(), StatusCode::BAD_REQUEST);
+
+    let (a, b) = tokio::join!(app.send(setup("alice")), app.send(setup("bravo")));
+    let (created, rejected) = if a.status().is_success() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(created.status(), StatusCode::OK);
+    assert!(created.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(rejected).await["error"]["code"],
+        "owner_already_exists"
+    );
+    assert!(
+        response_json(app.send(config()).await)
+            .await
+            .get("ownerSetup")
+            .is_none()
+    );
+    let session = response_json(created).await;
+    let bearer = format!("Bearer {}", session["token"].as_str().unwrap());
+    let bootstrap = || {
+        Request::builder()
+            .uri("/api/v0/client-bootstrap")
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let snap = response_json(app.send(bootstrap()).await).await;
+    assert_eq!(snap["workspace"]["username"], session["user"]["username"]);
+    assert_eq!(snap["bots"], json!([]));
+    let bot = app
+        .send(
+            Request::post("/api/v0/bots")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"name":"Atlas"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert!(bot.status().is_success());
+    assert_eq!(
+        response_json(app.send(bootstrap()).await).await["bots"][0]["name"],
+        "Atlas"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let enterprise = TestApp::new_enterprise("corp", None).await;
+    assert!(
+        response_json(enterprise.send(config()).await)
+            .await
+            .get("ownerSetup")
+            .is_none()
+    );
+    assert_eq!(
+        enterprise.send(setup("alice")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
 
 #[tokio::test]
 async fn login_scrypt_transparent_upgrade_rate_limit_origin_signout_and_owner_credentials() {

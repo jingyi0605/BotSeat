@@ -32,6 +32,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/system/version", get(version::get_system_version))
         // Auth endpoints (public + explicitly disabled direct paths)
         .route("/api/auth/config", get(auth_routes::auth_config))
+        .route("/api/auth/setup", post(auth_routes::setup_owner))
         .route("/api/auth/login", post(auth_routes::auth_login))
         .route("/api/auth/sign-out", post(auth_routes::auth_sign_out))
         .route(

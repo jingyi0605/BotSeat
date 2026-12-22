@@ -8,7 +8,21 @@ export default defineConfig({
   server: {
     host: "0.0.0.0",
     proxy: process.env.VITE_DEV_API_PROXY
-      ? { "/api": { target: process.env.VITE_DEV_API_PROXY, ws: true } }
+      ? {
+          "/api": {
+            target: process.env.VITE_DEV_API_PROXY,
+            ws: true,
+            configure(proxy) {
+              // A LAN client must not become a local owner via the dev proxy.
+              proxy.on("proxyReq", (outgoing, incoming) => {
+                const peer = incoming.socket.remoteAddress;
+                if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer ?? "")) {
+                  outgoing.setHeader("X-Forwarded-For", peer ?? "unknown");
+                }
+              });
+            },
+          },
+        }
       : undefined,
   },
   plugins: [react(), tailwindcss()],

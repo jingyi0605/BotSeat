@@ -1,12 +1,13 @@
 //! Auth HTTP endpoints: `GET /api/auth/config`, `POST /api/auth/login`, `POST /api/auth/sign-out`,
 //! plus explicit 404 blocking for forbidden public registration / password-reset paths.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use botseat_core::AuthMode;
 use botseat_db::IdentityRepo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,7 +36,11 @@ pub struct LoginResponse {
 }
 
 /// `GET /api/auth/config` (unauthenticated).
-pub async fn auth_config(State(state): State<AppState>) -> Json<Value> {
+pub async fn auth_config(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
     let cfg = &state.config;
     let space = if cfg.is_enterprise() {
         json!({
@@ -68,9 +73,62 @@ pub async fn auth_config(State(state): State<AppState>) -> Json<Value> {
         });
         body["space"]["policyState"] = json!(snap.policy_state.as_str());
         body["space"]["instanceId"] = json!(cfg.instance_id);
+    } else if cfg.effective_auth_mode() == AuthMode::Required
+        && !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users)")
+            .fetch_one(&state.pool)
+            .await?
+    {
+        let ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
+        body["ownerSetup"] = json!(if is_local_setup(&headers, ip) {
+            "local"
+        } else {
+            "remote"
+        });
     }
 
-    Json(body)
+    Ok(Json(body))
+}
+
+fn is_local_setup(headers: &HeaderMap, peer: Option<IpAddr>) -> bool {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.parse::<axum::http::uri::Authority>().ok());
+    peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+        && host.is_some_and(|h| matches!(h.host(), "localhost" | "127.0.0.1" | "[::1]"))
+        && ![
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-real-ip",
+            "x-botseat-proxy",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+/// Create the first personal owner on the server machine, never replace one.
+pub async fn setup_owner(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(payload): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    let ip = peer.map(|Extension(ConnectInfo(addr))| addr.ip());
+    if state.config.is_enterprise()
+        || state.config.effective_auth_mode() != AuthMode::Required
+        || !is_local_setup(&headers, ip)
+    {
+        return Err(ApiError::forbidden(
+            "local_setup_required",
+            "Initialize on the server machine",
+        ));
+    }
+    validate_effective_origin(&headers, ip, &state.config)?;
+    let username = payload.username.trim();
+    let id =
+        super::credentials::create_first_owner(&state.pool, username, &payload.password).await?;
+    login_response(&state, &id, Some(username), Some(username)).await
 }
 
 /// `POST /api/auth/login` (unauthenticated, origin-checked, rate-limited 3/10s,
@@ -115,16 +173,31 @@ pub async fn auth_login(
 
     state.login_rate_limiter.clear(&client_ip);
 
-    let (_session, raw_token) = issue_local_session(&state.pool, &user.id).await?;
+    login_response(
+        &state,
+        &user.id,
+        user.username.as_deref(),
+        user.display_name.as_deref(),
+    )
+    .await
+}
+
+async fn login_response(
+    state: &AppState,
+    id: &str,
+    username: Option<&str>,
+    display_name: Option<&str>,
+) -> ApiResult<Response> {
+    let (_session, raw_token) = issue_local_session(&state.pool, id).await?;
     let cookie_val = build_session_cookie(&raw_token, state.config.cookie_secure)?;
 
     let body = LoginResponse {
         ok: true,
         token: raw_token,
         user: json!({
-            "id": user.id,
-            "username": user.username,
-            "displayName": user.display_name,
+            "id": id,
+            "username": username,
+            "displayName": display_name,
         }),
     };
 

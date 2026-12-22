@@ -31,6 +31,62 @@ pub struct OwnerCredentialsOutput {
     pub username: String,
 }
 
+async fn insert_owner(
+    conn: &mut sqlx::PgConnection,
+    username: &str,
+    hash: &str,
+) -> ApiResult<String> {
+    let id = new_id_string();
+    sqlx::query(
+        r#"
+        INSERT INTO users (
+            id, username, display_name, account_source,
+            password_hash, password_algo, is_shadow, created_at, updated_at
+        )
+        VALUES ($1, $2, $2, 'local', $3, 'argon2id', false, now(), now())
+        "#,
+    )
+    .bind(&id)
+    .bind(username)
+    .bind(hash)
+    .execute(conn)
+    .await?;
+    Ok(id)
+}
+
+// A row lock cannot serialize two first-time requests when no user exists yet.
+async fn lock_owner_setup(conn: &mut sqlx::PgConnection) -> ApiResult<()> {
+    sqlx::query("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn create_first_owner(
+    pool: &PgPool,
+    username: &str,
+    password: &str,
+) -> ApiResult<String> {
+    validate_username(username)?;
+    validate_password(password)?;
+    let mut tx = pool.begin().await?;
+    lock_owner_setup(&mut tx).await?;
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users)")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(ApiError::conflict(
+            "owner_already_exists",
+            "This server is already initialized",
+        ));
+    }
+    let hash = hash_password_argon2id(password)
+        .map_err(|e| ApiError::bad_request("password_error", e.to_string()))?;
+    let id = insert_owner(&mut tx, username, &hash).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// Execute `setup`, `update`, or `reset` on the local owner account in a single transaction,
 /// clearing ALL rows in `sessions` so every connected client is immediately signed out.
 pub async fn execute_owner_credentials(
@@ -46,6 +102,9 @@ pub async fn execute_owner_credentials(
 
     let mut tx = pool.begin().await?;
 
+    if input.operation == OwnerCredentialsOperation::Setup {
+        lock_owner_setup(&mut tx).await?;
+    }
     let existing = sqlx::query(
         r#"
         SELECT id, username
@@ -92,21 +151,7 @@ pub async fn execute_owner_credentials(
                 .execute(&mut *tx)
                 .await?;
             } else {
-                let id = new_id_string();
-                sqlx::query(
-                    r#"
-                    INSERT INTO users (
-                        id, username, display_name, account_source,
-                        password_hash, password_algo, is_shadow, created_at, updated_at
-                    )
-                    VALUES ($1, $2, $2, 'local', $3, 'argon2id', false, now(), now())
-                    "#,
-                )
-                .bind(&id)
-                .bind(username)
-                .bind(&hash)
-                .execute(&mut *tx)
-                .await?;
+                insert_owner(&mut tx, username, &hash).await?;
             }
             username.to_owned()
         }

@@ -141,6 +141,7 @@ fn is_public_route(path: &str) -> bool {
             | "/api/health"
             | "/api/system/version"
             | "/api/auth/config"
+            | "/api/auth/setup"
             | "/api/auth/login"
             | "/api/auth/sign-out"
             | "/api/auth/sign-in/username"
