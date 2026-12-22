@@ -5,7 +5,7 @@ use botseat_core::CoreError;
 use botseat_core::enums::{AccountingStatus, RunItemKind, RunStatus, SideEffectState, SpaceType};
 use botseat_core::models::{ModelUsageRecord, RunItem, RunSideEffect};
 use botseat_core::new_uuid_v7;
-use botseat_db::{EnterpriseRepo, RuntimeRepo};
+use botseat_db::{ModelUsageRepo, RuntimeRepo};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,7 +50,7 @@ impl AcpEventProjector {
         events: &[ProjectedAcpEvent],
     ) -> Result<(), CoreError> {
         let rt_repo = RuntimeRepo::new(self.pool.clone());
-        let ent_repo = EnterpriseRepo::new(self.pool.clone());
+        let usage_repo = ModelUsageRepo::new(self.pool.clone());
         let mut seq = 0i32;
 
         for ev in events {
@@ -68,8 +68,10 @@ impl AcpEventProjector {
                         .payload
                         .get("invocationId")
                         .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .unwrap_or_else(|| format!("acp-{}", new_uuid_v7()));
+                        .unwrap_or_else(|| format!("acp-{}", ctx.run_id));
 
                     // Honest accounting: NEVER substitute 0 when accounting_status != known!
                     let (in_tok, out_tok, cache_read, reasoning) =
@@ -110,7 +112,9 @@ impl AcpEventProjector {
                         reported_to_hub_at: None,
                         created_at: now,
                     };
-                    let _ = ent_repo.insert_model_usage(&rec).await;
+                    // Idempotent upsert on `invocation_id` so proxy-side & projector-side usage
+                    // events for the same ACP turn NEVER double-count (`P1-4`).
+                    let _ = usage_repo.record_usage_idempotent(&rec).await;
                 }
                 "side_effect.recorded" => {
                     let action_id = ev

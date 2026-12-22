@@ -16,6 +16,8 @@ pub struct ComputerTurnRequest {
     pub run_id: String,
     pub bot_id: String,
     #[serde(default)]
+    pub invocation_id: Option<String>,
+    #[serde(default)]
     pub computer_id: Option<String>,
     #[serde(default)]
     pub runtime_engine: RuntimeEngineKind,

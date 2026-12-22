@@ -569,6 +569,13 @@ impl DbPluginToolBridge {
         }
     }
 
+    /// Override the enterprise plugin policy hook (e.g. `HubEnterprisePluginPolicyHook`
+    /// sharing `EnterprisePluginPolicyService` with the HTTP server).
+    pub fn with_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
+        self.policy_hook = hook;
+        self
+    }
+
     async fn load_catalog_and_gate(
         &self,
     ) -> Result<(LazyToolCatalog, ToolPermissionGate), CoreError> {

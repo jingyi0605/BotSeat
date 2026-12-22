@@ -172,6 +172,44 @@ impl DynamicToolCatalog {
 pub struct AgentTurnMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ModelToolCall>,
+}
+
+impl AgentTurnMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: Vec::new(),
+        }
+    }
+}
+
+/// Optional domain-specific tool handler attached to `NativeAgentLoop` (e.g., `SendToUser`
+/// message persistence, Spec 005 memory curation tools, or Spec 006 Outcome tools).
+#[async_trait]
+pub trait CustomToolHandler: Send + Sync {
+    /// Additional tool descriptors surfaced to the model.
+    fn extra_tools(&self) -> Vec<ToolDescriptor> {
+        Vec::new()
+    }
+
+    /// Return `Ok(Some(output))` when this handler handled `tool_name`, or `Ok(None)` to let
+    /// `NativeAgentLoop` fall through to built-in/plugin/sandbox tools.
+    async fn handle_tool(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+    ) -> Result<Option<String>, CoreError>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +256,12 @@ pub struct AgentTurnConfig {
     pub compaction_reserve_tokens: u32,
     pub requested_max_output_tokens: u32,
     pub max_steps: usize,
+    /// Optional system prompt prepended ahead of conversation messages.
+    pub system_prompt: Option<String>,
+    /// Optional prior conversation history inserted before the current user prompt.
+    pub initial_messages: Vec<AgentTurnMessage>,
+    /// Optional strict tool whitelist (e.g. `apply_voice_digest_isolation` or `TurnAccessGuard`).
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 impl Default for AgentTurnConfig {
@@ -229,6 +273,9 @@ impl Default for AgentTurnConfig {
             compaction_reserve_tokens: 16_000,
             requested_max_output_tokens: 8_192,
             max_steps: 16,
+            system_prompt: None,
+            initial_messages: Vec::new(),
+            allowed_tools: None,
         }
     }
 }
@@ -250,6 +297,7 @@ pub struct NativeAgentLoop {
     sandbox: Arc<dyn SandboxExecutionDriver>,
     web_search: Option<Arc<dyn WebSearchProvider>>,
     plugin_tools: Option<Arc<dyn PluginToolBridge>>,
+    custom_tools: Option<Arc<dyn CustomToolHandler>>,
     http: reqwest::Client,
     pool: Option<PgPool>,
     catalog: DynamicToolCatalog,
@@ -270,6 +318,7 @@ impl NativeAgentLoop {
             sandbox,
             web_search: None,
             plugin_tools: None,
+            custom_tools: None,
             http,
             pool: None,
             catalog: DynamicToolCatalog::with_defaults(),
@@ -291,6 +340,11 @@ impl NativeAgentLoop {
         self
     }
 
+    pub fn with_custom_tool_handler(mut self, handler: Arc<dyn CustomToolHandler>) -> Self {
+        self.custom_tools = Some(handler);
+        self
+    }
+
     pub fn catalog_mut(&mut self) -> &mut DynamicToolCatalog {
         &mut self.catalog
     }
@@ -304,10 +358,19 @@ impl NativeAgentLoop {
         home_store: Option<(&AgentHomeStore, &Path)>,
         cancel: CancellationToken,
     ) -> Result<AgentTurnOutcome, CoreError> {
-        let mut messages = vec![AgentTurnMessage {
-            role: "user".to_owned(),
-            content: user_prompt.to_owned(),
-        }];
+        let mut messages = Vec::new();
+        if let Some(sys) = cfg
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            messages.push(AgentTurnMessage::new("system", sys));
+        }
+        messages.extend(cfg.initial_messages.iter().cloned());
+        if !user_prompt.is_empty() || messages.is_empty() {
+            messages.push(AgentTurnMessage::new("user", user_prompt));
+        }
         let mut used_tokens = (user_prompt.len() as u32 / 4).max(16);
         let mut hold_tracker = EndTurnHoldTracker::default();
         let mut steps_executed = 0usize;
@@ -315,6 +378,10 @@ impl NativeAgentLoop {
         let mut sequence = 0i32;
 
         let sandbox_enabled = self.sandbox.exposes_sandbox_tools();
+        let allowed_set: Option<BTreeSet<String>> = cfg
+            .allowed_tools
+            .as_ref()
+            .map(|list| list.iter().cloned().collect());
 
         for _ in 0..cfg.max_steps {
             if cancel.is_cancelled() {
@@ -343,6 +410,9 @@ impl NativeAgentLoop {
                 cfg.requested_max_output_tokens,
             );
             let mut available_tools = self.catalog.visible_tools(sandbox_enabled);
+            if let Some(custom) = &self.custom_tools {
+                available_tools.extend(custom.extra_tools());
+            }
             if let Some(bridge) = &self.plugin_tools {
                 match bridge.visible_plugin_tools(user_prompt).await {
                     Ok(ptools) => available_tools.extend(ptools),
@@ -350,6 +420,9 @@ impl NativeAgentLoop {
                         warn!(error = %err, "Failed loading visible plugin tools for agent turn");
                     }
                 }
+            }
+            if let Some(ref allow) = allowed_set {
+                available_tools.retain(|t| allow.contains(&t.name));
             }
             let model_out = self
                 .model
@@ -367,6 +440,9 @@ impl NativeAgentLoop {
                 messages.push(AgentTurnMessage {
                     role: "assistant".to_owned(),
                     content: txt.clone(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_calls: model_out.tool_calls.clone(),
                 });
                 sequence += 1;
                 self.persist_run_item(
@@ -377,6 +453,14 @@ impl NativeAgentLoop {
                     json!({ "text": txt }),
                 )
                 .await;
+            } else if !model_out.tool_calls.is_empty() {
+                messages.push(AgentTurnMessage {
+                    role: "assistant".to_owned(),
+                    content: String::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_calls: model_out.tool_calls.clone(),
+                });
             }
 
             if model_out.tool_calls.is_empty() {
@@ -403,6 +487,9 @@ impl NativeAgentLoop {
                         messages.push(AgentTurnMessage {
                             role: "tool".to_owned(),
                             content: s.message.clone(),
+                            tool_call_id: Some(s.call_id.clone()),
+                            tool_name: Some(s.tool_name.clone()),
+                            tool_calls: Vec::new(),
                         });
                     }
                     return self
@@ -453,6 +540,9 @@ impl NativeAgentLoop {
                         messages.push(AgentTurnMessage {
                             role: "tool".to_owned(),
                             content: fenced.clone(),
+                            tool_call_id: Some(call.call_id.clone()),
+                            tool_name: Some(call.tool_name.clone()),
+                            tool_calls: Vec::new(),
                         });
                         self.persist_run_item(
                             cfg.run_id,
@@ -480,6 +570,9 @@ impl NativeAgentLoop {
                                 err.code(),
                                 err.message()
                             ),
+                            tool_call_id: Some(call.call_id.clone()),
+                            tool_name: Some(call.tool_name.clone()),
+                            tool_calls: Vec::new(),
                         });
                         self.persist_run_item(
                             cfg.run_id,
@@ -502,10 +595,7 @@ impl NativeAgentLoop {
                 && let Some(reminder) =
                     hold_tracker.should_hold(batch_failures, model_out.waiting_for_user_input)
             {
-                messages.push(AgentTurnMessage {
-                    role: "system".to_owned(),
-                    content: reminder,
-                });
+                messages.push(AgentTurnMessage::new("system", reminder));
                 continue;
             }
         }
@@ -535,6 +625,28 @@ impl NativeAgentLoop {
         cfg: &AgentTurnConfig,
         sandbox_handle: Option<&SandboxInstanceHandle>,
     ) -> Result<String, CoreError> {
+        if let Some(ref allow) = cfg.allowed_tools
+            && !allow.iter().any(|allowed| allowed == tool_name)
+        {
+            return Err(CoreError::forbidden(
+                "tool_not_allowed",
+                format!("Tool '{tool_name}' is not permitted in this turn's allowedTools policy"),
+            ));
+        }
+
+        if let Some(custom) = &self.custom_tools
+            && let Some(custom_out) = custom.handle_tool(call_id, tool_name, args, cfg).await?
+        {
+            return Ok(custom_out);
+        }
+
+        if tool_name == "SendToUser" {
+            return Err(CoreError::unavailable(
+                "send_to_user_not_bound",
+                "SendToUser is not bound to a delivery channel handler in this turn",
+            ));
+        }
+
         if tool_name == "discover_tools" {
             let ns = args
                 .get("namespace")

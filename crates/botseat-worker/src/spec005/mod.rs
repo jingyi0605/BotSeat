@@ -3,6 +3,7 @@
 
 pub mod compaction;
 pub mod curation;
+pub mod daemon_executor;
 pub mod executor;
 pub mod prompt_context;
 pub mod relay;
@@ -17,6 +18,7 @@ use sqlx::PgPool;
 
 use crate::runtime::WorkerRuntime;
 
+pub use daemon_executor::DaemonBotRunExecutor;
 pub use executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,

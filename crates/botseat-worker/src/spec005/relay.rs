@@ -25,8 +25,9 @@ use crate::spec005::executor::{
     BotRunExecutor, BotTurnRequest, SubagentTurnRequest, build_running_run, spawn_lease_heartbeat,
 };
 use crate::voice::{
-    GroupVoiceSettlementNotifier, VoiceReplyReadyNotifier, build_group_voice_prompt_hint,
-    resolve_group_voice_round_context, settle_group_voice_delivery,
+    GroupVoiceSettlementNotifier, HttpGroupVoiceSettlementNotifier, HttpVoiceReplyReadyNotifier,
+    VoiceReplyReadyNotifier, build_group_voice_prompt_hint, resolve_group_voice_round_context,
+    settle_group_voice_delivery,
 };
 
 const FOREGROUND_LEASE_SECS: i64 = 60;
@@ -38,6 +39,8 @@ pub struct BotWakeQueueHandler {
     executor: Option<Arc<dyn BotRunExecutor>>,
     voice_settlement: Option<Arc<dyn GroupVoiceSettlementNotifier>>,
     voice_reply_notifier: Option<Arc<dyn VoiceReplyReadyNotifier>>,
+    voice_callback_url: Option<String>,
+    voice_callback_token: Option<String>,
 }
 
 impl BotWakeQueueHandler {
@@ -48,6 +51,8 @@ impl BotWakeQueueHandler {
             executor,
             voice_settlement: None,
             voice_reply_notifier: None,
+            voice_callback_url: None,
+            voice_callback_token: None,
         }
     }
 
@@ -61,6 +66,16 @@ impl BotWakeQueueHandler {
 
     pub fn with_voice_reply_notifier(mut self, notifier: Arc<dyn VoiceReplyReadyNotifier>) -> Self {
         self.voice_reply_notifier = Some(notifier);
+        self
+    }
+
+    pub fn with_voice_callback_target(
+        mut self,
+        callback_url: String,
+        callback_token: Option<String>,
+    ) -> Self {
+        self.voice_callback_url = Some(callback_url);
+        self.voice_callback_token = callback_token;
         self
     }
 
@@ -189,6 +204,14 @@ impl BotWakeQueueHandler {
                 for (k, v) in hint_map {
                     obj.insert(k.clone(), v.clone());
                 }
+                if let Some(ref cb_url) = self.voice_callback_url {
+                    obj.entry("voiceCallbackUrl".to_owned())
+                        .or_insert_with(|| json!(cb_url));
+                }
+                if let Some(ref cb_tok) = self.voice_callback_token {
+                    obj.entry("voiceCallbackToken".to_owned())
+                        .or_insert_with(|| json!(cb_tok));
+                }
             }
 
             let exec_res = executor
@@ -217,6 +240,38 @@ impl BotWakeQueueHandler {
                         .complete_delivery(delivery_id, ChannelDeliveryStatus::Completed, None)
                         .await?;
                     if let Some(ref vctx) = voice_ctx {
+                        // Resolve optional custom callback target stored on root message metadata.voice
+                        let custom_settlement: Option<Arc<dyn GroupVoiceSettlementNotifier>> =
+                            sqlx::query_scalar::<_, Value>(
+                                "SELECT metadata FROM channel_messages WHERE id = $1",
+                            )
+                            .bind(vctx.root_message_id)
+                            .fetch_optional(&self.pool)
+                            .await?
+                            .and_then(|meta| {
+                                let cb = meta
+                                    .get("voice")
+                                    .and_then(|v| {
+                                        v.get("callbackUrl").or_else(|| v.get("voiceCallbackUrl"))
+                                    })
+                                    .and_then(Value::as_str)?
+                                    .to_owned();
+                                let tok = meta
+                                    .get("voice")
+                                    .and_then(|v| {
+                                        v.get("callbackToken")
+                                            .or_else(|| v.get("voiceCallbackToken"))
+                                    })
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .or_else(|| self.voice_callback_token.clone());
+                                Some(Arc::new(HttpGroupVoiceSettlementNotifier::new(cb, tok))
+                                    as Arc<dyn GroupVoiceSettlementNotifier>)
+                            });
+                        let settlement_notifier = custom_settlement
+                            .as_ref()
+                            .or(self.voice_settlement.as_ref());
+
                         // Look up any SendToUser message published by this run
                         let pub_row = sqlx::query(
                             "SELECT id, client_id, content FROM channel_messages WHERE source_run_id = $1 ORDER BY created_at DESC LIMIT 1",
@@ -245,7 +300,7 @@ impl BotWakeQueueHandler {
                             send_called,
                             published_msg,
                             fallback_text,
-                            self.voice_settlement.as_ref(),
+                            settlement_notifier,
                         )
                         .await?;
                     }
@@ -370,6 +425,16 @@ impl BotWakeQueueHandler {
             .get("voiceTurnId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let payload_voice_cb_url = payload
+            .get("voiceCallbackUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let payload_voice_cb_token = payload
+            .get("voiceCallbackToken")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.voice_callback_token.clone());
         let is_silent_digest = payload
             .get("requestSource")
             .and_then(Value::as_str)
@@ -401,9 +466,19 @@ impl BotWakeQueueHandler {
                     .await?;
 
                 // Single-chat voice auto-TTS callback (`P0-3`): NEVER fires for silent digest!
+                let override_notifier: Option<Arc<dyn VoiceReplyReadyNotifier>> =
+                    payload_voice_cb_url.map(|url| {
+                        Arc::new(HttpVoiceReplyReadyNotifier::new(
+                            url,
+                            payload_voice_cb_token,
+                        )) as Arc<dyn VoiceReplyReadyNotifier>
+                    });
+                let effective_reply_notifier = override_notifier
+                    .as_ref()
+                    .or(self.voice_reply_notifier.as_ref());
                 if !is_silent_digest
                     && origin == "user"
-                    && let Some(notifier) = &self.voice_reply_notifier
+                    && let Some(notifier) = effective_reply_notifier
                 {
                     let pub_row = sqlx::query(
                         "SELECT id, content FROM channel_messages WHERE source_run_id = $1 AND sender_kind = 'agent' ORDER BY created_at DESC LIMIT 1",

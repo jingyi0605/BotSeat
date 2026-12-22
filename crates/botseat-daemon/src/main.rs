@@ -13,21 +13,23 @@ use axum::ServiceExt;
 use axum::extract::Request;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use botseat_core::SandboxProviderKind;
 use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_core::enums::{ComputerLifecycleState, JobQueueName, SettingsNamespace};
+use botseat_core::{EnterprisePluginPolicyHook, SandboxProviderKind};
 use botseat_db::{ComputersRepo, IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
+use botseat_plugins::{EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook};
 use botseat_server::{
     AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, SandboxDriver, ServerConfig,
     build_app, execute_owner_credentials,
 };
 use botseat_worker::{
     AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BotWakeMultiplexHandler,
-    DockerComputerConfig, DockerComputerDriver, EnterpriseSyncConfig, FcmClient, FcmConfig,
-    LocalVmConfig, LocalVmDriver, OutcomeQueueHandler, SandboxBillingWatchdog,
-    SandboxDriverRegistry, SandboxExecutionDriver, WorkerConfig, WorkerRuntime,
-    build_driver_from_computer, enforce_startup_ownership_reconciliation_fail_closed,
-    spawn_outcome_scheduler, sync_builtin_plugin_catalog_best_effort,
+    DaemonBotRunExecutor, DaemonOutcomeTurnExecutor, DockerComputerConfig, DockerComputerDriver,
+    EnterpriseSyncConfig, FcmClient, FcmConfig, LocalVmConfig, LocalVmDriver, OutcomeQueueHandler,
+    RoutedModelRuntime, RoutedModelRuntimeConfig, SandboxBillingWatchdog, SandboxDriverRegistry,
+    SandboxExecutionDriver, WorkerConfig, WorkerRuntime, build_driver_from_computer,
+    enforce_startup_ownership_reconciliation_fail_closed, spawn_outcome_scheduler,
+    sync_builtin_plugin_catalog_best_effort,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
@@ -252,6 +254,97 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             .map_err(|e| format!("Failed to initialize AgentHomeStore: {e}"))?,
     );
     let billing_watchdog = Arc::new(SandboxBillingWatchdog::new());
+    // Shared enterprise plugin policy service + unified `EnterprisePluginPolicyHook` across Server & Worker (`Spec 010` <-> `Spec 011`).
+    let enterprise_plugin_policy_svc = Arc::new(EnterprisePluginPolicyService::new());
+    let plugin_policy_hook: Arc<dyn EnterprisePluginPolicyHook> =
+        Arc::new(HubEnterprisePluginPolicyHook::new(
+            Arc::clone(&enterprise_plugin_policy_svc),
+            config.plugin_hub_config(),
+        ));
+
+    // Host lazy on-demand `pi-model-bridge` supervisor (STRICTLY zero-start in enterprise space).
+    let pi_bridge = Arc::new(PiModelBridgeSupervisor::new(
+        PiModelBridgeConfig::from_server_config(&config),
+    ));
+    let pi_bridge_task = pi_bridge.spawn_lifecycle_task(cancel.clone());
+    let pi_bridge_lease_provider: Option<Arc<dyn botseat_messaging::PiBridgeLeaseProvider>> =
+        if pi_bridge.is_enterprise() {
+            info!(
+                "Enterprise space active: pi-model-bridge strictly disabled (0 processes, 0 memory)"
+            );
+            None
+        } else {
+            info!(
+                socket = %pi_bridge.socket_path().display(),
+                idle_timeout_secs = config.pi_bridge_idle_timeout_secs,
+                "pi-model-bridge supervisor ready (lazy on-demand)"
+            );
+            let warmup = std::env::var("BOTSEAT_PI_BRIDGE_WARMUP")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            if warmup {
+                pi_bridge
+                    .ensure_running()
+                    .await
+                    .map_err(|e| format!("Failed to warm up pi-model-bridge: {e}"))?;
+            }
+            Some(Arc::clone(&pi_bridge) as Arc<dyn botseat_messaging::PiBridgeLeaseProvider>)
+        };
+
+    // Unified production LLM runtime bridging `RoutedLlmGateway` (personal DB providers + `PiModelBridgeSupervisor` or enterprise Hub gateway)
+    let model_runtime = Arc::new(RoutedModelRuntime::new(
+        pool.clone(),
+        RoutedModelRuntimeConfig {
+            is_enterprise: config.is_enterprise(),
+            space_id: config.effective_space_id(),
+            enterprise_id: if config.is_enterprise() {
+                config.space_env.enterprise_id.clone()
+            } else {
+                None
+            },
+            hub_url: if config.is_enterprise() {
+                config.space_env.hub_url.clone()
+            } else {
+                None
+            },
+            hub_instance_token: if config.is_enterprise() {
+                config.space_env.hub_instance_token.clone()
+            } else {
+                None
+            },
+            auth_secret: config.auth_secret.clone(),
+            pi_bridge_socket_path: if config.is_enterprise() {
+                None
+            } else {
+                Some(config.pi_bridge_socket_path.clone())
+            },
+            pi_bridge_lease_provider: pi_bridge_lease_provider.clone(),
+        },
+    ));
+
+    let internal_server_url = std::env::var("BOTSEAT_INTERNAL_SERVER_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.port));
+    let wakeup_cb_shared: botseat_worker::WakeupCallback = {
+        let hub = Arc::clone(&wakeup);
+        Arc::new(move || {
+            hub.notify();
+        })
+    };
+
+    let daemon_bot_executor: Arc<dyn botseat_worker::spec005::BotRunExecutor> = Arc::new(
+        DaemonBotRunExecutor::new(pool.clone(), Arc::clone(&model_runtime))
+            .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
+            .with_internal_voice_callback(internal_server_url.clone(), config.control_token.clone())
+            .with_wakeup(Arc::clone(&wakeup_cb_shared)),
+    );
+    let daemon_outcome_executor: Arc<dyn botseat_worker::OutcomeTurnExecutor> = Arc::new(
+        DaemonOutcomeTurnExecutor::new(pool.clone(), Arc::clone(&model_runtime))
+            .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
+            .with_wakeup(Arc::clone(&wakeup_cb_shared)),
+    );
+
     let hooks = DaemonRuntimeHooks {
         llm_gateway: None,
         sandbox_driver: Some(build_active_sandbox_driver(
@@ -259,32 +352,8 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             pool.clone(),
             &sandbox_registry,
         )),
-        bot_run_executor: None,
+        bot_run_executor: Some(Arc::clone(&daemon_bot_executor)),
     };
-
-    // Host lazy on-demand `pi-model-bridge` supervisor (STRICTLY zero-start in enterprise space).
-    let pi_bridge = Arc::new(PiModelBridgeSupervisor::new(
-        PiModelBridgeConfig::from_server_config(&config),
-    ));
-    let pi_bridge_task = pi_bridge.spawn_lifecycle_task(cancel.clone());
-    if pi_bridge.is_enterprise() {
-        info!("Enterprise space active: pi-model-bridge strictly disabled (0 processes, 0 memory)");
-    } else {
-        info!(
-            socket = %pi_bridge.socket_path().display(),
-            idle_timeout_secs = config.pi_bridge_idle_timeout_secs,
-            "pi-model-bridge supervisor ready (lazy on-demand)"
-        );
-        let warmup = std::env::var("BOTSEAT_PI_BRIDGE_WARMUP")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
-        if warmup {
-            pi_bridge
-                .ensure_running()
-                .await
-                .map_err(|e| format!("Failed to warm up pi-model-bridge: {e}"))?;
-        }
-    }
 
     // Install POSIX SIGTERM + SIGINT handler triggering graceful CancellationToken drain
     {
@@ -353,12 +422,13 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         if matches!(role, DaemonRole::All | DaemonRole::Worker) {
             let apns = load_apns_client(&pool, &config.auth_secret).await;
             let fcm = load_fcm_client();
-            let wakeup_cb: botseat_worker::WakeupCallback = {
-                let hub = Arc::clone(&wakeup);
-                Arc::new(move || {
-                    hub.notify();
-                })
-            };
+            let wakeup_cb = Arc::clone(&wakeup_cb_shared);
+            let enterprise_usage_flush_interval =
+                std::env::var("BOTSEAT_ENTERPRISE_USAGE_FLUSH_MS")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|ms| Duration::from_millis(ms.clamp(200, 60_000)))
+                    .unwrap_or_else(|| Duration::from_secs(5));
             let worker_cfg = WorkerConfig {
                 hub_url: if config.is_enterprise() {
                     config.space_env.hub_url.clone()
@@ -377,6 +447,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 },
                 instance_id: config.instance_id.clone(),
                 enterprise_owner_user_id: config.enterprise_owner_user_id.clone(),
+                enterprise_usage_flush_interval,
                 auth_secret: config.auth_secret.clone(),
                 ..WorkerConfig::default()
             };
@@ -390,7 +461,8 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 Some(Arc::clone(&wakeup_cb)),
             );
             runtime.set_enterprise_policy(Arc::clone(&enterprise_policy));
-            // Register Spec 005 queue handlers (`BotProvision`, `Automation`, plus `BotRunExecutor`)
+            runtime.set_enterprise_plugin_policy(Arc::clone(&enterprise_plugin_policy_svc));
+            // Register Spec 005 queue handlers (`BotProvision`, `Automation`, plus `DaemonBotRunExecutor`)
             botseat_worker::spec005::register_spec005_handlers(
                 &mut runtime,
                 pool.clone(),
@@ -398,10 +470,6 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 hooks.bot_run_executor.clone(),
             );
             // Multiplex `JobQueueName::BotWake` across Spec 005 & Spec 007 without mutual overwrite
-            let internal_server_url = std::env::var("BOTSEAT_INTERNAL_SERVER_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.port));
             let group_voice_notifier = Arc::new(
                 botseat_worker::voice::HttpGroupVoiceSettlementNotifier::new(
                     internal_server_url.clone(),
@@ -410,7 +478,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             );
             let single_voice_notifier =
                 Arc::new(botseat_worker::voice::HttpVoiceReplyReadyNotifier::new(
-                    internal_server_url,
+                    internal_server_url.clone(),
                     config.control_token.clone(),
                 ));
             let spec005_wake = Arc::new(
@@ -420,32 +488,47 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                     hooks.bot_run_executor.clone(),
                 )
                 .with_voice_settlement_notifier(group_voice_notifier)
-                .with_voice_reply_notifier(single_voice_notifier),
+                .with_voice_reply_notifier(single_voice_notifier)
+                .with_voice_callback_target(
+                    internal_server_url.clone(),
+                    config.control_token.clone(),
+                ),
             );
-            let spec007_turn = Arc::new(AgentTurnJobHandler::new(
-                pool.clone(),
-                config.auth_secret.clone(),
-                config.space_env.sandbox_provider,
-                Arc::clone(&sandbox_registry),
-                Arc::clone(&home_store),
-                config.asset_root.join("workspace-staging"),
-                Arc::clone(&billing_watchdog),
-            ));
+            let spec007_turn = Arc::new(
+                AgentTurnJobHandler::new(
+                    pool.clone(),
+                    config.auth_secret.clone(),
+                    config.space_env.sandbox_provider,
+                    Arc::clone(&sandbox_registry),
+                    Arc::clone(&home_store),
+                    config.asset_root.join("workspace-staging"),
+                    Arc::clone(&billing_watchdog),
+                )
+                .with_model_runtime(Arc::clone(&model_runtime))
+                .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
+                .with_voice_callback_target(
+                    internal_server_url.clone(),
+                    config.control_token.clone(),
+                ),
+            );
             runtime.register_handler(
                 JobQueueName::BotWake,
                 bot_wake_concurrency,
                 Arc::new(BotWakeMultiplexHandler::new(spec005_wake, spec007_turn)),
             );
-            // Register Spec 006 `outcome` queue handler (concurrency 5 matching planner/reviewer pool)
+            // Register Spec 006 `outcome` queue handler wired to production `DaemonOutcomeTurnExecutor`
             runtime.register_handler(
                 JobQueueName::Outcome,
                 5,
-                Arc::new(OutcomeQueueHandler::new(
-                    pool.clone(),
-                    worker_id,
-                    config.asset_root.clone(),
-                    Some(Arc::clone(&wakeup_cb)),
-                )),
+                Arc::new(
+                    OutcomeQueueHandler::new(
+                        pool.clone(),
+                        worker_id,
+                        config.asset_root.clone(),
+                        Some(Arc::clone(&wakeup_cb)),
+                    )
+                    .with_executor(Arc::clone(&daemon_outcome_executor)),
+                ),
             );
             watchdog_task =
                 Some(Arc::clone(&billing_watchdog).spawn(Duration::from_secs(30), cancel.clone()));
@@ -483,10 +566,9 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         info!(%addr, "HTTP/SSE server listening");
 
         let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone())
-            .with_enterprise_policy(Arc::clone(&enterprise_policy));
-        if !pi_bridge.is_enterprise() {
-            let lease_provider: Arc<dyn botseat_messaging::PiBridgeLeaseProvider> =
-                Arc::clone(&pi_bridge) as Arc<dyn botseat_messaging::PiBridgeLeaseProvider>;
+            .with_enterprise_policy(Arc::clone(&enterprise_policy))
+            .with_enterprise_plugin_policy_service(Arc::clone(&enterprise_plugin_policy_svc));
+        if let Some(lease_provider) = pi_bridge_lease_provider {
             state = state.with_pi_bridge_lease_provider(lease_provider);
         }
         if let Some(gateway) = hooks.llm_gateway {

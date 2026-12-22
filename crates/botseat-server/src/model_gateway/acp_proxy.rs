@@ -18,12 +18,12 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
-use botseat_core::enums::{AccountingStatus, SpaceType};
+use botseat_core::enums::{AccountingStatus, JobQueueName, SpaceType};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::inference::{BOTSEAT_NO_AUTH_KEY, classify_model_error};
 use botseat_core::model_governance::{UsageClassificationInput, classify_usage_task_type};
-use botseat_core::models::ModelUsageRecord;
-use botseat_db::{InferenceProviderRepo, ModelSettingsRepo, ModelUsageRepo};
+use botseat_core::models::{EnqueueJob, ModelUsageRecord};
+use botseat_db::{InferenceProviderRepo, JobQueueRepo, ModelSettingsRepo, ModelUsageRepo};
 use botseat_messaging::{ProviderAuthMaterial, sign_dpop_proof};
 use bytes::Bytes;
 use chrono::Utc;
@@ -69,11 +69,20 @@ impl LlmGateway for WorkerLlmGateway {
         headers: HeaderMap,
         body: Bytes,
     ) -> ApiResult<Response> {
+        let header_bot_id = headers
+            .get("x-botseat-bot-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok());
+        let header_run_id = headers
+            .get("x-botseat-run-id")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok());
         let inv_id = headers
             .get("x-botseat-invocation-id")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
+            .or_else(|| header_run_id.map(|rid| format!("acp-{rid}")))
             .unwrap_or_else(|| format!("acp-{}", new_uuid_v7()));
         let member_id = headers
             .get("x-botseat-member-id")
@@ -280,24 +289,43 @@ impl LlmGateway for WorkerLlmGateway {
             }
 
             let extracted = sniffer.finish();
-            let usage_repo = ModelUsageRepo::new(pool_for_usage);
+            let now = Utc::now();
+            let mut ownership_epoch = 1_i32;
+            if let Some(rid) = header_run_id
+                && let Ok(Some(ep)) =
+                    sqlx::query_scalar::<_, i32>("SELECT ownership_epoch FROM runs WHERE id = $1")
+                        .bind(rid)
+                        .fetch_optional(&pool_for_usage)
+                        .await
+            {
+                ownership_epoch = ep;
+            } else if let Some(bid) = header_bot_id
+                && let Ok(Some(ep)) =
+                    sqlx::query_scalar::<_, i32>("SELECT ownership_epoch FROM bots WHERE id = $1")
+                        .bind(bid)
+                        .fetch_optional(&pool_for_usage)
+                        .await
+            {
+                ownership_epoch = ep;
+            }
+            let usage_repo = ModelUsageRepo::new(pool_for_usage.clone());
             if let Err(err) = usage_repo
                 .record_usage_idempotent(&ModelUsageRecord {
                     id: new_uuid_v7(),
                     invocation_id: inv_id_bg.clone(),
                     space_mode,
-                    space_id,
-                    owner_user_id: member_id,
-                    bot_id: None,
-                    ownership_epoch: 1,
-                    run_id: None,
+                    space_id: space_id.clone(),
+                    owner_user_id: member_id.clone(),
+                    bot_id: header_bot_id,
+                    ownership_epoch,
+                    run_id: header_run_id,
                     subagent_id: None,
-                    capability,
+                    capability: capability.clone(),
                     task_kind,
                     runtime_engine: "acp".to_owned(),
                     adapter_id: Some("acp-model-proxy".to_owned()),
-                    provider_id,
-                    model_id,
+                    provider_id: provider_id.clone(),
+                    model_id: model_id.clone(),
                     accounting_status: extracted.status,
                     input_tokens: extracted.input_tokens,
                     output_tokens: extracted.output_tokens,
@@ -306,7 +334,7 @@ impl LlmGateway for WorkerLlmGateway {
                     reasoning_tokens: extracted.reasoning_tokens,
                     cost_micros: None,
                     reported_to_hub_at: None,
-                    created_at: Utc::now(),
+                    created_at: now,
                 })
                 .await
             {
@@ -316,6 +344,38 @@ impl LlmGateway for WorkerLlmGateway {
                     "Failed recording ACP proxy model usage"
                 );
             }
+            let mut usage_job = EnqueueJob::new(
+                JobQueueName::TranscriptProject,
+                serde_json::json!({
+                    "event": "usage.reported",
+                    "payload": {
+                        "invocationId": inv_id_bg,
+                        "spaceMode": space_mode.as_str(),
+                        "spaceId": space_id,
+                        "ownerUserId": member_id,
+                        "botId": header_bot_id,
+                        "runId": header_run_id,
+                        "subagentId": null,
+                        "capability": capability,
+                        "runtimeEngine": "acp",
+                        "adapterId": "acp-model-proxy",
+                        "providerId": provider_id,
+                        "modelId": model_id,
+                        "accountingStatus": extracted.status.as_str(),
+                        "inputTokens": extracted.input_tokens,
+                        "outputTokens": extracted.output_tokens,
+                        "cacheReadTokens": extracted.cache_read_tokens,
+                        "cacheWriteTokens": extracted.cache_write_tokens,
+                        "reasoningTokens": extracted.reasoning_tokens,
+                        "costMicros": null,
+                        "createdAt": now,
+                    }
+                }),
+            );
+            usage_job.dedupe_key = Some(format!("usage:{inv_id_bg}"));
+            let _ = JobQueueRepo::new(pool_for_usage)
+                .enqueue_deduped(&usage_job)
+                .await;
         });
 
         let mut builder = Response::builder().status(status);

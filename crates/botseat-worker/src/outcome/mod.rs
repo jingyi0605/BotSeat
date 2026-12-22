@@ -1,5 +1,6 @@
 //! Spec 006 `outcome` queue handler and periodic scheduler registered into `WorkerRuntime`.
 
+pub mod daemon_executor;
 pub mod dispatcher;
 pub mod scheduler;
 
@@ -19,6 +20,7 @@ use crate::outcome::dispatcher::{
 };
 use crate::runtime::{JobHandler, WakeupCallback};
 
+pub use daemon_executor::DaemonOutcomeTurnExecutor;
 pub use dispatcher::{
     DispatchPassReport, MAX_CONCURRENT_WORK_ITEMS_PER_BOT, OutcomeTurnContext, OutcomeTurnExecutor,
     TurnExecutionOutcome, WorkItemExecutionContext, WorkItemExecutionOutcome,

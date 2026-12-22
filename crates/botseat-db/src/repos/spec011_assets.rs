@@ -79,7 +79,7 @@ impl Spec011AssetsRepo {
                     asset_key, asset_version, policy_version, policy_status, content_sha256,
                     local_rel_path, metadata, created_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now(), now())
                 RETURNING id, asset_kind, enterprise_id, owner_user_id, bot_id, entity_type, entity_id,
                           asset_key, asset_version, policy_version, policy_status, content_sha256,
                           local_rel_path, metadata, created_at, updated_at
@@ -99,8 +99,6 @@ impl Spec011AssetsRepo {
             .bind(&asset.content_sha256)
             .bind(&asset.local_rel_path)
             .bind(&asset.metadata)
-            .bind(asset.created_at)
-            .bind(asset.updated_at)
             .fetch_one(&self.pool)
             .await?
         };
@@ -148,7 +146,7 @@ impl Spec011AssetsRepo {
             WHERE enterprise_id = $1
               AND entity_type = $2
               AND entity_id = $3
-            ORDER BY updated_at DESC
+            ORDER BY (asset_kind = 'template_provenance') DESC, updated_at DESC
             LIMIT 1
             "#,
         )

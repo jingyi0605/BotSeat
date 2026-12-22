@@ -109,8 +109,16 @@ pub fn build_scrubbed_acp_env(
     env.insert("TMPDIR".into(), tmpdir.display().to_string());
 
     let space_mode = req.space_type.unwrap_or(SpaceType::Personal);
+    let canonical_invocation_id = req
+        .invocation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("acp-{}", req.run_id));
     env.insert("BOTSEAT_ACP_RUN_ID".into(), req.run_id.clone());
     env.insert("BOTSEAT_ACP_BOT_ID".into(), req.bot_id.clone());
+    env.insert("BOTSEAT_ACP_INVOCATION_ID".into(), canonical_invocation_id);
     if let Some(cid) = &req.computer_id {
         env.insert("BOTSEAT_ACP_COMPUTER_ID".into(), cid.clone());
     }
@@ -337,13 +345,21 @@ impl AcpRuntimeAdapter {
             active_pids.lock().await.remove(&req.run_id);
             let _ = std::fs::remove_dir_all(&isolated_dir);
 
-            // Honest accounting: if adapter emitted no usage report, emit `unknown` (NEVER fake 0).
+            // Honest accounting: if adapter emitted no usage report, emit `unknown` (NEVER fake 0)
+            // using the canonical per-turn `invocationId` so proxy + projector remain idempotent (`P1-4`).
             if !saw_usage {
+                let fallback_invocation_id = req
+                    .invocation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("acp-{}", req.run_id));
                 let _ = tx
                     .send(ComputerTurnEvent {
                         event_type: "usage.reported".to_owned(),
                         payload: json!({
-                            "invocationId": format!("acp-{}", uuid::Uuid::now_v7()),
+                            "invocationId": fallback_invocation_id,
                             "runId": req.run_id,
                             "botId": req.bot_id,
                             "ownershipEpoch": req.ownership_epoch.max(1),

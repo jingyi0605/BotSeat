@@ -1,0 +1,939 @@
+//! Production worker-side `ModelTurnProvider` bridging `NativeAgentLoop` to Spec 008
+//! `RoutedLlmGateway` (`PureRustGateway` + personal-only `PiBridgeGateway` / `PiModelBridgeSupervisor`),
+//! PostgreSQL 17 `inference_providers` + `AccountPool` failover, Enterprise Hub Fail-Closed
+//! authorization (`POST /api/v1/models/authorize-invocation`), group voice incremental speech
+//! streaming (`group-speech-chunk`), and idempotent `UsageReportedEvent` projection.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use botseat_core::CoreError;
+use botseat_core::enums::{AccountingStatus, JobQueueName, SpaceType};
+use botseat_core::execution_env::SendToUserSpeechChunker;
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::inference::{
+    BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory, ReasoningLevel,
+};
+use botseat_core::models::{EnqueueJob, InferenceProvider};
+use botseat_db::{InferenceProviderRepo, JobQueueRepo, ModelSettingsRepo};
+use botseat_messaging::{
+    AccountPool, AccountSlot, ChatMessage, EnterpriseHubLease, InferenceRequest,
+    InferenceStreamEvent, MessageToolCall, ModelStreamGateway, PiBridgeGateway,
+    PiBridgeLeaseProvider, ProviderAuthMaterial, PureRustGateway, ResolvedCredential,
+    RoutedLlmGateway, ToolDefinition, UsageMetrics, resolve_credential_ref,
+};
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::agent_loop::{
+    AgentTurnMessage, ModelToolCall, ModelTurnInput, ModelTurnOutput, ModelTurnProvider,
+    ToolDescriptor,
+};
+use crate::usage_projection::{UsageProjectionService, UsageReportedEvent};
+
+/// Configuration for building a shared `RoutedModelRuntime` inside `botseat-daemon` / `botseat-worker`.
+#[derive(Clone)]
+pub struct RoutedModelRuntimeConfig {
+    pub is_enterprise: bool,
+    pub space_id: String,
+    pub enterprise_id: Option<String>,
+    pub hub_url: Option<String>,
+    pub hub_instance_token: Option<String>,
+    pub auth_secret: Vec<u8>,
+    pub pi_bridge_socket_path: Option<PathBuf>,
+    pub pi_bridge_lease_provider: Option<Arc<dyn PiBridgeLeaseProvider>>,
+}
+
+/// Shared production LLM runtime owned by `botseat-daemon` and reused by `DaemonBotRunExecutor`,
+/// `DaemonOutcomeTurnExecutor`, and `AgentTurnJobHandler`.
+#[derive(Clone)]
+pub struct RoutedModelRuntime {
+    pool: PgPool,
+    auth_secret: Vec<u8>,
+    is_enterprise: bool,
+    space_id: String,
+    enterprise_id: Option<String>,
+    hub_url: Option<String>,
+    hub_instance_token: Option<String>,
+    routed_gateway: Arc<RoutedLlmGateway>,
+    http: reqwest::Client,
+    usage_projection: UsageProjectionService,
+}
+
+impl RoutedModelRuntime {
+    pub fn new(pool: PgPool, cfg: RoutedModelRuntimeConfig) -> Self {
+        let pure_rust = Arc::new(PureRustGateway::new());
+        let pi_bridge = if cfg.is_enterprise {
+            None
+        } else {
+            cfg.pi_bridge_socket_path.map(|sock| {
+                let mut gw = PiBridgeGateway::new(sock, false);
+                if let Some(provider) = cfg.pi_bridge_lease_provider {
+                    gw = gw.with_lease_provider(provider);
+                }
+                Arc::new(gw)
+            })
+        };
+        let routed_gateway = Arc::new(RoutedLlmGateway::for_space(
+            cfg.is_enterprise,
+            pure_rust,
+            pi_bridge,
+        ));
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let usage_projection = UsageProjectionService::new(pool.clone());
+        Self {
+            pool,
+            auth_secret: cfg.auth_secret,
+            is_enterprise: cfg.is_enterprise,
+            space_id: cfg.space_id,
+            enterprise_id: cfg.enterprise_id,
+            hub_url: cfg.hub_url,
+            hub_instance_token: cfg.hub_instance_token,
+            routed_gateway,
+            http,
+            usage_projection,
+        }
+    }
+
+    pub fn is_enterprise(&self) -> bool {
+        self.is_enterprise
+    }
+
+    pub fn space_type(&self) -> SpaceType {
+        if self.is_enterprise {
+            SpaceType::Enterprise
+        } else {
+            SpaceType::Personal
+        }
+    }
+
+    pub fn space_id(&self) -> &str {
+        &self.space_id
+    }
+
+    pub fn enterprise_id(&self) -> Option<&str> {
+        self.enterprise_id.as_deref()
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub fn auth_secret(&self) -> &[u8] {
+        &self.auth_secret
+    }
+
+    pub fn usage_projection(&self) -> &UsageProjectionService {
+        &self.usage_projection
+    }
+
+    /// Create a per-turn `ModelTurnProvider` bound to exact attribution, usage accounting, and
+    /// optional real-time group voice streaming context.
+    pub fn provider_for_turn(
+        self: &Arc<Self>,
+        ctx: TurnModelContext,
+    ) -> Arc<dyn ModelTurnProvider> {
+        Arc::new(RoutedModelTurnProvider {
+            runtime: Arc::clone(self),
+            ctx,
+            step_counter: AtomicUsize::new(0),
+        })
+    }
+
+    async fn authorize_enterprise_invocation(
+        &self,
+        capability_slot: &str,
+        member_id: &str,
+        invocation_id: &str,
+    ) -> Result<EnterpriseHubLease, CoreError> {
+        let Some(hub_url) = self.hub_url.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err(CoreError::unavailable(
+                "policy_unconfirmed",
+                "Enterprise Hub URL is not configured",
+            ));
+        };
+        let enterprise_id = self
+            .enterprise_id
+            .clone()
+            .unwrap_or_else(|| self.space_id.clone());
+
+        let url = format!(
+            "{}/api/v1/models/authorize-invocation",
+            hub_url.trim_end_matches('/')
+        );
+        let mut req = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(10))
+            .json(&json!({
+                "capabilitySlot": capability_slot,
+                "enterpriseId": enterprise_id,
+                "memberId": member_id,
+                "invocationId": invocation_id,
+            }));
+        if let Some(tok) = self.hub_instance_token.as_deref() {
+            req = req.bearer_auth(tok);
+        }
+
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "hub_unreachable",
+                format!("Enterprise Hub authorization unreachable: {e}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let code = match status.as_u16() {
+                402 => "budget_exhausted",
+                403 => "capability_disabled",
+                412 => "policy_unconfirmed",
+                _ => "hub_unreachable",
+            };
+            return Err(CoreError::unavailable(
+                code,
+                format!(
+                    "Enterprise Hub authorization failed with HTTP {}",
+                    status.as_u16()
+                ),
+            ));
+        }
+
+        let val: Value = resp.json().await.map_err(|_| {
+            CoreError::unavailable(
+                "policy_unconfirmed",
+                "Invalid JSON response from Enterprise Hub authorization",
+            )
+        })?;
+        let gateway_url = val
+            .get("gatewayUrl")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}/api/v1/models/gateway", hub_url.trim_end_matches('/')));
+        let execution_lease = val
+            .get("executionLease")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::unavailable(
+                    "policy_unconfirmed",
+                    "Enterprise Hub authorization missing executionLease",
+                )
+            })?
+            .to_owned();
+        let invocation_token = val
+            .get("invocationToken")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        Ok(EnterpriseHubLease {
+            gateway_url,
+            execution_lease,
+            invocation_token,
+            invocation_id: invocation_id.to_owned(),
+            capability_slot: capability_slot.to_owned(),
+            enterprise_id,
+            member_id: member_id.to_owned(),
+        })
+    }
+
+    async fn emit_usage_reported(&self, ev: UsageReportedEvent) {
+        // 1. Project idempotently immediately so post-turn queries observe exact usage with zero lag.
+        if let Err(err) = self.usage_projection.project_usage_event(&ev).await {
+            warn!(
+                invocation_id = %ev.invocation_id,
+                error = %err,
+                "Immediate usage.reported projection failed; enqueuing durable retry"
+            );
+        }
+        // 2. Also enqueue idempotent `usage.reported` job onto `transcript_project` for worker audit/retry.
+        let mut job = EnqueueJob::new(
+            JobQueueName::TranscriptProject,
+            json!({
+                "event": "usage.reported",
+                "payload": ev,
+            }),
+        );
+        job.dedupe_key = Some(format!("usage:{}", ev.invocation_id));
+        if let Err(err) = JobQueueRepo::new(self.pool.clone())
+            .enqueue_deduped(&job)
+            .await
+        {
+            warn!(
+                invocation_id = %ev.invocation_id,
+                error = %err,
+                "Failed enqueueing usage.reported onto transcript_project queue"
+            );
+        }
+    }
+}
+
+/// Optional real-time group voice speech streaming target attached to a model turn (`Spec 009`).
+#[derive(Debug, Clone)]
+pub struct VoiceSpeechStreamContext {
+    pub session_id: Uuid,
+    pub turn_id: String,
+    pub run_id: Uuid,
+    pub bot_id: Uuid,
+    pub call_id: String,
+    pub callback_url: String,
+    pub callback_token: Option<String>,
+    /// Counts non-empty spoken characters already streamed via `group-speech-chunk` during this
+    /// turn so `ChannelSendToUserHandler` shares the same `call_id` and avoids double-speaking.
+    pub streamed_chars: Arc<AtomicUsize>,
+}
+
+impl VoiceSpeechStreamContext {
+    pub fn new(
+        session_id: Uuid,
+        turn_id: String,
+        run_id: Uuid,
+        bot_id: Uuid,
+        call_id: String,
+        callback_url: String,
+        callback_token: Option<String>,
+    ) -> Self {
+        Self {
+            session_id,
+            turn_id,
+            run_id,
+            bot_id,
+            call_id,
+            callback_url,
+            callback_token,
+            streamed_chars: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn has_streamed_speech(&self) -> bool {
+        self.streamed_chars.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// Prefix-guard filter for incremental group voice streaming that withholds leading tokens while
+/// they could still form the silent `(pass)` sentinel, guaranteeing `(pass)` is NEVER spoken.
+#[derive(Debug, Default)]
+struct SilentPassStreamFilter {
+    pending: String,
+    released: bool,
+}
+
+impl SilentPassStreamFilter {
+    fn push(&mut self, delta: &str) -> Option<String> {
+        if self.released {
+            return if delta.is_empty() {
+                None
+            } else {
+                Some(delta.to_owned())
+            };
+        }
+        self.pending.push_str(delta);
+        let trimmed = self.pending.trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Still a prefix of "(pass)" (or exact "(pass)" with trailing whitespace) — wait for more or EOF.
+        if "(pass)".starts_with(trimmed) || trimmed.trim_end() == "(pass)" {
+            return None;
+        }
+        self.released = true;
+        Some(std::mem::take(&mut self.pending))
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.released {
+            return None;
+        }
+        let buf = std::mem::take(&mut self.pending);
+        if is_silent_pass_text(&buf) {
+            None
+        } else {
+            Some(buf)
+        }
+    }
+}
+
+fn is_silent_pass_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed == "(pass)"
+}
+
+/// Per-turn attribution & routing context for `RoutedModelTurnProvider`.
+#[derive(Debug, Clone)]
+pub struct TurnModelContext {
+    pub owner_user_id: String,
+    pub bot_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub subagent_id: Option<Uuid>,
+    pub capability: String,
+    pub run_origin: Option<String>,
+    pub has_routine_origin: bool,
+    pub model_override: Option<String>,
+    pub voice_stream: Option<VoiceSpeechStreamContext>,
+}
+
+struct RoutedModelTurnProvider {
+    runtime: Arc<RoutedModelRuntime>,
+    ctx: TurnModelContext,
+    step_counter: AtomicUsize,
+}
+
+#[async_trait]
+impl ModelTurnProvider for RoutedModelTurnProvider {
+    async fn next_turn(&self, input: &ModelTurnInput) -> Result<ModelTurnOutput, CoreError> {
+        let step = self.step_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let invocation_id = match self.ctx.run_id {
+            Some(rid) => format!("turn-{rid}-s{step}-{}", new_uuid_v7().simple()),
+            None => format!("inv-{}", new_uuid_v7()),
+        };
+
+        let messages = convert_turn_messages(&input.messages);
+        let tools = convert_tool_descriptors(&input.available_tools);
+
+        let (mut stream, resolved_provider_id, resolved_model_id) = if self.runtime.is_enterprise {
+            let lease = self
+                .runtime
+                .authorize_enterprise_invocation(
+                    &self.ctx.capability,
+                    &self.ctx.owner_user_id,
+                    &invocation_id,
+                )
+                .await?;
+            let mut extra_headers = BTreeMap::new();
+            extra_headers.insert(
+                "x-hub-execution-lease".to_owned(),
+                lease.execution_lease.clone(),
+            );
+            extra_headers.insert(
+                "x-botseat-capability-slot".to_owned(),
+                lease.capability_slot.clone(),
+            );
+            extra_headers.insert(
+                "x-botseat-invocation-id".to_owned(),
+                lease.invocation_id.clone(),
+            );
+            extra_headers.insert(
+                "x-botseat-enterprise-id".to_owned(),
+                lease.enterprise_id.clone(),
+            );
+            extra_headers.insert("x-botseat-member-id".to_owned(), lease.member_id.clone());
+
+            let req = InferenceRequest {
+                invocation_id: invocation_id.clone(),
+                provider_id: "hub-managed".to_owned(),
+                api_format: InferenceApiFormat::OpenaiCompletions,
+                base_url: format!("{}/v1", lease.gateway_url.trim_end_matches('/')),
+                model_id: self
+                    .ctx
+                    .model_override
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "hub-managed".to_owned()),
+                reasoning: None,
+                max_tokens: Some(input.max_output_tokens),
+                messages,
+                tools,
+                auth: ProviderAuthMaterial {
+                    oauth_access_token: lease.invocation_token.clone(),
+                    ..ProviderAuthMaterial::default()
+                },
+                extra_headers,
+                fallback_record: None,
+            };
+            let s = self
+                .runtime
+                .routed_gateway
+                .stream_turn(req)
+                .await
+                .map_err(|e| CoreError::unavailable(e.classification.contract_code, e.message))?;
+            (s, "hub-managed".to_owned(), String::new())
+        } else {
+            self.open_personal_stream(&invocation_id, messages, tools, input.max_output_tokens)
+                .await?
+        };
+
+        let mut assistant_text = String::new();
+        let mut tool_calls_order: Vec<String> = Vec::new();
+        let mut tool_calls_map: HashMap<String, (Option<String>, String)> = HashMap::new();
+        let mut usage_metrics: Option<UsageMetrics> = None;
+
+        let mut speech_chunker = self.ctx.voice_stream.as_ref().map(|_| {
+            (
+                SilentPassStreamFilter::default(),
+                SendToUserSpeechChunker::default(),
+            )
+        });
+
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(InferenceStreamEvent::TextDelta { delta }) => {
+                    assistant_text.push_str(&delta);
+                    if let (Some(vctx), Some((pass_filter, chunker))) =
+                        (self.ctx.voice_stream.as_ref(), speech_chunker.as_mut())
+                        && let Some(safe_delta) = pass_filter.push(&delta)
+                    {
+                        for chunk in chunker.push_delta(&safe_delta) {
+                            post_group_speech_chunk(&self.runtime.http, vctx, &chunk).await;
+                        }
+                    }
+                }
+                Ok(InferenceStreamEvent::ThinkingDelta { .. }) => {}
+                Ok(InferenceStreamEvent::ToolCallDelta {
+                    id,
+                    name,
+                    arguments_delta,
+                }) => {
+                    let key = if id.is_empty() {
+                        tool_calls_order
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| format!("call_{}", tool_calls_order.len()))
+                    } else {
+                        id
+                    };
+                    if !tool_calls_map.contains_key(&key) {
+                        tool_calls_order.push(key.clone());
+                        tool_calls_map.insert(key.clone(), (None, String::new()));
+                    }
+                    if let Some(entry) = tool_calls_map.get_mut(&key) {
+                        if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+                            entry.0 = Some(n);
+                        }
+                        entry.1.push_str(&arguments_delta);
+                    }
+                }
+                Ok(InferenceStreamEvent::Done { usage, .. }) => {
+                    usage_metrics = usage;
+                }
+                Err(err) => {
+                    // Honest partial/unknown usage accounting even when an upstream stream fails mid-turn (`P2-2`).
+                    self.emit_turn_usage(
+                        invocation_id,
+                        resolved_provider_id,
+                        resolved_model_id,
+                        usage_metrics.as_ref(),
+                    )
+                    .await;
+                    return Err(CoreError::unavailable(
+                        err.classification.contract_code,
+                        err.message,
+                    ));
+                }
+            }
+        }
+
+        // Flush any remaining non-(pass) spoken text for group voice streaming
+        if let (Some(vctx), Some((pass_filter, chunker))) =
+            (self.ctx.voice_stream.as_ref(), speech_chunker.as_mut())
+        {
+            if let Some(tail) = pass_filter.finish() {
+                for chunk in chunker.push_delta(&tail) {
+                    post_group_speech_chunk(&self.runtime.http, vctx, &chunk).await;
+                }
+            }
+            if let Some(rem) = chunker.flush() {
+                post_group_speech_chunk(&self.runtime.http, vctx, &rem).await;
+            }
+        }
+
+        let mut parsed_calls = Vec::with_capacity(tool_calls_order.len());
+        for id in tool_calls_order {
+            if let Some((name_opt, raw_args)) = tool_calls_map.remove(&id)
+                && let Some(tool_name) = name_opt
+            {
+                let args_val = if raw_args.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(&raw_args)
+                        .unwrap_or_else(|_| json!({ "raw": raw_args }))
+                };
+                parsed_calls.push(ModelToolCall {
+                    call_id: id,
+                    tool_name,
+                    arguments: args_val,
+                });
+            }
+        }
+
+        let (in_tok, out_tok) = self
+            .emit_turn_usage(
+                invocation_id,
+                resolved_provider_id,
+                resolved_model_id,
+                usage_metrics.as_ref(),
+            )
+            .await;
+
+        let estimated = in_tok.unwrap_or(0).saturating_add(out_tok.unwrap_or(0));
+        let estimated_u32 = u32::try_from(estimated.max(0)).unwrap_or(u32::MAX);
+
+        Ok(ModelTurnOutput {
+            assistant_text: if assistant_text.is_empty() {
+                None
+            } else {
+                Some(assistant_text)
+            },
+            tool_calls: parsed_calls,
+            waiting_for_user_input: false,
+            estimated_tokens_used: estimated_u32,
+        })
+    }
+}
+
+impl RoutedModelTurnProvider {
+    async fn emit_turn_usage(
+        &self,
+        invocation_id: String,
+        provider_id: String,
+        model_id: String,
+        usage_metrics: Option<&UsageMetrics>,
+    ) -> (Option<i64>, Option<i64>) {
+        let accounting_status = if usage_metrics.is_some_and(UsageMetrics::is_known) {
+            AccountingStatus::Known
+        } else {
+            AccountingStatus::Unknown
+        };
+        let (in_tok, out_tok, cache_read, cache_write, reasoning_tok) = match usage_metrics {
+            Some(u) if u.is_known() => (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens,
+                u.reasoning_tokens,
+            ),
+            _ => (None, None, None, None, None),
+        };
+
+        self.runtime
+            .emit_usage_reported(UsageReportedEvent {
+                invocation_id,
+                space_mode: self.runtime.space_type(),
+                space_id: self.runtime.space_id.clone(),
+                owner_user_id: self.ctx.owner_user_id.clone(),
+                bot_id: self.ctx.bot_id,
+                run_id: self.ctx.run_id,
+                subagent_id: self.ctx.subagent_id,
+                capability: self.ctx.capability.clone(),
+                run_origin: self.ctx.run_origin.clone(),
+                has_routine_origin: self.ctx.has_routine_origin,
+                used_cloud_computer_tool: false,
+                runtime_engine: "native".to_owned(),
+                adapter_id: Some("native-agent-loop".to_owned()),
+                provider_id,
+                model_id,
+                accounting_status,
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                reasoning_tokens: reasoning_tok,
+                cost_micros: None,
+                created_at: Some(Utc::now()),
+            })
+            .await;
+
+        (in_tok, out_tok)
+    }
+    async fn open_personal_stream(
+        &self,
+        invocation_id: &str,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        max_output_tokens: u32,
+    ) -> Result<(botseat_messaging::InferenceEventStream, String, String), CoreError> {
+        let settings_repo = ModelSettingsRepo::new(self.runtime.pool.clone());
+        let provider_repo = InferenceProviderRepo::new(self.runtime.pool.clone());
+
+        let selection = settings_repo
+            .get_inference_selection()
+            .await
+            .map_err(|e| e.to_core_error())?
+            .ok_or_else(|| {
+                CoreError::unavailable(
+                    "inference_not_configured",
+                    "No active personal inference provider/model configured",
+                )
+            })?;
+
+        let provider = provider_repo
+            .get(&selection.provider_id)
+            .await
+            .map_err(|e| e.to_core_error())?
+            .ok_or_else(|| {
+                CoreError::unavailable(
+                    "provider_not_connected",
+                    format!("Inference provider '{}' not found", selection.provider_id),
+                )
+            })?;
+
+        let api_format = InferenceApiFormat::parse(&provider.api_format)?;
+        let model_id = self
+            .ctx
+            .model_override
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| selection.model_id.clone());
+        let reasoning = ReasoningLevel::parse(&selection.reasoning).ok();
+
+        let (mut account_pool, base_auth) =
+            load_provider_account_pool(&self.runtime.auth_secret, &provider)?;
+        let mut tried = HashSet::new();
+        let mut last_err: Option<CoreError> = None;
+
+        while let Some(slot) = account_pool.select_slot(
+            &provider.id,
+            Some(&self.ctx.capability),
+            false,
+            &tried,
+            Utc::now(),
+        ) {
+            tried.insert(slot.profile_id.clone());
+            let auth = match resolve_slot_auth_material(&base_auth, &slot) {
+                Ok(a) => a,
+                Err(e) => {
+                    last_err = Some(CoreError::unavailable("auth_resolution_failed", e));
+                    continue;
+                }
+            };
+
+            let req = InferenceRequest {
+                invocation_id: invocation_id.to_owned(),
+                provider_id: provider.id.clone(),
+                api_format,
+                base_url: provider.base_url.clone(),
+                model_id: model_id.clone(),
+                reasoning,
+                max_tokens: Some(max_output_tokens),
+                messages: messages.clone(),
+                tools: tools.clone(),
+                auth,
+                extra_headers: BTreeMap::new(),
+                fallback_record: None,
+            };
+
+            match self.runtime.routed_gateway.stream_turn(req).await {
+                Ok(stream) => return Ok((stream, provider.id, model_id)),
+                Err(err) => {
+                    if matches!(
+                        err.classification.category,
+                        ModelErrorCategory::RateLimited
+                            | ModelErrorCategory::AccountQuotaExhausted
+                            | ModelErrorCategory::AuthInvalid
+                    ) {
+                        account_pool.record_failure(
+                            &provider.id,
+                            &slot.profile_id,
+                            err.classification.category,
+                            err.classification.retry_after_secs,
+                            &err.message,
+                            Utc::now(),
+                        );
+                        if let Ok(slots_val) = serde_json::to_value(account_pool.slots()) {
+                            let _ = provider_repo
+                                .save_account_slots_json(
+                                    &provider.id,
+                                    &self.runtime.auth_secret,
+                                    slots_val,
+                                )
+                                .await;
+                        }
+                        last_err = Some(CoreError::unavailable(
+                            err.classification.contract_code,
+                            err.message,
+                        ));
+                        continue;
+                    }
+                    return Err(CoreError::unavailable(
+                        err.classification.contract_code,
+                        err.message,
+                    ));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            CoreError::unavailable(
+                "no_healthy_account_slot",
+                format!(
+                    "No healthy account slot available for provider '{}'",
+                    provider.id
+                ),
+            )
+        }))
+    }
+}
+
+pub(crate) async fn post_group_speech_chunk(
+    http: &reqwest::Client,
+    vctx: &VoiceSpeechStreamContext,
+    chunk: &str,
+) {
+    let clean = chunk.trim();
+    if is_silent_pass_text(clean) {
+        return;
+    }
+    vctx.streamed_chars.fetch_add(clean.len(), Ordering::SeqCst);
+    let url = format!(
+        "{}/api/internal/voice/group-speech-chunk",
+        vctx.callback_url.trim_end_matches('/')
+    );
+    let mut req = http
+        .post(&url)
+        .timeout(Duration::from_secs(5))
+        .json(&json!({
+            "sessionId": vctx.session_id,
+            "turnId": vctx.turn_id,
+            "runId": vctx.run_id.to_string(),
+            "callId": vctx.call_id,
+            "speakerBotId": vctx.bot_id,
+            "chunk": clean,
+        }));
+    if let Some(tok) = vctx.callback_token.as_deref() {
+        req = req.bearer_auth(tok);
+    }
+    if let Err(err) = req.send().await {
+        warn!(
+            session_id = %vctx.session_id,
+            error = %err,
+            "Failed posting group-speech-chunk callback"
+        );
+    }
+}
+
+fn convert_turn_messages(messages: &[AgentTurnMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|m| ChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            thinking: None,
+            thinking_signature: None,
+            source_provider: None,
+            tool_call_id: m.tool_call_id.clone(),
+            tool_name: m.tool_name.clone(),
+            tool_calls: m
+                .tool_calls
+                .iter()
+                .map(|tc| MessageToolCall {
+                    id: tc.call_id.clone(),
+                    name: tc.tool_name.clone(),
+                    arguments: tc.arguments.to_string(),
+                })
+                .collect(),
+            images: Vec::new(),
+        })
+        .collect()
+}
+
+fn convert_tool_descriptors(tools: &[ToolDescriptor]) -> Vec<ToolDefinition> {
+    tools
+        .iter()
+        .map(|t| ToolDefinition {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+            }),
+        })
+        .collect()
+}
+
+fn extract_provider_auth(
+    auth_secret: &[u8],
+    provider: &InferenceProvider,
+) -> Result<ProviderAuthMaterial, CoreError> {
+    let creds = InferenceProviderRepo::decrypt_credentials_json(auth_secret, provider)
+        .map_err(|e| e.to_core_error())?;
+    let mut mat = ProviderAuthMaterial::default();
+    if let Some(val) = creds {
+        mat.api_key = val.get("apiKey").and_then(Value::as_str).map(str::to_owned);
+        mat.oauth_access_token = val
+            .get("access")
+            .or_else(|| val.get("accessToken"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        mat.chatgpt_account_id = val
+            .get("chatgptAccountId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(dpop_val) = val.get("dpopKey") {
+            mat.dpop_key = serde_json::from_value(dpop_val.clone()).ok();
+        }
+        mat.dpop_nonce = val
+            .get("dpopNonce")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    } else if provider.auth_kind == "none" {
+        mat.api_key = Some(BOTSEAT_NO_AUTH_KEY.to_owned());
+    }
+    Ok(mat)
+}
+
+fn load_provider_account_pool(
+    auth_secret: &[u8],
+    provider: &InferenceProvider,
+) -> Result<(AccountPool, ProviderAuthMaterial), CoreError> {
+    let base_auth = extract_provider_auth(auth_secret, provider)?;
+    if let Some(slots_val) =
+        InferenceProviderRepo::decrypt_account_slots_json(auth_secret, provider)
+            .map_err(|e| e.to_core_error())?
+        && let Ok(mut slots) = serde_json::from_value::<Vec<AccountSlot>>(slots_val)
+        && !slots.is_empty()
+    {
+        for s in &mut slots {
+            if s.provider_id.is_empty() {
+                s.provider_id = provider.id.clone();
+            }
+        }
+        return Ok((AccountPool::new(slots), base_auth));
+    }
+
+    let default_ref = if base_auth.oauth_access_token.is_some() || base_auth.api_key.is_some() {
+        "default".to_owned()
+    } else {
+        format!("api_key:{BOTSEAT_NO_AUTH_KEY}")
+    };
+    Ok((
+        AccountPool::from_legacy_single(provider.id.clone(), default_ref),
+        base_auth,
+    ))
+}
+
+fn resolve_slot_auth_material(
+    base_auth: &ProviderAuthMaterial,
+    slot: &AccountSlot,
+) -> Result<ProviderAuthMaterial, String> {
+    if slot.credential_ref.trim().is_empty() || slot.credential_ref.trim() == "default" {
+        return Ok(base_auth.clone());
+    }
+    let default_secret = base_auth
+        .oauth_access_token
+        .as_deref()
+        .or(base_auth.api_key.as_deref());
+    let auth_store = HashMap::new();
+    let resolved = resolve_credential_ref(&slot.credential_ref, default_secret, &auth_store)?;
+    let mut out = base_auth.clone();
+    match resolved {
+        ResolvedCredential::ApiKey(k) => {
+            out.api_key = Some(k);
+            out.oauth_access_token = None;
+        }
+        ResolvedCredential::OAuthToken(tok) => {
+            out.oauth_access_token = Some(tok);
+        }
+    }
+    Ok(out)
+}

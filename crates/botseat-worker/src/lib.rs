@@ -6,6 +6,7 @@ pub mod acp_projection;
 pub mod agent_loop;
 pub mod dispatch_router;
 pub mod enterprise;
+pub mod model_provider;
 pub mod outcome;
 pub mod plugins;
 pub mod push;
@@ -18,9 +19,9 @@ pub mod voice;
 
 pub use acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
 pub use agent_loop::{
-    AgentTurnConfig, AgentTurnMessage, AgentTurnOutcome, DynamicToolCatalog, ModelToolCall,
-    ModelTurnInput, ModelTurnOutput, ModelTurnProvider, NativeAgentLoop, ToolDescriptor,
-    WebSearchProvider,
+    AgentTurnConfig, AgentTurnMessage, AgentTurnOutcome, CustomToolHandler, DynamicToolCatalog,
+    ModelToolCall, ModelTurnInput, ModelTurnOutput, ModelTurnProvider, NativeAgentLoop,
+    ToolDescriptor, WebSearchProvider,
 };
 pub use botseat_core;
 pub use botseat_db;
@@ -29,14 +30,19 @@ pub use enterprise::{
     DIRECTIVE_POLL_DEGRADE_THRESHOLD, EnterpriseSyncConfig,
     apply_runtime_policy_updates_from_value, enforce_startup_ownership_reconciliation_fail_closed,
     flush_enterprise_collab_outbox, poll_enterprise_policy_directives,
+    poll_enterprise_policy_directives_with_plugin_policy,
     reconcile_enterprise_ownership_on_startup, retry_retired_agent_cleanups,
     sync_builtin_plugin_catalog_best_effort,
 };
+pub use model_provider::{
+    RoutedModelRuntime, RoutedModelRuntimeConfig, TurnModelContext, VoiceSpeechStreamContext,
+};
 pub use outcome::{
-    DispatchPassReport, MAX_CONCURRENT_WORK_ITEMS_PER_BOT, OutcomePeriodicReport,
-    OutcomeQueueHandler, OutcomeTurnContext, OutcomeTurnExecutor, TurnExecutionOutcome,
-    WorkItemExecutionContext, WorkItemExecutionOutcome, WorkItemOutputPayload,
-    resolve_safe_worker_output_path, run_outcome_periodic_tick, spawn_outcome_scheduler,
+    DaemonOutcomeTurnExecutor, DispatchPassReport, MAX_CONCURRENT_WORK_ITEMS_PER_BOT,
+    OutcomePeriodicReport, OutcomeQueueHandler, OutcomeTurnContext, OutcomeTurnExecutor,
+    TurnExecutionOutcome, WorkItemExecutionContext, WorkItemExecutionOutcome,
+    WorkItemOutputPayload, resolve_safe_worker_output_path, run_outcome_periodic_tick,
+    spawn_outcome_scheduler,
 };
 pub use plugins::{
     DbPluginToolBridge, LiveConnectorOutboundTransport, PluginToolBridge,
@@ -58,6 +64,7 @@ pub use sandbox::{
     SandboxExecutionDriver, SandboxInstanceHandle, WuyingConfig, WuyingDriver,
     build_driver_from_computer, evaluate_billing_guardrails,
 };
+pub use spec005::DaemonBotRunExecutor;
 pub use turn_worker::{
     AgentTurnJobHandler, BotWakeMultiplexHandler, SandboxBillingWatchdog, WatchdogSweepReport,
 };

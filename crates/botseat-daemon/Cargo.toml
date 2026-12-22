@@ -45,6 +45,10 @@ path = "../../tests/blackbox/spec011_enterprise_e2e.rs"
 name = "spec010_plugins_security_and_mcp"
 path = "../../tests/blackbox/spec010_plugins_security_and_mcp.rs"
 
+[[test]]
+name = "cross_spec_i1_backbone_e2e"
+path = "../../tests/blackbox/cross_spec_i1_backbone_e2e.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }

@@ -367,6 +367,17 @@ pub async fn poll_enterprise_policy_directives(
     cfg: &EnterpriseSyncConfig,
     runtime_policy: Option<&EnterpriseRuntimePolicy>,
 ) -> Result<usize, DbError> {
+    poll_enterprise_policy_directives_with_plugin_policy(pool, cfg, runtime_policy, None).await
+}
+
+/// Periodic fallback poll of Hub template/plugin/space policy directives that also invalidates
+/// a shared `EnterprisePluginPolicyService` cache immediately upon plugin revocation directives.
+pub async fn poll_enterprise_policy_directives_with_plugin_policy(
+    pool: &PgPool,
+    cfg: &EnterpriseSyncConfig,
+    runtime_policy: Option<&EnterpriseRuntimePolicy>,
+    plugin_policy: Option<&EnterprisePluginPolicyService>,
+) -> Result<usize, DbError> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -481,12 +492,16 @@ pub async fn poll_enterprise_policy_directives(
                 | "member_revoked"
                 | "plugin_disabled"
                 | "plugin_suspended"
-        ) && let Some(ref pkey) = dir.plugin_key
-        {
-            let norm = botseat_core::enterprise::normalize_enterprise_plugin_key(pkey);
-            let _ = plugin_repo
-                .revoke_connections_for_plugins(&[norm], &ptype)
-                .await?;
+        ) {
+            if let Some(svc) = plugin_policy {
+                svc.invalidate_all().await;
+            }
+            if let Some(ref pkey) = dir.plugin_key {
+                let norm = botseat_core::enterprise::normalize_enterprise_plugin_key(pkey);
+                let _ = plugin_repo
+                    .revoke_connections_for_plugins(&[norm], &ptype)
+                    .await?;
+            }
         }
     }
 

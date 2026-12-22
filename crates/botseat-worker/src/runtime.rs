@@ -13,6 +13,7 @@ use botseat_core::enums::JobQueueName;
 use botseat_core::event_topics;
 use botseat_core::models::{JobRecord, NewEvent};
 use botseat_db::{DbError, EventLogRepo, JobQueueRepo};
+use botseat_plugins::EnterprisePluginPolicyService;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::task::JoinSet;
@@ -213,6 +214,7 @@ pub struct WorkerRuntime {
     handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)>,
     bot_run_executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
     enterprise_policy: Option<Arc<EnterpriseRuntimePolicy>>,
+    enterprise_plugin_policy: Option<Arc<EnterprisePluginPolicyService>>,
     on_event_committed: Option<WakeupCallback>,
 }
 
@@ -279,6 +281,7 @@ impl WorkerRuntime {
             handlers,
             bot_run_executor: None,
             enterprise_policy: None,
+            enterprise_plugin_policy: None,
             on_event_committed,
         }
     }
@@ -287,6 +290,12 @@ impl WorkerRuntime {
     /// Hub disconnect (`paused_unverified`) blocks background job & routine execution (`P1-1`, `P1-6`).
     pub fn set_enterprise_policy(&mut self, policy: Arc<EnterpriseRuntimePolicy>) {
         self.enterprise_policy = Some(policy);
+    }
+
+    /// Attach shared `EnterprisePluginPolicyService` so directive polling invalidates the
+    /// unified Server + Worker plugin policy cache immediately.
+    pub fn set_enterprise_plugin_policy(&mut self, svc: Arc<EnterprisePluginPolicyService>) {
+        self.enterprise_plugin_policy = Some(svc);
     }
 
     fn is_background_consumption_allowed(&self) -> bool {
@@ -838,10 +847,11 @@ impl WorkerRuntime {
             );
         }
 
-        if let Err(err) = crate::enterprise::poll_enterprise_policy_directives(
+        if let Err(err) = crate::enterprise::poll_enterprise_policy_directives_with_plugin_policy(
             &self.pool,
             &sync_cfg,
             self.enterprise_policy.as_deref(),
+            self.enterprise_plugin_policy.as_deref(),
         )
         .await
         {

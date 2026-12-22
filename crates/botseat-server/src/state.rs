@@ -5,6 +5,7 @@ use std::sync::Arc;
 use botseat_core::EnterprisePluginPolicyHook;
 use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_messaging::PiBridgeLeaseProvider;
+use botseat_plugins::{EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -86,6 +87,12 @@ impl AppState {
             Arc::clone(&config),
             Arc::clone(&model_gateway.hub_client),
         ));
+        let enterprise = EnterpriseState::new();
+        let default_plugin_policy_hook: Arc<dyn EnterprisePluginPolicyHook> =
+            Arc::new(HubEnterprisePluginPolicyHook::new(
+                Arc::clone(&enterprise.plugin_policy),
+                config.plugin_hub_config(),
+            ));
         let voice = Arc::new(VoiceService::new(
             pool.clone(),
             Arc::clone(&config),
@@ -107,12 +114,14 @@ impl AppState {
             computer,
             approval_ports: Arc::new(DefaultPanelApprovalPorts),
             model_gateway,
-            enterprise: EnterpriseState::new(),
+            enterprise,
             enterprise_policy,
             llm_gateway: Some(default_llm_gateway),
             sandbox_driver: None,
             spec005: Arc::new(Spec005State::new()),
-            plugins: Arc::new(PluginServerState::new()),
+            plugins: Arc::new(PluginServerState::with_policy_hook(
+                default_plugin_policy_hook,
+            )),
             vnc_proxy,
             acp_admission: Arc::new(AcpAdmissionService::new()),
             host_bridge: Arc::new(HostBridgeState::new()),
@@ -171,6 +180,20 @@ impl AppState {
     }
 
     pub fn with_plugin_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
+        self.plugins = Arc::new(PluginServerState::with_policy_hook(hook));
+        self
+    }
+
+    /// Share a single `EnterprisePluginPolicyService` across `AppState.enterprise.plugin_policy`
+    /// and `AppState.plugins.policy_hook` (also shared with `WorkerRuntime` / `DbPluginToolBridge`).
+    pub fn with_enterprise_plugin_policy_service(
+        mut self,
+        svc: Arc<EnterprisePluginPolicyService>,
+    ) -> Self {
+        self.enterprise.plugin_policy = Arc::clone(&svc);
+        let hook: Arc<dyn EnterprisePluginPolicyHook> = Arc::new(
+            HubEnterprisePluginPolicyHook::new(svc, self.config.plugin_hub_config()),
+        );
         self.plugins = Arc::new(PluginServerState::with_policy_hook(hook));
         self
     }

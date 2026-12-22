@@ -15,10 +15,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use botseat_core::CoreError;
 use botseat_core::enterprise::{
     EffectiveEnterprisePluginPolicy, EnterpriseMcpConfig, EnterprisePluginPolicyStatus,
     HubEffectivePluginItem, clamp_plugin_policy_ttl_ms, normalize_enterprise_plugin_key,
+};
+use botseat_core::{
+    CoreError, ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE, EnterprisePluginPolicyHook,
+    PluginPolicyAction, PluginPolicyRequest, SpaceType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -156,7 +159,7 @@ type InflightPolicyMap = HashMap<String, broadcast::Sender<EffectiveEnterprisePl
 #[derive(Clone)]
 pub struct EnterprisePluginPolicyService {
     client: reqwest::Client,
-    cache: Arc<Mutex<HashMap<String, CachedPluginPolicy>>>,
+    cache: Arc<std::sync::Mutex<HashMap<String, CachedPluginPolicy>>>,
     inflight: Arc<Mutex<InflightPolicyMap>>,
 }
 
@@ -175,22 +178,51 @@ impl EnterprisePluginPolicyService {
             .expect("build EnterprisePluginPolicyService reqwest client");
         Self {
             client,
-            cache: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Clear all cached policies synchronously (triggered immediately on
+    /// `APP_PLUGIN_POLICY_CHANGED`, `TOOL_SUSPENDED`, or `MEMBER_REVOKED`).
+    pub fn invalidate_all_sync(&self) {
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.clear();
         }
     }
 
     /// Clear all cached policies (triggered immediately on `APP_PLUGIN_POLICY_CHANGED`,
     /// `TOOL_SUSPENDED`, or `MEMBER_REVOKED`).
     pub async fn invalidate_all(&self) {
-        let mut guard = self.cache.lock().await;
-        guard.clear();
+        self.invalidate_all_sync();
     }
 
     pub async fn invalidate_member(&self, enterprise_id: &str, member_id: &str) {
         let key = format!("{enterprise_id}:{member_id}");
-        let mut guard = self.cache.lock().await;
-        guard.remove(&key);
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.remove(&key);
+        }
+    }
+
+    /// Return a fresh (within TTL) cached policy if available without making a network call.
+    pub fn get_cached_policy(
+        &self,
+        cfg: &EnterprisePluginHubConfig,
+        member_id: &str,
+    ) -> Option<EffectiveEnterprisePluginPolicy> {
+        if !cfg.is_enterprise {
+            return Some(EffectiveEnterprisePluginPolicy::personal_bypass());
+        }
+        let enterprise_id = cfg.enterprise_id.as_deref().unwrap_or("enterprise");
+        let cache_key = format!("{enterprise_id}:{member_id}");
+        let ttl = Duration::from_millis(clamp_plugin_policy_ttl_ms(Some(cfg.policy_ttl_ms)));
+        let guard = self.cache.lock().ok()?;
+        let entry = guard.get(&cache_key)?;
+        if entry.fetched_at.elapsed() < ttl {
+            Some(entry.policy.clone())
+        } else {
+            None
+        }
     }
 
     /// Fetch effective plugin policy with Single-Flight coalescing and TTL caching.
@@ -215,15 +247,9 @@ impl EnterprisePluginPolicyService {
             .unwrap_or("enterprise")
             .to_owned();
         let cache_key = format!("{enterprise_id}:{member_id}");
-        let ttl = Duration::from_millis(clamp_plugin_policy_ttl_ms(Some(cfg.policy_ttl_ms)));
 
-        if !force_refresh {
-            let guard = self.cache.lock().await;
-            if let Some(entry) = guard.get(&cache_key)
-                && entry.fetched_at.elapsed() < ttl
-            {
-                return entry.policy.clone();
-            }
+        if !force_refresh && let Some(cached) = self.get_cached_policy(cfg, member_id) {
+            return cached;
         }
 
         // Single-Flight coalescing for concurrent readers of the same `(enterprise_id, member_id)`
@@ -254,8 +280,7 @@ impl EnterprisePluginPolicyService {
             )
             .await;
 
-        {
-            let mut guard = self.cache.lock().await;
+        if let Ok(mut guard) = self.cache.lock() {
             if fetched.policy_status == EnterprisePluginPolicyStatus::Synced {
                 guard.insert(
                     cache_key.clone(),
@@ -536,6 +561,136 @@ impl EnterprisePluginPolicyService {
             cache_root,
         )
         .await
+    }
+}
+
+/// Unified production `EnterprisePluginPolicyHook` delegating to Spec 011's
+/// `EnterprisePluginPolicyService` so both HTTP `/invoke` and Worker `DbPluginToolBridge`
+/// enforce the exact same real-time Hub allowlist & revocation state:
+/// - Personal space: immediate `Ok(())` with zero Hub calls.
+/// - Enterprise space: checks shared TTL cache first, fetches fresh Hub policy on cache miss
+///   (safe in both multi-thread and current-thread Tokio runtimes), and fails closed with
+///   `403 enterprise_plugin_not_authorized` when a plugin/action is unauthorized or revoked.
+#[derive(Clone)]
+pub struct HubEnterprisePluginPolicyHook {
+    service: Arc<EnterprisePluginPolicyService>,
+    hub_cfg: EnterprisePluginHubConfig,
+}
+
+impl HubEnterprisePluginPolicyHook {
+    pub fn new(
+        service: Arc<EnterprisePluginPolicyService>,
+        hub_cfg: EnterprisePluginHubConfig,
+    ) -> Self {
+        Self { service, hub_cfg }
+    }
+
+    pub fn service(&self) -> &Arc<EnterprisePluginPolicyService> {
+        &self.service
+    }
+
+    fn resolve_policy_sync(
+        &self,
+        enterprise_id_override: Option<&str>,
+        member_id: &str,
+    ) -> EffectiveEnterprisePluginPolicy {
+        let mut cfg = self.hub_cfg.clone();
+        cfg.is_enterprise = true;
+        if let Some(eid) = enterprise_id_override.filter(|s| !s.trim().is_empty()) {
+            cfg.enterprise_id = Some(eid.to_owned());
+        }
+        if let Some(cached) = self.service.get_cached_policy(&cfg, member_id) {
+            return cached;
+        }
+        if cfg.hub_url.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return EffectiveEnterprisePluginPolicy::enterprise_unavailable();
+        }
+
+        let svc = Arc::clone(&self.service);
+        let member = member_id.to_owned();
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(move || {
+                handle.block_on(async move { svc.get_effective_policy(&cfg, &member, false).await })
+            });
+        }
+
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return EffectiveEnterprisePluginPolicy::enterprise_unavailable();
+            };
+            rt.block_on(async move { svc.get_effective_policy(&cfg, &member, false).await })
+        })
+        .join()
+        .unwrap_or_else(|_| EffectiveEnterprisePluginPolicy::enterprise_unavailable())
+    }
+}
+
+impl EnterprisePluginPolicyHook for HubEnterprisePluginPolicyHook {
+    fn authorize(&self, req: &PluginPolicyRequest) -> Result<(), CoreError> {
+        if req.space_type == SpaceType::Personal {
+            return Ok(());
+        }
+
+        let policy = self.resolve_policy_sync(req.enterprise_id.as_deref(), &req.user_id);
+        if !policy.managed {
+            return Ok(());
+        }
+        if policy.policy_status != EnterprisePluginPolicyStatus::Synced {
+            return Err(CoreError::forbidden(
+                ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+                "Enterprise plugin policy is unavailable or unconfigured (fail-closed)",
+            )
+            .with_details(json!({
+                "pluginKey": req.plugin_key,
+                "enterpriseId": req.enterprise_id,
+                "policyStatus": "unavailable",
+            })));
+        }
+
+        match req.action {
+            PluginPolicyAction::ImportCustomMcp | PluginPolicyAction::ImportOpenApi => {
+                if !policy.allow_custom_mcp {
+                    return Err(CoreError::forbidden(
+                        ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+                        "Custom MCP or OpenAPI connectors are not authorized by enterprise policy",
+                    ));
+                }
+            }
+            PluginPolicyAction::ManageSource
+            | PluginPolicyAction::ManageDraft
+            | PluginPolicyAction::ManageManagedCatalog => {
+                if !policy.allow_custom_plugin_sources {
+                    return Err(CoreError::forbidden(
+                        ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+                        "Custom plugin sources and managed catalogs are not authorized by enterprise policy",
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(plugin_key) = req.plugin_key.as_deref() {
+            match policy.check_plugin_allowed(plugin_key) {
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(CoreError::forbidden(
+                        ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+                        format!("Plugin '{plugin_key}' is not authorized by enterprise policy"),
+                    )
+                    .with_details(json!({
+                        "pluginKey": plugin_key,
+                        "enterpriseId": req.enterprise_id,
+                    })));
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 

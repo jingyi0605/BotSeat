@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use botseat_core::CoreError;
 use botseat_core::enums::{RunStatus, SideEffectState};
 use botseat_core::execution_env::{BotEnvironmentMode, RouteExecutionDecision, RuntimeEngineKind};
+use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::JobRecord;
 use botseat_core::sandbox::SandboxCapabilitiesMetadata;
 use botseat_core::space_env::SandboxProviderKind;
+use botseat_core::voice::apply_voice_digest_isolation;
+use botseat_core::{CoreError, EnterprisePluginPolicyHook};
 use botseat_db::{ComputersRepo, DbError, RuntimeRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,11 +26,16 @@ use uuid::Uuid;
 use crate::acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
 use crate::agent_loop::{AgentTurnConfig, ModelTurnProvider, NativeAgentLoop, WebSearchProvider};
 use crate::dispatch_router::DispatchRouter;
+use crate::model_provider::{RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext};
 use crate::plugins::DbPluginToolBridge;
 use crate::runtime::JobHandler;
 use crate::sandbox::{
     AgentHomeStore, BillingGuardrailAction, SandboxDriverRegistry, SandboxExecutionDriver,
     SandboxInstanceHandle, build_driver_from_computer, evaluate_billing_guardrails,
+};
+use crate::voice::{
+    GroupVoiceSettlementNotifier, HttpGroupVoiceSettlementNotifier, HttpVoiceReplyReadyNotifier,
+    VoiceReplyReadyNotifier,
 };
 
 #[derive(Clone)]
@@ -236,6 +243,24 @@ struct BotWakePayload {
     pub acp_model_proxy_url: Option<String>,
     #[serde(default)]
     pub acp_turn_token: Option<String>,
+    #[serde(default)]
+    pub invocation_id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<Uuid>,
+    #[serde(default)]
+    pub voice_speech: bool,
+    #[serde(default)]
+    pub voice_session_id: Option<Uuid>,
+    #[serde(default)]
+    pub voice_turn_id: Option<String>,
+    #[serde(default)]
+    pub voice_callback_url: Option<String>,
+    #[serde(default)]
+    pub voice_callback_token: Option<String>,
+    #[serde(default)]
+    pub request_source: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -254,7 +279,11 @@ pub struct AgentTurnJobHandler {
     workspace_staging_dir: PathBuf,
     watchdog: Arc<SandboxBillingWatchdog>,
     model_provider: Option<Arc<dyn ModelTurnProvider>>,
+    model_runtime: Option<Arc<RoutedModelRuntime>>,
     web_search: Option<Arc<dyn WebSearchProvider>>,
+    plugin_policy_hook: Option<Arc<dyn EnterprisePluginPolicyHook>>,
+    internal_server_url: Option<String>,
+    control_token: Option<String>,
     http: reqwest::Client,
 }
 
@@ -282,7 +311,11 @@ impl AgentTurnJobHandler {
             workspace_staging_dir,
             watchdog,
             model_provider: None,
+            model_runtime: None,
             web_search: None,
+            plugin_policy_hook: None,
+            internal_server_url: None,
+            control_token: None,
             http,
         }
     }
@@ -292,8 +325,28 @@ impl AgentTurnJobHandler {
         self
     }
 
+    pub fn with_model_runtime(mut self, runtime: Arc<RoutedModelRuntime>) -> Self {
+        self.model_runtime = Some(runtime);
+        self
+    }
+
     pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
         self.web_search = Some(provider);
+        self
+    }
+
+    pub fn with_plugin_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
+        self.plugin_policy_hook = Some(hook);
+        self
+    }
+
+    pub fn with_voice_callback_target(
+        mut self,
+        internal_server_url: String,
+        control_token: Option<String>,
+    ) -> Self {
+        self.internal_server_url = Some(internal_server_url);
+        self.control_token = control_token;
         self
     }
 
@@ -399,6 +452,26 @@ impl JobHandler for AgentTurnJobHandler {
 
         let (driver, computer_opt) = self.resolve_driver_and_computer(&decision).await?;
 
+        // Enforce Spec 009 `apply_voice_digest_isolation` uniformly across BOTH ACP & Native paths.
+        let candidate_tools = payload.allowed_tools.clone().unwrap_or_default();
+        let digest_policy =
+            apply_voice_digest_isolation(payload.request_source.as_deref(), &candidate_tools);
+        let is_silent_digest = digest_policy.is_silent_digest;
+        let effective_voice_speech = !is_silent_digest && payload.voice_speech;
+        let effective_allowed_tools = if is_silent_digest {
+            Some(digest_policy.allowed_tools.clone())
+        } else {
+            payload.allowed_tools.clone()
+        };
+        let effective_voice_callback_url = payload
+            .voice_callback_url
+            .clone()
+            .or_else(|| self.internal_server_url.clone());
+        let effective_voice_callback_token = payload
+            .voice_callback_token
+            .clone()
+            .or_else(|| self.control_token.clone());
+
         // ACP runtime dispatches directly to `:8790/v1/turns` and projects NDJSON via `AcpEventProjector`.
         if payload.runtime_engine == RuntimeEngineKind::Acp {
             let Some(comp) = computer_opt else {
@@ -414,18 +487,38 @@ impl JobHandler for AgentTurnJobHandler {
                 .and_then(|enc| botseat_db::decrypt_secret(&self.auth_secret, enc).ok())
                 .and_then(|raw| String::from_utf8(raw).ok())
                 .unwrap_or_default();
+            let acp_invocation_id = payload
+                .invocation_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("acp-{run_id}"));
             let turn_url = format!("{}/v1/turns", comp.base_url.trim_end_matches('/'));
-            let mut req = self.http.post(&turn_url).json(&json!({
-                "runId": run_id.to_string(),
-                "botId": bot_id,
-                "computerId": comp.id.to_string(),
-                "runtimeEngine": "acp",
-                "adapterId": payload.adapter_id,
-                "prompt": payload.prompt,
-                "ownershipEpoch": payload.ownership_epoch.max(1),
-                "acpModelProxyUrl": payload.acp_model_proxy_url,
-                "acpTurnToken": payload.acp_turn_token,
-            }));
+            let mut req = self
+                .http
+                .post(&turn_url)
+                .header("x-botseat-invocation-id", &acp_invocation_id)
+                .header("x-botseat-bot-id", &bot_id)
+                .header("x-botseat-run-id", run_id.to_string())
+                .json(&json!({
+                    "runId": run_id.to_string(),
+                    "botId": bot_id,
+                    "invocationId": acp_invocation_id,
+                    "computerId": comp.id.to_string(),
+                    "runtimeEngine": "acp",
+                    "adapterId": payload.adapter_id,
+                    "prompt": payload.prompt,
+                    "ownershipEpoch": payload.ownership_epoch.max(1),
+                    "acpModelProxyUrl": payload.acp_model_proxy_url,
+                    "acpTurnToken": payload.acp_turn_token,
+                    "voiceSpeech": effective_voice_speech,
+                    "voiceSessionId": payload.voice_session_id.map(|u| u.to_string()),
+                    "voiceTurnId": payload.voice_turn_id,
+                    "voiceChannelId": payload.channel_id.map(|u| u.to_string()),
+                    "voiceCallbackUrl": effective_voice_callback_url,
+                    "voiceCallbackToken": effective_voice_callback_token,
+                    "requestSource": payload.request_source,
+                    "allowedTools": effective_allowed_tools,
+                }));
             if !token.is_empty() {
                 req = req.bearer_auth(&token);
             }
@@ -455,7 +548,17 @@ impl JobHandler for AgentTurnJobHandler {
                         .and_then(|v| v.as_str())
                         .unwrap_or("agent_message")
                         .to_owned();
-                    let ev_payload = val.get("payload").cloned().unwrap_or(val);
+                    let mut ev_payload = val.get("payload").cloned().unwrap_or(val);
+                    // Align fallback ACP usage event `invocationId` with proxy header to prevent double-accounting (`P1-4`).
+                    if ev_type == "usage.reported"
+                        && let Some(obj) = ev_payload.as_object_mut()
+                        && obj
+                            .get("invocationId")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.trim().is_empty())
+                    {
+                        obj.insert("invocationId".to_owned(), json!(acp_invocation_id));
+                    }
                     projected.push(ProjectedAcpEvent {
                         event_type: ev_type,
                         payload: ev_payload,
@@ -494,7 +597,45 @@ impl JobHandler for AgentTurnJobHandler {
         }
 
         // Native runtime runs strictly inside `botseat-worker`!
-        let Some(model) = &self.model_provider else {
+        let bot_uuid = Uuid::parse_str(&bot_id).ok();
+        let voice_turn_id_eff = payload
+            .voice_turn_id
+            .clone()
+            .unwrap_or_else(|| run_id.to_string());
+        let voice_stream = if effective_voice_speech
+            && let (Some(sid), Some(bid), Some(cb_url)) = (
+                payload.voice_session_id,
+                bot_uuid,
+                effective_voice_callback_url.clone(),
+            ) {
+            Some(VoiceSpeechStreamContext::new(
+                sid,
+                voice_turn_id_eff.clone(),
+                run_id,
+                bid,
+                format!("fallback:{run_id}"),
+                cb_url,
+                effective_voice_callback_token.clone(),
+            ))
+        } else {
+            None
+        };
+
+        let model: Arc<dyn ModelTurnProvider> = if let Some(explicit) = &self.model_provider {
+            Arc::clone(explicit)
+        } else if let Some(runtime) = &self.model_runtime {
+            runtime.provider_for_turn(TurnModelContext {
+                owner_user_id: owner_user_id.clone(),
+                bot_id: bot_uuid,
+                run_id: Some(run_id),
+                subagent_id: None,
+                capability: "chat".to_owned(),
+                run_origin: payload.kind.clone().or_else(|| Some("user".to_owned())),
+                has_routine_origin: false,
+                model_override: None,
+                voice_stream,
+            })
+        } else {
             // Honest retryable error until Spec 008 `LlmGateway` is mounted on the daemon.
             return Err(DbError::Core(CoreError::unavailable(
                 "llm_gateway_not_configured",
@@ -537,14 +678,18 @@ impl JobHandler for AgentTurnJobHandler {
         } else {
             botseat_core::enums::SpaceType::Personal
         };
-        let plugin_bridge = Arc::new(DbPluginToolBridge::new(
+        let mut plugin_bridge_inner = DbPluginToolBridge::new(
             self.pool.clone(),
             self.auth_secret.clone(),
             owner_user_id.clone(),
             space_type,
             payload.enterprise_id.clone(),
-        ));
-        let mut agent_loop = NativeAgentLoop::new(Arc::clone(model), Arc::clone(&driver))
+        );
+        if let Some(hook) = &self.plugin_policy_hook {
+            plugin_bridge_inner = plugin_bridge_inner.with_policy_hook(Arc::clone(hook));
+        }
+        let plugin_bridge = Arc::new(plugin_bridge_inner);
+        let mut agent_loop = NativeAgentLoop::new(model, Arc::clone(&driver))
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge);
         if let Some(ws) = &self.web_search {
@@ -555,6 +700,7 @@ impl JobHandler for AgentTurnJobHandler {
         let cfg = AgentTurnConfig {
             run_id,
             bot_id: bot_id.clone(),
+            allowed_tools: effective_allowed_tools,
             ..AgentTurnConfig::default()
         };
         let outcome = agent_loop
@@ -577,6 +723,45 @@ impl JobHandler for AgentTurnJobHandler {
         let _ = rt_repo
             .update_run_pause_state(run_id, final_status, None, SideEffectState::None)
             .await;
+
+        // Spec 009 voice completion callbacks (strictly suppressed for `voice_digest_silent`!)
+        let reply_text = outcome.final_text.trim();
+        if !is_silent_digest
+            && !outcome.interrupted
+            && !reply_text.is_empty()
+            && reply_text != "(pass)"
+            && let (Some(cb_url), Some(bid)) = (effective_voice_callback_url, bot_uuid)
+        {
+            if effective_voice_speech && let Some(sid) = payload.voice_session_id {
+                let notifier =
+                    HttpGroupVoiceSettlementNotifier::new(cb_url, effective_voice_callback_token);
+                let msg_id = new_uuid_v7();
+                notifier
+                    .on_group_delivery_settled(
+                        sid,
+                        &voice_turn_id_eff,
+                        run_id,
+                        &format!("fallback:{run_id}"),
+                        msg_id,
+                        bid,
+                        reply_text,
+                    )
+                    .await;
+            } else if let (Some(sid), Some(cid)) = (payload.voice_session_id, payload.channel_id) {
+                let notifier =
+                    HttpVoiceReplyReadyNotifier::new(cb_url, effective_voice_callback_token);
+                notifier
+                    .on_reply_ready(
+                        Some(sid),
+                        cid,
+                        bid,
+                        payload.voice_turn_id.as_deref(),
+                        &new_uuid_v7().to_string(),
+                        reply_text,
+                    )
+                    .await;
+            }
+        }
 
         if let (Some(comp), Some(new_rev)) = (computer_opt, outcome.workspace_revision) {
             let mut updated_meta = meta;
@@ -655,6 +840,8 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "subagent_run"
                 | "user_turn"
                 | "question_answered"
+                | "voice_digest_silent"
+                | "voice_background_task"
                 | "memory_curation"
         ) {
             return self.spec005_handler.handle(job).await;

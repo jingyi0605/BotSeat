@@ -11,7 +11,7 @@ use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{
     EnterpriseChannelBinding, EnterpriseCollabEvent, EnterpriseDelegation, EnterpriseDelegationRule,
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -632,7 +632,11 @@ impl Spec011CollabRepo {
                 id, direction, enterprise_id, dedupe_key, event_type, hub_delegation_id,
                 hub_channel_id, payload, status, attempts, available_at, processed_at, last_error, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                CASE WHEN $10 = 0 AND $9 = 'pending' THEN LEAST($11, now()) ELSE $11 END,
+                $12, $13, LEAST($14, now())
+            )
             ON CONFLICT (direction, enterprise_id, dedupe_key) DO NOTHING
             "#,
         )
@@ -677,19 +681,19 @@ impl Spec011CollabRepo {
         err_msg: &str,
         backoff_secs: i64,
     ) -> Result<(), DbError> {
-        let next_avail = Utc::now() + Duration::seconds(backoff_secs.max(5));
+        let secs = backoff_secs.max(5) as f64;
         sqlx::query(
             r#"
             UPDATE enterprise_collab_events
             SET status = CASE WHEN attempts + 1 >= 10 THEN 'failed' ELSE 'pending' END,
                 attempts = attempts + 1,
-                available_at = $2,
+                available_at = now() + make_interval(secs => $2),
                 last_error = $3
             WHERE id = $1
             "#,
         )
         .bind(id)
-        .bind(next_avail)
+        .bind(secs)
         .bind(err_msg)
         .execute(&self.pool)
         .await?;
