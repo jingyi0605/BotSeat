@@ -3,7 +3,7 @@ import type { AppMessageKey } from "./zh-CN";
 export const EN_US: Record<AppMessageKey, string> = {
   // Brand & common
   appName: "BotSeat",
-  tagline: "A professional local matrix of intelligent bots",
+  tagline: "A professional-grade AI bot matrix, all on your device",
   loading: "Loading...",
   retry: "Retry",
   cancel: "Cancel",

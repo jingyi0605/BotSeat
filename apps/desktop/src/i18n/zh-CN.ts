@@ -1,7 +1,7 @@
 export const ZH_CN = {
   // Brand & common
   appName: "BotSeat",
-  tagline: "专业在智能机器人矩阵，尽在本地",
+  tagline: "专业的智能机器人矩阵，尽在本地",
   loading: "加载中...",
   retry: "重试",
   cancel: "取消",
