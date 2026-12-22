@@ -1256,6 +1256,187 @@
     background: var(--border-hairline);
   }
 
+
+  /* ==========================================================================
+   * Workspace Sidebars & Header Collapse/Expand Motion
+   * Fixed-width inner panes prevent text reflow while outer clip shells ease
+   * width and gap margin in lockstep with the main header's traffic-light inset.
+   * ======================================================================== */
+  .bs-sidebar-backdrop {
+    transition: opacity 240ms var(--ease-standard);
+  }
+  .bs-sidebar-backdrop[data-state="open"] {
+    opacity: 1;
+  }
+  .bs-sidebar-backdrop[data-state="closed"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Left sidebar: slide-over drawer on < 768px, docked collapsible pane on >= 768px */
+  .bs-sidebar-shell {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: var(--z-drawer);
+    width: 264px;
+    height: 100%;
+    flex-shrink: 0;
+    overflow: hidden;
+    transition:
+      transform var(--duration-slide) var(--ease-spring),
+      opacity 220ms var(--ease-standard);
+  }
+  .bs-sidebar-shell[data-state="open"] {
+    transform: translateX(0);
+    opacity: 1;
+  }
+  .bs-sidebar-shell[data-state="closed"] {
+    transform: translateX(-100%);
+    opacity: 0.4;
+    pointer-events: none;
+    transition:
+      transform 280ms var(--ease-spring),
+      opacity 180ms var(--ease-exit);
+  }
+
+  .bs-sidebar-panel {
+    width: 100%;
+    height: 100%;
+  }
+
+  /* Edge-to-edge borderless workspace shell: beats mobile.css `.bs-app-viewport` specificity */
+  .bs-app-viewport.bs-workspace-viewport {
+    --frame-gap: 0px;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .bs-workspace-main {
+    background: var(--bg-canvas-elevated);
+    overflow: hidden;
+    transition: border-color var(--duration-slide) var(--ease-spring);
+  }
+  @media (min-width: 768px) {
+    .bs-workspace-main {
+      border-left: 1px solid var(--border-hairline);
+    }
+    .bs-workspace-main[data-sidebar-collapsed="true"] {
+      border-left-color: transparent;
+    }
+  }
+
+  @media (min-width: 768px) {
+    .bs-sidebar-shell {
+      position: static;
+      inset: auto;
+      z-index: auto;
+      transform: none;
+      opacity: 1;
+      transition: width var(--duration-slide) var(--ease-spring);
+    }
+    .bs-sidebar-shell[data-state="open"] {
+      width: 256px;
+      transform: none;
+      opacity: 1;
+    }
+    .bs-sidebar-shell[data-state="closed"] {
+      width: 0;
+      transform: none;
+      opacity: 1;
+      pointer-events: none;
+      transition: width var(--duration-slide) var(--ease-spring);
+    }
+
+    .bs-sidebar-panel {
+      width: 256px;
+      transition:
+        transform var(--duration-slide) var(--ease-spring),
+        opacity 240ms var(--ease-standard) 40ms;
+    }
+    .bs-sidebar-panel[data-state="open"] {
+      opacity: 1;
+      transform: translateX(0);
+    }
+    .bs-sidebar-panel[data-state="closed"] {
+      opacity: 0;
+      transform: translateX(-18px);
+      transition:
+        transform 280ms var(--ease-spring),
+        opacity 170ms var(--ease-exit);
+    }
+  }
+
+  /* Main header (non-chat views): smooth left padding clear of traffic lights + sidebar toggle */
+  .bs-workspace-header {
+    padding-left: 12px;
+    padding-right: 12px;
+    transition: padding-left var(--duration-slide) var(--ease-spring);
+  }
+  @media (min-width: 640px) {
+    .bs-workspace-header {
+      padding-left: 16px;
+      padding-right: 16px;
+    }
+  }
+  .bs-workspace-header[data-sidebar-collapsed="true"] {
+    padding-left: 52px;
+  }
+  html:not([data-platform="windows"]):not([data-platform="linux"])
+    .bs-workspace-header[data-desktop-host="true"][data-sidebar-collapsed="true"] {
+    padding-left: calc(var(--macos-traffic-lights-inset) + 38px);
+  }
+
+  /* Fixed anchor for the sidebar toggle button right next to macOS traffic lights (center y=30px) */
+  .bs-sidebar-toggle-anchor {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: calc(var(--z-drawer) + 1);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-pill);
+    transition:
+      background-color var(--duration-normal) var(--ease-standard),
+      border-color var(--duration-normal) var(--ease-standard),
+      box-shadow var(--duration-normal) var(--ease-standard);
+  }
+  @media (min-width: 768px) {
+    .bs-sidebar-toggle-anchor {
+      top: 16px;
+      left: 14px;
+    }
+  }
+  html:not([data-platform="windows"]):not([data-platform="linux"])
+    .bs-sidebar-toggle-anchor[data-desktop-host="true"] {
+    top: 16px;
+    left: calc(var(--macos-traffic-lights-inset) + 2px);
+  }
+  .bs-sidebar-toggle-anchor[data-floating="true"] {
+    padding: 3px;
+    top: 13px;
+    left: 11px;
+  }
+  html:not([data-platform="windows"]):not([data-platform="linux"])
+    .bs-sidebar-toggle-anchor[data-desktop-host="true"][data-floating="true"] {
+    top: 13px;
+    left: calc(var(--macos-traffic-lights-inset) - 1px);
+  }
+
+  /* Floating Liquid Glass pill in top-right of chat canvas (center aligns with y=30px) */
+  .bs-chat-floating-pill {
+    position: absolute;
+    top: 13px;
+    right: 16px;
+    z-index: calc(var(--z-sticky) + 1);
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+  }
+
   /* Top workspace banners (disconnect / outage / tray notice): match & clear floating chat controls */
   .bs-workspace-banner-slot {
     position: relative;
@@ -1278,22 +1459,177 @@
   }
   @media (min-width: 768px) {
     .bs-workspace-banner-slot[data-chat-floating="true"] {
-      /* Align top: 6px and clear top-right .bs-chat-floating-pill (right: 12px + ~66px capsule + 12px gap) */
-      padding: 6px 90px 0 12px;
+      /* Align top: 13px and clear top-right .bs-chat-floating-pill (right: 16px + ~66px capsule + 12px gap) */
+      padding: 13px 94px 0 16px;
     }
     .bs-workspace-banner-slot[data-chat-floating="true"][data-sidebar-collapsed="true"] {
       padding-left: 52px;
     }
     html:not([data-platform="windows"]):not([data-platform="linux"])
       .bs-workspace-banner-slot[data-chat-floating="true"][data-desktop-host="true"][data-sidebar-collapsed="true"] {
-      padding-left: calc(var(--macos-traffic-lights-inset) + 38px - var(--frame-gap));
+      padding-left: calc(var(--macos-traffic-lights-inset) + 38px);
     }
   }
   @media (min-width: 1280px) {
     .bs-workspace-banner-slot[data-chat-floating="true"][data-sidebar-collapsed="false"] {
       /* Symmetric inset on wide screens keeps the floating status pill optically centered */
-      padding-left: 90px;
+      padding-left: 94px;
     }
+  }
+
+  /* Right inspector: borderless docked pane flush with right edge on >= 1024px */
+  .bs-inspector-shell {
+    height: 100%;
+    flex-shrink: 0;
+    overflow: hidden;
+    background: var(--bg-canvas-elevated);
+    border-left: 1px solid var(--border-hairline);
+    transition:
+      width var(--duration-slide) var(--ease-spring),
+      opacity 240ms var(--ease-standard),
+      border-color var(--duration-slide) var(--ease-spring);
+  }
+  .bs-inspector-shell[data-state="open"] {
+    width: 360px;
+    opacity: 1;
+    border-left-color: var(--border-hairline);
+  }
+  .bs-inspector-shell[data-state="closed"] {
+    width: 0;
+    opacity: 0;
+    border-left-color: transparent;
+    pointer-events: none;
+    transition:
+      width var(--duration-slide) var(--ease-spring),
+      opacity 200ms var(--ease-exit),
+      border-color 200ms var(--ease-exit);
+  }
+
+  .bs-inspector-panel {
+    width: 360px;
+    height: 100%;
+    transition:
+      transform var(--duration-slide) var(--ease-spring),
+      opacity 240ms var(--ease-standard) 40ms;
+  }
+  .bs-inspector-panel[data-state="open"] {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  .bs-inspector-panel[data-state="closed"] {
+    opacity: 0;
+    transform: translateX(18px);
+    transition:
+      transform 280ms var(--ease-spring),
+      opacity 170ms var(--ease-exit);
+  }
+
+  /* Right inspector: floating slide-over drawer on < 1024px */
+  .bs-inspector-drawer {
+    transition:
+      transform var(--duration-slide) var(--ease-spring),
+      opacity 220ms var(--ease-standard);
+  }
+  .bs-inspector-drawer[data-state="open"] {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  .bs-inspector-drawer[data-state="closed"] {
+    opacity: 0;
+    transform: translateX(calc(100% + 16px));
+    pointer-events: none;
+    transition:
+      transform 280ms var(--ease-spring),
+      opacity 170ms var(--ease-exit);
+  }
+
+  /* ==========================================================================
+   * OutcomeGo-style Sidebar Roster (Pinned Grid + Unified 1:1 Bot Rows)
+   * Styled strictly with BotSeat Calm Spatial Liquid Glass tokens.
+   * ======================================================================== */
+  .bs-pinned-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(72px, 96px));
+    justify-content: center;
+    gap: 8px 6px;
+    padding: 4px 2px 12px;
+  }
+
+  .bs-pinned-tile {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    height: 96px;
+    width: 100%;
+    padding: 8px 4px 6px;
+    border-radius: 10px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-normal) var(--ease-spring);
+  }
+  .bs-pinned-tile:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+  .bs-pinned-tile[data-selected="true"] {
+    background: var(--bg-surface-active);
+    color: var(--text-primary);
+  }
+  .bs-pinned-tile:active {
+    transform: scale(0.97);
+    transition-duration: var(--duration-instant);
+  }
+
+  .bs-bot-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    height: 54px;
+    padding: 0 8px;
+    border-radius: 10px;
+    text-align: left;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+  .bs-bot-row:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+  .bs-bot-row[data-selected="true"] {
+    background: var(--bg-surface-active);
+    color: var(--text-primary);
+  }
+
+  .bs-working-dot {
+    position: absolute;
+    z-index: 2;
+    border-radius: 9999px;
+    background: var(--status-success-dot);
+    box-shadow: 0 0 0 2px var(--bg-window);
+    pointer-events: none;
+  }
+  .bs-working-dot[data-size="md"] {
+    right: 1px;
+    bottom: 1px;
+    width: 8px;
+    height: 8px;
+  }
+  .bs-working-dot[data-size="pin"] {
+    right: 2px;
+    bottom: 2px;
+    width: 10px;
+    height: 10px;
+    box-shadow: 0 0 0 2.5px var(--bg-window);
   }
 }
 

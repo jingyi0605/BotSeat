@@ -6,6 +6,7 @@ import "./styles/components.css";
 import "./styles/mobile.css";
 import "./styles/entry.css";
 import { App } from "./app/App";
+import { installScrollbarHoverObserver } from "./lib/scrollbar-hover";
 import { installWindowActivityObserver } from "./lib/theme";
 import { installCryptoRandomUuidPolyfill } from "./lib/uuid-polyfill";
 import { installMobileViewportObserver } from "./lib/viewport";
@@ -18,6 +19,7 @@ if (!rootElement) {
 installCryptoRandomUuidPolyfill();
 installWindowActivityObserver();
 installMobileViewportObserver();
+installScrollbarHoverObserver();
 
 createRoot(rootElement).render(
   <StrictMode>

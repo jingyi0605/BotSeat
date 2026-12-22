@@ -61,7 +61,7 @@
 
   /* Layout geometry */
   --titlebar-height: 44px;
-  --macos-traffic-lights-inset: 78px;
+  --macos-traffic-lights-inset: 84px;
   --sidebar-width: 256px;
   --content-max-width: 760px;
   --inspector-width: 400px;
@@ -249,6 +249,18 @@
   --shadow-glass-control: inset 0 1px 0 var(--glass-rim-top), 0 1px 2px rgba(17, 19, 24, 0.06),
     0 4px 12px -6px rgba(17, 19, 24, 0.16);
 
+  /* Floating Liquid Glass Composer */
+  --composer-glass-bg: rgba(255, 255, 255, 0.56);
+  --composer-glass-bg-focus: rgba(255, 255, 255, 0.70);
+  --composer-glass-sheen: rgba(255, 255, 255, 0.72);
+  --composer-glass-rim-hi: rgba(255, 255, 255, 0.96);
+  --composer-glass-rim-mid: rgba(255, 255, 255, 0.36);
+  --composer-glass-rim-lo: rgba(17, 19, 24, 0.08);
+  --composer-glass-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.94),
+    inset 0 -1px 0 rgba(17, 19, 24, 0.04),
+    0 14px 36px -10px rgba(17, 19, 24, 0.16),
+    0 3px 10px -2px rgba(17, 19, 24, 0.07);
+
   /* Inputs */
   --bg-input: #ffffff;
   --shadow-input: inset 0 1px 1.5px rgba(17, 19, 24, 0.045), 0 1px 0 rgba(255, 255, 255, 0.6);
@@ -286,6 +298,11 @@
 
   /* Menu */
   --menu-item-highlight: rgba(17, 19, 24, 0.064);
+
+  /* Ultra-subtle overlay scrollbars (2px hairline -> 5px on stationary hover, auto-hide after 3s) */
+  --scrollbar-thumb: rgba(17, 19, 24, 0.16);
+  --scrollbar-thumb-hover: rgba(17, 19, 24, 0.34);
+  --scrollbar-thumb-active: rgba(17, 19, 24, 0.48);
 
   /* Accent swatches for theme pickers (resolved per appearance) */
   --swatch-black: #14161b;
@@ -427,6 +444,18 @@
   --bg-glass-control-hover: rgba(255, 255, 255, 0.11);
   --shadow-glass-control: inset 0 1px 0 var(--glass-rim-top), 0 2px 8px -2px rgba(0, 0, 0, 0.45);
 
+  /* Floating Liquid Glass Composer */
+  --composer-glass-bg: rgba(34, 36, 43, 0.44);
+  --composer-glass-bg-focus: rgba(42, 44, 52, 0.56);
+  --composer-glass-sheen: rgba(255, 255, 255, 0.12);
+  --composer-glass-rim-hi: rgba(255, 255, 255, 0.34);
+  --composer-glass-rim-mid: rgba(255, 255, 255, 0.12);
+  --composer-glass-rim-lo: rgba(255, 255, 255, 0.04);
+  --composer-glass-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06),
+    0 18px 42px -10px rgba(0, 0, 0, 0.58),
+    0 4px 12px -2px rgba(0, 0, 0, 0.36);
+
   --bg-input: rgba(0, 0, 0, 0.18);
   --shadow-input: inset 0 1px 2px rgba(0, 0, 0, 0.28), 0 1px 0 rgba(255, 255, 255, 0.03);
   --bg-search: rgba(255, 255, 255, 0.05);
@@ -456,6 +485,11 @@
   --kbd-tooltip-bg: rgba(255, 255, 255, 0.1);
 
   --menu-item-highlight: rgba(255, 255, 255, 0.085);
+
+  /* Ultra-subtle overlay scrollbars (2px hairline -> 5px on stationary hover, auto-hide after 3s) */
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.30);
+  --scrollbar-thumb-active: rgba(255, 255, 255, 0.44);
 
   --swatch-black: #f5f5f7;
   --swatch-blue: #60a5fa;
@@ -665,6 +699,76 @@
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+
+  /* Hide native layout-occupying scrollbars globally so scrolling never shifts
+   * content width; floating overlay scrollbars render above content instead. */
+  * {
+    scrollbar-width: none;
+  }
+
+  ::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  /* Floating overlay scrollbar tracks & thumbs (0px layout footprint) */
+  .bs-overlay-scrollbar {
+    position: fixed;
+    z-index: calc(var(--z-popover) + 5);
+    pointer-events: none;
+    opacity: 0;
+    user-select: none;
+    touch-action: none;
+    transition: opacity 280ms var(--ease-standard);
+  }
+  .bs-overlay-scrollbar[data-visible="true"] {
+    opacity: 1;
+  }
+  .bs-overlay-scrollbar[data-engaged="true"],
+  .bs-overlay-scrollbar[data-dragging="true"] {
+    pointer-events: auto;
+  }
+
+  .bs-overlay-scrollbar-thumb {
+    position: absolute;
+    border-radius: var(--radius-pill);
+    background-color: var(--scrollbar-thumb);
+    transition:
+      width 180ms var(--ease-spring),
+      height 180ms var(--ease-spring),
+      background-color 180ms var(--ease-standard);
+  }
+
+  /* Vertical axis: 2px hairline at rest -> 5px on stationary hover -> 6px while dragging */
+  .bs-overlay-scrollbar[data-axis="y"] .bs-overlay-scrollbar-thumb {
+    top: 0;
+    right: 2px;
+    width: 2px;
+  }
+  .bs-overlay-scrollbar[data-axis="y"][data-engaged="true"] .bs-overlay-scrollbar-thumb {
+    width: 5px;
+    background-color: var(--scrollbar-thumb-hover);
+  }
+  .bs-overlay-scrollbar[data-axis="y"][data-dragging="true"] .bs-overlay-scrollbar-thumb {
+    width: 6px;
+    background-color: var(--scrollbar-thumb-active);
+  }
+
+  /* Horizontal axis: 2px hairline at rest -> 5px on stationary hover -> 6px while dragging */
+  .bs-overlay-scrollbar[data-axis="x"] .bs-overlay-scrollbar-thumb {
+    left: 0;
+    bottom: 2px;
+    height: 2px;
+  }
+  .bs-overlay-scrollbar[data-axis="x"][data-engaged="true"] .bs-overlay-scrollbar-thumb {
+    height: 5px;
+    background-color: var(--scrollbar-thumb-hover);
+  }
+  .bs-overlay-scrollbar[data-axis="x"][data-dragging="true"] .bs-overlay-scrollbar-thumb {
+    height: 6px;
+    background-color: var(--scrollbar-thumb-active);
   }
 
   /* iOS Safari zoom prevention (component fields repeat this in their layer) */

@@ -1,26 +1,33 @@
 import { BotAvatar } from "../components/brand/BotAvatar";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { robotLook } from "../components/brand/robotLooks";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import {
   Activity,
   AlertTriangle,
   AudioLines,
+  BellOff,
   Blocks,
+  Bot,
   Building2,
-  CalendarClock,
+  CalendarDays,
   Check,
   FolderOpen,
   Inbox,
   LogOut,
-  MessageSquare,
   Monitor,
   PanelLeft,
   PanelRight,
+  Phone,
+  Pin,
+  PinOff,
+  Plus,
   RefreshCw,
   Search,
   Settings,
   SlidersHorizontal,
   Target,
   UserRound,
+  Users,
   Wifi,
   WifiOff,
   X,
@@ -37,6 +44,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   IconButton,
+  Input,
   Modal,
   SearchInput,
   SegmentedControl,
@@ -62,10 +70,14 @@ import {
   type KeyboardShortcutsView,
 } from "../lib/shortcuts";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
-import type { PreviewDocumentTarget } from "../lib/types";
+import type { BotSummary, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
 import { DurableSendProvider, useDurableSend } from "../stores/durable-send";
-import { useWorkspace, type WorkspaceNavSection } from "../stores/workspace";
+import {
+  resolveBotDirectChannelId,
+  useWorkspace,
+  type WorkspaceNavSection,
+} from "../stores/workspace";
 
 export interface WorkspaceShellProps {
   locale: Locale;
@@ -95,6 +107,105 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
     out[i] = binary.charCodeAt(i);
   }
   return out;
+}
+
+/** Strips basic markdown syntax and collapses line breaks into a single-line sidebar preview. */
+function formatMessagePreview(raw: string | null | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[*_`~>-]+/g, " ")
+    .replace(/\|/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function accountInitials(name: string): string {
+  const cleaned = name.trim();
+  if (!cleaned) return "U";
+  const parts = cleaned.split(/\s+/);
+  if (parts.length >= 2) {
+    return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+  }
+  return cleaned.slice(0, 2).toUpperCase();
+}
+
+interface SidebarRosterItem {
+  id: string;
+  kind: "bot" | "group";
+  channelId: string;
+  bot?: BotSummary;
+  name: string;
+  preview: string;
+  unread: number;
+  muted: boolean;
+  isWorking: boolean;
+  updatedAt: string;
+  avatarIndex: number;
+}
+
+function readPinnedRosterIds(storageKey: string, fallbackIds: string[]): string[] {
+  if (typeof window === "undefined") return fallbackIds;
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return fallbackIds;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : fallbackIds;
+  } catch {
+    return fallbackIds;
+  }
+}
+
+/**
+ * Manages mount + enter/exit visual presence so sidebars animate smoothly on open
+ * and close, while staying unmounted when collapsed (avoiding hidden focus targets
+ * and idle VNC/Voice connections).
+ */
+function usePresence(open: boolean, exitDurationMs = 340) {
+  const [mounted, setMounted] = useState(open);
+  const [shown, setShown] = useState(open);
+  const mountedRef = useRef(mounted);
+
+  if (open && !mounted) {
+    setMounted(true);
+  }
+  mountedRef.current = mounted || open;
+
+  useEffect(() => {
+    if (open) {
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setShown(true);
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        window.cancelAnimationFrame(raf2);
+      };
+    }
+
+    setShown(false);
+    if (!mountedRef.current) {
+      return;
+    }
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      setMounted(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setMounted(false);
+    }, exitDurationMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, exitDurationMs]);
+
+  return { mounted, shown };
 }
 
 /**
@@ -464,6 +575,8 @@ export function WorkspaceShell({
     }
     return false;
   });
+  const sidebarPresence = usePresence(!sidebarCollapsed, 340);
+  const inspectorPresence = usePresence(inspectorOpen, 340);
   const [searchQuery, setSearchQuery] = useState("");
   const [inspectorTab, setInspectorTab] = useState<"activity" | "vnc" | "voice">("activity");
   const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView>({
@@ -478,6 +591,51 @@ export function WorkspaceShell({
   const [deepLinkSettingsTab, setDeepLinkSettingsTab] = useState<SettingsTabId | null>(null);
   const [deepLinkSettingsPanel, setDeepLinkSettingsPanel] = useState<string | null>(null);
   const [trayNoticeOpen, setTrayNoticeOpen] = useState(false);
+  const [createBotOpen, setCreateBotOpen] = useState(false);
+  const [newBotName, setNewBotName] = useState("");
+  const [newBotTitle, setNewBotTitle] = useState("");
+  const [creatingBot, setCreatingBot] = useState(false);
+  const [createBotError, setCreateBotError] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    itemId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const pinStorageKey = `botseat:sidebar-pinned:${session?.authScope ?? "default"}`;
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
+    readPinnedRosterIds(pinStorageKey, []),
+  );
+
+  useEffect(() => {
+    setPinnedIds(readPinnedRosterIds(pinStorageKey, []));
+  }, [pinStorageKey]);
+
+  const togglePinItem = (itemId: string) => {
+    setPinnedIds((prev) => {
+      const next = prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [itemId, ...prev];
+      try {
+        window.localStorage.setItem(pinStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu]);
 
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -487,11 +645,140 @@ export function WorkspaceShell({
     Boolean(snapshot?.capabilities.modelSettingsHidden);
 
   const selectedBot =
-    snapshot?.bots.find((b) => b.id === selectedBotId) ?? snapshot?.bots[0] ?? null;
+    snapshot?.bots.find((b) => b.id === selectedBotId) ??
+    (selectedChannelId
+      ? snapshot?.bots.find((b) => resolveBotDirectChannelId(b, snapshot) === selectedChannelId) ?? null
+      : snapshot?.bots[0] ?? null);
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
 
-  const totalUnreadChat = Object.values(unreadByChannel).reduce((sum, n) => sum + n, 0);
+  const rosterItems = useMemo<SidebarRosterItem[]>(() => {
+    if (!snapshot) return [];
+    const latestByChannel = new Map(snapshot.latestMessages.map((m) => [m.channelId, m]));
+    const channelById = new Map(snapshot.channels.map((c) => [c.id, c]));
+    const activeBotIds = new Set(
+      snapshot.activeRuns
+        .filter((r) => r.status === "running" || r.status === "queued")
+        .map((r) => r.botId),
+    );
+    const activeChannelIds = new Set(
+      snapshot.activeRuns
+        .filter((r) => (r.status === "running" || r.status === "queued") && r.channelId)
+        .map((r) => r.channelId as string),
+    );
+
+    const items: SidebarRosterItem[] = [];
+
+    snapshot.bots.forEach((bot, idx) => {
+      const channelId = resolveBotDirectChannelId(bot, snapshot);
+      const chan = channelById.get(channelId);
+      const latest = latestByChannel.get(channelId);
+      const preview =
+        formatMessagePreview(latest?.content) ||
+        bot.title ||
+        bot.description ||
+        "";
+      items.push({
+        id: bot.id,
+        kind: "bot",
+        channelId,
+        bot,
+        name: bot.name,
+        preview,
+        unread: unreadByChannel[channelId] ?? 0,
+        muted: Boolean(chan?.notificationsMuted) || bot.notifyLevel === "mute",
+        isWorking: bot.status === "running" || activeBotIds.has(bot.id) || activeChannelIds.has(channelId),
+        updatedAt: latest?.createdAt ?? chan?.updatedAt ?? bot.updatedAt,
+        avatarIndex: idx,
+      });
+    });
+
+    snapshot.channels
+      .filter((c) => c.kind === "group" && !c.hiddenFromSidebar)
+      .forEach((chan, idx) => {
+        const latest = latestByChannel.get(chan.id);
+        const preview = formatMessagePreview(latest?.content) || chan.description || "";
+        items.push({
+          id: chan.id,
+          kind: "group",
+          channelId: chan.id,
+          name: chan.name || chan.id,
+          preview,
+          unread: unreadByChannel[chan.id] ?? 0,
+          muted: Boolean(chan.notificationsMuted),
+          isWorking: activeChannelIds.has(chan.id),
+          updatedAt: latest?.createdAt ?? chan.updatedAt,
+          avatarIndex: snapshot.bots.length + idx,
+        });
+      });
+
+    return items.sort(
+      (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
+    );
+  }, [snapshot, unreadByChannel]);
+
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+  const pinnedRosterItems = useMemo(() => {
+    const byId = new Map(rosterItems.map((item) => [item.id, item]));
+    return pinnedIds
+      .map((id) => byId.get(id))
+      .filter((item): item is SidebarRosterItem => Boolean(item));
+  }, [rosterItems, pinnedIds]);
+  const unpinnedRosterItems = useMemo(
+    () => rosterItems.filter((item) => !pinnedSet.has(item.id)),
+    [rosterItems, pinnedSet],
+  );
+
+  const closeSidebarOnMobile = () => {
+    if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
+      setSidebarCollapsed(true);
+    }
+  };
+
+  const handleSelectRosterItem = (item: SidebarRosterItem) => {
+    if (item.kind === "bot" && item.bot) {
+      selectBot(item.bot.id);
+    } else {
+      selectChannel(item.channelId);
+    }
+    closeSidebarOnMobile();
+  };
+
+  const handleRowContextMenu = (e: MouseEvent, itemId: string) => {
+    e.preventDefault();
+    setContextMenu({ itemId, x: e.clientX, y: e.clientY });
+  };
+
+  const handleCreateBotSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = newBotName.trim();
+    if (!trimmed || !api || creatingBot) return;
+    setCreatingBot(true);
+    setCreateBotError(null);
+    try {
+      const look = robotLook(trimmed);
+      const res = await api.createBot({
+        name: trimmed,
+        title: newBotTitle.trim() || undefined,
+        icon: look.icon,
+        color: look.color,
+      });
+      await refreshSnapshot();
+      selectBot(res.bot.id);
+      setNewBotName("");
+      setNewBotTitle("");
+      setCreateBotOpen(false);
+    } catch (err) {
+      setCreateBotError(err instanceof Error ? err.message : t("error"));
+    } finally {
+      setCreatingBot(false);
+    }
+  };
+
+  const newBotPreviewLook = useMemo(
+    () => robotLook(newBotName.trim() || t("appName")),
+    [newBotName, locale],
+  );
 
   // Load persisted shortcuts from HostBridge on mount
   useEffect(() => {
@@ -627,32 +914,23 @@ export function WorkspaceShell({
     void runSearch(searchQuery);
   };
 
-  const navItems: Array<{
-    id: WorkspaceNavSection;
-    label: string;
-    icon: typeof MessageSquare;
-    badgeCount?: number;
-    badgeTone?: "danger" | "warning";
-  }> = [
-    {
-      id: "chat",
-      label: t("navChat"),
-      icon: MessageSquare,
-      badgeCount: totalUnreadChat || undefined,
-      badgeTone: "danger",
-    },
-    { id: "outcomes", label: t("navOutcomes"), icon: Target },
-    {
-      id: "inbox",
-      label: t("navInbox"),
-      icon: Inbox,
-      badgeCount: activity?.needsMeCount || undefined,
-      badgeTone: "warning",
-    },
-    { id: "routines", label: t("navRoutines"), icon: CalendarClock },
-    { id: "library", label: t("navLibrary"), icon: FolderOpen },
-    { id: "plugins", label: t("navPlugins"), icon: Blocks },
-  ];
+  const sectionTitles: Record<WorkspaceNavSection, string> = {
+    chat: t("navChat"),
+    outcomes: t("navOutcomes"),
+    inbox: t("navInbox"),
+    routines: t("navRoutines"),
+    library: t("navLibrary"),
+    plugins: t("navPlugins"),
+    settings: t("navSettings"),
+  };
+
+  const accountDisplayName = isEnterprise
+    ? snapshot?.spaceContext.enterpriseName || session?.enterpriseName || t("enterpriseSpace")
+    : session?.user?.displayName || session?.user?.username || t("personalSpace");
+
+  const accountSubtitle = enterprisePaused
+    ? t("disconnected")
+    : `${isEnterprise ? t("enterpriseShort") : t("personalShort")}${session?.mode === "demo" ? ` · ${t("demoBadge")}` : ""}`;
 
   const streamTone =
     enterprisePaused || transport === "disconnected"
@@ -665,7 +943,7 @@ export function WorkspaceShell({
 
   const inspectorBody = (
     <>
-      <div className="h-12 px-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
+      <div className="h-[54px] pt-[6px] px-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
         <SegmentedControl<"activity" | "vnc" | "voice">
           ariaLabel={t("activityPanelTitle")}
           size="xs"
@@ -684,7 +962,6 @@ export function WorkspaceShell({
         <IconButton
           label={t("close")}
           size="sm"
-          className="lg:hidden"
           onClick={() => setInspectorOpen(false)}
         >
           <X strokeWidth={1.75} />
@@ -787,9 +1064,8 @@ export function WorkspaceShell({
     <DesktopOverlayBridge locale={locale} appearance={appearance} />
     <div
       data-testid="workspace-viewport"
-      className="bs-app-viewport w-full flex overflow-hidden relative"
+      className="bs-app-viewport bs-workspace-viewport w-full flex overflow-hidden relative"
       style={{
-        gap: "var(--frame-gap)",
         background:
           desktopHost && !glassDisabled
             ? "var(--bg-glass-sidebar-native)"
@@ -798,398 +1074,604 @@ export function WorkspaceShell({
               : "var(--wallpaper)",
       }}
     >
+      {/* Sidebar toggle button anchored right next to macOS traffic lights (aligned on y=30px) */}
+      <div
+        data-desktop-host={desktopHost ? "true" : undefined}
+        data-floating={!sidebarPresence.shown && activeSection === "chat" ? "true" : undefined}
+        className={`bs-sidebar-toggle-anchor ${
+          !sidebarPresence.shown && activeSection === "chat" ? "bs-glass-capsule" : ""
+        }`}
+      >
+        <Tooltip content={sidebarCollapsed ? t("expandSidebar") : t("collapseSidebar")}>
+          <IconButton
+            label={sidebarCollapsed ? t("expandSidebar") : t("collapseSidebar")}
+            size="sm"
+            pill={!sidebarPresence.shown && activeSection === "chat"}
+            nativeTitle={false}
+            onClick={() => setSidebarCollapsed((prev) => !prev)}
+          >
+            <PanelLeft strokeWidth={1.75} />
+          </IconButton>
+        </Tooltip>
+      </div>
+
       {/* Mobile backdrop for slide-over sidebar drawer (< 768px) */}
-      {!sidebarCollapsed && (
+      {sidebarPresence.mounted && (
         <button
           type="button"
           data-testid="mobile-sidebar-backdrop"
+          data-state={sidebarPresence.shown ? "open" : "closed"}
           aria-label={t("mobileDrawerClose")}
           onClick={() => setSidebarCollapsed(true)}
-          className="md:hidden fixed inset-0 z-[var(--z-backdrop)] bg-[var(--bg-scrim)] backdrop-blur-[2px] border-0 p-0 cursor-default"
+          className="bs-sidebar-backdrop md:hidden fixed inset-0 z-[var(--z-backdrop)] bg-[var(--bg-scrim)] backdrop-blur-[2px] border-0 p-0 cursor-default"
         />
       )}
 
       {/* Left Liquid Glass Sidebar (docked on >= 768px, slide-over drawer on < 768px) */}
-      {!sidebarCollapsed && (
+      {sidebarPresence.mounted && (
+        <div
+          data-state={sidebarPresence.shown ? "open" : "closed"}
+          aria-hidden={sidebarCollapsed || undefined}
+          className="bs-sidebar-shell"
+        >
         <aside
           data-testid="workspace-sidebar"
-          className="fixed md:static inset-y-0 left-0 z-[var(--z-drawer)] md:z-auto w-[264px] md:w-[252px] shrink-0 flex flex-col justify-between px-2.5 bs-mobile-safe-top pb-[max(10px,env(safe-area-inset-bottom))] select-none overflow-hidden bg-[var(--bg-window)] md:bg-transparent shadow-2xl md:shadow-none"
+          data-state={sidebarPresence.shown ? "open" : "closed"}
+          className="bs-sidebar-panel flex flex-col justify-between px-3 pt-[max(6px,env(safe-area-inset-top))] pb-[max(10px,env(safe-area-inset-bottom))] select-none overflow-hidden bg-[var(--bg-window)] md:bg-transparent shadow-2xl md:shadow-none"
         >
           <div className="flex flex-col min-h-0 flex-1">
-            {/* macOS traffic-lights safe zone + drag region */}
+            {/* macOS traffic-lights + sidebar toggle safe zone + top utility actions (Search / Calendar / Add Menu) */}
             <div
               data-tauri-drag-region={desktopHost ? "" : undefined}
-              className={`flex items-center justify-between px-1 ${desktopHost ? "h-10 pt-2" : "h-10"}`}
+              className="h-12 shrink-0 flex items-center justify-end px-1"
             >
-              <div className={`flex items-center gap-1.5 ${desktopHost ? "pl-[68px]" : ""}`}>
-                {session?.mode === "demo" && (
-                  <Badge tone="info" size="sm">
-                    {t("demoBadge")}
-                  </Badge>
-                )}
+              <div className="flex items-center gap-0.5">
+                <Tooltip content={t("searchPlaceholder")} shortcut={searchShortcutHint}>
+                  <IconButton
+                    label={t("searchPlaceholder")}
+                    size="sm"
+                    nativeTitle={false}
+                    onClick={() => {
+                      setSearchOpen(true);
+                      closeSidebarOnMobile();
+                    }}
+                  >
+                    <Search strokeWidth={1.75} />
+                  </IconButton>
+                </Tooltip>
+                <Tooltip content={t("calendarTooltip")}>
+                  <IconButton
+                    label={t("navRoutines")}
+                    size="sm"
+                    nativeTitle={false}
+                    aria-current={activeSection === "routines" ? "page" : undefined}
+                    className={
+                      activeSection === "routines"
+                        ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                        : undefined
+                    }
+                    onClick={() => {
+                      setActiveSection("routines");
+                      closeSidebarOnMobile();
+                    }}
+                  >
+                    <CalendarDays strokeWidth={1.75} />
+                  </IconButton>
+                </Tooltip>
+                <DropdownMenu>
+                  <Tooltip content={t("addMenuLabel")}>
+                    <DropdownMenuTrigger asChild>
+                      <IconButton label={t("addMenuLabel")} size="sm" nativeTitle={false}>
+                        <Plus strokeWidth={1.75} />
+                      </IconButton>
+                    </DropdownMenuTrigger>
+                  </Tooltip>
+                  <DropdownMenuContent align="end" side="bottom">
+                    <DropdownMenuItem
+                      icon={<Bot strokeWidth={1.75} />}
+                      onSelect={() => {
+                        setCreateBotError(null);
+                        setCreateBotOpen(true);
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      {t("addMenuNewBot")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      icon={<Target strokeWidth={1.75} />}
+                      onSelect={() => {
+                        setActiveSection("outcomes");
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      {t("addMenuNewOutcome")}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      icon={<Inbox strokeWidth={1.75} />}
+                      onSelect={() => {
+                        setActiveSection("inbox");
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      <span className="flex items-center justify-between gap-2 w-full">
+                        <span>{t("navInbox")}</span>
+                        {(activity?.needsMeCount ?? 0) > 0 && (
+                          <CountBadge count={activity!.needsMeCount} tone="warning" size="sm" />
+                        )}
+                      </span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      icon={<FolderOpen strokeWidth={1.75} />}
+                      onSelect={() => {
+                        setActiveSection("library");
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      {t("navLibrary")}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      icon={<Blocks strokeWidth={1.75} />}
+                      onSelect={() => {
+                        setActiveSection("plugins");
+                        closeSidebarOnMobile();
+                      }}
+                    >
+                      {t("navPlugins")}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </div>
-              <Tooltip content={t("collapseSidebar")}>
-                <IconButton
-                  label={t("collapseSidebar")}
-                  size="sm"
-                  onClick={() => setSidebarCollapsed(true)}
-                >
-                  <PanelLeft strokeWidth={1.75} />
-                </IconButton>
-              </Tooltip>
             </div>
 
-            {/* Search button triggering global search modal */}
-            <button
-              type="button"
-              onClick={() => {
-                setSearchOpen(true);
-                if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
-                  setSidebarCollapsed(true);
-                }
-              }}
-              className="mt-1.5 w-full text-left cursor-pointer bs-touch-target"
+            {/* Unified scrollable roster (Pinned Grid + 1:1 Bot List) */}
+            <nav
+              aria-label={t("appName")}
+              className="flex-1 min-h-0 overflow-y-auto flex flex-col pr-0.5"
             >
-              <SearchInput
-                readOnly
-                placeholder={t("searchPlaceholder")}
-                shortcutHint={searchShortcutHint}
-                className="pointer-events-none"
-              />
-            </button>
-
-            {/* Primary workspace nav */}
-            <nav className="mt-3 space-y-0.5 text-body-sm" aria-label={t("appName")}>
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeSection === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveSection(item.id);
-                      if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
-                        setSidebarCollapsed(true);
-                      }
-                    }}
-                    className={`w-full h-8 px-2.5 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 transition-colors cursor-pointer bs-touch-target ${
-                      active
-                        ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)] font-medium"
-                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                      <span className="truncate">{item.label}</span>
-                    </span>
-                    {item.badgeCount ? (
-                      <CountBadge count={item.badgeCount} tone={item.badgeTone ?? "warning"} size="sm" />
-                    ) : null}
-                  </button>
-                );
-              })}
-            </nav>
-
-            {/* Bots & Channels list */}
-            <div className="mt-4 flex-1 min-h-0 overflow-y-auto space-y-3 pr-0.5">
-              <div>
-                <div className="px-2.5 pb-1 text-micro text-[var(--text-tertiary)] uppercase">
-                  {t("myBotsHeading")}
-                </div>
-                {snapshot && snapshot.bots.length > 0 ? (
-                  <div className="space-y-0.5">
-                    {snapshot.bots.map((bot, idx) => {
-                      const active = activeSection === "chat" && selectedBot?.id === bot.id;
-                      const initial = bot.name.trim().slice(0, 1).toUpperCase() || "B";
-                      const isRunning = bot.status === "running";
-                      return (
+              {/* Pinned Bots Grid (OutcomeGo-style circular avatars with centered names) */}
+              {pinnedRosterItems.length > 0 && (
+                <div data-testid="sidebar-pinned-grid" className="bs-pinned-grid">
+                  {pinnedRosterItems.map((item) => {
+                    const selected =
+                      activeSection === "chat" &&
+                      (item.kind === "bot"
+                        ? selectedBot?.id === item.bot?.id
+                        : selectedChannelId === item.channelId);
+                    const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
+                    return (
+                      <div
+                        key={item.id}
+                        className="group relative min-w-0"
+                        onContextMenu={(e) => handleRowContextMenu(e, item.id)}
+                      >
                         <button
-                          key={bot.id}
                           type="button"
-                          onClick={() => {
-                            selectBot(bot.id);
-                            if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
-                              setSidebarCollapsed(true);
-                            }
-                          }}
-                          className={`w-full px-2 py-1.5 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-left transition-colors cursor-pointer bs-touch-target ${
-                            active
-                              ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
-                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
-                          }`}
+                          data-selected={selected ? "true" : undefined}
+                          onClick={() => handleSelectRosterItem(item)}
+                          className="bs-pinned-tile bs-touch-target"
                         >
-                          <BotAvatar icon={bot.icon} color={bot.color} size={28}>
-                            <span
-                              className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center text-[12px] font-semibold"
-                              style={{
-                                background: AVATAR_TONES[idx % AVATAR_TONES.length],
-                                color: "var(--avatar-fg)",
-                                boxShadow: "var(--avatar-rim)",
-                              }}
-                            >
-                              {initial}
-                            </span>
-                          </BotAvatar>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-body-sm font-medium text-[var(--text-primary)] truncate">
-                              {bot.name}
-                            </div>
-                            <div className="text-micro text-[var(--text-tertiary)] truncate">
-                              {bot.title || bot.description || bot.status}
-                            </div>
-                          </div>
-                          {isRunning && <StatusDot tone="success" pulse />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="px-2.5 py-2 text-caption text-[var(--text-tertiary)]">
-                    {loading ? t("loading") : t("emptyBots")}
-                  </div>
-                )}
-              </div>
-
-              {snapshot && snapshot.channels.length > 0 && (
-                <div>
-                  <div className="px-2.5 pb-1 text-micro text-[var(--text-tertiary)] uppercase">
-                    {t("channelsHeading")}
-                  </div>
-                  <div className="space-y-0.5">
-                    {snapshot.channels
-                      .filter((c) => !c.hiddenFromSidebar)
-                      .map((chan) => {
-                        const active = activeSection === "chat" && selectedChannel?.id === chan.id;
-                        const unread = unreadByChannel[chan.id] ?? 0;
-                        return (
-                          <button
-                            key={chan.id}
-                            type="button"
-                            onClick={() => {
-                              selectChannel(chan.id);
-                              if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
-                                setSidebarCollapsed(true);
-                              }
-                            }}
-                            className={`w-full h-7 px-2.5 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 text-body-sm cursor-pointer bs-touch-target ${
-                              active
-                                ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)] font-medium"
-                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
-                            }`}
-                          >
-                            <span className="truncate">{chan.name || chan.id}</span>
-                            <span className="flex items-center gap-1 shrink-0">
-                              {unread > 0 && <CountBadge count={unread} tone="danger" size="sm" />}
-                              {chan.kind === "group" && (
-                                <Badge tone="neutral" size="sm">
-                                  {t("groupTag")}
-                                </Badge>
+                          <span className="relative inline-flex shrink-0">
+                            <span className="w-[52px] h-[52px] rounded-full overflow-hidden inline-flex items-center justify-center">
+                              {item.bot ? (
+                                <BotAvatar icon={item.bot.icon} color={item.bot.color} size={52}>
+                                  <span
+                                    className="w-[52px] h-[52px] rounded-full inline-flex items-center justify-center text-[18px] font-semibold"
+                                    style={{
+                                      background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
+                                      color: "var(--avatar-fg)",
+                                      boxShadow: "var(--avatar-rim)",
+                                    }}
+                                  >
+                                    {initial}
+                                  </span>
+                                </BotAvatar>
+                              ) : (
+                                <span
+                                  className="w-[52px] h-[52px] rounded-full inline-flex items-center justify-center"
+                                  style={{
+                                    background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
+                                    color: "var(--avatar-fg)",
+                                    boxShadow: "var(--avatar-rim)",
+                                  }}
+                                >
+                                  <Users className="w-5 h-5" strokeWidth={1.75} />
+                                </span>
                               )}
                             </span>
-                          </button>
-                        );
-                      })}
-                  </div>
+                            {item.isWorking && <span className="bs-working-dot" data-size="pin" />}
+                            {item.unread > 0 && (
+                              <span className="absolute -top-0.5 -right-0.5">
+                                <CountBadge count={item.unread} tone="danger" size="sm" />
+                              </span>
+                            )}
+                          </span>
+                          <span className="mt-1.5 w-full truncate text-center text-[12px] leading-[16px] font-medium text-[var(--text-primary)]">
+                            {item.name}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={t("unpinBot")}
+                          title={t("unpinBot")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            togglePinItem(item.id);
+                          }}
+                          className="absolute top-1 right-1 w-5 h-5 rounded-md inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-active)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+                        >
+                          <PinOff className="w-3 h-3" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
-            </div>
+
+              {/* Unified 1:1 Bot Roster (no separate Bot vs Channel headings) */}
+              {unpinnedRosterItems.length > 0 ? (
+                <div data-testid="sidebar-bot-list" className="space-y-0.5 pb-2">
+                  {unpinnedRosterItems.map((item) => {
+                    const selected =
+                      activeSection === "chat" &&
+                      (item.kind === "bot"
+                        ? selectedBot?.id === item.bot?.id
+                        : selectedChannelId === item.channelId);
+                    const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
+                    return (
+                      <div
+                        key={item.id}
+                        className="group relative"
+                        onContextMenu={(e) => handleRowContextMenu(e, item.id)}
+                      >
+                        <button
+                          type="button"
+                          data-selected={selected ? "true" : undefined}
+                          onClick={() => handleSelectRosterItem(item)}
+                          className="bs-bot-row bs-touch-target"
+                        >
+                          <span className="relative inline-flex shrink-0">
+                            <span className="w-9 h-9 rounded-full overflow-hidden inline-flex items-center justify-center">
+                              {item.bot ? (
+                                <BotAvatar icon={item.bot.icon} color={item.bot.color} size={36}>
+                                  <span
+                                    className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[13px] font-semibold"
+                                    style={{
+                                      background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
+                                      color: "var(--avatar-fg)",
+                                      boxShadow: "var(--avatar-rim)",
+                                    }}
+                                  >
+                                    {initial}
+                                  </span>
+                                </BotAvatar>
+                              ) : (
+                                <span
+                                  className="w-9 h-9 rounded-full inline-flex items-center justify-center"
+                                  style={{
+                                    background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
+                                    color: "var(--avatar-fg)",
+                                    boxShadow: "var(--avatar-rim)",
+                                  }}
+                                >
+                                  <Users className="w-4 h-4" strokeWidth={1.75} />
+                                </span>
+                              )}
+                            </span>
+                            {item.isWorking && <span className="bs-working-dot" data-size="md" />}
+                          </span>
+
+                          <div className="min-w-0 flex-1 pr-5">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-[13.5px] leading-[18px] font-medium text-[var(--text-primary)] truncate">
+                                  {item.name}
+                                </span>
+                                {item.kind === "group" && (
+                                  <Badge tone="neutral" size="sm">
+                                    {t("groupTag")}
+                                  </Badge>
+                                )}
+                              </span>
+                              {item.muted && (
+                                <BellOff
+                                  className="w-3.5 h-3.5 shrink-0 text-[var(--text-tertiary)]"
+                                  strokeWidth={1.75}
+                                />
+                              )}
+                            </div>
+                            {item.preview && (
+                              <div className="mt-0.5 text-[12.5px] leading-[17px] text-[var(--text-tertiary)] truncate">
+                                {item.preview}
+                              </div>
+                            )}
+                          </div>
+
+                          {item.unread > 0 && !item.muted && (
+                            <CountBadge count={item.unread} tone="danger" size="sm" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={t("pinBot")}
+                          title={t("pinBot")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            togglePinItem(item.id);
+                          }}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-active)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+                        >
+                          <Pin className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : pinnedRosterItems.length === 0 ? (
+                <div className="px-2.5 py-4 text-caption text-[var(--text-tertiary)]">
+                  {loading ? t("loading") : t("emptyBots")}
+                </div>
+              ) : null}
+            </nav>
           </div>
 
-          {/* Bottom Space Capsule & Settings Menu */}
-          <div className="pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2">
+          {/* Bottom Account Bar & Connect Apps / Space Menu (OutcomeGo-style footer) */}
+          <div className="pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-1">
             <button
               type="button"
               onClick={() => {
                 setActiveSection("settings");
-                if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
-                  setSidebarCollapsed(true);
-                }
+                closeSidebarOnMobile();
               }}
-              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-[var(--radius-md)] bg-[var(--bg-surface-subtle)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center gap-2 text-left cursor-pointer transition-colors bs-touch-target"
+              className="flex-1 min-w-0 px-2 py-1.5 rounded-[var(--radius-md)] hover:bg-[var(--bg-surface-hover)] flex items-center gap-2.5 text-left cursor-pointer transition-colors bs-touch-target"
             >
-              <StatusDot tone={enterprisePaused ? "danger" : "success"} pulse={!enterprisePaused} />
+              <span className="relative inline-flex shrink-0">
+                <span className="w-8 h-8 rounded-full bg-[var(--bg-surface-active)] border border-[var(--border-subtle)] inline-flex items-center justify-center text-[11px] font-semibold text-[var(--text-primary)]">
+                  {accountInitials(accountDisplayName)}
+                </span>
+                <span className="absolute -bottom-0.5 -right-0.5">
+                  <StatusDot tone={enterprisePaused ? "danger" : "success"} />
+                </span>
+              </span>
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
-                    {isEnterprise
-                      ? snapshot?.spaceContext.enterpriseName ||
-                        session?.enterpriseName ||
-                        t("enterpriseSpace")
-                      : session?.user?.displayName || session?.user?.username || t("personalSpace")}
-                  </span>
-                  {isEnterprise && (
-                    <Badge tone="enterprise" size="sm">
-                      Enterprise
-                    </Badge>
-                  )}
+                <div className="text-[13px] leading-[17px] font-medium text-[var(--text-primary)] truncate">
+                  {accountDisplayName}
                 </div>
-                <div className="text-micro text-[var(--text-tertiary)] truncate tabular-nums">
-                  {enterprisePaused
-                    ? t("disconnected")
-                    : `${t("cursorLabel")} #${cursor}`}
+                <div className="text-[11px] leading-[14px] text-[var(--text-tertiary)] truncate">
+                  {accountSubtitle}
                 </div>
               </div>
             </button>
 
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <IconButton label={t("navSettings")} size="md">
-                  <SlidersHorizontal strokeWidth={1.75} />
+            <div className="flex items-center gap-0.5 shrink-0">
+              <Tooltip content={t("navPlugins")}>
+                <IconButton
+                  label={t("navPlugins")}
+                  size="sm"
+                  nativeTitle={false}
+                  aria-current={activeSection === "plugins" ? "page" : undefined}
+                  className={
+                    activeSection === "plugins"
+                      ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                      : undefined
+                  }
+                  onClick={() => {
+                    setActiveSection("plugins");
+                    closeSidebarOnMobile();
+                  }}
+                >
+                  <Blocks strokeWidth={1.75} />
                 </IconButton>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" side="top">
-                <DropdownMenuLabel>{t("navSettings")}</DropdownMenuLabel>
-                <DropdownMenuItem
-                  icon={<Settings strokeWidth={1.75} />}
-                  onSelect={() => setActiveSection("settings")}
-                >
-                  {t("navSettings")}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  icon={<RefreshCw strokeWidth={1.75} />}
-                  onSelect={() => void refreshSnapshot()}
-                >
-                  {t("refreshSnapshot")}
-                </DropdownMenuItem>
-                {isEnterprise && session?.mode === "demo" && (
-                  <DropdownMenuItem
-                    icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
-                    onSelect={() => setEnterprisePaused(!enterprisePaused)}
-                  >
-                    {enterprisePaused
-                      ? t("enterpriseRestoreConnect")
-                      : t("enterpriseSimulateDisconnect")}
-                  </DropdownMenuItem>
-                )}
-                {session?.mode === "demo" && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuLabel>{t("switchSpace")}</DropdownMenuLabel>
-                    {(["personal", "enterprise"] as const).map((space) => {
-                      const current = session.spaceKind === space;
-                      const Icon = space === "personal" ? UserRound : Building2;
-                      return (
-                        <DropdownMenuItem
-                          key={space}
-                          icon={<Icon strokeWidth={1.75} />}
-                          aria-current={current || undefined}
-                          disabled={busy}
-                          onSelect={() => {
-                            if (!current) void enterDemoMode(space);
-                          }}
-                        >
-                          <span className="flex items-center justify-between gap-2">
-                            {t(space === "personal" ? "personalSpace" : "enterpriseSpace")}
-                            {current && <Check size={15} strokeWidth={2} aria-hidden="true" />}
-                          </span>
-                        </DropdownMenuItem>
-                      );
-                    })}
-                  </>
-                )}
-                {!isHostedWeb && session?.mode === "live" && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      icon={<RefreshCw strokeWidth={1.75} />}
-                      onSelect={() => switchServer()}
-                    >
-                      {t("switchServer")}
-                    </DropdownMenuItem>
-                  </>
-                )}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  danger
-                  icon={<LogOut strokeWidth={1.75} />}
-                  onSelect={() => void signOut()}
-                >
-                  {t("signOut")}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </aside>
-      )}
+              </Tooltip>
 
-      {/* Main Floating Rounded Canvas Card */}
-      <section className="flex-1 min-w-0 bs-canvas-card flex flex-col">
-        {/* Top bar */}
-        <header
-          data-tauri-drag-region={desktopHost ? "" : undefined}
-          className="h-12 shrink-0 px-2 sm:px-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 sm:gap-3 overflow-hidden"
-        >
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            {sidebarCollapsed && (
-              <IconButton
-                label={t("expandSidebar")}
-                size="sm"
-                className="shrink-0"
-                onClick={() => setSidebarCollapsed(false)}
-              >
-                <PanelLeft strokeWidth={1.75} />
-              </IconButton>
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="text-h3 text-[var(--text-primary)] truncate">
-                {activeSection === "chat"
-                  ? selectedBot?.name || selectedChannel?.name || t("navChat")
-                  : activeSection === "settings"
-                    ? t("navSettings")
-                    : navItems.find((n) => n.id === activeSection)?.label || t("appName")}
-              </div>
-              <div className="text-micro text-[var(--text-tertiary)] truncate">
-                {session?.serverUrl || t("chatHeaderSub")}
-              </div>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <IconButton label={t("navSettings")} size="sm">
+                    <SlidersHorizontal strokeWidth={1.75} />
+                  </IconButton>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" side="top">
+                  <DropdownMenuLabel>{accountDisplayName}</DropdownMenuLabel>
+                  <DropdownMenuItem
+                    icon={<Settings strokeWidth={1.75} />}
+                    onSelect={() => {
+                      setActiveSection("settings");
+                      closeSidebarOnMobile();
+                    }}
+                  >
+                    {t("navSettings")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    icon={<Inbox strokeWidth={1.75} />}
+                    onSelect={() => {
+                      setActiveSection("inbox");
+                      closeSidebarOnMobile();
+                    }}
+                  >
+                    {t("navInbox")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    icon={<FolderOpen strokeWidth={1.75} />}
+                    onSelect={() => {
+                      setActiveSection("library");
+                      closeSidebarOnMobile();
+                    }}
+                  >
+                    {t("navLibrary")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    icon={<RefreshCw strokeWidth={1.75} />}
+                    onSelect={() => void refreshSnapshot()}
+                  >
+                    {t("refreshSnapshot")}
+                  </DropdownMenuItem>
+                  {isEnterprise && session?.mode === "demo" && (
+                    <DropdownMenuItem
+                      icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
+                      onSelect={() => setEnterprisePaused(!enterprisePaused)}
+                    >
+                      {enterprisePaused
+                        ? t("enterpriseRestoreConnect")
+                        : t("enterpriseSimulateDisconnect")}
+                    </DropdownMenuItem>
+                  )}
+                  {session?.mode === "demo" && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>{t("switchSpace")}</DropdownMenuLabel>
+                      {(["personal", "enterprise"] as const).map((space) => {
+                        const current = session.spaceKind === space;
+                        const Icon = space === "personal" ? UserRound : Building2;
+                        return (
+                          <DropdownMenuItem
+                            key={space}
+                            icon={<Icon strokeWidth={1.75} />}
+                            aria-current={current || undefined}
+                            disabled={busy}
+                            onSelect={() => {
+                              if (!current) void enterDemoMode(space);
+                            }}
+                          >
+                            <span className="flex items-center justify-between gap-2">
+                              {t(space === "personal" ? "personalSpace" : "enterpriseSpace")}
+                              {current && <Check size={15} strokeWidth={2} aria-hidden="true" />}
+                            </span>
+                          </DropdownMenuItem>
+                        );
+                      })}
+                    </>
+                  )}
+                  {!isHostedWeb && session?.mode === "live" && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        icon={<RefreshCw strokeWidth={1.75} />}
+                        onSelect={() => switchServer()}
+                      >
+                        {t("switchServer")}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    danger
+                    icon={<LogOut strokeWidth={1.75} />}
+                    onSelect={() => void signOut()}
+                  >
+                    {t("signOut")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           </div>
+        </aside>
+        </div>
+      )}
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <Badge
-              tone={streamTone}
-              dot
-              pulse={transport === "sse" && !enterprisePaused}
-              className="hidden md:inline-flex"
+      {/* Main Borderless Canvas */}
+      <section
+        data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
+        className="flex-1 min-w-0 bs-workspace-main flex flex-col relative"
+      >
+        {activeSection === "chat" ? (
+          <>
+            {desktopHost && (
+              <div
+                data-tauri-drag-region=""
+                aria-hidden="true"
+                className="absolute inset-x-0 top-0 h-10 z-[var(--z-sticky)]"
+              />
+            )}
+            {/* Floating Liquid Glass action capsule in top-right (Live Voice + Computer only) */}
+            <div
+              data-testid="chat-floating-actions"
+              className="bs-chat-floating-pill bs-glass-capsule"
             >
-              {t("syncStreamLabel")}: {enterprisePaused ? t("disconnected") : transport.toUpperCase()} · #{cursor}
-            </Badge>
-            <Button
-              variant="secondary"
-              size="xs"
-              className="hidden sm:inline-flex"
-              leftIcon={<Monitor strokeWidth={1.75} />}
-              onClick={() => {
-                setInspectorTab("vnc");
-                setInspectorOpen(true);
-              }}
-            >
-              {t("navVnc")}
-            </Button>
-            <Button
-              variant="secondary"
-              size="xs"
-              className="hidden sm:inline-flex"
-              leftIcon={<AudioLines strokeWidth={1.75} />}
-              onClick={() => {
-                setInspectorTab("voice");
-                setInspectorOpen(true);
-              }}
-            >
-              {t("navLiveVoice")}
-            </Button>
-            <IconButton label={t("searchPlaceholder")} size="sm" onClick={() => setSearchOpen(true)}>
-              <Search strokeWidth={1.75} />
-            </IconButton>
-            <IconButton
-              label={t("activityPanelTitle")}
-              size="sm"
-              onClick={() => setInspectorOpen(!inspectorOpen)}
-            >
-              <PanelRight strokeWidth={1.75} />
-            </IconButton>
-          </div>
-        </header>
+              <Tooltip content={t("chatLiveVoiceBtn")}>
+                <IconButton
+                  label={t("chatLiveVoiceBtn")}
+                  size="sm"
+                  pill
+                  nativeTitle={false}
+                  aria-pressed={inspectorOpen && inspectorTab === "voice"}
+                  className={
+                    inspectorOpen && inspectorTab === "voice"
+                      ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (inspectorOpen && inspectorTab === "voice") {
+                      setInspectorOpen(false);
+                    } else {
+                      setInspectorTab("voice");
+                      setInspectorOpen(true);
+                    }
+                  }}
+                >
+                  <Phone strokeWidth={1.75} />
+                </IconButton>
+              </Tooltip>
+              <Tooltip content={t("chatComputerBtn")}>
+                <IconButton
+                  label={t("chatComputerBtn")}
+                  size="sm"
+                  pill
+                  nativeTitle={false}
+                  aria-pressed={inspectorOpen && inspectorTab === "vnc"}
+                  className={
+                    inspectorOpen && inspectorTab === "vnc"
+                      ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (inspectorOpen && inspectorTab === "vnc") {
+                      setInspectorOpen(false);
+                    } else {
+                      setInspectorTab("vnc");
+                      setInspectorOpen(true);
+                    }
+                  }}
+                >
+                  <Monitor strokeWidth={1.75} />
+                </IconButton>
+              </Tooltip>
+            </div>
+          </>
+        ) : (
+          /* Non-chat views keep a lightweight section header */
+          <header
+            data-tauri-drag-region={desktopHost ? "" : undefined}
+            data-desktop-host={desktopHost ? "true" : undefined}
+            data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
+            className="bs-workspace-header h-[54px] pt-[6px] shrink-0 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 sm:gap-3 overflow-hidden"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="text-h3 text-[var(--text-primary)] truncate">
+                {sectionTitles[activeSection] || t("appName")}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <Badge
+                tone={streamTone}
+                dot
+                pulse={transport === "sse" && !enterprisePaused}
+                className="hidden md:inline-flex"
+              >
+                {t("syncStreamLabel")}: {enterprisePaused ? t("disconnected") : transport.toUpperCase()} · #{cursor}
+              </Badge>
+              <IconButton
+                label={t("activityPanelTitle")}
+                size="sm"
+                aria-pressed={inspectorOpen}
+                className={inspectorOpen ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]" : undefined}
+                onClick={() => setInspectorOpen(!inspectorOpen)}
+              >
+                <PanelRight strokeWidth={1.75} />
+              </IconButton>
+            </div>
+          </header>
+        )}
 
         {/* Workspace-level Status Banners (Outage / Disconnect / Tray Notice) */}
         {((isEnterprise && enterprisePaused) ||
@@ -1199,7 +1681,7 @@ export function WorkspaceShell({
             data-testid="workspace-banner-slot"
             data-chat-floating={activeSection === "chat" ? "true" : "false"}
             data-desktop-host={desktopHost ? "true" : undefined}
-            data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
+            data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
             className="bs-workspace-banner-slot shrink-0 flex flex-col gap-2"
           >
             {/* Enterprise Fail-Closed Outage Banner */}
@@ -1300,13 +1782,17 @@ export function WorkspaceShell({
             api={api}
             bridge={bridge}
             authScope={session?.authScope ?? "default"}
-            channelId={selectedChannel?.id ?? null}
-            channelTitle={selectedChannel?.name || selectedBot?.name || t("navChat")}
+            channelId={selectedChannelId ?? selectedChannel?.id ?? null}
+            channelTitle={selectedBot?.name || selectedChannel?.name || t("navChat")}
             bots={snapshot?.bots ?? []}
             locale={locale}
             enterprisePaused={enterprisePaused}
             isEnterprise={isEnterprise}
-            refreshSeq={(selectedChannel ? (channelEventSeq[selectedChannel.id] ?? 0) : 0) + reconnectSeq}
+            refreshSeq={
+              ((selectedChannelId ?? selectedChannel?.id)
+                ? (channelEventSeq[(selectedChannelId ?? selectedChannel?.id)!] ?? 0)
+                : 0) + reconnectSeq
+            }
             stopBranchSignal={stopBranchSignal}
             queuedPrompt={queuedPrompt}
             onPreviewAttachment={setPreviewDoc}
@@ -1345,14 +1831,26 @@ export function WorkspaceShell({
       </section>
 
       {/* Right-side Inspector: docked on >=1024px, floating overlay drawer on narrow/mobile viewports */}
-      {inspectorOpen && (
+      {inspectorPresence.mounted && (
         <>
-          <aside className="hidden lg:flex w-[360px] shrink-0 bs-canvas-card flex-col">
-            {inspectorBody}
+          <aside
+            data-testid="workspace-inspector"
+            data-state={inspectorPresence.shown ? "open" : "closed"}
+            aria-hidden={!inspectorOpen || undefined}
+            className="bs-inspector-shell hidden lg:block"
+          >
+            <div
+              data-state={inspectorPresence.shown ? "open" : "closed"}
+              className="bs-inspector-panel flex flex-col"
+            >
+              {inspectorBody}
+            </div>
           </aside>
           <aside
             data-testid="inspector-mobile-drawer"
-            className="lg:hidden fixed inset-y-2 right-2 z-[var(--z-drawer)] w-[min(360px,calc(100vw-16px))] bs-canvas-card flex flex-col shadow-xl"
+            data-state={inspectorPresence.shown ? "open" : "closed"}
+            aria-hidden={!inspectorOpen || undefined}
+            className="bs-inspector-drawer lg:hidden fixed inset-y-2 right-2 z-[var(--z-drawer)] w-[min(360px,calc(100vw-16px))] bs-canvas-card flex flex-col shadow-xl"
           >
             {inspectorBody}
           </aside>
@@ -1374,6 +1872,108 @@ export function WorkspaceShell({
           setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}` });
         }}
       />
+
+      {/* Sidebar Bot Row Right-Click Context Menu (Pin / Unpin) */}
+      {contextMenu && (
+        <div
+          role="menu"
+          className="bs-menu bs-glass-overlay fixed min-w-[148px]"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)]"
+            onClick={() => {
+              togglePinItem(contextMenu.itemId);
+              setContextMenu(null);
+            }}
+          >
+            <span className="bs-menu-item-icon">
+              {pinnedSet.has(contextMenu.itemId) ? (
+                <PinOff strokeWidth={1.75} />
+              ) : (
+                <Pin strokeWidth={1.75} />
+              )}
+            </span>
+            <span>{pinnedSet.has(contextMenu.itemId) ? t("unpinBot") : t("pinBot")}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Create New Bot Modal */}
+      <Modal
+        open={createBotOpen}
+        onOpenChange={(open) => {
+          setCreateBotOpen(open);
+          if (!open) setCreateBotError(null);
+        }}
+        title={t("createBotModalTitle")}
+        maxWidthClass="max-w-[420px]"
+      >
+        <form onSubmit={handleCreateBotSubmit} className="space-y-4">
+          <div className="flex items-center gap-3">
+            <span className="w-14 h-14 rounded-full overflow-hidden shrink-0 inline-flex items-center justify-center bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
+              <BotAvatar
+                icon={newBotPreviewLook.icon}
+                color={newBotPreviewLook.color}
+                size={56}
+              />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-body-sm font-medium text-[var(--text-primary)] truncate">
+                {newBotName.trim() || t("onbBotTitle")}
+              </div>
+              <div className="text-caption text-[var(--text-tertiary)] truncate">
+                {newBotTitle.trim() || t("onbBotSubtitle")}
+              </div>
+            </div>
+          </div>
+
+          <Input
+            label={t("onbBotNameLabel")}
+            value={newBotName}
+            onChange={(e) => setNewBotName(e.target.value)}
+            placeholder={t("createBotNamePlaceholder")}
+            autoFocus
+            required
+          />
+
+          <Input
+            label={t("onbBotRoleLabel")}
+            value={newBotTitle}
+            onChange={(e) => setNewBotTitle(e.target.value)}
+            placeholder={t("createBotRolePlaceholder")}
+          />
+
+          {createBotError && (
+            <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
+              {createBotError}
+            </p>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setCreateBotOpen(false)}
+              disabled={creatingBot}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              loading={creatingBot}
+              disabled={!newBotName.trim() || creatingBot}
+            >
+              {creatingBot ? t("onbCreatingBot") : t("onbCreateBotBtn")}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Global Search Modal */}
       <Modal
