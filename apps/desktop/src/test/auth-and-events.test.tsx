@@ -1,11 +1,12 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { App } from "../app/App";
 import { AuthGate } from "../app/AuthGate";
 import { TooltipProvider } from "../components/ui";
 import { APP_MESSAGES } from "../i18n";
 import type { WorkspaceApi } from "../lib/api-client";
 import { EventStreamClient, parseSseChunk } from "../lib/event-stream";
-import { DEFAULT_HOST_PREFS, type HostBridge } from "../lib/host-bridge";
+import { DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
 import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
 import { AuthProvider } from "../stores/auth";
 import { applyEventsToSnapshot, WorkspaceProvider } from "../stores/workspace";
@@ -310,6 +311,25 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
 
     await screen.findByText(/目标地址是个人服务器/);
     expect(mockApi.getAuthConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the component gallery out of the entry header and workspace menu", async ({ onTestFinished }) => {
+    const hosted = vi.spyOn(hostBridge, "isHostedWeb", "get").mockReturnValue(false);
+    const saveProfile = vi.spyOn(hostBridge, "writeLastProfile").mockImplementation(() => {});
+    onTestFinished(() => {
+      hosted.mockRestore();
+      saveProfile.mockRestore();
+    });
+
+    render(<App />);
+    const demo = await screen.findByRole("button", { name: "体验个人空间 Demo" });
+    expect(screen.queryByRole("button", { name: /组件画廊/ })).not.toBeInTheDocument();
+
+    fireEvent.click(demo);
+    const settings = await screen.findByRole("button", { name: "设置" });
+    fireEvent.keyDown(settings, { key: "Enter" });
+    await screen.findByRole("menuitem", { name: "刷新快照" });
+    expect(screen.queryByRole("menuitem", { name: /组件画廊/ })).not.toBeInTheDocument();
   });
 
   it("hides model settings completely in Enterprise Demo and displays them in Personal Demo", async () => {

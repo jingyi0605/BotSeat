@@ -1,7 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from "react";
-import { ArrowLeft } from "lucide-react";
-import { Button, TooltipProvider } from "../components/ui";
-import { translate } from "../i18n";
+import { TooltipProvider } from "../components/ui";
 import { hostBridge } from "../lib/host-bridge";
 import {
   applyThemeToDocument,
@@ -14,11 +12,9 @@ import {
 import { AuthProvider } from "../stores/auth";
 import { WorkspaceProvider } from "../stores/workspace";
 import { AuthGate } from "./AuthGate";
-import { DesignShowcase } from "./DesignShowcase";
 
 export function App() {
   const [theme, setTheme] = useState<ThemeState>(DEFAULT_THEME_STATE);
-  const [showShowcase, setShowShowcase] = useState(false);
   const desktopHost = hostBridge.isDesktop;
 
   // Hydrate saved preferences and native OS glass capabilities on mount
@@ -86,27 +82,6 @@ export function App() {
     });
   };
 
-  const allowDevShowcase = import.meta.env.DEV;
-
-  if (showShowcase && allowDevShowcase) {
-    return (
-      <div className="relative">
-        <div className="fixed bottom-4 left-4 z-[var(--z-toast)]">
-          <Button
-            variant="primary"
-            size="sm"
-            pill
-            leftIcon={<ArrowLeft strokeWidth={1.75} />}
-            onClick={() => setShowShowcase(false)}
-          >
-            {translate(theme.locale, "backToApp")}
-          </Button>
-        </div>
-        <DesignShowcase />
-      </div>
-    );
-  }
-
   return (
     <TooltipProvider>
       <AuthProvider>
@@ -122,7 +97,6 @@ export function App() {
             onChangeAppearance={handleAppearance}
             onChangeAccent={handleAccent}
             onToggleGlassDisabled={handleToggleGlass}
-            onOpenShowcase={allowDevShowcase ? () => setShowShowcase(true) : undefined}
           />
         </WorkspaceProvider>
       </AuthProvider>

@@ -16,7 +16,6 @@ export interface AuthGateProps {
   onChangeAppearance: (appearance: AppearanceMode) => void;
   onChangeAccent: (accent: AccentColor) => void;
   onToggleGlassDisabled: (disabled: boolean) => void;
-  onOpenShowcase?: () => void;
 }
 
 export function AuthGate(props: AuthGateProps) {
@@ -39,7 +38,6 @@ export function AuthGate(props: AuthGateProps) {
         desktopHost={props.desktopHost}
         onChangeLocale={props.onChangeLocale}
         onChangeAppearance={props.onChangeAppearance}
-        onOpenShowcase={props.onOpenShowcase}
       />
     );
   }

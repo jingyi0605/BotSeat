@@ -10,7 +10,6 @@ import {
   LogOut,
   MessageSquare,
   Monitor,
-  Palette,
   PanelLeft,
   PanelRight,
   RefreshCw,
@@ -75,7 +74,6 @@ export interface WorkspaceShellProps {
   onChangeAppearance: (appearance: AppearanceMode) => void;
   onChangeAccent: (accent: AccentColor) => void;
   onToggleGlassDisabled: (disabled: boolean) => void;
-  onOpenShowcase?: () => void;
 }
 
 const AVATAR_TONES = [
@@ -423,7 +421,6 @@ export function WorkspaceShell({
   onChangeAppearance,
   onChangeAccent,
   onToggleGlassDisabled,
-  onOpenShowcase,
 }: WorkspaceShellProps) {
   const { api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb } =
     useAuth();
@@ -1052,14 +1049,6 @@ export function WorkspaceShell({
                     {enterprisePaused
                       ? t("enterpriseRestoreConnect")
                       : t("enterpriseSimulateDisconnect")}
-                  </DropdownMenuItem>
-                )}
-                {onOpenShowcase && (
-                  <DropdownMenuItem
-                    icon={<Palette strokeWidth={1.75} />}
-                    onSelect={onOpenShowcase}
-                  >
-                    {t("openShowcase")}
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuSeparator />

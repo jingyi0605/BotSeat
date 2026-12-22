@@ -13,8 +13,6 @@ export const ZH_CN = {
   edit: "修改",
   signOut: "退出登录",
   switchServer: "切换服务器",
-  openShowcase: "组件画廊（开发）",
-  backToApp: "返回应用",
   demoBadge: "Demo 模式",
   personalSpace: "个人空间",
   enterpriseSpace: "企业空间",

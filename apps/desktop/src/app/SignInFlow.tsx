@@ -5,7 +5,6 @@ import {
   Building2,
   HardDrive,
   Moon,
-  Palette,
   Server,
   ShieldAlert,
   Sparkles,
@@ -32,7 +31,6 @@ export interface SignInFlowProps {
   desktopHost: boolean;
   onChangeLocale: (locale: Locale) => void;
   onChangeAppearance: (appearance: AppearanceMode) => void;
-  onOpenShowcase?: () => void;
 }
 
 export function SignInFlow({
@@ -41,7 +39,6 @@ export function SignInFlow({
   desktopHost,
   onChangeLocale,
   onChangeAppearance,
-  onOpenShowcase,
 }: SignInFlowProps) {
   const {
     phase,
@@ -147,16 +144,6 @@ export function SignInFlow({
               { value: "en-US", label: "EN" },
             ]}
           />
-          {onOpenShowcase && (
-            <Button
-              variant="glass"
-              size="xs"
-              leftIcon={<Palette strokeWidth={1.75} />}
-              onClick={onOpenShowcase}
-            >
-              {t("openShowcase")}
-            </Button>
-          )}
         </div>
       </header>
 

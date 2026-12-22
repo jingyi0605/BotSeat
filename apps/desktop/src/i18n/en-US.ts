@@ -15,8 +15,6 @@ export const EN_US: Record<AppMessageKey, string> = {
   edit: "Edit",
   signOut: "Sign Out",
   switchServer: "Switch Server",
-  openShowcase: "UI Showcase (Dev)",
-  backToApp: "Back to App",
   demoBadge: "Demo Mode",
   personalSpace: "Personal Space",
   enterpriseSpace: "Enterprise Space",
