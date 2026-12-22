@@ -79,6 +79,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   enterprisePausedTitle: "Enterprise Space Connection Paused",
   enterprisePausedDesc:
     "BotSeat Hub is currently unreachable. Affected tasks are safely halted and will never fall back to personal servers or personal models.",
+  enterprisePausedBannerDesc: "Tasks safely paused",
   enterpriseRetryBtn: "Reconnect Enterprise Hub",
   enterpriseSimulateDisconnect: "Simulate Hub Outage",
   enterpriseRestoreConnect: "Restore Hub Link",
@@ -87,7 +88,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   connectingToServer: "Connecting to BotSeat…",
   reconnectingAutoHint: "The workspace will load automatically once the connection recovers.",
   connectionLostBannerTitle: "Disconnected from server",
-  connectionLostBannerDesc: "Reconnecting automatically. Latest state will reload once connected.",
+  connectionLostBannerDesc: "Reconnecting...",
   useDifferentServer: "Use a different server",
 
   // Workspace chrome & navigation
@@ -579,7 +580,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   assetOpenWithBtn: "Open With...",
   assetRevealBtn: "Reveal in Folder",
   assetOpenBlockedPrefix: "External open blocked:",
-  trayFirstHideNotice: "BotSeat is running in the system tray. Click the tray icon anytime to restore.",
+  trayFirstHideNotice: "Running in the system tray. Click the icon to restore.",
   localDeployPreflightTitle: "Host Environment Preflight",
   localDeployDownloadCliBtn: "Verify & Download botseat CLI",
   localDeployResumeDetected: "Unfinished deployment state (deploy-state.json) found; starting will resume automatically.",

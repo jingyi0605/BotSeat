@@ -69,6 +69,7 @@ export const ZH_CN = {
   // Enterprise Fail-Closed guard
   enterprisePausedTitle: "企业空间连接已中断",
   enterprisePausedDesc: "当前企业 Hub 不可达，受影响任务已安全暂停。系统绝不会自动切换或回退至个人服务器或个人模型。",
+  enterprisePausedBannerDesc: "任务已安全暂停",
   enterpriseRetryBtn: "重新连接企业 Hub",
   enterpriseSimulateDisconnect: "模拟 Hub 断连",
   enterpriseRestoreConnect: "恢复 Hub 连接",
@@ -76,7 +77,7 @@ export const ZH_CN = {
   connectingToServer: "正在连接到 BotSeat…",
   reconnectingAutoHint: "连接恢复后将自动加载主页面。",
   connectionLostBannerTitle: "与服务器的连接已断开",
-  connectionLostBannerDesc: "正在自动重连，恢复连接后将自动同步最新状态。",
+  connectionLostBannerDesc: "正在自动重连",
   useDifferentServer: "切换其他服务器",
 
   // Workspace chrome & navigation
@@ -566,7 +567,7 @@ export const ZH_CN = {
   assetOpenWithBtn: "选择打开方式",
   assetRevealBtn: "在访达/文件夹中显示",
   assetOpenBlockedPrefix: "外部打开已拦截：",
-  trayFirstHideNotice: "BotSeat 已最小化至系统托盘并在后台持续运行，点击托盘图标可随时恢复。",
+  trayFirstHideNotice: "已最小化至系统托盘，点击图标可随时恢复",
   localDeployPreflightTitle: "本机环境预检",
   localDeployDownloadCliBtn: "安全校验下载 botseat CLI",
   localDeployResumeDetected: "检测到上次未完成的部署状态（deploy-state.json），继续部署将自动续跑。",

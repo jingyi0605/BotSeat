@@ -100,6 +100,7 @@ export function CardFooter({ className, ...props }: React.HTMLAttributes<HTMLDiv
 
 export interface BannerProps extends React.HTMLAttributes<HTMLDivElement> {
   tone: "danger" | "warning" | "info" | "success" | "enterprise";
+  variant?: "default" | "capsule";
   icon?: React.ReactNode;
   heading?: React.ReactNode;
   action?: React.ReactNode;
@@ -108,11 +109,13 @@ export interface BannerProps extends React.HTMLAttributes<HTMLDivElement> {
 }
 
 /**
- * Full-width status banner. A tone-tinted gradient over an opaque base keeps
- * it legible on glass, while body copy stays in --text-primary for calm.
+ * Status banner. A tone-tinted gradient over an opaque base keeps it legible
+ * on glass, while body copy stays in --text-primary for calm. The `capsule`
+ * variant matches the 36px Liquid Glass floating controls in the chat header.
  */
 export function Banner({
   tone,
+  variant = "default",
   icon,
   heading,
   action,
@@ -126,6 +129,7 @@ export function Banner({
     <div
       role={tone === "danger" ? "alert" : "status"}
       data-tone={tone}
+      data-variant={variant}
       className={cn("bs-banner", className)}
       {...props}
     >
@@ -134,11 +138,13 @@ export function Banner({
           {icon}
         </span>
       )}
-      <div className="min-w-0 flex-1">
+      <div className="bs-banner-body min-w-0 flex-1">
         {heading && <div className="bs-banner-heading">{heading}</div>}
-        <div className={cn(heading ? "text-[var(--text-secondary)]" : "text-[var(--text-primary)]")}>
-          {children}
-        </div>
+        {children && (
+          <div className={cn("bs-banner-desc", heading ? "text-[var(--text-secondary)]" : "text-[var(--text-primary)]")}>
+            {children}
+          </div>
+        )}
       </div>
       {(action || onDismiss) && (
         <div className="flex shrink-0 items-center gap-1.5">

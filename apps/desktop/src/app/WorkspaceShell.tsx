@@ -1191,69 +1191,82 @@ export function WorkspaceShell({
           </div>
         </header>
 
-        {/* Enterprise Fail-Closed Outage Banner */}
-        {isEnterprise && enterprisePaused && (
-          <div className="px-4 pt-3">
-            <Banner
-              tone="danger"
-              heading={t("enterprisePausedTitle")}
-              icon={<AlertTriangle strokeWidth={1.75} />}
-              action={
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={() => {
-                    if (session?.mode === "demo") {
-                      setEnterprisePaused(false);
-                    } else {
-                      nudgeReconnect();
-                    }
-                  }}
-                >
-                  {t("enterpriseRetryBtn")}
-                </Button>
-              }
-            >
-              {t("enterprisePausedDesc")}
-            </Banner>
-          </div>
-        )}
+        {/* Workspace-level Status Banners (Outage / Disconnect / Tray Notice) */}
+        {((isEnterprise && enterprisePaused) ||
+          (!isEnterprise && session?.mode === "live" && transport === "disconnected" && loadError) ||
+          trayNoticeOpen) && (
+          <div
+            data-testid="workspace-banner-slot"
+            data-chat-floating={activeSection === "chat" ? "true" : "false"}
+            data-desktop-host={desktopHost ? "true" : undefined}
+            data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
+            className="bs-workspace-banner-slot shrink-0 flex flex-col gap-2"
+          >
+            {/* Enterprise Fail-Closed Outage Banner */}
+            {isEnterprise && enterprisePaused && (
+              <Banner
+                tone="danger"
+                variant="capsule"
+                title={t("enterprisePausedDesc")}
+                heading={t("enterprisePausedTitle")}
+                icon={<AlertTriangle strokeWidth={1.75} />}
+                action={
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    pill
+                    onClick={() => {
+                      if (session?.mode === "demo") {
+                        setEnterprisePaused(false);
+                      } else {
+                        nudgeReconnect();
+                      }
+                    }}
+                  >
+                    {t("enterpriseRetryBtn")}
+                  </Button>
+                }
+              >
+                {t("enterprisePausedBannerDesc")}
+              </Banner>
+            )}
 
-        {/* Personal Space Live Disconnect / Auto-Reconnect Banner */}
-        {!isEnterprise && session?.mode === "live" && transport === "disconnected" && loadError && (
-          <div className="px-4 pt-3">
-            <Banner
-              tone="warning"
-              heading={t("connectionLostBannerTitle")}
-              icon={<WifiOff strokeWidth={1.75} />}
-              action={
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={() => nudgeReconnect()}
-                >
-                  {t("retry")}
-                </Button>
-              }
-            >
-              {t("connectionLostBannerDesc")}
-            </Banner>
-          </div>
-        )}
+            {/* Personal Space Live Disconnect / Auto-Reconnect Banner */}
+            {!isEnterprise && session?.mode === "live" && transport === "disconnected" && loadError && (
+              <Banner
+                tone="warning"
+                variant="capsule"
+                heading={t("connectionLostBannerTitle")}
+                icon={<WifiOff strokeWidth={1.75} />}
+                action={
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    pill
+                    onClick={() => nudgeReconnect()}
+                  >
+                    {t("retry")}
+                  </Button>
+                }
+              >
+                {t("connectionLostBannerDesc")}
+              </Banner>
+            )}
 
-        {/* First-time Close-to-Tray Background Notice */}
-        {trayNoticeOpen && (
-          <div className="px-4 pt-3">
-            <Banner
-              tone="info"
-              action={
-                <Button variant="ghost" size="xs" onClick={() => setTrayNoticeOpen(false)}>
-                  {t("close")}
-                </Button>
-              }
-            >
-              {t("trayFirstHideNotice")}
-            </Banner>
+            {/* First-time Close-to-Tray Background Notice */}
+            {trayNoticeOpen && (
+              <Banner
+                tone="info"
+                variant="capsule"
+                action={
+                  <Button variant="ghost" size="xs" pill onClick={() => setTrayNoticeOpen(false)}>
+                    {t("close")}
+                  </Button>
+                }
+              >
+                {t("trayFirstHideNotice")}
+              </Banner>
+            )}
           </div>
         )}
 
