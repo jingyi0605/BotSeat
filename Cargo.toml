@@ -21,6 +21,7 @@ license = "MIT"
 [workspace.dependencies]
 botseat-core = { version = "0.1.0", path = "crates/botseat-core" }
 botseat-db = { version = "0.1.0", path = "crates/botseat-db" }
+botseat-computer = { version = "0.1.0", path = "crates/botseat-computer" }
 botseat-messaging = { version = "0.1.0", path = "crates/botseat-messaging" }
 botseat-server = { version = "0.1.0", path = "crates/botseat-server" }
 botseat-worker = { version = "0.1.0", path = "crates/botseat-worker" }
@@ -73,6 +74,11 @@ flate2 = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+portable-pty = "0.9"
+calamine = "0.40"
+rust_xlsxwriter = "0.107"
+socket2 = { version = "0.6", features = ["all"] }
 
 [profile.release]
 opt-level = "s"

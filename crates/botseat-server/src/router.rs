@@ -243,6 +243,7 @@ pub fn build_api_router(state: AppState) -> Router {
     // Outcome delivery, decision inbox, human work, reviews, recovery & Materials Space (`Spec 006`)
     let router = outcome::mount_outcome_routes(router);
     let mut router = library::mount_library_routes(router)
+        .merge(crate::spec007::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

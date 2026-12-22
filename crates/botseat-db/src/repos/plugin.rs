@@ -1,7 +1,10 @@
 //! Domain 7 repository: plugins, connections, external messaging, approval requests, process secrets.
 
+use botseat_core::enums::ApprovalStatus;
 use botseat_core::models::{ApprovalRequest, PluginConnection, PluginInstallation, ProcessSecret};
+use serde_json::Value;
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
 use crate::error::DbError;
 
@@ -105,6 +108,75 @@ impl PluginRepo {
         Ok(())
     }
 
+    pub async fn get_approval_request(&self, id: Uuid) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                   status, policy_version, read_lease_digest, request_payload, decision_payload,
+                   expires_at, decided_at, consumed_at, created_at, updated_at
+            FROM approval_requests
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    pub async fn get_approval_by_source_call(
+        &self,
+        source_call_id: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                   status, policy_version, read_lease_digest, request_payload, decision_payload,
+                   expires_at, decided_at, consumed_at, created_at, updated_at
+            FROM approval_requests
+            WHERE source_call_id = $1
+            "#,
+        )
+        .bind(source_call_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Atomic CAS status transition for `approval_requests` (e.g. `verification_pending` ->
+    /// `approval_pending` -> `approved` -> `consumed`).
+    pub async fn transition_approval_status(
+        &self,
+        id: Uuid,
+        expected_status: ApprovalStatus,
+        next_status: ApprovalStatus,
+        decision_payload: Option<&Value>,
+        mark_consumed: bool,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = $3,
+                decision_payload = COALESCE($4, decision_payload),
+                decided_at = CASE WHEN $3 IN ('approved', 'denied') THEN now() ELSE decided_at END,
+                consumed_at = CASE WHEN $5 THEN now() ELSE consumed_at END,
+                updated_at = now()
+            WHERE id = $1 AND status = $2
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(expected_status.as_str())
+        .bind(next_status.as_str())
+        .bind(decision_payload)
+        .bind(mark_consumed)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
     pub async fn upsert_process_secret(&self, s: &ProcessSecret) -> Result<(), DbError> {
         sqlx::query(
             r#"
@@ -159,4 +231,27 @@ impl PluginRepo {
         })
         .transpose()
     }
+}
+
+fn row_to_approval(r: &sqlx::postgres::PgRow) -> Result<ApprovalRequest, DbError> {
+    Ok(ApprovalRequest {
+        id: r.try_get("id")?,
+        kind: r.try_get::<String, _>("kind")?.parse()?,
+        owner_user_id: r.try_get("owner_user_id")?,
+        bot_id: r.try_get("bot_id")?,
+        run_id: r.try_get("run_id")?,
+        channel_id: r.try_get("channel_id")?,
+        message_id: r.try_get("message_id")?,
+        source_call_id: r.try_get("source_call_id")?,
+        status: r.try_get::<String, _>("status")?.parse()?,
+        policy_version: r.try_get("policy_version")?,
+        read_lease_digest: r.try_get("read_lease_digest")?,
+        request_payload: r.try_get("request_payload")?,
+        decision_payload: r.try_get("decision_payload")?,
+        expires_at: r.try_get("expires_at")?,
+        decided_at: r.try_get("decided_at")?,
+        consumed_at: r.try_get("consumed_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
 }

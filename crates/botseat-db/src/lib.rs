@@ -34,8 +34,9 @@ pub use migrate::{EXPECTED_PHYSICAL_TABLE_COUNT, MigrationReport, run_migrations
 pub use pool::{PgPoolFactory, validate_test_database_url};
 pub use queue::{JOBS_NOTIFY_CHANNEL, JobFailOutcome, JobQueueRepo};
 pub use repos::{
-    AddMemoryInput, AuthoritativeRunContext, AutomationRepo, BotRepo, CalDavWriteBackPrecondition,
-    ChannelRepo, CreateRoutineInput, DelegationBatchResult, EnterpriseRepo, IdentityRepo,
+    AddMemoryInput, AuthoritativeRunContext, AutomationRepo, BotRepo, BoundBotPreservationInfo,
+    CalDavWriteBackPrecondition, ChannelRepo, ComputersRepo, CreateRoutineInput,
+    DelegationBatchResult, EnterpriseRepo, HostMachineGrantsRepo, IdentityRepo,
     InferenceProviderRepo, InferenceSelectionSettings, LibraryListPage, LibraryQuery, LibraryRepo,
     LibraryScopeCounts, LibraryTagFacet, MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER, ModelSettingsRepo,
     ModelUsageRepo, OutcomeEventMeta, OutcomeInboxItem, OutcomeInboxPage, OutcomeInboxQuery,

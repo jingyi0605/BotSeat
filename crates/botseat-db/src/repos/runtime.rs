@@ -1,6 +1,7 @@
 //! Domain 4 repository: runs, bot_run_leases ((bot_id, scope) parallel leases), retired_agents.
 
-use botseat_core::models::{BotRunLease, RetiredAgent, Run};
+use botseat_core::enums::{RunStatus, SideEffectState};
+use botseat_core::models::{BotRunLease, RetiredAgent, Run, RunItem, RunSideEffect};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -313,5 +314,194 @@ impl RuntimeRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn insert_run_item(&self, item: &RunItem) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO run_items (id, run_id, sequence, kind, status, payload, created_at, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+        )
+        .bind(item.id)
+        .bind(item.run_id)
+        .bind(item.sequence)
+        .bind(item.kind.as_str())
+        .bind(&item.status)
+        .bind(&item.payload)
+        .bind(item.created_at)
+        .bind(item.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_run_items(&self, run_id: Uuid) -> Result<Vec<RunItem>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, run_id, sequence, kind, status, payload, created_at, updated_at
+            FROM run_items
+            WHERE run_id = $1
+            ORDER BY sequence ASC
+            "#,
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| -> Result<RunItem, DbError> {
+                Ok(RunItem {
+                    id: r.try_get("id")?,
+                    run_id: r.try_get("run_id")?,
+                    sequence: r.try_get("sequence")?,
+                    kind: r.try_get::<String, _>("kind")?.parse()?,
+                    status: r.try_get("status")?,
+                    payload: r.try_get("payload")?,
+                    created_at: r.try_get("created_at")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Update `runs.status`, independent `runs.pause_reason_code`, and `runs.external_side_effect_state`.
+    pub async fn update_run_pause_state(
+        &self,
+        run_id: Uuid,
+        status: RunStatus,
+        pause_reason_code: Option<&str>,
+        external_side_effect_state: SideEffectState,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE runs
+            SET status = $2,
+                pause_reason_code = $3,
+                external_side_effect_state = $4,
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(run_id)
+        .bind(status.as_str())
+        .bind(pause_reason_code)
+        .bind(external_side_effect_state.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    pub async fn insert_side_effect(&self, se: &RunSideEffect) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO run_side_effects (
+                id, action_id, run_id, bot_id, computer_id, action_type, classification,
+                target_summary, external_ref, state, verification_decision, verified_by_user_id,
+                created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            ON CONFLICT (action_id) DO NOTHING
+            "#,
+        )
+        .bind(se.id)
+        .bind(&se.action_id)
+        .bind(se.run_id)
+        .bind(se.bot_id)
+        .bind(se.computer_id)
+        .bind(&se.action_type)
+        .bind(&se.classification)
+        .bind(&se.target_summary)
+        .bind(&se.external_ref)
+        .bind(se.state.as_str())
+        .bind(&se.verification_decision)
+        .bind(&se.verified_by_user_id)
+        .bind(se.created_at)
+        .bind(se.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_side_effects(&self, run_id: Uuid) -> Result<Vec<RunSideEffect>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, action_id, run_id, bot_id, computer_id, action_type, classification,
+                   target_summary, external_ref, state, verification_decision, verified_by_user_id,
+                   created_at, updated_at
+            FROM run_side_effects
+            WHERE run_id = $1
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| -> Result<RunSideEffect, DbError> {
+                Ok(RunSideEffect {
+                    id: r.try_get("id")?,
+                    action_id: r.try_get("action_id")?,
+                    run_id: r.try_get("run_id")?,
+                    bot_id: r.try_get("bot_id")?,
+                    computer_id: r.try_get("computer_id")?,
+                    action_type: r.try_get("action_type")?,
+                    classification: r.try_get("classification")?,
+                    target_summary: r.try_get("target_summary")?,
+                    external_ref: r.try_get("external_ref")?,
+                    state: r.try_get::<String, _>("state")?.parse()?,
+                    verification_decision: r.try_get("verification_decision")?,
+                    verified_by_user_id: r.try_get("verified_by_user_id")?,
+                    created_at: r.try_get("created_at")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Sole-owner verification of a `pending_verify` side effect (`FP-057`).
+    pub async fn verify_side_effect(
+        &self,
+        action_id: &str,
+        decision: &str,
+        verified_by_user_id: &str,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE run_side_effects
+            SET state = 'confirmed',
+                verification_decision = $2,
+                verified_by_user_id = $3,
+                updated_at = now()
+            WHERE action_id = $1 AND state = 'pending_verify'
+            "#,
+        )
+        .bind(action_id)
+        .bind(decision)
+        .bind(verified_by_user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Mark all unconfirmed `external_side_effect` rows for runs on `computer_id` as `pending_verify`
+    /// during drain-switch (`FP-056` §2.3.4).
+    pub async fn mark_computer_inflight_side_effects_pending(
+        &self,
+        computer_id: Uuid,
+    ) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE run_side_effects
+            SET state = 'pending_verify',
+                updated_at = now()
+            WHERE computer_id = $1
+              AND classification = 'external_side_effect'
+              AND state = 'none'
+            "#,
+        )
+        .bind(computer_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 }

@@ -274,6 +274,67 @@ impl IdentityRepo {
         .transpose()
     }
 
+    /// Optimistic-lock CAS update on `system_settings` (`expected_version == 0` inserts initial row).
+    /// Returns `Ok(None)` when a concurrent update caused a version mismatch (caller returns 409).
+    pub async fn cas_update_setting(
+        &self,
+        namespace: SettingsNamespace,
+        expected_version: i64,
+        value: &Value,
+    ) -> Result<Option<SystemSetting>, DbError> {
+        if expected_version <= 0 {
+            let row = sqlx::query(
+                r#"
+                INSERT INTO system_settings (namespace, value, version, updated_at)
+                VALUES ($1, $2, 1, now())
+                ON CONFLICT (namespace) DO NOTHING
+                RETURNING namespace, value, version, updated_at
+                "#,
+            )
+            .bind(namespace.as_str())
+            .bind(value)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            return row
+                .map(|r| -> Result<SystemSetting, DbError> {
+                    Ok(SystemSetting {
+                        namespace: r.try_get::<String, _>("namespace")?.parse()?,
+                        value: r.try_get("value")?,
+                        version: r.try_get("version")?,
+                        updated_at: r.try_get("updated_at")?,
+                    })
+                })
+                .transpose();
+        }
+
+        let row = sqlx::query(
+            r#"
+            UPDATE system_settings
+            SET value = $2,
+                version = version + 1,
+                updated_at = now()
+            WHERE namespace = $1 AND version = $3
+            RETURNING namespace, value, version, updated_at
+            "#,
+        )
+        .bind(namespace.as_str())
+        .bind(value)
+        .bind(expected_version)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|r| -> Result<SystemSetting, DbError> {
+            Ok(SystemSetting {
+                namespace: r.try_get::<String, _>("namespace")?.parse()?,
+                value: r.try_get("value")?,
+                version: r.try_get("version")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .transpose()
+    }
+
     pub async fn upsert_inference_provider(
         &self,
         p: &InferenceProvider,

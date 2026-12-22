@@ -2,8 +2,64 @@
 name = "botseat-computer"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 
+[[bin]]
+name = "botseat-computer"
+path = "src/main.rs"
+
+[[bin]]
+name = "botseat-box-init"
+path = "src/bin/botseat-box-init.rs"
+
+[[bin]]
+name = "botseat-installs"
+path = "src/bin/botseat-installs.rs"
+
+[[bin]]
+name = "control-chaos-worker"
+path = "src/bin/control-chaos-worker.rs"
+
 [dependencies]
+aes-gcm = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
 botseat-core = { workspace = true }
+bytes = { workspace = true }
+calamine = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+libc = { workspace = true }
+portable-pty = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rust_xlsxwriter = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+socket2 = { workspace = true }
+subtle = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tower = { workspace = true }

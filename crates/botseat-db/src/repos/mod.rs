@@ -3,7 +3,9 @@
 pub mod automation;
 pub mod bot;
 pub mod channel;
+pub mod computers;
 pub mod enterprise;
+pub mod host_machine_grants;
 pub mod identity;
 pub mod inference_providers;
 pub mod library;
@@ -23,7 +25,9 @@ pub mod system_settings_models;
 pub use automation::AutomationRepo;
 pub use bot::BotRepo;
 pub use channel::ChannelRepo;
+pub use computers::{BoundBotPreservationInfo, ComputersRepo};
 pub use enterprise::EnterpriseRepo;
+pub use host_machine_grants::HostMachineGrantsRepo;
 pub use identity::IdentityRepo;
 pub use inference_providers::InferenceProviderRepo;
 pub use library::{

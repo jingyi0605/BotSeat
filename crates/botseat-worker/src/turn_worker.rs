@@ -1,0 +1,652 @@
+//! Production worker-side turn job handler (`JobQueueName::BotWake`) and background metered
+//! sandbox billing/idle watchdog (`P0-3`, `FP-048`, `FP-056-BYO`, `FP-057`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use botseat_core::CoreError;
+use botseat_core::enums::{RunStatus, SideEffectState};
+use botseat_core::execution_env::{BotEnvironmentMode, RouteExecutionDecision, RuntimeEngineKind};
+use botseat_core::models::JobRecord;
+use botseat_core::sandbox::SandboxCapabilitiesMetadata;
+use botseat_core::space_env::SandboxProviderKind;
+use botseat_db::{ComputersRepo, DbError, RuntimeRepo};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
+use crate::agent_loop::{AgentTurnConfig, ModelTurnProvider, NativeAgentLoop, WebSearchProvider};
+use crate::dispatch_router::DispatchRouter;
+use crate::runtime::JobHandler;
+use crate::sandbox::{
+    AgentHomeStore, BillingGuardrailAction, SandboxDriverRegistry, SandboxExecutionDriver,
+    SandboxInstanceHandle, build_driver_from_computer, evaluate_billing_guardrails,
+};
+
+#[derive(Clone)]
+struct TrackedSandbox {
+    driver: Arc<dyn SandboxExecutionDriver>,
+    handle: SandboxInstanceHandle,
+    last_activity_at: Instant,
+    active_view_started_at: Option<Instant>,
+    idle_timeout_ms: u64,
+    max_active_ms: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WatchdogSweepReport {
+    pub inspected: usize,
+    pub suspended_idle: Vec<String>,
+    pub closed_passive_views: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Tracks active metered cloud sandboxes and periodically invokes `evaluate_billing_guardrails`
+/// to auto-suspend idle instances via real `driver.suspend(&handle)` (`P0-3`).
+#[derive(Default)]
+pub struct SandboxBillingWatchdog {
+    tracked: Mutex<HashMap<String, TrackedSandbox>>,
+}
+
+impl SandboxBillingWatchdog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn track_active(
+        &self,
+        key: impl Into<String>,
+        driver: Arc<dyn SandboxExecutionDriver>,
+        handle: SandboxInstanceHandle,
+        idle_timeout_ms: u64,
+        max_active_ms: u64,
+    ) {
+        let now = Instant::now();
+        self.tracked.lock().expect("watchdog mutex").insert(
+            key.into(),
+            TrackedSandbox {
+                driver,
+                handle,
+                last_activity_at: now,
+                active_view_started_at: None,
+                idle_timeout_ms,
+                max_active_ms,
+            },
+        );
+    }
+
+    pub fn touch_activity(&self, key: &str) {
+        if let Some(entry) = self.tracked.lock().expect("watchdog mutex").get_mut(key) {
+            entry.last_activity_at = Instant::now();
+        }
+    }
+
+    pub fn set_last_activity_for_test(&self, key: &str, at: Instant) {
+        if let Some(entry) = self.tracked.lock().expect("watchdog mutex").get_mut(key) {
+            entry.last_activity_at = at;
+        }
+    }
+
+    pub fn set_passive_view_started(&self, key: &str, at: Option<Instant>) {
+        if let Some(entry) = self.tracked.lock().expect("watchdog mutex").get_mut(key) {
+            entry.active_view_started_at = at;
+        }
+    }
+
+    pub fn untrack(&self, key: &str) {
+        self.tracked.lock().expect("watchdog mutex").remove(key);
+    }
+
+    /// Evaluate every tracked sandbox against `evaluate_billing_guardrails` and genuinely call
+    /// `driver.suspend(&handle)` on idle metered instances.
+    pub async fn sweep_once(&self, now: Instant) -> WatchdogSweepReport {
+        let snapshot: Vec<(String, TrackedSandbox)> = self
+            .tracked
+            .lock()
+            .expect("watchdog mutex")
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let mut report = WatchdogSweepReport {
+            inspected: snapshot.len(),
+            ..WatchdogSweepReport::default()
+        };
+
+        for (key, entry) in snapshot {
+            let idle_dur = now.saturating_duration_since(entry.last_activity_at);
+            let view_dur = entry
+                .active_view_started_at
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or(Duration::ZERO);
+            let action = evaluate_billing_guardrails(
+                entry.handle.provider_kind,
+                idle_dur,
+                view_dur,
+                entry.idle_timeout_ms,
+                entry.max_active_ms,
+            );
+            match action {
+                BillingGuardrailAction::Continue => {}
+                BillingGuardrailAction::AutoSuspendIdle => {
+                    info!(
+                        sandbox_key = %key,
+                        provider = entry.handle.provider_kind.as_str(),
+                        idle_secs = idle_dur.as_secs(),
+                        "Billing watchdog suspending idle cloud sandbox"
+                    );
+                    match entry.driver.suspend(&entry.handle).await {
+                        Ok(()) => {
+                            self.tracked.lock().expect("watchdog mutex").remove(&key);
+                            report.suspended_idle.push(key);
+                        }
+                        Err(e) => {
+                            warn!(sandbox_key = %key, error = %e, "Failed to suspend idle sandbox");
+                            report.errors.push(format!("{key}: {e}"));
+                        }
+                    }
+                }
+                BillingGuardrailAction::AutoClosePassiveView => {
+                    info!(
+                        sandbox_key = %key,
+                        provider = entry.handle.provider_kind.as_str(),
+                        view_secs = view_dur.as_secs(),
+                        "Billing watchdog closing passive view beyond COMPUTER_MAX_ACTIVE_MS"
+                    );
+                    if let Some(live) = self.tracked.lock().expect("watchdog mutex").get_mut(&key) {
+                        live.active_view_started_at = None;
+                    }
+                    report.closed_passive_views.push(key);
+                }
+            }
+        }
+
+        report
+    }
+
+    /// Spawn periodic background billing & idle watchdog loop bound to `cancel`.
+    pub fn spawn(
+        self: Arc<Self>,
+        interval: Duration,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let _ = self.sweep_once(Instant::now()).await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BotWakePayload {
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub runtime_engine: RuntimeEngineKind,
+    #[serde(default)]
+    pub bot_environment_mode: Option<String>,
+    #[serde(default)]
+    pub bot_target_computer_id: Option<Uuid>,
+    #[serde(default)]
+    pub task_target_computer_id: Option<Uuid>,
+    #[serde(default)]
+    pub bot_required_isolation_rank: i32,
+    #[serde(default)]
+    pub task_required_isolation_rank: i32,
+    #[serde(default)]
+    pub desktop_required: bool,
+    #[serde(default)]
+    pub expected_policy_revision: Option<i64>,
+    #[serde(default = "default_true")]
+    pub enterprise_hub_reachable: bool,
+    #[serde(default)]
+    pub adapter_id: Option<String>,
+    #[serde(default)]
+    pub ownership_epoch: i32,
+    #[serde(default)]
+    pub acp_model_proxy_url: Option<String>,
+    #[serde(default)]
+    pub acp_turn_token: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Registered `JobHandler` for `JobQueueName::BotWake` wiring `DispatchRouter`,
+/// `SandboxDriverRegistry` + dynamic DB driver instantiation, `AgentHomeStore`,
+/// `NativeAgentLoop`, `AcpEventProjector`, and `SandboxBillingWatchdog` into `WorkerRuntime`.
+pub struct AgentTurnJobHandler {
+    pool: PgPool,
+    auth_secret: Vec<u8>,
+    default_provider: SandboxProviderKind,
+    registry: Arc<SandboxDriverRegistry>,
+    home_store: Arc<AgentHomeStore>,
+    workspace_staging_dir: PathBuf,
+    watchdog: Arc<SandboxBillingWatchdog>,
+    model_provider: Option<Arc<dyn ModelTurnProvider>>,
+    web_search: Option<Arc<dyn WebSearchProvider>>,
+    http: reqwest::Client,
+}
+
+impl AgentTurnJobHandler {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pool: PgPool,
+        auth_secret: Vec<u8>,
+        default_provider: SandboxProviderKind,
+        registry: Arc<SandboxDriverRegistry>,
+        home_store: Arc<AgentHomeStore>,
+        workspace_staging_dir: PathBuf,
+        watchdog: Arc<SandboxBillingWatchdog>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            pool,
+            auth_secret,
+            default_provider,
+            registry,
+            home_store,
+            workspace_staging_dir,
+            watchdog,
+            model_provider: None,
+            web_search: None,
+            http,
+        }
+    }
+
+    pub fn with_model_provider(mut self, provider: Arc<dyn ModelTurnProvider>) -> Self {
+        self.model_provider = Some(provider);
+        self
+    }
+
+    pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
+        self.web_search = Some(provider);
+        self
+    }
+
+    async fn resolve_driver_and_computer(
+        &self,
+        decision: &RouteExecutionDecision,
+    ) -> Result<
+        (
+            Arc<dyn SandboxExecutionDriver>,
+            Option<botseat_core::models::Computer>,
+        ),
+        DbError,
+    > {
+        match decision {
+            RouteExecutionDecision::HeadlessNoDesktop => {
+                let drv = self
+                    .registry
+                    .get(SandboxProviderKind::None)
+                    .unwrap_or_else(|| Arc::new(crate::sandbox::NoneDriver));
+                Ok((drv, None))
+            }
+            RouteExecutionDecision::Computer { computer_id, .. } => {
+                let repo = ComputersRepo::new(self.pool.clone());
+                let comp = repo.get_by_id(*computer_id).await?.ok_or_else(|| {
+                    DbError::Core(CoreError::not_found(
+                        "computer_not_found",
+                        format!("computer '{computer_id}' disappeared before dispatch"),
+                    ))
+                })?;
+                let drv =
+                    build_driver_from_computer(&comp, &self.auth_secret).map_err(DbError::Core)?;
+                Ok((drv, Some(comp)))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl JobHandler for AgentTurnJobHandler {
+    async fn handle(&self, job: &JobRecord) -> Result<(), DbError> {
+        let _ = self.default_provider;
+        let payload: BotWakePayload = match serde_json::from_value(job.payload.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                info!(
+                    job_id = %job.id,
+                    parse_error = %err,
+                    "Passing through non-turn BotWake job payload without dead-lettering"
+                );
+                return Ok(());
+            }
+        };
+
+        let (Some(run_id), Some(bot_id), Some(owner_user_id)) = (
+            payload.run_id,
+            payload
+                .bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            payload
+                .owner_user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        ) else {
+            info!(
+                job_id = %job.id,
+                kind = ?payload.kind,
+                reason = ?payload.reason,
+                bot_id = ?payload.bot_id,
+                "Acknowledged non-turn BotWake notification without dead-lettering"
+            );
+            return Ok(());
+        };
+
+        let env_mode = match payload.bot_environment_mode.as_deref() {
+            Some("dedicated_isolated") => BotEnvironmentMode::DedicatedIsolated,
+            Some("ephemeral_per_task") => BotEnvironmentMode::EphemeralPerTask,
+            Some("headless_only") => BotEnvironmentMode::HeadlessOnly,
+            _ => BotEnvironmentMode::DefaultShared,
+        };
+
+        let router = DispatchRouter::new(self.pool.clone());
+        let decision = router
+            .route_run(
+                run_id,
+                &owner_user_id,
+                payload.enterprise_id.as_deref(),
+                env_mode,
+                payload.bot_target_computer_id,
+                payload.task_target_computer_id,
+                payload.bot_required_isolation_rank,
+                payload.task_required_isolation_rank,
+                payload.desktop_required,
+                payload.expected_policy_revision,
+                payload.enterprise_hub_reachable,
+            )
+            .await
+            .map_err(DbError::Core)?;
+
+        let (driver, computer_opt) = self.resolve_driver_and_computer(&decision).await?;
+
+        // ACP runtime dispatches directly to `:8790/v1/turns` and projects NDJSON via `AcpEventProjector`.
+        if payload.runtime_engine == RuntimeEngineKind::Acp {
+            let Some(comp) = computer_opt else {
+                return Err(DbError::Core(CoreError::validation(
+                    "acp_requires_computer",
+                    "ACP runtime cannot run in headless_only mode",
+                )));
+            };
+            let token = comp
+                .control_token_enc
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .and_then(|enc| botseat_db::decrypt_secret(&self.auth_secret, enc).ok())
+                .and_then(|raw| String::from_utf8(raw).ok())
+                .unwrap_or_default();
+            let turn_url = format!("{}/v1/turns", comp.base_url.trim_end_matches('/'));
+            let mut req = self.http.post(&turn_url).json(&json!({
+                "runId": run_id.to_string(),
+                "botId": bot_id,
+                "computerId": comp.id.to_string(),
+                "runtimeEngine": "acp",
+                "adapterId": payload.adapter_id,
+                "prompt": payload.prompt,
+                "ownershipEpoch": payload.ownership_epoch.max(1),
+                "acpModelProxyUrl": payload.acp_model_proxy_url,
+                "acpTurnToken": payload.acp_turn_token,
+            }));
+            if !token.is_empty() {
+                req = req.bearer_auth(&token);
+            }
+            let resp = req.send().await.map_err(|e| {
+                DbError::Core(CoreError::unavailable(
+                    "acp_turn_dispatch_failed",
+                    format!("ACP turn dispatch failed: {e}"),
+                ))
+            })?;
+            if !resp.status().is_success() {
+                return Err(DbError::Core(CoreError::unavailable(
+                    "acp_turn_http_error",
+                    format!("ACP turn endpoint returned HTTP {}", resp.status()),
+                )));
+            }
+            let body = resp.text().await.map_err(|e| {
+                DbError::Core(CoreError::unavailable(
+                    "acp_turn_read_failed",
+                    format!("Failed reading ACP NDJSON: {e}"),
+                ))
+            })?;
+            let mut projected = Vec::new();
+            for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    let ev_type = val
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("agent_message")
+                        .to_owned();
+                    let ev_payload = val.get("payload").cloned().unwrap_or(val);
+                    projected.push(ProjectedAcpEvent {
+                        event_type: ev_type,
+                        payload: ev_payload,
+                    });
+                }
+            }
+            let bot_uuid = Uuid::parse_str(&bot_id).map_err(|_| {
+                DbError::Core(CoreError::validation(
+                    "invalid_bot_id",
+                    "ACP botId must be a valid UUID",
+                ))
+            })?;
+            let space_type = if payload.enterprise_id.is_some() {
+                botseat_core::enums::SpaceType::Enterprise
+            } else {
+                botseat_core::enums::SpaceType::Personal
+            };
+            let projector = AcpEventProjector::new(self.pool.clone());
+            let ctx = AcpProjectionContext {
+                run_id,
+                bot_id: bot_uuid,
+                owner_user_id: owner_user_id.clone(),
+                ownership_epoch: payload.ownership_epoch.max(1),
+                space_type,
+                space_id: payload
+                    .enterprise_id
+                    .clone()
+                    .unwrap_or_else(|| "personal".to_owned()),
+                computer_id: Some(comp.id),
+                adapter_id: payload.adapter_id.unwrap_or_else(|| "acp".to_owned()),
+                provider_id: "worker_proxy".to_owned(),
+                model_id: "acp".to_owned(),
+            };
+            projector.project_events(&ctx, &projected).await?;
+            return Ok(());
+        }
+
+        // Native runtime runs strictly inside `botseat-worker`!
+        let Some(model) = &self.model_provider else {
+            // Honest retryable error until Spec 008 `LlmGateway` is mounted on the daemon.
+            return Err(DbError::Core(CoreError::unavailable(
+                "llm_gateway_not_configured",
+                "Spec 008 LlmGateway is not mounted on this worker",
+            )));
+        };
+
+        let meta: SandboxCapabilitiesMetadata = computer_opt
+            .as_ref()
+            .and_then(|c| serde_json::from_value(c.capabilities.clone()).ok())
+            .unwrap_or_default();
+        let initial_rev = meta.workspace_revision;
+
+        let handle_opt = if driver.exposes_sandbox_tools() {
+            let handle = driver
+                .provision(&bot_id, initial_rev)
+                .await
+                .map_err(DbError::Core)?;
+            let staging = self.workspace_staging_dir.join(&bot_id);
+            let _ = driver
+                .import_workspace(&handle, &staging, &self.home_store)
+                .await
+                .map_err(DbError::Core)?;
+
+            let watchdog_key = format!("{}:{}", bot_id, handle.provider_ref);
+            self.watchdog.track_active(
+                watchdog_key,
+                Arc::clone(&driver),
+                handle.clone(),
+                meta.idle_timeout_ms,
+                meta.max_active_ms,
+            );
+            Some(handle)
+        } else {
+            None
+        };
+
+        let mut agent_loop = NativeAgentLoop::new(Arc::clone(model), Arc::clone(&driver))
+            .with_pg_pool(self.pool.clone());
+        if let Some(ws) = &self.web_search {
+            agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
+        }
+
+        let staging = self.workspace_staging_dir.join(&bot_id);
+        let cfg = AgentTurnConfig {
+            run_id,
+            bot_id: bot_id.clone(),
+            ..AgentTurnConfig::default()
+        };
+        let outcome = agent_loop
+            .run_turn(
+                &cfg,
+                &payload.prompt,
+                handle_opt.as_ref(),
+                Some((&self.home_store, staging.as_path())),
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(DbError::Core)?;
+
+        let rt_repo = RuntimeRepo::new(self.pool.clone());
+        let final_status = if outcome.interrupted {
+            RunStatus::Interrupted
+        } else {
+            RunStatus::Completed
+        };
+        let _ = rt_repo
+            .update_run_pause_state(run_id, final_status, None, SideEffectState::None)
+            .await;
+
+        if let (Some(comp), Some(new_rev)) = (computer_opt, outcome.workspace_revision) {
+            let mut updated_meta = meta;
+            updated_meta.workspace_revision = new_rev;
+            if let Ok(caps_val) = serde_json::to_value(updated_meta) {
+                let _ = sqlx::query(
+                    "UPDATE computers SET capabilities = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(comp.id)
+                .bind(caps_val)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Multiplexes `JobQueueName::BotWake` jobs cleanly across Spec 007 (`AgentTurnJobHandler`)
+/// and Spec 005 (`BotWakeQueueHandler`) without mutual overwrite or dead-lettering:
+/// - Payloads with `runId` + `botId` + `ownerUserId` route to Spec 007 `AgentTurnJobHandler`;
+/// - Payloads with Spec 005 `kind` (`channel_round` / `subagent_run` / `user_turn` /
+///   `question_answered` / `memory_curation`) route to Spec 005 `BotWakeQueueHandler`;
+/// - Other pure wake notifications (e.g. `shell_completion`, `panel_approval_rejected`) are
+///   acknowledged and complete cleanly with `Ok(())`.
+pub struct BotWakeMultiplexHandler {
+    spec005_handler: Arc<dyn JobHandler>,
+    spec007_handler: Arc<AgentTurnJobHandler>,
+}
+
+impl BotWakeMultiplexHandler {
+    pub fn new(
+        spec005_handler: Arc<dyn JobHandler>,
+        spec007_handler: Arc<AgentTurnJobHandler>,
+    ) -> Self {
+        Self {
+            spec005_handler,
+            spec007_handler,
+        }
+    }
+}
+
+#[async_trait]
+impl JobHandler for BotWakeMultiplexHandler {
+    async fn handle(&self, job: &JobRecord) -> Result<(), DbError> {
+        let has_spec007_turn = job
+            .payload
+            .get("runId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .is_some()
+            && job
+                .payload
+                .get("botId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            && job
+                .payload
+                .get("ownerUserId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+
+        if has_spec007_turn {
+            return self.spec007_handler.handle(job).await;
+        }
+
+        let kind = job
+            .payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(
+            kind,
+            "channel_round"
+                | "subagent_run"
+                | "user_turn"
+                | "question_answered"
+                | "memory_curation"
+        ) {
+            return self.spec005_handler.handle(job).await;
+        }
+
+        // Pure wake notification without Spec 005/007 turn payload: acknowledge cleanly without dead-lettering.
+        self.spec007_handler.handle(job).await
+    }
+}

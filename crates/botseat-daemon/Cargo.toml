@@ -38,6 +38,7 @@ name = "outcome_and_library"
 path = "../../tests/blackbox/outcome_and_library.rs"
 
 [dependencies]
+async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 botseat-core = { workspace = true }
@@ -45,7 +46,6 @@ botseat-db = { workspace = true }
 botseat-messaging = { workspace = true }
 botseat-server = { workspace = true }
 botseat-worker = { workspace = true }
-async-trait = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

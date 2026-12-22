@@ -114,6 +114,11 @@ pub async fn auth_middleware(
 }
 
 fn is_public_route(path: &str) -> bool {
+    if path.starts_with("/api/bots/") && path.ends_with("/screen/vnc") {
+        // VNC WebSocket upgrade authenticates atomically via single-use `ticket.<43-char>`
+        // in `Sec-WebSocket-Protocol` (URL query carries zero tokens or passwords).
+        return true;
+    }
     matches!(
         path,
         "/health"

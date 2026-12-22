@@ -13,21 +13,103 @@ use axum::ServiceExt;
 use axum::extract::Request;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use botseat_core::enums::{JobQueueName, SettingsNamespace};
-use botseat_db::{IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
+use botseat_core::SandboxProviderKind;
+use botseat_core::enums::{ComputerLifecycleState, JobQueueName, SettingsNamespace};
+use botseat_db::{ComputersRepo, IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
 use botseat_server::{
     AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, SandboxDriver, ServerConfig,
     build_app, execute_owner_credentials,
 };
 use botseat_worker::{
-    ApnsClient, ApnsConfig, FcmClient, FcmConfig, OutcomeQueueHandler, WorkerConfig, WorkerRuntime,
-    spawn_outcome_scheduler,
+    AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BotWakeMultiplexHandler,
+    DockerComputerConfig, DockerComputerDriver, FcmClient, FcmConfig, LocalVmConfig, LocalVmDriver,
+    OutcomeQueueHandler, SandboxBillingWatchdog, SandboxDriverRegistry, SandboxExecutionDriver,
+    WorkerConfig, WorkerRuntime, build_driver_from_computer, spawn_outcome_scheduler,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+/// Bridge from `botseat_worker::SandboxExecutionDriver` to `botseat_server::SandboxDriver`.
+struct WorkerSandboxPortAdapter {
+    inner: Arc<dyn SandboxExecutionDriver>,
+}
+
+#[async_trait::async_trait]
+impl SandboxDriver for WorkerSandboxPortAdapter {
+    fn provider_kind(&self) -> SandboxProviderKind {
+        self.inner.provider_kind()
+    }
+
+    async fn health_status(&self) -> String {
+        self.inner.health_status().await
+    }
+}
+
+fn build_sandbox_registry(config: &ServerConfig) -> SandboxDriverRegistry {
+    let mut registry = SandboxDriverRegistry::new();
+    registry.register(Arc::new(DockerComputerDriver::new(DockerComputerConfig {
+        base_url: config
+            .computer_base_url
+            .clone()
+            .unwrap_or_else(|| "http://computer:8790".to_owned()),
+        control_token: config.computer_control_token.clone().unwrap_or_default(),
+        control_epoch: None,
+    })));
+    registry.register(Arc::new(LocalVmDriver::new(LocalVmConfig::default())));
+    registry
+}
+
+fn build_active_sandbox_driver(
+    config: &ServerConfig,
+    pool: sqlx::PgPool,
+    registry: &SandboxDriverRegistry,
+) -> Arc<dyn SandboxDriver> {
+    if let Some(driver) = registry.get(config.space_env.sandbox_provider) {
+        return Arc::new(WorkerSandboxPortAdapter { inner: driver });
+    }
+    // Cloud providers (`wuying`/`e2b`/`daytona`/`boat`) dynamically instantiate concrete drivers
+    // from `computers.capabilities` + decrypted `control_token_enc` on demand.
+    Arc::new(DbDynamicCloudSandboxPort {
+        provider: config.space_env.sandbox_provider,
+        pool,
+        auth_secret: config.auth_secret.clone(),
+    })
+}
+
+struct DbDynamicCloudSandboxPort {
+    provider: SandboxProviderKind,
+    pool: sqlx::PgPool,
+    auth_secret: Vec<u8>,
+}
+
+#[async_trait::async_trait]
+impl SandboxDriver for DbDynamicCloudSandboxPort {
+    fn provider_kind(&self) -> SandboxProviderKind {
+        self.provider
+    }
+
+    async fn health_status(&self) -> String {
+        let repo = ComputersRepo::new(self.pool.clone());
+        let rows = match repo.list_all().await {
+            Ok(r) => r,
+            Err(_) => return "on_demand".to_owned(),
+        };
+        for comp in rows
+            .into_iter()
+            .filter(|c| c.lifecycle_state == ComputerLifecycleState::Ready)
+        {
+            if let Ok(drv) = build_driver_from_computer(&comp, &self.auth_secret)
+                && drv.provider_kind() == self.provider
+            {
+                return drv.health_status().await;
+            }
+        }
+        "on_demand".to_owned()
+    }
+}
 
 /// Optional dependency-injection hooks reserved for `Spec 007` (`SandboxDriver`, `BotRunExecutor`)
 /// and `Spec 008` (`LlmGateway`).
@@ -158,7 +240,24 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
 
     let cancel = CancellationToken::new();
     let wakeup = Arc::new(EventWakeupHub::new());
-    let hooks = DaemonRuntimeHooks::default();
+    let sandbox_registry = Arc::new(build_sandbox_registry(&config));
+    let home_store_dir = std::env::var("BOTSEAT_HOME_STORE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| config.asset_root.join("agent-home-store"));
+    let home_store = Arc::new(
+        AgentHomeStore::local(home_store_dir)
+            .map_err(|e| format!("Failed to initialize AgentHomeStore: {e}"))?,
+    );
+    let billing_watchdog = Arc::new(SandboxBillingWatchdog::new());
+    let hooks = DaemonRuntimeHooks {
+        llm_gateway: None,
+        sandbox_driver: Some(build_active_sandbox_driver(
+            &config,
+            pool.clone(),
+            &sandbox_registry,
+        )),
+        bot_run_executor: None,
+    };
 
     // Host lazy on-demand `pi-model-bridge` supervisor (STRICTLY zero-start in enterprise space).
     let pi_bridge = Arc::new(PiModelBridgeSupervisor::new(
@@ -194,7 +293,8 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         });
     }
 
-    // Start worker sub-role and Outcome periodic scheduler when role is `all` or `worker`
+    // Start worker sub-role, Spec 005/006/007 handlers, Outcome scheduler, and billing watchdog when role is `all` or `worker`
+    let mut watchdog_task = None;
     let (worker_handle, outcome_scheduler_handle) =
         if matches!(role, DaemonRole::All | DaemonRole::Worker) {
             let apns = load_apns_client(&pool, &config.auth_secret).await;
@@ -219,6 +319,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 ..WorkerConfig::default()
             };
             let worker_id = worker_cfg.worker_id.clone();
+            let bot_wake_concurrency = worker_cfg.bot_wake_concurrency.max(4);
             let mut runtime = WorkerRuntime::new(
                 pool.clone(),
                 worker_cfg,
@@ -226,12 +327,32 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 fcm,
                 Some(Arc::clone(&wakeup_cb)),
             );
-            // Register Spec 005 queue handlers
+            // Register Spec 005 queue handlers (`BotProvision`, `Automation`, plus `BotRunExecutor`)
             botseat_worker::spec005::register_spec005_handlers(
                 &mut runtime,
                 pool.clone(),
                 worker_id.clone(),
                 hooks.bot_run_executor.clone(),
+            );
+            // Multiplex `JobQueueName::BotWake` across Spec 005 & Spec 007 without mutual overwrite
+            let spec005_wake = Arc::new(botseat_worker::spec005::relay::BotWakeQueueHandler::new(
+                pool.clone(),
+                worker_id.clone(),
+                hooks.bot_run_executor.clone(),
+            ));
+            let spec007_turn = Arc::new(AgentTurnJobHandler::new(
+                pool.clone(),
+                config.auth_secret.clone(),
+                config.space_env.sandbox_provider,
+                Arc::clone(&sandbox_registry),
+                Arc::clone(&home_store),
+                config.asset_root.join("workspace-staging"),
+                Arc::clone(&billing_watchdog),
+            ));
+            runtime.register_handler(
+                JobQueueName::BotWake,
+                bot_wake_concurrency,
+                Arc::new(BotWakeMultiplexHandler::new(spec005_wake, spec007_turn)),
             );
             // Register Spec 006 `outcome` queue handler (concurrency 5 matching planner/reviewer pool)
             runtime.register_handler(
@@ -244,6 +365,8 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                     Some(Arc::clone(&wakeup_cb)),
                 )),
             );
+            watchdog_task =
+                Some(Arc::clone(&billing_watchdog).spawn(Duration::from_secs(30), cancel.clone()));
             let worker = Arc::new(runtime);
             if let Err(e) = worker.run_startup_recovery().await {
                 warn!(error = %e, "Startup recovery encountered an error; continuing");
@@ -312,6 +435,9 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     }
     if let Some(sched_task) = outcome_scheduler_handle {
         let _ = tokio::time::timeout(Duration::from_secs(3), sched_task).await;
+    }
+    if let Some(wd_task) = watchdog_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), wd_task).await;
     }
 
     // Synchronously shut down `pi-model-bridge` (if lazily started in personal mode)

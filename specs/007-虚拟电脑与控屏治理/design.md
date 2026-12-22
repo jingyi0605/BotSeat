@@ -50,8 +50,8 @@ flowchart TB
 
     subgraph Computer["容器 2：computer（唯一沙箱容器，Compose mem_limit/memswap_limit 75% 封顶 + stop_grace_period: 30s）"]
         Pid1["Rust PID 1: botseat-box-init\n1. 校验根 cgroup v2 memory.max 有限值(兼容 nsdelegate) + 创建/限制 supervisor & desktops 子组\n2. 共享卷 botseat_agent_data + 本地卷权限 + sudoers + agent-data 软链\n3. 分阶段安装 nftables / botseat0 TUN / 策略路由 / sysctl + 失败回滚，全验证通过发布就绪\n4. 后台触发 botseat-installs replay\n5. 监管 botseat-computer + 僵尸回收 + SIGTERM 转发"]
-        Gw["crates/botseat-computer (HTTP :8790)\nBearer + X-BotSeat-Control-Epoch 门禁"]
-        RtReg["RuntimeRegistry\n├── NativeAgentLoop (默认 native，老 Hub 上报 pi)\n└── AcpRuntimeAdapter (可选受控)"]
+        Gw["crates/botseat-computer (HTTP :8790)\n纯沙箱执行面（零 LLM 密钥）+ Bearer + X-BotSeat-Control-Epoch 门禁"]
+        RtReg["RuntimeRegistry\n└── AcpRuntimeAdapter (可选受控，单回合短令牌走 worker Proxy；native 位于 worker)"]
         Scr["ScreenBroker + ComputerControlStore\n(Xvfb/x11vnc/ffmpeg/xclip + 原子 generation)"]
         Cdp["NativeCdpDriver + BrowserBroker\n+ BrowserProfileAuthority"]
         NetMgr["NetworkReconciler + Tun2Socks + SO_MARK 隧道\n+ DoH :5353 + Egress/Quality 探针"]
@@ -75,6 +75,10 @@ flowchart TB
 ```
 
 ### 2.2 模块职责
+
+> **BYO 驱动与隧道数据面当前验收边界诚实声明（2026-12-22）**：
+> 1. 首批 7 类 BYO `SandboxDriver` 中：`none` 与 `docker`（真实 `:8790` 容器、Linux Docker 实机验收及远端 `/v1/workspace/archive/{botId}` `AgentHomeStore` 归档往返）已完成真实端到端闭环；`local-vm` 仅通过 mock `container` CLI 契约测试，尚未在 macOS 26 实机 `container` CLI 上实测；4 家外部商业云驱动（`wuying`、`e2b`、`daytona`、`boat`）当前为按统一 REST 契约实现的接口骨架，仅通过本地 mock 契约测试，尚未对接各厂商真实生产 API；远端 `export_workspace`/`import_workspace` 归档传输当前仅在 `docker` 驱动完整实现。
+> 2. `FP-054`（宿主机浏览器出口隧道）：控制面出口排序状态机（6s 故障转移 / 30s 稳定回切）、`egress`/`quality` 探测、`SO_MARK=0x4f54` 套接字工具、DoH `:5353` 与策略路由规则已完成；隧道数据面（`tun2socks`、SOCKS5 `:18791`、宿主机设备通道 WS 中继及杀隧道防泄漏容器实测）状态为 `IN_PROGRESS`，待 `Spec 013` 宿主机设备通道合入后联调补齐。
 
 | 模块 | 所属 Crate / 二进制 | 职责 | 输入 | 输出 |
 | --- | --- | --- | --- | --- |
@@ -100,6 +104,7 @@ flowchart TB
    - **根上限由外部编排锁定（解决 Linux `nsdelegate` 硬阻断）**：在开启 `nsdelegate` 的 Linux 宿主上，内核拒绝容器命名空间内 PID 1 写根 `/sys/fs/cgroup/memory.max` 和 `memory.swap.max`。因此容器根内存上限统一由 `Spec 003` CLI 按 `min(用户配置, floor((host_ram * 3 / 4) / 1 MiB) * 1 MiB)`（≥ 64 MiB）计算，并写入 Compose `mem_limit` 与 `memswap_limit`（二者相等即禁 swap）。
    - **PID 1 只校验根上限、仅操作已委派子组**：`botseat-box-init` 启动后对 `/sys/fs/cgroup` 调用 `statfs` 确认 `f_type == CGROUP2_SUPER_MAGIC` 且包含 PID `1`；**只读校验** `/sys/fs/cgroup/memory.max` 为有限整数（拒绝 `"max"` 或 `< 64 MiB`），绝不写根 `memory.max` / `memory.swap.max`，校验不通过立即 Fail-Closed 退出。
    - **子组委派与 `pre_exec` 线程安全（async-signal-safe）**：创建 `/sys/fs/cgroup/supervisor`，将根 `cgroup.procs` 内全部 PID（含 PID 1 与并发 `docker exec`）迁入 `supervisor/cgroup.procs` 直至根为空，在根 `cgroup.subtree_control` 写入 `+memory`（遇 `EBUSY` 短重试最多 100 次，失败 Fail-Closed）；创建 `/sys/fs/cgroup/desktops`（`0755`）并写入 `+memory` 至 `desktops/cgroup.subtree_control`。拉起单 Bot 桌面/浏览器子进程时，**父进程在 `spawn` 之前预先创建 `/sys/fs/cgroup/desktops/<botId>`、写入其 `memory.max` 并打开 `cgroup.procs` 文件描述符（带 `O_CLOEXEC`）**；子进程 `pre_exec` 闭包**仅执行最小 async-signal-safe 系统调用**（直接 `libc::write(fd, b"0\n")`），严禁在 `pre_exec` 中进行任何堆分配、锁竞争、日志打印或高级文件操作。
+   - **只读 `/sys/fs/cgroup` 挂载降级策略（`P2-3`）**：若宿主机 Docker（如非特权 Docker Desktop）以只读方式挂载 `/sys/fs/cgroup`（创建子组或写 `cgroup.subtree_control` 返回 `EROFS`/`EACCES`/`EPERM`），`botseat-box-init` 依然严格坚持根 `memory.max` 有限值（非 `max` 且 ≥ 64 MiB）Fail-Closed 校验，随后打印结构化告警日志 `[botseat-box-init] WARN cgroup_v2 status=degraded_readonly root_memory_max_bytes=<bytes> reason=<err>` 并优雅降级继续启动；当 `/sys/fs/cgroup` 可写时完整建立 `supervisor`/`desktops` 子组并打印 `status=delegated`。
    - **M1 前置实测要求**：在 M1 编码阶段开始前，必须在开启 `nsdelegate` 的 Linux 宿主（含项目远程调试宿主）完成上述“Compose 根上限 + PID 1 只读校验 + `supervisor`/`desktops` 子组委派”的最小实测验证。
 2. **卷挂载统一、权限与诚实性边界声明**：
    - **卷挂载与优雅停机宽限**：`botseat_agent_data` 双挂至 `worker` 与 `computer`（配合 `computer` 的 `botseat_computer_home`、`botseat_computer_local`、`botseat_workspace`、`botseat_box_store` 卷）；Compose 为 `computer` 显式设置 `stop_grace_period: 30s`，保障 Chromium / Profile / `box-store` 优雅退出不被 Docker 10s 默认宽限提前强杀。

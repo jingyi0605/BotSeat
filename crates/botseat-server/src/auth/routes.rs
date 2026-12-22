@@ -152,6 +152,7 @@ pub async fn auth_sign_out(
         revoke_session_cascade(
             &state.pool,
             &state.live_sessions,
+            &state.vnc_proxy,
             &session.id,
             &session.user_id,
         )

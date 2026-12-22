@@ -1,0 +1,766 @@
+//! Multi-turn worker-side `NativeAgentLoop` with dynamic tool catalog (`none` auto-hiding),
+//! argument normalization, output token budget trimming, `<untrusted_tool_output>` fencing,
+//! real `reqwest` `WebFetch`, pluggable `WebSearchProvider`, interruption settlement,
+//! `END_TURN_HOLD_LIMIT = 2`, and PG17 `run_items` persistence (`FP-048`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use botseat_core::CoreError;
+use botseat_core::enums::RunItemKind;
+use botseat_core::models::RunItem;
+use botseat_core::new_uuid_v7;
+use botseat_core::sandbox::{
+    EndTurnHoldTracker, SandboxExecRequest, SandboxFsOp, SettledToolCall, ToolCallRecord,
+    compute_output_token_budget, normalize_tool_arguments, settle_interrupted_tool_calls,
+    wrap_untrusted_tool_output,
+};
+use botseat_db::RuntimeRepo;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHandle};
+
+const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const WEB_FETCH_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub namespace: String,
+    pub description: String,
+    pub requires_sandbox: bool,
+    pub untrusted_output: bool,
+}
+
+/// Dynamic tool catalog supporting core static tools + lazy namespace discovery and
+/// automatic sandbox-tool hiding when `BOTSEAT_SANDBOX_PROVIDER=none`.
+#[derive(Debug, Clone, Default)]
+pub struct DynamicToolCatalog {
+    static_tools: Vec<ToolDescriptor>,
+    lazy_namespaces: BTreeMap<String, Vec<ToolDescriptor>>,
+    discovered_namespaces: BTreeSet<String>,
+}
+
+impl DynamicToolCatalog {
+    pub fn with_defaults() -> Self {
+        Self {
+            static_tools: vec![
+                ToolDescriptor {
+                    name: "SendToUser".into(),
+                    namespace: "core".into(),
+                    description: "Send response text to user".into(),
+                    requires_sandbox: false,
+                    untrusted_output: false,
+                },
+                ToolDescriptor {
+                    name: "WebFetch".into(),
+                    namespace: "web".into(),
+                    description: "Fetch remote web page content".into(),
+                    requires_sandbox: false,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "WebSearch".into(),
+                    namespace: "web".into(),
+                    description: "Search public web results".into(),
+                    requires_sandbox: false,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "Shell".into(),
+                    namespace: "sandbox".into(),
+                    description: "Execute command in sandbox PTY".into(),
+                    requires_sandbox: true,
+                    untrusted_output: false,
+                },
+                ToolDescriptor {
+                    name: "ReadFile".into(),
+                    namespace: "sandbox".into(),
+                    description: "Read file from sandbox workspace".into(),
+                    requires_sandbox: true,
+                    untrusted_output: false,
+                },
+                ToolDescriptor {
+                    name: "WriteFile".into(),
+                    namespace: "sandbox".into(),
+                    description: "Write file to sandbox workspace".into(),
+                    requires_sandbox: true,
+                    untrusted_output: false,
+                },
+                ToolDescriptor {
+                    name: "ListDir".into(),
+                    namespace: "sandbox".into(),
+                    description: "List directory in sandbox workspace".into(),
+                    requires_sandbox: true,
+                    untrusted_output: false,
+                },
+                ToolDescriptor {
+                    name: "browser_navigate".into(),
+                    namespace: "browser".into(),
+                    description: "Navigate sandbox CDP browser to URL".into(),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+            ],
+            ..Self::default()
+        }
+    }
+
+    pub fn register_lazy_namespace(
+        &mut self,
+        namespace: impl Into<String>,
+        tools: Vec<ToolDescriptor>,
+    ) {
+        self.lazy_namespaces.insert(namespace.into(), tools);
+    }
+
+    pub fn discover_namespace(&mut self, namespace: &str) -> usize {
+        if let Some(list) = self.lazy_namespaces.get(namespace) {
+            self.discovered_namespaces.insert(namespace.to_owned());
+            list.len()
+        } else {
+            0
+        }
+    }
+
+    /// Return all visible tools for the current turn, automatically hiding sandbox tools
+    /// when `sandbox_enabled == false` (`BOTSEAT_SANDBOX_PROVIDER=none`).
+    pub fn visible_tools(&self, sandbox_enabled: bool) -> Vec<ToolDescriptor> {
+        let mut out: Vec<ToolDescriptor> = self
+            .static_tools
+            .iter()
+            .filter(|t| sandbox_enabled || !t.requires_sandbox)
+            .cloned()
+            .collect();
+        for ns in &self.discovered_namespaces {
+            if let Some(extra) = self.lazy_namespaces.get(ns) {
+                out.extend(
+                    extra
+                        .iter()
+                        .filter(|t| sandbox_enabled || !t.requires_sandbox)
+                        .cloned(),
+                );
+            }
+        }
+        out
+    }
+
+    pub fn is_untrusted_tool(&self, tool_name: &str) -> bool {
+        if matches!(tool_name, "WebFetch" | "WebSearch") || tool_name.starts_with("browser_") {
+            return true;
+        }
+        self.static_tools
+            .iter()
+            .chain(self.lazy_namespaces.values().flatten())
+            .any(|t| t.name == tool_name && t.untrusted_output)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTurnMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelToolCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelTurnInput {
+    pub messages: Vec<AgentTurnMessage>,
+    pub available_tools: Vec<ToolDescriptor>,
+    pub max_output_tokens: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelTurnOutput {
+    pub assistant_text: Option<String>,
+    pub tool_calls: Vec<ModelToolCall>,
+    pub waiting_for_user_input: bool,
+    pub estimated_tokens_used: u32,
+}
+
+/// Pluggable worker-side model gateway (`Spec 008` `LlmGateway` in production, mocks in tests).
+#[async_trait]
+pub trait ModelTurnProvider: Send + Sync {
+    async fn next_turn(&self, input: &ModelTurnInput) -> Result<ModelTurnOutput, CoreError>;
+}
+
+/// Pluggable worker-side web search provider (`Spec 008` search providers in production).
+/// When unconfigured, `WebSearch` honestly fails with `not_configured` (never fakes success).
+#[async_trait]
+pub trait WebSearchProvider: Send + Sync {
+    async fn search(&self, query: &str, max_results: usize) -> Result<String, CoreError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentTurnConfig {
+    pub run_id: Uuid,
+    pub bot_id: String,
+    pub context_window_limit: u32,
+    pub compaction_reserve_tokens: u32,
+    pub requested_max_output_tokens: u32,
+    pub max_steps: usize,
+}
+
+impl Default for AgentTurnConfig {
+    fn default() -> Self {
+        Self {
+            run_id: new_uuid_v7(),
+            bot_id: "bot-default".to_owned(),
+            context_window_limit: 128_000,
+            compaction_reserve_tokens: 16_000,
+            requested_max_output_tokens: 8_192,
+            max_steps: 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentTurnOutcome {
+    pub final_text: String,
+    pub steps_executed: usize,
+    pub end_turn_holds_triggered: usize,
+    pub interrupted: bool,
+    pub settled_interrupted_calls: Vec<SettledToolCall>,
+    pub messages: Vec<AgentTurnMessage>,
+    pub workspace_revision: Option<u64>,
+}
+
+/// Worker-side `NativeAgentLoop` driving `ModelTurnProvider` + `SandboxExecutionDriver` + `AgentHomeStore`.
+pub struct NativeAgentLoop {
+    model: Arc<dyn ModelTurnProvider>,
+    sandbox: Arc<dyn SandboxExecutionDriver>,
+    web_search: Option<Arc<dyn WebSearchProvider>>,
+    http: reqwest::Client,
+    pool: Option<PgPool>,
+    catalog: DynamicToolCatalog,
+}
+
+impl NativeAgentLoop {
+    pub fn new(
+        model: Arc<dyn ModelTurnProvider>,
+        sandbox: Arc<dyn SandboxExecutionDriver>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(WEB_FETCH_TIMEOUT)
+            .user_agent("BotSeat-Worker/0.1")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            model,
+            sandbox,
+            web_search: None,
+            http,
+            pool: None,
+            catalog: DynamicToolCatalog::with_defaults(),
+        }
+    }
+
+    pub fn with_pg_pool(mut self, pool: PgPool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
+        self.web_search = Some(provider);
+        self
+    }
+
+    pub fn catalog_mut(&mut self) -> &mut DynamicToolCatalog {
+        &mut self.catalog
+    }
+
+    /// Execute a full multi-step native agent loop inside `worker`.
+    pub async fn run_turn(
+        &mut self,
+        cfg: &AgentTurnConfig,
+        user_prompt: &str,
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+        home_store: Option<(&AgentHomeStore, &Path)>,
+        cancel: CancellationToken,
+    ) -> Result<AgentTurnOutcome, CoreError> {
+        let mut messages = vec![AgentTurnMessage {
+            role: "user".to_owned(),
+            content: user_prompt.to_owned(),
+        }];
+        let mut used_tokens = (user_prompt.len() as u32 / 4).max(16);
+        let mut hold_tracker = EndTurnHoldTracker::default();
+        let mut steps_executed = 0usize;
+        let mut final_text = String::new();
+        let mut sequence = 0i32;
+
+        let sandbox_enabled = self.sandbox.exposes_sandbox_tools();
+
+        for _ in 0..cfg.max_steps {
+            if cancel.is_cancelled() {
+                return self
+                    .finish_with_checkpoint(
+                        cfg,
+                        sandbox_handle,
+                        home_store,
+                        AgentTurnOutcome {
+                            final_text,
+                            steps_executed,
+                            end_turn_holds_triggered: hold_tracker.holds_used(),
+                            interrupted: true,
+                            settled_interrupted_calls: Vec::new(),
+                            messages,
+                            workspace_revision: None,
+                        },
+                    )
+                    .await;
+            }
+
+            let max_output_tokens = compute_output_token_budget(
+                cfg.context_window_limit,
+                used_tokens,
+                cfg.compaction_reserve_tokens,
+                cfg.requested_max_output_tokens,
+            );
+            let available_tools = self.catalog.visible_tools(sandbox_enabled);
+            let model_out = self
+                .model
+                .next_turn(&ModelTurnInput {
+                    messages: messages.clone(),
+                    available_tools,
+                    max_output_tokens,
+                })
+                .await?;
+            steps_executed += 1;
+            used_tokens = used_tokens.saturating_add(model_out.estimated_tokens_used.max(32));
+
+            if let Some(txt) = &model_out.assistant_text {
+                final_text = txt.clone();
+                messages.push(AgentTurnMessage {
+                    role: "assistant".to_owned(),
+                    content: txt.clone(),
+                });
+                sequence += 1;
+                self.persist_run_item(
+                    cfg.run_id,
+                    sequence,
+                    RunItemKind::AgentMessage,
+                    "completed",
+                    json!({ "text": txt }),
+                )
+                .await;
+            }
+
+            if model_out.tool_calls.is_empty() {
+                break;
+            }
+
+            let mut records: Vec<ToolCallRecord> = model_out
+                .tool_calls
+                .iter()
+                .map(|c| ToolCallRecord {
+                    call_id: c.call_id.clone(),
+                    tool_name: c.tool_name.clone(),
+                    completed: false,
+                    interrupted_error: None,
+                    output: None,
+                })
+                .collect();
+            let mut batch_failures = 0usize;
+
+            for (idx, call) in model_out.tool_calls.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    let settled = settle_interrupted_tool_calls(&records);
+                    for s in &settled {
+                        messages.push(AgentTurnMessage {
+                            role: "tool".to_owned(),
+                            content: s.message.clone(),
+                        });
+                    }
+                    return self
+                        .finish_with_checkpoint(
+                            cfg,
+                            sandbox_handle,
+                            home_store,
+                            AgentTurnOutcome {
+                                final_text,
+                                steps_executed,
+                                end_turn_holds_triggered: hold_tracker.holds_used(),
+                                interrupted: true,
+                                settled_interrupted_calls: settled,
+                                messages,
+                                workspace_revision: None,
+                            },
+                        )
+                        .await;
+                }
+
+                let norm_args = normalize_tool_arguments(&call.arguments);
+                let exec_res = self
+                    .dispatch_tool(&call.tool_name, &norm_args, cfg, sandbox_handle)
+                    .await;
+
+                sequence += 1;
+                match exec_res {
+                    Ok(raw_out) => {
+                        let fenced = if self.catalog.is_untrusted_tool(&call.tool_name) {
+                            wrap_untrusted_tool_output(&call.tool_name, &raw_out)
+                        } else {
+                            raw_out
+                        };
+                        records[idx].completed = true;
+                        records[idx].output = Some(fenced.clone());
+                        messages.push(AgentTurnMessage {
+                            role: "tool".to_owned(),
+                            content: fenced.clone(),
+                        });
+                        self.persist_run_item(
+                            cfg.run_id,
+                            sequence,
+                            RunItemKind::Tool,
+                            "completed",
+                            json!({
+                                "callId": call.call_id,
+                                "toolName": call.tool_name,
+                                "output": fenced,
+                            }),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        batch_failures += 1;
+                        records[idx].completed = true;
+                        records[idx].output =
+                            Some(format!("ERROR({}): {}", err.code(), err.message()));
+                        messages.push(AgentTurnMessage {
+                            role: "tool".to_owned(),
+                            content: format!(
+                                "Tool '{}' failed ({}): {}",
+                                call.tool_name,
+                                err.code(),
+                                err.message()
+                            ),
+                        });
+                        self.persist_run_item(
+                            cfg.run_id,
+                            sequence,
+                            RunItemKind::Tool,
+                            "failed",
+                            json!({
+                                "callId": call.call_id,
+                                "toolName": call.tool_name,
+                                "errorCode": err.code(),
+                                "errorMessage": err.message(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            if model_out.assistant_text.is_some()
+                && let Some(reminder) =
+                    hold_tracker.should_hold(batch_failures, model_out.waiting_for_user_input)
+            {
+                messages.push(AgentTurnMessage {
+                    role: "system".to_owned(),
+                    content: reminder,
+                });
+                continue;
+            }
+        }
+
+        self.finish_with_checkpoint(
+            cfg,
+            sandbox_handle,
+            home_store,
+            AgentTurnOutcome {
+                final_text,
+                steps_executed,
+                end_turn_holds_triggered: hold_tracker.holds_used(),
+                interrupted: false,
+                settled_interrupted_calls: Vec::new(),
+                messages,
+                workspace_revision: None,
+            },
+        )
+        .await
+    }
+
+    async fn dispatch_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+    ) -> Result<String, CoreError> {
+        if tool_name == "discover_tools" {
+            let ns = args
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let count = self.catalog.discover_namespace(ns);
+            return Ok(format!("Discovered {count} tool(s) in namespace '{ns}'"));
+        }
+
+        if tool_name == "WebFetch" {
+            return self.execute_web_fetch(args).await;
+        }
+
+        if tool_name == "WebSearch" {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "invalid_tool_args",
+                        "WebSearch requires non-empty 'query'",
+                    )
+                })?;
+            let max_results = args
+                .get("maxResults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .clamp(1, 20) as usize;
+            let Some(provider) = &self.web_search else {
+                return Err(CoreError::unavailable(
+                    "not_configured",
+                    "WebSearch provider is not configured on this worker",
+                ));
+            };
+            return provider.search(query, max_results).await;
+        }
+
+        // Sandbox primitives routed through `SandboxExecutionDriver` (ZERO LLM keys passed!)
+        let handle = sandbox_handle.ok_or_else(|| {
+            CoreError::forbidden(
+                "sandbox_handle_missing",
+                format!("Tool '{tool_name}' requires an active sandbox handle"),
+            )
+        })?;
+
+        match tool_name {
+            "Shell" => {
+                let command = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        CoreError::validation("invalid_tool_args", "Shell requires 'command'")
+                    })?;
+                let resp = self
+                    .sandbox
+                    .execute_command(
+                        handle,
+                        &SandboxExecRequest {
+                            bot_id: cfg.bot_id.clone(),
+                            run_id: Some(cfg.run_id.to_string()),
+                            command: command.to_owned(),
+                            cwd: args.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
+                            timeout_ms: args.get("timeoutMs").and_then(|v| v.as_u64()),
+                        },
+                    )
+                    .await?;
+                Ok(serde_json::to_string(&resp).unwrap_or(resp.stdout))
+            }
+            "ReadFile" => {
+                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    CoreError::validation("invalid_tool_args", "ReadFile requires 'path'")
+                })?;
+                let res = self
+                    .sandbox
+                    .fs_op(
+                        handle,
+                        &SandboxFsOp::ReadFile {
+                            path: path.to_owned(),
+                        },
+                    )
+                    .await?;
+                if res.ok {
+                    Ok(res.content.unwrap_or_default())
+                } else {
+                    Err(CoreError::unavailable(
+                        "read_file_failed",
+                        res.error.unwrap_or_else(|| "ReadFile failed".to_owned()),
+                    ))
+                }
+            }
+            "WriteFile" => {
+                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    CoreError::validation("invalid_tool_args", "WriteFile requires 'path'")
+                })?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let res = self
+                    .sandbox
+                    .fs_op(
+                        handle,
+                        &SandboxFsOp::WriteFile {
+                            path: path.to_owned(),
+                            content: content.to_owned(),
+                        },
+                    )
+                    .await?;
+                if res.ok {
+                    Ok(format!("Wrote '{path}'"))
+                } else {
+                    Err(CoreError::unavailable(
+                        "write_file_failed",
+                        res.error.unwrap_or_else(|| "WriteFile failed".to_owned()),
+                    ))
+                }
+            }
+            "ListDir" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                let res = self
+                    .sandbox
+                    .fs_op(
+                        handle,
+                        &SandboxFsOp::ListDir {
+                            path: path.to_owned(),
+                        },
+                    )
+                    .await?;
+                if res.ok {
+                    Ok(res.entries.join("\n"))
+                } else {
+                    Err(CoreError::unavailable(
+                        "list_dir_failed",
+                        res.error.unwrap_or_else(|| "ListDir failed".to_owned()),
+                    ))
+                }
+            }
+            name if name.starts_with("browser_") => {
+                let out = self.sandbox.browser_call(handle, name, args).await?;
+                Ok(out.to_string())
+            }
+            other => Err(CoreError::validation(
+                "unknown_tool",
+                format!("Unsupported tool '{other}'"),
+            )),
+        }
+    }
+
+    async fn execute_web_fetch(&self, args: &Value) -> Result<String, CoreError> {
+        let raw_url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::validation("invalid_tool_args", "WebFetch requires 'url'"))?;
+        let parsed = reqwest::Url::parse(raw_url).map_err(|e| {
+            CoreError::validation(
+                "invalid_url",
+                format!("Invalid WebFetch URL '{raw_url}': {e}"),
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::validation(
+                "unsupported_url_scheme",
+                format!(
+                    "WebFetch only permits http/https URLs (got '{}')",
+                    parsed.scheme()
+                ),
+            ));
+        }
+
+        let resp = self.http.get(parsed).send().await.map_err(|e| {
+            CoreError::unavailable("web_fetch_failed", format!("WebFetch request failed: {e}"))
+        })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| {
+            CoreError::unavailable(
+                "web_fetch_read_failed",
+                format!("WebFetch body read failed: {e}"),
+            )
+        })?;
+        let truncated = bytes.len() > WEB_FETCH_MAX_BYTES;
+        let slice = if truncated {
+            &bytes[..WEB_FETCH_MAX_BYTES]
+        } else {
+            &bytes[..]
+        };
+        let body = String::from_utf8_lossy(slice);
+        if !status.is_success() {
+            return Err(CoreError::unavailable(
+                "web_fetch_http_error",
+                format!("WebFetch returned HTTP {}: {}", status.as_u16(), body),
+            ));
+        }
+        if truncated {
+            Ok(format!(
+                "{body}\n...[truncated to {WEB_FETCH_MAX_BYTES} bytes]"
+            ))
+        } else {
+            Ok(body.into_owned())
+        }
+    }
+
+    async fn persist_run_item(
+        &self,
+        run_id: Uuid,
+        sequence: i32,
+        kind: RunItemKind,
+        status: &str,
+        payload: Value,
+    ) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let now = Utc::now();
+        let item = RunItem {
+            id: new_uuid_v7(),
+            run_id,
+            sequence,
+            kind,
+            status: status.to_owned(),
+            payload,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(err) = RuntimeRepo::new(pool.clone()).insert_run_item(&item).await {
+            warn!(
+                run_id = %run_id,
+                sequence,
+                kind = kind.as_str(),
+                error = %err,
+                "Failed to persist run_item to PostgreSQL"
+            );
+        }
+    }
+
+    async fn finish_with_checkpoint(
+        &self,
+        cfg: &AgentTurnConfig,
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+        home_store: Option<(&AgentHomeStore, &Path)>,
+        mut outcome: AgentTurnOutcome,
+    ) -> Result<AgentTurnOutcome, CoreError> {
+        if let Some((store, workspace_dir)) = home_store {
+            let cp = if let Some(handle) = sandbox_handle {
+                self.sandbox
+                    .export_workspace(handle, workspace_dir, store)
+                    .await?
+            } else {
+                store.save_checkpoint(&cfg.bot_id, workspace_dir)?
+            };
+            outcome.workspace_revision = Some(cp.revision);
+        }
+        Ok(outcome)
+    }
+}

@@ -118,20 +118,20 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-046` | 单一 `computer` 容器自举：Rust PID 1 `botseat-box-init`（卷权限初始化、私有 `cgroup v2` 75% 宿主机内存封顶与子组隔离、禁用 swap、降权），彻底消除 `computer-memory-init` 与 4 个 `*-init` 容器 | 核心架构 | `SIMPLIFY` | Linux 容器内存上限/swap=0 验证与重启不死循环测试 | `TODO` |
-| `FP-047` | Computer 控制面 8790 全端点（`/health/*`、`/v1/runtime/{lifecycle,drain,wipe-user-state}`、`/v1/system/telemetry`、`/v1/task-capabilities`、`/v1/workspaces/*`、`/v1/directories`） | 基础核心 | `KEEP` | 8790 控制面契约与优雅排空/清理黑盒测试 | `TODO` |
-| `FP-048` | 原生 Rust Agent 工具循环（动态工具目录、参数修复、输出预算截断、不可信结果隔离包装、中断进度续接、结束轮次保持） | 基础核心 | `SIMPLIFY` | 多轮工具调用、输出限流与中断续接黑盒测试 | `TODO` |
-| `FP-049` | 后台长运行 Shell（PTY）与静默唤醒（`background-shells` + `quiet-revival`）及文件读写/Office 表格处理（`calamine`/`rust_xlsxwriter`） | 基础核心 | `SIMPLIFY` | 长任务后台完成异步唤醒与 Excel 读写黑盒测试 | `TODO` |
-| `FP-050` | 原生 WebSocket CDP 浏览器自动化（替代重型 Node 驱动）：多标签页、页面快照/点击/输入、下载/上传、Browser Profile 权威持久化与优雅关机保存登录态 | 基础核心 | `SIMPLIFY` | 浏览器导航/下载/崩溃恢复与重启保留 Cookie 测试 | `TODO` |
-| `FP-051` | 虚拟电脑 VNC 一次性票据代理（URL 零令牌零密码）、默认只读 RFB 逐帧拦截与 `generation` 原子控制权互斥接管（含 `computer-handoff` 人工登录接管卡） | 基础核心 | `KEEP` | 协议级屏幕接管混沌测试（随机 RFB 分片 + 延迟断连 + 代次切换 + 真实 `SIGKILL` 连续 20 轮零失败） | `TODO` |
-| `FP-052` | 虚拟电脑显示参数（分辨率/DPI `display-settings`）、容器时区同步（`box-clock`）、剪贴板与屏幕截图/帧流 | 基础核心 | `KEEP` | 分辨率切换、截图与剪贴板读写黑盒测试 | `TODO` |
-| `FP-053` | 虚拟电脑网络出口治理与防火墙策略（`computer-network-policy`：默认隔离、放宽需验证与所有者审批、局域网访问策略） | 演进能力 | `KEEP` | Linux 容器网络拦截与审批放行黑盒测试（覆盖原 `test-computer-network-linux`） | `TODO` |
-| `FP-054` | 宿主机浏览器网络出口隧道（`browser-network` 多路复用隧道、质量探测与出口切换） | 演进能力 | `KEEP` | Linux 浏览器隧道与混沌断连恢复测试（覆盖原 `test-browser-network-linux`） | `TODO` |
-| `FP-055` | 文件暂存与同步（`box-store-sync`、`agent-store`、`transcript-mirror`）及磁盘压力监控告警（`disk-pressure`） | 基础核心 | `KEEP` | 大文件暂存 GC 与低磁盘告警测试 | `TODO` |
-| `FP-056` | 多云电脑管理与 Bot 执行环境分配（`default_shared` / `dedicated_isolated` / `ephemeral_per_task` / `headless_only`、生命周期状态机与定制镜像基线） | 演进能力 | `KEEP` | 多 Computer 注册、路由分配与排空切换测试 | `TODO` |
-| `FP-057` | 多 Agent 运行时与 ACP（Agent Client Protocol）接入（`/v1/runtime/acp/health` 与工具桥接） | 演进能力 | `KEEP` | ACP 健康探测与外部 Agent 工具桥接集成测试 | `TODO` |
-| `FP-058` | 慢工具语音旁白触发与流式语音推流辅助（`voice-narration` / `voice-stream`） | 演进能力 | `KEEP` | 慢工具耗时触发旁白事件集成测试 | `TODO` |
-| `FP-059` | 容器内用户/Bot 自装软件跨重建自动重放（`apt`/`pip`/`npm -g` 持久化记录与启动重放，精简实现） | 基础核心 | `SIMPLIFY` | 重建 `computer` 容器后已记录软件包自动恢复测试 | `TODO` |
+| `FP-046` | 单一 `computer` 容器自举：Rust PID 1 `botseat-box-init`（卷权限初始化、私有 `cgroup v2` 75% 宿主机内存封顶与子组隔离、禁用 swap、降权），彻底消除 `computer-memory-init` 与 4 个 `*-init` 容器 | 核心架构 | `SIMPLIFY` | Linux 容器内存上限/swap=0 验证与重启不死循环测试 | `DONE` |
+| `FP-047` | Computer 控制面 8790 全端点（`/health/*`、`/v1/runtime/{lifecycle,drain,wipe-user-state}`、`/v1/system/telemetry`、`/v1/task-capabilities`、`/v1/workspaces/*`、`/v1/directories`） | 基础核心 | `KEEP` | 8790 控制面契约与优雅排空/清理黑盒测试 | `DONE` |
+| `FP-048` | 原生 Rust Agent 工具循环（动态工具目录、参数修复、输出预算截断、不可信结果隔离包装、中断进度续接、结束轮次保持） | 基础核心 | `SIMPLIFY` | 多轮工具调用、输出限流与中断续接黑盒测试 | `DONE` |
+| `FP-049` | 后台长运行 Shell（PTY）与静默唤醒（`background-shells` + `quiet-revival`）及文件读写/Office 表格处理（`calamine`/`rust_xlsxwriter`） | 基础核心 | `SIMPLIFY` | 长任务后台完成异步唤醒与 Excel 读写黑盒测试 | `DONE` |
+| `FP-050` | 原生 WebSocket CDP 浏览器自动化（替代重型 Node 驱动）：多标签页、页面快照/点击/输入、下载/上传、Browser Profile 权威持久化与优雅关机保存登录态 | 基础核心 | `SIMPLIFY` | 浏览器导航/下载/崩溃恢复与重启保留 Cookie 测试 | `DONE` |
+| `FP-051` | 虚拟电脑 VNC 一次性票据代理（URL 零令牌零密码）、默认只读 RFB 逐帧拦截与 `generation` 原子控制权互斥接管（含 `computer-handoff` 人工登录接管卡） | 基础核心 | `KEEP` | 协议级屏幕接管混沌测试（随机 RFB 分片 + 延迟断连 + 代次切换 + 真实 `SIGKILL` 连续 20 轮零失败） | `DONE` |
+| `FP-052` | 虚拟电脑显示参数（分辨率/DPI `display-settings`）、容器时区同步（`box-clock`）、剪贴板与屏幕截图/帧流 | 基础核心 | `KEEP` | 分辨率切换、截图与剪贴板读写黑盒测试 | `DONE` |
+| `FP-053` | 虚拟电脑网络出口治理与防火墙策略（`computer-network-policy`：默认隔离、放宽需验证与所有者审批、局域网访问策略） | 演进能力 | `KEEP` | Linux 容器网络拦截与审批放行黑盒测试（覆盖原 `test-computer-network-linux`） | `DONE` |
+| `FP-054` | 宿主机浏览器网络出口隧道（`browser-network` 控制面出口排序 6s/30s 状态机、`egress`/`quality` 探测、`SO_MARK=0x4f54`、DoH `:5353` 与策略路由已完成；隧道数据面 `tun2socks`/SOCKS5 `:18791`/宿主机 WS 中继及杀隧道防泄漏实测待 `Spec 013` 设备通道合入后联调补齐） | 演进能力 | `KEEP` | Linux 浏览器隧道与混沌断连恢复测试（覆盖原 `test-browser-network-linux`） | `IN_PROGRESS` |
+| `FP-055` | 文件暂存与同步（`box-store-sync`、`agent-store`、`transcript-mirror`）及磁盘压力监控告警（`disk-pressure`） | 基础核心 | `KEEP` | 大文件暂存 GC 与低磁盘告警测试 | `DONE` |
+| `FP-056` | 多云电脑管理与 Bot 执行环境分配（`default_shared` / `dedicated_isolated` / `ephemeral_per_task` / `headless_only`、生命周期状态机与定制镜像基线；BYO 驱动已实测 `none`/`docker` 真实 `:8790` + 远端 `AgentHomeStore` 归档闭环，远端归档传输当前仅 `docker` 实现；`local-vm` 仅通过 mock CLI 契约测试未在 macOS 26 实机实测；`wuying`/`e2b`/`daytona`/`boat` 为统一 REST 契约接口骨架，仅通过本地 mock 契约测试未对接真实厂商生产 API） | 演进能力 | `KEEP` | 多 Computer 注册、路由分配与排空切换测试 | `DONE` |
+| `FP-057` | 多 Agent 运行时与 ACP（Agent Client Protocol）接入（`/v1/runtime/acp/health` 与工具桥接） | 演进能力 | `KEEP` | ACP 健康探测与外部 Agent 工具桥接集成测试 | `DONE` |
+| `FP-058` | 慢工具语音旁白触发与流式语音推流辅助（`voice-narration` / `voice-stream`） | 演进能力 | `KEEP` | 慢工具耗时触发旁白事件集成测试 | `DONE` |
+| `FP-059` | 容器内用户/Bot 自装软件跨重建自动重放（`apt`/`pip`/`npm -g` 持久化记录与启动重放，精简实现） | 基础核心 | `SIMPLIFY` | 重建 `computer` 容器后已记录软件包自动恢复测试 | `DONE` |
 
 ### `Spec 008`：LLM 多服务商网关、生图、网页工具与用量统计
 

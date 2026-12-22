@@ -22,7 +22,7 @@
 | | `GET /health`、`GET /health/authenticated` | 检查工作区与推理诊断，返回 `{ status, inference, agentExecution, lifecycleMode, controlTokenEpoch }`（就绪 `200` / 降级 `503`） |
 | | `GET /v1/runtime/lifecycle` | 返回 `{ lifecycleMode, currentControlEpoch, drainedAt, wipedAt, reason }` |
 | | `GET /v1/system/telemetry` | 2s 短缓存，返回 `{ os, resources: { cpuPercent, memoryPercent, memoryUsedBytes, memoryTotalBytes, diskPercent, diskUsedBytes, diskTotalBytes, sampledAt } }`（内存优先读 `cgroup v2`） |
-| | `GET /v1/task-capabilities` | 返回 `{ boxAvailable, desktopAvailable, defaultRuntimeEngine: "native", registeredEngines: ["native", "acp"], capabilities: ["acp_enterprise_admission", "acp_enterprise_admission_v1"] }`（向老 OutcomeGo Hub 上报时 `native` 兼容映射为 `pi`） |
+| | `GET /v1/task-capabilities` | 返回 `{ boxAvailable, desktopAvailable, defaultRuntimeEngine: "native", registeredEngines: ["native", "acp"], capabilities: ["acp_enterprise_admission", "acp_enterprise_admission_v1"] }`（统一以 `native` / `acp` 标识，无旧版 `pi` 映射壳） |
 | | `GET /v1/runtime/acp/health` | 返回已注册 ACP 适配器健康状态与可用性诊断 |
 | **排空与擦除** | `POST /v1/runtime/drain` | `mode: "drain" \| "freeze"`, `botIds?`, `controlTokenEpoch?`, `reason?`；切入 `draining` 态，取消在途运行、停后台 Shell、释放屏幕，返回 `{ status: "drained", cancelledRunIds, pendingVerificationRunIds, releasedScreenSessions, stoppedBackgroundShells, ... }` |
 | | `POST /v1/runtime/wipe-user-state` | `mode: "wipe_all" \| "bots_only" \| "wipe_bot"`, `botIds?`, `directoryScope?`, `directoryScopes?`, `clearClientCertificates?`；先停快照再逐项擦除；任一步失败返回 `500 { wiped: false, error: "env_wipe_failed", failedSteps }` |

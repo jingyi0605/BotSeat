@@ -1,13 +1,27 @@
-//! BotSeat background scheduler, queue runtime, and native APNs/FCM push dispatcher.
+//! BotSeat background scheduler, queue runtime, worker-side `NativeAgentLoop`,
+//! BYO `SandboxDriver` registry, `AgentHomeStore`, `AgentTurnJobHandler`,
+//! `SandboxBillingWatchdog`, and native APNs/FCM push dispatcher.
 
+pub mod acp_projection;
+pub mod agent_loop;
+pub mod dispatch_router;
 pub mod outcome;
 pub mod push;
 pub mod runtime;
+pub mod sandbox;
 pub mod spec005;
+pub mod turn_worker;
 pub mod usage_projection;
 
+pub use acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
+pub use agent_loop::{
+    AgentTurnConfig, AgentTurnMessage, AgentTurnOutcome, DynamicToolCatalog, ModelToolCall,
+    ModelTurnInput, ModelTurnOutput, ModelTurnProvider, NativeAgentLoop, ToolDescriptor,
+    WebSearchProvider,
+};
 pub use botseat_core;
 pub use botseat_db;
+pub use dispatch_router::DispatchRouter;
 pub use outcome::{
     DispatchPassReport, MAX_CONCURRENT_WORK_ITEMS_PER_BOT, OutcomePeriodicReport,
     OutcomeQueueHandler, OutcomeTurnContext, OutcomeTurnExecutor, TurnExecutionOutcome,
@@ -22,5 +36,15 @@ pub use push::{
 pub use runtime::{
     JobHandler, OUTBOX_DELIVERING_STALE_SECS, StartupRecoveryReport, WakeupCallback, WorkerConfig,
     WorkerHandle, WorkerRuntime,
+};
+pub use sandbox::{
+    AgentHomeStore, BillingGuardrailAction, BoatConfig, BoatDriver, DaytonaConfig, DaytonaDriver,
+    DockerComputerConfig, DockerComputerDriver, E2bConfig, E2bDriver, HomeStoreBackend,
+    LocalVmConfig, LocalVmDriver, LocalVolumeHomeBackend, NoneDriver, SandboxDriverRegistry,
+    SandboxExecutionDriver, SandboxInstanceHandle, WuyingConfig, WuyingDriver,
+    build_driver_from_computer, evaluate_billing_guardrails,
+};
+pub use turn_worker::{
+    AgentTurnJobHandler, BotWakeMultiplexHandler, SandboxBillingWatchdog, WatchdogSweepReport,
 };
 pub use usage_projection::{UsageProjectionService, UsageReportedEvent};

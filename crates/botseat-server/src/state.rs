@@ -18,7 +18,9 @@ use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
 use crate::model_gateway::{ModelGatewayState, WorkerLlmGateway};
 use crate::runtime_ports::{LlmGateway, SandboxDriver};
+use crate::screen_vnc::ScreenVncProxy;
 use crate::spec005::Spec005State;
+use crate::spec007::acp_admission::AcpAdmissionService;
 use crate::version::UpdateOrchestrationState;
 
 /// Cloneable shared server state passed to all Axum routes and middleware.
@@ -41,6 +43,8 @@ pub struct AppState {
     pub llm_gateway: Option<Arc<dyn LlmGateway>>,
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     pub spec005: Arc<Spec005State>,
+    pub vnc_proxy: Arc<ScreenVncProxy>,
+    pub acp_admission: Arc<AcpAdmissionService>,
     pub shutdown: CancellationToken,
 }
 
@@ -53,6 +57,10 @@ impl AppState {
     ) -> Self {
         let computer: Arc<dyn ComputerClient> = Arc::new(HttpComputerClient::new(
             config.computer_control_token.clone(),
+        ));
+        let vnc_proxy = Arc::new(ScreenVncProxy::new_with_pool(
+            config.computer_control_token.clone(),
+            pool.clone(),
         ));
         let assets = Arc::new(AssetStore::new(config.asset_root.clone()));
         let config = Arc::new(config);
@@ -80,8 +88,15 @@ impl AppState {
             llm_gateway: Some(default_llm_gateway),
             sandbox_driver: None,
             spec005: Arc::new(Spec005State::new()),
+            vnc_proxy,
+            acp_admission: Arc::new(AcpAdmissionService::new()),
             shutdown,
         }
+    }
+
+    pub fn with_vnc_proxy(mut self, proxy: Arc<ScreenVncProxy>) -> Self {
+        self.vnc_proxy = proxy;
+        self
     }
 
     pub fn with_computer_client(mut self, client: Arc<dyn ComputerClient>) -> Self {

@@ -18,6 +18,7 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{ApiError, ApiResult};
+use crate::screen_vnc::ScreenVncProxy;
 
 pub const SESSION_COOKIE_NAME: &str = "botseat_session";
 pub const SESSION_LIFETIME_DAYS: i64 = 7;
@@ -215,6 +216,7 @@ pub async fn verify_and_slide_session(
 pub async fn revoke_session_cascade(
     pool: &PgPool,
     live_registry: &LiveSessionRegistry,
+    vnc_proxy: &ScreenVncProxy,
     session_id: &str,
     user_id: &str,
 ) -> ApiResult<()> {
@@ -285,6 +287,7 @@ pub async fn revoke_session_cascade(
 
     // 6. Terminate live VNC / screen frame streams
     live_registry.revoke_session_streams(session_id);
+    vnc_proxy.revoke_session(session_id);
 
     Ok(())
 }
