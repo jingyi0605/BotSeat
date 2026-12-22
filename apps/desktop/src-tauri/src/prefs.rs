@@ -22,6 +22,8 @@ pub struct DesktopPrefs {
     #[serde(default)]
     pub disable_native_glass: bool,
     #[serde(default)]
+    pub botdock_enabled: bool,
+    #[serde(default)]
     pub stop_service_on_quit: bool,
     #[serde(default)]
     pub tray_close_notified: bool,
@@ -52,6 +54,7 @@ impl Default for DesktopPrefs {
             theme: default_theme(),
             accent: default_accent(),
             disable_native_glass: false,
+            botdock_enabled: false,
             stop_service_on_quit: false,
             tray_close_notified: false,
             update_track: default_update_track(),
@@ -66,6 +69,7 @@ pub struct DesktopPrefsPatch {
     pub theme: Option<String>,
     pub accent: Option<String>,
     pub disable_native_glass: Option<bool>,
+    pub botdock_enabled: Option<bool>,
     pub stop_service_on_quit: Option<bool>,
     pub tray_close_notified: Option<bool>,
     pub update_track: Option<String>,
@@ -130,6 +134,9 @@ impl PrefsStore {
         }
         if let Some(disabled) = patch.disable_native_glass {
             guard.disable_native_glass = disabled;
+        }
+        if let Some(botdock) = patch.botdock_enabled {
+            guard.botdock_enabled = botdock;
         }
         if let Some(stop) = patch.stop_service_on_quit {
             guard.stop_service_on_quit = stop;

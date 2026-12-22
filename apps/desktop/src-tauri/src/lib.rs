@@ -2,7 +2,9 @@ pub mod auth_store;
 pub mod error;
 pub mod glass;
 pub mod migration;
+pub mod notifications;
 pub mod prefs;
+pub mod shortcuts;
 pub mod window;
 
 use tauri::Manager;
@@ -20,9 +22,12 @@ pub fn run() {
             window::focus_main_window(app);
         }))
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let migration_marker = migration::run_startup_migration(app.handle());
             let prefs_store = prefs::PrefsStore::from_app(app.handle());
+            let shortcuts_store = shortcuts::ShortcutsStore::from_app(app.handle());
+            let notification_controller = notifications::NotificationController::default();
             if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                 if let Err(err) = glass::apply_window_glass(&main_win, &prefs_store) {
                     tracing::warn!("Initial native glass setup fell back cleanly: {err}");
@@ -30,6 +35,8 @@ pub fn run() {
             }
             app.manage(migration::MigrationState::new(migration_marker));
             app.manage(prefs_store);
+            app.manage(shortcuts_store);
+            app.manage(notification_controller);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -43,6 +50,11 @@ pub fn run() {
             glass::glass_sync_regions,
             glass::glass_set_theme,
             migration::migration_get_status,
+            shortcuts::shortcuts_get,
+            shortcuts::shortcuts_set,
+            shortcuts::shortcuts_set_recording,
+            notifications::notification_show,
+            notifications::notification_route_click,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BotSeat desktop application");

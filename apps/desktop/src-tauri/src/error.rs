@@ -9,6 +9,13 @@ pub struct DesktopError {
 }
 
 impl DesktopError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn invalid_input(message: impl Into<String>) -> Self {
         Self {
             code: "INVALID_INPUT",
