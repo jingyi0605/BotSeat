@@ -29,5 +29,5 @@
 - 设计文档：[design.md](design.md) — Rust 模块边界、PG17 15 表精确存储映射（对齐 `0001_init.sql`）、统一状态派生引擎、规划/审查线程工具权限、收件箱投影、5 级可信度验收、恢复对账、任务全景推导与资料空间聚合设计
 - 任务清单：[tasks.md](tasks.md) — 人话版分阶段施工任务清单（覆盖全部 8 项 FP，含依赖、边界与验收命令）
 - 补充文档：
-  - [docs/api-and-state-machines.md](docs/api-and-state-machines.md) — 完整 HTTP REST 端点契约、Agent 线程/对话工具清单、23 项内部 `outcome.*` 领域事件与公开 `goal.*` 客户端事件映射、错误码全表与状态流转矩阵
+  - [docs/api-and-state-machines.md](docs/api-and-state-machines.md) — 完整 HTTP REST 端点契约、Agent 线程/对话工具清单、24 项内部 `outcome.*` 领域事件与公开 `goal.*` 客户端事件映射、错误码全表与状态流转矩阵
   - [docs/README.md](docs/README.md) — 补充文档目录说明

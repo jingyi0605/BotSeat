@@ -393,7 +393,7 @@ erDiagram
 
 ### 7.3 端到端与黑盒测试
 
-- `tests/blackbox/outcome_lifecycle.rs`：覆盖「Go 接单分诊 → 规划合同 → 批准冻结 → 排期修改不破合同 → 决策挂起与裁决唤醒 → 人工动作卡与回执 → 任务级单次驳回 → 整体初验采纳 → 最终验收/返工 → 产物资产化进资料空间 → 回收站恢复」完整主链路；
+- `tests/blackbox/outcome_and_library.rs`：覆盖「Go 接单分诊 → 规划合同 → 批准冻结 → 排期修改不破合同 → 决策挂起与裁决唤醒 → 人工动作卡与回执 → 整体初验采纳 → 最终验收/返工 → 产物资产化进资料空间 → 公开 `goal.*` 事件通道隔离」完整主链路；
 - 负向安全黑盒集：Bot 尝试验收/批准、交接后新主管越权验收（`403`）、仅凭 `agent_report` 强行 `PASS`（`422`）、伪造 `resolutionEffect`、无有效所有者消息引用强建 `open` 待办（`403`）、产物下载路径穿越拒斥。
 
 ### 7.4 验证映射
@@ -415,9 +415,13 @@ erDiagram
 
 - **收件箱单 SQL `UNION` 性能退化风险**：当历史已完成目标累积到数万条时，`completed` 分支若缺少过滤索引可能拉慢 `status = all` 查询；全部高频索引（含 `outcomes(owner_id, accepted_at DESC)`、`outcome_decisions(status, expires_at)` 及活跃部分唯一索引、`library_entries` 复合与 GIN 索引）均已统一收归 `Spec 002/docs/schema-and-migration.md` 的 `0001_init.sql`，编码验收阶段需以 `EXPLAIN ANALYZE` 压测确认命中索引。
 - **规划线程 `research_readonly` 跨 Bot 上下文借用隔离**：借用目标归属 Bot 的只读记忆与 MCP 时，必须校验目标归属 Bot 与当前请求所有者同属一人且在企业空间受 `ownership_epoch` 约束，避免跨员工或离职前任上下文泄露；同时确保 `research_readonly` 仅拦截外部业务副作用而不误拦规划线程自身的 `SavePlan` / `SaveOutcomeContract` 等内部规划状态写入。
-- **内外部事件通道漂移风险**：23 项 `outcome.*` 内部领域事件仅供服务端内部流转、对账与日历联动，必须在 SSE/Poll 出口统一过滤；客户端公开订阅统一投影为 `goal.updated` / `goal.progress.updated` / `goal.status.changed`，需由黑盒测试锁定防回归。
+- **内外部事件通道漂移风险**：24 项 `outcome.*` 内部领域事件仅供服务端内部流转、对账与日历联动，必须在 SSE/Poll 出口统一过滤；客户端公开订阅统一投影为 `goal.updated` / `goal.progress.updated` / `goal.status.changed`（仅携带白名单安全字段，绝不透传内部敏感载荷），需由黑盒测试锁定防回归。
 
 ### 8.2 已锁定跨 Spec 对齐结论
 
 - **83 表单一事实源已锁定**：域 5 全部 15 张表及关联列（`outcomes.revision`/`accepted_at`、`outcome_threads.bot_id`、独立表 `outcome_thread_turns`、`outcome_work_items.ordinal`/`plan_key`、`outcome_decisions.idempotency_key` 与活跃部分唯一索引、`runs.outcome_*`、`bot_run_leases(bot_id, scope)`、`library_entries` 标签与关联 GIN 索引）全部归口 `Spec 002` `0001_init.sql`，不再另建 `0002_outcome_library_indexes.sql`。
 - **企业委派收件箱裁剪**：当 `enterprise_id IS NULL`（个人空间）时，收件箱投影在查询装配阶段直接省略 `enterprise_delegations` 的 `UNION` 分支，零额外表扫描开销。
+- **`Spec 007` Agent 运行时接入边界（`OutcomeTurnExecutor` 异步端口、意图分诊与回合超时回收）**：
+  - `botseat-worker` 通过 `OutcomeTurnExecutor` 异步 Trait 暴露规划/审查回合与 Agent 工作项执行端口；在 `Spec 007` 注入真实 Agent 运行时之前，Worker 绝不伪造 `"Planning turn completed"` 完成态或将工作项悬空置为 `running`，而是诚实落态为 `awaiting_runtime`（规划回合 `status = 'awaiting_runtime'`、工作项 `status = 'queued', status_reason = 'awaiting_runtime'`），并由 `botseat-daemon` 启动后台周期调度循环推进到期排期、过期决策唤醒（过期 `missed_schedule` 决策安全挂起为 `awaiting_reschedule` 防空转）与文件产物自动资产化；测试套件通过注入模拟 `OutcomeTurnExecutor` 验证完整 `queued -> running -> completed -> materialize_outputs` 闭环。
+  - **意图接单分诊边界（R-4）**：`/api/v0/outcomes/intake` 的 LLM 智能分诊由 `Spec 007` 接入执行器后驱动，当前阶段由 Worker 关键词启发式（如 `todo:` / `待办：` 直转 `open`）与 `ClassifyOutcome` 工具（支持 `single_convert` / `split_from_note`）驱动。
+  - **规划/审查回合超时回收登记（R-2）**：`Spec 007` 接入真实 `OutcomeTurnExecutor` 时需同步补充 `outcome_thread_turns(status = 'running')` 的超时回收/心跳租约扫描，防止执行进程异常崩溃后残留 `running` 回合长期占用 `planner + reviewer` 全局 5 并发槽位。

@@ -170,7 +170,7 @@
 ### 非功能需求 3：可维护性
 
 1. WHEN 扩展新 Outcome 展示视图、知识源适配器或自动接受匹配条件 THEN System SHALL 保持所有状态机转移与推导规则集中在 `botseat-core` 纯函数层，使服务端、Worker、桌面端与移动端共享单一语义。
-2. WHEN 排查 Outcome 执行与验收异常或向客户端推送状态更新 THEN System SHALL 严格区分事件通道：23 个标准化的 `outcome.*` 结构化事件（携带 `outcomeId`、`contractRevision`、`workItemId`、`runId`、`actorId`、`correlationId`）仅供服务端内部流转、对账、日历触发与 `tracing` 全链路审计，对客户端 SSE（`/api/v0/events`）与长轮询（`/api/v0/events/poll`）自动过滤；面向客户端公开订阅统一沿用 `goal.updated` / `goal.progress.updated` / `goal.status.changed`（统筹群目标使用独立命名空间 `group_goal.*`）。
+2. WHEN 排查 Outcome 执行与验收异常或向客户端推送状态更新 THEN System SHALL 严格区分事件通道：24 个标准化的 `outcome.*` 结构化事件（携带 `outcomeId`、`contractRevision`、`workItemId`、`runId`、`actorId`、`correlationId`）仅供服务端内部流转、对账、日历触发与 `tracing` 全链路审计，对客户端 SSE（`/api/v0/events`）与长轮询（`/api/v0/events/poll`）自动过滤；面向客户端公开订阅统一沿用 `goal.updated` / `goal.progress.updated` / `goal.status.changed`（统筹群目标使用独立命名空间 `group_goal.*`），且公开 `goal.*` 仅投影白名单安全字段。
 
 ## 成功定义
 

@@ -13,8 +13,10 @@ use crate::auth::routes as auth_routes;
 use crate::bootstrap;
 use crate::events::stream as event_stream;
 use crate::health;
+use crate::library;
 use crate::middleware::auth::{ApiV0NormalizeLayer, auth_middleware};
 use crate::notifications::routes as notif_routes;
+use crate::outcome;
 use crate::runtime_ports;
 use crate::search;
 use crate::settings::{features, location, sidebar, time_zone};
@@ -237,7 +239,10 @@ pub fn build_api_router(state: AppState) -> Router {
         );
 
     let router = crate::spec005::mount_routes(router);
-    let mut router = crate::model_gateway::mount_model_gateway_routes(router)
+    let router = crate::model_gateway::mount_model_gateway_routes(router);
+    // Outcome delivery, decision inbox, human work, reviews, recovery & Materials Space (`Spec 006`)
+    let router = outcome::mount_outcome_routes(router);
+    let mut router = library::mount_library_routes(router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

@@ -101,14 +101,14 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-038` | Outcome 统一模型（`standard`/`tracked`/`scheduled_once`/`todo`/`explore_idea`/`note`）、意图接单（`/outcomes/intake`）与类型转换（`/convert`） | 演进核心 | `KEEP` | 全类型创建、接单与类型转换状态机黑盒测试 | `TODO` |
-| `FP-039` | Agent 驱动规划线程（`planner`/`reviewer`）、合同修订与版本冻结（`revisions/:n/approve`）及独立排期/截止日（`/due`、`/schedule` 不破合同） | 演进核心 | `KEEP` | 合同多版本演进、冻结保护与排期修改黑盒测试 | `TODO` |
-| `FP-040` | 决策卡片与收件箱闭环（`/outcome-inbox`、`/outcomes/:id/inbox`、`decisions/:id/{resolve,withdraw}`、工作项挂起与自动唤醒） | 演进核心 | `KEEP` | 决策触发→挂起→裁决唤醒→重复裁决拒斥全链路测试 | `TODO` |
-| `FP-041` | 现实人工任务与知识资料闭环（`OutcomeHumanActionCard`、`/work-items/:wid/{start,pause,receipts}`、知识库检索 `/knowledge/{search,read}`） | 演进核心 | `KEEP` | 人工动作卡启停、回执提交与知识引用黑盒测试 | `TODO` |
-| `FP-042` | 5 级可信度交付依据（`deterministic_check` > `human_confirmed` > `external_record` > `agent_report` > `ai_prereview`）、预审采纳（`adopt-prereview`）、最终验收（`acceptance`）、打回返工（`rework`）与自动验收规则（`auto-accept-rules`） | 演进核心 | `KEEP` | 分级证据评审、所有者越权拒绝、返工与自动验收测试 | `TODO` |
-| `FP-043` | Outcome 运行时恢复、对账与指标（`/recovery`、`/reconcile`、`/metrics`、`/attention`、`/brief`、`/results-summary`、工作线程转录 `/transcript`） | 演进核心 | `KEEP` | 异常中断后对账恢复与指标查询黑盒测试 | `TODO` |
-| `FP-044` | 任务全景视图、Outcome 任务看板与自动登记（`TodoItem` / `ActivityDigest` / 群聊内嵌 Outcome 进度卡） | 演进核心 | `KEEP` | 任务全景聚合与状态联动黑盒测试 | `TODO` |
-| `FP-045` | 资料空间与全量资料聚合（`/api/v0/library/{entries,files,preferences}`、频道资料视图、与 Outcome 附件/交付物/回执联动、回收站软删） | 演进核心 | `KEEP` | 跨源资料聚合、检索、关联与软删恢复黑盒测试 | `TODO` |
+| `FP-038` | Outcome 统一模型（`standard`/`tracked`/`scheduled_once`/`todo`/`explore_idea`/`note`）、意图接单（`/outcomes/intake`）与类型转换（`/convert`） | 演进核心 | `KEEP` | 全类型创建、接单与类型转换状态机黑盒测试 | `DONE` |
+| `FP-039` | Agent 驱动规划线程（`planner`/`reviewer`）、合同修订与版本冻结（`revisions/:n/approve`）及独立排期/截止日（`/due`、`/schedule` 不破合同） | 演进核心 | `KEEP` | 合同多版本演进、冻结保护与排期修改黑盒测试 | `DONE` |
+| `FP-040` | 决策卡片与收件箱闭环（`/outcome-inbox`、`/outcomes/:id/inbox`、`decisions/:id/{resolve,withdraw}`、工作项挂起与自动唤醒） | 演进核心 | `KEEP` | 决策触发→挂起→裁决唤醒→重复裁决拒斥全链路测试 | `DONE` |
+| `FP-041` | 现实人工任务与知识资料闭环（`OutcomeHumanActionCard`、`/work-items/:wid/{start,pause,receipts}`、知识库检索 `/knowledge/{search,read}`） | 演进核心 | `KEEP` | 人工动作卡启停、回执提交与知识引用黑盒测试 | `DONE` |
+| `FP-042` | 5 级可信度交付依据（`deterministic_check` > `human_confirmed` > `external_record` > `agent_report` > `ai_prereview`）、预审采纳（`adopt-prereview`）、最终验收（`acceptance`）、打回返工（`rework`）与自动验收规则（`auto-accept-rules`） | 演进核心 | `KEEP` | 分级证据评审、所有者越权拒绝、返工与自动验收测试 | `DONE` |
+| `FP-043` | Outcome 运行时恢复、对账与指标（`/recovery`、`/reconcile`、`/metrics`、`/attention`、`/brief`、`/results-summary`、工作线程转录 `/transcript`） | 演进核心 | `KEEP` | 异常中断后对账恢复与指标查询黑盒测试 | `DONE` |
+| `FP-044` | 任务全景视图、Outcome 任务看板与自动登记（`TodoItem` / `ActivityDigest` / 群聊内嵌 Outcome 进度卡） | 演进核心 | `KEEP` | 任务全景聚合与状态联动黑盒测试 | `DONE` |
+| `FP-045` | 资料空间与全量资料聚合（`/api/v0/library/{entries,files,preferences}`、频道资料视图、与 Outcome 附件/交付物/回执联动、回收站软删） | 演进核心 | `KEEP` | 跨源资料聚合、检索、关联与软删恢复黑盒测试 | `DONE` |
 
 ---
 

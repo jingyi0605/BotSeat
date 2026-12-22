@@ -123,6 +123,60 @@ impl JobQueueRepo {
         row_to_job(&row)
     }
 
+    /// Enqueue a persistent job inside an existing business transaction with safe dedupe handling:
+    /// if an active `(queue_name, dedupe_key)` job already exists, returns `Ok(None)` without
+    /// aborting the outer PostgreSQL transaction.
+    pub async fn enqueue_deduped_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        job: &EnqueueJob,
+    ) -> Result<Option<JobRecord>, DbError> {
+        let id = new_uuid_v7();
+        let max_attempts = job.max_attempts.max(1);
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO job_queue (
+                id, queue_name, dedupe_key, status, priority, payload, run_at, attempts, max_attempts
+            )
+            VALUES ($1, $2, $3, 'queued', $4, $5, COALESCE($6, now()), 0, $7)
+            ON CONFLICT (queue_name, dedupe_key)
+                WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running')
+                DO NOTHING
+            RETURNING id, queue_name, dedupe_key, status, priority, payload, run_at,
+                      attempts, max_attempts, lease_token, locked_by, lease_expires_at,
+                      last_error, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(job.queue_name.as_str())
+        .bind(&job.dedupe_key)
+        .bind(job.priority)
+        .bind(&job.payload)
+        .bind(job.run_at)
+        .bind(max_attempts)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        if let Some(ref r) = row {
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(JOBS_NOTIFY_CHANNEL)
+                .bind(job.queue_name.as_str())
+                .execute(&mut **tx)
+                .await?;
+            return Ok(Some(row_to_job(r)?));
+        }
+
+        Ok(None)
+    }
+
+    /// Enqueue a job with safe dedupe handling in its own transaction (returns `Ok(None)` if active duplicate exists).
+    pub async fn enqueue_deduped(&self, job: &EnqueueJob) -> Result<Option<JobRecord>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let rec = Self::enqueue_deduped_in_tx(&mut tx, job).await?;
+        tx.commit().await?;
+        Ok(rec)
+    }
+
     /// Enqueue a batch of jobs inside a single transaction (fast bulk insertion).
     pub async fn enqueue_batch(&self, jobs: &[EnqueueJob]) -> Result<Vec<Uuid>, DbError> {
         if jobs.is_empty() {

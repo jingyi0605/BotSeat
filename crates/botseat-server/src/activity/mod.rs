@@ -208,20 +208,33 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
             });
         }
 
-        // 2. Check `outcome_contract_revisions` (pending contract approvals)
+        // 2. Check `outcome_contract_revisions` (pending contract approvals — Spec 006 linkage)
         if let Some(row) = sqlx::query(
             r#"
-            SELECT id, status
-            FROM outcome_contract_revisions
-            WHERE id = $1
-            FOR UPDATE
+            SELECT ocr.id, ocr.outcome_id, ocr.revision, ocr.status, o.owner_id
+            FROM outcome_contract_revisions ocr
+            INNER JOIN outcomes o ON o.id = ocr.outcome_id
+            WHERE ocr.id = $1
+            FOR UPDATE OF ocr
             "#,
         )
         .bind(approval_id)
         .fetch_optional(&mut *tx)
         .await?
         {
+            let outcome_id: Uuid = row.try_get("outcome_id")?;
+            let rev_num: i32 = row.try_get("revision")?;
             let status: String = row.try_get("status")?;
+            let owner_id: String = row.try_get("owner_id")?;
+
+            // Enforce independent Outcome acceptance ownership guard
+            botseat_core::OwnershipGuard::check_outcome_acceptance(
+                actor_user_id,
+                &owner_id,
+                false,
+                false,
+            )?;
+
             let target_status = match action {
                 PanelApprovalAction::Approve => "approved",
                 PanelApprovalAction::Reject => "closed",
@@ -245,20 +258,53 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
                 ));
             }
 
-            sqlx::query(
-                r#"
-                UPDATE outcome_contract_revisions
-                SET status = $2,
-                    approved_by = CASE WHEN $2 = 'approved' THEN $3 ELSE approved_by END,
-                    approved_at = CASE WHEN $2 = 'approved' THEN now() ELSE approved_at END
-                WHERE id = $1
-                "#,
+            botseat_db::OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
+            if action == PanelApprovalAction::Approve {
+                let _ = botseat_db::OutcomeRepo::approve_contract_revision_in_tx(
+                    &mut tx,
+                    outcome_id,
+                    approval_id,
+                    rev_num,
+                    actor_user_id,
+                )
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE outcome_contract_revisions SET status = 'closed' WHERE id = $1",
+                )
+                .bind(approval_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            let _ = botseat_db::OutcomeRepo::recompute_standard_outcome_status_in_tx(
+                &mut tx,
+                outcome_id,
+                actor_user_id,
             )
-            .bind(approval_id)
-            .bind(target_status)
-            .bind(actor_user_id)
-            .execute(&mut *tx)
             .await?;
+
+            if action == PanelApprovalAction::Approve {
+                botseat_db::OutcomeRepo::emit_outcome_event_in_tx(
+                    &mut tx,
+                    &botseat_db::OutcomeEventMeta {
+                        internal_topic:
+                            botseat_core::event_topics::OUTCOME_CONTRACT_REVISION_APPROVED,
+                        outcome_id,
+                        contract_revision: Some(rev_num),
+                        work_item_id: None,
+                        run_id: None,
+                        actor_id: actor_user_id,
+                        correlation_id: None,
+                        idempotency_key: None,
+                        payload: json!({
+                            "revision": rev_num,
+                            "revisionId": approval_id,
+                            "source": "activity_panel",
+                        }),
+                    },
+                )
+                .await?;
+            }
 
             tx.commit().await?;
 

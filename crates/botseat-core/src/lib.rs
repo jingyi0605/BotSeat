@@ -11,13 +11,16 @@ pub mod group;
 pub mod ids;
 pub mod image_generation;
 pub mod inference;
+pub mod library;
 pub mod memory;
 pub mod model_governance;
 pub mod models;
+pub mod outcome;
 pub mod routine;
 pub mod space;
 pub mod space_env;
 pub mod subagent;
+pub mod task_overview;
 pub mod transcription;
 pub mod web_tools;
 

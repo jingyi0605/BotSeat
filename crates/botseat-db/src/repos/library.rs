@@ -1,0 +1,795 @@
+//! Materials Space (`library_entries` & `assets`) repository (`FP-045`).
+//!
+//! Uses `0001_init.sql` composite & GIN indexes (`idx_library_entries_owner_kind_trash_updated`,
+//! `idx_library_entries_system_tags_gin`, `idx_library_entries_custom_tags_gin`,
+//! `idx_library_entries_outcome_links_gin`) for sub-150ms P95 at 10,000+ entries.
+
+use std::collections::BTreeMap;
+
+use botseat_core::enums::LibraryEntryKind;
+use botseat_core::library::{
+    LibraryCursor, LibraryOutcomeLink, OutcomeLinkRelation, SYS_TAG_LINKED,
+    derive_library_system_tags,
+};
+use botseat_core::models::LibraryEntry;
+use botseat_core::outcome::OutcomeErrors;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::error::DbError;
+
+/// Filter parameters for `GET /api/v0/library/entries`.
+#[derive(Debug, Clone)]
+pub struct LibraryQuery {
+    pub owner_id: String,
+    /// `all` | `notes` | `user_sent` | `bot_sent` | `trash`
+    pub scope: String,
+    pub tags: Vec<String>,
+    pub q: Option<String>,
+    pub bot_id: Option<Uuid>,
+    pub outcome_id: Option<Uuid>,
+    pub include_child_outcomes: bool,
+    pub hidden_bot_ids: Vec<Uuid>,
+    /// `recent` | `created` | `opened`
+    pub sort: String,
+    pub cursor: Option<LibraryCursor>,
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryScopeCounts {
+    pub all: i64,
+    pub notes: i64,
+    pub user_sent: i64,
+    pub bot_sent: i64,
+    pub trash: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryTagFacet {
+    pub tag: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryListPage {
+    pub items: Vec<LibraryEntry>,
+    pub next_cursor: Option<String>,
+    pub facets: Vec<LibraryTagFacet>,
+    pub scope_counts: LibraryScopeCounts,
+}
+
+#[derive(Debug, Clone)]
+pub struct LibraryRepo {
+    pool: PgPool,
+}
+
+impl LibraryRepo {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn get_entry(&self, entry_id: Uuid) -> Result<Option<LibraryEntry>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            FROM library_entries
+            WHERE id = $1
+            "#,
+        )
+        .bind(entry_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_entry).transpose()
+    }
+
+    pub async fn get_entry_by_dedupe_key(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<LibraryEntry>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            FROM library_entries
+            WHERE dedupe_key = $1
+            "#,
+        )
+        .bind(dedupe_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_entry).transpose()
+    }
+
+    /// Upsert or merge a Library entry inside a transaction:
+    /// - If `entry.dedupe_key` exists, updates metadata and merges `outcome_links`.
+    /// - Otherwise, for non-`direct_upload` files with `asset_sha256`, merges into an existing
+    ///   non-`direct_upload` entry of the same owner & `asset_sha256` to deduplicate across sources
+    ///   (`FP-045` Req 8.2).
+    pub async fn upsert_or_merge_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        entry: &LibraryEntry,
+    ) -> Result<LibraryEntry, DbError> {
+        let existing_row = if let Some(ref dk) = entry.dedupe_key {
+            sqlx::query(
+                r#"
+                SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                       system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                FROM library_entries
+                WHERE dedupe_key = $1
+                FOR UPDATE
+                "#,
+            )
+            .bind(dk)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else if entry.kind == LibraryEntryKind::File
+            && entry.source_kind != "direct_upload"
+            && entry.asset_sha256.is_some()
+        {
+            sqlx::query(
+                r#"
+                SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                       system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                FROM library_entries
+                WHERE owner_id = $1
+                  AND asset_sha256 = $2
+                  AND source_kind <> 'direct_upload'
+                ORDER BY created_at ASC
+                LIMIT 1
+                FOR UPDATE
+                "#,
+            )
+            .bind(&entry.owner_id)
+            .bind(&entry.asset_sha256)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        };
+
+        if let Some(row) = existing_row {
+            let existing = row_to_entry(&row)?;
+            let merged_links = merge_outcome_links(&existing.outcome_links, &entry.outcome_links);
+            let has_links = merged_links.as_array().is_some_and(|a| !a.is_empty());
+            let mut merged_sys = derive_library_system_tags(
+                entry.mime_type.as_deref().or(existing.mime_type.as_deref()),
+                entry.file_name.as_deref().or(existing.file_name.as_deref()),
+                if existing.source_kind == "outcome_output" || entry.source_kind == "outcome_output"
+                {
+                    "outcome_output"
+                } else {
+                    &existing.source_kind
+                },
+                has_links,
+            );
+            for t in &existing.system_tags {
+                if !merged_sys.contains(t) {
+                    merged_sys.push(t.clone());
+                }
+            }
+            merged_sys.sort();
+
+            let updated_row = sqlx::query(
+                r#"
+                UPDATE library_entries
+                SET title = $2,
+                    search_snippet = COALESCE($3, search_snippet),
+                    asset_sha256 = COALESCE($4, asset_sha256),
+                    file_name = COALESCE($5, file_name),
+                    mime_type = COALESCE($6, mime_type),
+                    system_tags = $7,
+                    outcome_links = $8,
+                    trashed_at = $9,
+                    updated_at = now()
+                WHERE id = $1
+                RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                          asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                          system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                "#,
+            )
+            .bind(existing.id)
+            .bind(&entry.title)
+            .bind(&entry.search_snippet)
+            .bind(&entry.asset_sha256)
+            .bind(&entry.file_name)
+            .bind(&entry.mime_type)
+            .bind(&merged_sys)
+            .bind(&merged_links)
+            .bind(entry.trashed_at)
+            .fetch_one(&mut **tx)
+            .await?;
+            return row_to_entry(&updated_row);
+        }
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO library_entries (
+                id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18, $19
+            )
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry.id)
+        .bind(&entry.owner_id)
+        .bind(entry.kind.as_str())
+        .bind(&entry.source_kind)
+        .bind(entry.origin.as_str())
+        .bind(&entry.dedupe_key)
+        .bind(&entry.title)
+        .bind(&entry.search_snippet)
+        .bind(&entry.asset_sha256)
+        .bind(&entry.file_name)
+        .bind(&entry.mime_type)
+        .bind(entry.pinned)
+        .bind(entry.last_opened_at)
+        .bind(&entry.system_tags)
+        .bind(&entry.custom_tags)
+        .bind(&entry.outcome_links)
+        .bind(entry.trashed_at)
+        .bind(entry.created_at)
+        .bind(entry.updated_at)
+        .fetch_one(&mut **tx)
+        .await?;
+        row_to_entry(&row)
+    }
+
+    /// Paginated filtered Materials Space query with `scopeCounts` and tag `facets`.
+    pub async fn list_entries(&self, query: &LibraryQuery) -> Result<LibraryListPage, DbError> {
+        let limit = query.limit.clamp(1, 100);
+        let is_trash = query.scope == "trash";
+
+        // Expand child outcomes if requested
+        let mut target_outcome_ids: Vec<Uuid> = Vec::new();
+        if let Some(oid) = query.outcome_id {
+            target_outcome_ids.push(oid);
+            if query.include_child_outcomes {
+                let children: Vec<Uuid> = sqlx::query_scalar(
+                    r#"
+                    SELECT id
+                    FROM outcomes
+                    WHERE owner_id = $1
+                      AND metadata->>'parentOutcomeId' = $2
+                    "#,
+                )
+                .bind(&query.owner_id)
+                .bind(oid.to_string())
+                .fetch_all(&self.pool)
+                .await?;
+                target_outcome_ids.extend(children);
+            }
+        }
+
+        let sys_tags: Vec<String> = query
+            .tags
+            .iter()
+            .filter(|t| t.starts_with("sys:"))
+            .cloned()
+            .collect();
+        let custom_tags: Vec<String> = query
+            .tags
+            .iter()
+            .filter(|t| !t.starts_with("sys:"))
+            .cloned()
+            .collect();
+        let q_pattern = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_lowercase()));
+
+        let outcome_link_filters: Vec<String> =
+            target_outcome_ids.iter().map(|id| id.to_string()).collect();
+
+        let (sort_expr, order_clause) = match query.sort.as_str() {
+            "created" => ("created_at", "pinned DESC, created_at DESC, id DESC"),
+            "opened" => (
+                "COALESCE(last_opened_at, updated_at)",
+                "pinned DESC, COALESCE(last_opened_at, updated_at) DESC, id DESC",
+            ),
+            _ => ("updated_at", "pinned DESC, updated_at DESC, id DESC"),
+        };
+
+        let cur_pinned = query.cursor.as_ref().map(|c| c.pinned);
+        let cur_ts = query.cursor.as_ref().map(|c| c.ts);
+        let cur_id = query.cursor.as_ref().map(|c| c.id);
+
+        let sql = format!(
+            r#"
+            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            FROM library_entries le
+            WHERE le.owner_id = $1
+              AND (
+                  ($2 = true AND le.trashed_at IS NOT NULL)
+                  OR ($2 = false AND le.trashed_at IS NULL)
+              )
+              AND (
+                  $3 = 'all' OR $3 = 'trash'
+                  OR ($3 = 'notes' AND le.kind = 'note')
+                  OR ($3 = 'user_sent' AND le.kind = 'file' AND le.origin = 'user')
+                  OR ($3 = 'bot_sent' AND le.kind = 'file' AND le.origin = 'bot')
+              )
+              AND (cardinality($4::text[]) = 0 OR le.system_tags @> $4)
+              AND (cardinality($5::text[]) = 0 OR le.custom_tags @> $5)
+              AND (
+                  $6::text IS NULL
+                  OR LOWER(le.title) LIKE $6
+                  OR LOWER(COALESCE(le.file_name, '')) LIKE $6
+                  OR LOWER(COALESCE(le.search_snippet, '')) LIKE $6
+              )
+              AND (
+                  cardinality($7::text[]) = 0
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      WHERE lnk->>'outcomeId' = ANY($7)
+                  )
+              )
+              AND (
+                  $8::uuid IS NULL
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId'
+                      WHERE o.lead_bot_id = $8
+                  )
+              )
+              AND (
+                  $9::boolean IS NULL
+                  OR (le.pinned < $9)
+                  OR (le.pinned = $9 AND {sort_expr} < $10)
+                  OR (le.pinned = $9 AND {sort_expr} = $10 AND le.id < $11)
+              )
+            ORDER BY {order_clause}
+            LIMIT $12
+            "#
+        );
+
+        let rows = sqlx::query(&sql)
+            .bind(&query.owner_id)
+            .bind(is_trash)
+            .bind(&query.scope)
+            .bind(&sys_tags)
+            .bind(&custom_tags)
+            .bind(&q_pattern)
+            .bind(&outcome_link_filters)
+            .bind(query.bot_id)
+            .bind(cur_pinned)
+            .bind(cur_ts)
+            .bind(cur_id)
+            .bind(limit + 1)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut items: Vec<LibraryEntry> =
+            rows.iter().map(row_to_entry).collect::<Result<_, _>>()?;
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            match items.last() {
+                Some(last) => {
+                    let ts = match query.sort.as_str() {
+                        "created" => last.created_at,
+                        "opened" => last.last_opened_at.unwrap_or(last.updated_at),
+                        _ => last.updated_at,
+                    };
+                    let cur = LibraryCursor {
+                        pinned: last.pinned,
+                        pinned_at: if last.pinned {
+                            Some(last.updated_at)
+                        } else {
+                            None
+                        },
+                        ts,
+                        id: last.id,
+                    };
+                    Some(cur.encode().map_err(DbError::Core)?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // Scope counts in a single aggregation pass using owner_id composite index
+        let sc_row = sqlx::query(
+            r#"
+            SELECT
+                COUNT(*) FILTER (WHERE trashed_at IS NULL)::bigint AS all_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND kind = 'note')::bigint AS notes_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND kind = 'file' AND origin = 'user')::bigint AS user_sent_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND kind = 'file' AND origin = 'bot')::bigint AS bot_sent_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NOT NULL)::bigint AS trash_cnt
+            FROM library_entries
+            WHERE owner_id = $1
+            "#,
+        )
+        .bind(&query.owner_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let scope_counts = LibraryScopeCounts {
+            all: sc_row.try_get("all_cnt")?,
+            notes: sc_row.try_get("notes_cnt")?,
+            user_sent: sc_row.try_get("user_sent_cnt")?,
+            bot_sent: sc_row.try_get("bot_sent_cnt")?,
+            trash: sc_row.try_get("trash_cnt")?,
+        };
+
+        // Tag facets over active (or trashed) entries
+        let facet_rows = sqlx::query(
+            r#"
+            SELECT tag, COUNT(*)::bigint AS cnt
+            FROM (
+                SELECT unnest(system_tags || custom_tags) AS tag
+                FROM library_entries
+                WHERE owner_id = $1
+                  AND (($2 = true AND trashed_at IS NOT NULL) OR ($2 = false AND trashed_at IS NULL))
+            ) t
+            GROUP BY tag
+            ORDER BY cnt DESC, tag ASC
+            LIMIT 100
+            "#,
+        )
+        .bind(&query.owner_id)
+        .bind(is_trash)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let facets: Vec<LibraryTagFacet> = facet_rows
+            .iter()
+            .map(|r| -> Result<LibraryTagFacet, DbError> {
+                Ok(LibraryTagFacet {
+                    tag: r.try_get("tag")?,
+                    count: r.try_get("cnt")?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+
+        Ok(LibraryListPage {
+            items,
+            next_cursor,
+            facets,
+            scope_counts,
+        })
+    }
+
+    pub async fn list_recent(
+        &self,
+        owner_id: &str,
+        limit: i64,
+    ) -> Result<Vec<LibraryEntry>, DbError> {
+        let clamped = limit.clamp(1, 50);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            FROM library_entries
+            WHERE owner_id = $1
+              AND trashed_at IS NULL
+            ORDER BY COALESCE(last_opened_at, updated_at) DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(owner_id)
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_entry).collect()
+    }
+
+    pub async fn update_custom_tags(
+        &self,
+        entry_id: Uuid,
+        tags: &[String],
+    ) -> Result<LibraryEntry, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE library_entries
+            SET custom_tags = $2,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry_id)
+        .bind(tags)
+        .fetch_one(&self.pool)
+        .await?;
+        row_to_entry(&row)
+    }
+
+    pub async fn set_pinned(&self, entry_id: Uuid, pinned: bool) -> Result<LibraryEntry, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE library_entries
+            SET pinned = $2,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry_id)
+        .bind(pinned)
+        .fetch_one(&self.pool)
+        .await?;
+        row_to_entry(&row)
+    }
+
+    pub async fn record_open(&self, entry_id: Uuid) -> Result<DateTime<Utc>, DbError> {
+        let opened: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE library_entries SET last_opened_at = now() WHERE id = $1 RETURNING last_opened_at",
+        )
+        .bind(entry_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(opened)
+    }
+
+    pub async fn set_trashed_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        entry_id: Uuid,
+        trashed: bool,
+    ) -> Result<LibraryEntry, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE library_entries
+            SET trashed_at = CASE WHEN $2 THEN now() ELSE NULL END,
+                pinned = CASE WHEN $2 THEN false ELSE pinned END,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry_id)
+        .bind(trashed)
+        .fetch_one(&mut **tx)
+        .await?;
+        row_to_entry(&row)
+    }
+
+    /// Permanently delete ONLY a trashed `direct_upload` entry (`FP-045` Req 8.5).
+    pub async fn hard_delete_trashed_direct_upload(
+        &self,
+        owner_id: &str,
+        entry_id: Uuid,
+    ) -> Result<(), DbError> {
+        let entry = self
+            .get_entry(entry_id)
+            .await?
+            .ok_or_else(|| DbError::Core(OutcomeErrors::library_entry_not_found()))?;
+        if entry.owner_id != owner_id {
+            return Err(DbError::Core(OutcomeErrors::library_entry_not_found()));
+        }
+        if entry.source_kind != "direct_upload" || entry.trashed_at.is_none() {
+            return Err(DbError::Core(OutcomeErrors::library_delete_not_allowed()));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM library_entries WHERE id = $1")
+            .bind(entry_id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(sha) = entry.asset_sha256 {
+            sqlx::query(
+                "UPDATE assets SET ref_count = GREATEST(ref_count - 1, 0) WHERE sha256 = $1",
+            )
+            .bind(&sha)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn add_manual_link(
+        &self,
+        entry_id: Uuid,
+        outcome_id: Uuid,
+    ) -> Result<LibraryEntry, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            FROM library_entries
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(entry_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::Core(OutcomeErrors::library_entry_not_found()))?;
+        let entry = row_to_entry(&row)?;
+
+        let added = serde_json::json!([{
+            "outcomeId": outcome_id,
+            "relation": OutcomeLinkRelation::Manual.as_str(),
+        }]);
+        let merged = merge_outcome_links(&entry.outcome_links, &added);
+        let mut sys_tags = entry.system_tags.clone();
+        if !sys_tags.iter().any(|t| t == SYS_TAG_LINKED) {
+            sys_tags.push(SYS_TAG_LINKED.to_owned());
+            sys_tags.sort();
+        }
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE library_entries
+            SET outcome_links = $2,
+                system_tags = $3,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry_id)
+        .bind(&merged)
+        .bind(&sys_tags)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row_to_entry(&updated)
+    }
+
+    /// Remove ONLY `relation = manual` links for `outcome_id`; reject removing system links with `409 library_system_link_locked`.
+    pub async fn remove_manual_link(
+        &self,
+        entry_id: Uuid,
+        outcome_id: Uuid,
+    ) -> Result<LibraryEntry, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            FROM library_entries
+            WHERE id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(entry_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DbError::Core(OutcomeErrors::library_entry_not_found()))?;
+        let entry = row_to_entry(&row)?;
+
+        let links: Vec<LibraryOutcomeLink> =
+            serde_json::from_value(entry.outcome_links.clone()).unwrap_or_default();
+        let has_system_link = links
+            .iter()
+            .any(|l| l.outcome_id == outcome_id && !l.relation.is_removable_manually());
+        let has_manual_link = links
+            .iter()
+            .any(|l| l.outcome_id == outcome_id && l.relation.is_removable_manually());
+
+        if has_system_link && !has_manual_link {
+            return Err(DbError::Core(OutcomeErrors::library_system_link_locked()));
+        }
+
+        let remaining: Vec<LibraryOutcomeLink> = links
+            .into_iter()
+            .filter(|l| !(l.outcome_id == outcome_id && l.relation.is_removable_manually()))
+            .collect();
+
+        let mut sys_tags = entry.system_tags.clone();
+        if remaining.is_empty() {
+            sys_tags.retain(|t| t != SYS_TAG_LINKED);
+        }
+
+        let remaining_json = serde_json::to_value(&remaining)?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE library_entries
+            SET outcome_links = $2,
+                system_tags = $3,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry_id)
+        .bind(&remaining_json)
+        .bind(&sys_tags)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row_to_entry(&updated)
+    }
+
+    pub async fn set_entry_asset_sha256(
+        &self,
+        entry_id: Uuid,
+        asset_sha256: &str,
+    ) -> Result<LibraryEntry, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE library_entries
+            SET asset_sha256 = $2,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                      asset_sha256, file_name, mime_type, pinned, last_opened_at,
+                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+            "#,
+        )
+        .bind(entry_id)
+        .bind(asset_sha256)
+        .fetch_one(&self.pool)
+        .await?;
+        row_to_entry(&row)
+    }
+}
+
+/// Merge two JSONB `outcome_links` arrays deduplicating by `(outcomeId, relation)`.
+fn merge_outcome_links(existing: &Value, incoming: &Value) -> Value {
+    let mut map: BTreeMap<(Uuid, String), LibraryOutcomeLink> = BTreeMap::new();
+    for src in [existing, incoming] {
+        if let Ok(list) = serde_json::from_value::<Vec<LibraryOutcomeLink>>(src.clone()) {
+            for item in list {
+                map.insert((item.outcome_id, item.relation.as_str().to_owned()), item);
+            }
+        }
+    }
+    let merged: Vec<LibraryOutcomeLink> = map.into_values().collect();
+    serde_json::to_value(merged).unwrap_or_else(|_| serde_json::json!([]))
+}
+
+fn row_to_entry(r: &sqlx::postgres::PgRow) -> Result<LibraryEntry, DbError> {
+    Ok(LibraryEntry {
+        id: r.try_get("id")?,
+        owner_id: r.try_get("owner_id")?,
+        kind: r.try_get::<String, _>("kind")?.parse()?,
+        source_kind: r.try_get("source_kind")?,
+        origin: r.try_get::<String, _>("origin")?.parse()?,
+        dedupe_key: r.try_get("dedupe_key")?,
+        title: r.try_get("title")?,
+        search_snippet: r.try_get("search_snippet")?,
+        asset_sha256: r.try_get("asset_sha256")?,
+        file_name: r.try_get("file_name")?,
+        mime_type: r.try_get("mime_type")?,
+        pinned: r.try_get("pinned")?,
+        last_opened_at: r.try_get("last_opened_at")?,
+        system_tags: r.try_get("system_tags")?,
+        custom_tags: r.try_get("custom_tags")?,
+        outcome_links: r.try_get("outcome_links")?,
+        trashed_at: r.try_get("trashed_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}

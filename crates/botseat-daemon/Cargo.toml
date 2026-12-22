@@ -33,6 +33,10 @@ path = "../../tests/blackbox/spec008_llm_and_tools.rs"
 name = "spec008_enterprise_governance"
 path = "../../tests/blackbox/spec008_enterprise_governance.rs"
 
+[[test]]
+name = "outcome_and_library"
+path = "../../tests/blackbox/outcome_and_library.rs"
+
 [dependencies]
 axum = { workspace = true }
 base64 = { workspace = true }

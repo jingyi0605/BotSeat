@@ -6,6 +6,7 @@ pub mod channel;
 pub mod enterprise;
 pub mod identity;
 pub mod inference_providers;
+pub mod library;
 pub mod model_usage;
 pub mod outcome;
 pub mod plugin;
@@ -25,8 +26,15 @@ pub use channel::ChannelRepo;
 pub use enterprise::EnterpriseRepo;
 pub use identity::IdentityRepo;
 pub use inference_providers::InferenceProviderRepo;
+pub use library::{
+    LibraryListPage, LibraryQuery, LibraryRepo, LibraryScopeCounts, LibraryTagFacet,
+};
 pub use model_usage::{ModelUsageRepo, PersonalUsageSummaryView};
-pub use outcome::OutcomeRepo;
+pub use outcome::{
+    OutcomeEventMeta, OutcomeInboxItem, OutcomeInboxPage, OutcomeInboxQuery, OutcomeListFilter,
+    OutcomeListPage, OutcomeMetricsView, OutcomeRecoveryPage, OutcomeRepo, PushFailureView,
+    WorkItemRecoveryView, WorkThreadSummary, WorkTranscriptItem,
+};
 pub use plugin::PluginRepo;
 pub use runtime::{AuthoritativeRunContext, RuntimeRepo};
 pub use spec005_bots::{Spec005BotRepo, UpdateBotParams, release_bot_group_tasks_in_tx};

@@ -13,13 +13,16 @@ use axum::ServiceExt;
 use axum::extract::Request;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use botseat_core::enums::SettingsNamespace;
+use botseat_core::enums::{JobQueueName, SettingsNamespace};
 use botseat_db::{IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
 use botseat_server::{
     AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, SandboxDriver, ServerConfig,
     build_app, execute_owner_credentials,
 };
-use botseat_worker::{ApnsClient, ApnsConfig, FcmClient, FcmConfig, WorkerConfig, WorkerRuntime};
+use botseat_worker::{
+    ApnsClient, ApnsConfig, FcmClient, FcmConfig, OutcomeQueueHandler, WorkerConfig, WorkerRuntime,
+    spawn_outcome_scheduler,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
 use tokio::net::TcpListener;
@@ -191,45 +194,71 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         });
     }
 
-    // Start worker sub-role when role is `all` or `worker`
-    let worker_handle = if matches!(role, DaemonRole::All | DaemonRole::Worker) {
-        let apns = load_apns_client(&pool, &config.auth_secret).await;
-        let fcm = load_fcm_client();
-        let wakeup_cb = {
-            let hub = Arc::clone(&wakeup);
-            Arc::new(move || {
-                hub.notify();
-            })
+    // Start worker sub-role and Outcome periodic scheduler when role is `all` or `worker`
+    let (worker_handle, outcome_scheduler_handle) =
+        if matches!(role, DaemonRole::All | DaemonRole::Worker) {
+            let apns = load_apns_client(&pool, &config.auth_secret).await;
+            let fcm = load_fcm_client();
+            let wakeup_cb: botseat_worker::WakeupCallback = {
+                let hub = Arc::clone(&wakeup);
+                Arc::new(move || {
+                    hub.notify();
+                })
+            };
+            let worker_cfg = WorkerConfig {
+                hub_url: if config.is_enterprise() {
+                    config.space_env.hub_url.clone()
+                } else {
+                    None
+                },
+                hub_instance_token: if config.is_enterprise() {
+                    config.space_env.hub_instance_token.clone()
+                } else {
+                    None
+                },
+                ..WorkerConfig::default()
+            };
+            let worker_id = worker_cfg.worker_id.clone();
+            let mut runtime = WorkerRuntime::new(
+                pool.clone(),
+                worker_cfg,
+                apns,
+                fcm,
+                Some(Arc::clone(&wakeup_cb)),
+            );
+            // Register Spec 005 queue handlers
+            botseat_worker::spec005::register_spec005_handlers(
+                &mut runtime,
+                pool.clone(),
+                worker_id.clone(),
+                hooks.bot_run_executor.clone(),
+            );
+            // Register Spec 006 `outcome` queue handler (concurrency 5 matching planner/reviewer pool)
+            runtime.register_handler(
+                JobQueueName::Outcome,
+                5,
+                Arc::new(OutcomeQueueHandler::new(
+                    pool.clone(),
+                    worker_id,
+                    config.asset_root.clone(),
+                    Some(Arc::clone(&wakeup_cb)),
+                )),
+            );
+            let worker = Arc::new(runtime);
+            if let Err(e) = worker.run_startup_recovery().await {
+                warn!(error = %e, "Startup recovery encountered an error; continuing");
+            }
+            let sched_handle = spawn_outcome_scheduler(
+                pool.clone(),
+                config.asset_root.clone(),
+                Duration::from_secs(5),
+                cancel.clone(),
+                Some(wakeup_cb),
+            );
+            (Some(worker.start(cancel.clone())), Some(sched_handle))
+        } else {
+            (None, None)
         };
-        let worker_cfg = WorkerConfig {
-            hub_url: if config.is_enterprise() {
-                config.space_env.hub_url.clone()
-            } else {
-                None
-            },
-            hub_instance_token: if config.is_enterprise() {
-                config.space_env.hub_instance_token.clone()
-            } else {
-                None
-            },
-            ..WorkerConfig::default()
-        };
-        let worker_id = worker_cfg.worker_id.clone();
-        let mut worker = WorkerRuntime::new(pool.clone(), worker_cfg, apns, fcm, Some(wakeup_cb));
-        botseat_worker::spec005::register_spec005_handlers(
-            &mut worker,
-            pool.clone(),
-            worker_id,
-            hooks.bot_run_executor.clone(),
-        );
-        let worker = Arc::new(worker);
-        if let Err(e) = worker.run_startup_recovery().await {
-            warn!(error = %e, "Startup recovery encountered an error; continuing");
-        }
-        Some(worker.start(cancel.clone()))
-    } else {
-        None
-    };
 
     // Start server sub-role when role is `all` or `server`
     let pg_listener_handle = if matches!(role, DaemonRole::All | DaemonRole::Server) {
@@ -280,6 +309,9 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     if let Some(handle) = worker_handle {
         let drained = handle.wait_drained(Duration::from_secs(30)).await;
         info!(drained, "Worker runtime drain finished");
+    }
+    if let Some(sched_task) = outcome_scheduler_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), sched_task).await;
     }
 
     // Synchronously shut down `pi-model-bridge` (if lazily started in personal mode)

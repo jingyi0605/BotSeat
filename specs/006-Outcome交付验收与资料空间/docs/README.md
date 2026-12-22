@@ -4,4 +4,4 @@
 
 ## 文档索引
 
-- [api-and-state-machines.md](api-and-state-machines.md)：完整 HTTP REST 接口契约表、Agent 目标线程/子线程/对话工具清单、23 项内部 `outcome.*` 领域事件与公开客户端 `goal.*` 事件映射、全量错误码与核心状态机矩阵。
+- [api-and-state-machines.md](api-and-state-machines.md)：完整 HTTP REST 接口契约表、Agent 目标线程/子线程/对话工具清单、24 项内部 `outcome.*` 领域事件与公开客户端 `goal.*` 事件映射、全量错误码与核心状态机矩阵。
