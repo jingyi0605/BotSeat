@@ -4,4 +4,5 @@
 pub mod features;
 pub mod location;
 pub mod sidebar;
+pub mod sidebar_layout;
 pub mod time_zone;

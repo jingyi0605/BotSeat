@@ -232,7 +232,7 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/settings", get(sidebar::get_root_settings))
         .route(
             "/api/settings/sidebar",
-            patch(sidebar::patch_sidebar_settings),
+            get(sidebar::get_sidebar_layout).patch(sidebar::patch_sidebar_settings),
         )
         .route(
             "/api/active-agent",

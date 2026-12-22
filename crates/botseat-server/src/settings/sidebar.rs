@@ -3,15 +3,17 @@
 //! backed by `system_settings` (`namespace = 'sidebar'`).
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use botseat_core::enums::SettingsNamespace;
 use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_db::IdentityRepo;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::settings::features::{default_feature_settings, sanitize_feature_settings_for_space};
+use crate::settings::sidebar_layout;
 use crate::state::AppState;
 
 async fn build_root_settings_view(state: &AppState) -> ApiResult<Value> {
@@ -65,11 +67,28 @@ pub async fn get_root_settings(State(state): State<AppState>) -> ApiResult<Json<
     Ok(Json(build_root_settings_view(&state).await?))
 }
 
+/// `GET /api/v0/settings/sidebar` — the caller's versioned sidebar layout (pins + sections).
+pub async fn get_sidebar_layout(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let layout = sidebar_layout::load_layout(&state.pool, &auth.user_id).await?;
+    Ok(Json(layout.to_json()))
+}
+
 /// `PATCH /api/v0/settings/sidebar` — rejects non-object / JSON arrays with `400 invalid_sidebar_preferences`.
+///
+/// A body carrying `baseRevision` is a versioned layout write (see [`sidebar_layout`]) and returns
+/// the saved layout; any other object is merged into the legacy `sidebar` namespace.
 pub async fn patch_sidebar_settings(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    if body.is_object() && sidebar_layout::is_layout_write(&body) {
+        let saved = sidebar_layout::write_layout(&state.pool, &auth.user_id, &body).await?;
+        return Ok(Json(saved.to_json()));
+    }
     let patch_obj = body.as_object().ok_or_else(|| {
         ApiError::bad_request(
             "invalid_sidebar_preferences",

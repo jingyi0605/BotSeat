@@ -481,3 +481,94 @@ async fn provider_setup_persists_keys_and_preserves_existing_service_on_rejectio
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn sidebar_layout_persists_pins_and_sections_with_version_conflicts() {
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+
+    let get_layout = || {
+        Request::builder()
+            .uri("/api/v0/settings/sidebar")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let patch = |body: serde_json::Value| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri("/api/v0/settings/sidebar")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    // 1. Fresh server: empty layout at revision 0.
+    let initial = response_json(app.send(get_layout()).await).await;
+    assert_eq!(initial["revision"], 0);
+    assert_eq!(initial["pinnedIds"], json!([]));
+    let initial_updated_at = initial["updatedAt"].as_str().unwrap().to_owned();
+
+    // 2. First write from revision 0 stores pins, sections and assignments.
+    let saved = app
+        .send(patch(json!({
+            "version": 2,
+            "pinnedIds": ["bot-a"],
+            "sections": [{"id": "sec-1", "name": "Work", "collapsed": false}],
+            "sectionByChannel": {"bot-b": "sec-1", "bot-c": "ghost"},
+            "baseRevision": 0,
+            "baseUpdatedAt": initial_updated_at,
+        })))
+        .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = response_json(saved).await;
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved["sectionByChannel"], json!({"bot-b": "sec-1"}));
+
+    // 3. Another client reads exactly what was saved.
+    let reread = response_json(app.send(get_layout()).await).await;
+    assert_eq!(reread, saved);
+
+    // 4. A stale write is refused with the current layout in details.
+    let stale = app
+        .send(patch(json!({
+            "version": 2,
+            "pinnedIds": [],
+            "sections": [],
+            "sectionByChannel": {},
+            "baseRevision": 0,
+            "baseUpdatedAt": initial_updated_at,
+        })))
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale = response_json(stale).await;
+    assert_eq!(stale["error"]["code"], "sidebar_layout_conflict");
+    assert_eq!(stale["error"]["details"]["current"], saved);
+
+    // 5. Writing from the latest version succeeds and bumps the revision.
+    let next = response_json(
+        app.send(patch(json!({
+            "version": 2,
+            "pinnedIds": [],
+            "sections": [{"id": "sec-1", "name": "Work", "collapsed": true}],
+            "sectionByChannel": {"bot-a": "sec-1", "bot-b": "sec-1"},
+            "baseRevision": saved["revision"],
+            "baseUpdatedAt": saved["updatedAt"],
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(next["revision"], 2);
+    assert_eq!(next["sections"][0]["collapsed"], true);
+    assert!(next["updatedAt"].as_str().unwrap() > saved["updatedAt"].as_str().unwrap());
+
+    // 6. Legacy merge writes (no baseRevision) still go to the shared `sidebar` namespace.
+    let legacy = app.send(patch(json!({"someFlag": true}))).await;
+    assert_eq!(legacy.status(), StatusCode::OK);
+    assert_eq!(response_json(legacy).await["sidebar"]["someFlag"], true);
+    assert_eq!(
+        response_json(app.send(get_layout()).await).await["revision"],
+        2
+    );
+}

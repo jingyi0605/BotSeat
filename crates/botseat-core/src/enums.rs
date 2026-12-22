@@ -120,6 +120,7 @@ string_enum! {
         AutomationWebhookSettings => "automation_webhook_settings",
         MessagesAllowedRecipients => "messages_allowed_recipients",
         Sidebar => "sidebar",
+        SidebarLayout => "sidebar_layout",
         ToolCatalog => "tool_catalog",
     }
 }
