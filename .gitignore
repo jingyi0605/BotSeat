@@ -2,6 +2,7 @@
 /target
 **/*.rs.bk
 Cargo.lock.bak
+.codingns
 
 # Frontend / Tauri
 node_modules/
