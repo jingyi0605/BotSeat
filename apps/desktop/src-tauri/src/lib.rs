@@ -77,6 +77,7 @@ pub fn run() {
         })
         .setup(|app| {
             let migration_marker = migration::run_startup_migration(app.handle());
+            let auth_store = auth_store::AuthStore::from_app(app.handle());
             let prefs_store = prefs::PrefsStore::from_app(app.handle());
             let shortcuts_store = shortcuts::ShortcutsStore::from_app(app.handle());
             let notification_controller = notifications::NotificationController::default();
@@ -99,6 +100,7 @@ pub fn run() {
                 }
             }
             app.manage(migration::MigrationState::new(migration_marker));
+            app.manage(auth_store);
             app.manage(prefs_store);
             app.manage(shortcuts_store);
             app.manage(notification_controller);
