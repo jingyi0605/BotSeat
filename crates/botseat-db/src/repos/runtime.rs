@@ -2,10 +2,24 @@
 
 use botseat_core::models::{BotRunLease, RetiredAgent, Run};
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::DbError;
+
+/// Authoritative server-side run & subagent context fetched from PG17 for internal tool authorization.
+#[derive(Debug, Clone)]
+pub struct AuthoritativeRunContext {
+    pub run_id: Uuid,
+    pub bot_id: Uuid,
+    pub origin: String,
+    pub channel_id: Option<Uuid>,
+    pub status: String,
+    pub is_subagent: bool,
+    pub subagent_type: Option<String>,
+    pub result_summary: Option<Value>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeRepo {
@@ -148,6 +162,97 @@ impl RuntimeRepo {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
+    }
+
+    /// Extend an active `(bot_id, scope)` lease ONLY if `lease_token` still matches.
+    pub async fn renew_bot_lease(
+        &self,
+        bot_id: Uuid,
+        scope: &str,
+        lease_token: Uuid,
+        extend_secs: i64,
+    ) -> Result<bool, DbError> {
+        let secs = extend_secs.max(10) as f64;
+        let res = sqlx::query(
+            r#"
+            UPDATE bot_run_leases
+            SET expires_at = now() + make_interval(secs => $4),
+                updated_at = now()
+            WHERE bot_id = $1 AND scope = $2 AND lease_token = $3
+            "#,
+        )
+        .bind(bot_id)
+        .bind(scope)
+        .bind(lease_token)
+        .bind(secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Transition a `runs` row to a new status (`running`, `completed`, `failed`, `cancelled`, `interrupted`).
+    pub async fn update_run_status(
+        &self,
+        run_id: Uuid,
+        status: &str,
+        result_summary: Option<Value>,
+        error: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE runs
+            SET status = $2,
+                started_at = CASE WHEN $2 = 'running' THEN COALESCE(started_at, now()) ELSE started_at END,
+                completed_at = CASE WHEN $2 IN ('completed', 'failed', 'cancelled', 'interrupted') THEN COALESCE(completed_at, now()) ELSE completed_at END,
+                result_summary = COALESCE($3, result_summary),
+                error = COALESCE($4, error),
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(run_id)
+        .bind(status)
+        .bind(result_summary)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Fetch authoritative run + subagent context from PostgreSQL for internal tool gateway checks.
+    pub async fn get_authoritative_run_context(
+        &self,
+        run_id: Uuid,
+    ) -> Result<Option<AuthoritativeRunContext>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT r.id, r.bot_id, r.origin, r.channel_id, r.status, r.result_summary,
+                   s.id AS subagent_id, s.subagent_type
+            FROM runs r
+            LEFT JOIN subagents s ON s.current_run_id = r.id
+            WHERE r.id = $1
+            LIMIT 1
+            "#,
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let subagent_id: Option<Uuid> = r.try_get("subagent_id")?;
+        let origin: String = r.try_get("origin")?;
+        Ok(Some(AuthoritativeRunContext {
+            run_id: r.try_get("id")?,
+            bot_id: r.try_get("bot_id")?,
+            is_subagent: subagent_id.is_some() || origin == "subagent",
+            origin,
+            channel_id: r.try_get("channel_id")?,
+            status: r.try_get("status")?,
+            subagent_type: r.try_get("subagent_type")?,
+            result_summary: r.try_get("result_summary")?,
+        }))
     }
 
     pub async fn list_bot_leases(&self, bot_id: Uuid) -> Result<Vec<BotRunLease>, DbError> {

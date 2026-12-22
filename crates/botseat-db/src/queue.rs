@@ -3,7 +3,7 @@
 use botseat_core::enums::{JobQueueName, JobStatus};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{EnqueueJob, JobRecord};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::DbError;
@@ -30,6 +30,53 @@ pub struct JobQueueRepo {
 impl JobQueueRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Enqueue a new persistent job inside an caller-owned transaction (`P1-8` atomic outbox/enqueue).
+    /// Returns `Ok(None)` if an active (`queued` or `running`) job with the same `(queue_name, dedupe_key)`
+    /// already exists, without aborting the surrounding transaction.
+    pub async fn enqueue_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        job: &EnqueueJob,
+    ) -> Result<Option<JobRecord>, DbError> {
+        let id = new_uuid_v7();
+        let max_attempts = job.max_attempts.max(1);
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO job_queue (
+                id, queue_name, dedupe_key, status, priority, payload, run_at, attempts, max_attempts
+            )
+            VALUES ($1, $2, $3, 'queued', $4, $5, COALESCE($6, now()), 0, $7)
+            ON CONFLICT (queue_name, dedupe_key)
+                WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running')
+                DO NOTHING
+            RETURNING id, queue_name, dedupe_key, status, priority, payload, run_at,
+                      attempts, max_attempts, lease_token, locked_by, lease_expires_at,
+                      last_error, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(job.queue_name.as_str())
+        .bind(&job.dedupe_key)
+        .bind(job.priority)
+        .bind(&job.payload)
+        .bind(job.run_at)
+        .bind(max_attempts)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(JOBS_NOTIFY_CHANNEL)
+            .bind(job.queue_name.as_str())
+            .execute(&mut **tx)
+            .await?;
+
+        Ok(Some(row_to_job(&row)?))
     }
 
     /// Enqueue a new persistent job and trigger `NOTIFY botseat_jobs`.

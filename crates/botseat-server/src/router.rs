@@ -24,7 +24,7 @@ use crate::version;
 
 /// Build the inner Axum `Router` (all routes registered under canonical `/api/*` and `/health`).
 pub fn build_api_router(state: AppState) -> Router {
-    let mut router = Router::new()
+    let router = Router::new()
         // Health & Version (public)
         .route("/health", get(health::get_health))
         .route("/api/health", get(health::get_health))
@@ -234,7 +234,11 @@ pub fn build_api_router(state: AppState) -> Router {
         .route(
             "/api/active-agent",
             get(sidebar::get_active_agent).patch(sidebar::patch_active_agent),
-        )
+        );
+
+    let router = crate::spec005::mount_routes(router);
+
+    let mut router = router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

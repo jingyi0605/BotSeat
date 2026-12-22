@@ -84,8 +84,8 @@ pub async fn auth_middleware(
 ) -> Response {
     let path = req.uri().path().to_owned();
 
-    // 1. Public unauthenticated routes
-    if is_public_route(&path) {
+    // 1. Public unauthenticated routes (plus inbound automation webhooks verified by Bearer/HMAC)
+    if is_public_route(&path) || path.starts_with("/api/automation-hooks/") {
         return next.run(req).await;
     }
 

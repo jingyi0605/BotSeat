@@ -15,6 +15,7 @@ pub mod router;
 pub mod runtime_ports;
 pub mod search;
 pub mod settings;
+pub mod spec005;
 pub mod state;
 pub mod stop;
 pub mod version;

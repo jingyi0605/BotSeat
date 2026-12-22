@@ -1,0 +1,1148 @@
+//! HTTP handlers for `FP-036` (Bot & Channel Routines, Revisions, Pause/Resume/Test,
+//! Automation Webhooks, Public URL live refresh, and inbound `/api/automation-hooks/*`).
+
+use std::time::Duration as StdDuration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use botseat_core::SpacePolicyGuard;
+use botseat_core::enums::{
+    BotStatus, EnterpriseLifecycle, RoutineExecutionKind, RoutineScheduleKind, SettingsNamespace,
+};
+use botseat_core::ids::sha256_hex;
+use botseat_core::models::AutomationWebhook;
+use botseat_core::routine::{
+    compute_next_cron_naive, constant_time_eq_bytes, hmac_sha256_bytes, hmac_sha256_hex,
+    validate_cron_schedules, validate_interval_seconds, verify_webhook_hmac_sha256,
+};
+use botseat_db::{
+    CreateRoutineInput, IdentityRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
+    Spec005RoutineRepo, UpdateRoutineInput,
+};
+use chrono::{Duration, Utc};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::spec005::bots::load_owned_bot;
+use crate::state::AppState;
+
+const SUPPORTED_WEBHOOK_SOURCES: &[&str] = &[
+    "generic",
+    "github",
+    "slack",
+    "linear",
+    "sentry",
+    "pagerduty",
+    "microsoftTeams",
+];
+
+const SLACK_MAX_TIMESTAMP_SKEW_SECS: i64 = 300;
+
+fn generate_random_secret_token() -> ApiResult<String> {
+    let mut buf = [0u8; 32];
+    SystemRandom::new().fill(&mut buf).map_err(|_| {
+        ApiError::custom(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "csprng_failed",
+            "Failed to generate cryptographically secure random webhook token",
+            false,
+        )
+    })?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn validate_webhook_source_kind(source_kind: &str) -> ApiResult<&str> {
+    let trimmed = source_kind.trim();
+    if SUPPORTED_WEBHOOK_SOURCES.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(ApiError::bad_request(
+            "unsupported_webhook_source",
+            format!(
+                "Unsupported webhook sourceKind '{trimmed}'; supported: {}",
+                SUPPORTED_WEBHOOK_SOURCES.join(", ")
+            ),
+        ))
+    }
+}
+
+async fn resolve_public_webhook_base_url(state: &AppState) -> ApiResult<String> {
+    let id_repo = IdentityRepo::new(state.pool.clone());
+    if let Some(setting) = id_repo
+        .get_setting(SettingsNamespace::AutomationWebhookSettings)
+        .await?
+        && let Some(url) = setting
+            .value
+            .get("publicUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(url.trim_end_matches('/').to_owned());
+    }
+    if let Ok(env_url) = std::env::var("BOTSEAT_PUBLIC_URL")
+        && !env_url.trim().is_empty()
+    {
+        return Ok(env_url.trim().trim_end_matches('/').to_owned());
+    }
+    Ok(format!(
+        "http://{}:{}",
+        state.config.host, state.config.port
+    ))
+}
+
+/// Enforce `OwnershipGuard::check_bot_owner` (`ownership_epoch`, frozen/transferred lifecycle)
+/// on both bot-owned and channel-owned routines (`P1-11`).
+async fn verify_routine_owner(
+    state: &AppState,
+    auth: &AuthContext,
+    routine_id: Uuid,
+) -> ApiResult<botseat_core::models::Routine> {
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let routine = repo
+        .get_routine(routine_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    if let Some(bid) = routine.bot_id.or(routine.executor_bot_id) {
+        let _ = load_owned_bot(state, auth, bid).await?;
+    }
+    if let Some(cid) = routine.channel_id {
+        let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+        let _ = chat_repo
+            .verify_channel_access(cid, &auth.user_id, auth.actor_ownership_epoch)
+            .await?;
+    }
+    Ok(routine)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateRoutineRequest {
+    pub slug: Option<String>,
+    pub name: String,
+    pub prompt: String,
+    pub schedule_kind: String,
+    pub cron_expression: Option<String>,
+    pub schedules: Option<Vec<String>>,
+    pub interval_seconds: Option<i32>,
+    pub timezone_mode: Option<String>,
+    pub timezone: Option<String>,
+    pub trigger_config: Option<Value>,
+    pub model: Option<Value>,
+    pub enabled: Option<bool>,
+}
+
+async fn create_routine_common(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: Option<Uuid>,
+    channel_id: Option<Uuid>,
+    req: CreateRoutineRequest,
+) -> ApiResult<Response> {
+    if req.name.trim().is_empty() || req.prompt.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Routine name and prompt are required",
+        ));
+    }
+
+    // Enterprise space strictly forbids custom routine model overrides (`403 enterprise_model_managed_by_hub`)
+    if req.model.is_some()
+        || req
+            .trigger_config
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .is_some()
+    {
+        SpacePolicyGuard::check_model_config_write(&auth.space_context())?;
+    }
+
+    let schedule_kind: RoutineScheduleKind = req.schedule_kind.parse()?;
+    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+    let owner_tz = cal_repo.effective_owner_time_zone().await?;
+    let effective_tz = match req
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tz) => {
+            if !cal_repo.validate_iana_timezone(tz).await? {
+                return Err(ApiError::bad_request(
+                    "invalid_time_zone",
+                    format!("Invalid IANA timezone '{tz}'"),
+                ));
+            }
+            tz.to_owned()
+        }
+        None => owner_tz,
+    };
+
+    let mut trigger_config = req.trigger_config.unwrap_or_else(|| json!({}));
+    if let Some(m) = req.model
+        && let Some(obj) = trigger_config.as_object_mut()
+    {
+        obj.insert("model".to_owned(), m);
+    }
+    let (cron_expr, interval_secs, next_run_at) = match schedule_kind {
+        RoutineScheduleKind::Cron => {
+            let exprs: Vec<String> = if let Some(list) = req.schedules {
+                list
+            } else if let Some(single) = req.cron_expression.clone() {
+                vec![single]
+            } else {
+                return Err(ApiError::bad_request(
+                    "invalid_cron_schedules",
+                    "Cron routine requires cronExpression or schedules",
+                ));
+            };
+            let now_local = cal_repo
+                .utc_to_local_naive(Utc::now(), &effective_tz)
+                .await?;
+            let parsed = validate_cron_schedules(&exprs, now_local)?;
+            let next_local = compute_next_cron_naive(&parsed, now_local);
+            let next_utc = match next_local {
+                Some(nl) => Some(cal_repo.local_naive_to_utc(nl, &effective_tz).await?),
+                None => None,
+            };
+            if let Some(obj) = trigger_config.as_object_mut() {
+                obj.insert("schedules".to_owned(), json!(exprs));
+            }
+            (Some(exprs[0].clone()), None, next_utc)
+        }
+        RoutineScheduleKind::Interval => {
+            let secs = validate_interval_seconds(req.interval_seconds.unwrap_or(0))?;
+            (
+                None,
+                Some(secs),
+                Some(Utc::now() + Duration::seconds(i64::from(secs))),
+            )
+        }
+        RoutineScheduleKind::Event => (None, None, None),
+    };
+
+    let slug = req
+        .slug
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| botseat_db::normalize_skill_slug(&req.name));
+
+    let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+    let routine = r_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id,
+            channel_id,
+            executor_bot_id: bot_id,
+            slug,
+            name: req.name.trim().to_owned(),
+            prompt: req.prompt,
+            schedule_kind,
+            cron_expression: cron_expr,
+            interval_seconds: interval_secs,
+            timezone_mode: req.timezone_mode.unwrap_or_else(|| "user".to_owned()),
+            timezone: Some(effective_tz),
+            trigger_config: trigger_config.clone(),
+            enabled: req.enabled.unwrap_or(true),
+            next_run_at,
+        })
+        .await?;
+
+    // If generic `{ "type": "webhook" }` event trigger, automatically provision dedicated Bearer webhook
+    let mut webhook_id = None;
+    if schedule_kind == RoutineScheduleKind::Event
+        && trigger_config.get("type").and_then(Value::as_str) == Some("webhook")
+    {
+        let raw_token = generate_random_secret_token()?;
+        let source_kind = validate_webhook_source_kind(
+            trigger_config
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("generic"),
+        )?;
+        let wh = r_repo
+            .create_webhook(
+                &state.config.auth_secret,
+                &auth.user_id,
+                source_kind,
+                &routine.name,
+                routine.id,
+                &raw_token,
+                None,
+            )
+            .await?;
+        webhook_id = Some(wh.id);
+    }
+
+    state.wakeup.notify();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "routine": routine,
+            "webhookId": webhook_id,
+        })),
+    )
+        .into_response())
+}
+
+pub async fn list_bot_routines(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let routines = repo.list_bot_routines(bot_id).await?;
+    Ok(Json(json!({ "routines": routines })))
+}
+
+pub async fn create_bot_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<Uuid>,
+    Json(req): Json<CreateRoutineRequest>,
+) -> ApiResult<Response> {
+    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    create_routine_common(&state, &auth, Some(bot_id), None, req).await
+}
+
+pub async fn list_channel_routines(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(channel_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+    let _ = chat_repo
+        .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
+        .await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let routines = repo.list_channel_routines(channel_id).await?;
+    Ok(Json(json!({ "routines": routines })))
+}
+
+pub async fn create_channel_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(channel_id): Path<Uuid>,
+    Json(req): Json<CreateRoutineRequest>,
+) -> ApiResult<Response> {
+    let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+    let _ = chat_repo
+        .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
+        .await?;
+    create_routine_common(&state, &auth, None, Some(channel_id), req).await
+}
+
+pub async fn get_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let routine = verify_routine_owner(&state, &auth, routine_id).await?;
+    Ok(Json(json!({ "routine": routine })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchRoutineRequest {
+    pub expected_revision: Option<i32>,
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    pub schedule_kind: Option<String>,
+    pub cron_expression: Option<String>,
+    pub schedules: Option<Vec<String>>,
+    pub interval_seconds: Option<i32>,
+    pub timezone: Option<String>,
+    pub trigger_config: Option<Value>,
+    pub model: Option<Value>,
+    pub enabled: Option<bool>,
+}
+
+pub async fn patch_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+    Json(req): Json<PatchRoutineRequest>,
+) -> ApiResult<Json<Value>> {
+    let existing = verify_routine_owner(&state, &auth, routine_id).await?;
+    if req.model.is_some()
+        || req
+            .trigger_config
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .is_some()
+    {
+        SpacePolicyGuard::check_model_config_write(&auth.space_context())?;
+    }
+
+    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+    let owner_tz = cal_repo.effective_owner_time_zone().await?;
+
+    let validated_tz = match req
+        .timezone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tz) => {
+            if !cal_repo.validate_iana_timezone(tz).await? {
+                return Err(ApiError::bad_request(
+                    "invalid_time_zone",
+                    format!("Invalid IANA timezone '{tz}'"),
+                ));
+            }
+            Some(tz.to_owned())
+        }
+        None => None,
+    };
+    let effective_tz = validated_tz
+        .clone()
+        .or_else(|| existing.timezone.clone())
+        .unwrap_or(owner_tz);
+
+    let new_schedule_kind = match req.schedule_kind.as_deref() {
+        Some(sk) => Some(sk.parse::<RoutineScheduleKind>()?),
+        None => None,
+    };
+    let effective_kind = new_schedule_kind.unwrap_or(existing.schedule_kind);
+
+    let mut merged_trigger_cfg = existing.trigger_config.clone();
+    let mut trigger_cfg_changed = false;
+    if let Some(incoming_cfg) = req.trigger_config {
+        if let (Some(base), Some(inc)) =
+            (merged_trigger_cfg.as_object_mut(), incoming_cfg.as_object())
+        {
+            for (k, v) in inc {
+                base.insert(k.clone(), v.clone());
+            }
+        } else {
+            merged_trigger_cfg = incoming_cfg;
+        }
+        trigger_cfg_changed = true;
+    }
+    if let Some(m) = req.model {
+        if let Some(obj) = merged_trigger_cfg.as_object_mut() {
+            obj.insert("model".to_owned(), m);
+        }
+        trigger_cfg_changed = true;
+    }
+
+    let schedule_changed = new_schedule_kind.is_some()
+        || req.schedules.is_some()
+        || req.cron_expression.is_some()
+        || req.interval_seconds.is_some()
+        || validated_tz.is_some();
+
+    let mut patch_cron: Option<Option<String>> = None;
+    let mut patch_interval: Option<Option<i32>> = None;
+    let mut patch_next_run: Option<Option<chrono::DateTime<Utc>>> = None;
+
+    if schedule_changed {
+        match effective_kind {
+            RoutineScheduleKind::Cron => {
+                let exprs: Vec<String> = if let Some(list) = req.schedules {
+                    list
+                } else if let Some(single) = req.cron_expression {
+                    vec![single]
+                } else {
+                    let mut existing_exprs: Vec<String> = merged_trigger_cfg
+                        .get("schedules")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if existing_exprs.is_empty()
+                        && let Some(ref single) = existing.cron_expression
+                    {
+                        existing_exprs.push(single.clone());
+                    }
+                    existing_exprs
+                };
+                if exprs.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "invalid_cron_schedules",
+                        "Cron routine requires cronExpression or schedules",
+                    ));
+                }
+                let now_local = cal_repo
+                    .utc_to_local_naive(Utc::now(), &effective_tz)
+                    .await?;
+                let parsed = validate_cron_schedules(&exprs, now_local)?;
+                let next_utc = match compute_next_cron_naive(&parsed, now_local) {
+                    Some(nl) => Some(cal_repo.local_naive_to_utc(nl, &effective_tz).await?),
+                    None => None,
+                };
+                if let Some(obj) = merged_trigger_cfg.as_object_mut() {
+                    obj.insert("schedules".to_owned(), json!(exprs));
+                }
+                trigger_cfg_changed = true;
+                patch_cron = Some(Some(exprs[0].clone()));
+                patch_interval = Some(None);
+                patch_next_run = Some(next_utc);
+            }
+            RoutineScheduleKind::Interval => {
+                let secs = validate_interval_seconds(
+                    req.interval_seconds
+                        .or(existing.interval_seconds)
+                        .unwrap_or(0),
+                )?;
+                patch_cron = Some(None);
+                patch_interval = Some(Some(secs));
+                patch_next_run = Some(Some(Utc::now() + Duration::seconds(i64::from(secs))));
+            }
+            RoutineScheduleKind::Event => {
+                patch_cron = Some(None);
+                patch_interval = Some(None);
+                patch_next_run = Some(None);
+            }
+        }
+    }
+
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let updated = repo
+        .update_routine(
+            routine_id,
+            &UpdateRoutineInput {
+                expected_revision: req.expected_revision,
+                name: req.name,
+                prompt: req.prompt,
+                schedule_kind: new_schedule_kind,
+                cron_expression: patch_cron,
+                interval_seconds: patch_interval,
+                timezone: validated_tz.map(Some),
+                trigger_config: if trigger_cfg_changed {
+                    Some(merged_trigger_cfg)
+                } else {
+                    None
+                },
+                enabled: req.enabled,
+                next_run_at: patch_next_run,
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    state.wakeup.notify();
+    Ok(Json(json!({ "routine": updated })))
+}
+
+pub async fn delete_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let _ = repo.delete_routine(routine_id).await?;
+    state.wakeup.notify();
+    Ok(Json(json!({ "ok": true, "routineId": routine_id })))
+}
+
+pub async fn pause_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let updated = repo
+        .set_routine_enabled(routine_id, false)
+        .await?
+        .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    state.wakeup.notify();
+    Ok(Json(json!({ "routine": updated })))
+}
+
+pub async fn resume_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let updated = repo
+        .set_routine_enabled(routine_id, true)
+        .await?
+        .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    state.wakeup.notify();
+    Ok(Json(json!({ "routine": updated })))
+}
+
+pub async fn test_routine(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+) -> ApiResult<Response> {
+    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let exec = repo
+        .trigger_routine_execution(
+            routine_id,
+            RoutineExecutionKind::Test,
+            None,
+            Some(Utc::now()),
+            None,
+        )
+        .await?;
+    state.wakeup.notify();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "execution": exec,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutionsQuery {
+    pub limit: Option<i64>,
+}
+
+pub async fn list_routine_executions(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+    Query(q): Query<ExecutionsQuery>,
+) -> ApiResult<Json<Value>> {
+    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let executions = repo
+        .list_executions(routine_id, q.limit.unwrap_or(20))
+        .await?;
+    Ok(Json(json!({ "executions": executions })))
+}
+
+/// `GET /api/v0/routines/:id/webhook` — dedicated owner-only endpoint showing live callback URL
+/// (reflecting updated public URL without restart!) and `Authorization: Bearer <key>` header.
+pub async fn get_routine_webhook(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(routine_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let wh = repo
+        .get_webhook_for_routine(routine_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "routine_webhook_not_found",
+                "Routine does not have an associated webhook",
+            )
+        })?;
+    let base_url = resolve_public_webhook_base_url(&state).await?;
+    let callback_url = format!("{base_url}/api/v0/automation-hooks/{}", wh.id);
+    let bearer_key = Spec005RoutineRepo::decrypt_webhook_secret(&state.config.auth_secret, &wh)?;
+    Ok(Json(json!({
+        "webhookId": wh.id,
+        "routineId": wh.routine_id,
+        "sourceKind": wh.source_kind,
+        "callbackUrl": callback_url,
+        "legacyCallbackUrl": format!("{base_url}/api/automation-hooks/{}", wh.id),
+        "authorizationHeader": bearer_key.as_ref().map(|k| format!("Bearer {k}")),
+        "bearerToken": bearer_key,
+        "enabled": wh.enabled,
+        "lastTriggeredAt": wh.last_triggered_at,
+    })))
+}
+
+// ----------------------------------------------------------------------------
+// Server-Settings Automation Webhooks & Public URL (`FP-036`)
+// ----------------------------------------------------------------------------
+
+pub async fn list_automation_webhooks(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let base_url = resolve_public_webhook_base_url(&state).await?;
+    let hooks = repo.list_webhooks(&auth.user_id).await?;
+    let views: Vec<Value> = hooks
+        .into_iter()
+        .map(|wh| {
+            json!({
+                "id": wh.id,
+                "sourceKind": wh.source_kind,
+                "name": wh.name,
+                "routineId": wh.routine_id,
+                "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", wh.id),
+                "enabled": wh.enabled,
+                "lastTriggeredAt": wh.last_triggered_at,
+                "createdAt": wh.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "webhooks": views })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAutomationWebhookRequest {
+    pub source_kind: Option<String>,
+    pub name: String,
+    pub routine_id: Uuid,
+    pub secret: Option<String>,
+}
+
+pub async fn create_automation_webhook(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<CreateAutomationWebhookRequest>,
+) -> ApiResult<Response> {
+    let _ = verify_routine_owner(&state, &auth, req.routine_id).await?;
+    let source_kind =
+        validate_webhook_source_kind(req.source_kind.as_deref().unwrap_or("generic"))?.to_owned();
+    let raw_secret = match req.secret.filter(|s| !s.trim().is_empty()) {
+        Some(s) => s,
+        None => generate_random_secret_token()?,
+    };
+    let base_url = resolve_public_webhook_base_url(&state).await?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let wh = repo
+        .create_webhook(
+            &state.config.auth_secret,
+            &auth.user_id,
+            &source_kind,
+            &req.name,
+            req.routine_id,
+            &raw_secret,
+            None,
+        )
+        .await?;
+    let callback_url = format!("{base_url}/api/v0/automation-hooks/{}", wh.id);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "webhook": {
+                "id": wh.id,
+                "sourceKind": wh.source_kind,
+                "name": wh.name,
+                "routineId": wh.routine_id,
+                "callbackUrl": callback_url,
+                "enabled": wh.enabled,
+            },
+            "secret": raw_secret,
+        })),
+    )
+        .into_response())
+}
+
+pub async fn delete_automation_webhook(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    if !repo.delete_webhook(webhook_id, &auth.user_id).await? {
+        return Err(ApiError::not_found(
+            "webhook_not_found",
+            "Webhook not found",
+        ));
+    }
+    Ok(Json(json!({ "ok": true, "id": webhook_id })))
+}
+
+pub async fn connect_automation_webhook(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let wh = repo
+        .get_webhook(webhook_id)
+        .await?
+        .filter(|w| w.owner_user_id == auth.user_id)
+        .ok_or_else(|| ApiError::not_found("webhook_not_found", "Webhook not found"))?;
+    let base_url = resolve_public_webhook_base_url(&state).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "webhookId": wh.id,
+        "callbackUrl": format!("{base_url}/api/v0/automation-hooks/{}", wh.id),
+    })))
+}
+
+pub async fn get_webhook_public_url(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let id_repo = IdentityRepo::new(state.pool.clone());
+    let configured = id_repo
+        .get_setting(SettingsNamespace::AutomationWebhookSettings)
+        .await?
+        .and_then(|s| {
+            s.value
+                .get("publicUrl")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    let effective = resolve_public_webhook_base_url(&state).await?;
+    Ok(Json(json!({
+        "publicUrl": configured,
+        "effectivePublicUrl": effective,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchWebhookPublicUrlRequest {
+    pub public_url: Option<String>,
+}
+
+pub async fn patch_webhook_public_url(
+    State(state): State<AppState>,
+    Json(req): Json<PatchWebhookPublicUrlRequest>,
+) -> ApiResult<Json<Value>> {
+    let clean = req
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_owned());
+    if let Some(ref u) = clean
+        && !(u.starts_with("https://") || u.starts_with("http://"))
+    {
+        return Err(ApiError::bad_request(
+            "invalid_public_url",
+            "publicUrl must start with http:// or https://",
+        ));
+    }
+    let id_repo = IdentityRepo::new(state.pool.clone());
+    let _ = id_repo
+        .upsert_setting(
+            SettingsNamespace::AutomationWebhookSettings,
+            &json!({ "publicUrl": clean }),
+        )
+        .await?;
+    let effective = resolve_public_webhook_base_url(&state).await?;
+    Ok(Json(json!({
+        "publicUrl": clean,
+        "effectivePublicUrl": effective,
+    })))
+}
+
+/// Perform a real lightweight HTTP probe against the effective public webhook URL (`P1-7`).
+/// Never hardcodes `reachable: true`.
+pub async fn check_webhook_public_url(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let effective = resolve_public_webhook_base_url(&state).await?;
+    let is_https = effective.starts_with("https://");
+    let probe_url = format!("{effective}/api/health");
+
+    let client = reqwest::Client::builder()
+        .timeout(StdDuration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| {
+            ApiError::custom(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "http_client_error",
+                format!("HTTP client error: {e}"),
+                false,
+            )
+        })?;
+
+    match client.head(&probe_url).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let reachable = resp.status().is_success() || resp.status().is_redirection();
+            Ok(Json(json!({
+                "effectivePublicUrl": effective,
+                "https": is_https,
+                "reachable": reachable,
+                "statusCode": code,
+            })))
+        }
+        Err(err) => Ok(Json(json!({
+            "effectivePublicUrl": effective,
+            "https": is_https,
+            "reachable": false,
+            "error": err.to_string(),
+        }))),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Inbound Webhook Receiver (`POST /api/v0/automation-hooks/:id` & `/api/automation-hooks/*`)
+// ----------------------------------------------------------------------------
+
+pub async fn post_inbound_automation_hook(
+    State(state): State<AppState>,
+    Path(webhook_id_str): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    handle_inbound_hook_inner(&state, &webhook_id_str, &headers, &body).await
+}
+
+pub async fn post_inbound_automation_hook_subpath(
+    State(state): State<AppState>,
+    Path((webhook_id_str, _rest)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    handle_inbound_hook_inner(&state, &webhook_id_str, &headers, &body).await
+}
+
+fn verify_bearer_token(wh: &AutomationWebhook, headers: &HeaderMap) -> bool {
+    let Some(auth_hdr) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(token) = auth_hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_hdr.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    let presented_hash = sha256_hex(token.trim().as_bytes());
+    constant_time_eq_bytes(presented_hash.as_bytes(), wh.token_hash.as_bytes())
+}
+
+/// Platform-dispatched raw-byte webhook authentication (`P1-7`).
+/// Always runs BEFORE JSON body parsing so unauthenticated requests never leak existence via 400.
+fn verify_platform_webhook_auth(
+    wh: &AutomationWebhook,
+    secret_opt: Option<&str>,
+    headers: &HeaderMap,
+    raw_body: &[u8],
+) -> ApiResult<bool> {
+    match wh.source_kind.as_str() {
+        "generic" => {
+            if verify_bearer_token(wh, headers) {
+                return Ok(true);
+            }
+            if let (Some(sig), Some(secret)) = (
+                headers
+                    .get("x-webhook-signature")
+                    .and_then(|v| v.to_str().ok()),
+                secret_opt,
+            ) {
+                return Ok(verify_webhook_hmac_sha256(secret.as_bytes(), raw_body, sig));
+            }
+            Ok(false)
+        }
+        "github" => {
+            let Some(sig) = headers
+                .get("x-hub-signature-256")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(false);
+            };
+            let Some(secret) = secret_opt else {
+                return Ok(false);
+            };
+            if !sig.trim().starts_with("sha256=") {
+                return Ok(false);
+            }
+            Ok(verify_webhook_hmac_sha256(secret.as_bytes(), raw_body, sig))
+        }
+        "slack" => {
+            let Some(ts_str) = headers
+                .get("x-slack-request-timestamp")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(false);
+            };
+            let Ok(ts) = ts_str.trim().parse::<i64>() else {
+                return Ok(false);
+            };
+            if (Utc::now().timestamp() - ts).abs() > SLACK_MAX_TIMESTAMP_SKEW_SECS {
+                return Ok(false);
+            }
+            let Some(sig) = headers
+                .get("x-slack-signature")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(false);
+            };
+            let Some(provided_hex) = sig.trim().strip_prefix("v0=") else {
+                return Ok(false);
+            };
+            let Some(secret) = secret_opt else {
+                return Ok(false);
+            };
+            let mut basestring = Vec::with_capacity(3 + ts_str.trim().len() + 1 + raw_body.len());
+            basestring.extend_from_slice(b"v0:");
+            basestring.extend_from_slice(ts_str.trim().as_bytes());
+            basestring.push(b':');
+            basestring.extend_from_slice(raw_body);
+            let expected = hmac_sha256_hex(secret.as_bytes(), &basestring);
+            Ok(constant_time_eq_bytes(
+                expected.as_bytes(),
+                provided_hex.to_ascii_lowercase().as_bytes(),
+            ))
+        }
+        "linear" => {
+            let Some(sig) = headers
+                .get("linear-signature")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(false);
+            };
+            let Some(secret) = secret_opt else {
+                return Ok(false);
+            };
+            Ok(verify_webhook_hmac_sha256(secret.as_bytes(), raw_body, sig))
+        }
+        "sentry" => {
+            let Some(sig) = headers
+                .get("sentry-hook-signature")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(false);
+            };
+            let Some(secret) = secret_opt else {
+                return Ok(false);
+            };
+            Ok(verify_webhook_hmac_sha256(secret.as_bytes(), raw_body, sig))
+        }
+        "pagerduty" => {
+            let Some(sig_hdr) = headers
+                .get("x-pagerduty-signature")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(false);
+            };
+            let Some(secret) = secret_opt else {
+                return Ok(false);
+            };
+            let expected = hmac_sha256_hex(secret.as_bytes(), raw_body);
+            for part in sig_hdr.split(',') {
+                if let Some(hex_part) = part.trim().strip_prefix("v1=")
+                    && constant_time_eq_bytes(
+                        expected.as_bytes(),
+                        hex_part.to_ascii_lowercase().as_bytes(),
+                    )
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "microsoftTeams" => {
+            if let Some(auth_hdr) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                if let Some(hmac_b64) = auth_hdr
+                    .strip_prefix("HMAC ")
+                    .or_else(|| auth_hdr.strip_prefix("hmac "))
+                {
+                    let Some(secret) = secret_opt else {
+                        return Ok(false);
+                    };
+                    let expected_b64 =
+                        STANDARD.encode(hmac_sha256_bytes(secret.as_bytes(), raw_body));
+                    return Ok(constant_time_eq_bytes(
+                        expected_b64.as_bytes(),
+                        hmac_b64.trim().as_bytes(),
+                    ));
+                }
+                if verify_bearer_token(wh, headers) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        other => Err(ApiError::forbidden(
+            "unsupported_webhook_source",
+            format!("Webhook platform '{other}' is not supported"),
+        )),
+    }
+}
+
+async fn handle_inbound_hook_inner(
+    state: &AppState,
+    webhook_id_str: &str,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> ApiResult<Response> {
+    let webhook_id = Uuid::parse_str(webhook_id_str.trim())
+        .map_err(|_| ApiError::not_found("webhook_not_found", "Automation webhook not found"))?;
+    let repo = Spec005RoutineRepo::new(state.pool.clone());
+    let wh = repo
+        .get_webhook(webhook_id)
+        .await?
+        .filter(|w| w.enabled)
+        .ok_or_else(|| ApiError::not_found("webhook_not_found", "Automation webhook not found"))?;
+
+    // Step 1 (P1-7): Authenticate against RAW body bytes strictly by `source_kind` BEFORE parsing JSON!
+    let secret_opt = Spec005RoutineRepo::decrypt_webhook_secret(&state.config.auth_secret, &wh)
+        .ok()
+        .flatten();
+    let authorized = verify_platform_webhook_auth(&wh, secret_opt.as_deref(), headers, body)?;
+    if !authorized {
+        return Err(ApiError::unauthorized(
+            "webhook_unauthorized",
+            "Invalid webhook credentials or platform signature",
+        ));
+    }
+
+    // Step 2 (P1-6): Verify target routine is enabled and its bound bot is active/unfrozen/untransferred
+    let routine = repo
+        .get_routine(wh.routine_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
+    if !routine.enabled {
+        return Err(ApiError::conflict(
+            "routine_paused",
+            "Target routine is paused and does not accept inbound webhooks",
+        ));
+    }
+    if let Some(bid) = routine.bot_id.or(routine.executor_bot_id) {
+        let bot_repo = Spec005BotRepo::new(state.pool.clone());
+        if let Some(bot) = bot_repo.get_bot(bid).await?
+            && (bot.status != BotStatus::Active
+                || bot.enterprise_lifecycle != EnterpriseLifecycle::Active)
+        {
+            return Err(ApiError::conflict(
+                "routine_bot_inactive",
+                "Target routine's bot is archived, frozen, or transferred",
+            ));
+        }
+    }
+
+    // Step 3: Parse JSON body ONLY AFTER authentication & routine state check succeed
+    let payload: Value = serde_json::from_slice(body).map_err(|_| {
+        ApiError::bad_request(
+            "invalid_json",
+            "Inbound automation webhook requires valid JSON body",
+        )
+    })?;
+
+    // Dispatch EXCLUSIVELY to `wh.routine_id` (`Spec 005` §11.3)
+    let delivery_id = headers
+        .get("x-github-delivery")
+        .or_else(|| headers.get("x-request-id"))
+        .or_else(|| headers.get("x-webhook-delivery"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| format!("webhook:{}:{}", wh.id, s.trim()));
+
+    let exec = repo
+        .trigger_routine_execution(
+            wh.routine_id,
+            RoutineExecutionKind::Scheduled,
+            delivery_id.as_deref(),
+            Some(Utc::now()),
+            Some(payload),
+        )
+        .await?;
+    repo.touch_webhook_triggered(wh.id).await?;
+    state.wakeup.notify();
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "routineId": wh.routine_id,
+            "deduplicated": exec.is_none(),
+            "executionId": exec.map(|e| e.id),
+        })),
+    )
+        .into_response())
+}

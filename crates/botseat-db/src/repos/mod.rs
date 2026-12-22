@@ -8,6 +8,13 @@ pub mod identity;
 pub mod outcome;
 pub mod plugin;
 pub mod runtime;
+pub mod spec005_bots;
+pub mod spec005_calendar;
+pub mod spec005_chat;
+pub mod spec005_groups;
+pub mod spec005_memory;
+pub mod spec005_routines;
+pub mod spec005_skills;
 
 pub use automation::AutomationRepo;
 pub use bot::BotRepo;
@@ -16,4 +23,14 @@ pub use enterprise::EnterpriseRepo;
 pub use identity::IdentityRepo;
 pub use outcome::OutcomeRepo;
 pub use plugin::PluginRepo;
-pub use runtime::RuntimeRepo;
+pub use runtime::{AuthoritativeRunContext, RuntimeRepo};
+pub use spec005_bots::{Spec005BotRepo, UpdateBotParams, release_bot_group_tasks_in_tx};
+pub use spec005_calendar::{
+    CalDavWriteBackPrecondition, MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER, ScheduleFilter,
+    Spec005CalendarRepo,
+};
+pub use spec005_chat::{QuestionActionResult, SendMessageResult, Spec005ChatRepo};
+pub use spec005_groups::{DelegationBatchResult, ReportWorkOutcome, Spec005GroupRepo};
+pub use spec005_memory::{AddMemoryInput, Spec005MemoryRepo, memory_revision_scope};
+pub use spec005_routines::{CreateRoutineInput, Spec005RoutineRepo, UpdateRoutineInput};
+pub use spec005_skills::{Spec005SkillRepo, normalize_skill_slug};

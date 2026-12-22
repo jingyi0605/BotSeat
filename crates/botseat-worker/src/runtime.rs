@@ -144,6 +144,7 @@ pub struct WorkerRuntime {
     event_log: EventLogRepo,
     push_dispatcher: PushNotificationDispatcher,
     handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)>,
+    bot_run_executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
     on_event_committed: Option<WakeupCallback>,
 }
 
@@ -190,8 +191,17 @@ impl WorkerRuntime {
             event_log,
             push_dispatcher,
             handlers,
+            bot_run_executor: None,
             on_event_committed,
         }
+    }
+
+    /// Inject the optional `BotRunExecutor` used by periodic Spec 005 runners (e.g. memory curation).
+    pub fn set_bot_run_executor(
+        &mut self,
+        executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
+    ) {
+        self.bot_run_executor = executor;
     }
 
     /// Register a concrete `JobHandler` for `queue_name` with desired concurrency.
@@ -564,11 +574,7 @@ impl WorkerRuntime {
     }
 
     async fn periodic_routine_pass(&self) -> Result<(), DbError> {
-        let _due_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM routines WHERE enabled = true AND next_run_at IS NOT NULL AND next_run_at <= now()",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let _ = crate::spec005::routines::dispatch_due_routines(&self.pool).await?;
         Ok(())
     }
 
@@ -576,6 +582,7 @@ impl WorkerRuntime {
         let _ = sqlx::query("DELETE FROM bot_run_leases WHERE expires_at < now()")
             .execute(&self.pool)
             .await?;
+        let _ = crate::spec005::subagents::reconcile_orphan_subagents(&self.pool, 300).await?;
         Ok(())
     }
 
@@ -584,6 +591,12 @@ impl WorkerRuntime {
             "UPDATE memory_curations SET lease_owner_id = NULL, lease_expires_at = NULL WHERE lease_expires_at < now()",
         )
         .execute(&self.pool)
+        .await?;
+        let _ = crate::spec005::curation::run_due_memory_curations(
+            &self.pool,
+            &self.config.worker_id,
+            self.bot_run_executor.as_deref(),
+        )
         .await?;
         Ok(())
     }

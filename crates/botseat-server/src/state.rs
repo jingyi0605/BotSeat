@@ -16,6 +16,7 @@ use crate::config::ServerConfig;
 use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
 use crate::runtime_ports::{LlmGateway, SandboxDriver};
+use crate::spec005::Spec005State;
 use crate::version::UpdateOrchestrationState;
 
 /// Cloneable shared server state passed to all Axum routes and middleware.
@@ -36,6 +37,7 @@ pub struct AppState {
     pub approval_ports: Arc<dyn PanelApprovalPorts>,
     pub llm_gateway: Option<Arc<dyn LlmGateway>>,
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
+    pub spec005: Arc<Spec005State>,
     pub shutdown: CancellationToken,
 }
 
@@ -66,6 +68,7 @@ impl AppState {
             approval_ports: Arc::new(DefaultPanelApprovalPorts),
             llm_gateway: None,
             sandbox_driver: None,
+            spec005: Arc::new(Spec005State::new()),
             shutdown,
         }
     }

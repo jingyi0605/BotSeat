@@ -26,12 +26,13 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-/// Optional dependency-injection hooks reserved for `Spec 007` (`SandboxDriver`)
+/// Optional dependency-injection hooks reserved for `Spec 007` (`SandboxDriver`, `BotRunExecutor`)
 /// and `Spec 008` (`LlmGateway`).
 #[derive(Default)]
 struct DaemonRuntimeHooks {
     llm_gateway: Option<Arc<dyn LlmGateway>>,
     sandbox_driver: Option<Arc<dyn SandboxDriver>>,
+    bot_run_executor: Option<Arc<dyn botseat_worker::spec005::BotRunExecutor>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -201,13 +202,15 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             })
         };
         let worker_cfg = WorkerConfig::default();
-        let worker = Arc::new(WorkerRuntime::new(
+        let worker_id = worker_cfg.worker_id.clone();
+        let mut worker = WorkerRuntime::new(pool.clone(), worker_cfg, apns, fcm, Some(wakeup_cb));
+        botseat_worker::spec005::register_spec005_handlers(
+            &mut worker,
             pool.clone(),
-            worker_cfg,
-            apns,
-            fcm,
-            Some(wakeup_cb),
-        ));
+            worker_id,
+            hooks.bot_run_executor.clone(),
+        );
+        let worker = Arc::new(worker);
         if let Err(e) = worker.run_startup_recovery().await {
             warn!(error = %e, "Startup recovery encountered an error; continuing");
         }

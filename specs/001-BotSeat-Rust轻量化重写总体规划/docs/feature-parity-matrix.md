@@ -84,18 +84,18 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-026` | Bot 生命周期管理（创建/编辑/归档/删除、头像与配色、角色指令、模板分享与安装卡 `bot-template/recipe`、单所有者独占） | 基础核心 | `KEEP` | Bot CRUD、独占守卫与模板实例化黑盒测试 | `TODO` |
-| `FP-027` | Bot 身份认知与分层独立记忆（`agent`/`user` 作用域、`profile`/`log`/`note` 层级、`personal_private`/`business_approved` 可见性、修订、周期整理租约） | 基础 + 演进 | `KEEP` | 记忆增删改查、可见性隔离与并发整理互斥测试 | `TODO` |
-| `FP-028` | 长对话上下文自动压缩与归档（`compaction`：Token 估算、压缩历史与离线归档） | 基础核心 | `KEEP` | 超长会话触发自动压缩且历史可回溯黑盒测试 | `TODO` |
-| `FP-029` | 共享技能库与 Bot 私有技能（`SavedSkill` 跨 Bot 共享、重复去重与插件技能目录） | 基础核心 | `KEEP` | 技能创建、跨 Bot 可见与插件技能注入测试 | `TODO` |
-| `FP-030` | 私聊文本直出优化与基础聊天能力（分页历史、已读回执、未读计数、回复引用预览 `reply-preview`、静默回复 `silent-reply`） | 基础 + 演进 | `KEEP` | 私聊往返、未读状态与回复引用黑盒测试 | `TODO` |
-| `FP-031` | 对话富交互基础卡片：提问卡片生命周期（`question-lifecycle` / `widget-response` / `widget-dismiss`）、用户表单卡片（`user-forms` + `prefill`）、敏感凭据安全输入卡（`process-secrets`） | 基础交互 | `KEEP` | 各类卡片状态流转、表单回执与密钥不进明文断言测试 | `TODO` |
-| `FP-032` | 富媒体与地图地点卡片（`rich-response-components` / `place-references`：评分媒体、OpenStreetMap/高德/Google 地图引用） | 基础交互 | `KEEP` | 结构化卡片解析、渲染契约与异常降级测试 | `TODO` |
-| `FP-033` | 多 Bot 群聊接力引擎（`ChannelRound` / `ChannelDelivery`、`@提及` 路由、`bot_run_leases` 防并发写乱）与 Bot 间点对点协作（`agent_dm` / A2A Exchange） | 基础核心 | `KEEP` | 多 Bot 接力顺序、同 Bot 并发锁与 A2A 交换记录测试 | `TODO` |
-| `FP-034` | 统筹群模式（`coordinated` 群目标 `GroupGoal` 阶段推进）与群任务看板（`GroupTask` 父子任务树与状态流转） | 演进能力 | `KEEP` | 统筹阶段推进与群任务 CRUD/事件同步黑盒测试 | `TODO` |
-| `FP-035` | 子代理派发、并发追踪与崩溃恢复（`subagent-dispatch`、`Subagent` 生命周期与状态事件） | 基础核心 | `KEEP` | 子代理并发运行、手动停止与重启恢复测试 | `TODO` |
-| `FP-036` | 例行任务引擎（`cron` 感知用户时区、`interval`、`event` 触发、修订记录、执行历史、`pause`/`resume`/`test`）与 Automation Webhooks | 基础核心 | `KEEP` | Cron/Interval/Webhook 触发与暂停试跑集成测试 | `TODO` |
-| `FP-037` | 日程视图（`/api/v0/schedule`）、iCalendar 订阅流（`/calendar/feed/*`）与 CalDAV 日历双向同步（`/.well-known/caldav`、`/caldav/*`、同步账号管理） | 演进能力 | `KEEP` | iCal 生成、CalDAV PROPFIND/PUT 双向读写集成测试 | `TODO` |
+| `FP-026` | Bot 生命周期管理（创建/编辑/归档/删除、头像与配色、角色指令、模板分享与安装卡 `bot-template/recipe`、单所有者独占） | 基础核心 | `KEEP` | Bot CRUD、独占守卫与模板实例化黑盒测试 | `DONE` |
+| `FP-027` | Bot 身份认知与分层独立记忆（`agent`/`user` 作用域、`profile`/`log`/`note` 层级、`personal_private`/`business_approved` 可见性、修订、周期整理租约） | 基础 + 演进 | `KEEP` | 记忆增删改查、可见性隔离与并发整理互斥测试 | `DONE` |
+| `FP-028` | 长对话上下文自动压缩与归档（`compaction`：Token 估算、压缩历史与离线归档） | 基础核心 | `KEEP` | 超长会话触发自动压缩且历史可回溯黑盒测试 | `DONE` |
+| `FP-029` | 共享技能库与 Bot 私有技能（`SavedSkill` 跨 Bot 共享、重复去重与插件技能目录） | 基础核心 | `KEEP` | 技能创建、跨 Bot 可见与插件技能注入测试 | `DONE` |
+| `FP-030` | 私聊文本直出优化与基础聊天能力（分页历史、已读回执、未读计数、回复引用预览 `reply-preview`、静默回复 `silent-reply`） | 基础 + 演进 | `KEEP` | 私聊往返、未读状态与回复引用黑盒测试 | `DONE` |
+| `FP-031` | 对话富交互基础卡片：提问卡片生命周期（`question-lifecycle` / `widget-response` / `widget-dismiss`）、用户表单卡片（`user-forms` + `prefill`）、敏感凭据安全输入卡（`process-secrets`） | 基础交互 | `KEEP` | 各类卡片状态流转、表单回执与密钥不进明文断言测试 | `DONE` |
+| `FP-032` | 富媒体与地图地点卡片（`rich-response-components` / `place-references`：评分媒体、OpenStreetMap/高德/Google 地图引用） | 基础交互 | `KEEP` | 结构化卡片解析、渲染契约与异常降级测试 | `DONE` |
+| `FP-033` | 多 Bot 群聊接力引擎（`ChannelRound` / `ChannelDelivery`、`@提及` 路由、`bot_run_leases` 防并发写乱）与 Bot 间点对点协作（`agent_dm` / A2A Exchange） | 基础核心 | `KEEP` | 多 Bot 接力顺序、同 Bot 并发锁与 A2A 交换记录测试 | `DONE` |
+| `FP-034` | 统筹群模式（`coordinated` 群目标 `GroupGoal` 阶段推进）与群任务看板（`GroupTask` 父子任务树与状态流转） | 演进能力 | `KEEP` | 统筹阶段推进与群任务 CRUD/事件同步黑盒测试 | `DONE` |
+| `FP-035` | 子代理派发、并发追踪与崩溃恢复（`subagent-dispatch`、`Subagent` 生命周期与状态事件） | 基础核心 | `KEEP` | 子代理并发运行、手动停止与重启恢复测试 | `DONE` |
+| `FP-036` | 例行任务引擎（`cron` 感知用户时区、`interval`、`event` 触发、修订记录、执行历史、`pause`/`resume`/`test`）与 Automation Webhooks | 基础核心 | `KEEP` | Cron/Interval/Webhook 触发与暂停试跑集成测试 | `DONE` |
+| `FP-037` | 日程视图（`/api/v0/schedule`）、iCalendar 订阅流（`/calendar/feed/*`）与 CalDAV 日历双向同步（`/.well-known/caldav`、`/caldav/*`、同步账号管理） | 演进能力 | `KEEP` | iCal 生成、CalDAV PROPFIND/PUT 双向读写集成测试 | `DONE` |
 
 ### `Spec 006`：Outcome 交付验收闭环、决策收件箱与资料空间
 

@@ -1,0 +1,56 @@
+//! Spec 005 background orchestration handlers registered on `WorkerRuntime` via `register_handler`,
+//! plus `BotRunExecutor` port (`P0-1`) and `PromptContextAssembler` (`P1-9`) for Spec 007 wiring.
+
+pub mod compaction;
+pub mod curation;
+pub mod executor;
+pub mod prompt_context;
+pub mod relay;
+pub mod routines;
+pub mod skills_catalog;
+pub mod subagents;
+
+use std::sync::Arc;
+
+use botseat_core::enums::JobQueueName;
+use sqlx::PgPool;
+
+use crate::runtime::WorkerRuntime;
+
+pub use executor::{
+    BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
+    SubagentTurnRequest,
+};
+pub use prompt_context::{AssembledPromptContext, PromptContextAssembler};
+
+/// Register all Spec 005 queue handlers (`bot-wake`, `bot-provision`, `automation`) on `WorkerRuntime`.
+///
+/// When `executor` is `None` (before Spec 007 `NativeAgentLoop` is wired), turn-executing jobs
+/// defer cleanly without fabricating `completed`/`blocked` outcomes or advancing curation baselines.
+pub fn register_spec005_handlers(
+    runtime: &mut WorkerRuntime,
+    pool: PgPool,
+    worker_id: String,
+    executor: Option<Arc<dyn BotRunExecutor>>,
+) {
+    runtime.set_bot_run_executor(executor.clone());
+    runtime.register_handler(
+        JobQueueName::BotWake,
+        4,
+        Arc::new(relay::BotWakeQueueHandler::new(
+            pool.clone(),
+            worker_id,
+            executor.clone(),
+        )),
+    );
+    runtime.register_handler(
+        JobQueueName::BotProvision,
+        2,
+        Arc::new(relay::BotProvisionQueueHandler::new(pool.clone())),
+    );
+    runtime.register_handler(
+        JobQueueName::Automation,
+        2,
+        Arc::new(routines::AutomationQueueHandler::new(pool, executor)),
+    );
+}

@@ -1,13 +1,20 @@
 //! Zero-IO pure domain models, error contracts, space guards, and state machines for BotSeat.
 
+pub mod bot;
+pub mod calendar;
+pub mod chat;
 pub mod enums;
 pub mod error;
 pub mod event_topics;
 pub mod fsm;
+pub mod group;
 pub mod ids;
+pub mod memory;
 pub mod models;
+pub mod routine;
 pub mod space;
 pub mod space_env;
+pub mod subagent;
 
 pub use enums::*;
 pub use error::{ApiErrorBody, ApiErrorEnvelope, CoreError, normalize_enterprise_error_code};

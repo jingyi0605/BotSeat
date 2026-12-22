@@ -34,6 +34,11 @@ pub use migrate::{EXPECTED_PHYSICAL_TABLE_COUNT, MigrationReport, run_migrations
 pub use pool::{PgPoolFactory, validate_test_database_url};
 pub use queue::{JOBS_NOTIFY_CHANNEL, JobFailOutcome, JobQueueRepo};
 pub use repos::{
-    AutomationRepo, BotRepo, ChannelRepo, EnterpriseRepo, IdentityRepo, OutcomeRepo, PluginRepo,
-    RuntimeRepo,
+    AddMemoryInput, AuthoritativeRunContext, AutomationRepo, BotRepo, CalDavWriteBackPrecondition,
+    ChannelRepo, CreateRoutineInput, DelegationBatchResult, EnterpriseRepo, IdentityRepo,
+    MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER, OutcomeRepo, PluginRepo, QuestionActionResult,
+    ReportWorkOutcome, RuntimeRepo, ScheduleFilter, SendMessageResult, Spec005BotRepo,
+    Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo,
+    Spec005SkillRepo, UpdateBotParams, UpdateRoutineInput, memory_revision_scope,
+    normalize_skill_slug, release_bot_group_tasks_in_tx,
 };

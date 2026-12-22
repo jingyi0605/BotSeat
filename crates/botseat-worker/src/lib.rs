@@ -2,6 +2,7 @@
 
 pub mod push;
 pub mod runtime;
+pub mod spec005;
 
 pub use botseat_core;
 pub use botseat_db;

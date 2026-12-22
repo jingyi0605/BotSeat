@@ -443,3 +443,21 @@ CalDAV 协议错误遵循 RFC 4918 / RFC 4791 XML 错误信封（`403`/`400` 带
 ### 8.2 待确认项
 
 - **多 Agent 联合复核**：本 Spec 作为第二波核心业务规格，完成后需与 `Spec 002`（表结构）、`Spec 004`（鉴权、事件流与活动面板）、`Spec 006`（Outcome 与日程 `TimeItem` 写入口）及 `Spec 007`（Computer 8790 内部工具回调与表单驱动）执行跨 Spec 联合对齐复核，确认无契约漂移后再进入编码阶段。
+
+### 8.3 Spec 007 执行器与提示词装配接线契约
+
+为确保 `Spec 005` 独立交付时不伪造任何执行结果，并为 `Spec 007`（`NativeAgentLoop`）提供零耦合对接入口，`crates/botseat-worker/src/spec005/` 显式导出两类核心端口：
+
+1. **异步执行器端口 `botseat_worker::spec005::BotRunExecutor`**（位于 `crates/botseat-worker/src/spec005/executor.rs`）：
+   - 通过 `register_spec005_handlers(runtime, pool, worker_id, executor: Option<Arc<dyn BotRunExecutor>>)` 注入；`botseat-daemon` 通过 `DaemonRuntimeHooks.bot_run_executor` 透传；
+   - 当 `executor == None`（`Spec 007` 接入前）时，`BotWakeQueueHandler`（`channel_round` / `user_turn` / `question_answered` / `subagent_run` / `memory_curation`）与 `AutomationQueueHandler`（`routine_execution`）均诚实返回可重试 `unavailable` 错误，绝不把未执行的交付、子代理或例行任务写成 `completed`/`blocked`（`"未回报"`）；每日记忆整理通过 `release_curation_lease_deferred` 记为 `deferred` 且不推进 `memory_curations.last_run_at` 基线；
+   - 当 `executor == Some(exec)` 时，处理器先创建真实 `runs` 行（`origin = user / group / subagent / routine / curation`）并启动 `(bot_id, scope)` 租约心跳续期，执行完成后再推进 `runs`、交付、子代理、例行任务或整理状态。
+2. **统一提示词装配器 `botseat_worker::spec005::PromptContextAssembler`**（位于 `crates/botseat-worker/src/spec005/prompt_context.rs`）：
+   - `PromptContextAssembler::assemble(bot_id, channel_id)` 一次性拼装供 `Spec 007` `NativeAgentLoop` 直接注入的全部 Spec 005 环境上下文：
+     - `<instructions_update>`（原子消费 `bots.preferences.instructionsUpdatePending` 一次性标志）
+     - `<skills_catalog>`（复用 `load_and_format_skills_catalog` 确定性排序）
+     - `<memory_data>`（复用 `format_memory_prompt_data_block` 非指令数据包装）
+     - `<group_task_board_data>`（复用 `render_group_task_board_snapshot` 40 行/6,000 字符上限）
+     - `<group_goal_data>` 与 `<group_coordination_memory>`（统筹群目标与共享记忆）
+3. **事务内原子唤醒入队契约**：
+   - 全部异步唤醒均在业务写事务提交前通过 `JobQueueRepo::enqueue_in_tx(&mut tx, ...)` 原子写入 `job_queue`：`bot_dm` 用户发消息写入 `bot-wake`（`kind = "user_turn"`），提问卡唯一赢家确认写入 `bot-wake`（`kind = "question_answered"`），群接力/统筹派活/栅栏汇总写入 `bot-wake`（`kind = "channel_round"`），子代理创建与僵尸对账重试写入 `bot-wake`（`kind = "subagent_run"`），例行任务触发写入 `automation`（`kind = "routine_execution"`）。
