@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod assets;
 pub mod auth;
+pub mod auth_request;
 pub mod bootstrap;
 pub mod computer_client;
 pub mod config;
@@ -28,6 +29,7 @@ pub mod state;
 pub mod stop;
 pub mod version;
 pub mod voice;
+pub mod web_static;
 
 pub use botseat_core;
 pub use botseat_db;

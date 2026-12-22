@@ -885,6 +885,7 @@ async fn run_screen_publisher_ws(
 pub async fn ws_viewer_screen_stream(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    connect_info: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     Path(machine_id): Path<Uuid>,
     ws: WebSocketUpgrade,
@@ -897,17 +898,29 @@ pub async fn ws_viewer_screen_stream(
     }
 
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let host_hdr = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    let expected_scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"))
-        .unwrap_or("http");
+    let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
+    let effective = crate::auth_request::resolve_request_origin(&headers, peer_ip, &state.config);
+    let (expected_scheme, effective_host): (&str, Option<String>) = if let Some(eff) =
+        effective.as_deref()
+        && let Some((scheme, rest)) = eff.split_once("://")
+    {
+        (scheme, Some(rest.to_owned()))
+    } else {
+        (
+            if state.config.cookie_secure {
+                "https"
+            } else {
+                "http"
+            },
+            headers
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+        )
+    };
     ScreenFrameStreamService::validate_viewer_origin(
         origin,
-        host_hdr,
+        effective_host.as_deref(),
         expected_scheme,
         &state.config.trusted_origins,
     )?;

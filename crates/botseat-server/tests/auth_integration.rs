@@ -138,8 +138,23 @@ async fn login_scrypt_transparent_upgrade_rate_limit_origin_signout_and_owner_cr
             .starts_with("$argon2id$")
     );
 
-    // Rate limit: 2 more attempts (total 3) succeed/401, 4th within 10s returns 429
-    for _ in 0..2 {
+    // Successful logins clear the per-IP rate-limit bucket so multi-tab / NAT users are not 429'd
+    let valid_repeat = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "owner", "password": "OldSecretPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(valid_repeat.status(), StatusCode::OK);
+
+    // Rate limit: 3 consecutive wrong-password attempts return 401, 4th within 10s returns 429
+    for _ in 0..3 {
         let r = app
             .send(
                 Request::builder()

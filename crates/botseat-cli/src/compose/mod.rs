@@ -48,6 +48,8 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_DB_MODE: "${{BOTSEAT_DB_MODE:-embedded}}"
       DATABASE_URL: "${{DATABASE_URL:-}}"
       BOTSEAT_ACCESS_MODE: "${{BOTSEAT_ACCESS_MODE:-local}}"
+      BOTSEAT_PUBLIC_URL: "${{BOTSEAT_PUBLIC_URL:-}}"
+      BOTSEAT_PROXY_SECRET: "${{BOTSEAT_PROXY_SECRET:-}}"
       BOTSEAT_AUTH_SECRET: "${{BOTSEAT_AUTH_SECRET}}"
       BOTSEAT_CONTROL_TOKEN: "${{BOTSEAT_CONTROL_TOKEN}}"
       BOTSEAT_SESSION_SECRET: "${{BOTSEAT_SESSION_SECRET}}"

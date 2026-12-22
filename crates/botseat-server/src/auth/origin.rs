@@ -6,10 +6,10 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::http::{HeaderMap, header};
-use url::Url;
+use axum::http::HeaderMap;
 
-use crate::config::{AccessMode, ServerConfig};
+use crate::auth_request::should_trust_forwarded_headers;
+use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
 
 const LOGIN_RATE_LIMIT_MAX_ATTEMPTS: usize = 3;
@@ -64,10 +64,7 @@ pub fn extract_client_ip(
     peer_ip: Option<IpAddr>,
     config: &ServerConfig,
 ) -> String {
-    let proxy_trusted = matches!(
-        config.access_mode,
-        AccessMode::Proxy | AccessMode::Tailscale
-    );
+    let proxy_trusted = should_trust_forwarded_headers(headers, peer_ip, config);
 
     if proxy_trusted {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
@@ -91,106 +88,27 @@ pub fn extract_client_ip(
         .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
-/// Validate `Origin` header on `POST /api/auth/login` against request `Host` / forwarded host
-/// and configured trusted origins. Native desktop/mobile clients without an `Origin` header are allowed.
-pub fn validate_login_origin(headers: &HeaderMap, config: &ServerConfig) -> ApiResult<()> {
-    let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return Ok(());
-    };
-    let origin = origin_raw.trim();
-    if origin.is_empty() || origin == "null" {
-        return Err(ApiError::forbidden(
-            "invalid_origin",
-            "Untrusted or null Origin header",
-        ));
-    }
-
-    if config
-        .trusted_origins
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(origin))
-    {
-        return Ok(());
-    }
-
-    let parsed = Url::parse(origin)
-        .map_err(|_| ApiError::forbidden("invalid_origin", "Malformed Origin header"))?;
-
-    // Allow Tauri / Capacitor / localhost desktop origins
-    if matches!(parsed.scheme(), "tauri" | "capacitor") {
-        return Ok(());
-    }
-
-    let origin_host = match (parsed.host_str(), parsed.port()) {
-        (Some(h), Some(p)) => format!("{h}:{p}"),
-        (Some(h), None) => h.to_owned(),
-        _ => {
-            return Err(ApiError::forbidden("invalid_origin", "Origin missing host"));
-        }
-    };
-
-    let proxy_trusted = matches!(
-        config.access_mode,
-        AccessMode::Proxy | AccessMode::Tailscale
-    );
-
-    let expected_host = if proxy_trusted {
-        headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
-    } else {
-        headers.get(header::HOST).and_then(|v| v.to_str().ok())
-    };
-
-    if let Some(host) = expected_host
-        && host.trim().eq_ignore_ascii_case(&origin_host)
-    {
-        return Ok(());
-    }
-
-    // Match host without default port (e.g., Origin https://example.com vs Host example.com:443)
-    if let (Some(oh), Some(host)) = (parsed.host_str(), expected_host) {
-        let host_only = host.split(':').next().unwrap_or(host).trim();
-        if oh.eq_ignore_ascii_case(host_only) {
-            let default_port = match parsed.scheme() {
-                "https" => 443,
-                "http" => 80,
-                _ => 0,
-            };
-            let host_port = host.split(':').nth(1).and_then(|p| p.parse::<u16>().ok());
-            if parsed.port().unwrap_or(default_port) == host_port.unwrap_or(default_port) {
-                return Ok(());
-            }
-        }
-    }
-
-    Err(ApiError::forbidden(
-        "invalid_origin",
-        "Request Origin does not match server Host or trusted origins",
-    ))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
     use std::path::PathBuf;
 
-    use axum::http::HeaderValue;
+    use axum::http::{HeaderValue, header};
 
     use super::*;
+    use crate::auth_request::validate_effective_origin;
 
     #[test]
     fn enforces_origin_and_rate_limit() {
         let cfg = ServerConfig::for_tests(PathBuf::from("/tmp"));
+        let local_peer = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let mut ok_headers = HeaderMap::new();
         ok_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
         ok_headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://127.0.0.1:8787"),
         );
-        assert!(validate_login_origin(&ok_headers, &cfg).is_ok());
+        assert!(validate_effective_origin(&ok_headers, local_peer, &cfg).is_ok());
 
         let mut bad_headers = HeaderMap::new();
         bad_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8787"));
@@ -198,7 +116,7 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("https://evil.attacker.example"),
         );
-        assert!(validate_login_origin(&bad_headers, &cfg).is_err());
+        assert!(validate_effective_origin(&bad_headers, local_peer, &cfg).is_err());
 
         let limiter = LoginRateLimiter::new();
         assert!(limiter.check_and_record("10.0.0.1").is_ok());

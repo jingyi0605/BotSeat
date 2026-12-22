@@ -5,7 +5,6 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{any, delete, get, patch, post, put};
-use tower_http::services::{ServeDir, ServeFile};
 
 use crate::activity::routes as activity_routes;
 use crate::assets::http as asset_http;
@@ -249,24 +248,20 @@ pub fn build_api_router(state: AppState) -> Router {
     let router = crate::voice::mount_voice_routes(router);
     // Outcome delivery, decision inbox, human work, reviews, recovery & Materials Space (`Spec 006`)
     let router = outcome::mount_outcome_routes(router);
-    let mut router = library::mount_library_routes(router)
+    library::mount_library_routes(router)
         .merge(crate::spec007::router())
         .merge(crate::host_bridge::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ))
-        .with_state(state.clone());
-
-    if let Some(web_root) = &state.config.web_root
-        && web_root.is_dir()
-    {
-        let index_file = web_root.join("index.html");
-        let serve = ServeDir::new(web_root).not_found_service(ServeFile::new(index_file));
-        router = router.fallback_service(serve);
-    }
-
-    router
+        // Mounted strictly BEFORE auth_middleware (outermost layer runs first):
+        // strips forged internal headers and serves static Web files on non-reserved paths.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::web_static::web_static_middleware,
+        ))
+        .with_state(state)
 }
 
 /// Build the full HTTP service wrapped with `ApiV0NormalizeLayer` so `/api/v0/*` transparently

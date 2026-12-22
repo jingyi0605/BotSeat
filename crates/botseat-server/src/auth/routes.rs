@@ -11,11 +11,12 @@ use botseat_db::IdentityRepo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::origin::{extract_client_ip, validate_login_origin};
+use crate::auth::origin::extract_client_ip;
 use crate::auth::session::{
     build_clear_session_cookie, build_session_cookie, extract_session_token, issue_local_session,
     revoke_session_cascade, verify_and_slide_session,
 };
+use crate::auth_request::validate_effective_origin;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -80,9 +81,9 @@ pub async fn auth_login(
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    validate_login_origin(&headers, &state.config)?;
-
     let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
+    validate_effective_origin(&headers, peer_ip, &state.config)?;
+
     let client_ip = extract_client_ip(&headers, peer_ip, &state.config);
     state.login_rate_limiter.check_and_record(&client_ip)?;
 
@@ -111,6 +112,8 @@ pub async fn auth_login(
             "Invalid username or password",
         ));
     }
+
+    state.login_rate_limiter.clear(&client_ip);
 
     let (_session, raw_token) = issue_local_session(&state.pool, &user.id).await?;
     let cookie_val = build_session_cookie(&raw_token, state.config.cookie_secure)?;

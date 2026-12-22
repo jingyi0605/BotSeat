@@ -26,7 +26,7 @@ pub enum AccessMode {
 impl AccessMode {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("proxy") => Self::Proxy,
+            Some("proxy" | "https") => Self::Proxy,
             Some("tailscale") => Self::Tailscale,
             _ => Self::Direct,
         }
@@ -48,6 +48,7 @@ pub struct ServerConfig {
     pub enterprise_plugin_policy_ttl_ms: u64,
     pub enterprise_sensitive_terms: Vec<String>,
     pub access_mode: AccessMode,
+    pub proxy_secret: Option<String>,
     pub trusted_origins: Vec<String>,
     pub computer_base_url: Option<String>,
     pub computer_control_token: Option<String>,
@@ -112,6 +113,7 @@ impl ServerConfig {
             })
             .unwrap_or_default();
         let access_mode = AccessMode::parse(env_non_empty("BOTSEAT_ACCESS_MODE").as_deref());
+        let proxy_secret = env_non_empty("BOTSEAT_PROXY_SECRET");
 
         let trusted_origins = env_non_empty("BOTSEAT_TRUSTED_ORIGINS")
             .map(|s| {
@@ -176,6 +178,7 @@ impl ServerConfig {
             enterprise_plugin_policy_ttl_ms,
             enterprise_sensitive_terms,
             access_mode,
+            proxy_secret,
             trusted_origins,
             computer_base_url,
             computer_control_token,
@@ -224,6 +227,7 @@ impl ServerConfig {
             enterprise_plugin_policy_ttl_ms: clamp_plugin_policy_ttl_ms(None),
             enterprise_sensitive_terms: Vec::new(),
             access_mode: AccessMode::Direct,
+            proxy_secret: None,
             trusted_origins: Vec::new(),
             computer_base_url: None,
             computer_control_token: None,
