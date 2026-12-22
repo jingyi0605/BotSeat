@@ -33,8 +33,8 @@
 
 ## 阶段 0（前置锁版）：桌面端设计语言、Design Tokens、字体与组件样式规范
 
-- [ ] 0.1 评审并锁定全平台设计语言、Design Tokens、字体体系与组件样式规范
-  - 状态：IN_PROGRESS
+- [x] 0.1 评审并锁定全平台设计语言、Design Tokens、字体体系与组件样式规范
+  - 状态：DONE
   - 这一步到底做什么：在写任何业务页面或原生壳体代码前，先确立桌面端与托管 Web 的统一视觉基线——对齐 `Spec 014` 移动端的 **Obsidian（深色黑曜石）/ Ceramic（浅色陶瓷）** 与 4 套强调色，明确液态玻璃 vs 内容区清晰分层原则、全部 Tailwind CSS v4 语义 Token（色彩/表面/边框/高光/圆角/阴影/动效/层级）、中英文字体栈与排版字阶，以及基础控件、对话流、输入胶囊、交互卡片、独立浮窗（`ScreenBot`/`BotDock`）和设置页组件的精确视觉规范。
   - 做完你能看到什么：一份已获拍板确认的 [docs/design-system-and-tokens.md](docs/design-system-and-tokens.md) 单一事实源文档，后续所有组件与液态玻璃样式直接按 Token 零歧义实现。
   - 先依赖什么：无
@@ -53,8 +53,8 @@
   - 对应需求：`requirements.md` 需求 1、需求 2、非功能需求 3
   - 对应设计：`design.md` §2.1、`docs/design-system-and-tokens.md`
 
-- [ ] 0.2（可选前置）搭建静态 Token CSS 与可交互组件画廊（Showcase）确认视觉手感
-  - 状态：TODO
+- [x] 0.2（可选前置）搭建静态 Token CSS 与可交互组件画廊（Showcase）确认视觉手感
+  - 状态：DONE
   - 这一步到底做什么：按已拍板的 `design-system-and-tokens.md` 率先产出 `apps/desktop/src/styles/tokens.css` 与最小组件画廊页，支持现场一键切换 Obsidian/Ceramic、4 强调色、原生玻璃/CSS 降级开关与中文/英文，在真实浏览器和最小 Tauri 窗口里肉眼验收字体、圆角、对比度与核心组件（按钮、输入框、悬浮输入胶囊、消息流、卡片、弹窗）视觉质感。
   - 做完你能看到什么：进入业务编码前就能直观看到并微调全站所有基础组件在明暗 8 种主题下的真实渲染效果。
   - 先依赖什么：0.1
