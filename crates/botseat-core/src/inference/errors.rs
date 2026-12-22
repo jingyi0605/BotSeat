@@ -191,7 +191,11 @@ pub fn classify_model_error(
         "hub_unreachable" | "hub_unreachable_fail_closed"
     ) {
         ModelErrorCategory::HubUnreachable
-    } else if code_lc == "capability_disabled" {
+    } else if code_lc == "capability_disabled"
+        || code_lc == "freeusagelimiterror"
+        || msg_lc.contains("freeusagelimiterror")
+        || msg_lc.contains("free usage limit reached")
+    {
         ModelErrorCategory::CapabilityDisabled
     } else if code_lc == "no_available_model" {
         ModelErrorCategory::NoAvailableModel
@@ -334,6 +338,16 @@ mod tests {
         let q402 = classify_model_error(Some(402), None, "Payment required", None);
         assert_eq!(q402.category, ModelErrorCategory::AccountQuotaExhausted);
         assert_eq!(q402.contract_code, "quota_exhausted");
+
+        // Free-tier model restriction (HTTP 403 FreeUsageLimitError) must NOT mark valid keys AuthInvalid
+        let free_limit = classify_model_error(
+            Some(403),
+            Some("FreeUsageLimitError"),
+            r#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}"#,
+            None,
+        );
+        assert_eq!(free_limit.category, ModelErrorCategory::CapabilityDisabled);
+        assert!(!free_limit.allow_account_failover);
     }
 
     #[test]

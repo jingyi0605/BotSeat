@@ -10,11 +10,12 @@ pub use errors::{
     classify_model_error, redact_secrets, sanitize_error_message,
 };
 pub use presets::{
-    BOTSEAT_NO_AUTH_KEY, BUILTIN_CHAT_PROVIDERS, BuiltinProviderSpec, CustomProviderIdError,
-    INFERENCE_PROVIDER_PRESETS, InferenceApiFormat, ProviderAuthKind, ProviderEndpointSet,
-    ProviderGroup, ProviderKeyPolicy, ProviderPresetSpec, derive_custom_provider_id,
-    derive_preset_provider_id, find_builtin_provider, find_preset, generic_icon_for_api,
-    normalize_and_validate_base_url, validate_provider_id,
+    BOTSEAT_CLIENT_USER_AGENT, BOTSEAT_NO_AUTH_KEY, BUILTIN_CHAT_PROVIDERS, BuiltinProviderSpec,
+    CustomProviderIdError, INFERENCE_PROVIDER_PRESETS, InferenceApiFormat, OPENCODE_SESSION_HEADER,
+    ProviderAuthKind, ProviderEndpointSet, ProviderGroup, ProviderKeyPolicy, ProviderPresetSpec,
+    derive_custom_provider_id, derive_preset_provider_id, find_builtin_provider, find_preset,
+    generic_icon_for_api, is_opencode_provider, normalize_and_validate_base_url,
+    resolve_opencode_models_url, validate_provider_id,
 };
 pub use reasoning::{
     DEFAULT_COMPACTION_THRESHOLD_PERCENT, DEFAULT_REASONING_LEVEL,

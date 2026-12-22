@@ -8,6 +8,64 @@ use crate::error::CoreError;
 /// Placeholder API key used exclusively for `openai-*` providers with `noAuth: true`.
 pub const BOTSEAT_NO_AUTH_KEY: &str = "botseat-no-auth";
 
+/// Compliant product User-Agent sent on outbound model/provider HTTP requests.
+pub const BOTSEAT_CLIENT_USER_AGENT: &str = concat!("BotSeat/", env!("CARGO_PKG_VERSION"));
+
+/// Stable session header expected by OpenCode Console / OpenCode Go for routing & prompt cache reuse.
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// Returns `true` when `provider_id` or `base_url` targets OpenCode Console / Zen / Go.
+pub fn is_opencode_provider(provider_id: &str, base_url: &str) -> bool {
+    if provider_id == "opencode" || provider_id.starts_with("opencode-") {
+        return true;
+    }
+    let trimmed = base_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "opencode.ai" || host.ends_with(".opencode.ai")
+}
+
+/// Resolve the official OpenCode model catalog endpoint when `base_url` uses the
+/// Console Inference layout (`/inference/<protocol>/...` or `/inference/go/<protocol>/...`).
+pub fn resolve_opencode_models_url(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim_end_matches('/');
+    for suffix in [
+        "/inference/go/openai/v1",
+        "/inference/go/openai",
+        "/inference/go/anthropic/v1",
+        "/inference/go/anthropic",
+        "/inference/go/google/v1beta",
+        "/inference/go/google",
+        "/inference/go",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return Some(format!("{prefix}/inference/go/v1/models"));
+        }
+    }
+    for suffix in [
+        "/inference/openai/v1",
+        "/inference/openai",
+        "/inference/anthropic/v1",
+        "/inference/anthropic",
+        "/inference/google/v1beta",
+        "/inference/google",
+        "/inference",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return Some(format!("{prefix}/inference/v1/models"));
+        }
+    }
+    None
+}
+
 /// Supported LLM wire protocol formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum InferenceApiFormat {
@@ -266,16 +324,11 @@ pub const BUILTIN_CHAT_PROVIDERS: &[BuiltinProviderSpec] = &[
         id: "opencode",
         display_name: "OpenCode Zen",
         default_api: InferenceApiFormat::OpenaiCompletions,
-        base_url: "https://opencode.ai/zen/v1",
+        base_url: "https://opencode.ai/inference/openai/v1",
         icon: "opencode",
         auth_kind: ProviderAuthKind::ApiKey,
         powered_by: None,
-        recommended_models: &[
-            "big-pickle",
-            "mimo-v2.6-flash-free",
-            "mimo-v2.5-free",
-            "deepseek-v4.1-flash-free",
-        ],
+        recommended_models: &["glm-5.3", "kimi-k3", "claude-sonnet-5-5", "gpt-6.1-sol"],
     },
 ];
 
@@ -767,12 +820,12 @@ pub const INFERENCE_PROVIDER_PRESETS: &[ProviderPresetSpec] = &[
         icon: "opencode",
         catalog: Some("opencode-go"),
         endpoints: ProviderEndpointSet {
-            openai_completions: Some("https://opencode.ai/zen/go/v1"),
-            openai_responses: Some("https://opencode.ai/zen/go/v1"),
-            anthropic_messages: Some("https://opencode.ai/zen/go"),
+            openai_completions: Some("https://opencode.ai/inference/go/openai/v1"),
+            openai_responses: Some("https://opencode.ai/inference/go/openai/v1"),
+            anthropic_messages: Some("https://opencode.ai/inference/go/anthropic"),
         },
         key_policy: ProviderKeyPolicy::Required,
-        key_url: "https://opencode.ai/auth",
+        key_url: "https://opencode.ai/console",
     },
     // --- 3 Local ---
     ProviderPresetSpec {
@@ -1135,5 +1188,43 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn detects_opencode_providers_and_resolves_inference_models_urls() {
+        assert!(is_opencode_provider("opencode", "https://example.com"));
+        assert!(is_opencode_provider(
+            "opencode-go-api-anthropic",
+            "https://example.com"
+        ));
+        assert!(is_opencode_provider(
+            "custom-my-oc",
+            "https://opencode.ai/inference/openai/v1"
+        ));
+        assert!(!is_opencode_provider(
+            "openai",
+            "https://not-opencode.ai/v1"
+        ));
+
+        assert_eq!(
+            resolve_opencode_models_url("https://opencode.ai/inference/openai/v1").as_deref(),
+            Some("https://opencode.ai/inference/v1/models")
+        );
+        assert_eq!(
+            resolve_opencode_models_url("https://opencode.ai/inference/anthropic").as_deref(),
+            Some("https://opencode.ai/inference/v1/models")
+        );
+        assert_eq!(
+            resolve_opencode_models_url("https://opencode.ai/inference/go/openai/v1").as_deref(),
+            Some("https://opencode.ai/inference/go/v1/models")
+        );
+        assert_eq!(
+            resolve_opencode_models_url("https://opencode.ai/inference/go/anthropic").as_deref(),
+            Some("https://opencode.ai/inference/go/v1/models")
+        );
+        assert_eq!(
+            resolve_opencode_models_url("https://api.openai.com/v1"),
+            None
+        );
     }
 }
