@@ -35,9 +35,10 @@ pub use pool::{PgPoolFactory, validate_test_database_url};
 pub use queue::{JOBS_NOTIFY_CHANNEL, JobFailOutcome, JobQueueRepo};
 pub use repos::{
     AddMemoryInput, AuthoritativeRunContext, AutomationRepo, BotRepo, BoundBotPreservationInfo,
-    CalDavWriteBackPrecondition, ChannelRepo, ComputersRepo, CreateRoutineInput,
-    DelegationBatchResult, EnterpriseRepo, FinalizeSourceCleanupReport, FreezeBotReport,
-    HostMachineGrantsRepo, HubAuthoritativeBotRecord, IdentityRepo, InferenceProviderRepo,
+    CalDavWriteBackPrecondition, ChannelRepo, CleanupMachinesOutcome, ComputersRepo,
+    CreateRoutineInput, DelegationBatchResult, EnrollDedupOutcome, EnrollMachineInput,
+    EnterpriseRepo, FinalizeSourceCleanupReport, FreezeBotReport, HostMachineGrantsRepo,
+    HubAuthoritativeBotRecord, ISOLATED_FINGERPRINT_PREFIX, IdentityRepo, InferenceProviderRepo,
     InferenceSelectionSettings, LibraryListPage, LibraryQuery, LibraryRepo, LibraryScopeCounts,
     LibraryTagFacet, MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER, ModelSettingsRepo, ModelUsageRepo,
     OutcomeEventMeta, OutcomeInboxItem, OutcomeInboxPage, OutcomeInboxQuery, OutcomeListFilter,
@@ -51,5 +52,6 @@ pub use repos::{
     TranscriptionSettingsUpdate, UpdateBotParams, UpdateRoutineInput,
     WEB_PROVIDER_ADVISORY_LOCK_KEY1, WEB_PROVIDER_ADVISORY_LOCK_KEY2, WebProviderCheckRecord,
     WebProviderSecretMutation, WebRuntimeDispatchPlan, WorkItemRecoveryView, WorkThreadSummary,
-    WorkTranscriptItem, memory_revision_scope, normalize_skill_slug, release_bot_group_tasks_in_tx,
+    WorkTranscriptItem, has_real_hardware_fingerprint, memory_revision_scope, normalize_skill_slug,
+    release_bot_group_tasks_in_tx,
 };

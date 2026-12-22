@@ -31,7 +31,10 @@ pub use bot::BotRepo;
 pub use channel::ChannelRepo;
 pub use computers::{BoundBotPreservationInfo, ComputersRepo};
 pub use enterprise::EnterpriseRepo;
-pub use host_machine_grants::HostMachineGrantsRepo;
+pub use host_machine_grants::{
+    CleanupMachinesOutcome, EnrollDedupOutcome, EnrollMachineInput, HostMachineGrantsRepo,
+    ISOLATED_FINGERPRINT_PREFIX, has_real_hardware_fingerprint,
+};
 pub use identity::IdentityRepo;
 pub use inference_providers::InferenceProviderRepo;
 pub use library::{

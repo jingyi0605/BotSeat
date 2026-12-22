@@ -44,10 +44,14 @@ pub fn router() -> Router<AppState> {
             "/api/internal/computer-display",
             get(network_policy::get_internal_computer_display),
         )
-        // Browser network egress settings & WS channels (`FP-054`)
+        // Browser network egress settings & WS channels (`FP-054`, `FP-092`)
         .route(
             "/api/server-settings/browser-network",
             get(browser_network::get_browser_network).patch(browser_network::patch_browser_network),
+        )
+        .route(
+            "/api/server-settings/browser-network/retry",
+            post(browser_network::retry_browser_network),
         )
         .route(
             "/api/machines/channel/browser-network",

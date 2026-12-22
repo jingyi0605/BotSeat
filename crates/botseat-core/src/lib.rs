@@ -10,6 +10,7 @@ pub mod event_topics;
 pub mod execution_env;
 pub mod fsm;
 pub mod group;
+pub mod host_bridge;
 pub mod ids;
 pub mod image_generation;
 pub mod inference;

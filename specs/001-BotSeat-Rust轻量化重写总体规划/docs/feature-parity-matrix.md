@@ -203,13 +203,13 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-090` | 本机屏幕控制闭环（Rust 原生跨平台屏幕抓取、像素差分/稳定性检测、键鼠输入注入、高风险操作确认浮层、控屏边框提示浮层与隐私遮挡） | 演进能力 | `KEEP` | macOS/Windows 本机控屏权限校验、确认拦截与紧急中断实测 | `TODO` |
-| `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`（防重装重复记录）、设备类型区分（电脑/手机）、一键清理离线重复设备与 `HostMachineGrant` 权限授予/吊销 | 基础 + 演进 | `KEEP` | 同机重注册去重、授权范围校验与实时吊销黑盒测试 | `TODO` |
-| `FP-092` | 移动设备与宿主机浏览器网络出口注册及状态协同（配合新跨平台移动端与桌面端） | 演进能力 | `KEEP` | 设备注册与浏览器网络出口隧道端到端测试 | `TODO` |
-| `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | 基础桥接 | `DEFER` | 首期延后，作为二期/可选插件能力 | `TODO` |
-| `FP-094` | macOS 通讯录本地读取桥接（`contacts`） | 基础桥接 | `DEFER` | 随 `FP-093` 一并首期延后 | `TODO` |
-| `FP-095` | 宿主机 Chrome Cookie 本地提取桥接（`chrome-cookies`） | 基础桥接 | `KEEP` | 宿主机授权读取、加密传输与安全清理黑盒测试 | `TODO` |
-| `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`、`CopyToBox`、`CopyFromBox`、`host/jobs`、`256 MiB` 单文件上限与 `HostMachineGrant` 授权校验） | 基础桥接 | `KEEP` | 宿主机命令执行、256 MiB 上下传边界与授权吊销即时中止黑盒测试 | `TODO` |
+| `FP-090` | 本机屏幕控制闭环（共享纯 Rust 屏幕控制引擎、协议与服务端流已验收；桌面原生抓屏/注入/浮层待与 `Spec 012` `apps/desktop` 汇合挂接） | 演进能力 | `KEEP` | macOS/Windows 本机控屏权限校验、确认拦截与紧急中断实测（引擎/协议/服务端已自动化验收，原生桌面壳待与 `Spec 012` 汇合真机复测） | `IN_PROGRESS` |
+| `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`（防重装重复记录）、设备类型区分（电脑/手机）、一键清理离线重复设备与 `HostMachineGrant` 权限授予/吊销 | 基础 + 演进 | `KEEP` | 同机重注册去重、授权范围校验与实时吊销黑盒测试 | `DONE` |
+| `FP-092` | 移动设备与宿主机浏览器网络出口注册及状态协同（配合新跨平台移动端与桌面端） | 演进能力 | `KEEP` | 设备注册与浏览器网络出口隧道端到端测试 | `DONE` |
+| `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | 基础桥接 | `DEFER` | 首期延后，作为二期/可选插件能力 | `DEFER` |
+| `FP-094` | macOS 通讯录本地读取桥接（`contacts`） | 基础桥接 | `DEFER` | 随 `FP-093` 一并首期延后 | `DEFER` |
+| `FP-095` | 宿主机 Chrome Cookie 本地提取桥接（`chrome-cookies`） | 基础桥接 | `KEEP` | 宿主机授权读取、加密传输与安全清理黑盒测试 | `DONE` |
+| `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`、`CopyToBox`、`CopyFromBox`、`host/jobs`、`256 MiB` 单文件上限与 `HostMachineGrant` 授权校验） | 基础桥接 | `KEEP` | 宿主机命令执行、256 MiB 上下传边界与授权吊销即时中止黑盒测试 | `DONE` |
 
 ---
 

@@ -138,6 +138,15 @@ pub async fn auth_sign_out(
     if let Some(extracted) = extract_session_token(&headers)
         && let Some(session) = verify_and_slide_session(&state.pool, &extracted.raw).await?
     {
+        let bound_mids: Vec<uuid::Uuid> =
+            botseat_db::HostMachineGrantsRepo::new(state.pool.clone())
+                .list_machines_by_session(&session.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.machine_id)
+                .collect();
+
         revoke_session_cascade(
             &state.pool,
             &state.live_sessions,
@@ -146,6 +155,11 @@ pub async fn auth_sign_out(
             &session.user_id,
         )
         .await?;
+
+        state
+            .host_bridge
+            .cascade_revoke_machines(&bound_mids, "session_revoked")
+            .await;
     }
 
     let clear_cookie = build_clear_session_cookie(state.config.cookie_secure);

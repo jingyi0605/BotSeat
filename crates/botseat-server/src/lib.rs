@@ -10,6 +10,7 @@ pub mod enterprise;
 pub mod error;
 pub mod events;
 pub mod health;
+pub mod host_bridge;
 pub mod library;
 pub mod middleware;
 pub mod model_gateway;

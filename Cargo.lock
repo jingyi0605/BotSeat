@@ -465,6 +465,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "botseat-host-bridge"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "async-trait",
+ "base64 0.22.1",
+ "botseat-core",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "hmac",
+ "http",
+ "libc",
+ "pbkdf2",
+ "rand 0.9.5",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "botseat-messaging"
 version = "0.1.0"
 dependencies = [
@@ -524,6 +560,7 @@ dependencies = [
  "botseat-computer",
  "botseat-core",
  "botseat-db",
+ "botseat-host-bridge",
  "botseat-messaging",
  "botseat-plugins",
  "bytes",

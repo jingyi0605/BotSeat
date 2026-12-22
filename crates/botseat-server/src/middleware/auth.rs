@@ -119,6 +119,12 @@ fn is_public_route(path: &str) -> bool {
         // in `Sec-WebSocket-Protocol` (URL query carries zero tokens or passwords).
         return true;
     }
+    if path.starts_with("/api/machines/channel/") {
+        // Host machine outbound relay, browser-network WS, and screen-stream publisher WS
+        // authenticate strictly via device credentials (`Authorization: Bearer <machine_cred>`
+        // + `x-botseat-machine-id` + `x-botseat-connection-id`) inside their handlers.
+        return true;
+    }
     matches!(
         path,
         "/health"

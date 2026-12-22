@@ -18,6 +18,7 @@ use crate::config::ServerConfig;
 use crate::enterprise::EnterpriseState;
 use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
+use crate::host_bridge::HostBridgeState;
 use crate::model_gateway::{ModelGatewayState, WorkerLlmGateway};
 use crate::runtime_ports::{LlmGateway, SandboxDriver};
 use crate::screen_vnc::ScreenVncProxy;
@@ -49,6 +50,7 @@ pub struct AppState {
     pub spec005: Arc<Spec005State>,
     pub vnc_proxy: Arc<ScreenVncProxy>,
     pub acp_admission: Arc<AcpAdmissionService>,
+    pub host_bridge: Arc<HostBridgeState>,
     pub shutdown: CancellationToken,
 }
 
@@ -101,6 +103,7 @@ impl AppState {
             spec005: Arc::new(Spec005State::new()),
             vnc_proxy,
             acp_admission: Arc::new(AcpAdmissionService::new()),
+            host_bridge: Arc::new(HostBridgeState::new()),
             shutdown,
         }
     }

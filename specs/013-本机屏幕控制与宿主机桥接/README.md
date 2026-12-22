@@ -1,6 +1,6 @@
 # Spec 013：本机屏幕控制与宿主机桥接
 
-状态：Ready for Review
+状态：In Review
 
 ## 概述
 

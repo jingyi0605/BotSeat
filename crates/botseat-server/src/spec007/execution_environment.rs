@@ -693,7 +693,17 @@ pub async fn internal_freeze_employee(
             frozen_ids.push(c.id);
         }
     }
-    Ok(Json(json!({ "frozenComputerIds": frozen_ids })))
+    // Cascade-revoke all host machines & grants owned by the frozen/offboarding employee (`FP-091`)
+    let hm_repo = HostMachineGrantsRepo::new(state.pool.clone());
+    let revoked_mids = hm_repo.revoke_all_for_owner(&req.owner_user_id).await?;
+    state
+        .host_bridge
+        .cascade_revoke_machines(&revoked_mids, "employee_frozen")
+        .await;
+    Ok(Json(json!({
+        "frozenComputerIds": frozen_ids,
+        "revokedHostMachineIds": revoked_mids,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,6 +765,22 @@ pub async fn internal_patch_host_machine_policy(
             &json!({ "enterpriseHostMachinesAllowed": req.enabled }),
         )
         .await?;
+    if !req.enabled {
+        // Policy turned off: revoke all grants globally & cascade-disconnect all active channels!
+        let hm_repo = HostMachineGrantsRepo::new(state.pool.clone());
+        let affected = hm_repo.revoke_all_grants_globally().await?;
+        state
+            .host_bridge
+            .cascade_revoke_machines(&affected, "policy_disabled")
+            .await;
+        crate::host_bridge::grants::HostMachineGrantService::record_audit_event(
+            &state.pool,
+            "env.host_machine_policy_disabled",
+            None,
+            json!({ "revokedMachines": affected.len() }),
+        )
+        .await;
+    }
     Ok(Json(json!({
         "enterpriseHostMachinesAllowed": req.enabled,
         "version": updated.version,
@@ -800,13 +826,29 @@ pub struct CreateHostGrantRequest {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListHostGrantsQuery {
+    #[serde(default)]
+    pub machine_id: Option<Uuid>,
+    #[serde(default)]
+    pub include_revoked: bool,
+}
+
 /// `GET /api/host-machine-grants`
 pub async fn list_host_machine_grants(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
+    Query(q): Query<ListHostGrantsQuery>,
 ) -> ApiResult<Json<Value>> {
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
-    let grants = repo.list_grants_for_owner(&auth.user_id).await?;
+    let machine_pk = match q.machine_id {
+        Some(mid) => repo.get_host_machine_by_any_id(mid).await?.map(|m| m.id),
+        None => None,
+    };
+    let grants = repo
+        .list_grants_filtered(&auth.user_id, machine_pk, q.include_revoked)
+        .await?;
     Ok(Json(json!({ "grants": grants })))
 }
 
@@ -816,32 +858,78 @@ pub async fn create_host_machine_grant(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<CreateHostGrantRequest>,
 ) -> ApiResult<Json<HostMachineGrant>> {
+    if state.config.is_enterprise()
+        && !crate::host_bridge::grants::HostMachineGrantService::is_enterprise_host_machine_allowed(
+            &state.pool,
+            true,
+        )
+        .await?
+    {
+        return Err(ApiError::forbidden(
+            "env_host_machine_unauthorized",
+            "Enterprise host-machine policy is disabled",
+        ));
+    }
     if !matches!(req.scope_type.as_str(), "task" | "bot") || req.scope_id.trim().is_empty() {
         return Err(ApiError::bad_request(
             "invalid_grant_scope",
             "scopeType must be 'task' or 'bot' with a non-empty scopeId",
         ));
     }
+    if req.allowed_capabilities.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_grant_capabilities",
+            "allowedCapabilities must not be empty",
+        ));
+    }
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
     let machine = repo
-        .get_host_machine(req.machine_id)
+        .get_host_machine_by_any_id(req.machine_id)
         .await?
         .ok_or_else(|| ApiError::not_found("host_machine_not_found", "Host machine not found"))?;
     if machine.owner_user_id != auth.user_id {
         return Err(ApiError::forbidden(
-            "forbidden",
+            "env_host_machine_unauthorized",
             "Not owner of this host machine",
+        ));
+    }
+    if req.scope_type == "bot"
+        && let Ok(bot_uuid) = Uuid::parse_str(req.scope_id.trim())
+        && let Some(bot_owner) =
+            sqlx::query_scalar::<_, String>("SELECT owner_user_id FROM bots WHERE id = $1")
+                .bind(bot_uuid)
+                .fetch_optional(&state.pool)
+                .await?
+        && bot_owner != machine.owner_user_id
+    {
+        return Err(ApiError::forbidden(
+            "env_host_machine_unauthorized",
+            "Target bot does not belong to the owner of this host machine",
+        ));
+    }
+
+    let mut caps = Vec::new();
+    for c in req.allowed_capabilities {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() && !caps.iter().any(|existing| existing == trimmed) {
+            caps.push(trimmed.to_owned());
+        }
+    }
+    if caps.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_grant_capabilities",
+            "allowedCapabilities must contain at least one non-empty capability",
         ));
     }
 
     let now = Utc::now();
     let grant = HostMachineGrant {
         id: new_uuid_v7(),
-        machine_id: req.machine_id,
+        machine_id: machine.id,
         owner_user_id: auth.user_id,
         scope_type: req.scope_type,
         scope_id: req.scope_id,
-        allowed_capabilities: req.allowed_capabilities,
+        allowed_capabilities: caps,
         allow_browser_egress: req.allow_browser_egress,
         allow_host_shell: req.allow_host_shell,
         allow_file_transfer: req.allow_file_transfer,
@@ -851,6 +939,20 @@ pub async fn create_host_machine_grant(
         updated_at: now,
     };
     repo.insert_grant(&grant).await?;
+
+    let audit_payload =
+        crate::host_bridge::grants::HostMachineGrantService::sanitized_grant_audit_payload(
+            &grant,
+            machine.machine_id,
+        );
+    crate::host_bridge::grants::HostMachineGrantService::record_audit_event(
+        &state.pool,
+        "env.host_machine_grant_created",
+        Some(grant.id.to_string()),
+        audit_payload,
+    )
+    .await;
+
     Ok(Json(grant))
 }
 
@@ -861,8 +963,39 @@ pub async fn revoke_host_machine_grant(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
-    let revoked = repo.revoke_grant(id, &auth.user_id).await?;
-    Ok(Json(json!({ "revoked": revoked, "grantId": id })))
+    let revoked_opt = repo.revoke_grant_returning(id, &auth.user_id).await?;
+    let Some((grant, external_machine_id)) = revoked_opt else {
+        return Err(ApiError::not_found(
+            "host_machine_grant_not_found",
+            "Host machine grant not found",
+        ));
+    };
+
+    // Second-level cascade revocation across relay, browser egress, screen stream, and FP-098 jobs/transfers!
+    state
+        .host_bridge
+        .cascade_revoke_machine(external_machine_id, "grant_revoked")
+        .await;
+
+    let audit_payload =
+        crate::host_bridge::grants::HostMachineGrantService::sanitized_grant_audit_payload(
+            &grant,
+            external_machine_id,
+        );
+    crate::host_bridge::grants::HostMachineGrantService::record_audit_event(
+        &state.pool,
+        "env.host_machine_grant_revoked",
+        Some(grant.id.to_string()),
+        audit_payload,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "revoked": true,
+        "grantId": grant.id,
+        "machineId": external_machine_id,
+        "revokedAt": grant.revoked_at,
+    })))
 }
 
 fn resolve_computer_token(state: &AppState, comp: &Computer) -> Option<String> {

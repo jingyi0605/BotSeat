@@ -91,7 +91,8 @@ pub fn build_api_router(state: AppState) -> Router {
         )
         .route(
             "/api/internal/machines/observe",
-            post(version::post_internal_machines_observe),
+            get(crate::host_bridge::routes::get_internal_machines_observe)
+                .post(version::post_internal_machines_observe),
         )
         .route(
             "/api/internal/machines/preferred",
@@ -246,6 +247,7 @@ pub fn build_api_router(state: AppState) -> Router {
     let router = outcome::mount_outcome_routes(router);
     let mut router = library::mount_library_routes(router)
         .merge(crate::spec007::router())
+        .merge(crate::host_bridge::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
