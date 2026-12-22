@@ -9,10 +9,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use botseat_core::inference::{
     BOTSEAT_NO_AUTH_KEY, BUILTIN_CHAT_PROVIDERS, INFERENCE_PROVIDER_PRESETS, InferenceApiFormat,
-    ModelErrorCategory, ProviderAuthKind, ReasoningLevel, derive_custom_provider_id,
-    derive_preset_provider_id, find_builtin_provider, find_preset, generic_icon_for_api,
-    normalize_and_validate_base_url, validate_compaction_threshold_percent,
-    validate_context_window_limit, validate_reasoning_level,
+    ModelErrorCategory, OPENCODE_SESSION_HEADER, ProviderAuthKind, ReasoningLevel,
+    derive_custom_provider_id, derive_preset_provider_id, find_builtin_provider, find_preset,
+    generic_icon_for_api, is_opencode_provider, normalize_and_validate_base_url,
+    validate_compaction_threshold_percent, validate_context_window_limit, validate_reasoning_level,
 };
 use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_core::models::InferenceProvider;
@@ -507,6 +507,14 @@ pub async fn test_inference_settings(
             }
         };
 
+        let mut extra_headers = BTreeMap::new();
+        if is_opencode_provider(&provider_id, &provider.base_url) {
+            extra_headers.insert(
+                OPENCODE_SESSION_HEADER.to_owned(),
+                format!("botseat-probe-{provider_id}"),
+            );
+        }
+
         let res = gw
             .stream_turn(InferenceRequest {
                 invocation_id: format!("probe-{}", botseat_core::new_uuid_v7()),
@@ -529,7 +537,7 @@ pub async fn test_inference_settings(
                 }],
                 tools: Vec::new(),
                 auth,
-                extra_headers: BTreeMap::new(),
+                extra_headers,
                 fallback_record: None,
             })
             .await;
@@ -772,7 +780,16 @@ async fn prepare_session_provider(
 ) -> ApiResult<InferenceProvider> {
     let repo = InferenceProviderRepo::new(state.pool.clone());
     let mut record = match repo.get(provider_id).await? {
-        Some(record) => record,
+        Some(mut record) => {
+            if !record.is_custom
+                && record.id == "opencode"
+                && record.base_url.trim_end_matches('/') == "https://opencode.ai/zen/v1"
+                && let Some(builtin) = find_builtin_provider(provider_id)
+            {
+                record.base_url = builtin.base_url.to_owned();
+            }
+            record
+        }
         None => {
             let builtin = find_builtin_provider(provider_id)
                 .ok_or_else(|| ApiError::not_found("provider_not_found", "Provider not found"))?;

@@ -16,7 +16,8 @@ use botseat_core::enums::{AccountingStatus, JobQueueName, SpaceType};
 use botseat_core::execution_env::SendToUserSpeechChunker;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::inference::{
-    BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory, ReasoningLevel,
+    BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory, OPENCODE_SESSION_HEADER,
+    ReasoningLevel, is_opencode_provider,
 };
 use botseat_core::models::{EnqueueJob, InferenceProvider};
 use botseat_db::{InferenceProviderRepo, JobQueueRepo, ModelSettingsRepo};
@@ -707,6 +708,20 @@ impl RoutedModelTurnProvider {
                 }
             };
 
+            let mut extra_headers = BTreeMap::new();
+            if is_opencode_provider(&provider.id, &provider.base_url) {
+                let session_id = if let Some(sub_id) = self.ctx.subagent_id {
+                    format!("botseat-sub-{sub_id}")
+                } else if let Some(bot_id) = self.ctx.bot_id {
+                    format!("botseat-bot-{bot_id}")
+                } else if let Some(run_id) = self.ctx.run_id {
+                    format!("botseat-run-{run_id}")
+                } else {
+                    format!("botseat-user-{}", self.ctx.owner_user_id)
+                };
+                extra_headers.insert(OPENCODE_SESSION_HEADER.to_owned(), session_id);
+            }
+
             let req = InferenceRequest {
                 invocation_id: invocation_id.to_owned(),
                 provider_id: provider.id.clone(),
@@ -718,7 +733,7 @@ impl RoutedModelTurnProvider {
                 messages: messages.clone(),
                 tools: tools.clone(),
                 auth,
-                extra_headers: BTreeMap::new(),
+                extra_headers,
                 fallback_record: None,
             };
 

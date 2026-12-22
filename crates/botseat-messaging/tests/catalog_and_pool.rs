@@ -599,3 +599,162 @@ async fn cancellation_waits_for_an_in_progress_credential_commit() {
     drop(guard);
     assert_eq!(cancel.await.unwrap().status, AuthSessionStatus::Connected);
 }
+
+#[tokio::test]
+async fn opencode_inference_discovery_and_stream_send_official_headers_and_paths() {
+    use botseat_core::inference::{BOTSEAT_CLIENT_USER_AGENT, OPENCODE_SESSION_HEADER};
+    use botseat_messaging::{
+        ChatMessage, InferenceRequest, InferenceStreamEvent, ModelStreamGateway, PureRustGateway,
+    };
+    use futures_util::StreamExt;
+    use std::collections::BTreeMap;
+
+    let app = Router::new()
+        .route(
+            "/inference/v1/models",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("user-agent").and_then(|v| v.to_str().ok()),
+                    Some(BOTSEAT_CLIENT_USER_AGENT)
+                );
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer oc_sk_test")
+                );
+                Json(json!({ "data": [{ "id": "glm-5.3" }] }))
+            }),
+        )
+        .route(
+            "/inference/go/v1/models",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("user-agent").and_then(|v| v.to_str().ok()),
+                    Some(BOTSEAT_CLIENT_USER_AGENT)
+                );
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer oc_sk_go")
+                );
+                assert_eq!(
+                    headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                    Some("oc_sk_go")
+                );
+                Json(json!({ "data": [{ "id": "kimi-k3" }] }))
+            }),
+        )
+        .route(
+            "/inference/go/anthropic/v1/messages",
+            post(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("user-agent").and_then(|v| v.to_str().ok()),
+                    Some(BOTSEAT_CLIENT_USER_AGENT)
+                );
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer oc_sk_go")
+                );
+                assert_eq!(
+                    headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                    Some("oc_sk_go")
+                );
+                assert_eq!(
+                    headers
+                        .get(OPENCODE_SESSION_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("botseat-bot-stable-1")
+                );
+                let sse = concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                );
+                ([("content-type", "text/event-stream")], sse)
+            }),
+        );
+
+    let base = start_mock(app).await;
+    let client = reqwest::Client::new();
+
+    // 1. OpenCode Console Inference OpenAI base URL resolves catalog to `/inference/v1/models`
+    let zen_models = discover_provider_models(
+        &client,
+        "opencode",
+        InferenceApiFormat::OpenaiCompletions,
+        &format!("{base}/inference/openai/v1"),
+        &ProviderAuthMaterial {
+            api_key: Some("oc_sk_test".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(zen_models.len(), 1);
+    assert_eq!(zen_models[0].id, "glm-5.3");
+
+    // 2. OpenCode Go Anthropic base URL resolves catalog to `/inference/go/v1/models` with Bearer + x-api-key
+    let go_models = discover_provider_models(
+        &client,
+        "opencode-go-api-anthropic",
+        InferenceApiFormat::AnthropicMessages,
+        &format!("{base}/inference/go/anthropic"),
+        &ProviderAuthMaterial {
+            api_key: Some("oc_sk_go".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(go_models.len(), 1);
+    assert_eq!(go_models[0].id, "kimi-k3");
+
+    // 3. PureRustGateway sends BotSeat User-Agent, stable x-opencode-session, and Bearer auth on Anthropic Messages
+    let gw = PureRustGateway::new();
+    let mut extra_headers = BTreeMap::new();
+    extra_headers.insert(
+        OPENCODE_SESSION_HEADER.to_owned(),
+        "botseat-bot-stable-1".to_owned(),
+    );
+    let mut stream = gw
+        .stream_turn(InferenceRequest {
+            invocation_id: "inv-opencode-1".to_owned(),
+            provider_id: "opencode-go-api-anthropic".to_owned(),
+            api_format: InferenceApiFormat::AnthropicMessages,
+            base_url: format!("{base}/inference/go/anthropic"),
+            model_id: "kimi-k3".to_owned(),
+            reasoning: None,
+            max_tokens: Some(32),
+            messages: vec![ChatMessage {
+                role: "user".to_owned(),
+                content: "Reply OK".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            }],
+            tools: Vec::new(),
+            auth: ProviderAuthMaterial {
+                api_key: Some("oc_sk_go".to_owned()),
+                ..Default::default()
+            },
+            extra_headers,
+            fallback_record: None,
+        })
+        .await
+        .unwrap();
+
+    let mut text = String::new();
+    while let Some(ev) = stream.next().await {
+        if let Ok(InferenceStreamEvent::TextDelta { delta }) = ev {
+            text.push_str(&delta);
+        }
+    }
+    assert_eq!(text, "OK");
+}

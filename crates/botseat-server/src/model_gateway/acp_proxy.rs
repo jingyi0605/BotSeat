@@ -20,7 +20,10 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use botseat_core::enums::{AccountingStatus, JobQueueName, SpaceType};
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::inference::{BOTSEAT_NO_AUTH_KEY, classify_model_error};
+use botseat_core::inference::{
+    BOTSEAT_CLIENT_USER_AGENT, BOTSEAT_NO_AUTH_KEY, OPENCODE_SESSION_HEADER, classify_model_error,
+    is_opencode_provider,
+};
 use botseat_core::model_governance::{UsageClassificationInput, classify_usage_task_type};
 use botseat_core::models::{EnqueueJob, ModelUsageRecord};
 use botseat_db::{InferenceProviderRepo, JobQueueRepo, ModelSettingsRepo, ModelUsageRepo};
@@ -177,11 +180,21 @@ impl LlmGateway for WorkerLlmGateway {
                     Ok(a) => a,
                     Err(_) => continue,
                 };
+                let fallback_session_id = if let Some(bot_id) = header_bot_id {
+                    format!("botseat-bot-{bot_id}")
+                } else if let Some(run_id) = header_run_id {
+                    format!("botseat-run-{run_id}")
+                } else {
+                    format!("botseat-{inv_id}")
+                };
                 let fwd_headers = build_personal_acp_headers(
                     &headers,
+                    &prov.id,
+                    &prov.base_url,
                     &prov.api_format,
                     reqwest_method.as_str(),
                     &url,
+                    &fallback_session_id,
                     &auth,
                 )?;
 
@@ -394,11 +407,15 @@ impl LlmGateway for WorkerLlmGateway {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_personal_acp_headers(
     incoming: &HeaderMap,
+    provider_id: &str,
+    base_url: &str,
     api_format: &str,
     method: &str,
     target_url: &str,
+    fallback_session_id: &str,
     auth: &ProviderAuthMaterial,
 ) -> ApiResult<reqwest::header::HeaderMap> {
     let mut h = reqwest::header::HeaderMap::new();
@@ -406,6 +423,34 @@ fn build_personal_acp_headers(
         && let Ok(val) = reqwest::header::HeaderValue::from_bytes(ct.as_bytes())
     {
         h.insert(reqwest::header::CONTENT_TYPE, val);
+    }
+
+    if let Some(ua) = incoming
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(ua)
+    {
+        h.insert(reqwest::header::USER_AGENT, val);
+    } else if let Ok(val) = reqwest::header::HeaderValue::from_str(BOTSEAT_CLIENT_USER_AGENT) {
+        h.insert(reqwest::header::USER_AGENT, val);
+    }
+
+    let is_opencode = is_opencode_provider(provider_id, base_url);
+    if is_opencode {
+        let session_val = incoming
+            .get(OPENCODE_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_session_id);
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(session_val) {
+            h.insert(
+                reqwest::header::HeaderName::from_static(OPENCODE_SESSION_HEADER),
+                val,
+            );
+        }
     }
 
     if api_format == "anthropic-messages" {
@@ -421,10 +466,15 @@ fn build_personal_acp_headers(
                 reqwest::header::HeaderName::from_static("anthropic-beta"),
                 reqwest::header::HeaderValue::from_static("oauth-2025-04-20"),
             );
-        } else if let Some(key) = auth.api_key.as_deref()
-            && let Ok(v) = reqwest::header::HeaderValue::from_str(key)
-        {
-            h.insert(reqwest::header::HeaderName::from_static("x-api-key"), v);
+        } else if let Some(key) = auth.api_key.as_deref() {
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(key) {
+                h.insert(reqwest::header::HeaderName::from_static("x-api-key"), v);
+            }
+            if is_opencode
+                && let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+            {
+                h.insert(reqwest::header::AUTHORIZATION, v);
+            }
         }
     } else if api_format == "google-interactions" {
         if let Some(tok) = auth.oauth_access_token.as_deref() {
@@ -654,5 +704,91 @@ impl IncrementalUsageSniffer {
             cache_write_tokens: self.cache_write_tokens,
             reasoning_tokens: self.reasoning_tokens,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_acp_headers_preserve_and_populate_opencode_headers() {
+        let auth = ProviderAuthMaterial {
+            api_key: Some("oc_sk_proxy".to_owned()),
+            ..Default::default()
+        };
+
+        // 1. Preserves incoming User-Agent and x-opencode-session and adds Bearer on Anthropic Messages
+        let mut incoming = HeaderMap::new();
+        incoming.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        incoming.insert(
+            axum::http::header::USER_AGENT,
+            HeaderValue::from_static("MyHarness/2.0"),
+        );
+        incoming.insert(
+            HeaderName::from_static(OPENCODE_SESSION_HEADER),
+            HeaderValue::from_static("ses_existing_123"),
+        );
+
+        let out = build_personal_acp_headers(
+            &incoming,
+            "opencode-go-api-anthropic",
+            "https://opencode.ai/inference/go/anthropic",
+            "anthropic-messages",
+            "POST",
+            "https://opencode.ai/inference/go/anthropic/v1/messages",
+            "botseat-bot-fallback",
+            &auth,
+        )
+        .unwrap();
+
+        assert_eq!(
+            out.get(reqwest::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("MyHarness/2.0")
+        );
+        assert_eq!(
+            out.get(OPENCODE_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("ses_existing_123")
+        );
+        assert_eq!(
+            out.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("oc_sk_proxy")
+        );
+        assert_eq!(
+            out.get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer oc_sk_proxy")
+        );
+
+        // 2. Falls back to BotSeat UA and stable fallback session when incoming headers omit them
+        let empty_in = HeaderMap::new();
+        let fallback = build_personal_acp_headers(
+            &empty_in,
+            "opencode",
+            "https://opencode.ai/inference/openai/v1",
+            "openai-completions",
+            "POST",
+            "https://opencode.ai/inference/openai/v1/chat/completions",
+            "botseat-bot-42",
+            &auth,
+        )
+        .unwrap();
+        assert_eq!(
+            fallback
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(BOTSEAT_CLIENT_USER_AGENT)
+        );
+        assert_eq!(
+            fallback
+                .get(OPENCODE_SESSION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("botseat-bot-42")
+        );
     }
 }

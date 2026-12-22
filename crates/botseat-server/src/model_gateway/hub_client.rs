@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use botseat_core::inference::BOTSEAT_CLIENT_USER_AGENT;
 use botseat_core::model_governance::{
     PersonalEnterpriseTokenUsageView, WorkspaceModelGuard, WorkspaceModelPolicyView,
     sanitize_personal_enterprise_token_usage_view,
@@ -41,6 +42,7 @@ impl Default for HubModelClient {
 impl HubModelClient {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .user_agent(BOTSEAT_CLIENT_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(65))
             .build()

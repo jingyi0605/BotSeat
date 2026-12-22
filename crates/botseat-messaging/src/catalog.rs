@@ -12,11 +12,12 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use botseat_core::inference::{
-    BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory, ReasoningLevel,
-    classify_model_error, find_preset, sanitize_error_message,
+    BOTSEAT_CLIENT_USER_AGENT, BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, ModelErrorCategory,
+    ReasoningLevel, classify_model_error, find_preset, is_opencode_provider,
+    resolve_opencode_models_url, sanitize_error_message,
 };
 use futures_util::StreamExt;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde_json::Value;
 
 use crate::gateway::{DiscoveredModel, GatewayError, ProviderAuthMaterial};
@@ -105,7 +106,9 @@ pub async fn discover_provider_models(
     }
 
     let base = base_url.trim_end_matches('/');
+    let is_opencode = is_opencode_provider(provider_id, base);
     let mut headers = HeaderMap::new();
+    insert_hdr(&mut headers, USER_AGENT.as_str(), BOTSEAT_CLIENT_USER_AGENT);
     match api_format {
         InferenceApiFormat::AnthropicMessages => {
             insert_hdr(&mut headers, "anthropic-version", "2023-06-01");
@@ -118,11 +121,25 @@ pub async fn discover_provider_models(
                 insert_hdr(&mut headers, "anthropic-beta", "oauth-2025-04-20");
             } else if let Some(key) = auth.api_key.as_deref() {
                 insert_hdr(&mut headers, "x-api-key", key);
+                if is_opencode {
+                    insert_hdr(
+                        &mut headers,
+                        AUTHORIZATION.as_str(),
+                        &format!("Bearer {key}"),
+                    );
+                }
             }
         }
         InferenceApiFormat::GoogleGenerativeAi => {
             if let Some(key) = auth.api_key.as_deref() {
                 insert_hdr(&mut headers, "x-goog-api-key", key);
+                if is_opencode {
+                    insert_hdr(
+                        &mut headers,
+                        AUTHORIZATION.as_str(),
+                        &format!("Bearer {key}"),
+                    );
+                }
             }
         }
         _ => {
@@ -309,6 +326,14 @@ fn build_models_page_url(
         return match cursor {
             Some(c) => format!("{base}/models/user?after={c}"),
             None => format!("{base}/models/user"),
+        };
+    }
+    if is_opencode_provider(provider_id, base)
+        && let Some(endpoint) = resolve_opencode_models_url(base)
+    {
+        return match cursor {
+            Some(c) => format!("{endpoint}?after={c}"),
+            None => endpoint,
         };
     }
     if api_format == InferenceApiFormat::AnthropicMessages {

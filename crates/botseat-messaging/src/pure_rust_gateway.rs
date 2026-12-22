@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use botseat_core::inference::{
-    BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, InferenceFallbackRecord, ModelErrorCategory,
-    ReasoningLevel, classify_model_error, sanitize_error_message,
+    BOTSEAT_CLIENT_USER_AGENT, BOTSEAT_NO_AUTH_KEY, InferenceApiFormat, InferenceFallbackRecord,
+    ModelErrorCategory, OPENCODE_SESSION_HEADER, ReasoningLevel, classify_model_error,
+    is_opencode_provider, sanitize_error_message,
 };
 use futures_util::StreamExt;
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -48,6 +49,7 @@ impl Default for PureRustGateway {
 impl PureRustGateway {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .user_agent(BOTSEAT_CLIENT_USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .build()
@@ -303,6 +305,17 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
     for (k, v) in &req.extra_headers {
         insert_header(&mut headers, k, v);
     }
+    if !headers.contains_key(USER_AGENT) {
+        insert_header(&mut headers, USER_AGENT.as_str(), BOTSEAT_CLIENT_USER_AGENT);
+    }
+    let is_opencode = is_opencode_provider(&req.provider_id, base);
+    if is_opencode && !headers.contains_key(OPENCODE_SESSION_HEADER) {
+        insert_header(
+            &mut headers,
+            OPENCODE_SESSION_HEADER,
+            &format!("botseat-{}", req.invocation_id),
+        );
+    }
 
     match req.api_format {
         InferenceApiFormat::OpenaiCompletions => {
@@ -442,6 +455,13 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                 insert_header(&mut headers, "anthropic-beta", "oauth-2025-04-20");
             } else if let Some(key) = req.auth.api_key.as_deref() {
                 insert_header(&mut headers, "x-api-key", key);
+                if is_opencode {
+                    insert_header(
+                        &mut headers,
+                        AUTHORIZATION.as_str(),
+                        &format!("Bearer {key}"),
+                    );
+                }
             }
 
             let system_text: String = req
@@ -565,6 +585,13 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
         InferenceApiFormat::GoogleGenerativeAi | InferenceApiFormat::GoogleInteractions => {
             if let Some(key) = req.auth.api_key.as_deref() {
                 insert_header(&mut headers, "x-goog-api-key", key);
+                if is_opencode {
+                    insert_header(
+                        &mut headers,
+                        AUTHORIZATION.as_str(),
+                        &format!("Bearer {key}"),
+                    );
+                }
             }
             let body = encode_google_body(req);
             let encoded_model = percent_encoding::utf8_percent_encode(
