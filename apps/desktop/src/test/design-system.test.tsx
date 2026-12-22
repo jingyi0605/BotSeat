@@ -1,0 +1,117 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { DesignShowcase } from "../app/DesignShowcase";
+import { SHOWCASE_MESSAGES } from "../i18n/showcase";
+import { applyThemeToDocument, installWindowActivityObserver, type AccentColor } from "../lib/theme";
+import componentsCss from "../styles/components.css?raw";
+import glassCss from "../styles/glass.css?raw";
+import tokensCss from "../styles/tokens.css?raw";
+
+const UI_PRIMITIVE_SOURCES = import.meta.glob<string>("../components/ui/*.tsx", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+describe("BotSeat Design System (Phase 0.2)", () => {
+  it("enforces zero hardcoded hex color literals in reusable UI primitives", () => {
+    const entries = Object.entries(UI_PRIMITIVE_SOURCES);
+    expect(entries.length).toBeGreaterThanOrEqual(6);
+    for (const [file, content] of entries) {
+      expect(content, `${file} must consume semantic CSS tokens`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    }
+  });
+  it("keeps zh-CN and en-US showcase dictionaries 100% key-symmetric", () => {
+    const zhKeys = Object.keys(SHOWCASE_MESSAGES["zh-CN"]).sort();
+    const enKeys = Object.keys(SHOWCASE_MESSAGES["en-US"]).sort();
+    expect(zhKeys).toEqual(enKeys);
+  });
+
+  it("applies all 8 theme combinations (2 appearances x 4 accents) and solid fallback to documentElement", () => {
+    const accents: AccentColor[] = ["black", "blue", "purple", "green"];
+    for (const appearance of ["light", "dark"] as const) {
+      for (const accent of accents) {
+        const resolved = applyThemeToDocument({
+          appearance,
+          accent,
+          glassDisabled: false,
+          glassBackend: "liquid-glass",
+          locale: "zh-CN",
+        });
+        expect(resolved).toBe(appearance);
+        expect(document.documentElement.dataset.theme).toBe(appearance);
+        expect(document.documentElement.dataset.accent).toBe(accent);
+        expect(document.documentElement.dataset.glassDisabled).toBe("false");
+        expect(document.documentElement.dataset.glassBackend).toBe("liquid-glass");
+      }
+    }
+
+    applyThemeToDocument({
+      appearance: "dark",
+      accent: "blue",
+      glassDisabled: true,
+      glassBackend: "liquid-glass",
+      locale: "en-US",
+    });
+    expect(document.documentElement.dataset.glassDisabled).toBe("true");
+    expect(document.documentElement.dataset.glassBackend).toBe("css-fallback");
+    expect(document.documentElement.lang).toBe("en-US");
+  });
+
+  it("renders interactive DesignShowcase across theme, accent, glass fallback, locale, approval card and ops tabs", () => {
+    render(<DesignShowcase />);
+
+    // Default Ceramic Light + Black + zh-CN
+    expect(screen.getByText("BotSeat 设计系统与组件画廊")).toBeInTheDocument();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement.dataset.accent).toBe("black");
+
+    // Switch to Obsidian Dark + Purple + Solid Fallback + English
+    fireEvent.click(screen.getByRole("radio", { name: "Obsidian 深色" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    fireEvent.click(screen.getByRole("radio", { name: "鸢尾紫" }));
+    expect(document.documentElement.dataset.accent).toBe("purple");
+
+    fireEvent.click(screen.getByRole("radio", { name: "实色降级" }));
+    expect(document.documentElement.dataset.glassDisabled).toBe("true");
+
+    fireEvent.click(screen.getByRole("radio", { name: "EN" }));
+    expect(screen.getByText("BotSeat Design System & Component Showcase")).toBeInTheDocument();
+
+    // Interactive Risk Approval Card
+    fireEvent.click(screen.getByRole("button", { name: "Allow Once" }));
+    expect(screen.getByText("Approved once — sending external message")).toBeInTheDocument();
+
+    // Switch to Tokens tab & Components/Ops tab
+    fireEvent.click(screen.getByRole("radio", { name: "Tokens & Typography" }));
+    expect(screen.getByText("Surface, Chat & Status Tokens")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Components & Ops" }));
+    expect(screen.getByText("Unknown")).toBeInTheDocument();
+    expect(screen.getByText("Multi-Sandbox Deployment Modes (Spec 003 / 007)")).toBeInTheDocument();
+  });
+
+  it("enforces Windows & cross-platform GPU performance guards", () => {
+    // No permanent will-change on static controls
+    expect(componentsCss).not.toMatch(/will-change\s*:/);
+
+    // Full-screen modal backdrop must not trigger 100%-viewport backdrop-filter blur
+    const overlayBlock = componentsCss.match(/\.bs-dialog-overlay\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(overlayBlock).not.toMatch(/backdrop-filter/);
+
+    // Windows platform tightens in-page blur radii and disables duplicate Mica window blur
+    expect(tokensCss).toContain('[data-platform="windows"]');
+    expect(glassCss).toContain('[data-platform="windows"][data-glass-backend="mica"]');
+    expect(glassCss).toContain('[data-window-inactive="true"] .bs-status-pulse::after');
+  });
+
+  it("pauses idle animations by toggling data-window-inactive on blur/focus", () => {
+    const cleanup = installWindowActivityObserver();
+    fireEvent.blur(window);
+    expect(document.documentElement.dataset.windowInactive).toBe("true");
+    fireEvent.focus(window);
+    expect(document.documentElement.dataset.windowInactive).toBe("false");
+    cleanup();
+  });
+});

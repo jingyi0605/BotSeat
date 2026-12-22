@@ -1,0 +1,242 @@
+/* ============================================================================
+ * BotSeat Liquid Glass Surface & Spatial Chrome Utilities
+ * Aligned with Spec 012 §2.1 & docs/design-system-and-tokens.md
+ *
+ * Declared inside the `components` cascade layer so Tailwind utilities
+ * (`utilities` layer) can always refine a surface from the call site.
+ * ============================================================================ */
+
+@layer components {
+  /* --------------------------------------------------------------------------
+   * Window frame: one continuous liquid glass sheet with Fresnel rim light
+   * ------------------------------------------------------------------------ */
+  .bs-window {
+    position: relative;
+    isolation: isolate;
+    border-radius: var(--radius-xl);
+    background: var(--bg-glass-sidebar);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    box-shadow: var(--shadow-window);
+  }
+
+  /* Specular top sheen + left rim light */
+  .bs-window::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background:
+      linear-gradient(180deg, var(--fresnel-top) 0%, transparent 160px),
+      linear-gradient(90deg, var(--fresnel-edge) 0px, transparent 18px);
+    opacity: 0.9;
+  }
+
+  /* 1px Fresnel rim drawn above content */
+  .bs-window::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 50;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow:
+      inset 0 1px 0 var(--glass-rim-top),
+      inset 1px 0 0 var(--fresnel-edge),
+      inset 0 -1px 0 var(--glass-sheen);
+  }
+
+  [data-glass-disabled="true"] .bs-window {
+    background: var(--bg-window);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: 0 0 0 1px var(--border-strong);
+  }
+
+  [data-glass-disabled="true"] .bs-window::before,
+  [data-glass-disabled="true"] .bs-window::after {
+    display: none;
+  }
+
+  /* Windows 11 native DWM Mica backs the window natively (zero real-time GPU
+   * blur cost & smooth resize): disable duplicate WebView window/sidebar blur. */
+  [data-platform="windows"][data-glass-backend="mica"] .bs-window,
+  [data-platform="windows"][data-glass-backend="mica"] .bs-glass-sidebar {
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  /* Translucent Liquid Glass Sidebar (Web / CSS-frosted mode) */
+  .bs-glass-sidebar {
+    background: var(--bg-glass-sidebar);
+    backdrop-filter: blur(28px) saturate(175%);
+    -webkit-backdrop-filter: blur(28px) saturate(175%);
+  }
+
+  [data-glass-backend="liquid-glass"][data-glass-disabled="false"] .bs-glass-sidebar {
+    background: var(--bg-glass-sidebar-native);
+  }
+
+  [data-glass-disabled="true"] .bs-glass-sidebar {
+    background: var(--bg-window);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-right: 1px solid var(--border-hairline);
+  }
+
+  /* Floating Rounded Canvas Card (6px breathing gap, 12px concentric radius) */
+  .bs-canvas-card {
+    background: var(--bg-canvas-elevated);
+    border-radius: var(--frame-radius);
+    box-shadow: var(--shadow-window-card);
+    overflow: hidden;
+  }
+
+  [data-glass-disabled="true"] .bs-canvas-card {
+    border-radius: 0;
+    box-shadow: 0 0 0 1px var(--border-subtle);
+  }
+
+  /* In-page Floating Frosted Composer / Toolbar (CSS Glass) */
+  .bs-glass-floating {
+    background-color: var(--bg-glass-floating);
+    background-image: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 42%);
+    backdrop-filter: blur(var(--blur-floating)) saturate(165%);
+    -webkit-backdrop-filter: blur(var(--blur-floating)) saturate(165%);
+    border: 1px solid var(--glass-rim-border);
+    box-shadow: var(--shadow-floating);
+  }
+
+  [data-glass-disabled="true"] .bs-glass-floating {
+    background: var(--bg-surface-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-card);
+  }
+
+  /* Modal / Menu / Popover Overlay Glass */
+  .bs-glass-overlay {
+    background-color: var(--bg-glass-overlay);
+    background-image: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 64px);
+    backdrop-filter: blur(var(--blur-overlay)) saturate(170%);
+    -webkit-backdrop-filter: blur(var(--blur-overlay)) saturate(170%);
+    border: 1px solid var(--glass-rim-border);
+    box-shadow: var(--shadow-overlay);
+  }
+
+  [data-glass-disabled="true"] .bs-glass-overlay {
+    background: var(--bg-surface-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--border-strong);
+  }
+
+  /* Standalone Floating Capsule (BotDock / ScreenBot pill) */
+  .bs-glass-capsule {
+    background-color: var(--bg-glass-floating);
+    background-image: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 60%);
+    backdrop-filter: blur(var(--blur-capsule)) saturate(180%);
+    -webkit-backdrop-filter: blur(var(--blur-capsule)) saturate(180%);
+    border: 1px solid var(--glass-rim-border);
+    box-shadow: var(--shadow-floating);
+    border-radius: var(--radius-pill);
+  }
+
+  [data-glass-disabled="true"] .bs-glass-capsule {
+    background: var(--bg-surface-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: var(--border-strong);
+  }
+
+  /* Scroll-edge subtle feathering for message feeds flowing beneath floating bars */
+  .bs-scroll-fade {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      black 18px,
+      black calc(100% - 28px),
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      black 18px,
+      black calc(100% - 28px),
+      transparent 100%
+    );
+  }
+
+  /* --------------------------------------------------------------------------
+   * Status pulse: a calm halo ring that radiates from a solid dot.
+   * The dot colour is driven by `color`, so the ring inherits it automatically.
+   * ------------------------------------------------------------------------ */
+  .bs-status-pulse {
+    position: relative;
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, currentColor var(--dot-glow-mix), transparent);
+  }
+
+  .bs-status-pulse::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: 9999px;
+    border: 1.5px solid currentColor;
+    opacity: 0;
+    animation: bs-pulse-ring 1.9s var(--ease-standard) infinite;
+    pointer-events: none;
+  }
+
+  /* Pause infinite compositor wakeups when window is blurred or hidden */
+  [data-window-inactive="true"] .bs-status-pulse::after {
+    animation-play-state: paused;
+    opacity: 0;
+  }
+
+  /* Keyboard cap */
+  .bs-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    height: 20px;
+    min-width: 20px;
+    padding: 0 6px;
+    font-family: var(--bs-font-sans);
+    font-size: 11px;
+    line-height: 1;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--kbd-fg);
+    background: var(--kbd-bg);
+    border-radius: 5px;
+    box-shadow: var(--shadow-kbd);
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .bs-kbd[data-size="sm"] {
+    height: 18px;
+    min-width: 18px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    border-radius: 4.5px;
+  }
+}
+
+@keyframes bs-pulse-ring {
+  0% {
+    transform: scale(0.55);
+    opacity: 0.65;
+  }
+  80%,
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
