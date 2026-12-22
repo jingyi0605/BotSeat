@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "screenbot-capability",
+  "description": "Least-privilege capability for the credential-free ScreenBot overlay window (no core:default, no tray/menu/keyring).",
+  "windows": ["screenbot"],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-ignore-cursor-events"
+  ]
+}

@@ -52,6 +52,13 @@ impl DesktopError {
             message: message.into(),
         }
     }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: "INTERNAL_ERROR",
+            message: message.into(),
+        }
+    }
 }
 
 pub type DesktopResult<T> = Result<T, DesktopError>;
