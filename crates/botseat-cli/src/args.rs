@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use botseat_core::SandboxProviderKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::errors::{CliError, CliResult, DeployErrorCode};
@@ -128,6 +129,33 @@ pub enum Command {
     UpdateWorker(UpdateWorkerArgs),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SandboxProviderArg {
+    None,
+    #[default]
+    Docker,
+    #[value(name = "local-vm")]
+    LocalVm,
+    Wuying,
+    E2b,
+    Daytona,
+    Boat,
+}
+
+impl From<SandboxProviderArg> for SandboxProviderKind {
+    fn from(value: SandboxProviderArg) -> Self {
+        match value {
+            SandboxProviderArg::None => Self::None,
+            SandboxProviderArg::Docker => Self::Docker,
+            SandboxProviderArg::LocalVm => Self::LocalVm,
+            SandboxProviderArg::Wuying => Self::Wuying,
+            SandboxProviderArg::E2b => Self::E2b,
+            SandboxProviderArg::Daytona => Self::Daytona,
+            SandboxProviderArg::Boat => Self::Boat,
+        }
+    }
+}
+
 #[derive(Debug, Args, Clone, Default)]
 pub struct InstallArgs {
     #[arg(long)]
@@ -144,6 +172,8 @@ pub struct InstallArgs {
     pub project_name: Option<String>,
     #[arg(long = "image-prefix")]
     pub image_prefix: Option<String>,
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxProviderArg>,
     #[arg(long = "allow-prerelease")]
     pub allow_prerelease: bool,
     #[arg(long = "allow-unsigned")]
@@ -158,6 +188,8 @@ pub struct InstallArgs {
 pub struct SetupArgs {
     #[arg(long)]
     pub advanced: bool,
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxProviderArg>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -183,6 +215,8 @@ pub struct BootstrapArgs {
     pub json_progress: bool,
     #[arg(long, value_enum, default_value = "auto")]
     pub engine: EngineSelector,
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxProviderArg>,
     #[arg(long = "api-port")]
     pub api_port: Option<u16>,
     #[arg(long)]

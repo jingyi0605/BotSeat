@@ -15,7 +15,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::args::UpdateArgs;
-use crate::compose::{ComposeProject, validate_compose_yaml};
+use crate::compose::{ComposeProject, expected_services, validate_compose_yaml};
 use crate::config::atomic::{append_line_0600, ensure_dir_0700, write_atomic_0600};
 use crate::config::env::{DbMode, SpaceEnvResolver, read_env_file, write_env_file};
 use crate::config::manifest::{DEFAULT_REPOSITORY, InstallationManifest};
@@ -576,16 +576,19 @@ pub async fn run_update_worker(
 
     let mut created_backup_file: Option<(String, PathBuf)> = None;
     if resolved.db_mode == DbMode::Embedded {
-        // Step 1: Stop `computer` first (30s grace) to halt sandbox writes while `worker` + PG17 run.
-        let stop_comp = project.stop_service(provider.as_ref(), runner, "computer", 30)?;
-        if !stop_comp.success() {
-            let _ = append_line_0600(
-                &paths.update_log_file(),
-                &format!(
-                    "Warning stopping computer before backup: {}",
-                    stop_comp.stderr.trim()
-                ),
-            );
+        // Step 1: Stop `computer` first (30s grace) ONLY when local `computer` service is enabled.
+        let expected_svcs = expected_services(&file_env);
+        if expected_svcs.iter().any(|s| s == "computer") {
+            let stop_comp = project.stop_service(provider.as_ref(), runner, "computer", 30)?;
+            if !stop_comp.success() {
+                let _ = append_line_0600(
+                    &paths.update_log_file(),
+                    &format!(
+                        "Warning stopping computer before backup: {}",
+                        stop_comp.stderr.trim()
+                    ),
+                );
+            }
         }
 
         // Step 2: Online maintenance-mode `pg_dump` while `worker` + embedded PG17 are STILL running.

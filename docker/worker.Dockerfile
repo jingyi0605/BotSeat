@@ -1,9 +1,11 @@
 # syntax=docker/dockerfile:1.7
-# Single-container BotSeat `worker` image (Spec 004 `FP-017`)
+# Single-container BotSeat `worker` image (Spec 004 `FP-017` + 2026-12-22 Plan B1)
 # - Combines botseat-worker-init (PID 1) + botseat-daemon (server + worker + 83-table migrations)
 # - Includes optional embedded PostgreSQL 17 (postgres, initdb, pg_ctl, pg_isready, pg_dump, psql)
+# - Includes lightweight Bun runtime + `/app/pi-model-bridge` (lazy on-demand Unix socket in
+#   personal space; ZERO processes / ZERO memory in enterprise space)
 # - Enterprise / external DB mode starts ZERO embedded PostgreSQL processes (0 procs, 0 MB)
-# - Target image size: 110-140 MB; `--role=all` idle RSS < 40 MB
+# - Target image size: 160-200 MB; `--role=all` idle RSS < 40 MB
 
 FROM rust:1.93-alpine AS builder
 WORKDIR /src
@@ -16,19 +18,30 @@ COPY crates ./crates
 RUN cargo build --release -p botseat-daemon --bin botseat-daemon --bin botseat-worker-init && \
     strip /src/target/release/botseat-daemon /src/target/release/botseat-worker-init
 
+FROM oven/bun:1.5.0-alpine AS bun-runtime
+RUN apk add --no-cache upx && \
+    upx --lzma /usr/local/bin/bun && \
+    /usr/local/bin/bun --version && \
+    [ "$(/usr/local/bin/bun -e 'console.log(1+1)')" = "2" ]
+
 FROM alpine:3.21 AS runtime
 
 # Install PostgreSQL 17 server + client (keeps postgres, initdb, pg_ctl, pg_isready, pg_dump, psql),
-# CA certificates, and trim unnecessary docs/man/contrib/unused PG binaries to hit 110-140 MB target.
+# CA certificates, tzdata, and libstdc++/libgcc required by Alpine musl Bun runtime.
+# Trim docs/man/apk cache to stay well within the 160-200 MB image budget.
 RUN apk add --no-cache \
         ca-certificates \
         tzdata \
+        libstdc++ \
+        libgcc \
         postgresql17 \
         postgresql17-client && \
     rm -rf /usr/share/doc /usr/share/man /var/cache/apk/* && \
-    mkdir -p /data/postgres /data/assets /run/postgresql && \
+    mkdir -p /data/postgres /data/assets /run/postgresql /run/botseat /app/pi-model-bridge && \
+    chmod 700 /run/botseat && \
     chown -R postgres:postgres /data/postgres /run/postgresql
 
+COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=builder /src/target/release/botseat-worker-init /usr/local/bin/botseat-worker-init
 COPY --from=builder /src/target/release/botseat-daemon /usr/local/bin/botseat-daemon
 
@@ -36,6 +49,8 @@ ENV BOTSEAT_SERVER_HOST=0.0.0.0 \
     BOTSEAT_PORT=8787 \
     BOTSEAT_ASSET_DIR=/data/assets \
     BOTSEAT_DAEMON_ROLE=all \
+    BOTSEAT_SANDBOX_PROVIDER=docker \
+    BOTSEAT_PI_BRIDGE_SOCKET=/run/botseat/pi-bridge.sock \
     PGDATA=/data/postgres \
     PATH="/usr/libexec/postgresql17:/usr/local/bin:/usr/bin:/bin"
 

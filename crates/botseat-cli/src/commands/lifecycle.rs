@@ -14,6 +14,7 @@ use crate::args::{ContainersArgs, LogsArgs, RestartArgs, UninstallArgs};
 use crate::commands::CommandContext;
 use crate::compose::ports::{
     DEFAULT_VIEWER_PORT_END, DEFAULT_VIEWER_PORT_START, ensure_api_port_available,
+    ensure_worker_only_port_available,
 };
 use crate::compose::stats::{
     LocalContainersSnapshot, attribute_deduplicated_disk_usage, parse_compose_ps_json,
@@ -85,12 +86,19 @@ pub async fn run_start(ctx: &CommandContext) -> CliResult<String> {
         .unwrap_or("127.0.0.1");
 
     if !already_running {
-        ensure_api_port_available(
-            bind_host,
-            api_port,
-            DEFAULT_VIEWER_PORT_START,
-            DEFAULT_VIEWER_PORT_END,
-        )?;
+        if resolved
+            .sandbox_provider
+            .requires_local_computer_container()
+        {
+            ensure_api_port_available(
+                bind_host,
+                api_port,
+                DEFAULT_VIEWER_PORT_START,
+                DEFAULT_VIEWER_PORT_END,
+            )?;
+        } else {
+            ensure_worker_only_port_available(bind_host, api_port)?;
+        }
         let up_out = project.up(provider.as_ref(), ctx.runner.as_ref())?;
         if !up_out.success() {
             return Err(CliError::new(

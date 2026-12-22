@@ -240,7 +240,6 @@ fn redact_env_assignments(input: &str) -> String {
         "BOTSEAT_SESSION_SECRET=",
         "BOTSEAT_ENCRYPTION_SECRET=",
         "BOTSEAT_HUB_INSTANCE_TOKEN=",
-        "OUTCOMEGO_HUB_INSTANCE_TOKEN=",
     ];
     let mut out = input.to_owned();
     for key in ENV_KEYS {

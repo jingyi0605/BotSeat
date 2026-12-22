@@ -10,7 +10,7 @@ use crate::args::{EngineSelector, StatusArgs};
 use crate::commands::CommandContext;
 use crate::compose::stats::{ContainerSnapshot, parse_compose_ps_json};
 use crate::compose::{ComposeProject, expected_services};
-use crate::config::env::{SpaceEnvResolver, read_env_file};
+use crate::config::env::{SpaceEnvResolver, read_env_file, resolved_sandbox_provider};
 use crate::config::manifest::InstallationManifest;
 use crate::control_api::ControlApiClient;
 use crate::engine::{EngineDetection, EngineState, resolve_engine_provider};
@@ -41,6 +41,7 @@ pub struct StatusSnapshot {
     pub owner_username: Option<String>,
     pub space_mode: String,
     pub space_mode_label: String,
+    pub sandbox_provider: String,
 }
 
 pub async fn run(ctx: &CommandContext, args: &StatusArgs) -> CliResult<String> {
@@ -83,6 +84,7 @@ pub async fn run(ctx: &CommandContext, args: &StatusArgs) -> CliResult<String> {
         .is_some_and(|s| s.is_active());
 
     let expected = expected_services(&file_env);
+    let sandbox_provider = resolved_sandbox_provider(&file_env);
     let mut services = Vec::new();
     let mut health_ready = false;
     let mut health_version: Option<String> = None;
@@ -165,6 +167,7 @@ pub async fn run(ctx: &CommandContext, args: &StatusArgs) -> CliResult<String> {
         owner_username: manifest.as_ref().and_then(|m| m.owner_username.clone()),
         space_mode: space_mode.to_owned(),
         space_mode_label: space_mode_label.to_owned(),
+        sandbox_provider: sandbox_provider.as_str().to_owned(),
     };
 
     if args.json {
@@ -172,11 +175,12 @@ pub async fn run(ctx: &CommandContext, args: &StatusArgs) -> CliResult<String> {
     }
 
     let text = format!(
-        "BotSeat Status: {} ({})\nEngine: {} ({})\nVersion: {}\nAPI Port: {}\nHealth Ready: {}",
+        "BotSeat Status: {} ({})\nEngine: {} ({})\nSandbox: {}\nVersion: {}\nAPI Port: {}\nHealth Ready: {}",
         snapshot.stack.state.to_uppercase(),
         snapshot.space_mode_label,
         snapshot.engine.kind.as_str(),
         snapshot.engine.state.as_str(),
+        snapshot.sandbox_provider,
         snapshot.version.as_deref().unwrap_or("not-installed"),
         snapshot.api_port,
         snapshot.stack.health_ready

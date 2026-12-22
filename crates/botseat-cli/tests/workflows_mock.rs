@@ -1116,3 +1116,393 @@ async fn containers_disk_dedup_logs_f_inherit_resources_proxy_rollback_tailscale
     assert!(stdin_s.contains("\"operation\":\"update\""));
     assert!(!stdin_s.contains("revokeAllSessions"));
 }
+
+#[tokio::test]
+async fn byo_sandbox_none_and_cloud_status_doctor_update_proxy_resources_and_pitfall3_regression() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install_dir = tmp.path().join("sandbox-none");
+    let compose_path = tmp.path().join("compose.yaml");
+    std::fs::write(
+        &compose_path,
+        generate_dual_container_compose("ghcr.io/jingyi0605"),
+    )
+    .unwrap();
+
+    // Runner simulating a single-container `worker`-only runtime (no `computer` container).
+    let container_cli_ok = Arc::new(Mutex::new(true));
+    let container_cli_ok_c = container_cli_ok.clone();
+    let runner = Arc::new(MockCommandRunner::new());
+    runner.set_handler(move |spec| {
+        if spec.program == "container" && spec.args == ["--version"] {
+            if *container_cli_ok_c.lock().unwrap() {
+                return Ok(CommandOutput::ok("container 0.3.0"));
+            }
+            return Ok(CommandOutput::fail(127, "container: command not found"));
+        }
+        let j = spec.args.join(" ");
+        if j.contains("info --format") {
+            return Ok(CommandOutput::ok("29.0.0|2|17179869184|8"));
+        }
+        if j.contains("compose version --short") {
+            return Ok(CommandOutput::ok("v2.30.0"));
+        }
+        if j.contains("ps --format json") || j.contains("ps -a --format json") {
+            return Ok(CommandOutput::ok(
+                r#"{"ID":"c1","Name":"botseat-worker-1","Service":"worker","Image":"ghcr.io/jingyi0605/botseat-worker:0.1.0","State":"running","Health":"healthy"}"#,
+            ));
+        }
+        if j.contains("pg_dump -U botseat -d botseat") {
+            return Ok(CommandOutput::ok("-- PostgreSQL 17 dump\nSELECT 1;\n"));
+        }
+        if j.contains("images -q") {
+            return Ok(CommandOutput::ok("sha256:worker01\n"));
+        }
+        if j.contains("volume ls") {
+            return Ok(CommandOutput::ok("botseat_worker_pg\n"));
+        }
+        Ok(CommandOutput::ok("ok"))
+    });
+
+    // Health endpoint returning canonical Spec 004 string runtime fields.
+    let computer_health_str = Arc::new(Mutex::new("disabled".to_owned()));
+    let health_version_str = Arc::new(Mutex::new(env!("CARGO_PKG_VERSION").to_owned()));
+    let chs_c = computer_health_str.clone();
+    let hvs_c = health_version_str.clone();
+    let mock_url = spawn_mock_http(move |method, path, _| match (method, path) {
+        ("GET", "/api/v0/health") => {
+            let comp = chs_c.lock().unwrap().clone();
+            let ver = hvs_c.lock().unwrap().clone();
+            let status = if comp == "unavailable" {
+                "degraded"
+            } else {
+                "ready"
+            };
+            (
+                200,
+                serde_json::json!({
+                    "status": status,
+                    "release": { "releaseVersion": ver },
+                    "runtime": {
+                        "server": status,
+                        "database": "ready",
+                        "queue": "ready",
+                        "computer": comp,
+                        "inference": "missing",
+                        "transcription": "missing"
+                    }
+                })
+                .to_string(),
+            )
+        }
+        ("POST", "/api/v0/internal/inference/probe") => (
+            200,
+            r#"{"ok":true,"detail":"Short inference OK"}"#.to_owned(),
+        ),
+        _ => (200, "{}".to_owned()),
+    })
+    .await;
+
+    let dir_s = install_dir.display().to_string();
+    let stdin_json = serde_json::json!({
+        "schemaVersion": 1,
+        "owner": { "username": "alice", "password": "StrongPassword123!" }
+    });
+
+    // 1. `bootstrap --sandbox none` succeeds even on a port inside 6200..6299 (no local viewer range conflict)
+    //    and writes `BOTSEAT_SANDBOX_PROVIDER=none`, `COMPOSE_PROFILES=worker-only`, `BOTSEAT_COMPUTER_URL=`
+    let api_port = free_ephemeral_port().to_string();
+    let boot_out = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "bootstrap",
+            "--json-progress",
+            "--engine",
+            "external",
+            "--sandbox",
+            "none",
+            "--api-port",
+            &api_port,
+            "--compose-url",
+            &format!("file://{}", compose_path.display()),
+            "--allow-unsigned",
+        ]),
+        BTreeMap::new(),
+        runner.clone(),
+        Some(serde_json::to_vec(&stdin_json).unwrap()),
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(boot_out.contains("\"sandboxProvider\":\"none\""));
+    let env_after_boot = read_env_file(&install_dir.join(".env")).unwrap();
+    assert_eq!(env_after_boot["BOTSEAT_SANDBOX_PROVIDER"], "none");
+    assert_eq!(env_after_boot["COMPOSE_PROFILES"], "worker-only");
+    assert_eq!(env_after_boot["BOTSEAT_COMPUTER_URL"], "");
+
+    // P2-3: Re-running `bootstrap` WITHOUT `--sandbox` on an existing `none` installation
+    // MUST preserve `BOTSEAT_SANDBOX_PROVIDER=none`, `COMPOSE_PROFILES=worker-only`, and empty `BOTSEAT_COMPUTER_URL`!
+    let api_port_re = free_ephemeral_port().to_string();
+    let reboot_out = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "bootstrap",
+            "--json-progress",
+            "--engine",
+            "external",
+            "--api-port",
+            &api_port_re,
+            "--compose-url",
+            &format!("file://{}", compose_path.display()),
+            "--allow-unsigned",
+        ]),
+        BTreeMap::new(),
+        runner.clone(),
+        Some(serde_json::to_vec(&stdin_json).unwrap()),
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(reboot_out.contains("\"sandboxProvider\":\"none\""));
+    let env_after_reboot = read_env_file(&install_dir.join(".env")).unwrap();
+    assert_eq!(env_after_reboot["BOTSEAT_SANDBOX_PROVIDER"], "none");
+    assert_eq!(env_after_reboot["COMPOSE_PROFILES"], "worker-only");
+    assert_eq!(env_after_reboot["BOTSEAT_COMPUTER_URL"], "");
+
+    // 2. `status --json` reports `running` with strictly `expectedServices: ["worker"]` and `sandboxProvider: "none"`.
+    let status_out = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "status", "--json"]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    let st: serde_json::Value = serde_json::from_str(&status_out).unwrap();
+    assert_eq!(st["stack"]["state"], "running");
+    assert_eq!(
+        st["stack"]["expectedServices"],
+        serde_json::json!(["worker"])
+    );
+    assert_eq!(st["sandboxProvider"], "none");
+
+    // 3. `doctor` passes on `--sandbox none` with string `runtime.computer == "disabled"`!
+    let doc_ok = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "doctor"]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(doc_ok.contains("[PASS] sandbox.provider"));
+    assert!(doc_ok.contains("[PASS] runtime.computer: \"disabled\""));
+
+    // 4. Pitfall 3 Regression: plain string `"unavailable"` in `runtime.computer` MUST cause `doctor` to FAIL (exit 2)!
+    *computer_health_str.lock().unwrap() = "unavailable".to_owned();
+    let doc_fail = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "doctor"]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(doc_fail.exit_code(), 2);
+    assert!(
+        doc_fail
+            .message
+            .contains("[FAIL] runtime.computer: \"unavailable\""),
+        "expected [FAIL] runtime.computer for plain string unavailable, got:\n{}",
+        doc_fail.message
+    );
+    *computer_health_str.lock().unwrap() = "disabled".to_owned();
+
+    // 5. `doctor` on `local-vm` probes `container --version` (Pass when present, Fail when missing)
+    //    and `wuying` checks cloud sandbox config!
+    let mut lv_env = read_env_file(&install_dir.join(".env")).unwrap();
+    lv_env.insert("BOTSEAT_SANDBOX_PROVIDER".to_owned(), "local-vm".to_owned());
+    write_env_file(&install_dir.join(".env"), &lv_env).unwrap();
+    *computer_health_str.lock().unwrap() = "on_demand".to_owned();
+    let doc_lv_ok = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "doctor"]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(doc_lv_ok.contains("[PASS] sandbox.provider: sandboxProvider=local-vm"));
+    assert!(doc_lv_ok.contains("[PASS] runtime.computer: \"on_demand\""));
+
+    *container_cli_ok.lock().unwrap() = false;
+    let doc_lv_fail = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "doctor"]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(doc_lv_fail.exit_code(), 2);
+    assert!(doc_lv_fail.message.contains("[FAIL] sandbox.provider"));
+    *container_cli_ok.lock().unwrap() = true;
+
+    // Cloud sandbox `wuying` check
+    lv_env.insert("BOTSEAT_SANDBOX_PROVIDER".to_owned(), "wuying".to_owned());
+    write_env_file(&install_dir.join(".env"), &lv_env).unwrap();
+    let doc_wuying = run_cli_async(
+        &argv(&["botseat", "--dir", &dir_s, "doctor"]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(doc_wuying.contains("[WARN] sandbox.provider: sandboxProvider=wuying"));
+
+    // Restore `none` for update/proxy/resources checks
+    lv_env.insert("BOTSEAT_SANDBOX_PROVIDER".to_owned(), "none".to_owned());
+    write_env_file(&install_dir.join(".env"), &lv_env).unwrap();
+    *computer_health_str.lock().unwrap() = "disabled".to_owned();
+
+    // 6. `proxy set` on `sandbox=none` recreates ONLY `worker` (NOT `computer`).
+    let proxy_before = runner.recorded().len();
+    let proxy_cfg = serde_json::json!({
+        "schemaVersion": 1,
+        "mode": "off",
+        "protocol": "http"
+    });
+    let _ = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "proxy",
+            "set",
+            "--config-stdin",
+            "--yes",
+        ]),
+        BTreeMap::new(),
+        runner.clone(),
+        Some(serde_json::to_vec(&proxy_cfg).unwrap()),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let proxy_recs = &runner.recorded()[proxy_before..];
+    let proxy_up = proxy_recs
+        .iter()
+        .find(|r| r.args.contains(&"up".to_owned()))
+        .expect("proxy set must recreate worker");
+    assert!(proxy_up.args.contains(&"worker".to_owned()));
+    assert!(
+        !proxy_up.args.contains(&"computer".to_owned()),
+        "proxy set in sandbox=none must NOT recreate computer: {:?}",
+        proxy_up.args
+    );
+
+    // 7. `resources set` on `sandbox=none`: rejects `--computer-memory` (exit 2), allows `--worker-concurrency` recreating only `worker`!
+    let res_comp_err = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "resources",
+            "set",
+            "--computer-memory",
+            "2g",
+            "--yes",
+        ]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(res_comp_err.exit_code(), 2);
+    assert!(
+        res_comp_err
+            .message
+            .contains("BOTSEAT_SANDBOX_PROVIDER=docker")
+    );
+
+    let res_before = runner.recorded().len();
+    let _ = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "resources",
+            "set",
+            "--worker-concurrency",
+            "6",
+            "--yes",
+        ]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let res_recs = &runner.recorded()[res_before..];
+    let res_up = res_recs
+        .iter()
+        .find(|r| r.args.contains(&"up".to_owned()))
+        .expect("resources set must recreate worker");
+    assert!(res_up.args.contains(&"worker".to_owned()));
+    assert!(!res_up.args.contains(&"computer".to_owned()));
+
+    // 8. `update` on `sandbox=none`: embedded backup skips `stop -t 30 computer`!
+    *health_version_str.lock().unwrap() = "0.9.0".to_owned();
+    let upd_before = runner.recorded().len();
+    let _ = run_cli_async(
+        &argv(&[
+            "botseat",
+            "--dir",
+            &dir_s,
+            "update",
+            "--version",
+            "0.9.0",
+            "--compose-url",
+            &format!("file://{}", compose_path.display()),
+            "--allow-unsigned",
+        ]),
+        BTreeMap::new(),
+        runner.clone(),
+        None,
+        false,
+        Some(mock_url),
+    )
+    .await
+    .unwrap();
+    let upd_recs = &runner.recorded()[upd_before..];
+    assert!(
+        !upd_recs
+            .iter()
+            .any(|r| r.args.join(" ").contains("stop -t 30 computer")),
+        "update in sandbox=none must NOT stop computer service before backup"
+    );
+}

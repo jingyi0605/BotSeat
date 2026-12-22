@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use yaml_rust2::{Yaml, YamlLoader};
 
-use crate::config::env::{DbMode, ResolvedSpaceDb, read_env_file};
+use crate::config::env::{DbMode, ResolvedSpaceDb, SandboxProviderKind, read_env_file};
 use crate::config::manifest::InstallationManifest;
 use crate::config::paths::InstallationPaths;
 use crate::engine::EngineProvider;
@@ -53,7 +53,8 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_SESSION_SECRET: "${{BOTSEAT_SESSION_SECRET}}"
       BOTSEAT_ENCRYPTION_SECRET: "${{BOTSEAT_ENCRYPTION_SECRET}}"
       BOTSEAT_WORKER_CONCURRENCY: "${{BOTSEAT_WORKER_CONCURRENCY:-4}}"
-      BOTSEAT_COMPUTER_URL: "http://computer:8790"
+      BOTSEAT_SANDBOX_PROVIDER: "${{BOTSEAT_SANDBOX_PROVIDER:-docker}}"
+      BOTSEAT_COMPUTER_URL: "${{BOTSEAT_COMPUTER_URL:-}}"
       BOTSEAT_UPDATE_CHANNEL: "${{BOTSEAT_UPDATE_CHANNEL:-stable}}"
       BOTSEAT_HUB_URL: "${{BOTSEAT_HUB_URL:-}}"
       BOTSEAT_ENTERPRISE_ID: "${{BOTSEAT_ENTERPRISE_ID:-}}"
@@ -67,8 +68,6 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       - botseat_agent_data:/data/agent-data
       - botseat_workspace:/workspace:ro
       - botseat_voice_models:/voice-models:ro
-    depends_on:
-      - computer
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${{BOTSEAT_PORT:-8787}}/api/v0/health || exit 1"]
       interval: 10s
@@ -77,6 +76,7 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
 
   computer:
     image: {prefix}/botseat-computer:${{BOTSEAT_VERSION:-latest}}
+    profiles: ["direct", "docker"]
     restart: unless-stopped
     stop_grace_period: 30s
     mem_limit: "${{BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}}"
@@ -175,13 +175,11 @@ pub fn validate_compose_yaml(yaml_text: &str) -> CliResult<()> {
         )
     })?;
 
-    for required in CORE_SERVICES {
-        if !services.contains_key(&Yaml::String((*required).to_owned())) {
-            return Err(CliError::new(
-                DeployErrorCode::AssetVerificationFailed,
-                format!("compose.yaml missing required core service `{required}`"),
-            ));
-        }
+    if !services.contains_key(&Yaml::String("worker".to_owned())) {
+        return Err(CliError::new(
+            DeployErrorCode::AssetVerificationFailed,
+            "compose.yaml missing required core service `worker`",
+        ));
     }
 
     // Reject legacy standalone `postgres` / `migrate` / `computer-memory-init` services.
@@ -190,7 +188,7 @@ pub fn validate_compose_yaml(yaml_text: &str) -> CliResult<()> {
             return Err(CliError::new(
                 DeployErrorCode::AssetVerificationFailed,
                 format!(
-                    "compose.yaml contains deprecated service `{forbidden}`; dual-container topology allows only `worker` + `computer` (plus optional `caddy`/`voice-local`)."
+                    "compose.yaml contains deprecated service `{forbidden}`; supported topology allows `worker` + optional `computer`/`caddy`/`voice-local`."
                 ),
             ));
         }
@@ -213,7 +211,8 @@ pub fn validate_compose_yaml(yaml_text: &str) -> CliResult<()> {
         ));
     }
 
-    // Ensure `worker` stop_grace_period is 60s and `computer` stop_grace_period is 30s.
+    // Ensure `worker` stop_grace_period is 60s. `worker` is allowed to omit `depends_on: [computer]`
+    // so non-Docker BYO sandbox modes (`none`, `local-vm`, cloud sandboxes) run single-container.
     let worker = &services[&Yaml::String("worker".to_owned())];
     if worker["stop_grace_period"].as_str() != Some("60s") {
         return Err(CliError::new(
@@ -221,30 +220,45 @@ pub fn validate_compose_yaml(yaml_text: &str) -> CliResult<()> {
             "compose.yaml `worker.stop_grace_period` must be `60s`",
         ));
     }
-    let computer = &services[&Yaml::String("computer".to_owned())];
-    if computer["stop_grace_period"].as_str() != Some("30s") {
-        return Err(CliError::new(
-            DeployErrorCode::AssetVerificationFailed,
-            "compose.yaml `computer.stop_grace_period` must be `30s`",
-        ));
-    }
-    if computer["mem_limit"].is_badvalue() || computer["memswap_limit"].is_badvalue() {
-        return Err(CliError::new(
-            DeployErrorCode::AssetVerificationFailed,
-            "compose.yaml `computer` must set `mem_limit` and `memswap_limit` for Linux nsdelegate closure",
-        ));
+    // When `computer` is defined in compose.yaml, continue validating its grace period and nsdelegate limits.
+    if let Some(computer) = services.get(&Yaml::String("computer".to_owned())) {
+        if computer["stop_grace_period"].as_str() != Some("30s") {
+            return Err(CliError::new(
+                DeployErrorCode::AssetVerificationFailed,
+                "compose.yaml `computer.stop_grace_period` must be `30s`",
+            ));
+        }
+        if computer["mem_limit"].is_badvalue() || computer["memswap_limit"].is_badvalue() {
+            return Err(CliError::new(
+                DeployErrorCode::AssetVerificationFailed,
+                "compose.yaml `computer` must set `mem_limit` and `memswap_limit` for Linux nsdelegate closure",
+            ));
+        }
     }
 
     Ok(())
 }
 
-/// Determine the list of expected active services from `.env` (`COMPOSE_PROFILES` / `BOTSEAT_ACCESS_MODE`).
+/// Determine the list of expected active services from `.env`
+/// (`BOTSEAT_SANDBOX_PROVIDER`, `COMPOSE_PROFILES`, and `BOTSEAT_ACCESS_MODE`).
 pub fn expected_services(env: &BTreeMap<String, String>) -> Vec<String> {
-    let mut services = vec!["worker".to_owned(), "computer".to_owned()];
-    let profiles_raw = env
-        .get("COMPOSE_PROFILES")
-        .map(String::as_str)
-        .unwrap_or("direct");
+    let sandbox_provider = env
+        .get("BOTSEAT_SANDBOX_PROVIDER")
+        .and_then(|v| SandboxProviderKind::parse(v))
+        .unwrap_or(SandboxProviderKind::Docker);
+
+    let mut services = vec!["worker".to_owned()];
+    if sandbox_provider.requires_local_computer_container() {
+        services.push("computer".to_owned());
+    }
+
+    let profiles_raw = env.get("COMPOSE_PROFILES").map(String::as_str).unwrap_or(
+        if sandbox_provider.requires_local_computer_container() {
+            "direct"
+        } else {
+            "worker-only"
+        },
+    );
     let profiles: Vec<&str> = profiles_raw
         .split(',')
         .map(str::trim)
@@ -506,6 +520,10 @@ mod tests {
         validate_compose_yaml(&yaml).unwrap();
         assert!(yaml.contains("stop_grace_period: 60s"));
         assert!(yaml.contains("stop_grace_period: 30s"));
+        assert!(yaml.contains("profiles: [\"direct\", \"docker\"]"));
+        assert!(yaml.contains("BOTSEAT_SANDBOX_PROVIDER:"));
+        assert!(yaml.contains("BOTSEAT_COMPUTER_URL: \"${BOTSEAT_COMPUTER_URL:-}\""));
+        assert!(!yaml.contains("depends_on:\n      - computer"));
         assert!(yaml.contains("botseat_worker_pg:/data/postgres"));
         assert!(yaml.contains("botseat_workspace:/workspace:ro"));
         assert!(yaml.contains("botseat_voice_models:/voice-models:ro"));
@@ -513,6 +531,28 @@ mod tests {
         assert!(yaml.contains("memswap_limit:"));
         assert!(!yaml.contains("botseat_postgres"));
         assert!(!yaml.contains("BOTSEAT_SPACE_MODE"));
+    }
+
+    #[test]
+    fn expected_services_decouples_computer_for_non_docker_sandboxes() {
+        let empty = BTreeMap::new();
+        assert_eq!(expected_services(&empty), vec!["worker", "computer"]);
+
+        for provider in ["none", "local-vm", "wuying", "e2b", "daytona", "boat"] {
+            let mut env = BTreeMap::new();
+            env.insert("BOTSEAT_SANDBOX_PROVIDER".to_owned(), provider.to_owned());
+            env.insert("COMPOSE_PROFILES".to_owned(), "worker-only".to_owned());
+            assert_eq!(expected_services(&env), vec!["worker"]);
+
+            env.insert(
+                "COMPOSE_PROFILES".to_owned(),
+                "worker-only,https,voice-local".to_owned(),
+            );
+            assert_eq!(
+                expected_services(&env),
+                vec!["worker", "caddy", "voice-local"]
+            );
+        }
     }
 
     #[test]

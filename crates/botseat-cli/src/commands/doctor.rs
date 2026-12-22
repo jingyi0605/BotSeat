@@ -11,7 +11,10 @@ use crate::compose::{
     ComposeProject, FORBIDDEN_LEGACY_PG_VOLUME, expected_services, validate_compose_yaml,
 };
 use crate::config::atomic::file_mode_unix;
-use crate::config::env::{REQUIRED_SECRET_KEYS, SpaceEnvResolver, read_env_file};
+use crate::config::env::{
+    REQUIRED_SECRET_KEYS, SandboxProviderKind, SpaceEnvResolver, read_env_file,
+    resolved_sandbox_provider,
+};
 use crate::config::manifest::InstallationManifest;
 use crate::control_api::ControlApiClient;
 use crate::engine::{
@@ -19,6 +22,7 @@ use crate::engine::{
 };
 use crate::errors::{CliError, CliResult, DeployErrorCode};
 use crate::network::readiness::probe_public_readiness;
+use crate::process::CommandSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -150,18 +154,23 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
         );
     }
 
-    // 3. Space & DB mode Fail-Closed validation.
+    // 3. Space, DB mode & sandbox provider Fail-Closed validation.
     let resolved_space = SpaceEnvResolver::resolve(&ctx.env, &file_env);
     let is_enterprise = SpaceEnvResolver::is_enterprise_active(&ctx.env, &file_env);
+    let sandbox_provider = resolved_space
+        .as_ref()
+        .map(|r| r.sandbox_provider)
+        .unwrap_or_else(|_| resolved_sandbox_provider(&file_env));
     match &resolved_space {
         Ok(r) => add(
             &mut checks,
             "space.db_mode",
             CheckStatus::Pass,
             format!(
-                "serverKind={} dbMode={}",
+                "serverKind={} dbMode={} sandboxProvider={}",
                 r.server_kind.as_str(),
-                r.db_mode.as_str()
+                r.db_mode.as_str(),
+                r.sandbox_provider.as_str()
             ),
         ),
         Err(e) => add(
@@ -170,6 +179,96 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
             CheckStatus::Fail,
             e.message.clone(),
         ),
+    }
+
+    // 3b. BYO Sandbox provider readiness check (`none` / `docker` / `local-vm` / cloud sandboxes).
+    match sandbox_provider {
+        SandboxProviderKind::None => add(
+            &mut checks,
+            "sandbox.provider",
+            CheckStatus::Pass,
+            "sandboxProvider=none (zero-sandbox mode; local computer sandbox check skipped)"
+                .to_owned(),
+        ),
+        SandboxProviderKind::Docker => add(
+            &mut checks,
+            "sandbox.provider",
+            CheckStatus::Pass,
+            "sandboxProvider=docker (local computer container)".to_owned(),
+        ),
+        SandboxProviderKind::LocalVm => {
+            let spec = CommandSpec::new("container")
+                .args(["--version"])
+                .timeout(Some(crate::process::TIMEOUT_READONLY_PROBE));
+            match ctx.runner.run(&spec) {
+                Ok(out) if out.success() => add(
+                    &mut checks,
+                    "sandbox.provider",
+                    CheckStatus::Pass,
+                    format!(
+                        "sandboxProvider=local-vm (Apple `container` CLI ready: {})",
+                        out.stdout.trim()
+                    ),
+                ),
+                Ok(out) => add(
+                    &mut checks,
+                    "sandbox.provider",
+                    CheckStatus::Fail,
+                    format!(
+                        "sandboxProvider=local-vm requires macOS 26+ Apple `container` CLI (`container --version` failed: {})",
+                        out.stderr.trim()
+                    ),
+                ),
+                Err(err) => add(
+                    &mut checks,
+                    "sandbox.provider",
+                    CheckStatus::Fail,
+                    format!(
+                        "sandboxProvider=local-vm requires macOS 26+ Apple `container` CLI in PATH: {}",
+                        err.message
+                    ),
+                ),
+            }
+        }
+        SandboxProviderKind::Wuying
+        | SandboxProviderKind::E2b
+        | SandboxProviderKind::Daytona
+        | SandboxProviderKind::Boat => {
+            let provider_upper = sandbox_provider
+                .as_str()
+                .to_ascii_uppercase()
+                .replace('-', "_");
+            let candidate_keys = [
+                format!("{provider_upper}_API_KEY"),
+                format!("BOTSEAT_{provider_upper}_API_KEY"),
+                "BOTSEAT_SANDBOX_API_KEY".to_owned(),
+                "BOTSEAT_SANDBOX_ENDPOINT".to_owned(),
+            ];
+            let configured = candidate_keys.iter().any(|k| {
+                ctx.env.get(k).is_some_and(|v| !v.trim().is_empty())
+                    || file_env.get(k).is_some_and(|v| !v.trim().is_empty())
+            });
+            add(
+                &mut checks,
+                "sandbox.provider",
+                if configured {
+                    CheckStatus::Pass
+                } else {
+                    CheckStatus::Warn
+                },
+                if configured {
+                    format!(
+                        "sandboxProvider={} (cloud sandbox credentials/endpoint configured)",
+                        sandbox_provider.as_str()
+                    )
+                } else {
+                    format!(
+                        "sandboxProvider={} (cloud sandbox credentials not found in env; configure {provider_upper}_API_KEY or BOTSEAT_SANDBOX_API_KEY / BOTSEAT_SANDBOX_ENDPOINT)",
+                        sandbox_provider.as_str()
+                    )
+                },
+            );
+        }
     }
 
     // 4. Network exposure check.
@@ -350,27 +449,11 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
                     "transcription",
                 ] {
                     if let Some(entry) = rt.get(sub) {
-                        let ok = entry
-                            .get("ok")
-                            .and_then(serde_json::Value::as_bool)
-                            .or_else(|| {
-                                entry
-                                    .get("status")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(|s| {
-                                        s.eq_ignore_ascii_case("ok")
-                                            || s.eq_ignore_ascii_case("ready")
-                                    })
-                            })
-                            .unwrap_or(true);
+                        let status = evaluate_runtime_health_entry(entry);
                         add(
                             &mut checks,
                             &format!("runtime.{sub}"),
-                            if ok {
-                                CheckStatus::Pass
-                            } else {
-                                CheckStatus::Fail
-                            },
+                            status,
                             entry.to_string(),
                         );
                     }
@@ -470,5 +553,96 @@ pub async fn run(ctx: &CommandContext, args: &DoctorArgs) -> CliResult<String> {
         Err(CliError::new(DeployErrorCode::DoctorFailed, report))
     } else {
         Ok(report)
+    }
+}
+
+/// Evaluate a single `/api/v0/health` `runtime.<component>` entry.
+///
+/// Supports both the canonical Spec 004 string form (`"ready"`, `"disabled"`, `"on_demand"`,
+/// `"configured"`, `"missing"`, `"unavailable"`, `"invalid"`) and legacy object form
+/// (`{"ok": bool}` / `{"status": "..."}`). Unknown or unhealthy statuses fail closed (`Fail`).
+pub fn evaluate_runtime_health_entry(entry: &serde_json::Value) -> CheckStatus {
+    if let Some(raw) = entry.as_str() {
+        return classify_runtime_status_str(raw);
+    }
+    if let Some(ok) = entry.get("ok").and_then(serde_json::Value::as_bool) {
+        return if ok {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        };
+    }
+    if let Some(raw) = entry.get("status").and_then(serde_json::Value::as_str) {
+        return classify_runtime_status_str(raw);
+    }
+    if let Some(b) = entry.as_bool() {
+        return if b {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        };
+    }
+    CheckStatus::Fail
+}
+
+fn classify_runtime_status_str(raw: &str) -> CheckStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ready" | "ok" | "configured" | "disabled" | "on_demand" => CheckStatus::Pass,
+        "missing" => CheckStatus::Warn,
+        "unavailable" | "invalid" => CheckStatus::Fail,
+        _ => CheckStatus::Fail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn evaluates_string_and_object_runtime_health_entries_without_false_passes() {
+        for pass in [
+            "ready",
+            "ok",
+            "configured",
+            "disabled",
+            "on_demand",
+            "READY",
+        ] {
+            assert_eq!(
+                evaluate_runtime_health_entry(&json!(pass)),
+                CheckStatus::Pass,
+                "expected Pass for {pass}"
+            );
+        }
+        assert_eq!(
+            evaluate_runtime_health_entry(&json!("missing")),
+            CheckStatus::Warn
+        );
+        // Pitfall 3 regression: plain string "unavailable" or "invalid" MUST be Fail!
+        for fail in ["unavailable", "invalid", "degraded", "error", "unknown"] {
+            assert_eq!(
+                evaluate_runtime_health_entry(&json!(fail)),
+                CheckStatus::Fail,
+                "expected Fail for {fail}"
+            );
+        }
+        assert_eq!(
+            evaluate_runtime_health_entry(&json!({"ok": true})),
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            evaluate_runtime_health_entry(&json!({"ok": false})),
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            evaluate_runtime_health_entry(&json!({"status": "disabled"})),
+            CheckStatus::Pass
+        );
+        assert_eq!(
+            evaluate_runtime_health_entry(&json!({"status": "unavailable"})),
+            CheckStatus::Fail
+        );
+        assert_eq!(evaluate_runtime_health_entry(&json!({})), CheckStatus::Fail);
     }
 }

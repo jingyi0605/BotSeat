@@ -2,9 +2,9 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::NewEvent;
+use botseat_core::{SandboxProviderKind, event_topics};
 use botseat_db::EventLogRepo;
 use botseat_server::{
     OwnerCredentialsInput, OwnerCredentialsOperation, ServerConfig, execute_owner_credentials,
@@ -308,5 +308,96 @@ async fn health_chaos_version_update_auth_and_single_snapshot_bootstrap() {
     assert_eq!(
         response_json(auth_step).await["error"]["code"],
         "enterprise_hub_not_configured"
+    );
+}
+
+#[tokio::test]
+async fn health_adapts_to_none_and_cloud_sandbox_providers_and_acp_proxy_route_guards() {
+    // 1. SandboxProviderKind::None -> 200 ready with runtime.computer == "disabled" even if mock computer is unhealthy
+    let tmp_none = TempDir::new().unwrap();
+    let mut cfg_none = ServerConfig::for_tests(tmp_none.path().to_path_buf());
+    cfg_none.space_env.sandbox_provider = SandboxProviderKind::None;
+    cfg_none.computer_base_url = Some("http://unreachable-computer:8790".to_owned());
+    let app_none = TestApp::with_config(cfg_none, tmp_none).await;
+    app_none.computer.set_healthy(false);
+
+    let resp_none = app_none
+        .send(
+            Request::builder()
+                .uri("/api/v0/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp_none.status(), StatusCode::OK);
+    let body_none = response_json(resp_none).await;
+    assert_eq!(body_none["status"], "ready");
+    assert_eq!(body_none["runtime"]["computer"], "disabled");
+
+    // 2. Cloud / LocalVm sandbox provider reports `200 ready` + `on_demand` both when no endpoint is set
+    //    AND when an explicit endpoint is configured but hibernated/unreachable (P2-1).
+    for (provider, explicit_url) in [
+        (SandboxProviderKind::Wuying, None),
+        (
+            SandboxProviderKind::Wuying,
+            Some("http://hibernated-wuying:8790".to_owned()),
+        ),
+        (
+            SandboxProviderKind::E2b,
+            Some("http://hibernated-e2b:8790".to_owned()),
+        ),
+        (SandboxProviderKind::LocalVm, None),
+    ] {
+        let tmp_cloud = TempDir::new().unwrap();
+        let mut cfg_cloud = ServerConfig::for_tests(tmp_cloud.path().to_path_buf());
+        cfg_cloud.space_env.sandbox_provider = provider;
+        cfg_cloud.computer_base_url = explicit_url;
+        let app_cloud = TestApp::with_config(cfg_cloud, tmp_cloud).await;
+        app_cloud.computer.set_healthy(false);
+
+        let resp_cloud = app_cloud
+            .send(
+                Request::builder()
+                    .uri("/api/v0/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            resp_cloud.status(),
+            StatusCode::OK,
+            "sandbox provider {provider} should report 200 ready even when hibernated"
+        );
+        let body_cloud = response_json(resp_cloud).await;
+        assert_eq!(body_cloud["status"], "ready");
+        assert_eq!(body_cloud["runtime"]["computer"], "on_demand");
+    }
+
+    // 3. Internal ACP model proxy route: 401 unauthorized without token, 503 acp_model_proxy_not_configured with valid token
+    let unauth_acp = app_none
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/acp-model-proxy/v1/chat/completions")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unauth_acp.status(), StatusCode::UNAUTHORIZED);
+
+    let unconfigured_acp = app_none
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/acp-model-proxy/v1/chat/completions")
+                .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unconfigured_acp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(unconfigured_acp).await["error"]["code"],
+        "acp_model_proxy_not_configured"
     );
 }

@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, Response};
-use botseat_core::{AuthMode, DbMode, ResolvedSpaceEnv, ServerKind, SpaceType};
+use botseat_core::{
+    AuthMode, DbMode, ResolvedSpaceEnv, SandboxProviderKind, ServerKind, SpaceType,
+};
 use botseat_db::{PgPoolFactory, run_migrations, validate_test_database_url};
 use botseat_server::{
     AppState, ComputerClient, EventWakeupHub, ServerConfig, TurnCancelOutcome, build_app,
@@ -126,6 +128,7 @@ impl TestApp {
             db_mode: DbMode::External,
             database_url: None,
             auth_mode: AuthMode::Required,
+            sandbox_provider: SandboxProviderKind::Docker,
             enterprise_id: Some(enterprise_id.to_owned()),
             enterprise_name: Some("Acme Corp".to_owned()),
             hub_url: Some("https://hub.acme.example".to_owned()),

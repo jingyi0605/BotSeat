@@ -16,7 +16,10 @@ use crate::args::{ResourcesCommand, ResourcesSubcommand};
 use crate::commands::CommandContext;
 use crate::compose::{ComposeProject, generate_compose_local_yaml};
 use crate::config::atomic::write_atomic_0600;
-use crate::config::env::{format_bytes_docker, parse_memory_size, read_env_file, write_env_file};
+use crate::config::env::{
+    format_bytes_docker, parse_memory_size, read_env_file, resolved_sandbox_provider,
+    write_env_file,
+};
 use crate::config::manifest::{EngineKind, InstallationManifest};
 use crate::engine::{detect_host_resources, provider_for_kind};
 use crate::errors::{CliError, CliResult};
@@ -121,6 +124,16 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
             ensure_no_pending_engine_recovery(&ctx.paths)?;
             let _lock = OperationLockGuard::acquire(&ctx.paths, "resources-set")?;
 
+            let sandbox_provider = resolved_sandbox_provider(&file_env);
+            let touches_computer =
+                computer_memory.is_some() || desktop_memory.is_some() || computer_cpu.is_some();
+            if !sandbox_provider.requires_local_computer_container() && touches_computer {
+                return Err(CliError::invalid_input(format!(
+                    "Local `computer` container quotas (--computer-memory, --desktop-memory, --computer-cpu) are only applicable when BOTSEAT_SANDBOX_PROVIDER=docker (current sandbox provider: `{}`). You can still adjust `--worker-concurrency`.",
+                    sandbox_provider.as_str()
+                )));
+            }
+
             let new_engine_mem = match engine_memory {
                 Some(s) => parse_memory_size(s)?,
                 None => current_engine_mem,
@@ -165,20 +178,22 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
             let comp_mem_str = format_bytes_docker(new_computer_mem);
             let desk_mem_str = format_bytes_docker(new_desktop_mem);
 
-            file_env.insert(
-                "BOTSEAT_COMPUTER_MEMORY_LIMIT".to_owned(),
-                comp_mem_str.clone(),
-            );
-            file_env.insert("DESKTOP_MEMORY_LIMIT".to_owned(), desk_mem_str);
+            if sandbox_provider.requires_local_computer_container() {
+                file_env.insert(
+                    "BOTSEAT_COMPUTER_MEMORY_LIMIT".to_owned(),
+                    comp_mem_str.clone(),
+                );
+                file_env.insert("DESKTOP_MEMORY_LIMIT".to_owned(), desk_mem_str);
+                if let Some(c) = new_computer_cpu {
+                    file_env.insert("BOTSEAT_COMPUTER_CPU_LIMIT".to_owned(), c.to_string());
+                } else {
+                    file_env.remove("BOTSEAT_COMPUTER_CPU_LIMIT");
+                }
+            }
             file_env.insert(
                 "BOTSEAT_WORKER_CONCURRENCY".to_owned(),
                 new_concurrency.to_string(),
             );
-            if let Some(c) = new_computer_cpu {
-                file_env.insert("BOTSEAT_COMPUTER_CPU_LIMIT".to_owned(), c.to_string());
-            } else {
-                file_env.remove("BOTSEAT_COMPUTER_CPU_LIMIT");
-            }
             if engine_memory.is_some() {
                 file_env.insert(
                     "BOTSEAT_ENGINE_MEMORY_LIMIT".to_owned(),
@@ -192,10 +207,11 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
                 );
             }
 
-            let local_yaml = generate_compose_local_yaml(&comp_mem_str, new_computer_cpu);
-
             write_env_file(&ctx.paths.env_file(), &file_env)?;
-            write_atomic_0600(&ctx.paths.compose_local_file(), local_yaml.as_bytes())?;
+            if sandbox_provider.requires_local_computer_container() {
+                let local_yaml = generate_compose_local_yaml(&comp_mem_str, new_computer_cpu);
+                write_atomic_0600(&ctx.paths.compose_local_file(), local_yaml.as_bytes())?;
+            }
 
             // P1-10: Persist real `.wslconfig` or Lima `lima.yaml` when engine memory/CPU changed.
             let engine_changed = engine_memory.is_some() || engine_cpu.is_some();

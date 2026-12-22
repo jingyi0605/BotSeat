@@ -1,6 +1,8 @@
 # 任务清单 - `worker` 合并主进程、鉴权、事件流与活动面板（人话版）
 
-状态：IN_REVIEW
+状态：IN_REVIEW（2026-12-22 新增阶段 5 架构增量适配任务）
+
+> **2026-12-22 增量开发提示**：原阶段 1～4（任务 1.1～4.2）基座已完成且**无需推翻重来**；请在当前开发/合并分支上直接执行末尾 **阶段 5（任务 5.1）** 增量收口（去旧 Hub 双前缀、健康探针按沙箱模式自适应、`pi-model-bridge` 懒启动子进程托管与内部代理入口预留）。
 
 ## 这份文档是干什么的
 
@@ -314,3 +316,36 @@
     - 按 `design.md` §7.4 验证映射表逐项核对
   - 对应需求：`requirements.md` 全部需求（`FP-017` ～ `FP-025`）
   - 对应设计：`design.md` 全文
+
+---
+
+## 阶段 5：2026-12-22 架构增量适配（BYO 沙箱健康适配 + `pi-model-bridge` 宿主 + 去旧 Hub 兼容）
+
+- [x] 5.1 完成 `Spec 004` 2026-12-22 架构增量收口（基于已完成阶段 1～4 增量改造）
+  - 状态：DONE
+  - 这一步到底做什么：在不破坏已通过验收的阶段 1～4 主链路前提下，按 2026-12-22 决议完成 4 处精准增量改动：
+    1. **清理旧 Hub 兼容**：在 `SpaceEnvResolver` 中移除 `OUTCOMEGO_*` 环境变量回退；在 `crates/botseat-server/src/auth/hub_proxy.rs` 中移除 `x-outcomego-hub-*` 头组与 `400 hub_proxy_headers_conflict` 分支，仅校验标准 `x-botseat-hub-*`；
+    2. **健康探针按 `BOTSEAT_SANDBOX_PROVIDER` 自适应**：在 `crates/botseat-server/src/health.rs` 中，仅当 `BOTSEAT_SANDBOX_PROVIDER=docker` 时把本地 `computer:8790` 列为必需核心依赖；`none` 模式回报 `computer: disabled`、云沙箱/`local-vm` 回报 `computer: on_demand`，均保持整机 `200 ready`；
+    3. **托管按需 `pi-model-bridge`（方案 B1）**：在 `docker/worker.Dockerfile` 预置轻量 Bun 运行时与 `/app/pi-model-bridge`（镜像预算更新为 `160–200 MB`），在 `botseat-daemon` / `botseat-worker-init` 中实现按需懒启动（Unix Socket `/run/botseat/pi-bridge.sock`）、空闲自动回收与 `SIGTERM` 同步回收；企业空间下严禁拉起 `pi-model-bridge`（0 进程、0 内存）；
+    4. **预留大脑与 ACP 代理挂载点**：在 `botseat-daemon` 中预留 `LlmGateway` / `SandboxDriver` 注入点与 `/api/internal/acp-model-proxy/*` 内部受保护路由骨架（具体推理与沙箱驱动由 `Spec 007` / `Spec 008` 填充）。
+  - 做完你能看到什么：`worker` 单容器可在 `BOTSEAT_SANDBOX_PROVIDER=none` 下独立返回 `200 ready`，企业空间 0 启动 `pi-model-bridge` 且仅走纯新代 `x-botseat-hub-*` 协议，为 `Spec 007/008` 迁回大脑做好无缝衔接。
+  - 先依赖什么：4.2（已完成）
+  - 开始前先看：
+    - `docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md` §2、§3.2
+    - 本 Spec `README.md` 顶部变更记录、`requirements.md` 需求 2/3 与 `design.md` §2.3.1/§2.3.2
+  - 主要改哪里：
+    - `crates/botseat-core/src/space.rs`
+    - `crates/botseat-server/src/auth/hub_proxy.rs`
+    - `crates/botseat-server/src/health.rs`
+    - `crates/botseat-daemon/src/{main.rs,bin/worker_init.rs}`
+    - `docker/worker.Dockerfile`
+  - 这一步先不做什么：不在本任务实现具体云沙箱驱动或 `pi-ai` 协议细节（归属 `Spec 007` / `Spec 008`）。
+  - 怎么算完成：
+    1. `BOTSEAT_SANDBOX_PROVIDER=none` 单容器启动下 `/api/v0/health` 返回 `200 ready`（`computer.status = "disabled"`）；
+    2. `x-outcomego-hub-*` 与 `OUTCOMEGO_*` 代码与用例清理完毕，标准 `x-botseat-hub-*` 验签回归全绿；
+    3. 企业模式断言 `pi-model-bridge` 进程数为 `0`；个人模式 `SIGTERM` 停机无孤儿进程与 PG 脏停。
+  - 怎么验证：
+    - `bash scripts/test-db.sh -p botseat-server --test auth_integration --test health_bootstrap_integration`
+    - `scripts/docker-smoke.sh`（增加 `--sandbox=none` 单容器与企业模式断言）
+  - 对应需求：`requirements.md` 需求 1、需求 2、需求 3、非功能需求 1
+  - 对应设计：`design.md` §2.3.1、§2.3.2、§3.3.2

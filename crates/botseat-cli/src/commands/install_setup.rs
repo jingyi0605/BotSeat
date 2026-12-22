@@ -13,7 +13,9 @@ use crate::commands::CommandContext;
 use crate::compose::ComposeProject;
 use crate::config::atomic::{ensure_dir_0700, write_atomic_0600};
 use crate::config::env::{
-    REQUIRED_SECRET_KEYS, SpaceEnvResolver, default_personal_env, read_env_file, write_env_file,
+    REQUIRED_SECRET_KEYS, SandboxProviderKind, SpaceEnvResolver, apply_sandbox_provider_to_env,
+    compose_profiles_for, generate_initial_env, read_env_file, resolved_sandbox_provider,
+    write_env_file,
 };
 use crate::config::manifest::{
     DEFAULT_PROJECT_NAME, DEFAULT_REPOSITORY, InstallationManifest, validate_project_name,
@@ -56,7 +58,8 @@ pub fn apply_access_mode_to_env(
 
     env.insert("BOTSEAT_ACCESS_MODE".to_owned(), m.clone());
 
-    let mut profiles = vec!["direct".to_owned()];
+    let sandbox_provider = resolved_sandbox_provider(env);
+    let mut enable_https = false;
     match m.as_str() {
         "local" => {
             env.insert("BOTSEAT_BIND_HOST".to_owned(), "127.0.0.1".to_owned());
@@ -100,16 +103,16 @@ pub fn apply_access_mode_to_env(
                 if public_url.is_none() {
                     env.insert("BOTSEAT_PUBLIC_URL".to_owned(), format!("https://{domain}"));
                 }
-                profiles.push("https".to_owned());
+                enable_https = true;
             }
         }
         _ => {}
     }
 
-    if enable_voice_local {
-        profiles.push("voice-local".to_owned());
-    }
-    env.insert("COMPOSE_PROFILES".to_owned(), profiles.join(","));
+    env.insert(
+        "COMPOSE_PROFILES".to_owned(),
+        compose_profiles_for(sandbox_provider, enable_https, enable_voice_local),
+    );
     Ok(())
 }
 
@@ -290,14 +293,35 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();
 
     let host = detect_host_resources(&ctx.paths.root);
-    let (comp_mem, desk_mem) = default_memory_limits(host.memory_bytes);
+    let sandbox_provider: SandboxProviderKind = args
+        .sandbox
+        .map(Into::into)
+        .unwrap_or_else(|| resolved_sandbox_provider(&prior_env_map));
+    let (comp_mem, desk_mem) = if sandbox_provider.requires_local_computer_container() {
+        default_memory_limits(host.memory_bytes)
+    } else {
+        (0, 0)
+    };
     let concurrency = default_worker_concurrency(host.cpu_cores);
-    let mut env_map = default_personal_env(&version, 8787, comp_mem, desk_mem, concurrency);
+    let mut env_map = generate_initial_env(
+        &version,
+        8787,
+        comp_mem,
+        desk_mem,
+        concurrency,
+        sandbox_provider,
+    );
 
     // P1-4: Preserve existing 4 required secrets & existing settings if reinstalling.
     for (k, v) in &prior_env_map {
         let keep_secret = REQUIRED_SECRET_KEYS.contains(&k.as_str()) && v.trim().len() >= 32;
-        let keep_extra = !env_map.contains_key(k) && k != "BOTSEAT_SPACE_MODE";
+        let skip_computer_mem = !sandbox_provider.requires_local_computer_container()
+            && matches!(
+                k.as_str(),
+                "BOTSEAT_COMPUTER_MEMORY_LIMIT" | "DESKTOP_MEMORY_LIMIT"
+            );
+        let keep_extra =
+            !env_map.contains_key(k) && k != "BOTSEAT_SPACE_MODE" && !skip_computer_mem;
         if keep_secret || keep_extra {
             env_map.insert(k.clone(), v.clone());
         }
@@ -344,6 +368,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         "BOTSEAT_DB_MODE".to_owned(),
         resolved.db_mode.as_str().to_owned(),
     );
+    apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
 
     let apply_res: CliResult<()> = async {
         ensure_dir_0700(&ctx.paths.root)?;
@@ -387,12 +412,17 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
             }
         }
 
+        let stack_label = if sandbox_provider.requires_local_computer_container() {
+            "dual-container"
+        } else {
+            "single-container worker"
+        };
         let pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &extra_pull)?;
         if !pull.success() {
             return Err(CliError::new(
                 DeployErrorCode::ImagePullFailed,
                 format!(
-                    "Failed to pull dual-container images: {}",
+                    "Failed to pull {stack_label} images: {}",
                     pull.stderr.trim()
                 ),
             ));
@@ -401,7 +431,7 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
         if !up.success() {
             return Err(CliError::new(
                 DeployErrorCode::StackStartFailed,
-                format!("Failed to start dual-container stack: {}", up.stderr.trim()),
+                format!("Failed to start {stack_label} stack: {}", up.stderr.trim()),
             ));
         }
 
@@ -452,9 +482,10 @@ pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<
     }
 
     Ok(format!(
-        "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`).",
+        "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`, sandbox `{}`).",
         ctx.paths.root.display(),
-        provider.kind().as_str()
+        provider.kind().as_str(),
+        sandbox_provider.as_str()
     ))
 }
 
@@ -463,6 +494,7 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
         let install_args = InstallArgs {
             advanced: args.advanced,
             no_setup: false,
+            sandbox: args.sandbox,
             ..Default::default()
         };
         return run_install(ctx, &install_args).await;
@@ -474,6 +506,11 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
     let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
     let prior_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
     let mut env_map = read_env_file(&ctx.paths.env_file())?;
+
+    if let Some(sandbox_arg) = args.sandbox {
+        let sandbox_provider: SandboxProviderKind = sandbox_arg.into();
+        apply_sandbox_provider_to_env(&mut env_map, sandbox_provider);
+    }
 
     let ans = read_wizard_answers(ctx, args.advanced);
     let access_mode = ans
@@ -524,7 +561,8 @@ pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<Stri
     }
 
     Ok(format!(
-        "BotSeat setup updated and applied (accessMode={access_mode}, profiles={}).",
+        "BotSeat setup updated and applied (accessMode={access_mode}, sandbox={}, profiles={}).",
+        resolved_sandbox_provider(&env_map).as_str(),
         env_map
             .get("COMPOSE_PROFILES")
             .map(String::as_str)

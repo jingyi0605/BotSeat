@@ -15,7 +15,9 @@ use std::process::Command;
 
 use botseat_cli::compose::{generate_compose_local_yaml, generate_dual_container_compose};
 use botseat_cli::config::atomic::write_atomic_0600;
-use botseat_cli::config::env::{default_personal_env, write_env_file};
+use botseat_cli::config::env::{
+    SandboxProviderKind, default_personal_env, generate_initial_env, write_env_file,
+};
 use botseat_cli::config::manifest::{EngineKind, InstallationManifest};
 use botseat_cli::config::paths::InstallationPaths;
 
@@ -224,6 +226,72 @@ fn docker_compose_config_validates_personal_enterprise_and_profiles() {
         prof_svcs,
         vec!["caddy", "computer", "voice-local", "worker"]
     );
+
+    // 4. BYO Sandbox non-docker modes (`none` / cloud sandbox) with `COMPOSE_PROFILES=worker-only`
+    //    MUST resolve strictly to `["worker"]` (ZERO `computer` service!).
+    for provider in [SandboxProviderKind::None, SandboxProviderKind::Wuying] {
+        let worker_only_env = generate_initial_env("0.1.0", 18787, 0, 0, 4, provider);
+        assert_eq!(worker_only_env["COMPOSE_PROFILES"], "worker-only");
+        assert_eq!(worker_only_env["BOTSEAT_COMPUTER_URL"], "");
+        write_env_file(&paths.env_file(), &worker_only_env).unwrap();
+
+        let cfg_wo = Command::new("docker")
+            .args([
+                "compose",
+                "--env-file",
+                &paths.env_file().display().to_string(),
+                "-f",
+                &paths.compose_file().display().to_string(),
+                "config",
+                "--services",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            cfg_wo.status.success(),
+            "worker-only docker compose config failed for {provider}: {}",
+            String::from_utf8_lossy(&cfg_wo.stderr)
+        );
+        let wo_svcs: Vec<String> = String::from_utf8_lossy(&cfg_wo.stdout)
+            .lines()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            wo_svcs,
+            vec!["worker"],
+            "COMPOSE_PROFILES=worker-only must NOT include computer service"
+        );
+    }
+
+    // 5. Stacking `worker-only,https` resolves strictly to `["caddy", "worker"]` (still NO `computer`).
+    let mut wo_https = generate_initial_env("0.1.0", 18787, 0, 0, 4, SandboxProviderKind::None);
+    wo_https.insert(
+        "COMPOSE_PROFILES".to_owned(),
+        "worker-only,https".to_owned(),
+    );
+    wo_https.insert("BOTSEAT_ACCESS_MODE".to_owned(), "https".to_owned());
+    write_env_file(&paths.env_file(), &wo_https).unwrap();
+    let cfg_wo_https = Command::new("docker")
+        .args([
+            "compose",
+            "--env-file",
+            &paths.env_file().display().to_string(),
+            "-f",
+            &paths.compose_file().display().to_string(),
+            "config",
+            "--services",
+        ])
+        .output()
+        .unwrap();
+    assert!(cfg_wo_https.status.success());
+    let mut wo_https_svcs: Vec<String> = String::from_utf8_lossy(&cfg_wo_https.stdout)
+        .lines()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    wo_https_svcs.sort();
+    assert_eq!(wo_https_svcs, vec!["caddy", "worker"]);
 }
 
 #[test]

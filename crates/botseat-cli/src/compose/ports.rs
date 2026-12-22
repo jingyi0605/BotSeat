@@ -39,7 +39,8 @@ pub fn is_port_free(bind_host: &str, port: u16) -> bool {
     TcpListener::bind(SocketAddr::new(ip, port)).is_ok()
 }
 
-/// Ensure the API port is available before starting a fresh stack.
+/// Ensure the API port is available before starting a dual-container stack (`docker` sandbox),
+/// checking both the screen-viewer port range and local TCP bind availability.
 pub fn ensure_api_port_available(
     bind_host: &str,
     api_port: u16,
@@ -47,6 +48,15 @@ pub fn ensure_api_port_available(
     viewer_end: u16,
 ) -> CliResult<()> {
     validate_api_port(api_port, viewer_start, viewer_end)?;
+    ensure_worker_only_port_available(bind_host, api_port)
+}
+
+/// Ensure the API port is valid and free on `bind_host` without checking the local `computer`
+/// screen-viewer port range (used by non-Docker BYO sandbox modes).
+pub fn ensure_worker_only_port_available(bind_host: &str, api_port: u16) -> CliResult<()> {
+    if api_port == 0 {
+        return Err(CliError::invalid_input("API port must be in 1..65535").with_field("apiPort"));
+    }
     if !is_port_free(bind_host, api_port) {
         return Err(CliError::new(
             DeployErrorCode::PortInUse,

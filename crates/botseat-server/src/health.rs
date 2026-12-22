@@ -8,6 +8,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use botseat_core::SandboxProviderKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -98,7 +99,18 @@ impl HealthProbeService {
             probe_transcription(pool),
         );
 
-        let core_ready = database == "ready" && queue == "ready" && computer_status == "ready";
+        let computer_ok = match config.space_env.sandbox_provider {
+            SandboxProviderKind::Docker => computer_status == "ready",
+            SandboxProviderKind::None => computer_status == "disabled",
+            SandboxProviderKind::LocalVm
+            | SandboxProviderKind::Wuying
+            | SandboxProviderKind::E2b
+            | SandboxProviderKind::Daytona
+            | SandboxProviderKind::Boat => {
+                matches!(computer_status.as_str(), "ready" | "on_demand")
+            }
+        };
+        let core_ready = database == "ready" && queue == "ready" && computer_ok;
         let server_status = if core_ready { "ready" } else { "degraded" };
 
         let runtime = RuntimeHealthView {
@@ -156,31 +168,66 @@ async fn probe_computer(
     config: &ServerConfig,
     computer: &Arc<dyn ComputerClient>,
 ) -> String {
-    let explicit_url = config.computer_base_url.clone();
-    let target_url = if explicit_url.is_some() {
-        explicit_url
-    } else {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            sqlx::query_scalar::<_, String>(
-                "SELECT base_url FROM computers WHERE role = 'default' AND lifecycle_state IN ('ready', 'degraded') ORDER BY updated_at DESC LIMIT 1",
-            )
-            .fetch_optional(pool),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-    };
+    match config.space_env.sandbox_provider {
+        SandboxProviderKind::None => "disabled".to_owned(),
+        SandboxProviderKind::LocalVm
+        | SandboxProviderKind::Wuying
+        | SandboxProviderKind::E2b
+        | SandboxProviderKind::Daytona
+        | SandboxProviderKind::Boat => {
+            let explicit_url = config
+                .computer_base_url
+                .clone()
+                .filter(|u| !u.trim().is_empty());
+            match explicit_url {
+                Some(base_url) => {
+                    match tokio::time::timeout(
+                        HEALTH_PROBE_TIMEOUT,
+                        computer.probe_health(&base_url),
+                    )
+                    .await
+                    {
+                        Ok(true) => "ready".to_owned(),
+                        // On-demand cloud / local-vm sandboxes may be hibernated when idle;
+                        // an unreachable endpoint MUST report `on_demand` rather than degrading health to 503.
+                        _ => "on_demand".to_owned(),
+                    }
+                }
+                None => "on_demand".to_owned(),
+            }
+        }
+        SandboxProviderKind::Docker => {
+            let explicit_url = config
+                .computer_base_url
+                .clone()
+                .filter(|u| !u.trim().is_empty());
+            let target_url = if explicit_url.is_some() {
+                explicit_url
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT base_url FROM computers WHERE role = 'default' AND lifecycle_state IN ('ready', 'degraded') ORDER BY updated_at DESC LIMIT 1",
+                    )
+                    .fetch_optional(pool),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            };
 
-    let Some(base_url) = target_url else {
-        // Standalone worker mode without a configured external computer endpoint reports ready.
-        return "ready".to_owned();
-    };
+            let Some(base_url) = target_url else {
+                // Standalone worker mode without a configured external computer endpoint reports ready.
+                return "ready".to_owned();
+            };
 
-    match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, computer.probe_health(&base_url)).await {
-        Ok(true) => "ready".to_owned(),
-        _ => "unavailable".to_owned(),
+            match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, computer.probe_health(&base_url)).await
+            {
+                Ok(true) => "ready".to_owned(),
+                _ => "unavailable".to_owned(),
+            }
+        }
     }
 }
 

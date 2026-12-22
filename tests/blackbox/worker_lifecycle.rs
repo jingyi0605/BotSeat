@@ -47,8 +47,9 @@ async fn create_isolated_db_url() -> String {
 fn worker_init_fails_closed_on_enterprise_signal_without_external_db_never_touching_pgdata() {
     for (k, v) in [
         ("BOTSEAT_SERVER_KIND", "enterprise_employee_instance"),
-        ("OUTCOMEGO_HUB_URL", "https://hub.legacy.example"),
+        ("BOTSEAT_HUB_URL", "https://hub.example.com"),
         ("BOTSEAT_ENTERPRISE_ID", "ent-001"),
+        ("BOTSEAT_HUB_INSTANCE_TOKEN", "inst-tok-001"),
     ] {
         let pg_dir = TempDir::new().unwrap();
         let asset_dir = TempDir::new().unwrap();

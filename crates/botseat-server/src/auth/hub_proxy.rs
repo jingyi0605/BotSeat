@@ -1,5 +1,4 @@
-//! Enterprise Hub proxy dual-prefix Ed25519 signature verification (`x-botseat-hub-*` and
-//! legacy `x-outcomego-hub-*` with strict conflict rejection `400 hub_proxy_headers_conflict`)
+//! Enterprise Hub proxy Ed25519 signature verification (`x-botseat-hub-*` canonical header group)
 //! and idempotent Shadow Session persistence (`users.is_shadow = true`, `sessions.source = 'hub_shadow'`).
 
 use std::collections::HashMap;
@@ -27,7 +26,7 @@ const PUBLIC_KEY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const SHADOW_SESSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const SHADOW_SESSION_LIFETIME_HOURS: i64 = 24;
 
-/// Decoded JSON payload carried in `x-botseat-hub-context` / `x-outcomego-hub-context`.
+/// Decoded JSON payload carried in `x-botseat-hub-context`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubProxyContext {
@@ -58,9 +57,8 @@ pub struct HubProxyHeaders {
     pub key_id: Option<String>,
 }
 
-/// Extract Hub proxy headers from either `x-botseat-hub-*` or `x-outcomego-hub-*`.
-/// Returns `Ok(None)` when neither prefix is present, and `Err(400 hub_proxy_headers_conflict)`
-/// if both prefixes appear in the same request or are mixed.
+/// Extract canonical `x-botseat-hub-*` Hub proxy headers.
+/// Returns `Ok(None)` when no `x-botseat-hub-*` header is present.
 pub fn extract_hub_proxy_headers(headers: &HeaderMap) -> ApiResult<Option<HubProxyHeaders>> {
     let get = |name: &str| -> Option<String> {
         headers
@@ -76,34 +74,16 @@ pub fn extract_hub_proxy_headers(headers: &HeaderMap) -> ApiResult<Option<HubPro
     let bs_kid = get("x-botseat-hub-key-id");
     let any_bs = bs_ctx.is_some() || bs_sig.is_some() || bs_kid.is_some();
 
-    let og_ctx = get("x-outcomego-hub-context");
-    let og_sig = get("x-outcomego-hub-signature");
-    let og_kid = get("x-outcomego-hub-key-id");
-    let any_og = og_ctx.is_some() || og_sig.is_some() || og_kid.is_some();
-
-    if any_bs && any_og {
-        return Err(ApiError::bad_request(
-            "hub_proxy_headers_conflict",
-            "Conflicting x-botseat-hub-* and x-outcomego-hub-* headers cannot be mixed in one request",
-        ));
-    }
-
-    if !any_bs && !any_og {
+    if !any_bs {
         return Ok(None);
     }
 
-    let (prefix, ctx, sig, kid) = if any_bs {
-        ("x-botseat-hub", bs_ctx, bs_sig, bs_kid)
-    } else {
-        ("x-outcomego-hub", og_ctx, og_sig, og_kid)
-    };
-
-    match (ctx, sig) {
+    match (bs_ctx, bs_sig) {
         (Some(context_b64), Some(signature_b64)) => Ok(Some(HubProxyHeaders {
-            prefix,
+            prefix: "x-botseat-hub",
             context_b64,
             signature_b64,
-            key_id: kid,
+            key_id: bs_kid,
         })),
         _ => Err(ApiError::unauthorized(
             "unauthorized",
@@ -396,7 +376,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_either_prefix_rejects_conflict_and_verifies_ed25519() {
+    fn accepts_canonical_botseat_prefix_ignores_legacy_outcomego_and_verifies_ed25519() {
         let rng = SystemRandom::new();
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -420,7 +400,7 @@ mod tests {
         let sig = kp.sign(ctx_b64.as_bytes());
         let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
 
-        // 1. x-botseat-hub-* works
+        // 1. Canonical x-botseat-hub-* works
         let mut h1 = HeaderMap::new();
         h1.insert(
             "x-botseat-hub-context",
@@ -436,7 +416,7 @@ mod tests {
             verify_hub_proxy_signature(&extracted, &decoded_pub, Some("ent-1"), now).unwrap();
         assert_eq!(verified.member_id, "mem-42");
 
-        // 2. x-outcomego-hub-* works
+        // 2. Legacy x-outcomego-hub-* headers are no longer recognized as Hub proxy auth
         let mut h2 = HeaderMap::new();
         h2.insert(
             "x-outcomego-hub-context",
@@ -446,22 +426,16 @@ mod tests {
             "x-outcomego-hub-signature",
             HeaderValue::from_str(&sig_b64).unwrap(),
         );
-        let extracted2 = extract_hub_proxy_headers(&h2).unwrap().unwrap();
-        assert_eq!(extracted2.prefix, "x-outcomego-hub");
-        assert!(verify_hub_proxy_signature(&extracted2, &decoded_pub, Some("ent-1"), now).is_ok());
+        assert!(extract_hub_proxy_headers(&h2).unwrap().is_none());
 
-        // 3. Mixed headers return 400 hub_proxy_headers_conflict
-        let mut h_conflict = HeaderMap::new();
-        h_conflict.insert(
+        // 3. Incomplete x-botseat-hub-* returns 401
+        let mut h_incomplete = HeaderMap::new();
+        h_incomplete.insert(
             "x-botseat-hub-context",
             HeaderValue::from_str(&ctx_b64).unwrap(),
         );
-        h_conflict.insert(
-            "x-outcomego-hub-signature",
-            HeaderValue::from_str(&sig_b64).unwrap(),
-        );
-        let err = extract_hub_proxy_headers(&h_conflict).unwrap_err();
-        assert_eq!(err.status_code(), axum::http::StatusCode::BAD_REQUEST);
+        let err = extract_hub_proxy_headers(&h_incomplete).unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::UNAUTHORIZED);
 
         // 4. Stale timestamp (> 5 min) rejected with 401
         let stale = now + ChronoDuration::minutes(6);

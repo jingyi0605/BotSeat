@@ -1,12 +1,14 @@
-//! Server configuration resolved from environment variables (supporting `BOTSEAT_*`
-//! and legacy `OUTCOMEGO_*` fallbacks).
+//! Server configuration resolved strictly from canonical `BOTSEAT_*` environment variables.
 
 use std::path::PathBuf;
 
 use botseat_core::{
-    AuthMode, CoreError, DbMode, ResolvedSpaceEnv, ServerKind, SpaceEnvResolver, SpacePolicyState,
-    SpaceType,
+    AuthMode, CoreError, DbMode, ResolvedSpaceEnv, SandboxProviderKind, ServerKind,
+    SpaceEnvResolver, SpacePolicyState, SpaceType,
 };
+
+pub const DEFAULT_PI_BRIDGE_SOCKET: &str = "/run/botseat/pi-bridge.sock";
+pub const DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS: u64 = 300;
 
 /// Remote access proxy mode (`BOTSEAT_ACCESS_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub struct ServerConfig {
     pub computer_base_url: Option<String>,
     pub computer_control_token: Option<String>,
     pub inference_probe_url: Option<String>,
+    pub pi_bridge_socket_path: PathBuf,
+    pub pi_bridge_idle_timeout_secs: u64,
     pub asset_root: PathBuf,
     pub web_root: Option<PathBuf>,
     pub location_enabled: bool,
@@ -54,47 +58,35 @@ pub struct ServerConfig {
     pub cookie_secure: bool,
 }
 
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|s| !s.trim().is_empty())
+}
+
 impl ServerConfig {
     /// Load configuration from process environment variables.
     pub fn from_env() -> Result<Self, CoreError> {
         let space_env = SpaceEnvResolver::resolve(|k| std::env::var(k).ok())?;
-        let env_or_legacy = |primary: &str, legacy: &str| -> Option<String> {
-            std::env::var(primary)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var(legacy).ok().filter(|s| !s.trim().is_empty()))
-        };
 
-        let host = std::env::var("BOTSEAT_SERVER_HOST")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "0.0.0.0".to_owned());
+        let host = env_non_empty("BOTSEAT_SERVER_HOST").unwrap_or_else(|| "0.0.0.0".to_owned());
         let port = std::env::var("BOTSEAT_PORT")
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(8787);
 
-        let asset_root = std::env::var("BOTSEAT_ASSET_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let asset_root = env_non_empty("BOTSEAT_ASSET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/assets"));
 
-        let auth_secret = match env_or_legacy("BOTSEAT_AUTH_SECRET", "OUTCOMEGO_AUTH_SECRET") {
+        let auth_secret = match env_non_empty("BOTSEAT_AUTH_SECRET") {
             Some(s) => s.into_bytes(),
             None => load_or_generate_auth_secret(&asset_root),
         };
 
-        let control_token = env_or_legacy("BOTSEAT_CONTROL_TOKEN", "OUTCOMEGO_CONTROL_TOKEN");
+        let control_token = env_non_empty("BOTSEAT_CONTROL_TOKEN");
+        let hub_public_key_pem = env_non_empty("BOTSEAT_HUB_PUBLIC_KEY_PEM");
+        let access_mode = AccessMode::parse(env_non_empty("BOTSEAT_ACCESS_MODE").as_deref());
 
-        let hub_public_key_pem =
-            env_or_legacy("BOTSEAT_HUB_PUBLIC_KEY_PEM", "OUTCOMEGO_HUB_PUBLIC_KEY_PEM");
-
-        let access_mode = AccessMode::parse(
-            env_or_legacy("BOTSEAT_ACCESS_MODE", "OUTCOMEGO_ACCESS_MODE").as_deref(),
-        );
-
-        let trusted_origins = env_or_legacy("BOTSEAT_TRUSTED_ORIGINS", "OUTCOMEGO_TRUSTED_ORIGINS")
+        let trusted_origins = env_non_empty("BOTSEAT_TRUSTED_ORIGINS")
             .map(|s| {
                 s.split(',')
                     .map(str::trim)
@@ -104,29 +96,26 @@ impl ServerConfig {
             })
             .unwrap_or_default();
 
-        let computer_base_url = env_or_legacy("BOTSEAT_COMPUTER_URL", "OUTCOMEGO_COMPUTER_URL");
-        let computer_control_token = env_or_legacy(
-            "BOTSEAT_COMPUTER_CONTROL_TOKEN",
-            "OUTCOMEGO_COMPUTER_CONTROL_TOKEN",
-        );
-        let inference_probe_url = env_or_legacy(
-            "BOTSEAT_INFERENCE_PROBE_URL",
-            "OUTCOMEGO_INFERENCE_PROBE_URL",
-        );
+        let computer_base_url = env_non_empty("BOTSEAT_COMPUTER_URL");
+        let computer_control_token = env_non_empty("BOTSEAT_COMPUTER_CONTROL_TOKEN");
+        let inference_probe_url = env_non_empty("BOTSEAT_INFERENCE_PROBE_URL");
 
-        let web_root = std::env::var("BOTSEAT_WEB_ROOT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
+        let pi_bridge_socket_path = env_non_empty("BOTSEAT_PI_BRIDGE_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PI_BRIDGE_SOCKET));
+        let pi_bridge_idle_timeout_secs = env_non_empty("BOTSEAT_PI_BRIDGE_IDLE_TIMEOUT_SECS")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .unwrap_or(DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS);
+
+        let web_root = env_non_empty("BOTSEAT_WEB_ROOT").map(PathBuf::from);
 
         let location_enabled = std::env::var("BOTSEAT_LOCATION_ENABLED")
             .ok()
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
             .unwrap_or(false);
 
-        let release_version = std::env::var("BOTSEAT_RELEASE_VERSION")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let release_version = env_non_empty("BOTSEAT_RELEASE_VERSION")
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
         let default_update_channel = std::env::var("BOTSEAT_UPDATE_CHANNEL")
@@ -151,6 +140,8 @@ impl ServerConfig {
             computer_base_url,
             computer_control_token,
             inference_probe_url,
+            pi_bridge_socket_path,
+            pi_bridge_idle_timeout_secs,
             asset_root,
             web_root,
             location_enabled,
@@ -177,6 +168,7 @@ impl ServerConfig {
                 db_mode: DbMode::External,
                 database_url: None,
                 auth_mode: AuthMode::Required,
+                sandbox_provider: SandboxProviderKind::Docker,
                 enterprise_id: None,
                 enterprise_name: None,
                 hub_url: None,
@@ -191,6 +183,8 @@ impl ServerConfig {
             computer_base_url: None,
             computer_control_token: None,
             inference_probe_url: None,
+            pi_bridge_socket_path: PathBuf::from(DEFAULT_PI_BRIDGE_SOCKET),
+            pi_bridge_idle_timeout_secs: DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS,
             asset_root,
             web_root: None,
             location_enabled: true,

@@ -1,8 +1,8 @@
 //! Enterprise Space Fail-Closed Model Guard.
 //!
 //! Checks BOTH current process environment AND target installation `.env`.
-//! If either indicates an enterprise employee instance (via `BOTSEAT_SERVER_KIND`,
-//! `OUTCOMEGO_SERVER_KIND`, or any Hub/Enterprise signal), rejects all model/provider mutations
+//! If either indicates an enterprise employee instance (via canonical `BOTSEAT_SERVER_KIND`
+//! or any canonical `BOTSEAT_*` Hub/Enterprise signal), rejects all model/provider mutations
 //! with error code `enterprise_model_managed_by_hub` (exit code `2`) while permitting
 //! read-only `botseat model usage`.
 

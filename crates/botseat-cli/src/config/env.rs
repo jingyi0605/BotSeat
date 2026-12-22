@@ -1,20 +1,21 @@
-//! `.env` file parser/serializer, 64-hex secret generation, and unified Space/DB resolver.
+//! `.env` file parser/serializer, 64-hex secret generation, and unified Space/DB/Sandbox resolver
+//! backed directly by `botseat_core::{SpaceEnvResolver, DbMode, SandboxProviderKind}`.
 //!
-//! Architectural invariant (Spec 003):
-//! - Space mode is determined SOLELY by `BOTSEAT_SERVER_KIND` (fallback `OUTCOMEGO_SERVER_KIND`),
-//!   NEVER `BOTSEAT_SPACE_MODE`, plus enterprise signals (`BOTSEAT_HUB_URL`, `BOTSEAT_ENTERPRISE_ID`,
-//!   `BOTSEAT_HUB_INSTANCE_TOKEN` and their `OUTCOMEGO_*` equivalents).
+//! Architectural invariants (Spec 003 + 2026-12-22 decision):
+//! - Single source of truth: delegates canonical `BOTSEAT_*` parsing to `botseat_core::SpaceEnvResolver`
+//!   with ZERO `OUTCOMEGO_*` legacy fallbacks.
 //! - `BOTSEAT_DB_MODE` (`embedded` | `external`) decides database location only.
-//! - Personal space defaults to `embedded` (fresh `botseat_worker_pg`) and also permits `external`.
-//! - Enterprise space (or any enterprise signal) with incomplete external `DATABASE_URL` fails closed
-//!   before touching any data directory or running `initdb`.
+//! - `BOTSEAT_SANDBOX_PROVIDER` (`none` | `docker` | `local-vm` | `wuying` | `e2b` | `daytona` | `boat`)
+//!   controls Compose topology (`direct` vs `worker-only`) and `BOTSEAT_COMPUTER_URL`.
+//! - Enterprise space (or any canonical `BOTSEAT_*` enterprise signal) with incomplete external
+//!   `DATABASE_URL` fails closed before touching any data directory or running `initdb`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use botseat_core::{ServerKind, SpaceType};
+pub use botseat_core::{DbMode, SandboxProviderKind};
+use botseat_core::{ServerKind, SpaceEnvResolver as CoreSpaceEnvResolver, SpaceType};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 
 use crate::config::atomic::write_atomic_0600;
 use crate::errors::{CliError, CliResult, DeployErrorCode};
@@ -27,37 +28,13 @@ pub const REQUIRED_SECRET_KEYS: &[&str] = &[
     "BOTSEAT_ENCRYPTION_SECRET",
 ];
 
-/// Database placement mode (`BOTSEAT_DB_MODE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DbMode {
-    Embedded,
-    External,
-}
-
-impl DbMode {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Embedded => "embedded",
-            Self::External => "external",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "embedded" => Some(Self::Embedded),
-            "external" => Some(Self::External),
-            _ => None,
-        }
-    }
-}
-
-/// Resolved space & database configuration produced by `SpaceEnvResolver`.
+/// Resolved space, database, and sandbox configuration produced by `SpaceEnvResolver`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSpaceDb {
     pub server_kind: ServerKind,
     pub space_type: SpaceType,
     pub db_mode: DbMode,
+    pub sandbox_provider: SandboxProviderKind,
     pub database_url: Option<String>,
     pub enterprise_signals: Vec<String>,
 }
@@ -75,25 +52,68 @@ impl ResolvedSpaceDb {
     }
 }
 
-/// Unified Space + Database resolver shared by CLI commands, Compose generation, and guards.
+/// Unified Space + Database + Sandbox resolver shared by CLI commands, Compose generation, and guards.
+///
+/// Delegates canonical parsing and validation to `botseat_core::SpaceEnvResolver`.
 pub struct SpaceEnvResolver;
 
 impl SpaceEnvResolver {
-    /// Resolve space kind and database mode from merged process env + `.env` map.
-    /// Fails closed whenever any enterprise signal is present without complete external DB config.
+    /// Resolve space kind, database mode, and sandbox provider from merged process env + `.env` map.
+    /// Fails closed whenever any canonical `BOTSEAT_*` enterprise signal is present without complete
+    /// external DB configuration.
     pub fn resolve(
         process_env: &BTreeMap<String, String>,
         file_env: &BTreeMap<String, String>,
     ) -> CliResult<ResolvedSpaceDb> {
-        let lookup = |primary: &str, legacy: Option<&str>| -> Option<String> {
-            for map in [process_env, file_env] {
-                if let Some(v) = map.get(primary)
-                    && !v.trim().is_empty()
-                {
-                    return Some(v.trim().to_owned());
+        let mut enterprise_signals = Vec::new();
+        for key in [
+            "BOTSEAT_HUB_URL",
+            "BOTSEAT_ENTERPRISE_ID",
+            "BOTSEAT_HUB_INSTANCE_TOKEN",
+        ] {
+            let present = process_env.get(key).is_some_and(|v| !v.trim().is_empty())
+                || file_env.get(key).is_some_and(|v| !v.trim().is_empty());
+            if present {
+                enterprise_signals.push(key.to_owned());
+            }
+        }
+
+        // Validate BOTSEAT_SERVER_KIND in both maps so invalid values are never masked, and
+        // preserve fail-closed enterprise union across process_env + file_env.
+        let mut invalid_server_kind: Option<String> = None;
+        for map in [process_env, file_env] {
+            if let Some(raw) = map.get("BOTSEAT_SERVER_KIND") {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                if let Some(leg) = legacy
-                    && let Some(v) = map.get(leg)
+                match trimmed.parse::<ServerKind>() {
+                    Ok(ServerKind::EnterpriseEmployeeInstance) => {
+                        enterprise_signals
+                            .push("BOTSEAT_SERVER_KIND=enterprise_employee_instance".to_owned());
+                    }
+                    Ok(ServerKind::Personal) => {}
+                    Err(_) => {
+                        invalid_server_kind = Some(trimmed.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let union_has_enterprise = Self::is_enterprise_active(process_env, file_env);
+
+        let merged = |key: &str| -> Option<String> {
+            if key == "BOTSEAT_SERVER_KIND" {
+                if let Some(bad) = &invalid_server_kind {
+                    return Some(bad.clone());
+                }
+                if union_has_enterprise {
+                    return Some("enterprise_employee_instance".to_owned());
+                }
+            }
+            for map in [process_env, file_env] {
+                if let Some(v) = map.get(key)
                     && !v.trim().is_empty()
                 {
                     return Some(v.trim().to_owned());
@@ -102,131 +122,102 @@ impl SpaceEnvResolver {
             None
         };
 
-        // Collect all enterprise signals across BOTH process_env and file_env (fail-closed union).
-        let mut enterprise_signals = Vec::new();
-        let signal_keys = [
-            "BOTSEAT_HUB_URL",
-            "OUTCOMEGO_HUB_URL",
-            "BOTSEAT_ENTERPRISE_ID",
-            "OUTCOMEGO_ENTERPRISE_ID",
-            "BOTSEAT_HUB_INSTANCE_TOKEN",
-            "OUTCOMEGO_HUB_INSTANCE_TOKEN",
-        ];
-        for key in signal_keys {
-            let present = process_env.get(key).is_some_and(|v| !v.trim().is_empty())
-                || file_env.get(key).is_some_and(|v| !v.trim().is_empty());
-            if present {
-                enterprise_signals.push(key.to_owned());
-            }
-        }
-
-        // Check BOTSEAT_SERVER_KIND (fallback OUTCOMEGO_SERVER_KIND) across BOTH sources.
-        let mut explicit_enterprise_kind = false;
-        for map in [process_env, file_env] {
-            for key in ["BOTSEAT_SERVER_KIND", "OUTCOMEGO_SERVER_KIND"] {
-                if let Some(raw) = map.get(key) {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    match trimmed.parse::<ServerKind>() {
-                        Ok(ServerKind::EnterpriseEmployeeInstance) => {
-                            explicit_enterprise_kind = true;
-                            enterprise_signals.push(format!("{key}=enterprise_employee_instance"));
-                        }
-                        Ok(ServerKind::Personal) => {}
-                        Err(_) => {
-                            return Err(CliError::invalid_input(format!(
-                                "Invalid {key} value `{trimmed}`: expected `personal` or `enterprise_employee_instance`"
-                            )));
-                        }
-                    }
+        let resolved = CoreSpaceEnvResolver::resolve(merged).map_err(|err| {
+            let code = match err.code() {
+                "enterprise_embedded_db_forbidden" | "enterprise_external_db_required" => {
+                    DeployErrorCode::EnterpriseDbIncomplete
                 }
-            }
-        }
+                _ => DeployErrorCode::InvalidInput,
+            };
+            CliError::new(code, err.message().to_owned())
+        })?;
 
-        let is_enterprise = explicit_enterprise_kind || !enterprise_signals.is_empty();
-        let server_kind = if is_enterprise {
-            ServerKind::EnterpriseEmployeeInstance
-        } else {
-            ServerKind::Personal
-        };
-        let space_type = if is_enterprise {
-            SpaceType::Enterprise
-        } else {
-            SpaceType::Personal
-        };
-
-        let raw_db_mode = lookup("BOTSEAT_DB_MODE", Some("OUTCOMEGO_DB_MODE"));
-        let database_url = lookup("DATABASE_URL", Some("BOTSEAT_DATABASE_URL"));
-
-        let db_mode = if let Some(raw) = raw_db_mode {
-            DbMode::parse(&raw).ok_or_else(|| {
-                CliError::invalid_input(format!(
-                    "Invalid BOTSEAT_DB_MODE `{raw}`: expected `embedded` or `external`"
-                ))
-            })?
-        } else if is_enterprise {
-            DbMode::External
-        } else {
-            DbMode::Embedded
-        };
-
-        // Fail-Closed check: Enterprise space MUST use external DB with a valid postgres URL.
-        if is_enterprise {
-            if db_mode != DbMode::External {
-                return Err(CliError::new(
-                    DeployErrorCode::EnterpriseDbIncomplete,
-                    format!(
-                        "Fail-Closed: enterprise signals detected ({}) but BOTSEAT_DB_MODE is `embedded`. Enterprise employee instances must use BOTSEAT_DB_MODE=external with an external PostgreSQL 17 DATABASE_URL; embedded PG17 is strictly forbidden.",
-                        enterprise_signals.join(", ")
-                    ),
-                ));
-            }
-            validate_external_database_url(database_url.as_deref(), true)?;
-        } else if db_mode == DbMode::External {
-            validate_external_database_url(database_url.as_deref(), false)?;
+        if resolved.db_mode == DbMode::External {
+            validate_external_database_url(
+                resolved.database_url.as_deref(),
+                resolved.has_enterprise_signal,
+            )?;
         }
 
         Ok(ResolvedSpaceDb {
-            server_kind,
-            space_type,
-            db_mode,
-            database_url,
+            server_kind: resolved.server_kind,
+            space_type: resolved.space_type,
+            db_mode: resolved.db_mode,
+            sandbox_provider: resolved.sandbox_provider,
+            database_url: resolved.database_url,
             enterprise_signals,
         })
     }
 
     /// Lightweight fail-closed check for whether enterprise space is active (does NOT require DB URL).
+    /// Delegates directly to `botseat_core::SpaceEnvResolver::has_enterprise_signal`.
     pub fn is_enterprise_active(
         process_env: &BTreeMap<String, String>,
         file_env: &BTreeMap<String, String>,
     ) -> bool {
-        for map in [process_env, file_env] {
-            for key in ["BOTSEAT_SERVER_KIND", "OUTCOMEGO_SERVER_KIND"] {
-                if let Some(v) = map.get(key)
-                    && v.trim()
-                        .eq_ignore_ascii_case("enterprise_employee_instance")
-                {
-                    return true;
-                }
-            }
-            for key in [
-                "BOTSEAT_HUB_URL",
-                "OUTCOMEGO_HUB_URL",
-                "BOTSEAT_ENTERPRISE_ID",
-                "OUTCOMEGO_ENTERPRISE_ID",
-                "BOTSEAT_HUB_INSTANCE_TOKEN",
-                "OUTCOMEGO_HUB_INSTANCE_TOKEN",
-            ] {
-                if let Some(v) = map.get(key)
-                    && !v.trim().is_empty()
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        CoreSpaceEnvResolver::has_enterprise_signal(|k| process_env.get(k).cloned())
+            || CoreSpaceEnvResolver::has_enterprise_signal(|k| file_env.get(k).cloned())
+    }
+}
+
+/// Resolve `BOTSEAT_SANDBOX_PROVIDER` from an `.env` map (defaults to `SandboxProviderKind::Docker`).
+pub fn resolved_sandbox_provider(env: &BTreeMap<String, String>) -> SandboxProviderKind {
+    env.get("BOTSEAT_SANDBOX_PROVIDER")
+        .and_then(|raw| SandboxProviderKind::parse(raw))
+        .unwrap_or(SandboxProviderKind::Docker)
+}
+
+/// Build the canonical `COMPOSE_PROFILES` value for a sandbox provider plus optional profiles.
+pub fn compose_profiles_for(
+    sandbox_provider: SandboxProviderKind,
+    enable_https: bool,
+    enable_voice_local: bool,
+) -> String {
+    let mut profiles = vec![if sandbox_provider.requires_local_computer_container() {
+        "direct".to_owned()
+    } else {
+        "worker-only".to_owned()
+    }];
+    if enable_https {
+        profiles.push("https".to_owned());
+    }
+    if enable_voice_local {
+        profiles.push("voice-local".to_owned());
+    }
+    profiles.join(",")
+}
+
+/// Apply `sandbox_provider` settings (`BOTSEAT_SANDBOX_PROVIDER`, `BOTSEAT_COMPUTER_URL`,
+/// and base profile in `COMPOSE_PROFILES`) to an `.env` map while preserving `https`/`voice-local`.
+pub fn apply_sandbox_provider_to_env(
+    env: &mut BTreeMap<String, String>,
+    sandbox_provider: SandboxProviderKind,
+) {
+    let existing_profiles = env
+        .get("COMPOSE_PROFILES")
+        .map(String::as_str)
+        .unwrap_or("");
+    let enable_https = existing_profiles.split(',').any(|p| p.trim() == "https")
+        || env.get("BOTSEAT_ACCESS_MODE").map(String::as_str) == Some("https");
+    let enable_voice_local = existing_profiles
+        .split(',')
+        .any(|p| p.trim() == "voice-local");
+
+    env.insert(
+        "BOTSEAT_SANDBOX_PROVIDER".to_owned(),
+        sandbox_provider.as_str().to_owned(),
+    );
+    env.insert(
+        "COMPOSE_PROFILES".to_owned(),
+        compose_profiles_for(sandbox_provider, enable_https, enable_voice_local),
+    );
+    if sandbox_provider.requires_local_computer_container() {
+        env.insert(
+            "BOTSEAT_COMPUTER_URL".to_owned(),
+            "http://computer:8790".to_owned(),
+        );
+    } else {
+        env.insert("BOTSEAT_COMPUTER_URL".to_owned(), String::new());
     }
 }
 
@@ -289,20 +280,34 @@ pub fn ensure_required_secrets(env: &mut BTreeMap<String, String>) {
     }
 }
 
-/// Build a default personal-space `.env` map for a fresh dual-container installation.
-pub fn default_personal_env(
+/// Build an initial `.env` map for a fresh installation configured for `sandbox_provider`.
+pub fn generate_initial_env(
     version: &str,
     api_port: u16,
     computer_mem_bytes: u64,
     desktop_mem_bytes: u64,
     worker_concurrency: u32,
+    sandbox_provider: SandboxProviderKind,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("BOTSEAT_VERSION".to_owned(), version.to_owned());
     env.insert("BOTSEAT_SERVER_KIND".to_owned(), "personal".to_owned());
     env.insert("BOTSEAT_DB_MODE".to_owned(), "embedded".to_owned());
     env.insert("BOTSEAT_ACCESS_MODE".to_owned(), "local".to_owned());
-    env.insert("COMPOSE_PROFILES".to_owned(), "direct".to_owned());
+    env.insert(
+        "BOTSEAT_SANDBOX_PROVIDER".to_owned(),
+        sandbox_provider.as_str().to_owned(),
+    );
+    if sandbox_provider.requires_local_computer_container() {
+        env.insert("COMPOSE_PROFILES".to_owned(), "direct".to_owned());
+        env.insert(
+            "BOTSEAT_COMPUTER_URL".to_owned(),
+            "http://computer:8790".to_owned(),
+        );
+    } else {
+        env.insert("COMPOSE_PROFILES".to_owned(), "worker-only".to_owned());
+        env.insert("BOTSEAT_COMPUTER_URL".to_owned(), String::new());
+    }
     env.insert("BOTSEAT_BIND_HOST".to_owned(), "127.0.0.1".to_owned());
     env.insert(
         "BOTSEAT_VIEWER_BIND_HOST".to_owned(),
@@ -319,20 +324,40 @@ pub fn default_personal_env(
     };
     env.insert("BOTSEAT_UPDATE_CHANNEL".to_owned(), channel.to_owned());
     env.insert("BOTSEAT_BACKUP_RETENTION_COUNT".to_owned(), "3".to_owned());
-    env.insert(
-        "BOTSEAT_COMPUTER_MEMORY_LIMIT".to_owned(),
-        format_bytes_docker(computer_mem_bytes),
-    );
-    env.insert(
-        "DESKTOP_MEMORY_LIMIT".to_owned(),
-        format_bytes_docker(desktop_mem_bytes),
-    );
+    if sandbox_provider.requires_local_computer_container() {
+        env.insert(
+            "BOTSEAT_COMPUTER_MEMORY_LIMIT".to_owned(),
+            format_bytes_docker(computer_mem_bytes),
+        );
+        env.insert(
+            "DESKTOP_MEMORY_LIMIT".to_owned(),
+            format_bytes_docker(desktop_mem_bytes),
+        );
+    }
     env.insert(
         "BOTSEAT_WORKER_CONCURRENCY".to_owned(),
         worker_concurrency.to_string(),
     );
     ensure_required_secrets(&mut env);
     env
+}
+
+/// Build a default personal-space `.env` map for a fresh dual-container (`docker`) installation.
+pub fn default_personal_env(
+    version: &str,
+    api_port: u16,
+    computer_mem_bytes: u64,
+    desktop_mem_bytes: u64,
+    worker_concurrency: u32,
+) -> BTreeMap<String, String> {
+    generate_initial_env(
+        version,
+        api_port,
+        computer_mem_bytes,
+        desktop_mem_bytes,
+        worker_concurrency,
+        SandboxProviderKind::Docker,
+    )
 }
 
 /// Format bytes into Docker Compose memory notation (`4096m` or `4g`).
@@ -469,16 +494,19 @@ mod tests {
         let r1 = SpaceEnvResolver::resolve(&proc_env, &file_env).unwrap();
         assert_eq!(r1.space_type, SpaceType::Personal);
         assert_eq!(r1.db_mode, DbMode::Embedded);
+        assert_eq!(r1.sandbox_provider, SandboxProviderKind::Docker);
 
-        // Personal space ALSO permits external PG17.
+        // Personal space ALSO permits external PG17 and non-docker sandboxes.
         file_env.insert("BOTSEAT_DB_MODE".to_owned(), "external".to_owned());
         file_env.insert(
             "DATABASE_URL".to_owned(),
             "postgres://u:p@db.local:5432/botseat".to_owned(),
         );
+        file_env.insert("BOTSEAT_SANDBOX_PROVIDER".to_owned(), "none".to_owned());
         let r2 = SpaceEnvResolver::resolve(&proc_env, &file_env).unwrap();
         assert_eq!(r2.space_type, SpaceType::Personal);
         assert_eq!(r2.db_mode, DbMode::External);
+        assert_eq!(r2.sandbox_provider, SandboxProviderKind::None);
     }
 
     #[test]
@@ -503,6 +531,54 @@ mod tests {
         proc_env.insert("BOTSEAT_DB_MODE".to_owned(), "embedded".to_owned());
         let err2 = SpaceEnvResolver::resolve(&proc_env, &file_env).unwrap_err();
         assert_eq!(err2.code, DeployErrorCode::EnterpriseDbIncomplete);
+    }
+
+    #[test]
+    fn legacy_outcomego_env_vars_are_not_recognized_by_cli() {
+        let mut proc_env = BTreeMap::new();
+        proc_env.insert(
+            "OUTCOMEGO_SERVER_KIND".to_owned(),
+            "enterprise_employee_instance".to_owned(),
+        );
+        proc_env.insert(
+            "OUTCOMEGO_HUB_URL".to_owned(),
+            "https://legacy.example".to_owned(),
+        );
+        assert!(!SpaceEnvResolver::is_enterprise_active(
+            &proc_env,
+            &BTreeMap::new()
+        ));
+        let resolved = SpaceEnvResolver::resolve(&proc_env, &BTreeMap::new()).unwrap();
+        assert_eq!(resolved.space_type, SpaceType::Personal);
+        assert_eq!(resolved.db_mode, DbMode::Embedded);
+    }
+
+    #[test]
+    fn generate_initial_env_sets_profiles_and_computer_url_per_sandbox() {
+        let docker_env = generate_initial_env(
+            "0.1.0",
+            8787,
+            4 * 1024 * 1024 * 1024,
+            2 * 1024 * 1024 * 1024,
+            4,
+            SandboxProviderKind::Docker,
+        );
+        assert_eq!(docker_env["BOTSEAT_SANDBOX_PROVIDER"], "docker");
+        assert_eq!(docker_env["COMPOSE_PROFILES"], "direct");
+        assert_eq!(docker_env["BOTSEAT_COMPUTER_URL"], "http://computer:8790");
+
+        let none_env = generate_initial_env(
+            "0.1.0",
+            8787,
+            4 * 1024 * 1024 * 1024,
+            2 * 1024 * 1024 * 1024,
+            4,
+            SandboxProviderKind::None,
+        );
+        assert_eq!(none_env["BOTSEAT_SANDBOX_PROVIDER"], "none");
+        assert_eq!(none_env["COMPOSE_PROFILES"], "worker-only");
+        assert_eq!(none_env["BOTSEAT_COMPUTER_URL"], "");
+        assert!(!none_env.contains_key("BOTSEAT_COMPUTER_MEMORY_LIMIT"));
     }
 
     #[test]

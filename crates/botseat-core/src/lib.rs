@@ -19,4 +19,4 @@ pub use space::{
     ENTERPRISE_EXIT_NOTICE_CAPABILITY, MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES, OwnershipGuard,
     SpaceContext, SpacePolicyGuard,
 };
-pub use space_env::{AuthMode, DbMode, ResolvedSpaceEnv, SpaceEnvResolver};
+pub use space_env::{AuthMode, DbMode, ResolvedSpaceEnv, SandboxProviderKind, SpaceEnvResolver};

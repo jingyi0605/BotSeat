@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 
 use crate::args::{ProxyCommand, ProxySubcommand};
 use crate::commands::CommandContext;
-use crate::compose::ComposeProject;
+use crate::compose::{ComposeProject, expected_services};
 use crate::config::atomic::write_atomic_0600;
 use crate::config::env::{read_env_file, write_env_file};
 use crate::config::manifest::InstallationManifest;
@@ -248,20 +248,20 @@ pub async fn run(ctx: &CommandContext, cmd: &ProxyCommand) -> CliResult<String> 
                 }
 
                 let project = ComposeProject::from_installation(&ctx.paths, &manifest);
-                let up_out = project.run(
-                    provider.as_ref(),
-                    ctx.runner.as_ref(),
-                    &[
-                        "up".to_owned(),
-                        "--detach".to_owned(),
-                        "--no-deps".to_owned(),
-                        "worker".to_owned(),
-                        "computer".to_owned(),
-                    ],
-                )?;
+                let mut up_args = vec![
+                    "up".to_owned(),
+                    "--detach".to_owned(),
+                    "--no-deps".to_owned(),
+                ];
+                let core_targets: Vec<String> = expected_services(&file_env)
+                    .into_iter()
+                    .filter(|s| s == "worker" || s == "computer")
+                    .collect();
+                up_args.extend(core_targets);
+                let up_out = project.run(provider.as_ref(), ctx.runner.as_ref(), &up_args)?;
                 if !up_out.success() {
                     return Err(CliError::unknown(format!(
-                        "Failed to rebuild dual containers with proxy settings: {}",
+                        "Failed to rebuild containers with proxy settings: {}",
                         redactor.redact(up_out.stderr.trim())
                     )));
                 }
@@ -309,16 +309,20 @@ pub async fn run(ctx: &CommandContext, cmd: &ProxyCommand) -> CliResult<String> 
                     );
                 }
                 let project = ComposeProject::from_installation(&ctx.paths, &manifest);
+                let mut rb_args = vec![
+                    "up".to_owned(),
+                    "--detach".to_owned(),
+                    "--no-deps".to_owned(),
+                ];
+                let rb_targets: Vec<String> = expected_services(&file_env)
+                    .into_iter()
+                    .filter(|s| s == "worker" || s == "computer")
+                    .collect();
+                rb_args.extend(rb_targets);
                 let _ = project.run_with_timeout(
                     provider.as_ref(),
                     ctx.runner.as_ref(),
-                    &[
-                        "up".to_owned(),
-                        "--detach".to_owned(),
-                        "--no-deps".to_owned(),
-                        "worker".to_owned(),
-                        "computer".to_owned(),
-                    ],
+                    &rb_args,
                     Some(crate::process::TIMEOUT_COMPOSE_UP_WAIT),
                 );
                 return Err(CliError::unknown(redactor.redact(&err.message)));

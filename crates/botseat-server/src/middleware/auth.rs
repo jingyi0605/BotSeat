@@ -1,5 +1,5 @@
 //! Path prefix normalization (`/api/v0/...` -> `/api/...`) and unified authentication,
-//! Hub proxy dual-prefix Ed25519 verification, enterprise capability gate (`426`),
+//! canonical `x-botseat-hub-*` Ed25519 verification, enterprise capability gate (`426`),
 //! and internal control-token verification.
 
 use std::task::{Context, Poll};
@@ -135,7 +135,7 @@ async fn authenticate_business_request(
 ) -> ApiResult<AuthContext> {
     let cfg = &state.config;
 
-    // Step A: Detect Hub proxy headers first so mixed-prefix conflicts ALWAYS return 400
+    // Step A: Extract canonical `x-botseat-hub-*` Hub proxy headers
     let hub_headers = extract_hub_proxy_headers(headers)?;
 
     // Step B: Enterprise mandatory client capabilities gate (`426 enterprise_capability_missing`)
@@ -260,7 +260,6 @@ async fn authenticate_business_request(
 fn extract_client_capabilities(headers: &HeaderMap) -> Vec<String> {
     let raw = headers
         .get("x-botseat-client-capabilities")
-        .or_else(|| headers.get("x-outcomego-client-capabilities"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
 

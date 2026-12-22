@@ -368,8 +368,8 @@
 
 ## 阶段 6：2026-12-22 架构增量适配（BYO Sandbox 单容器编排 + 去旧 Hub 兼容）
 
-- [ ] 6.1 完成 `Spec 003` 2026-12-22 架构增量收口（基于已完成阶段 1～5 增量改造）
-  - 状态：TODO
+- [x] 6.1 完成 `Spec 003` 2026-12-22 架构增量收口（基于已完成阶段 1～5 增量改造）
+  - 状态：DONE
   - 这一步到底做什么：在不破坏已通过验收的阶段 1～5 主链路前提下，按 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md) §3.1 完成 3 处精准增量改动：
     1. **新增 `--sandbox` / `BOTSEAT_SANDBOX_PROVIDER` 编排模式**：支持 `none` / `docker`（默认）/ `local-vm` / `wuying` / `e2b` / `daytona` / `boat`，非 `docker` 模式通过 `COMPOSE_PROFILES=worker-only` 仅拉取并启动单 `worker` 容器；
     2. **生命周期与诊断自适应**：当 `BOTSEAT_SANDBOX_PROVIDER != docker` 时，`bootstrap`/`status`/`doctor`/`start`/`stop`/`restart`/`update` 不再要求本地 `computer` 容器运行，改为按目标沙箱驱动探测配置与连通性（`none` 模式跳过沙箱探测）；

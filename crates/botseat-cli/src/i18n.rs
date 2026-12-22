@@ -76,9 +76,9 @@ GLOBAL OPTIONS:
   -v, --version             Show CLI version
 
 INSTALL & BOOTSTRAP:
-  install                   Download verified compose release and install dual-container stack
-  setup                     Interactive configuration wizard (6 remote access modes)
-  bootstrap                 Non-interactive deploy (stdin owner JSON + --json-progress NDJSON)
+  install                   Download verified compose release and install stack (--sandbox none|docker|local-vm|wuying|e2b|daytona|boat)
+  setup                     Interactive configuration wizard (6 remote access modes + --sandbox)
+  bootstrap                 Non-interactive deploy (stdin owner JSON + --json-progress NDJSON + --sandbox)
 
 STATUS, DIAGNOSTICS, UPDATE & MIGRATION:
   status, health            Read-only stack health & status snapshot (--json, --json-progress)
@@ -125,9 +125,9 @@ Run `botseat help <command>` for detailed options."#,
   -v, --version             显示 CLI 版本号
 
 安装与引导:
-  install                   下载并验签发布包，安装双容器核心栈（worker + computer）
-  setup                     交互式配置向导（支持 6 种远程访问模式）
-  bootstrap                 无交互一键部署（仅 stdin 读凭据 JSON + --json-progress NDJSON）
+  install                   下载并验签发布包，按 --sandbox（none|docker|local-vm|wuying|e2b|daytona|boat）安装栈
+  setup                     交互式配置向导（支持 6 种远程访问模式与 --sandbox 沙箱切换）
+  bootstrap                 无交互一键部署（仅 stdin 读凭据 JSON + --json-progress NDJSON + --sandbox）
 
 状态、诊断、升级与迁移:
   status, health            纯只读状态与健康快照（--json, --json-progress）
@@ -168,16 +168,16 @@ fn render_topic_help(lang: Language, topic: &str) -> String {
     let t = topic.trim().to_ascii_lowercase();
     let (en, zh) = match t.as_str() {
         "install" => (
-            "botseat install [--version <v>] [--repository <owner/repo>] [--compose-url <url>] [--checksum-url <url>] [--signature-url <url>] [--project-name <name>] [--image-prefix <prefix>] [--allow-prerelease] [--allow-unsigned] [--advanced] [--no-setup]",
-            "botseat install [--version <v>] [--repository <owner/repo>] [--compose-url <url>] [--checksum-url <url>] [--signature-url <url>] [--project-name <name>] [--image-prefix <prefix>] [--allow-prerelease] [--allow-unsigned] [--advanced] [--no-setup]\n下载并验签发布 Compose，原子写入 0600 配置并启动双容器栈。",
+            "botseat install [--version <v>] [--repository <owner/repo>] [--compose-url <url>] [--checksum-url <url>] [--signature-url <url>] [--project-name <name>] [--image-prefix <prefix>] [--sandbox <none|docker|local-vm|wuying|e2b|daytona|boat>] [--allow-prerelease] [--allow-unsigned] [--advanced] [--no-setup]",
+            "botseat install [--version <v>] [--repository <owner/repo>] [--compose-url <url>] [--checksum-url <url>] [--signature-url <url>] [--project-name <name>] [--image-prefix <prefix>] [--sandbox <none|docker|local-vm|wuying|e2b|daytona|boat>] [--allow-prerelease] [--allow-unsigned] [--advanced] [--no-setup]\n下载并验签发布 Compose，原子写入 0600 配置并按沙箱模式启动（docker 双容器或非 docker 单 worker 容器）。",
         ),
         "setup" => (
-            "botseat setup [--advanced]\nInteractive configuration wizard supporting 6 remote access modes (local, private, tailscale, https, proxy, http).",
-            "botseat setup [--advanced]\n交互配置向导，支持 6 种远程访问模式（local/private/tailscale/https/proxy/http）。",
+            "botseat setup [--advanced] [--sandbox <none|docker|local-vm|wuying|e2b|daytona|boat>]\nInteractive configuration wizard supporting 6 remote access modes (local, private, tailscale, https, proxy, http) and BYO sandbox selection.",
+            "botseat setup [--advanced] [--sandbox <none|docker|local-vm|wuying|e2b|daytona|boat>]\n交互配置向导，支持 6 种远程访问模式（local/private/tailscale/https/proxy/http）与 BYO 沙箱模式切换。",
         ),
         "bootstrap" => (
-            "botseat bootstrap [--json-progress] [--engine <auto|external|managed>] [--api-port <1..65535>] [--version <v>] [--accept-low-memory]\nReads owner credentials JSON strictly from non-TTY stdin (max 4096 bytes, 1500ms timeout).",
-            "botseat bootstrap [--json-progress] [--engine <auto|external|managed>] [--api-port <1..65535>] [--version <v>] [--accept-low-memory]\n无交互部署，仅从非 TTY stdin 读取所有者凭据 JSON（上限 4096 字节，超时 1500ms）。",
+            "botseat bootstrap [--json-progress] [--engine <auto|external|managed>] [--sandbox <none|docker|local-vm|wuying|e2b|daytona|boat>] [--api-port <1..65535>] [--version <v>] [--accept-low-memory]\nReads owner credentials JSON strictly from non-TTY stdin (max 4096 bytes, 1500ms timeout).",
+            "botseat bootstrap [--json-progress] [--engine <auto|external|managed>] [--sandbox <none|docker|local-vm|wuying|e2b|daytona|boat>] [--api-port <1..65535>] [--version <v>] [--accept-low-memory]\n无交互部署，仅从非 TTY stdin 读取所有者凭据 JSON（上限 4096 字节，超时 1500ms）；非 docker 沙箱模式仅启动单 worker 容器。",
         ),
         "status" | "health" => (
             "botseat status|health [--json] [--json-progress]\nStrictly read-only health and status check. Exit 0 when ready, 2 otherwise.",

@@ -163,6 +163,15 @@ fn blackbox_status_is_strictly_readonly_and_returns_expected_exit_codes() {
     assert_eq!(json_out.status.code(), Some(0));
     let snap: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(snap["stack"]["state"], "not-installed");
+    assert_eq!(snap["sandboxProvider"], "docker");
+
+    // Verify bilingual help mentions `--sandbox`
+    let help_install = Command::new(botseat_bin())
+        .args(["--language", "zh-CN", "help", "install"])
+        .output()
+        .unwrap();
+    assert!(help_install.status.success());
+    assert!(String::from_utf8_lossy(&help_install.stdout).contains("--sandbox"));
 
     let text_out = Command::new(botseat_bin())
         .arg("--dir")

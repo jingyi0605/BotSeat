@@ -2,6 +2,8 @@
 //! auto-migrations (sole migration executor), background worker loops, and `owner-credentials`
 //! stdin-only credential management (`FP-017`, `FP-018`).
 
+mod pi_bridge;
+
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -14,14 +16,23 @@ use base64::engine::general_purpose::STANDARD;
 use botseat_core::enums::SettingsNamespace;
 use botseat_db::{IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
 use botseat_server::{
-    AppState, EventWakeupHub, OwnerCredentialsInput, ServerConfig, build_app,
-    execute_owner_credentials,
+    AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, SandboxDriver, ServerConfig,
+    build_app, execute_owner_credentials,
 };
 use botseat_worker::{ApnsClient, ApnsConfig, FcmClient, FcmConfig, WorkerConfig, WorkerRuntime};
 use clap::{Parser, Subcommand, ValueEnum};
+use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+/// Optional dependency-injection hooks reserved for `Spec 007` (`SandboxDriver`)
+/// and `Spec 008` (`LlmGateway`).
+#[derive(Default)]
+struct DaemonRuntimeHooks {
+    llm_gateway: Option<Arc<dyn LlmGateway>>,
+    sandbox_driver: Option<Arc<dyn SandboxDriver>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DaemonRole {
@@ -135,6 +146,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         role = ?role,
         server_kind = config.space_env.server_kind.as_str(),
         db_mode = config.space_env.db_mode.as_str(),
+        sandbox_provider = config.space_env.sandbox_provider.as_str(),
         table_count = report.table_count,
         migration_ms = report.elapsed_ms,
         "Database migrations verified"
@@ -142,6 +154,31 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
 
     let cancel = CancellationToken::new();
     let wakeup = Arc::new(EventWakeupHub::new());
+    let hooks = DaemonRuntimeHooks::default();
+
+    // Host lazy on-demand `pi-model-bridge` supervisor (STRICTLY zero-start in enterprise space).
+    let pi_bridge = Arc::new(PiModelBridgeSupervisor::new(
+        PiModelBridgeConfig::from_server_config(&config),
+    ));
+    let pi_bridge_task = pi_bridge.spawn_lifecycle_task(cancel.clone());
+    if pi_bridge.is_enterprise() {
+        info!("Enterprise space active: pi-model-bridge strictly disabled (0 processes, 0 memory)");
+    } else {
+        info!(
+            socket = %pi_bridge.socket_path().display(),
+            idle_timeout_secs = config.pi_bridge_idle_timeout_secs,
+            "pi-model-bridge supervisor ready (lazy on-demand)"
+        );
+        let warmup = std::env::var("BOTSEAT_PI_BRIDGE_WARMUP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        if warmup {
+            pi_bridge
+                .ensure_running()
+                .await
+                .map_err(|e| format!("Failed to warm up pi-model-bridge: {e}"))?;
+        }
+    }
 
     // Install POSIX SIGTERM + SIGINT handler triggering graceful CancellationToken drain
     {
@@ -196,7 +233,13 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             .map_err(|e| format!("Failed to bind HTTP server on {addr}: {e}"))?;
         info!(%addr, "HTTP/SSE server listening");
 
-        let state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone());
+        let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone());
+        if let Some(gateway) = hooks.llm_gateway {
+            state = state.with_llm_gateway(gateway);
+        }
+        if let Some(driver) = hooks.sandbox_driver {
+            state = state.with_sandbox_driver(driver);
+        }
         let app = build_app(state);
         let service = ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(app);
 
@@ -217,6 +260,12 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     if let Some(handle) = worker_handle {
         let drained = handle.wait_drained(Duration::from_secs(30)).await;
         info!(drained, "Worker runtime drain finished");
+    }
+
+    // Synchronously shut down `pi-model-bridge` (if lazily started in personal mode)
+    pi_bridge.shutdown().await;
+    if let Some(bridge_task) = pi_bridge_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), bridge_task).await;
     }
 
     if let Some(listener_task) = pg_listener_handle {

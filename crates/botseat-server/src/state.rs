@@ -15,6 +15,7 @@ use crate::computer_client::{ComputerClient, HttpComputerClient};
 use crate::config::ServerConfig;
 use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
+use crate::runtime_ports::{LlmGateway, SandboxDriver};
 use crate::version::UpdateOrchestrationState;
 
 /// Cloneable shared server state passed to all Axum routes and middleware.
@@ -33,6 +34,8 @@ pub struct AppState {
     pub assets: Arc<AssetStore>,
     pub computer: Arc<dyn ComputerClient>,
     pub approval_ports: Arc<dyn PanelApprovalPorts>,
+    pub llm_gateway: Option<Arc<dyn LlmGateway>>,
+    pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     pub shutdown: CancellationToken,
 }
 
@@ -61,6 +64,8 @@ impl AppState {
             assets,
             computer,
             approval_ports: Arc::new(DefaultPanelApprovalPorts),
+            llm_gateway: None,
+            sandbox_driver: None,
             shutdown,
         }
     }
@@ -72,6 +77,16 @@ impl AppState {
 
     pub fn with_approval_ports(mut self, ports: Arc<dyn PanelApprovalPorts>) -> Self {
         self.approval_ports = ports;
+        self
+    }
+
+    pub fn with_llm_gateway(mut self, gateway: Arc<dyn LlmGateway>) -> Self {
+        self.llm_gateway = Some(gateway);
+        self
+    }
+
+    pub fn with_sandbox_driver(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
+        self.sandbox_driver = Some(driver);
         self
     }
 

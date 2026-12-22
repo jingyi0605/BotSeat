@@ -4,7 +4,7 @@
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::activity::routes as activity_routes;
@@ -15,6 +15,7 @@ use crate::events::stream as event_stream;
 use crate::health;
 use crate::middleware::auth::{ApiV0NormalizeLayer, auth_middleware};
 use crate::notifications::routes as notif_routes;
+use crate::runtime_ports;
 use crate::search;
 use crate::settings::{features, location, sidebar, time_zone};
 use crate::state::AppState;
@@ -99,6 +100,10 @@ pub fn build_api_router(state: AppState) -> Router {
             get(notif_routes::get_internal_notification_settings)
                 .put(notif_routes::put_internal_notification_settings)
                 .delete(notif_routes::delete_internal_notification_settings),
+        )
+        .route(
+            "/api/internal/acp-model-proxy/{*path}",
+            any(runtime_ports::acp_model_proxy_handler),
         )
         // Commit-ordered incremental event stream (`FP-020`)
         .route("/api/events", get(event_stream::stream_events))

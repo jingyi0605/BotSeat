@@ -28,6 +28,7 @@ use botseat_core::{DbMode, SpaceEnvResolver};
 const DEFAULT_PGDATA: &str = "/data/postgres";
 const DEFAULT_ASSET_DIR: &str = "/data/assets";
 const DEFAULT_PG_RUN_DIR: &str = "/run/postgresql";
+const DEFAULT_BOTSEAT_RUN_DIR: &str = "/run/botseat";
 const DEFAULT_PG_USER: &str = "botseat";
 const DEFAULT_PG_DB: &str = "botseat";
 
@@ -125,10 +126,11 @@ fn run_supervisor(args: InitArgs) -> Result<i32, String> {
     })?;
 
     eprintln!(
-        "[botseat-worker-init] Resolved serverKind={} spaceType={} dbMode={} pgOnlyMaintenance={}",
+        "[botseat-worker-init] Resolved serverKind={} spaceType={} dbMode={} sandboxProvider={} pgOnlyMaintenance={}",
         resolved.server_kind.as_str(),
         resolved.space_type.as_str(),
         resolved.db_mode.as_str(),
+        resolved.sandbox_provider.as_str(),
         args.pg_only_maintenance
     );
 
@@ -139,13 +141,15 @@ fn run_supervisor(args: InitArgs) -> Result<i32, String> {
         );
     }
 
-    // Step 2: Ensure asset directory exists
+    // Step 2: Ensure asset directory and private `/run/botseat` (`0700`) runtime socket directory exist
     let asset_dir = std::env::var("BOTSEAT_ASSET_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_ASSET_DIR.to_owned());
     fs::create_dir_all(&asset_dir)
         .map_err(|e| format!("Failed to create asset directory '{asset_dir}': {e}"))?;
+
+    ensure_botseat_run_dir()?;
 
     let pgdata = std::env::var("PGDATA")
         .ok()
@@ -505,6 +509,47 @@ fn stop_embedded_postgres(
     }
     eprintln!("[botseat-worker-init] Embedded PostgreSQL 17 stopped cleanly");
     Ok(())
+}
+
+fn ensure_botseat_run_dir() -> Result<(), String> {
+    let explicit_socket = std::env::var("BOTSEAT_PI_BRIDGE_SOCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let (run_dir, is_explicit) = match explicit_socket.as_deref().and_then(Path::parent) {
+        Some(parent) if !parent.as_os_str().is_empty() => (parent.to_path_buf(), true),
+        _ => (PathBuf::from(DEFAULT_BOTSEAT_RUN_DIR), false),
+    };
+
+    match fs::create_dir_all(&run_dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            #[cfg(unix)]
+            let is_root = unsafe { libc::geteuid() } == 0;
+            #[cfg(not(unix))]
+            let is_root = true;
+
+            if is_root || is_explicit {
+                Err(format!(
+                    "Failed to create runtime socket directory '{}': {e}",
+                    run_dir.display()
+                ))
+            } else {
+                eprintln!(
+                    "[botseat-worker-init] Non-root host run: skipping '{}': {e}",
+                    run_dir.display()
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 fn locate_pg_bin_dir() -> Result<PathBuf, String> {

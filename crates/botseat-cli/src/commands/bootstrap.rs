@@ -22,10 +22,12 @@ use crate::commands::CommandContext;
 use crate::compose::ComposeProject;
 use crate::compose::ports::{
     DEFAULT_VIEWER_PORT_END, DEFAULT_VIEWER_PORT_START, ensure_api_port_available,
+    ensure_worker_only_port_available,
 };
 use crate::config::atomic::{create_exclusive_0600, ensure_dir_0700, write_atomic_0600};
 use crate::config::env::{
-    REQUIRED_SECRET_KEYS, SpaceEnvResolver, default_personal_env, read_env_file, write_env_file,
+    REQUIRED_SECRET_KEYS, SandboxProviderKind, SpaceEnvResolver, apply_sandbox_provider_to_env,
+    generate_initial_env, read_env_file, resolved_sandbox_provider, write_env_file,
 };
 use crate::config::manifest::{
     DEFAULT_PROJECT_NAME, DEFAULT_REPOSITORY, DeployState, InstallationManifest,
@@ -390,6 +392,11 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
     let mut created_files: Vec<std::path::PathBuf> = Vec::new();
     let mut chosen_provider: Option<std::sync::Arc<dyn crate::engine::EngineProvider>> = None;
 
+    let sandbox_provider: SandboxProviderKind = args
+        .sandbox
+        .map(Into::into)
+        .unwrap_or_else(|| resolved_sandbox_provider(&prior_env_map));
+
     let run_res: CliResult<serde_json::Value> = {
         let work = async {
             // Stage 1: detect
@@ -400,12 +407,16 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 "Detecting host resources, port, and container engine",
             );
             let api_port = args.api_port.unwrap_or(8787);
-            ensure_api_port_available(
-                "127.0.0.1",
-                api_port,
-                DEFAULT_VIEWER_PORT_START,
-                DEFAULT_VIEWER_PORT_END,
-            )?;
+            if sandbox_provider.requires_local_computer_container() {
+                ensure_api_port_available(
+                    "127.0.0.1",
+                    api_port,
+                    DEFAULT_VIEWER_PORT_START,
+                    DEFAULT_VIEWER_PORT_END,
+                )?;
+            } else {
+                ensure_worker_only_port_available("127.0.0.1", api_port)?;
+            }
 
             let host = detect_host_resources(&ctx.paths.root);
             if !args.accept_low_memory && host.memory_bytes < MIN_BOOTSTRAP_RAM_BYTES {
@@ -546,15 +557,31 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 "started",
                 "Writing atomic 0600 configuration files",
             );
-            let (comp_mem, desk_mem) = default_memory_limits(host.memory_bytes);
+            let (comp_mem, desk_mem) = if sandbox_provider.requires_local_computer_container() {
+                default_memory_limits(host.memory_bytes)
+            } else {
+                (0, 0)
+            };
             let concurrency = default_worker_concurrency(host.cpu_cores);
-            let mut file_env =
-                default_personal_env(&version, api_port, comp_mem, desk_mem, concurrency);
+            let mut file_env = generate_initial_env(
+                &version,
+                api_port,
+                comp_mem,
+                desk_mem,
+                concurrency,
+                sandbox_provider,
+            );
             // Preserve any existing valid secrets & user overrides from existing `.env`.
             for (k, v) in &prior_env_map {
                 let keep_secret =
                     REQUIRED_SECRET_KEYS.contains(&k.as_str()) && v.trim().len() >= 32;
-                let keep_extra = !file_env.contains_key(k) && k != "BOTSEAT_SPACE_MODE";
+                let skip_computer_mem = !sandbox_provider.requires_local_computer_container()
+                    && matches!(
+                        k.as_str(),
+                        "BOTSEAT_COMPUTER_MEMORY_LIMIT" | "DESKTOP_MEMORY_LIMIT"
+                    );
+                let keep_extra =
+                    !file_env.contains_key(k) && k != "BOTSEAT_SPACE_MODE" && !skip_computer_mem;
                 if keep_secret || keep_extra {
                     file_env.insert(k.clone(), v.clone());
                 }
@@ -582,6 +609,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 "BOTSEAT_DB_MODE".to_owned(),
                 resolved.db_mode.as_str().to_owned(),
             );
+            apply_sandbox_provider_to_env(&mut file_env, sandbox_provider);
             emitter.redactor.register_env_map(&file_env);
 
             ensure_dir_0700(&ctx.paths.root)?;
@@ -618,11 +646,15 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             // Stage 5: pull (with managed-engine multi-mirror probe + retry emitting `pull-retry`)
             current_stage = "pull";
             check_cancel(cancel_file.as_deref())?;
-            emitter.emit_stage(
-                "pull",
-                "started",
-                "Pulling dual-container images (worker + computer)",
-            );
+            let pull_msg = if sandbox_provider.requires_local_computer_container() {
+                "Pulling dual-container images (worker + computer)".to_owned()
+            } else {
+                format!(
+                    "Pulling single-container worker image (sandbox={})",
+                    sandbox_provider.as_str()
+                )
+            };
+            emitter.emit_stage("pull", "started", &pull_msg);
             let project = ComposeProject::from_installation(&ctx.paths, &manifest);
             project.check_no_legacy_volume_conflict(
                 provider.as_ref(),
@@ -680,11 +712,15 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
             // Stage 6: start
             current_stage = "start";
             check_cancel(cancel_file.as_deref())?;
-            emitter.emit_stage(
-                "start",
-                "started",
-                "Starting dual-container stack (worker + computer)",
-            );
+            let start_msg = if sandbox_provider.requires_local_computer_container() {
+                "Starting dual-container stack (worker + computer)".to_owned()
+            } else {
+                format!(
+                    "Starting single-container worker stack (sandbox={})",
+                    sandbox_provider.as_str()
+                )
+            };
+            emitter.emit_stage("start", "started", &start_msg);
             let proj_up = project.clone();
             let prov_up = provider.clone();
             let runner_up = ctx.runner.clone();
@@ -700,7 +736,12 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 ));
             }
             stack_started = true;
-            emitter.emit_stage("start", "completed", "Dual-container stack started");
+            let started_msg = if sandbox_provider.requires_local_computer_container() {
+                "Dual-container stack started"
+            } else {
+                "Single-container worker stack started"
+            };
+            emitter.emit_stage("start", "completed", started_msg);
 
             // Stage 7: health
             current_stage = "health";
@@ -782,6 +823,7 @@ pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String
                 "username": payload.owner.username.trim(),
                 "directory": ctx.paths.root.display().to_string(),
                 "engine": provider.kind().as_str(),
+                "sandboxProvider": sandbox_provider.as_str(),
                 "version": version,
             }))
         };

@@ -445,7 +445,7 @@ async fn login_scrypt_transparent_upgrade_rate_limit_origin_signout_and_owner_cr
 }
 
 #[tokio::test]
-async fn enterprise_hub_proxy_dual_prefix_conflict_ed25519_shadow_session_and_426_gate() {
+async fn enterprise_hub_proxy_canonical_prefix_ed25519_shadow_session_and_426_gate() {
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -485,23 +485,19 @@ async fn enterprise_hub_proxy_dual_prefix_conflict_ed25519_shadow_session_and_42
         "enterprise_capability_missing"
     );
 
-    // 2. Conflicting x-botseat-hub-* and x-outcomego-hub-* headers -> 400 hub_proxy_headers_conflict
-    let conflict = app
+    // 2. Legacy x-outcomego-client-capabilities is no longer recognized -> 426
+    let legacy_caps = app
         .send(
             Request::builder()
                 .uri("/api/v0/settings")
-                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-outcomego-client-capabilities", ENTERPRISE_CAPS_HEADER)
                 .header("x-botseat-hub-context", &ctx_b64)
-                .header("x-outcomego-hub-signature", &sig_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        response_json(conflict).await["error"]["code"],
-        "hub_proxy_headers_conflict"
-    );
+    assert_eq!(legacy_caps.status(), StatusCode::UPGRADE_REQUIRED);
 
     // 3. Valid x-botseat-hub-* succeeds and persists Shadow Session (users.is_shadow=true, sessions.source='hub_shadow')
     let ok_bs = app
@@ -532,19 +528,19 @@ async fn enterprise_hub_proxy_dual_prefix_conflict_ed25519_shadow_session_and_42
             .unwrap();
     assert_eq!(shadow_sess, "hub_shadow");
 
-    // 4. Legacy x-outcomego-hub-* prefix + x-outcomego-client-capabilities also works seamlessly
-    let ok_og = app
+    // 4. Regression: carrying ONLY legacy x-outcomego-hub-* is NOT recognized as valid Hub proxy auth -> 401
+    let legacy_only = app
         .send(
             Request::builder()
                 .uri("/api/v0/settings")
-                .header("x-outcomego-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
                 .header("x-outcomego-hub-context", &ctx_b64)
                 .header("x-outcomego-hub-signature", &sig_b64)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-    assert_eq!(ok_og.status(), StatusCode::OK);
+    assert_eq!(legacy_only.status(), StatusCode::UNAUTHORIZED);
 
     // 5. Expired timestamp (> 5 min skew) -> 401
     let mut old_ctx = ctx.clone();
