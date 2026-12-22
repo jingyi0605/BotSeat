@@ -1,6 +1,11 @@
 # 设计文档 - 虚拟电脑与控屏治理
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录**
+> 1. **大脑与沙箱解耦（核心架构变更）**：`NativeAgentLoop`（原位于 `crates/botseat-computer/runtime/native.rs`）迁回 `crates/botseat-worker` 运行；`crates/botseat-computer` 专注沙箱执行面（PTY Shell、文件/Office、CDP 浏览器、X11/VNC 原子控屏、本地 stdio MCP 与可选 `AcpRuntimeAdapter`）；原 `8790` 上的 `/v1/infer`、`/v1/infer/stream`、`/v1/image-generation/*`、`/v1/web-providers/check` 全部收归 `worker` 内部模块（详见 `Spec 008`）。
+> 2. **统一 `SandboxDriver` Trait 与 `AgentHomeStore`**：在 `botseat-core` 定义沙箱执行原语契约，在 `botseat-worker` 实现 `SandboxDriverRegistry`（首批实现：`NoneDriver`、`DockerComputerDriver` [对接 `:8790` 完整控制面]、`LocalVmDriver` [macOS 26+ Apple Silicon `container`]、`WuyingDriver` [阿里云无影]、`E2bDriver`、`DaytonaDriver`、`BoatDriver`）及可迁移工作区存储 `AgentHomeStore`（首期本地持久化目录，预留 S3/R2 加密对象存储扩展口）。
+> 3. **ACP 代理安全化与去旧 Hub 兼容**：沙箱内 `AcpRuntimeAdapter` 改走 `worker` 的短期单回合令牌代理 `/api/internal/acp-model-proxy/*`；彻底删除老 OutcomeGo Hub 的 `native → pi` 引擎名映射。
 
 ## 1. 概述
 
@@ -75,7 +80,8 @@ flowchart TB
 | --- | --- | --- | --- | --- |
 | `botseat-box-init` | `crates/botseat-computer` (`bin/botseat-box-init.rs`) | PID 1 自举：校验 Compose 根 `cgroup v2` 有限上限（兼容 `nsdelegate`）并管理 `supervisor`/`desktops` 子组、卷权限初始化、分阶段网络安装与回滚验证、后台软件重放与子进程监管 | Compose 内存上限、`/sys/fs/cgroup`、持久化卷 | 已验证隔离的容器环境与 `botseat-computer` 托管进程 |
 | `ControlGate & Lifecycle` | `crates/botseat-computer` (`lifecycle.rs`, `routes.rs`) | `8790` HTTP 路由、常量时间 Bearer 鉴权、`X-BotSeat-Control-Epoch` 单调推进、`active -> draining -> wiped` 与精准/全量擦除 | HTTP 请求、控制代际头/体 | JSON/NDJSON 响应、持久化 `control-epoch.json` |
-| `NativeAgentLoop` | `crates/botseat-computer` (`runtime/native.rs`) | 原生 Rust Agent 工具循环、动态目录、参数修复、输出预算裁剪、`<untrusted_tool_output>` 围栏、中断结算与结束保持 | `ComputerTurnRequest`、工具目录 | 流式 `ComputerEvent` NDJSON |
+| `NativeAgentLoop` | `crates/botseat-worker`（`agent_loop/`，2026-12-22 由 `computer` 迁回） | 原生 Rust Agent 工具循环、动态目录（集成 `Spec 010` `LazyToolCatalog`）、参数修复、输出预算裁剪、`<untrusted_tool_output>` 围栏、中断结算与结束保持，直接调用 `Spec 008` `LlmGateway` 与 `SandboxDriver` | 回合上下文、工具目录 | 流式 `RunItem` 事件、副作用预登记与用量计量 |
+| `SandboxDriverRegistry & AgentHomeStore` | `crates/botseat-core` + `crates/botseat-worker`（`sandbox/`，2026-12-22 新增） | 统一 `SandboxDriver` Trait（`provision`/`wake`/`execute`/`fs`/`browser`/`screen`/`export_workspace`/`import_workspace`/`suspend`/`destroy`），首批装配 `none`、`docker`（`:8790`）、macOS 26 `local-vm`、`wuying`、`e2b`、`daytona`、`boat`；管理工作区去缓存持久化与计费沙箱空闲休眠/看屏超时 | `computers` 行、工具调用与生命周期指令 | 统一命令/文件/屏幕结果、`workspace_revision` 检查点 |
 | `PtyShell & OfficeIo` | `crates/botseat-computer` (`runtime/shells.rs`, `office.rs`) | 后台长运行 PTY Shell、静默唤醒、按 Bot/Run 终止；`calamine`/`rust_xlsxwriter` Excel 读写 | Shell 命令、`AwaitShell`、表格路径 | 输出流、后台唤醒事件、结构化单元格 |
 | `CdpBrowser & Broker` | `crates/botseat-computer` (`browser/*`) | 原生 WS CDP 18 工具、共享模式 1.5s 跨 Bot 登录态实时同步（加密分片）、隔离模式独立 Profile 与停机原子发布 | 浏览器工具调用、CDP 调试端口 | 页面快照/动作回执、`browser-authority` 与 `profile-authority` |
 | `ScreenBroker & ControlStore` | `crates/botseat-computer` (`screen/*`) | 多槽位桌面（`DISPLAY 100+slot`、`RFB 5900+slot`、`WS 6200+slot`、`CDP 9300+slot`）、`generation` 原子控制权、显示/时区/剪贴板/MJPEG 流 | 屏幕控制与输入请求 | 屏幕状态、PNG/MJPEG 流、`computer-control.json` |
@@ -216,7 +222,7 @@ sequenceDiagram
 
 | 表与核心字段 | 说明 | 约束 |
 | --- | --- | --- |
-| `runs`（表 26）：`runtime_engine`, `runtime_adapter_id`, `ownership_epoch`, `target_computer_id`, `required_isolation_rank`, `desktop_required`, `working_directory`, `external_side_effect_state`, `pause_reason_code`, `status`, `result_summary` | `runtime_engine` 默认记 `'native'`（向老 OutcomeGo Hub 上报时兼容映射为 `'pi'`，ACP 为 `'acp'`）；暂停原因使用**独立列 `pause_reason_code`**（如 `paused_budget`、`paused_needs_verification`、`env_dedicated_unavailable`，**不再塞入 `result_summary`**）；同时直接记录 `required_isolation_rank`、`target_computer_id`、`desktop_required`、`working_directory` 与 `external_side_effect_state` | 仅允许当前 `ownership_epoch` 单所有者恢复暂停回合 |
+| `runs`（表 26）：`runtime_engine`, `runtime_adapter_id`, `ownership_epoch`, `target_computer_id`, `required_isolation_rank`, `desktop_required`, `working_directory`, `external_side_effect_state`, `pause_reason_code`, `status`, `result_summary` | `runtime_engine` 统一记录 `'native'` 或 `'acp'`（2026-12-22 移除老 Hub `'pi'` 映射壳）；暂停原因使用**独立列 `pause_reason_code`**（如 `paused_budget`、`paused_needs_verification`、`env_dedicated_unavailable`，**不再塞入 `result_summary`**）；同时直接记录 `required_isolation_rank`、`target_computer_id`、`desktop_required`、`working_directory` 与 `external_side_effect_state` | 仅允许当前 `ownership_epoch` 单所有者恢复暂停回合 |
 | `run_items`（表 27）：`run_id`, `sequence`, `kind`, `status`, `payload` | 承载原生循环与 ACP 统一投影事件（`agent_message`/`reasoning`/`command`/`file_change`/`tool`/`compaction`/`error`） | `sequence` 回合内单调递增 |
 | `run_side_effects`（表 28）：`action_id (UNIQUE)`, `run_id`, `bot_id`, `computer_id`, `action_type`, `classification`, `target_summary`, `external_ref`, `state (none\|pending_verify\|confirmed)`, `verification_decision`, `verified_by_user_id` | 外部写操作（`external_side_effect`）发起前预登记，防换机或 ACP 崩溃后盲目重放 | 未经唯一所有者核实不得清除 `pending_verify` |
 

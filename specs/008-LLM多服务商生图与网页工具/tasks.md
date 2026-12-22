@@ -1,6 +1,8 @@
 # 任务清单 - LLM 多服务商网关、生图、网页工具与用量统计（人话版）
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 施工变更说明**：模型网关、OAuth/多账号池、生图与网页工具全部落位 `worker`（`botseat-messaging` / `botseat-server` / `botseat-worker`），不再依赖 `computer:8790`；任务 2.1 升级为 **方案 B1（纯 Rust `LlmGateway` Trait + `PureRustGateway` [企业 Hub / 标准直连] + `PiBridgeGateway` [封装 MIT `pi-ai` 经 Unix Socket 单向调用]）**；清理旧 Hub `OUTCOMEGO_*` / `pi` 兼容。
 
 ## 这份文档是干什么的
 
@@ -96,26 +98,30 @@
 
 ## 阶段 2：四大 LLM 流式协议、模型目录发现、OAuth/DPoP 与个人多账号池（`FP-060`、`FP-061`、`FP-062`）
 
-- [ ] 2.1 在 `botseat-messaging` 实现四大 LLM 协议原生 SSE 流式适配器与多级回退记录
+- [ ] 2.1 在 `botseat-messaging` 实现统一 `LlmGateway` Trait、`PureRustGateway` 与 `pi-model-bridge`（方案 B1，2026-12-22 修订）
   - 状态：TODO
-  - 这一步到底做什么：手写轻量化纯 Rust 流式适配器，覆盖 `openai-completions`、`openai-responses`（含 `openai-codex-responses`）、`anthropic-messages` 与 `google-generative-ai`（含 `google-interactions`），统一产出文本增量、7 档思考链增量、多模态图像输入、工具调用增量与精准 Usage；接入错误分类器与 `InferenceFallbackRecord` 透传，严格做到 429 有界退避、402/鉴权错不盲目重试。
-  - 做完你能看到什么：对着本地 Mock SSE 服务跑四套协议，文本、思考链、识图、多轮工具调用、流中途断开与 429/402 分流行为全部跟契约严丝合缝。
-  - 先依赖什么：1.3
+  - 这一步到底做什么：
+    1. 在 `crates/botseat-messaging` 定义统一 `LlmGateway` Trait（`stream_turn`、`list_models`、`start_oauth`、`exchange_oauth`），输出标准化流事件（文本增量、7 档思考链增量、多模态图像输入、工具调用增量、结束原因与精确 Usage）并接入错误分类器（429 vs 402）与 `InferenceFallbackRecord`；
+    2. 实现 **`PureRustGateway`**：覆盖企业 Hub 统一网关转发（Fail-Closed）与简单 OpenAI 兼容/本地端点纯 Rust 直连（企业模式绝不拉起 JS 进程）；
+    3. 实现 **`PiBridgeGateway` + 极简 `pi-model-bridge`**（约 300 行 TS 封装 MIT `pi-ai`，仅监听本地 Unix Socket `/run/botseat/pi-bridge.sock`，按需懒启动 + 空闲自动回收）：直接复用 `pi-ai` 处理四大协议流式边角兼容、跨模型切换时的 Thinking Signature / 消息重写、ChatGPT Codex / Claude Pro/Max / Google AI Ultra 订阅 OAuth 与百款内置模型目录。
+  - 做完你能看到什么：个人模式一键拥有成熟的百款模型协议、跨模型切换无 400 报错和全部主流订阅登录，且厂商改协议头时升级 `pi-ai` 即可跟进；企业模式 0 启动 `pi-model-bridge`，全走纯 Rust Hub 网关；业务循环与状态机 100% 留在 Rust 进程内，零双向跨语言工具回调。
+  - 先依赖什么：1.3、`Spec 004` 任务 5.1（容器内 `pi-model-bridge` 托管骨架）
   - 开始前先看：
-    - `requirements.md` 需求 1（`FP-060`）
-    - `design.md` §2.3.1「四大协议流式推理」、§5.1、§5.3
-    - `docs/providers-and-contracts.md` §2「四大 LLM 协议线契约」
+    - `docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md` §2（决议 2）
+    - `requirements.md` 需求 1（`FP-060`）、需求 3（`FP-062`）
+    - `design.md` §2.3.1、§5.1、§5.3
   - 主要改哪里：
-    - `crates/botseat-messaging/src/stream.rs`
-    - `crates/botseat-messaging/src/adapters/{mod.rs,openai_chat.rs,openai_responses.rs,anthropic.rs,google_gemini.rs}`
+    - `crates/botseat-messaging/src/{gateway.rs,stream.rs,pure_rust_gateway.rs,pi_bridge_client.rs}`
+    - `services/pi-model-bridge/`（极简 ~300 行 TS 协议桥）
     - `crates/botseat-messaging/tests/protocol_stream_parity.rs`
-  - 这一步先不做什么：暂不做 OAuth 登录界面交互和生图/网页工具。
+  - 这一步先不做什么：绝不把 `NativeAgentLoop` 或任何工具回调搬进 `pi-model-bridge`（保持严格单向调用）。
   - 怎么算完成：
-    1. 4 大协议 + 2 个订阅变体均支持流式文本、思考、多模态图输入与工具调用；
-    2. 429 / 402 / 401 / 503 错误归类与重试上限通过 Mock 对拍测试。
+    1. 4 大协议 + 2 个订阅变体及跨模型历史转换均通过 `LlmGateway` 契约测试；
+    2. 429 / 402 / 401 / 503 错误归类与重试上限通过 Mock 对拍测试；
+    3. 个人模式 `pi-model-bridge` 懒启动与空闲回收正常，企业模式断言桥进程数为 `0`。
   - 怎么验证：
     - 执行 `cargo test -p botseat-messaging --test protocol_stream_parity`
-  - 对应需求：`requirements.md` 需求 1（`FP-060`）
+  - 对应需求：`requirements.md` 需求 1（`FP-060`）、需求 3（`FP-062`）
   - 对应设计：`design.md` §2.3.1、§3.1、§5.1
 
 - [ ] 2.2 实现模型目录自动发现、OpenRouter 上限/分层定价刷新、OAuth/DPoP 登录会话与 `AccountPool`

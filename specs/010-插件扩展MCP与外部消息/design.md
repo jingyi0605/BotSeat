@@ -1,6 +1,9 @@
 # 设计文档 - 插件扩展体系、MCP、外发通知与外部消息
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录**
+> 新增 **§2.3.7 平台级生态杠杆与智能 `LazyToolCatalog` 设计**（零新增表，复用表 `59～63`）：在 `crates/botseat-plugins` 增补 `ManagedConnectorProvider`（Pipedream Connect REST + Remote MCP v3 与 Composio 双轨）、纯 Rust `OpenApiConnector`（OpenAPI 3.x JSON/YAML）、智能 `LazyToolCatalog`（`catalog_search`/`catalog_load`/`catalog_execute` + Bot 智能自动 Pin/Unpin + 用户高级手动覆写）与统一按工具读写审批门禁（读自动放行、写默认 `Ask`，可切 `Allow`/`Block`）。
 
 ## 1. 概述
 
@@ -9,7 +12,7 @@
 - 在 `crates/botseat-plugins` 中构建零运行时污染、可独立单测的纯 Rust 插件领域内核：统一覆盖清单强校验（`plugin.json`）、路径安全与 SHA-256 校验、自定义 MCP-JSON 多格式解析与脱敏预览、宿主专属工具计算与过滤、外部消息协议校验与状态归约机；
 - 在 `botseat-server` 与 `botseat-worker`（合并运行于单一 `worker` 容器）中提供完整的插件管理 REST API、OAuth 2.1 回调与 PKCE 引擎、设备扫码配对（Device Link）、外部草稿审阅与提醒（`ExternalDraftService` + `connector-draft-reminder`）、Bitwarden 按次审批门禁、插件事件泛化轮询、Provider 无关外部消息收发、工作项活动同步与 Webhook 验签以及外发通知分发引擎；
 - 严格基于 [Spec 002 核心领域模型与 PG17 数据库基座（83 表单一事实源）](../002-核心领域模型与PG17数据库基座/docs/schema-and-migration.md) 锁定的独立物理表（`59 plugin_sources` ～ `71 process_secrets` 共 13 张域 7 独立表，含 `plugin_drafts`、`plugin_activities`、`external_messaging_bindings`、`external_message_receipts`、`external_outbound_deliveries`、`approval_requests`，以及跨城复用表 `03 system_settings`、`05 idempotency_keys`、`14 saved_skills`、`15 channels`、`17 channel_messages`、`33 events`、`35 outbox_deliveries`、`37 assets`）完成零冗余、无哨兵行的清晰存储设计；
-- 完整落地 14 类高频核心原生连接器与全套单向外发通知渠道（`FP-074`），同时正式纳入用户拍板保留项 **`FP-099`（`T3 Code` 插件个人模式内置集成）**，并明确 `FP-075`（海外长尾原生插件）与 `FP-076`（X 公开搜索）首期 `DEFER`，通过 `FP-071` 通用 MCP-JSON / Remote MCP 协议按需接入。
+- 完整落地 14 类高频核心原生连接器与全套单向外发通知渠道（`FP-074`），正式纳入 **`FP-099`（`T3 Code` 插件个人模式内置集成）**，并自 2026-12-22 起通过**平台级生态杠杆（Pipedream Connect + Composio 双轨 + OpenAPI 3.x 零代码连接器 + 智能 `LazyToolCatalog`）**统一承接 `FP-075`（仍不手写维护单个海外长尾原生插件）；`FP-076`（X 公开搜索）与 GraphQL 连接器留待二期演进。
 
 ### 1.2 覆盖需求
 
@@ -127,6 +130,22 @@ flowchart TD
 1. **事实入队**：当系统产生 `action`（待决策/待验收/待人工/操作卡片）、`result`（目标完结/失败）、`todo`（紧急待办/晨报）或 `message`（机器人消息）通知事实时，按已开启的订阅（存于 `plugin_connections.config.notification_subscription`）写入 `outbox_deliveries`（`topic = plugin_notification`），并在 60 秒窗口内合并同一订阅的同一目标低优先级事实。
 2. **有序认领与投递前二次校验**：`PluginNotificationDispatcher` 每 `2s` 扫描到期记录，回收超过 `120s` 的僵死 `delivering` 项，按订阅串行认领（同订阅并发度 = 1）。投递前在事务内二次校验：① 事实是否仍有效（已读/已决策/已取消则放弃）；② 若为同平台聊天消息且 `external_msg` 已送达或 `uncertain`，直接以 `delivered_by_conversation` 结束防双发（仍在发送中则延迟 5s 重查）；③ 若订阅为 `final_only` 且消息尚未结算，暂挂等待结算。
 3. **投递与退避**：渲染纯文本结构（截断保标题与结尾提示）后调用宿主工具 `notifications.deliverTool`。返回 `sent` 清除订阅错误并记最近成功时间；返回 `failed` 且 `retryable: true` 时按 `retryAfterSeconds` 或指数退避（`5s` 起、`300s` 封顶）重排，超过 `24 小时` 则标记 `delivery_expired` 终止；`retryable: false`（如签名/关键词/白名单错误）立即停止重试并展示原因。
+
+#### 2.3.7 平台级生态杠杆（Pipedream + Composio + OpenAPI 3.x）与智能 `LazyToolCatalog`（`FP-075`，2026-12-22 新增）
+
+1. **双轨托管目录适配器（`crates/botseat-plugins/src/managed_catalog/`）**：
+   - **`PipedreamConnector`**：通过纯 Rust `reqwest` 访问 `https://api.pipedream.com`（缓存 App 目录 10 分钟、签发 Connect Token、管理用户连接账号），并将工具发现与执行直接委托给既有 `McpTransportRouter` 连接 `https://remote.mcp.pipedream.net/v3`（零 Node SDK 依赖）；
+   - **`ComposioConnector`**：同时支持个人 Connect Remote MCP（`https://connect.composio.dev/mcp`）与部署级 `COMPOSIO_API_KEY` REST 目录，凭据均加密存于 `plugin_connections.secrets_enc`。
+2. **纯 Rust OpenAPI 3.x 零代码连接器（`crates/botseat-plugins/src/openapi/`）**：
+   - 解析 JSON / YAML 格式的 OpenAPI 3.0/3.1 文档（单文档 `≤ 2 MiB`，`$ref` 解析带环检测与最大深度 16），将每个 `operationId`（缺失时按 `method + path` 规范生成）转换为标准 `ToolSpec`，自动按 HTTP 方法派生只读标记（`GET`/`HEAD` → `readOnlyHint: true`，其余为写风险）；
+   - 运行时执行器共享统一 SSRF 防护客户端（默认拒绝私网与云元数据 IP，受 `MCP_ALLOW_PRIVATE_ENDPOINT` 开关控制）、`30s` 超时与 `2 MiB` 响应上限。
+3. **智能 `LazyToolCatalog` 与动态 Pin/Lazy 编排（`crates/botseat-plugins/src/lazy_catalog.rs`）**：
+   - 汇总当前 Bot 所有已授权外部工具（剔除宿主专属工具后），当总数 `≤ threshold`（默认 `20`）时全量直出；超过阈值时激活延迟目录：
+     - **直出槽位分配算法**：先放用户高级选项手动标为 `Pin` 的工具（跳过手动标为 `Lazy` 的工具）；剩余直出槽位由 **`AutoToolSelector`** 按「近期调用频次指数衰减得分 + 当前会话意图关键词匹配度」自动择优填充（Bot 亦可在运行中动态建议升格高频工具）；
+     - **延迟目录三元工具**：其余全部工具归入按应用分组的延迟索引，暴露 `catalog_search(query?, group?)`、`catalog_load(tool_ids[])`（单批 Schema 上限 `100 KB`）与 `catalog_execute(tool_id, args)`；
+   - **配置落库（0 新增表）**：用户的工具级覆写（`pin_mode: auto | pin | lazy`）、工具权限策略（`permission: default | allow | ask | block`）与折叠阈值直接保存在 `plugin_connections.config` JSONB 及 `system_settings(namespace = 'tool_catalog')` 中。
+4. **统一读写审批执行门禁**：
+   - 无论工具经由直出调用还是 `catalog_execute` 触发，均统一过 `ToolPermissionGate`：`block` 直接拒绝；`allow` 直接执行；`default` 时按只读标记自动分流（读工具放行、写工具走 `ask`）；命中 `ask` 时写入 `70 approval_requests`（`kind = 'plugin_tool_write'`）挂起等待所有者在聊天卡片确认（支持勾选“以后对该工具始终放行”一键更新为 `allow`）；邮件/消息类外发工具仍强制走 §2.3.3 外部草稿卡片。
 
 ## 3. 组件和接口
 

@@ -1,6 +1,8 @@
 # 任务清单 - 虚拟电脑与控屏治理（人话版）
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 施工变更说明**：`NativeAgentLoop` 迁回 `crates/botseat-worker`（不再放 `botseat-computer`）；`botseat-computer` 瘦身为纯沙箱执行面；新增 **阶段 5.3（BYO Sandbox `SandboxDriver` 首批驱动与 `AgentHomeStore`）**；ACP 代理改走 `worker` 短期 Model Proxy；移除老 Hub `pi` 兼容映射。
 
 ## 这份文档是干什么的
 
@@ -432,6 +434,33 @@
     - `cargo test -p botseat-computer --test acp_adapter` + `bash scripts/test-db.sh crates/botseat-worker -- acp_verification`
   - 对应需求：`requirements.md` 需求 12 / 验收 12.1～12.4（`FP-057`）
   - 对应设计：`design.md` §2.2、§3.2.2、§4.2、§6.4
+
+- [ ] 5.3 实现 `worker` 侧 `NativeAgentLoop` 迁回、BYO `SandboxDriver` 首批矩阵与 `AgentHomeStore` 工作区持久化（2026-12-22 新增）
+  - 状态：TODO
+  - 这一步到底做什么：
+    1. 将 `NativeAgentLoop` 落位到 `crates/botseat-worker/src/agent_loop/`，直连 `Spec 008` 的 `LlmGateway` 与 `SandboxDriver` Trait（不再把 LLM 密钥与工具编排循环放进 `computer` 容器）；`AcpRuntimeAdapter` 改连 `worker` `/api/internal/acp-model-proxy/*`；
+    2. 在 `crates/botseat-core/src/sandbox.rs` 与 `crates/botseat-worker/src/sandbox/` 实现统一 `SandboxDriver` Trait 与 `AgentHomeStore`（工作区去缓存归档/恢复 + `workspace_revision` 追踪，首期本地数据卷并预留 S3/R2 扩展接口）；
+    3. 首批实现并验证 7 类驱动：`none`（零沙箱，自动隐藏沙箱工具）、`docker`（对接 `:8790` 完整控制面）、`local-vm`（macOS 26+ Apple Silicon 原生 `container`）、以及首批云沙箱 **`wuying`（阿里云无影）、`e2b`、`daytona`、`boat`**（含 `SANDBOX_IDLE_MS` 空闲休眠与 `COMPUTER_MAX_ACTIVE_MS` 看屏上限保护）；
+    4. 清理老 Hub `native → pi` 映射壳。
+  - 做完你能看到什么：单 `worker` 容器在 `--sandbox=none` 下可无沙箱运行完整对话/MCP/OpenAPI/Outcome；macOS 26 可免 Docker Desktop 跑 `local-vm`；Windows/Linux 轻度用户可一键接阿里云无影/E2B/Daytona/Boat，云沙箱休眠或重建后工作区自动无损恢复，且沙箱内零 LLM 密钥泄漏。
+  - 先依赖什么：1.2、5.1、`Spec 008` `LlmGateway`
+  - 开始前先看：
+    - `docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md` §2（决议 2、决议 3）
+    - 本 Spec `requirements.md` 需求 3（验收 3.1、3.6）与 `design.md` §2.2
+  - 主要改哪里：
+    - `crates/botseat-core/src/sandbox.rs`
+    - `crates/botseat-worker/src/agent_loop/`
+    - `crates/botseat-worker/src/sandbox/{mod.rs,home_store.rs,none.rs,docker.rs,local_vm.rs,wuying.rs,e2b.rs,daytona.rs,boat.rs}`
+    - `crates/botseat-computer/src/runtime/acp_adapter.rs`
+  - 这一步先不做什么：一期不做残缺的 Windows `AppContainer` 虚拟桌面，也不一次性堆砌其余小众云沙箱（后续按 Trait 插件式扩展）。
+  - 怎么算完成：
+    1. `SandboxDriver` 一致性契约测试（Mock + 本地 Docker）100% 通过，`none` 模式零 `computer` 容器即可完成全流程对话与工具调用；
+    2. `AgentHomeStore` 正确排除 `node_modules`/`.venv`/`.cache`/浏览器临时缓存并能在云机重建后无损恢复文件与登录态；
+    3. 计费云沙箱空闲超时自动休眠、被动看屏达上限自动收口；沙箱环境变量中零真实 LLM/搜索 API Key。
+  - 怎么验证：
+    - `cargo test -p botseat-worker sandbox agent_loop`
+  - 对应需求：`requirements.md` 需求 3（`FP-048` + `FP-056-BYO`）
+  - 对应设计：`design.md` §2.2、§3.2.2
 
 ---
 

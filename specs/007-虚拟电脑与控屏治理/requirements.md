@@ -1,6 +1,8 @@
 # 需求文档 - 虚拟电脑与控屏治理
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 变更摘要**：`NativeAgentLoop`（需求 3 / `FP-048`）迁回 `worker`（`botseat-daemon`）经 `SandboxDriver` Trait 驱动沙箱；新增 BYO Sandbox 首批支持矩阵（`none` / `docker` / macOS 26 `local-vm` / `wuying` / `e2b` / `daytona` / `boat`）与 `AgentHomeStore` 可迁移工作区持久边界；`AcpRuntimeAdapter` 改走 `worker` `/api/internal/acp-model-proxy/*`；移除旧 Hub `pi` 兼容映射（详见 [路线图文档](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)）。
 
 ## 简介
 
@@ -32,7 +34,8 @@ BotSeat 的核心差异化体验之一，是为每个 Bot 提供一台带图形�
 
 - `FP-046`：单一 `computer` 容器 Rust PID 1 `botseat-box-init` 自举（对接 `Spec 003` CLI 写入的 Compose `mem_limit`/`memswap_limit` 75% 根上限与 `stop_grace_period: 30s`、`botseat_agent_data` 双挂 `worker` 与 `computer`；PID 1 只校验根上限为有限值并创建/限制已委派 `supervisor`/`desktops` 子组、卷权限、分阶段网络安装与回滚、信号转发与僵尸回收），彻底消除 `computer-memory-init` 与 4 个 `*-init` 容器；
 - `FP-047`：Computer 控制面 `8790` 全量端点与 `X-BotSeat-Control-Epoch` / `active -> draining -> wiped` 生命周期门禁；
-- `FP-048`：原生 Rust Agent 工具循环（动态工具目录、参数修复、输出与上下文预算截断、不可信结果围栏包装、中断工具结算、结束轮次保持）；
+- `FP-048`：原生 Rust Agent 工具循环（**2026-12-22 迁回 `worker` 主进程运行**，通过 `SandboxDriver` Trait 调用本地或云端沙箱工具；动态工具目录、参数修复、输出与上下文预算截断、不可信结果围栏包装、中断工具结算、结束轮次保持）；
+- `FP-056-BYO`（2026-12-22 扩展 `FP-056`）：BYO Sandbox 解耦驱动层与可迁移工作区 `AgentHomeStore`，首批覆盖 `none`（零沙箱）、`docker`（本地 `botseat-computer`）、`local-vm`（macOS 26+ Apple Silicon 原生 `container`）及云沙箱（阿里云无影 `wuying`、`e2b`、`daytona`、`boat`），含计费沙箱空闲自动休眠（`SANDBOX_IDLE_MS`）与被动看屏上限（`COMPUTER_MAX_ACTIVE_MS`）保护；
 - `FP-049`：后台长运行 PTY Shell 与静默完成唤醒、按 Bot/Run 停止，以及纯 Rust 文件读写与 Office Excel 表格处理（`calamine` / `rust_xlsxwriter`）；
 - `FP-050`：原生 WebSocket CDP 浏览器自动化（18 项工具）、多 Bot 实时登录态同步（`BrowserBroker`）与优雅关机权威 Profile 持久化（`BrowserProfileAuthority`）；
 - `FP-051`：VNC 一次性票据 WebSocket 代理、纯 Rust RFB 3.8 逐帧只读拦截、`generation` 单调代次原子控制权接管、`computer-handoff` 人工接管卡及协议级 `SIGKILL` 混沌验证；
@@ -78,17 +81,18 @@ BotSeat 的核心差异化体验之一，是为每个 Bot 提供一台带图形�
 4. WHEN 调用 `POST /v1/runtime/wipe-user-state` THEN System SHALL 支持 `wipe_all`（停拍并清空 `box-store`、`agent-store`、`transcript-mirror`、全部共享/隔离浏览器 Profile、NSS 证书、运行时状态与 `/workspace`）与 `bots_only`/`wipe_bot`（仅精准清除指定 `botIds` 的隔离目录与状态，绝不误触未列出的保留/已转交 Bot）；任何步骤失败必须返回 `500 { error: "env_wipe_failed", failedSteps }` 且绝不吞错上报成功。
 5. WHEN 调用 `GET /v1/system/telemetry`、`GET /v1/task-capabilities`、`PUT /v1/workspaces/:botId`、`PUT /v1/directories`、`GET/PUT/DELETE /v1/agent-stores[/:botId]`、`POST /v1/agent-stores/reconcile`、`GET/PUT/DELETE /v1/transcripts/:botId`、`POST /v1/user-forms/:botId/:formId/{prepare,submit,dismiss,prefill}`、`GET/DELETE /v1/context-sessions/:id`、`POST /v1/mcp/connections/*`、`POST /v1/infer`、`POST /v1/infer/stream`（保留 `/v1/inference/*` 兼容别名）、`/v1/dingtalk`（钉钉本地桥接兼容）、`POST /v1/bitwarden/check`、`POST /v1/web-providers/check` THEN System SHALL 严格校验路径防目录穿越（解析 `realpath` 限定在工作区或 `directoryScope` 内）、遵循 2s 遥测短缓存（优先读取 `cgroup v2` 内存上限）并返回兼容的 JSON/NDJSON 契约。
 
-### 需求 3：原生 Rust Agent 工具循环与内容安全围栏（`FP-048`）
+### 需求 3：原生 Rust Agent 工具循环（`worker` 侧）与 BYO Sandbox 解耦执行（`FP-048` + `FP-056` 扩展，2026-12-22 修订）
 
-**用户故事：** 作为 Bot 执行引擎，我希望在 `botseat-computer` 中以原生 Rust 驱动多轮工具调用、参数修复、上下文预算控制与不可信结果隔离，以便显著降低单机内存占用并防止网页/工具输出注入提示词。
+**用户故事：** 作为 Bot 执行引擎与不同算力环境的部署者，我希望原生 Rust `NativeAgentLoop` 运行在 `worker` 侧并通过统一的 `SandboxDriver` Trait 解耦底层沙箱，以便实现模型凭据零进入沙箱、`none` 零容器轻启动，以及无痛切换本地 Docker、macOS 26 `local-vm` 或云沙箱（无影 / E2B / Daytona / Boat）。
 
 #### 验收标准
 
-1. WHEN `POST /v1/turns` 发起回合执行 THEN System SHALL 以 `application/x-ndjson` 实时流式推送回合事件（`turn.started`、`item.started`/`updated`/`completed`、`usage.reported`、`side_effect.recorded`、`turn.completed`），且客户端 HTTP 连接意外断开时自动触发 `cancel(runId, source="client_disconnected")`，避免遗留孤儿工具或子任务。
-2. WHEN 工具目录装配与模型发起调用 THEN System SHALL 支持静态核心工具与按命名空间发现的动态工具（`GetDynamicTools` / `CallDynamicTool`），执行 JSON 参数归一化/修复，并根据 `contextWindowLimit` 与压缩阈值裁剪模型单轮输出预算 `maxTokens`，避免输出上限侵占上下文压缩缓冲区。
+1. WHEN `worker` 发起回合执行 THEN System SHALL 在 `worker`（`botseat-daemon`）内运行 `NativeAgentLoop`（调用 `Spec 008` 的 `LlmGateway` 获取模型流，按需通过 `SandboxDriver` Trait 调用目标沙箱的命令/文件/浏览器/屏幕原语），实时写入 `run_items` 与事件流，并确保所有 LLM API Key、OAuth Refresh Token 与 Web Search 密钥**绝不注入沙箱环境变量或磁盘**；仅当目标沙箱类型为 `none` 时自动隐藏沙箱类工具，纯对话、MCP/OpenAPI/Composio/Pipedream、生图、网页与 Outcome 规划保持 100% 可用。
+2. WHEN 工具目录装配与模型发起调用 THEN System SHALL 支持静态核心工具与按命名空间发现的动态工具（含 `Spec 010` `LazyToolCatalog`），执行 JSON 参数归一化/修复，并根据 `contextWindowLimit` 与压缩阈值裁剪模型单轮输出预算 `maxTokens`，避免输出上限侵占上下文压缩缓冲区。
 3. WHEN 外部工具（含 `WebFetch`、`WebSearch`、`browser_*` 及连接器工具）返回结果进入模型上下文 THEN System SHALL 在模型边界以 `<untrusted_tool_output source="...">...</untrusted_tool_output>` 围栏封装原始输出、转义内容中试图伪造关闭标签的字样，并对网页文本中的非标准换行符（`\r`、`\v`、`\f`、U+2028、U+2029 等）做安全转义；仅宿主生成的 `systemReminders` 可置于围栏外。
 4. WHEN 工具调用被用户打断或回合中途停止 THEN System SHALL 通过 `settleInterruptedToolCalls` 将未返回结果或泛化中断错误的工具调用归一化为结构化中断回执（区分 `Shell` 可能仍在后台运行与普通工具已被中断），保留进度供续接而不向模型喂入残缺的 tool call 历史。
 5. WHEN 模型的收尾回复伴随同批次其他并行工具调用失败且未进入等待用户输入态 THEN System SHALL 触发结束轮次保持机制（单回合最多保持 `END_TURN_HOLD_LIMIT = 2` 次），在全部并行工具结束后追加宿主提醒要求模型确认或处理失败项后再收尾。
+6. WHEN 配置并路由至 BYO Sandbox Provider（`none` / `docker` / `local-vm` / `wuying` / `e2b` / `daytona` / `boat`）THEN System SHALL 复用 `computers` 表（`capabilities JSONB` 存 `provider_kind`、`provider_ref`、`workspace_revision`、`idle_timeout_ms`、`max_active_ms`，`control_token_enc` 存加密云厂商凭据），由 `AgentHomeStore` 在回合结束、主动停止与空闲休眠前持久化工作区（排除 `node_modules`/`.venv`/`.cache`/浏览器临时缓存）并在重建或更换云机时无损恢复；对按时计费的云沙箱强制执行 `SANDBOX_IDLE_MS` 空闲自动休眠与 `COMPUTER_MAX_ACTIVE_MS` 被动看屏上限防账单失控；Windows 用户免 WSL/Hyper-V 场景直接走 `none` + BYO 云沙箱 + `Spec 013` 受控本机桥接（不引入残缺的 Windows `AppContainer` 虚拟桌面）。
 
 ### 需求 4：后台长运行 PTY Shell 与纯 Rust 文件/Office 表格处理（`FP-049`）
 

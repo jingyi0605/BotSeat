@@ -1,6 +1,8 @@
 # 需求文档 - `worker` 合并主进程、鉴权、事件流与活动面板
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 变更摘要**：移除 `OUTCOMEGO_*` / `x-outcomego-hub-*` 旧 Hub 兼容；`worker` 容器新增按需懒启动的 `pi-model-bridge`（Unix Socket，企业模式 0 进程，镜像预算更新为 `160–200 MB`）；`/health` 按 `BOTSEAT_SANDBOX_PROVIDER` 自适应（`none`/云沙箱模式不将本地 `computer` 离线判 `503`）；预留 `/api/internal/acp-model-proxy/*`（详见 [路线图文档](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)）。
 
 ## 简介
 
@@ -65,7 +67,7 @@
 2. WHEN 客户端调用 `GET /api/auth/config` THEN System SHALL 免登录返回当前 `mode`、`serverKind`、`space` 以及企业模式下的 `compatibility` 声明；调用 `POST /api/auth/login` 时校验 Origin、信任代理转发的客户端 IP、实施登录频控（10 秒内最多 3 次尝试），验证 `users.password_hash`（支持 `Argon2id` 并**兼容迁移过来的旧 `scrypt` 密码哈希，首次成功登录后透明重写为 `Argon2id` 并更新 `password_algo`**），通过后写入 `sessions` 表（`id TEXT PK`、7 天滑动过期、24 小时更新窗口）并签发 HttpOnly Cookie 与 Bearer 令牌；存量迁移后旧会话统一失效要求重新登录；禁用公开注册/改密/重置等路径。
 3. WHEN 客户端调用 `POST /api/auth/sign-out` THEN System SHALL 立即吊销当前 `sessions` 记录，并基于 `push_devices.auth_session_id` / `installation_id` 与 `notification_presences` 级联清理该会话关联的实时连接（VNC/屏幕流）、用户位置共享记录、推送设备启用态、活跃租约及宿主机会话绑定。
 4. WHEN 管理员通过 `owner-credentials`（仅从 stdin 读取 JSON）执行 `setup`、`update` 或 `reset` 更改所有者用户名或密码 THEN System SHALL 在同一数据库事务中清空 `sessions` 表全部历史会话并更新 `users`（`password_algo = 'argon2id'`），使所有桌面端、Web 端与移动端立即失效。
-5. WHEN 请求处于企业空间并携带 Hub 代理验签头 THEN System SHALL 同时支持 **`x-botseat-hub-*`**（`x-botseat-hub-context`/`x-botseat-hub-signature`/`x-botseat-hub-key-id`）与 **`x-outcomego-hub-*`**（`x-outcomego-hub-context`/`x-outcomego-hub-signature`/`x-outcomego-hub-key-id`）两组同源头组，**若同一请求同时出现两组头或混用冲突则立即返回 `400 hub_proxy_headers_conflict` 拒绝**；验签使用 Hub Ed25519 公钥（5 分钟时钟偏移窗口）并在 `users`（`id TEXT`, `is_shadow=true`）与 `sessions`（`id TEXT`, `source='hub_shadow'`）幂等落库 Shadow Session；若处于企业空间且客户端缺失必需 `x-botseat-client-capabilities` 头 THEN System SHALL 返回 `426 enterprise_capability_missing`。
+5. WHEN 请求处于企业空间并携带 Hub 代理验签头 THEN System SHALL 校验唯一标准头组 **`x-botseat-hub-*`**（`x-botseat-hub-context`/`x-botseat-hub-signature`/`x-botseat-hub-key-id`，2026-12-22 起不再维护 `x-outcomego-hub-*` 旧头组兼容）；验签使用 Hub Ed25519 公钥（5 分钟时钟偏移窗口）并在 `users`（`id TEXT`, `is_shadow=true`）与 `sessions`（`id TEXT`, `source='hub_shadow'`）幂等落库 Shadow Session；若处于企业空间且客户端缺失必需 `x-botseat-client-capabilities` 头 THEN System SHALL 返回 `426 enterprise_capability_missing`。
 6. WHEN 调用 `/api/internal/*` 端点 THEN System SHALL 使用恒定时间比对校验 `Authorization: Bearer <BOTSEAT_CONTROL_TOKEN>`，失败返回 `401 unauthorized`。
 
 ### 需求 3：健康探针、系统版本与客户端引导（`FP-019`）
@@ -74,7 +76,7 @@
 
 #### 验收标准
 
-1. WHEN 客户端或探针调用 `GET /health` 或 `GET /api/v0/health` THEN System SHALL 免登录并行探测 `database`、`queue`、`computer`、`inference` 与 `transcription`（单次探测超时 10 秒、单飞防重入、2 秒缓存），全部核心依赖（`database`、`queue`、`computer`）就绪时返回 `200` 与 `status: "ready"`，任一核心依赖故障时返回 `503` 与 `status: "degraded"`，并附带 `release` 元数据。
+1. WHEN 客户端或探针调用 `GET /health` 或 `GET /api/v0/health` THEN System SHALL 免登录并行探测 `database`、`queue`、`computer`（按 `BOTSEAT_SANDBOX_PROVIDER` 自适应）、`inference` 与 `transcription`（单次探测超时 10 秒、单飞防重入、2 秒缓存）：核心依赖（`database`、`queue`，以及仅当 `BOTSEAT_SANDBOX_PROVIDER=docker` 时的本地 `computer`）全部就绪时返回 `200` 与 `status: "ready"`（`none` 模式上报 `computer.status = "disabled"`，云沙箱按需休眠态上报 `computer.status = "on_demand"`，不触发 `503`），任一必需核心依赖故障时返回 `503` 与 `status: "degraded"`，并附带 `release` 元数据。
 2. WHEN 客户端调用 `GET /api/v0/system/version` THEN System SHALL 免登录返回 `releaseVersion`、`apiProtocolVersion`、`minimumClientVersion`、`maximumClientVersionExclusive`、`recommendedClientVersion`、`updateChannel`、`serverKind` 与 `instanceCapabilities`（企业模式自动宣告交接与多云电脑能力，个人模式为空数组）。
 3. WHEN 已认证客户端调用 `GET /api/v0/client-bootstrap` THEN System SHALL 在单一 `REPEATABLE READ READ ONLY` 事务快照内单飞并发合并查询，保证返回的 `cursor` 与 `bots`、`channels`、`latestMessages`、`activeRuns`、`channelRounds`、`subagents` 等业务状态出自**同一快照高水位**（零并发漏事件窗口），并附带 `notificationRouting`、`workspace`、`runtime`、`capabilities`、`spaceContext` 与 `Server-Timing` 响应头；调用 `GET /api/v0/client-runtime` 仅返回 `{ runtime }`。
 4. WHEN 调用服务端更新与内部协同端点 THEN System SHALL 完整支持 `GET/POST /api/v0/system/update`、`GET/PUT /api/v0/system/update-channel`（写操作需所有者会话 + 显式 Bearer 头防跨站触发）、`POST /api/internal/system/update-agent`（宿主机更新代理心跳）、`GET /api/v0/system/activity`、`GET /api/v0/system/busy-bots`、`GET /api/internal/busy-bots`，以及内部协同端点 `/api/internal/shell-completions`、`/api/internal/automation-events`、`/api/internal/models/authorize-step`、`/api/internal/machines/{register,observe,preferred}`。
@@ -152,7 +154,7 @@
 
 ### 非功能需求 1：性能与资源占用
 
-1. WHEN `worker` 容器以 `--role=all` 空载运行 THEN System SHALL 将 `botseat-daemon` 常驻 RSS 内存控制在 `< 40 MB`，含可选内嵌 PostgreSQL 17 的单镜像体积控制在 `110–140 MB`。
+1. WHEN `worker` 容器以 `--role=all` 空载运行 THEN System SHALL 将 Rust 主进程 `botseat-daemon` 常驻 RSS 内存控制在 `< 40 MB`；`pi-model-bridge` 按需懒启动并在空闲后回收（个人活跃推理时增量 `< 60 MB`，企业模式 `0 MB` / `0` 进程）；含可选内嵌 PostgreSQL 17 与 `pi-model-bridge` 的单镜像体积控制在 `160–200 MB`（纯无 `pi-model-bridge` 精简构建保持 `110–140 MB`）。
 2. WHEN 处于企业模式（外部 PG17）启动 `worker` 容器 THEN System SHALL 保证内嵌 PostgreSQL 17 占用 `0` 进程、`0 MB` 内存，且 `botseat-daemon` 冷启动至 `/api/v0/health` 可响应耗时 `< 500 ms`。
 3. WHEN `100` 个并发 SSE 客户端同时订阅 `/api/v0/events` 且每秒产生 `50` 条业务事件 THEN System SHALL 在 P99 `< 50 ms` 内完成同进程事件推送，且慢消费者不会引发服务端内存无界增长。
 4. WHEN 执行 `/api/v0/search` 或 `/api/v0/client-bootstrap` THEN System SHALL 在常规数据集（10 万条消息、20 个 Bot）下 P95 响应耗时 `< 150 ms`。

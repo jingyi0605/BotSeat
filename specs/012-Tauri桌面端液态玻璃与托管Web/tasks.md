@@ -2,7 +2,7 @@
 
 状态：Ready for Review
 
-关联文档：[Spec 概览](README.md)、[需求文档](requirements.md)、[设计文档](design.md)、[IPC 与界面施工契约](docs/ipc-and-ui-contracts.md)
+关联文档：[Spec 概览](README.md)、[需求文档](requirements.md)、[设计文档](design.md)、[设计语言与 Token 规范](docs/design-system-and-tokens.md)、[IPC 与界面施工契约](docs/ipc-and-ui-contracts.md)
 
 ## 这份文档是干什么的
 
@@ -31,13 +31,56 @@
 
 ---
 
+## 阶段 0（前置锁版）：桌面端设计语言、Design Tokens、字体与组件样式规范
+
+- [ ] 0.1 评审并锁定全平台设计语言、Design Tokens、字体体系与组件样式规范
+  - 状态：IN_PROGRESS
+  - 这一步到底做什么：在写任何业务页面或原生壳体代码前，先确立桌面端与托管 Web 的统一视觉基线——对齐 `Spec 014` 移动端的 **Obsidian（深色黑曜石）/ Ceramic（浅色陶瓷）** 与 4 套强调色，明确液态玻璃 vs 内容区清晰分层原则、全部 Tailwind CSS v4 语义 Token（色彩/表面/边框/高光/圆角/阴影/动效/层级）、中英文字体栈与排版字阶，以及基础控件、对话流、输入胶囊、交互卡片、独立浮窗（`ScreenBot`/`BotDock`）和设置页组件的精确视觉规范。
+  - 做完你能看到什么：一份已获拍板确认的 [docs/design-system-and-tokens.md](docs/design-system-and-tokens.md) 单一事实源文档，后续所有组件与液态玻璃样式直接按 Token 零歧义实现。
+  - 先依赖什么：无
+  - 开始前先看：
+    - `docs/design-system-and-tokens.md`
+    - `docs/ipc-and-ui-contracts.md` §2
+    - `../014-Flutter跨平台移动端液态玻璃/design.md` §3.2
+  - 主要改哪里：
+    - `specs/012-Tauri桌面端液态玻璃与托管Web/docs/design-system-and-tokens.md`
+  - 这一步先不做什么：不急着写业务接口联调或 Tauri 复杂原生功能。
+  - 怎么算完成：
+    1. 设计语言、色板（Obsidian/Ceramic × 4 强调色）、字体栈、字阶、间距、圆角、阴影、动效与核心组件样式全部经过确认锁定
+    2. 全部文字与强调色组合满足 WCAG AA（≥ 4.5:1）对比度约定
+  - 怎么验证：
+    - 用户逐项评审确认 `docs/design-system-and-tokens.md` 并将状态从 `Draft` 切为 `Approved`
+  - 对应需求：`requirements.md` 需求 1、需求 2、非功能需求 3
+  - 对应设计：`design.md` §2.1、`docs/design-system-and-tokens.md`
+
+- [ ] 0.2（可选前置）搭建静态 Token CSS 与可交互组件画廊（Showcase）确认视觉手感
+  - 状态：TODO
+  - 这一步到底做什么：按已拍板的 `design-system-and-tokens.md` 率先产出 `apps/desktop/src/styles/tokens.css` 与最小组件画廊页，支持现场一键切换 Obsidian/Ceramic、4 强调色、原生玻璃/CSS 降级开关与中文/英文，在真实浏览器和最小 Tauri 窗口里肉眼验收字体、圆角、对比度与核心组件（按钮、输入框、悬浮输入胶囊、消息流、卡片、弹窗）视觉质感。
+  - 做完你能看到什么：进入业务编码前就能直观看到并微调全站所有基础组件在明暗 8 种主题下的真实渲染效果。
+  - 先依赖什么：0.1
+  - 开始前先看：
+    - `docs/design-system-and-tokens.md`
+  - 主要改哪里：
+    - `apps/desktop/src/styles/{tokens.css,glass.css}`
+    - `apps/desktop/src/components/ui/**`
+  - 这一步先不做什么：不接入后端 API 或系统托盘/本地部署。
+  - 怎么算完成：
+    1. 明暗双模式 × 4 强调色（共 8 组主题）与降级态画廊验收通过
+    2. 中英文混排与等宽代码/数字对齐视觉确认达标
+  - 怎么验证：
+    - 本地启动画廊视觉走查确认后放行阶段 1
+  - 对应需求：`requirements.md` 需求 1、需求 2、非功能需求 3
+  - 对应设计：`docs/design-system-and-tokens.md`
+
+---
+
 ## 阶段 1：Tauri v2 原生宿主骨架与 macOS 26 液态玻璃地基（`FP-083`）
 
 - [ ] 1.1 初始化 `apps/desktop`（Tauri v2 + React 19 + Vite + Tailwind CSS v4）、包身份/权限清单与最小权限 Capability
   - 状态：TODO
   - 这一步到底做什么：搭建 `apps/desktop/src-tauri` 与全新极简前端 `apps/desktop/src` 工程骨架，延续现有应用 ID **`dev.botseat.desktop`**，补全 macOS `Info.plist` 与 `entitlements`（`NSMicrophoneUsageDescription`、`NSLocalNetworkUsageDescription`、`com.apple.security.device.audio-input` 及 `NSAppTransportSecurity` 局域网明文 HTTP 连接策略），配好透明窗体、覆盖式标题栏（`macOSPrivateApi: true`）、单实例唤回、`botseat://` 深链注册、OS Keyring 凭据读写和按窗口标签隔离的 Capability 权限表。
   - 做完你能看到什么：执行开发环境命令能秒开一个透明轻量化桌面窗口，权限与局域网 HTTP 策略配置到位，同时前端可以正常输出纯 Web 静态构建产物。
-  - 先依赖什么：无
+  - 先依赖什么：0.1（建议完成 0.2）
   - 开始前先看：
     - `requirements.md` 需求 1、非功能需求 1、3
     - `design.md` §1.3「技术约束」、§2.1「系统结构」、§3.3.2
@@ -128,17 +171,17 @@
 
 ## 阶段 2：极简前端核心业务全量界面与中英文 i18n（`FP-084`）
 
-- [ ] 2.1 实现统一 `HostBridge`、客户端状态同步（SSE/长轮询）与个人/企业双入口登录
+- [ ] 2.1 实现统一 `HostBridge`、`DemoAdapter`（可选开发/演示层）、客户端状态同步（SSE/长轮询）与个人/企业双入口登录
   - 状态：TODO
-  - 这一步到底做什么：封装桌面端与托管 Web 共用的 `HostBridge`、`client-bootstrap` 首屏加载、SSE `/api/v0/events` + 长轮询 `/api/v0/events/poll` 增量对账与 `snapshot.required` 断层自愈；完成欢迎页（连接已有服务器 / 勾选“连接到企业”接 Hub / 在这台电脑部署入口位）、登录流与企业空间断连暂停防回退守卫。
-  - 做完你能看到什么：输入个人服或企业 Hub 地址即可丝滑登录进工作区，断网重连事件不丢，企业空间断连时明确暂停绝不偷切个人服务器。
+  - 这一步到底做什么：封装桌面端与托管 Web 共用的 `HostBridge`、`client-bootstrap` 首屏加载、SSE `/api/v0/events` + 长轮询 `/api/v0/events/poll` 增量对账与 `snapshot.required` 断层自愈；在 `lib/demo-adapter.ts` 提供严格隔离、默认关闭的薄 Demo 模式数据源，支持在 `Spec 005`～`011` 并行研发期独立走查全套前端页面；完成欢迎页（连接已有服务器 / 勾选“连接到企业”接新代 BotSeat Hub / 在这台电脑部署入口位）、登录流与企业空间断连暂停防回退守卫。
+  - 做完你能看到什么：输入个人服或企业 Hub 地址即可丝滑登录进工作区，断网重连事件不丢，企业空间断连时明确暂停绝不偷切个人服务器；显式开启 Demo 模式后可离线完整演示核心界面。
   - 先依赖什么：1.4
   - 开始前先看：
-    - `requirements.md` 需求 2 / 验收 2.1、2.2、2.7
+    - `requirements.md` 需求 2 / 验收 2.1、2.2、2.7、非功能需求 3
     - `design.md` §2.2、§3.1、§6.6
     - `docs/ipc-and-ui-contracts.md` §3「极简前端核心业务页面、设置分区与源码预算」
   - 主要改哪里：
-    - `apps/desktop/src/lib/{host-bridge.ts,api-client.ts,event-stream.ts}`
+    - `apps/desktop/src/lib/{host-bridge.ts,api-client.ts,demo-adapter.ts,event-stream.ts}`
     - `apps/desktop/src/stores/{auth.ts,workspace.ts}`
     - `apps/desktop/src/app/{AuthGate.tsx,SignInFlow.tsx,WorkspaceShell.tsx}`
     - `apps/desktop/src/i18n/{zh-CN.ts,en-US.ts,index.ts}`
@@ -153,7 +196,7 @@
 
 - [ ] 2.2 实现聊天、多 Bot 群聊、Outcome 交付闭环、决策收件箱与资料/日程/插件页面
   - 状态：TODO
-  - 这一步到底做什么：在零重复模块与清晰依赖边界约束下，落地侧边栏、活动状态面板、全局搜索、私聊与多 Bot 群聊（接力进度、分支即时停止、统筹群目标与群任务看板、子代理、提问/表单/安全凭据/地图/控屏/外部草稿卡片）、Outcome 全流程（意图接单、合同修订批准、排期、工作项、决策收件箱、人工动作卡、5 级交付依据验收与返工）、例行任务与日程/CalDAV、资料空间及插件中心。
+  - 这一步到底做什么：在零重复模块与清晰依赖边界约束下，落地侧边栏、活动状态面板、全局搜索、私聊与多 Bot 群聊（接力进度、分支即时停止、统筹群目标与群任务看板、子代理、提问/表单/安全凭据/地图/控屏/外部草稿卡片）、Outcome 全流程（意图接单、合同修订批准、排期、工作项、决策收件箱、人工动作卡、5 级交付依据验收与返工）、例行任务与日程/CalDAV、资料空间及插件中心（含市场源、自定义 MCP-JSON、**Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 导入与智能 `LazyToolCatalog` 工具直出/延迟/审批管理**）。
   - 做完你能看到什么：所有核心业务能力都能在新桌面端一气呵成跑通，侧边栏呈现原生液态玻璃质感、页内底部输入胶囊呈现高可读性 CSS 毛玻璃质感。
   - 先依赖什么：2.1
   - 开始前先看：
@@ -378,7 +421,7 @@
 
 - [ ] 5.2 实现一键本地部署、本地服务管理（含个人 `voice-local` 白名单）、系统代理探测与系统托盘常驻
   - 状态：TODO
-  - 这一步到底做什么：实现 `LocalDeployManager`（对接 `Spec 003` 单静态 `botseat` CLI，编排 `worker` + `computer` 双容器及按需 `caddy` / 个人模式 `voice-local` 白名单，企业模式禁用 `voice-local`；串行互斥锁、回环本机安装校验、Windows NTFS/ReFS 盘符选择与 `installation-location.json`、`stdin` 专递凭据 + `aho-corasick` 多模式口令脱敏与正则掩码、取消先发标记后超时强杀树、跨 WSL 重启续跑）；实现系统代理探测（macOS `scutil --proxy` / Windows 注册表）与本地容器/日志/自启/性能资源/代理配置管理界面；实现 macOS/Windows 系统托盘图标、1.5s 超时同步右键菜单、首次关窗提示、关窗常驻与 Windows `WM_QUERYENDSESSION` 关机放行。
+  - 这一步到底做什么：实现 `LocalDeployManager`（对接 `Spec 003` 单静态 `botseat` CLI，支持 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排——`docker` 为 `worker` + `computer` 双容器，`none`/云沙箱为 `worker` 单容器，并按需附加 `caddy` / 个人模式 `voice-local` 白名单，企业模式禁用 `voice-local`；串行互斥锁、回环本机安装校验、Windows NTFS/ReFS 盘符选择与 `installation-location.json`、`stdin` 专递凭据 + `aho-corasick` 多模式口令脱敏与正则掩码、取消先发标记后超时强杀树、跨 WSL 重启续跑）；实现系统代理探测（macOS `scutil --proxy` / Windows 注册表）与本地容器/日志/自启/性能资源/代理配置管理界面；实现 macOS/Windows 系统托盘图标、1.5s 超时同步右键菜单、首次关窗提示、关窗常驻与 Windows `WM_QUERYENDSESSION` 关机放行。
   - 做完你能看到什么：没装 Docker 的普通用户点几下按钮就能在自己电脑跑起双容器 BotSeat 并自动登录；任务栏托盘实时显示状态、一键进「本地服务管理」看核心与按需容器（含个人 `voice-local`）指标与脱敏日志、调内存/CPU、配代理并一键测通，关窗口不掉线、系统关机不卡住。
   - 先依赖什么：2.4、5.1
   - 开始前先看：

@@ -1,6 +1,8 @@
 # 需求文档 - LLM 多服务商网关、生图、网页工具与用量统计
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 变更摘要**：`ModelExecutionGateway`、OAuth/DPoP、多账号池、`WebTools`、`GenerateImage` 全部迁回 `worker`（不再依赖 `computer:8790`）；采用方案 B1（Rust 统一 `LlmGateway` Trait + 同容器按需懒启动的 `pi-model-bridge` 封装 MIT `pi-ai`，企业模式 0 进程不启）；删除旧 Hub `OUTCOMEGO_*` / `pi` 兼容（详见 [路线图文档](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)）。
 
 ## 简介
 
@@ -52,7 +54,7 @@ BotSeat 需要为个人自托管用户和企业空间员工提供统一、稳定
 
 #### 验收标准
 
-1. WHEN 发起模型推理请求 THEN System SHALL 在 `botseat-messaging` 中原生支持 `openai-completions`、`openai-responses`（含 `openai-codex-responses`）、`anthropic-messages` 与 `google-generative-ai`（含 `google-interactions`）四大协议的 SSE/HTTP 流式解析，统一输出标准化流事件（文本增量、思考增量、工具调用增量、结束原因与精确 Usage）。
+1. WHEN 发起模型推理请求 THEN System SHALL 在 `worker` 的 `botseat-messaging` 中通过统一 `LlmGateway` Trait 完整支持 `openai-completions`、`openai-responses`（含 `openai-codex-responses`）、`anthropic-messages` 与 `google-generative-ai`（含 `google-interactions`）四大协议及跨模型历史/Thinking Signature 转换（个人模式优先通过同容器按需懒启动的 `pi-model-bridge` [封装 MIT `pi-ai`] 承载复杂多厂商协议与订阅 OAuth，企业模式与简单标准端点可直走纯 Rust `reqwest` 网关且企业模式绝不拉起 `pi-model-bridge`），统一输出标准化流事件（文本增量、思考增量、工具调用增量、结束原因与精确 Usage）。
 2. WHEN 请求包含多模态图像输入、多轮工具声明或思考强度设置 THEN System SHALL 按目标协议准确编码图像块与工具调用，并校验所选 `reasoning` 属于该模型支持的档位集合（合法枚举 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）；对无档位模型将 `off` 视为省略该字段的哨兵而非强制禁用思考；对强制思考模型（如 Gemini 4 系列）拒绝 `off`。
 3. WHEN 配置全局推理上下文参数 THEN System SHALL 校验 `contextWindowLimit` 为 `>= 16,000` 且不超过所选模型目录最大上下文窗口的安全整数，校验 `compactionThresholdPercent` 为 `50..=95`（默认 `90`）的安全整数。
 4. WHEN 上游返回错误 THEN System SHALL 将错误归入标准化 `ModelErrorCategory` 并**严格区分**瞬时限流（HTTP `429` / `rate_limited`）与额度耗尽（HTTP `402` / `insufficient_quota` / `quota_exhausted`）：瞬时网络与每分钟限流遵循有界重试预算（尊重 `Retry-After` 上限），而月度限额用尽、模型不在计划内或鉴权失败 SHALL 立即终止单次尝试而不陷入盲目重试循环。

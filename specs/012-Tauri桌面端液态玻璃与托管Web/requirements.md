@@ -31,7 +31,7 @@
 - `FP-085`：全格式富媒体与附件预览（流式 Markdown、KaTeX、Mermaid、Shiki、PDF、Excel/CSV、DOCX、图片、音频/视频、VNC/实时语音面板）与 Rust 双槽原子耐用发送队列；
 - `FP-086`：`ScreenBot` 全局快捷键（macOS 双修饰键和弦 + `Fn` 听写键、Windows/Linux 组合快捷键）、透明点击穿透浮窗、异步 PNG/JPEG 编码、自适应格式语音听写转写与耐用发送闭环；
 - `FP-087`：悬浮 `BotDock` 液态玻璃常驻小窗、定时隐藏、点击快捷发送面板与全局跨应用文件拖拽投放（含 macOS File Promise 与魔数 MIME 校验）；
-- `FP-088`：桌面端一键本地部署（驱动单静态 Rust `botseat` CLI 编排双容器 `worker` + `computer`，并支持按需 `caddy` 与个人模式 `voice-local` 容器运维白名单）、Windows 盘符选择、系统托盘服务管理与关窗常驻、本地容器/日志/自启/性能资源/本地代理可视化管理、系统代理自动探测同步、CLI/引擎资产专用 HTTP Range 断点续传与 SHA-256/签名校验下载器（`VerifiedDownloader`）、插件 OAuth 本地回环回调与 `botseat://` 深度链接、基于 `tauri-plugin-updater` 的桌面端多轨自动更新；
+- `FP-088`：桌面端一键本地部署（驱动单静态 Rust `botseat` CLI 按 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排：`docker` 为 `worker` + `computer` 双容器，`none`/云沙箱为 `worker` 单容器，并支持按需 `caddy` 与个人模式 `voice-local` 容器运维白名单）、Windows 盘符选择、系统托盘服务管理与关窗常驻、本地容器/日志/自启/性能资源/本地代理可视化管理、系统代理自动探测同步、CLI/引擎资产专用 HTTP Range 断点续传与 SHA-256/签名校验下载器（`VerifiedDownloader`）、插件 OAuth 本地回环回调与 `botseat://` 深度链接、基于 `tauri-plugin-updater` 的桌面端多轨自动更新；
 - `FP-089`：`worker` 容器（`docker/worker.Dockerfile`）静态托管 Web 端（`BOTSEAT_WEB_ROOT`）、路径安全与分层缓存头、同源/反代 `effectiveOrigin` 校验、免地址登录与 `localStorage` 令牌持久化、非安全 HTTP 上下文兼容，以及移动浏览器 `100dvh` 视口、`env(safe-area-inset-*)` 安全区与响应式抽屉适配；
 - `FP-100`：桌面端 Tailscale 私有 HTTPS 管理 IPC（对接 `Spec 003` CLI，严禁开启 Funnel）、链接图标抓取（`link-favicons`，带 SSRF 防护与缓存）与“用其他应用打开”附件（`open-asset`，带安全扩展名校验）。
 
@@ -79,7 +79,7 @@
    - Outcome 意图接单、规划线程、合同修订版本对比与批准、独立排期/截止日修改、工作项进度与任务全景看板、全局与单目标决策收件箱（`resolve`/`withdraw`）、现实人工动作卡（启停与提交回执）、5 级交付依据展示、预审采纳、最终验收、打回返工与自动验收规则；
    - 例行任务（`cron`/`interval`/`event`）管理、执行历史与试跑，以及日程视图与 iCalendar/CalDAV 订阅配置；
    - 资料空间（跨频道/Outcome 附件聚合、检索、置顶、下载与回收站恢复）；
-   - 插件中心（市场源、压缩包/URL 导入、自定义 MCP-JSON、连接状态、扫码配对与企业私有插件只读/禁用态联动）与全部分组设置页（通用、快捷键、本机电脑、模型[仅个人]、语音备忘录、服务器、网页服务商、通知、更新、企业只读用量[仅企业]）。
+   - 插件中心（市场源、压缩包/URL 导入、自定义 MCP-JSON、**Pipedream Connect + Composio 双轨托管连接器目录、OpenAPI 3.x（JSON/YAML）零代码导入**、连接状态、扫码配对与企业私有插件只读/禁用态联动）与全部分组设置页（通用、快捷键、本机电脑、模型[仅个人]、**工具目录与审批策略（智能 `LazyToolCatalog` 折叠阈值、按工具 `Auto`/`Pin`/`Lazy` 覆写及写操作 `Ask`/`Allow`/`Block` 策略）**、语音备忘录、服务器[含沙箱模式配置]、网页服务商、通知、更新、企业只读用量[仅企业]）。
 5. WHEN 用户观看或接管虚拟电脑屏幕、录制语音备忘录或发起实时语音对话 THEN System SHALL 在应用内提供基于一次性 Ticket 的 VNC 画布（默认只读观察、一键申请/释放 `generation` 控制权、分辨率切换、状态横幅）、单聊/群聊实时语音全双工 Opus 控制面板（波形/音量反馈、随时打断 `barge-in`、实时字幕与级联流式控屏状态提示），且录音组件 SHALL 在启动/录音前通过 `MediaRecorder.isTypeSupported` 动态探测格式——优先 `audio/webm`，在 macOS 14/15 旧 WebKit 不支持时自动回退 `audio/mp4`（`Spec 008` 转写接口已支持）并透传真实 `mimeType`。
 6. WHEN 用户在桌面端自定义应用快捷键或接收新消息通知 THEN System SHALL 支持在「设置 → 快捷键」中修改并持久化搜索、侧边栏、设置、听写、切换上/下 Bot 与 `ScreenBot` 快捷键（保存前拦截系统保留键、Windows `Ctrl+Alt`/AltGr 冲突与键位互冲突）；桌面主窗体失焦时 SHALL 对未静音 Bot 推送每会话 5 秒节流的静默原生通知，点击通知直接聚焦窗体并定位至对应消息/线程上下文。
 7. WHEN 用户在 `zh-CN` 与 `en-US` 之间切换界面语言 THEN System SHALL 实时刷新前端页面、Rust 原生菜单、系统托盘、`BotDock` 右键菜单与错误提示，全部词条零缺失、无硬编码单语言残留。
@@ -138,8 +138,8 @@
 
 #### 验收标准
 
-1. WHEN 用户在欢迎页或「设置 → 服务器」选择“在这台电脑部署” THEN System SHALL 通过宿主 `LocalDeployManager` 调用单静态 Rust `botseat` CLI 执行 `bootstrap --json-progress`：
-   - 预检并展示宿主机内存、CPU 核心、可用磁盘、API 端口（默认 `8787`）可用性以及外部 Docker 引擎与托管引擎（macOS Lima / Windows WSL2）状态；Windows 上支持选择 NTFS/ReFS 固定盘符并将路径指针写入 `installation-location.json`；
+1. WHEN 用户在欢迎页或「设置 → 服务器」选择“在这台电脑部署” THEN System SHALL 通过宿主 `LocalDeployManager` 调用单静态 Rust `botseat` CLI 执行 `bootstrap --json-progress`（支持选择 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying`）：
+   - 预检并展示宿主机内存、CPU 核心、可用磁盘、API 端口（默认 `8787`）可用性以及外部 Docker 引擎、托管引擎（macOS Lima / Windows WSL2）与 macOS 26+ 原生 `container` CLI 状态；当用户选择 `none` 或云沙箱（无影 / E2B / Daytona / Boat）时仅编排 `worker` 单容器，Windows 用户无需安装 WSL/Hyper-V 即可零阻塞部署；Windows 上本地存储支持选择 NTFS/ReFS 固定盘符并将路径指针写入 `installation-location.json`；
    - 仅通过非 TTY `stdin` 传递所有者用户名与密码 JSON（写入后立即擦除明文引用，并通过确定性 `aho-corasick` 多模式敏感串脱敏器〔含 URL/JSON 转义变体〕与正则键值掩码确保密码与 `*_TOKEN`/`*_SECRET`/`DATABASE_URL` 绝不出现在进度事件、日志与诊断包中）；
    - 2 秒内回传首条 NDJSON 进度事件，实时展示 `detect` → `engine` → `release` → `configure` → `pull` → `start` → `health` → `owner` 阶段与进度，支持安全取消（先发取消标记/信号允许 CLI 清理回滚，超时强杀进程树）、失败幂等重试与跨 Windows WSL 重启续跑（续跑不落盘密码）；
    - 仅允许对回环地址匹配的本机受管安装执行写操作（`canManageLocalInstallation`），且全部变更类操作经串行互斥锁保护，并发冲突返回 `BUSY`。
@@ -151,8 +151,8 @@
    - 首次关闭主窗体弹出一次性后台运行提示；点击托盘图标、再次启动单实例或点击“打开 BotSeat”唤回主窗体；
    - 托盘右键菜单在 `<= 1.5s` 超时上限内同步最新状态（防过期滞留），本地模式包含：打开 BotSeat、只读状态摘要、服务管理…（深链直达 `botseat://app/v1/settings?id=local-services`）、启动/停止本地服务、重启本地服务、开机自动启动本地服务（复选框，托管引擎可切换，外部引擎置灰说明）、打开日志目录、退出（依据“退出应用时停止服务”开关提示是否保持本地服务运行）；远程模式仅展示打开与退出；
    - 系统关机、重启、注销（含 Windows `WM_QUERYENDSESSION`/`session-end`）与自更新重启 SHALL 置位退出标志，绝不因关窗隐藏逻辑拦截或延迟会话结束。
-4. WHEN 用户在「设置 → 服务器 → 本地服务管理」中运维本机双容器栈 THEN System SHALL 通过 CLI 结构化 `--json` 子命令提供：
-   - 核心双容器（`worker`、`computer`）以及按需启用服务（`caddy`、个人模式按需启用的 `voice-local` 离线语音容器；企业模式禁用 `voice-local`）的运行/健康状态、运行时长、CPU/内存实时指标（面板不可见时自动暂停轮询）、单容器重启及最近 `100`/`200`/`500` 行脱敏日志查看、筛选与复制；
+4. WHEN 用户在「设置 → 服务器 → 本地服务管理」中运维本机服务栈 THEN System SHALL 通过 CLI 结构化 `--json` 子命令提供：
+   - 依据当前 `sandboxProvider` 展示运行中的服务列表（`docker` 模式为核心双容器 `worker` + `computer`；`none` 或云沙箱模式仅 `worker` 单容器，不将缺失本地 `computer` 判为异常；按需附加 `caddy` 与个人模式 `voice-local`，企业模式禁用 `voice-local`），查看健康状态、运行时长、CPU/内存实时指标（面板不可见时自动暂停轮询）、单容器重启及最近 `100`/`200`/`500` 行脱敏日志查看、筛选与复制；
    - 独立“开机自动启动本地服务”（Windows 用户级免 UAC 计划任务 / macOS LaunchAgent）与“登录时启动 BotSeat 桌面端（含最小化到托盘）”；
    - 容器级（`computer` 内存/CPU、`desktop` 内存、`worker` 并发，含轻量/均衡/高性能档位与当前值回显）及托管引擎级（macOS Lima VM 内存/CPU；Windows WSL2 当前值读取与备份后增量修改 `.wslconfig`）资源配置，失败自动回滚；
    - 本地服务与托管引擎代理配置（直连 / 跟随系统代理 / 手动 HTTP·HTTPS·SOCKS5 + `NO_PROXY`），支持自动探测操作系统代理（macOS `scutil --proxy` / Windows 注册表 `Internet Settings`），回环代理自动映射为容器可达宿主机网关并强制保留内网保护 `NO_PROXY`（含 `worker`、`computer` 与私有网段），提供一键连通性测试且严禁明文回显代理密码。
@@ -209,7 +209,8 @@
 ### 非功能需求 3：可维护性与架构简洁度
 
 1. WHEN 组织全新极简前端工程 `apps/desktop/src` THEN 工程 SHALL 以**首屏加载耗时、包体积预算、零重复模块与清晰依赖边界**为硬性质量门禁（不设僵化文件数量指标）：禁止跨特性域出现循环依赖、禁止同一业务逻辑存在桌面/Web 两份重复实现，且所有宿主能力访问必须收口在统一 `HostBridge` + `isHostedWebMode()` 边界之后。
-2. WHEN 扩展本地运维能力或桌面平台视觉效果 THEN System SHALL 保持“Rust CLI 负责容器与配置落盘 → Tauri 宿主负责平台原生能力/安全校验/IPC → 轻量前端负责展示交互”的单向清晰分层。
+2. WHEN 扩展本地运维能力或桌面平台视觉效果 THEN System SHALL 保持“Rust CLI 负责容器与配置落盘 → Tauri 宿主负责平台原生能力/安全校验/IPC → 轻量前端负责展示交互”的单向清晰分层；设计令牌与组件样式严格遵循 [docs/design-system-and-tokens.md](docs/design-system-and-tokens.md) 单一事实源。
+3. WHEN 在后端并行开发或离线演示阶段启用前端 Demo 模式 THEN Demo 数据源 SHALL 严格封装在 `apps/desktop/src/lib/` 的独立 `DemoAdapter` 中并通过显式开关激活（默认关闭，绝不渗入业务组件分支），且任何以 Demo 模式完成的 UI 模块在最终验收前仍须切换至真实后端完成端到端业务闭环验收。
 
 ## 成功定义
 

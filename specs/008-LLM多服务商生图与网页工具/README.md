@@ -1,6 +1,12 @@
 # Spec 008：LLM 多服务商网关、生图、网页工具与用量统计
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录**
+> 依据 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)，本 Spec 做以下 3 项核心修订：
+> 1. **全量模型与工具网关迁回 `worker` 容器**：`ModelExecutionGateway`、OAuth/DPoP 登录会话、个人多账号池 `AccountPool`、`WebTools`（7 搜索 + 5 抓取）与 `GenerateImage` 全部从 `computer` 迁回 `worker`（`botseat-daemon` + `botseat-messaging`）。凭据永不进入沙箱、`Spec 009` 级联语音进程内直调无需跳 `computer:8790`、且 `sandbox=none` 单容器模式 100% 可用。
+> 2. **确立方案 B1：Rust `LlmGateway` Trait + 轻量 `pi-model-bridge`（封装 MIT `pi-ai`）**：Rust 掌控 `NativeAgentLoop`、多账号池健康状态机、企业 Hub Fail-Closed 网关与计量；多厂商流式协议细节、跨模型历史消息/Thinking Signature 转换、ChatGPT/Claude/Google 订阅 OAuth 与百款内置模型目录交由同容器按需懒启动的 `pi-model-bridge`（Unix Socket `/run/botseat/pi-bridge.sock`，约 300 行 TS，**企业模式 0 进程不启动**，空闲自动回收）；简单标准端点与企业 Hub 网关仍走纯 Rust `reqwest` 直连。
+> 3. **移除旧 Hub 过渡兼容**：删除 `OUTCOMEGO_*` / `x-outcomego-*` 兼容头与 `runtime_engine` 对老 Hub 上报 `"pi"` 的伪装映射。
 
 ## 概述
 
@@ -8,7 +14,7 @@
 
 - **`inference_providers`**：内置与自定义 LLM 服务商注册表、协议格式、加密凭据（`credentials_enc`）与模型目录快照（`models_json`）
 - **`system_settings`**：强类型 JSONB 命名空间配置，精准使用 `inference`、`image_generation`、`transcription`、`web_search`、`web_fetch`、`web_tool_providers`
-- **`model_usage_records`**（表 77，含 `owner_user_id TEXT`、`accounting_status`、`task_kind`、`runtime_engine = 'native'` 等全部物理列，已统一收归 `0001_init.sql`）：个人与企业全链路幂等调用计量事实表（按 `invocation_id` 唯一键防重复入账，支撑个人四维聚合与企业 Hub 批量上报；对老 OutcomeGo Hub 兼容上报 `runtime_engine = "pi"`）
+- **`model_usage_records`**（表 77，含 `owner_user_id TEXT`、`accounting_status`、`task_kind`、`runtime_engine = 'native'` 等全部物理列，已统一收归 `0001_init.sql`）：个人与企业全链路幂等调用计量事实表（按 `invocation_id` 唯一键防重复入账，支撑个人四维聚合与企业 Hub 批量上报；2026-12-22 移除老 Hub `pi` 映射壳）
 - **`assets`**（表 37）：SHA-256 内容寻址附件资产表（承接生图/改图成品的附件交付、去重存储与资料空间联动）
 
 本 Spec 覆盖的 7 项核心能力与 1 项全局治理红线如下：

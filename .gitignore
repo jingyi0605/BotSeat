@@ -23,3 +23,6 @@ output/
 *.swp
 *.swo
 *.log
+
+# Local development docs
+docs/development/

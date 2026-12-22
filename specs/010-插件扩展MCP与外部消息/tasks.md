@@ -1,6 +1,8 @@
 # 任务清单 - 插件扩展体系、MCP、外发通知与外部消息（人话版）
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 施工变更说明**：新增 **任务 5.5（平台级生态杠杆：Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x JSON/YAML 零代码连接器、Bot 智能选择 + 用户高级选项手动覆写的 `LazyToolCatalog`、读自动放行/写默认 `Ask` 审批矩阵）**，正式承接原 `FP-075`（零新增物理表；GraphQL 连接器记入 `docs/` 迁移后二期演进）。
 
 ## 这份文档是干什么的
 
@@ -378,6 +380,36 @@
   - 对应需求：`requirements.md` 需求 8（`FP-074`）、非功能需求 2（429 退避与限流）、非功能需求 3（声明式扩展免改核心代码与零明文密钥）
   - 对应设计：`design.md` §2.3.6、`docs/connectors-and-protocols.md` §1
 
+- [ ] 5.5 实现平台级生态杠杆（Pipedream Connect + Composio 双轨、OpenAPI 3.x、智能 `LazyToolCatalog` 与读写审批矩阵）（`FP-075`，2026-12-22 新增）
+  - 状态：TODO
+  - 这一步到底做什么：
+    1. 在 `crates/botseat-plugins/src/managed_catalog/` 实现纯 Rust `PipedreamConnector`（REST 目录/OAuth + 复用 `McpTransportRouter` 直连 `remote.mcp.pipedream.net/v3`）与 `ComposioConnector`（个人 Connect MCP + 部署级目录）；
+    2. 在 `crates/botseat-plugins/src/openapi/` 实现纯 Rust OpenAPI 3.x（JSON/YAML）解析器（`$ref` 防环、≤2 MiB、自动派生 `readOnlyHint`）与防 SSRF 受控 HTTP 执行器；
+    3. 在 `crates/botseat-plugins/src/lazy_catalog.rs` 实现智能 `LazyToolCatalog`（超阈值默认 20 自动切换 `catalog_search`/`catalog_load`/`catalog_execute`、Bot/运行时基于近期频次与上下文自动选择直出槽位，并支持高级选项按工具手动覆写 `Pin`/`Lazy`/`Auto`）；
+    4. 实现统一 `ToolPermissionGate`：读工具默认 `Allow` 自动放行、写工具默认 `Ask` 审批（落库 `approval_requests` 并支持卡片一键切 `Allow`/`Block`），邮件/消息类继续沿用外部草稿卡；全部入口接 `EnterprisePluginPolicyHook`。
+  - 做完你能看到什么：不手写任何一个海外 SaaS 胶水代码，就能通过 Pipedream/Composio 一键解锁数千个欧美 SaaS 工具，或贴一份 OpenAPI JSON 秒接任意内部系统；工具再多也不会撑爆模型上下文，高频工具自动浮出直出、用户也可在高级设置微调，且写操作默认审批防误改生产数据。
+  - 先依赖什么：2.1、3.1、5.4
+  - 开始前先看：
+    - `docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md` §2（决议 4）
+    - 本 Spec `requirements.md` 需求 9 与 `design.md` §2.3.7
+  - 主要改哪里：
+    - `crates/botseat-plugins/src/managed_catalog/{mod.rs,pipedream.rs,composio.rs}`
+    - `crates/botseat-plugins/src/openapi/{mod.rs,parser.rs,executor.rs}`
+    - `crates/botseat-plugins/src/lazy_catalog.rs`
+    - `crates/botseat-plugins/src/permission_gate.rs`
+    - `crates/botseat-server/src/routes/plugin_catalog.rs`
+    - `crates/botseat-plugins/tests/platform_leverage_and_lazy_catalog.rs`
+  - 这一步先不做什么：不做 GraphQL 连接器与公共 MCP 联邦目录搜索（已归入 `docs/` 整体迁移后二期演进）。
+  - 怎么算完成：
+    1. Pipedream（Mock REST + Remote MCP v3）与 Composio 双轨授权与工具调用测试全绿；
+    2. OpenAPI 3.x（JSON/YAML）解析、循环 `$ref` 保护、SSRF 私网拦截与 `GET`/`POST` 自动读写分类测试全绿；
+    3. `LazyToolCatalog` 超阈值折叠、自动频次/上下文选槽、手动 `Pin`/`Lazy` 覆写与单批 100 KB 预算测试全绿；
+    4. 读自动放行、写默认 `Ask` 审批（含切换 `Allow`/`Block`）与企业策略拦截测试全绿。
+  - 怎么验证：
+    - 执行 `cargo test -p botseat-plugins --test platform_leverage_and_lazy_catalog`
+  - 对应需求：`requirements.md` 需求 9（`FP-075` 承接）
+  - 对应设计：`design.md` §2.3.7
+
 ### 阶段检查
 
 - [ ] 5.4 阶段 5 检查点（14 类连接器、`T3 Code` 个人模式集成与 11 类外发通知全目录验收）
@@ -444,5 +476,5 @@
 | `FP-073` | 外部草稿审阅与提醒（`external-draft` + `connector-draft-reminder`）、设备扫码配对、OAuth 回调页/`manual-auth` 与插件文件传输 | **`KEEP`** | 需求 4 | §2.3.3、§3.3.2–3.3.3、§4.2.2–4.2.3、§6.3 | 3.1、3.2、6.1 | 未审阅绝不外发 + 白名单发前二次验真 + 挑战轮换/OAuth CSP + 两阶段文件传输集成测试 |
 | `FP-074` | Bitwarden 按次审批、外部消息服务框架、工作项活动同步去重（`plugin_work.changed`）、14 类核心连接器与全套外发通知渠道 | **`KEEP`** | 需求 5、需求 6、需求 7、需求 8 | §2.3.4–2.3.6、§3.2.3–3.2.5、§4.1–4.2、§6.4–6.5、`docs §1` | 4.1、4.2、4.3、5.1、5.2、5.3、6.1 | Bitwarden 未审批必拒 + 外部消息去重/`uncertain` 零重发 + Webhook 验签折叠与 `plugin_work.changed` + 14 类连接器与 11 类通知契约测试 |
 | `FP-099` | `T3 Code` 插件个人模式内置集成（按原有 `plugin.json` 能力接入；企业模式默认受 `Spec 011` 策略阻断） | **`KEEP`**（用户拍板保留） | 需求 8（验收 8.1 #15、8.4） | §1.1、§2.2、§7.3–7.4、`docs §1` | 5.2、5.4、6.1 | 个人模式 `T3 Code` 连接、工具发现/调用单测与端到端回归 + 企业模式默认阻断测试 |
-| `FP-075` | 海外/长尾原生插件（1Password / Plaid / Ramp / Granola / Linear / Slack / Google 全家桶 / Signal / WhatsApp） | **`DEFER`** | Out of Scope | §1.1、`docs §6` | 6.1（验证通用 MCP 替代链路） | 不内置维护；通过 `FP-071` 自定义 MCP-JSON 实连远程/本地 MCP 验证替代路径 |
+| `FP-075` | 海外/长尾 SaaS 生态接入（通过平台杠杆承接，不手写单个原生插件） | **`KEEP`（2026-12-22 平台杠杆承接）** | 需求 9 | §2.3.7、§3.1 | 5.5、6.1 | Pipedream + Composio 双轨 Mock/实连 + OpenAPI 3.x 解析与 SSRF 防护 + 智能 `LazyToolCatalog` + 写操作默认 `Ask` 审批集成测试 |
 | `FP-076` | X 公开搜索插件（`x-search`） | **`DEFER`** | Out of Scope | §1.1、`docs §6` | 6.1（验证通用 MCP 替代链路） | 归入二期/外部插件仓；首期由通用 MCP 与 `Spec 008` 网页工具替代 |

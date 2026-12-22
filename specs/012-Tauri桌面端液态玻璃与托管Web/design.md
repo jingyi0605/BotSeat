@@ -2,7 +2,7 @@
 
 状态：Ready for Review
 
-关联文档：[Spec 概览](README.md)、[需求文档](requirements.md)、[任务清单](tasks.md)、[IPC 与界面施工契约](docs/ipc-and-ui-contracts.md)
+关联文档：[Spec 概览](README.md)、[需求文档](requirements.md)、[任务清单](tasks.md)、[设计语言与 Token 规范](docs/design-system-and-tokens.md)、[IPC 与界面施工契约](docs/ipc-and-ui-contracts.md)
 
 ## 1. 概述
 
@@ -34,8 +34,8 @@
 - **极简同源前端**：React 19、TypeScript 5、Vite 8（`base: "./"`，代码分包与按需懒加载）、Tailwind CSS v4（`@tailwindcss/vite`）、`@radix-ui` 轻量无障碍原语、`lucide-react`；富媒体引擎按需分包：`streamdown` + `@streamdown/{cjk,math,mermaid}`、`katex`、`mermaid`、`shiki`、`pdfjs-dist`、纯 JS/WASM 表格解析与 `mammoth`、`@novnc/novnc`、WebAudio + `libopus-wasm`（实时语音）、`maplibre-gl`。取消硬性文件数量红线，改以首屏加载耗时、首屏 JS（gzip）`< 250 KB`、`/app/web` `< 15 MB`、零重复模块与清晰依赖边界（CI 静态依赖环检测）作为验收标准。
 - **录音格式自适应策略**：所有基于 `MediaRecorder` 的录音入口（语音备忘录与 `ScreenBot` 听写）启动前通过 `MediaRecorder.isTypeSupported` 探测：优先 `audio/webm;codecs=opus` / `audio/webm`，在 macOS 14/15 旧 WebKit 不支持时自动回退 `audio/mp4`（与 `Spec 008` 转写端点完全兼容），并随上传透传实际 `mimeType`。
 - **服务端静态托管**：Rust `crates/botseat-server/src/web_static.rs`（基于 `axum` + `tokio::fs` + `mime_guess`），在 `docker/worker.Dockerfile` 中增设 `web-build` 独立阶段（仅安装 Node/Bun 构建前端静态产物，零桌面二进制依赖）并拷贝至 `/app/web`，默认设置 `BOTSEAT_WEB_ROOT=/app/web`。
-- **本地部署与更新器职责分工**：复用 `Spec 003` 单静态二进制 `botseat`（`botseat.exe`），默认编排 `worker` + `computer` 双容器（按需 `caddy` 及个人模式 `voice-local`）。**`VerifiedDownloader`** 专职负责独立静态 `botseat` CLI 载体与托管引擎资产的 HTTP Range 断点续传 + SHA-256 + Ed25519/Sigstore 校验换版；桌面端应用自身自更新统一交由 **`tauri-plugin-updater`** 单一通道闭环执行，不重复造两套应用更新器。
-- **认证与企业双仓边界**：个人空间支持 Cookie/Bearer 令牌（桌面端存 OS Keyring，托管 Web 端存 `localStorage`）；企业空间严格遵守双仓规范，不引入 Hub 私有代码，全端隐藏模型设置并强制断连暂停。
+- **本地部署与更新器职责分工**：复用 `Spec 003` 单静态二进制 `botseat`（`botseat.exe`），按 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排（`docker` 为 `worker` + `computer` 双容器，`none`/云沙箱为 `worker` 单容器，按需 `caddy` 及个人模式 `voice-local`）。**`VerifiedDownloader`** 专职负责独立静态 `botseat` CLI 载体与托管引擎资产的 HTTP Range 断点续传 + SHA-256 + Ed25519/Sigstore 校验换版；桌面端应用自身自更新统一交由 **`tauri-plugin-updater`** 单一通道闭环执行，不重复造两套应用更新器。
+- **认证、企业双仓与 Demo 模式边界**：个人空间支持 Cookie/Bearer 令牌（桌面端存 OS Keyring，托管 Web 端存 `localStorage`）；企业空间严格遵守双仓规范，纯按新代 BotSeat Hub 单前缀协议对接（不维护老版 OutcomeGo Hub 过渡分支），全端隐藏模型设置并强制断连暂停。并行开发与离线视觉评审期间允许通过 `apps/desktop/src/lib/demo-adapter.ts` 提供独立可切换的 `DemoAdapter` 夹具层（位于 `ApiClient`/`HostBridge` 之后、默认关闭），严禁在业务页面内写 `if (demo)` 分支。
 - **分发方式**：macOS 走 Developer ID 签名 + Apple Notarization 公证 DMG/ZIP；Windows 走 NSIS 安装包；Linux 走 AppImage/deb。
 
 ## 2. 架构
@@ -180,7 +180,7 @@ flowchart TB
    - 请求官方发布清单与 `SHA256SUMS` + 签名文件（`.sig`/Sigstore bundle）；
    - 将目标二进制下载至 `<cache>/<asset>.part`；若 `.part` 已存在且记录了 `ETag`/`Last-Modified`，自动附加 `Range: bytes=<offset>-` 与 `If-Range` 实现断点续传；
    - 下载完毕计算流式 SHA-256 并以内置发布公钥执行 Ed25519 / Sigstore 签名验签；任一校验失败立即删除 `.part` 并抛出 `ASSET_VERIFICATION_FAILED`；校验通过后原子 `rename` 到标准载体路径（macOS `~/.local/bin/botseat`，Windows `%LOCALAPPDATA%\BotSeat\bin\botseat.exe`）并设可执行权限。
-3. 宿主获取串行变更锁，启动 `botseat bootstrap --json-progress --dir <dir> --engine <kind> --api-port <port>`，通过非 TTY `stdin` 一次性写入 `{ schemaVersion: 1, owner: { username, password } }`；以确定性 `aho-corasick` 多模式脱敏器（预先构建当前口令及其 URL/JSON 转义变体自动机，会话结束立即 `zeroize` 擦除）包裹 stdout/stderr 逐行解析 NDJSON 进度事件并推送给前端。
+3. 宿主获取串行变更锁，启动 `botseat bootstrap --json-progress --dir <dir> --sandbox <provider> --engine <kind> --api-port <port>`（`none` 或云沙箱模式下跳过本地 `computer` 编排，仅拉起 `worker` 单容器），通过非 TTY `stdin` 一次性写入 `{ schemaVersion: 1, owner: { username, password } }`；以确定性 `aho-corasick` 多模式脱敏器（预先构建当前口令及其 URL/JSON 转义变体自动机，会话结束立即 `zeroize` 擦除）包裹 stdout/stderr 逐行解析 NDJSON 进度事件并推送给前端。
 4. Windows 启用 WSL2 需重启时，`botseat` 写入无密码的 `deploy-state.json`（`awaiting: "reboot"`）；用户重启后再次打开桌面端，自动恢复向导并提示重输密码续跑。
 5. 部署成功后自动以新所有者账号登录 `http://127.0.0.1:<port>`，立即触发托盘菜单状态同步，并引导进入模型配置与创建首个 Bot 流程。
 

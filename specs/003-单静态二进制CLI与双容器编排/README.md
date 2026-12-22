@@ -1,6 +1,12 @@
 # Spec 003：单静态二进制 CLI 与双容器编排
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录（开发中增量指引）**
+> 依据 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)，本 Spec 本次做以下 3 项明确变更（详见 `tasks.md` 阶段 6 增量适配清单）：
+> 1. **新增 BYO Sandbox 编排模式（`--sandbox` / `BOTSEAT_SANDBOX_PROVIDER`）**：除默认本地双容器（`docker`：`worker` + `computer`）外，新增 **`none`（单 `worker` 容器零沙箱模式）**、**`local-vm`（macOS 26+ Apple Silicon 原生 `container`）** 及首批云沙箱（**`wuying` / `e2b` / `daytona` / `boat`**）；非 `docker` 模式下 Compose 仅启 `worker` 单容器（`COMPOSE_PROFILES=worker-only`），不拉取、不启动本地 `computer` 容器。
+> 2. **`status` / `doctor` / `start` / `stop` / `restart` / `update` 按沙箱模式自适应**：当 `BOTSEAT_SANDBOX_PROVIDER != docker` 时，不再要求本地 `computer` 容器运行，改为按目标沙箱驱动探测配置与连通性（`none` 模式跳过沙箱探测）。
+> 3. **删除旧版 OutcomeGo Hub 过渡兼容（减负项）**：`SpaceEnvResolver` 与企业守卫不再解析 `OUTCOMEGO_*` 历史前缀回退或输出迁移告警，统一仅识别 `BOTSEAT_*`。
 
 ## 概述
 

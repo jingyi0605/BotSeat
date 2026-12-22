@@ -1,6 +1,11 @@
 # 设计文档 - LLM 多服务商网关、生图、网页工具与用量统计
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录**
+> 1. **职责边界收归 `worker`**：`ModelExecutionGateway`、`AuthSessionMgr + AccountPool`、`ImageGenerationService`、`WebTools` 全部从 `computer` 迁回 `worker`（`botseat-daemon` + `botseat-messaging`）；生图落盘通过 `Spec 007` `SandboxDriver`（有沙箱时写入工作区，无沙箱时直接落 `assets` 表并返回交付附件）；`Spec 009` 级联语音在 `worker` 进程内直调 `LlmGateway`。
+> 2. **方案 B1：`LlmGateway` Trait + 按需 `pi-model-bridge`**：`botseat-messaging` 定义纯 Rust `LlmGateway` Trait，提供两个实现——`PureRustGateway`（用于企业 Hub 统一网关与轻量直连）和 `PiBridgeGateway`（经本地 Unix Socket `/run/botseat/pi-bridge.sock` 单向调用约 300 行 TS 封装的 MIT `pi-ai`，承接四大协议流式适配、跨模型 Thinking Signature/消息重写、ChatGPT/Claude/Google 订阅 OAuth 与百款模型目录；个人模式按需懒启动、空闲自动回收，企业模式 0 进程不启）。
+> 3. **删除旧 Hub 过渡兼容**：移除 `OUTCOMEGO_*` / `x-outcomego-*` 兼容头与 `native → pi` 上报映射。
 
 ## 1. 概述
 
@@ -27,10 +32,10 @@
 - **语言与运行时**：Rust（Edition 2024，MSRV `1.86+`）、`tokio`、`axum`、`reqwest`（`rustls-tls` + 自定义 DNS 解析 IP 绑定）、`sqlx`（PostgreSQL 17）、`aes-gcm` + `hkdf`（统一遵循 [Spec 002/docs/schema-and-migration.md](../002-核心领域模型与PG17数据库基座/docs/schema-and-migration.md) §三 的 `BOTSEAT_AUTH_SECRET` HKDF-SHA256 密钥派生与换密钥重加密规范）、`p256` + `base64`（RFC 9449 DPoP ECDSA P-256 签名）、`sha2`、`uuid`（UUID v7）。
 - **网页抓取解析**：纯 Rust HTTP 客户端（禁止自动重定向，逐跳 DNS 校验公网单播 IP 并用 `resolve_to_addrs` 固定连接目标 IP）、`flate2`/`brotli` 解压、`scraper`/`readability` 类 HTML 清洗与 Markdown 渲染（超 50,000 元素自动降级纯文本）、PDF 提取沿用低权子进程 `pdftotext`（超时 30 s、输出上限 20 MiB）。
 - **语音容器解码**：共享语音管线调用受限 `ffmpeg` 子进程（强制 `-protocol_whitelist pipe` 或 M4A 的 `cache,pipe`、`-format_whitelist` 白名单、16 kHz 单声道 s16le PCM、30 s 超时）。
-- **双容器职责边界**：
-  - `worker` 容器（`botseat-server` + `botseat-worker` + `botseat-db`）：持有 PG17 存储（`inference_providers`、`system_settings`、`model_usage_records`、`assets`）、公开 `/api/v0/*` 接口、离线语音转写服务、网页提供商设置与原子轮询游标、企业 Hub 授权/上报客户端、个人四维用量聚合与企业守卫；
-  - `computer` 容器（`botseat-computer` + `botseat-messaging`）：执行 Agent 回合中的四大 LLM 协议流式推理、个人多账号池切槽、OAuth/DPoP 登录会话、生图/改图（`GenerateImage`）与网页搜索/抓取（`WebSearch`/`WebFetch`）工具执行，并暴露 `8790` 内部控制面 `POST /v1/infer`、`POST /v1/infer/stream`（保留 `/v1/inference/*` 兼容别名及服务商/认证会话端点 `/v1/inference/providers/:id/auth-sessions`、`/v1/inference/auth-sessions/:sid[/{respond}]`）、`/v1/image-generation/*`、`/v1/web-providers/check`。
-- **双仓边界**：BotSeat Hub 由独立仓库维护；本 Spec 仅实现员工实例侧与 Hub 的公开 HTTP 协议对接（兼容 `BOTSEAT_*` / `OUTCOMEGO_*` 环境变量与请求头，详见 `Spec 001/docs/hub-compatibility-and-evolution.md`）。
+- **双容器职责边界（2026-12-22 修订）**：
+  - `worker` 容器（`botseat-server` + `botseat-worker` + `botseat-db` + `botseat-messaging` + 按需懒启动 `pi-model-bridge`）：统一持有 PG17 存储（`inference_providers`、`system_settings`、`model_usage_records`、`assets`）、公开 `/api/v0/*` 接口、**`ModelExecutionGateway`（四大 LLM 协议流式推理、个人多账号池切槽、OAuth/DPoP 登录会话）**、**`ImageGenerationService`（`GenerateImage`）**、**`WebTools`（7 搜索 + 5 抓取 + Builtin 防 SSRF）**、离线语音转写服务、企业 Hub 授权/上报客户端、个人四维用量聚合与企业守卫，并向 `Spec 009` 级联语音提供进程内直调接口及向沙箱 ACP 提供 `/api/internal/acp-model-proxy/*`；
+  - `computer` / 云沙箱（可选，`BOTSEAT_SANDBOX_PROVIDER=none` 时零容器）：不再持有任何 LLM API Key、OAuth 凭据或推理网关，仅作为纯粹的沙箱执行面接收来自 `worker` 的文件/命令/浏览器/控屏原语调用。
+- **双仓边界**：BotSeat Hub 由独立仓库维护；本 Spec 仅实现员工实例侧与新代 BotSeat Hub 的单前缀公开 HTTP 协议对接（统一 `BOTSEAT_*` / `x-botseat-*`，2026-12-22 移除旧 `OUTCOMEGO_*` 兼容）。
 
 ## 2. 架构
 

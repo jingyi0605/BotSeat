@@ -1,6 +1,13 @@
 # Spec 004：`worker` 合并主进程、鉴权、事件流与活动面板
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录（开发中/已进 IN_REVIEW 增量指引）**
+> 依据 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)，本 Spec 本次做以下 4 项明确增量修订（原阶段 1～4 已完成基座不受推翻，请直接按 `tasks.md` 阶段 5 增量收口）：
+> 1. **删除旧版 OutcomeGo Hub 过渡兼容（删减项）**：`SpaceEnvResolver` 移除 `OUTCOMEGO_*` 回退；`HubProxyAuthMiddleware` 移除 `x-outcomego-hub-*` 历史头组及双头组冲突（`400 hub_proxy_headers_conflict`）逻辑，仅校验唯一标准头组 `x-botseat-hub-{context,signature,key-id}`。
+> 2. **`worker` 容器正式承接大脑 + 按需 `pi-model-bridge`（新增项）**：配合 `Spec 007/008` 将 `NativeAgentLoop` 与 `ModelExecutionGateway` 迁回 `worker`，`docker/worker.Dockerfile` 纳入轻量 Bun + `pi-model-bridge`（Unix Socket `/run/botseat/pi-bridge.sock`，总镜像预算由 110–140 MB 调整为 **160–200 MB**）；**企业模式走 Hub 网关时 `pi-model-bridge` 零启动（0 进程、0 内存）**，个人模式按需懒启动并支持空闲回收，PID 1 `SIGTERM` 停机时同步安全关闭。
+> 3. **健康探针按 `BOTSEAT_SANDBOX_PROVIDER` 自适应（调整项）**：当 `BOTSEAT_SANDBOX_PROVIDER=none` 或云沙箱（`wuying`/`e2b`/`daytona`/`boat`/`local-vm`）按需休眠时，`/health` 与 `/api/v0/health` **不再将缺失本地 `computer:8790` 判为 `503 degraded`**（仅 `docker` 模式将其列为必需核心依赖）。
+> 4. **预留内部代理与路由注入点（新增项）**：在 `botseat-daemon` 预留 `LlmGateway` / `SandboxDriver` 依赖注入点，并为沙箱内可选 `AcpRuntimeAdapter` 预留受短期单回合令牌保护的 `/api/internal/acp-model-proxy/*` 内部代理入口。
 
 ## 概述
 

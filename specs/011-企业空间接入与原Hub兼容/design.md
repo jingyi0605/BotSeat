@@ -1,6 +1,10 @@
-# 设计文档 - 企业空间接入与原 Hub 兼容
+# 设计文档 - 企业空间接入与 Hub 协作（2026-12-22 废止旧 Hub 兼容）
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录**
+> 1. **废止老版 OutcomeGo Hub 过渡兼容（`FP-097` 减负）**：统一移除 `OUTCOMEGO_*` 环境变量回退、`x-outcomego-hub-*` / `x-outcomego-*` 请求头、`BOTSEAT_HUB_COMPAT_PROFILE=dual|outcomego` 与 `native → pi` 引擎名映射；所有入站/出站协议收敛为新代 BotSeat Hub 唯一标准单前缀 `BOTSEAT_*` / `x-botseat-hub-*`。
+> 2. **联动 `Spec 004/008` 企业零开销约束**：企业模式除继续保证内嵌 PG17 零启动（0 进程、0 内存）外，同步保证 `pi-model-bridge` 零启动（0 进程、0 内存），全部推理直连纯 Rust `PureRustGateway` → BotSeat Hub 统一网关。
 
 ## 1. 概述
 

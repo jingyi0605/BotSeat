@@ -1,6 +1,13 @@
 # Spec 012：Tauri v2 桌面端（macOS 26 液态玻璃）与托管 Web
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量同步）
+
+> **2026-12-22 架构增量同步记录**
+> 对齐 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md) 与并行开发节奏，本 Spec 同步以下 4 项轻量更新：
+> 1. **多沙箱编排与单 `worker` 模式适配（对齐 `Spec 003` / `Spec 007`）**：本地一键部署与「本地服务管理」从固定双容器升级为按 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排；`none` 或云沙箱模式下仅运行 `worker` 单容器，不再把缺失本地 `computer` 容器视为异常；
+> 2. **生态与工具目录 UI 入口（对齐 `Spec 010`）**：插件中心与设置页补齐 **Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x（JSON/YAML）导入、智能 `LazyToolCatalog`（Bot 自动选择 + 用户手动 `Auto/Pin/Lazy` 覆写与折叠阈值）及读自动/写默认 `Ask` 审批策略** 界面入口；
+> 3. **纯新代 BotSeat Hub 对齐（对齐 `Spec 011`）**：彻底移除任何老版 OutcomeGo Hub 过渡提示或双前缀假设，企业空间统一按新代 BotSeat Hub 协议对接；
+> 4. **设计先行（阶段 0）与 Demo 模式边界**：编码前先锁定全平台设计语言、Design Tokens、字体与组件样式（见 [docs/design-system-and-tokens.md](docs/design-system-and-tokens.md)）；支持在统一 `HostBridge` / `ApiClient` 下挂载薄 `DemoAdapter` 用于离线视觉走查与并行 UI 开发，严禁渗透业务组件或替代真机业务验收。
 
 ## 概述
 
@@ -21,7 +28,7 @@
    - **`ScreenBot`（`FP-086`）**：全局快捷键（macOS 默认双 Command 和弦 + `Fn` 听写键；Windows/Linux 默认 `Ctrl+Shift+2`）秒级捕获指针所在屏幕，弹出不夺焦透明浮窗支持重拍保草稿、语音听写转写与直发指定 Bot；
    - **悬浮 `BotDock`（`FP-087`）**：独立无账号的常驻液态玻璃胶囊小窗（macOS `NSPanel` / Windows `toolbar`），展示未读/待裁决/待评审徽标、支持定时隐藏、点击展开快捷发送面板，并集成全局跨应用文件拖拽感知（含 macOS File Promise 安全接收）直投对话或目标。
 4. **一键本地部署、托盘运维、桌面辅助能力与存量平滑升级（`FP-088`、`FP-100`）**：
-   - 通过单静态 Rust `botseat` CLI（对齐 [Spec 003](../003-单静态二进制CLI与双容器编排/README.md)）驱动极简双容器栈（`worker` + `computer`，按需附加 `caddy` 与个人模式 `voice-local`），支持欢迎页一键部署、Windows 盘符选择、系统托盘实时状态与关窗常驻、本地容器/日志/自启/性能资源/代理服务器可视化管理、系统代理自动同步、OAuth 本地回环回调（`127.0.0.1`）与 `botseat://` 深度链接；
+   - 通过单静态 Rust `botseat` CLI（对齐 [Spec 003](../003-单静态二进制CLI与双容器编排/README.md)）驱动按 `--sandbox` 模式自适应编排的服务栈（`docker` 默认 `worker` + `computer` 双容器，`none` 或云沙箱 `e2b`/`daytona`/`boat`/`wuying` 为 `worker` 单容器，`local-vm` 为 macOS 26+ 原生 `container`；按需附加 `caddy` 与个人模式 `voice-local`），支持欢迎页一键部署、沙箱模式选择、Windows 盘符选择、系统托盘实时状态与关窗常驻、本地容器/日志/自启/性能资源/代理服务器可视化管理、系统代理自动同步、OAuth 本地回环回调（`127.0.0.1`）与 `botseat://` 深度链接；
    - 明确更新与下载单一职责分工：`VerifiedDownloader`（HTTP Range 断点续传 + SHA-256 + Ed25519/Sigstore 验签）专门负责独立 `botseat` CLI 载体与托管引擎资产，桌面端应用自身自更新统一交由 `tauri-plugin-updater` 闭环执行，不重复实现两套应用更新机制；
    - 完整补齐 **`FP-100`**：桌面端 Tailscale 私有 HTTPS 管理 IPC、链接图标安全抓取（`link-favicons`）与“用其他应用打开”附件（`open-asset`）；同时提供旧版 Electron 本地数据（`durable-send-files`、`durable-send-journal`、`bot-dock-settings.json` 与旧登录态）一次性可重入迁移任务，确保覆盖升级不静默丢草稿与待发消息。
 5. **同源托管 Web 端与移动浏览器适配（`FP-089`）**：
@@ -33,6 +40,7 @@
 - 设计文档：[design.md](design.md) — 混合架构与多窗口液态玻璃合成设计、Rust 宿主与前端模块职责、数据结构、Tauri IPC 与托管 Web 契约、状态机、安全不变量与验证映射
 - 任务清单：[tasks.md](tasks.md) — 按 6 个交付阶段编排的人话版施工清单，逐项追踪 `FP-083` ～ `FP-089`、`FP-100` 与验收门禁
 - 补充文档：
+  - [docs/design-system-and-tokens.md](docs/design-system-and-tokens.md) — **桌面端与托管 Web 设计语言、Design Tokens、字体体系与组件样式规范（阶段 0 锁版基线）**
   - [docs/ipc-and-ui-contracts.md](docs/ipc-and-ui-contracts.md) — **Tauri IPC 通道、液态玻璃分层令牌、核心视图清单、断点续传下载协议与托管 Web 施工契约详表**
   - [docs/README.md](docs/README.md) — 补充文档目录说明
 

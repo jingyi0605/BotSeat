@@ -1,6 +1,8 @@
 # 需求文档 - 单静态二进制 CLI 与双容器编排
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 变更摘要**：新增 `BOTSEAT_SANDBOX_PROVIDER`（`none` / `docker` / `local-vm` / `wuying` / `e2b` / `daytona` / `boat`）单/双容器按需编排与 `status`/`doctor` 自适应规则；移除旧版 `OUTCOMEGO_*` 前缀回退兼容（见 [路线图文档](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)）。
 
 ## 简介
 
@@ -14,7 +16,7 @@
 ## 术语表
 
 - **System**：BotSeat 单静态二进制 CLI（`crates/botseat-cli`，可执行文件名 `botseat` / `botseat.exe`）及其管理的双容器编排栈。
-- **双容器拓扑**：默认核心部署严格仅包含 **`worker`**（合并 API/Worker/内置迁移，`stop_grace_period: 60s`；个人默认内嵌 PG17 挂新卷 `botseat_worker_pg`，亦允许外接 PG17；企业模式强制外接 PG17 且零启内嵌 PG17）与 **`computer`**（Compose 写入 `mem_limit`/`memswap_limit` 75% 封顶、内置 `botseat-box-init` 校验根上限并管理 `supervisor`/`desktops` 子组，`stop_grace_period: 30s`）两个核心容器；仅在用户显式启用公网自动 HTTPS 时按需启用 `caddy`（`COMPOSE_PROFILES=https`），或启用个人离线语音时按需启用 `voice-local`（`COMPOSE_PROFILES=voice-local`）。
+- **双容器拓扑与 BYO 沙箱编排（2026-12-22 更新）**：本地完整模式（`BOTSEAT_SANDBOX_PROVIDER=docker`，默认）严格包含 **`worker`**（合并 API/Worker/内置迁移/大脑运行时，`stop_grace_period: 60s`；个人默认内嵌 PG17 挂新卷 `botseat_worker_pg`，亦允许外接 PG17；企业模式强制外接 PG17 且零启内嵌 PG17）与 **`computer`**（Compose 写入 `mem_limit`/`memswap_limit` 75% 封顶、内置 `botseat-box-init` 校验根上限并管理 `supervisor`/`desktops` 子组，`stop_grace_period: 30s`）两个核心容器；当用户选择 **`none`（零沙箱）**、**`local-vm`（macOS 26+ Apple `container`）** 或 **云沙箱（`wuying`/`e2b`/`daytona`/`boat`）** 时，Compose 仅编排 **`worker` 单容器**（`COMPOSE_PROFILES=worker-only`）；公网自动 HTTPS（`caddy`）与个人离线语音（`voice-local`）仍按需通过 Compose Profile 显式启用。
 - **托管引擎（Managed Engine）**：由 BotSeat CLI 创建并管理生命周期的私有容器引擎——macOS 上为基于 Apple Virtualization 的 Lima 虚拟机（`managed-lima`），Windows x64 上为私有 WSL2 发行版 `botseat-engine`（`managed-wsl`）。
 - **外部引擎（External Engine）**：用户宿主机已安装的本地 Docker 兼容引擎（`external`，如 Docker Engine、Docker Desktop、OrbStack 等）。
 - **持久化升级作业（Durable Update）**：独立于当前终端或桌面端存活的后台升级工作进程，通过 `update-state.json`、`update-events.jsonl` 与目录锁 `update.lock` 实现断线续跟、防并发与失败自动回滚。
@@ -63,9 +65,9 @@
 
 1. WHEN 执行 `botseat bootstrap --json-progress` THEN System SHALL 拒绝从命令行参数读取密码，仅从非 TTY `stdin` 读取上限 4,096 字节、超时 1,500 ms 的 JSON 载荷 `{ "schemaVersion": 1, "owner": { "username", "password" } }`，校验合法性后按 `detect` → `engine` → `release` → `configure` → `pull` → `start` → `health` → `owner` 顺序在 `stdout` 逐行输出 `schemaVersion: 1` 的 NDJSON 事件，并确保密码绝不出现在任何进程参数、stdout 事件或 `logs/bootstrap-*.log` 脱敏日志中。
 2. WHEN 执行首次 `install` 或 `bootstrap` 生成安装配置 THEN System SHALL 校验下载的 `compose.yaml` 结构、`SHA256SUMS` 与 Sigstore 签名（除非显式 `--allow-unsigned`），原子写入 `0600` 权限的 `.env`、`compose.yaml`、`installation.json`，并严格遵循以下编排与解析规则：
-   - **默认严格双核心容器**：仅编排 `worker`（`stop_grace_period: 60s`）与 `computer`（`stop_grace_period: 30s`），`caddy`（公网自动 HTTPS）与 `voice-local`（个人离线语音）仅按需通过 Compose Profile 显式启用；
-   - **Linux `nsdelegate` 内存上限闭环**：CLI 按 75% 宿主机/引擎内存计算上限并写入 Compose `mem_limit` 与 `memswap_limit`（与 `Spec 007` PID 1 校验有限上限并管理 `supervisor`/`desktops` 子组闭环）；
-   - **统一空间与数据库解析器**：只按 `BOTSEAT_SERVER_KIND`（`personal` / `enterprise_employee_instance`）判定空间模式（禁止使用 `BOTSEAT_SPACE_MODE`），`BOTSEAT_DB_MODE`（`embedded` / `external`）仅决定数据库位置；个人空间允许内嵌 PG17（使用新卷 **`botseat_worker_pg`**，严禁复用旧 `botseat_postgres`）或外接 PG17；企业空间只要存在任一企业信号（如 `BOTSEAT_SERVER_KIND=enterprise_employee_instance`、非空 `BOTSEAT_HUB_URL`、`BOTSEAT_ENTERPRISE_ID` 等）而外部 DB 配置不完整，必须在触碰数据目录与 `initdb` 前 Fail-Closed 终止；
+   - **按沙箱模式编排（2026-12-22 新增 `--sandbox` / `BOTSEAT_SANDBOX_PROVIDER`）**：支持 `docker`（默认本地双核心容器 `worker` `stop_grace_period: 60s` + `computer` `stop_grace_period: 30s`）、`none`（单 `worker` 容器零沙箱模式）、`local-vm`（macOS 26+ Apple Silicon 原生 `container` CLI，单 `worker` 容器）及首批云沙箱（`wuying` / `e2b` / `daytona` / `boat`，单 `worker` 容器）；非 `docker` 模式写入 `COMPOSE_PROFILES=worker-only` 且绝不拉取或启动本地 `computer` 容器；`caddy`（公网自动 HTTPS）与 `voice-local`（个人离线语音）仍按需通过 Compose Profile 显式启用；
+   - **Linux `nsdelegate` 内存上限闭环**：在 `docker` 模式下，CLI 按 75% 宿主机/引擎内存计算上限并写入 Compose `mem_limit` 与 `memswap_limit`（与 `Spec 007` PID 1 校验有限上限并管理 `supervisor`/`desktops` 子组闭环）；
+   - **统一空间与数据库解析器（2026-12-22 去旧前缀）**：仅识别 `BOTSEAT_*` 环境变量（移除 `OUTCOMEGO_*` 回退），只按 `BOTSEAT_SERVER_KIND`（`personal` / `enterprise_employee_instance`）判定空间模式（禁止使用 `BOTSEAT_SPACE_MODE`），`BOTSEAT_DB_MODE`（`embedded` / `external`）仅决定数据库位置；个人空间允许内嵌 PG17（使用新卷 **`botseat_worker_pg`**，严禁复用旧 `botseat_postgres`）或外接 PG17；企业空间只要存在任一企业信号（如 `BOTSEAT_SERVER_KIND=enterprise_employee_instance`、非空 `BOTSEAT_HUB_URL`、`BOTSEAT_ENTERPRISE_ID` 等）而外部 DB 配置不完整，必须在触碰数据目录与 `initdb` 前 Fail-Closed 终止；
    - **端口映射清晰分离**：宿主机映射端口为 `BOTSEAT_API_PORT`（默认 `8787`），容器内 `botseat-daemon` 监听端口为 `BOTSEAT_PORT`（默认 `8787`）。
 3. WHEN `bootstrap` 收到 `SIGINT`、`SIGTERM` 或检测到 `BOTSEAT_BOOTSTRAP_CANCEL_FILE` 取消标记，或在首次安装中途任意阶段失败 THEN System SHALL 停止已尝试启动的栈并回滚本次新建的配置文件，输出 `stage: failed` 与包含 `code`、`retryable`、`action` 的 `error` 事件，并按错误码映射退出（`2`/`3`/`1`/`130`）。
 4. WHEN `bootstrap` 在 `owner` 阶段创建初始所有者账号 THEN System SHALL 仅通过 `docker compose exec --no-TTY worker botseat-daemon owner-credentials` 的 stdin 传递凭据 JSON，成功后才写入 `installation.json.ownerUsername` 并清除 `deploy-state.json`。
@@ -78,7 +80,7 @@
 
 1. WHEN 执行 `botseat status` 或 `botseat health` THEN System SHALL 严格保持只读（绝不启动、停止、修改容器或改写任何配置文件）；文本模式下仅当全部预期核心服务运行且 `/api/v0/health` 匹配预期版本返回 `ready` 时退出 `0`，否则输出可操作下一步指引并以退出码 `2` 退出。
 2. WHEN 执行 `botseat status --json` THEN System SHALL 输出包含 `engine`、`stack`（状态为 `not-installed|stopped|starting|running|unhealthy|updating` 及服务列表）、`version`、`apiPort`、`ownerUsername`、`spaceMode`、`spaceModeLabel` 的 JSON 快照并返回 `0`；执行 `botseat status --json-progress` 且存在活跃升级作业时直接输出当前 `@@BOTSEAT_UPDATE@@` 进度事件。
-3. WHEN 执行 `botseat doctor` THEN System SHALL 依次检测平台架构、内存/磁盘阈值（推荐 ≥8 GiB）、安装目录可写性、引擎与 Docker Compose 版本（≥ v2.20）、清单完整性、`.env` `0600` 权限与 4 项 ≥32 字符密钥、网络暴露合规性、双核心容器运行态（`worker`、`computer`，以及显式启用的可选 `caddy`/`voice-local`）、完整卷挂载与属主（含 `botseat_worker_pg` 严禁旧库标志表、`botseat_agent_data` 双挂、`worker` 只读挂载 `botseat_workspace` 与 `botseat_voice_models`）、深度服务探针（PG17 连通与迁移、作业队列与租约、Computer 8790 API、推送通知、存储卷权限）、健康端点与外来端口冲突检测、转写检测，并在个人空间已配置模型时执行最长 40 秒的短推理连通性探测（企业空间跳过模型配置探测）；任一检查为 `fail` 时退出 `2`，仅 `warn` 或全 `pass` 时退出 `0`。
+3. WHEN 执行 `botseat doctor` THEN System SHALL 依次检测平台架构、内存/磁盘阈值（推荐 ≥8 GiB）、安装目录可写性、引擎与 Docker Compose 版本（≥ v2.20）、清单完整性、`.env` `0600` 权限与 4 项 ≥32 字符密钥、网络暴露合规性、核心容器运行态（`docker` 模式检查 `worker` + `computer`，`none`/`local-vm`/云沙箱模式仅要求 `worker` 运行，外加显式启用的可选 `caddy`/`voice-local`）、完整卷挂载与属主（含 `botseat_worker_pg` 严禁旧库标志表、`botseat_agent_data` 在 `docker` 模式双挂、`worker` 只读挂载 `botseat_workspace` 与 `botseat_voice_models`）、深度服务探针（PG17 连通与迁移、作业队列与租约、按当前 `BOTSEAT_SANDBOX_PROVIDER` 探测对应沙箱——`docker` 探 Computer 8790、`local-vm` 探 Apple `container` 服务、云沙箱探凭据与连通性、`none` 跳过、推送通知、存储卷权限）、健康端点与外来端口冲突检测、转写检测，并在个人空间已配置模型时执行最长 40 秒的短推理连通性探测（企业空间跳过模型配置探测）；任一检查为 `fail` 时退出 `2`，仅 `warn` 或全 `pass` 时退出 `0`。
 
 ### 需求 4：持久化升级、回滚状态机、更新代理与通道选择（对应 `FP-010`）
 

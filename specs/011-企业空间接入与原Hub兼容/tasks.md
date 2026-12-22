@@ -1,6 +1,8 @@
-# 任务清单 - 企业空间接入与原 Hub 兼容（人话版）
+# 任务清单 - 企业空间接入与 Hub 协作（人话版，2026-12-22 废止旧 Hub 兼容）
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 施工减负说明**：`FP-097` 中涉及旧版 OutcomeGo Hub 的双前缀（`OUTCOMEGO_*` / `x-outcomego-*`）、双发档位（`BOTSEAT_HUB_COMPAT_PROFILE=dual|outcomego`）、`native → pi` 引擎名伪装及旧 TS 实例跨代交接兼容已拍板 **CANCELLED（免实现）**；阶段 1 实施时仅落地新代 BotSeat Hub 唯一标准单前缀 `BOTSEAT_*` / `x-botseat-hub-*` 的 Ed25519 验签、Shadow Session、企业模式零启内嵌 PG17 与零启 `pi-model-bridge`。
 
 ## 这份文档是干什么的
 

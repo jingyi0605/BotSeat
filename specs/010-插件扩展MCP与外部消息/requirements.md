@@ -1,6 +1,8 @@
 # 需求文档 - 插件扩展体系、MCP、外发通知与外部消息
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 变更摘要**：新增 **需求 9（平台级生态杠杆）**，通过 Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x（JSON/YAML）零代码连接器、Bot 智能选择 + 高级选项手动覆写的 `LazyToolCatalog`、以及读自动/写默认 `Ask` 审批策略统一承接 `FP-075`（零新增物理表，GraphQL 留待二期演进；详见 [路线图文档](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md)）。
 
 ## 简介
 
@@ -40,17 +42,35 @@ BotSeat 需要通过统一、安全且可扩展的插件体系接入外部知识
 - **Bitwarden / Vaultwarden 多实例接入与按次审批门禁（`FP-074`）**：多实例独立 HTTPS origin 与 5 个受保护运行字段、实测连通才标 `ready`、按次/按实例/按项服务端审批门禁（`approval_requests`）、受限只读包装执行与零明文入模型上下文保护；
 - **外部消息服务框架（`FP-074`）**：Provider 无关入站长轮询与 DB 租约互斥、逐条确认游标推进、`(connection_id, provider_message_id)` 幂等与冲突检测、死信机制、Exchange 媒体边界校验、回复路由与 `pending`/`sending`/`sent`/`failed`/`uncertain` 状态机、24h 回复窗口每日续期提醒与简短续期回复识别；
 - **插件工作项活动同步与去重（`FP-074`）**：声明式 `workTracking` 拉取、Webhook 基址配置（`/api/server-settings/plugin-webhook-base-url`）、HMAC-SHA256 时间戳签名 Webhook 接收器、状态归约机、`plugin_work.changed` 公开事件发布与消费、Bot 归属折叠、确认窗口/交接窗口与过期通知撤销；
-- **14 类核心原生连接器与全套外发通知（`FP-074`）及 `T3 Code` 个人模式内置集成（`FP-099`）**：微信 iLink、飞书（Bot + 通知）、钉钉（Bot + 通知 + 个人工作区）、Email（IMAP/SMTP）、Bitwarden/Vaultwarden、Notion、GitHub、NAS/WebDAV、思源笔记、HomeAssistant、DSH-WEB（含一键局域网配对）、CodexHost（含动态 Harness Logo）、高德/OSM 地图、全套外发通知渠道（Bark / Gotify / Ntfy / PushPlus / ServerChan / SMTP / Telegram / Discord / WeCom / Feishu / DingTalk），以及个人模式内置支持的 **`T3 Code`（`t3-code`，`FP-099`）**。
+- **14 类核心原生连接器与全套外发通知（`FP-074`）及 `T3 Code` 个人模式内置集成（`FP-099`）**：微信 iLink、飞书（Bot + 通知）、钉钉（Bot + 通知 + 个人工作区）、Email（IMAP/SMTP）、Bitwarden/Vaultwarden、Notion、GitHub、NAS/WebDAV、思源笔记、HomeAssistant、DSH-WEB（含一键局域网配对）、CodexHost（含动态 Harness Logo）、高德/OSM 地图、全套外发通知渠道（Bark / Gotify / Ntfy / PushPlus / ServerChan / SMTP / Telegram / Discord / WeCom / Feishu / DingTalk），以及个人模式内置支持的 **`T3 Code`（`t3-code`，`FP-099`）**；
+- **平台级生态杠杆与智能延迟工具目录（`FP-075` 承接，2026-12-22 新增）**：Pipedream Connect（REST 授权 + Remote MCP v3）与 Composio（个人 Connect MCP + 部署级目录）双轨托管目录、OpenAPI 3.x（JSON/YAML）零代码连接器、智能 `LazyToolCatalog`（默认由 Bot 智能选择直出与延迟加载工具，用户可在高级选项手动 Pin/Lazy 覆写）以及读自动放行/写默认 `Ask` 审批策略。
 
 ### Out of Scope
 
-- **`FP-075`（`DEFER`）海外/长尾原生插件**：1Password、Plaid、Ramp、Granola、Linear、Slack、Google 全家桶（Calendar / Drive / Docs / Sheets / Slides / Maps）、Signal、WhatsApp 等海外或高维护成本原生插件**不纳入首期内置与官方维护范围**。用户若确有需求，首期可通过 `FP-071` 的**自定义 MCP-JSON / Remote MCP / 可移植插件包导入**能力对接对应服务商官方或社区 MCP Server，共享宿主的 OAuth、密钥加密存储与工具调用鉴权框架。
+- **逐个手写维护海外长尾原生插件（1Password / Plaid / Ramp / Granola / Linear / Slack / Google 全家桶 / Signal / WhatsApp）与 GraphQL 零代码连接器**：不手写维护单个海外原生插件（改由需求 9 的 Pipedream Connect / Composio / OpenAPI 3.x / 通用 MCP 平台杠杆承接）；GraphQL 连接器与公共 MCP 目录联邦搜索留待整体迁移完成后二期演进；
 - **`FP-076`（`DEFER`）X 公开搜索插件（`x-search`）**：首期延后，归入二期规划或独立外部插件仓；首期可通过通用 MCP 或 `Spec 008` 网页搜索/抓取工具替代。
 - **企业插件策略后台治理界面与 Hub 审批流本身**：由独立 Hub 与 `Spec 011` 定义；本 Spec 仅在所有管理与运行时入口保留统一的企业策略钩子（`EnterprisePluginPolicyHook`）。
 - **非所有者外部用户准入与外部群聊 Bot 自动回复**：外部消息服务首期严格执行 `owner_only` + `direct` 单聊准入（非所有者消息在钉钉/飞书仅可作为受限插件事件触发 Routine，不可直接驱动外部消息单聊）。
 - **在 BotSeat 内直接操作外部审批弹窗（如 DSH-WEB/CodexHost 权限弹窗）或双向回复外发通知**：外发通知渠道为纯单向触达。
 
 ## 需求
+
+### 需求 9：平台级生态杠杆（Pipedream + Composio + OpenAPI 3.x）、智能 `LazyToolCatalog` 与读写分层审批（`FP-075` 承接，2026-12-22 新增）
+
+**用户故事：** 作为需要快速接入数百上千个海外 SaaS 与企业内部 HTTP API 的用户，我希望通过 Pipedream Connect、Composio 与 OpenAPI 3.x 零代码方式一键获得海量工具，同时由机器人智能折叠和挑选高频工具（并允许我在高级选项手动调整），且所有写操作默认经我确认，既不撑爆模型上下文也不失控。
+
+#### 验收标准
+
+1. WHEN 部署者或用户启用托管连接器目录（`ManagedConnectorProvider`，支持双轨并行）THEN System SHALL：
+   - **Pipedream Connect**：配置 `PIPEDREAM_CLIENT_ID` / `PIPEDREAM_CLIENT_SECRET` / `PIPEDREAM_PROJECT_ID` / `PIPEDREAM_ENVIRONMENT` 后，通过纯 Rust HTTP 客户端对接 `https://api.pipedream.com`（目录缓存、Connect Token 签发、用户 OAuth 账号管理），并直接复用现有 Remote HTTP MCP 客户端对接 `https://remote.mcp.pipedream.net/v3` 发现与调用工具（零 Node SDK 依赖）；
+   - **Composio**：支持个人用户在连接向导一键接入 `https://connect.composio.dev/mcp`（OAuth / API Key），以及部署者配置 `COMPOSIO_API_KEY` 开启托管 App 目录并经纯 Rust REST 客户端完成账号授权与动作执行；
+   - 所有目录与授权连接复用 `plugin_sources`（59）、`plugin_connections`（62，加密存于 `secrets_enc`）与 `plugin_invocations`（63），**零新增物理表**，并完整受 `EnterprisePluginPolicyHook` 管控。
+2. WHEN 用户导入 OpenAPI 3.x（JSON 或 YAML，支持 URL 拉取或粘贴文档，大小上限 `2 MiB`）零代码连接器 THEN System SHALL 在纯 Rust 中解析 `paths` / `operations` / `components.schemas`（有限深度展开 `$ref` 防循环引用），支持 `none` / `bearer` / `api_key`（Header/Query）/ `oauth2` 认证方式，并按 `GET`/`HEAD` 自动标注 `readOnlyHint: true`、`POST`/`PUT`/`PATCH`/`DELETE` 标注写风险；运行时强制执行 SSRF 私网地址拦截（受 `MCP_ALLOW_PRIVATE_ENDPOINT` 开关控制）、请求超时（默认 `30s`）与响应体上限（`2 MiB`）。
+3. WHEN 当前会话/Bot 可用的外部工具总数超过折叠阈值（默认 `20`，支持在高级设置调整）THEN System SHALL 自动启用 `LazyToolCatalog` 机制，将超出的长尾工具折叠为 3 个标准化元工具（`catalog_search`、`catalog_load`、`catalog_execute`），限制单次加载 Schema 总字节数（`≤ 100 KB`）防撑爆上下文；同时提供**智能直出选择（默认 `auto`）**：由运行时/Bot 结合**近期调用频次衰减与当前会话任务上下文**自动将高频相关工具动态选入直出槽位（自动 Pin/Unpin），并在**高级选项**中允许用户按单个工具手动覆写为 `强制直出 (Pin)` / `强制延迟 (Lazy)` / `自动 (Auto)`。
+4. WHEN Bot 通过直出工具或 `catalog_execute` 调用任意 MCP / OpenAPI / Composio / Pipedream 工具 THEN System SHALL 严格执行统一读写分层审批矩阵：
+   - **读工具**（显式声明 `readOnlyHint: true` 或 OpenAPI `GET`/`HEAD`）默认 `Allow` 自动放行；
+   - **写工具**（OpenAPI `POST`/`PUT`/`PATCH`/`DELETE` 及未声明只读的外部动作）默认 **`Ask` 审批**（落库 `approval_requests` 并在聊天中呈现审批卡），用户可在设置页或审批卡片上按工具粒度切换为 `Allow` 或 `Block`；
+   - 涉及邮件与外部消息外发时继续强制沿用需求 4 的外部草稿审阅卡片机制；所有调用均受宿主专属工具门禁与 `EnterprisePluginPolicyHook` 约束。
 
 ### 需求 1：插件包清单强校验、插件源同步与包导入导出（`FP-071`）
 

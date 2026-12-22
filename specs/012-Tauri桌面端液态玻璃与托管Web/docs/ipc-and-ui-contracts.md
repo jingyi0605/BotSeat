@@ -65,14 +65,14 @@ y_appkit = contentView.isFlipped
 | 目录 | 职责 | 依赖边界约束 |
 | --- | --- | --- |
 | `apps/desktop/src/app/` | 根装配、认证门禁（桌面三入口 vs 托管 Web 免地址直达）、主壳层与响应式抽屉 | 组合各 feature，不被下层反依赖 |
-| `apps/desktop/src/lib/` | `HostBridge`、HTTP/SSE/长轮询客户端、事件游标对账、`uuid-polyfill`、自适应录音格式探测（`audio/webm`→`audio/mp4`）、快捷键规则 | 零业务 UI 依赖，唯一允许直接接触 Tauri IPC 的层 |
+| `apps/desktop/src/lib/` | `HostBridge`、HTTP/SSE/长轮询客户端、`DemoAdapter`（可选开发/离线演示数据源，默认关闭）、事件游标对账、`uuid-polyfill`、自适应录音格式探测（`audio/webm`→`audio/mp4`）、快捷键规则 | 零业务 UI 依赖，唯一允许直接接触 Tauri IPC 的层 |
 | `apps/desktop/src/stores/` | 轻量响应式状态切片（认证/空间、Bot/频道/消息、Outcome/决策、活动面板、耐用发送队列、设置） | 仅依赖 `lib/`，单一事实源零状态拷贝 |
 | `apps/desktop/src/features/chat/` | 私聊/多 Bot 群聊、接力进度、分支停止、提问/表单/凭据/地图/控屏/草稿卡片、输入框与附件栏 | 不跨目录反向依赖其他 feature 内部实现 |
 | `apps/desktop/src/features/outcomes/` | 意图接单、合同修订审批、任务看板、决策收件箱、人工动作卡、5 级交付依据验收与自动验收规则 | 同上 |
 | `apps/desktop/src/features/preview/` | 懒加载富媒体预览器（流式 Markdown/KaTeX/Mermaid/Shiki、PDF、Excel/CSV、DOCX、图片、音视频）与 `open-asset` 触发 | 全部分包动态 `import()` 懒加载 |
 | `apps/desktop/src/features/screen-voice/` | VNC 一次性票据观察/接管画布、单聊/群聊实时语音 Opus 面板与级联流式控屏 HUD | 动态分包加载 `@novnc/novnc` 与 `libopus-wasm` |
-| `apps/desktop/src/features/workspace/` | 例行任务、日程/CalDAV、资料空间、全局搜索、活动面板、插件中心（含 MCP-JSON 与扫码配对） | — |
-| `apps/desktop/src/features/settings/` | 全量设置分区（含运行时关闭玻璃开关）+ 本地部署向导 + 本地服务管理（含个人 `voice-local`、Tailscale 远程访问、容器/日志/自启/资源/代理） | 企业模式零渲染模型配置组件 |
+| `apps/desktop/src/features/workspace/` | 例行任务、日程/CalDAV、资料空间、全局搜索、活动面板、插件中心（含 MCP-JSON、Pipedream Connect + Composio 双轨目录、OpenAPI 3.x 导入、智能 `LazyToolCatalog` 策略与扫码配对） | — |
+| `apps/desktop/src/features/settings/` | 全量设置分区（含运行时关闭玻璃开关、4 强调色、`LazyToolCatalog` 高级覆写）+ 本地部署向导（支持 `--sandbox` 选择）+ 本地服务管理（适配单 `worker`/双容器、个人 `voice-local`、Tailscale 远程访问、容器/日志/自启/资源/代理） | 企业模式零渲染模型配置组件 |
 | `apps/desktop/src/surfaces/` | `ScreenBot` 浮窗页面、`BotDock` 三表面页面（`dock`/`invitation`/`composer`） | 独立入口，零认证 Token 逻辑 |
 | `apps/desktop/src/i18n/` | `zh-CN` / `en-US` 词典与类型安全翻译钩子 | 自动化双语键 100% 对称校验 |
 | `apps/desktop/src/components/ui/` | 统一液态玻璃风格基础组件（按钮、CSS 毛玻璃弹窗/底部胶囊、抽屉、标签页、输入框、提示条） | 纯无业务状态基础组件 |
@@ -81,13 +81,14 @@ y_appkit = contentView.isFlipped
 
 | 设置标签页 | 个人空间（桌面端） | 企业空间（桌面端） | 个人空间（托管 Web） | 企业空间（托管 Web） |
 | --- | --- | --- | --- | --- |
-| **通用（General）**（账号/登出、语言、主题、麦克风、BotDock 开关[仅桌面]） | 完整显示 | 完整显示（含企业空间标识） | 显示（隐藏 BotDock 开关） | 显示（隐藏 BotDock 开关） |
+| **通用（General）**（账号/登出、语言、外观与 4 强调色、原生玻璃降级开关、麦克风、BotDock 开关[仅桌面]） | 完整显示 | 完整显示（含企业空间标识） | 显示（隐藏 BotDock 与原生玻璃开关） | 显示（隐藏 BotDock 与原生玻璃开关） |
 | **快捷键（Keyboard）**（应用内快捷键 + ScreenBot） | 显示 | 显示 | **隐藏** | **隐藏** |
 | **本机电脑（Computer）**（设备名称、本机控屏授权，联动 `Spec 013`） | 显示 | 显示 | **隐藏** | **隐藏** |
 | **模型（Model）**（38 预设/自定义服务商、模型、思考档位、测试） | 显示 | **彻底隐藏且禁止调用** | 显示 | **彻底隐藏且禁止调用** |
 | **用量（Token Usage）** | 多维个人用量 | **仅展示本人当前企业只读用量** | 多维个人用量 | **仅展示本人当前企业只读用量** |
 | **语音备忘录（Voice Notes）** | 显示 | 隐藏模型配置，仅示只读状态 | 显示 | 隐藏模型配置，仅示只读状态 |
-| **服务器（Server）**（连接位置、本地服务管理[仅本机桌面]、活动、远端访问、云电脑分辨率） | 完整显示 | 仅示企业连接状态与云电脑参数（禁切个人服回退） | 显示（隐藏本地服务管理与切换服务器） | 显示只读企业状态（隐藏切换服务器） |
+| **服务器（Server）**（连接位置、沙箱模式 `none`/`docker`/`local-vm`/云沙箱、本地服务管理[仅本机桌面]、活动、远端访问、云电脑分辨率） | 完整显示 | 仅示企业连接状态与云电脑参数（禁切个人服回退） | 显示（隐藏本地服务管理与切换服务器） | 显示只读企业状态（隐藏切换服务器） |
+| **工具与审批（Tools & Approvals）**（智能 `LazyToolCatalog` 阈值、工具 `Auto`/`Pin`/`Lazy` 覆写、读放行/写 `Ask`/`Allow`/`Block`） | 显示 | 按企业策略展示（只读/合规受控） | 显示 | 按企业策略展示（只读/合规受控） |
 | **网页服务商（Providers）** | 显示 | 按企业策略隐藏/只读 | 显示 | 按企业策略隐藏/只读 |
 | **通知（Notifications）** | 显示 | 显示 | 显示偏好设置 | 显示偏好设置 |
 | **更新（Updates）** | 桌面端更新 + 服务端更新 | 桌面端更新 + 只读实例版本 | 仅服务端更新（隐藏桌面端版本行） | 只读实例版本（隐藏桌面端版本行） |
@@ -112,7 +113,7 @@ y_appkit = contentView.isFlipped
 | `ScreenBot` | `screenbot_shortcut_{status,set}` / `screenbot_request_input_monitoring` | 快捷键对象 / `check: bool` | `ScreenBotShortcutStatus` / `bool` | **仅 `main`** |
 | `BotDock` | `botdock_{publish_state,drag_hint,reply_delivery,set_enabled,notify_arrival}` | `BotDockState` / `bool` / 回执 | `()` | **仅 `main`** |
 | `BotDock` | `botdock_{get_state,resize,file_hover,open,open_goals,focus_app,drop,dropped_files,composer_close,send,drag_start,drag_end,context_menu}` | 对应载荷 | `Option<BotDockState>` / `BotDockSendResult` / `()` | 严格匹配 3 个 `botdock-*` 窗口标签 |
-| 本地部署 | `local_deploy_{engines,start,cancel}` | 部署参数 / `deployId` | `EngineProbes` / `{ deployId }` / `()` | **仅 `main`**，串行锁 + 回环校验 |
+| 本地部署 | `local_deploy_{engines,start,cancel}` | 部署参数（含 `sandboxProvider`） / `deployId` | `EngineProbes` / `{ deployId }` / `()` | **仅 `main`**，串行锁 + 回环校验 |
 | 本地运维 | `local_server_{status,start,stop,restart,uninstall,containers,logs,diagnostics,enable_wsl}` | `service?`, `tail?`, `purgeData?` | 对应 JSON 快照 / 脱敏文本 | **仅 `main`**，服务白名单 `worker`/`computer`/`caddy` 及个人模式 `voice-local`（企业禁 `voice-local`） |
 | 资源/自启/代理 | `local_server_{autostart_get,autostart_set,resources_get,resources_set,proxy_get,proxy_set,proxy_test}`、`desktop_autostart_{get,set}`、`system_proxy_detect` | 对应配置更新对象 | 结构化状态/测试结果 | **仅 `main`**，密码走 `stdin` 且脱敏 |
 | OAuth / 更新 | `plugin_oauth_{start,cancel}`、`desktop_update_{status,check,download,install,release_notes}` | `scope, connectionId` / `track, version` | `Started` / `DesktopUpdateSnapshot` / `DesktopReleaseNotes` | **仅 `main`**，应用更新统一走 `tauri-plugin-updater` |
