@@ -2,6 +2,7 @@ import { BotAvatar, botToneVar } from "../../components/brand/BotAvatar";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -48,6 +49,10 @@ import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
+import {
+  readCachedChannelDetail,
+  writeCachedChannelDetail,
+} from "../../lib/workspace-cache";
 import type { Locale } from "../../lib/theme";
 import type {
   BotSummary,
@@ -242,9 +247,14 @@ export function ChatView({
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
+  // Set when the user sends, so the next stream update jumps to the bottom.
+  const forceScrollRef = useRef(false);
   const feedbackTimerRef = useRef<number | null>(null);
   const localSchedulerRef = useRef<DurableSendScheduler | null>(null);
+  const detailRef = useRef<ChannelDetailSnapshot | null>(null);
+  detailRef.current = detail;
   const sharedDurableSend = useDurableSend();
 
   useEffect(() => {
@@ -325,8 +335,26 @@ export function ChatView({
     });
   };
 
-  const handleComposerKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (!mentionQuery) return;
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!mentionQuery || filteredMentions.length === 0) {
+      if (mentionQuery && event.key === "Escape") {
+        event.preventDefault();
+        setMentionQuery(null);
+        return;
+      }
+      // Enter sends, Shift+Enter inserts a newline; ignore while an IME is composing.
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.altKey &&
+        !event.nativeEvent.isComposing &&
+        event.keyCode !== 229
+      ) {
+        event.preventDefault();
+        composerFormRef.current?.requestSubmit();
+      }
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       setMentionQuery(null);
@@ -347,10 +375,15 @@ export function ChatView({
   };
 
   const appendDeliveredMessage = (delivered: ChatMessage) => {
+    if (delivered.senderKind === "user") forceScrollRef.current = true;
     setDetail((prev) => {
       if (!prev || prev.channelId !== delivered.channelId) return prev;
       if (prev.messages.some((m) => m.id === delivered.id)) return prev;
-      return { ...prev, messages: [...prev.messages, delivered] };
+      const next = { ...prev, messages: [...prev.messages, delivered] };
+      if (authScope !== "default") {
+        writeCachedChannelDetail(authScope, next);
+      }
+      return next;
     });
   };
 
@@ -394,6 +427,63 @@ export function ChatView({
   }, [sharedDurableSend, api, authScope, bridge]);
 
   const queuedEntries = sharedDurableSend ? sharedDurableSend.items : localQueuedEntries;
+
+  // Track the floating composer's height so the message stream keeps its last line visible.
+  const [composerDockHeight, setComposerDockHeight] = useState(0);
+  const composerObserverRef = useRef<ResizeObserver | null>(null);
+  const attachComposerForm = useCallback((el: HTMLFormElement | null) => {
+    composerFormRef.current = el;
+    composerObserverRef.current?.disconnect();
+    composerObserverRef.current = null;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setComposerDockHeight(el.offsetHeight));
+    observer.observe(el);
+    composerObserverRef.current = observer;
+  }, []);
+
+  // Auto-grow the composer textarea with its content, capped at 6 lines by CSS max-height.
+  useLayoutEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxHeight = Number.parseFloat(window.getComputedStyle(el).maxHeight);
+    const next = el.scrollHeight;
+    const capped = Number.isFinite(maxHeight) && maxHeight > 0 ? Math.min(next, maxHeight) : next;
+    el.style.height = `${capped}px`;
+    el.dataset.overflow = String(Number.isFinite(maxHeight) && next > maxHeight);
+  }, [draft]);
+
+  // Stick-to-bottom scrolling: follow new content while the reader is at the bottom,
+  // and always jump to the bottom after the user sends a message.
+  const streamRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const scrollStreamToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
+    const el = streamRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+  const handleStreamScroll = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }, []);
+
+  useEffect(() => {
+    stickToBottomRef.current = true;
+  }, [channelId]);
+
+  const lastMessage = detail?.messages[detail.messages.length - 1];
+  const streamContentKey = `${detail?.channelId ?? ""}:${detail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${lastMessage?.toolCalls?.length ?? 0}:${queuedEntries.length}`;
+  useLayoutEffect(() => {
+    if (!forceScrollRef.current && !stickToBottomRef.current) return;
+    forceScrollRef.current = false;
+    stickToBottomRef.current = true;
+    scrollStreamToBottom();
+  }, [streamContentKey, composerDockHeight, scrollStreamToBottom]);
 
   // Populate composer when preview drawer submits a follow-up question
   useEffect(() => {
@@ -519,23 +609,35 @@ export function ChatView({
     locale,
   ]);
 
-  // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel
+  // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel.
+  // Hydrates from per-scope local cache when available and preserves existing messages on outage.
   useEffect(() => {
     if (!api || !channelId) {
       setDetail(null);
       return;
     }
     let cancelled = false;
-    if (refreshSeq === 0) {
+    const cached = authScope !== "default" ? readCachedChannelDetail(authScope, channelId) : null;
+    const hasCurrentForChannel = detailRef.current?.channelId === channelId;
+    if (cached && !hasCurrentForChannel) {
+      setDetail(cached);
+    }
+    if (refreshSeq === 0 && !cached && !hasCurrentForChannel) {
       setLoading(true);
     }
     void api
       .getChannelDetail(channelId)
       .then((snap) => {
-        if (!cancelled) setDetail(snap);
+        if (cancelled) return;
+        setDetail(snap);
+        if (authScope !== "default") {
+          writeCachedChannelDetail(authScope, snap);
+        }
       })
       .catch(() => {
-        if (!cancelled && refreshSeq === 0) setDetail({ channelId, messages: [] });
+        if (!cancelled && !cached && detailRef.current?.channelId !== channelId) {
+          setDetail({ channelId, messages: [] });
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -543,7 +645,7 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [api, channelId, refreshSeq]);
+  }, [api, authScope, channelId, refreshSeq]);
 
   const handleStopRelay = async () => {
     if (!api || !channelId || !detail?.relay?.active) return;
@@ -607,6 +709,7 @@ export function ChatView({
     }
     setSending(true);
     setAttachError(null);
+    forceScrollRef.current = true;
     try {
       if (sharedDurableSend) {
         await sharedDurableSend.enqueue({
@@ -679,7 +782,7 @@ export function ChatView({
   }
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col">
+    <div className="flex-1 min-h-0 flex flex-col relative">
       {/* Multi-Bot Relay & Branch Stop Bar */}
       {detail?.relay && (
         <div className="px-5 pt-3">
@@ -714,14 +817,18 @@ export function ChatView({
         </div>
       )}
 
-      {/* Message Stream */}
+      {/* Message Stream (full-bleed to bottom so text glides directly under floating liquid-glass composer) */}
       <div
-        className="flex-1 min-h-0 overflow-y-auto px-5 pt-12 pb-4 bs-scroll-fade"
+        ref={streamRef}
+        data-testid="chat-message-stream"
+        className="flex-1 min-h-0 overflow-y-auto px-5 pt-14 pb-28 bs-scroll-fade-top"
+        style={composerDockHeight ? { paddingBottom: composerDockHeight + 24 } : undefined}
         onScroll={() => {
+          handleStreamScroll();
           if (contextMenu) setContextMenu(null);
         }}
       >
-        <div className="max-w-[760px] mx-auto space-y-5 pb-4">
+        <div className="max-w-[760px] mx-auto space-y-5">
           {/* Group Goal & Group Tasks Board */}
           {detail?.groupGoal && (
             <Card accentStripe="info" className="p-4 space-y-3" data-testid="group-goal-board">
@@ -1063,17 +1170,21 @@ export function ChatView({
         </div>
       </div>
 
-      {/* Adaptive Floating CSS Frosted Glass Composer */}
-      <form onSubmit={(e) => void handleSend(e)} className="px-5 pb-4 pt-1 space-y-2">
+      {/* Floating Liquid Glass Composer overlaid above conversation text */}
+      <form
+        ref={attachComposerForm}
+        onSubmit={(e) => void handleSend(e)}
+        className="bs-chat-composer-dock space-y-2"
+      >
         {attachError && (
-          <div className="max-w-[760px] mx-auto">
+          <div className="max-w-[760px] mx-auto pointer-events-auto">
             <Banner tone="danger" icon={<AlertTriangle strokeWidth={1.75} />}>
               {attachError}
             </Banner>
           </div>
         )}
 
-        <div className="relative max-w-[760px] mx-auto bs-glass-floating rounded-[var(--radius-composer)] px-3.5 py-2 space-y-2">
+        <div className="max-w-[760px] mx-auto bs-composer-glass px-3.5 py-2 space-y-2">
           {/* Inline @ Skill & Bot Mention Popover */}
           {mentionQuery !== null && (
             <div
@@ -1162,7 +1273,7 @@ export function ChatView({
           )}
 
           {replyTo && (
-            <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-secondary)]">
+            <div className="flex items-center justify-between gap-2 pl-2.5 pr-0.5 py-0.5 border-l-2 border-[var(--accent)] text-caption text-[var(--text-secondary)]">
               <span className="truncate">
                 {t("chatQuotePrefix")} {resolveSenderDisplayName(replyTo)}: {replyTo.content}
               </span>
@@ -1177,7 +1288,7 @@ export function ChatView({
               {pendingFiles.map((file, idx) => (
                 <span
                   key={`${file.name}-${idx}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-primary)]"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--border-hairline)] bg-transparent text-caption text-[var(--text-primary)]"
                 >
                   <FileText className="w-3 h-3 shrink-0" strokeWidth={1.75} />
                   <span className="truncate max-w-[140px]">{file.name}</span>
@@ -1197,7 +1308,7 @@ export function ChatView({
             </div>
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-end gap-2">
             <input
               ref={fileInputRef}
               type="file"
@@ -1213,8 +1324,9 @@ export function ChatView({
             >
               <Paperclip strokeWidth={1.75} />
             </IconButton>
-            <input
+            <textarea
               ref={composerInputRef}
+              rows={1}
               value={draft}
               onChange={(e) => {
                 const next = e.target.value;
@@ -1235,7 +1347,7 @@ export function ChatView({
                   ? t("composerEnterprisePausedPlaceholder")
                   : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
               }
-              className="flex-1 min-w-0 bg-transparent text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
+              className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
             />
             <IconButton
               type="submit"
@@ -1264,7 +1376,7 @@ export function ChatView({
           role="status"
           aria-live="polite"
           data-testid="chat-action-feedback"
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[var(--z-toast)] px-3.5 py-1.5 rounded-full bs-glass-overlay text-caption text-[var(--text-primary)] pointer-events-none"
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[var(--z-toast)] px-3.5 py-1.5 rounded-full bs-glass-overlay text-caption text-[var(--text-primary)] pointer-events-none"
         >
           {actionFeedback}
         </div>
