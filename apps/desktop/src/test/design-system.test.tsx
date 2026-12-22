@@ -2,6 +2,13 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { DesignShowcase } from "../app/DesignShowcase";
 import { SHOWCASE_MESSAGES } from "../i18n/showcase";
+import {
+  applyGlassCapabilitiesToDocument,
+  getGlassCapabilities,
+  isHostedWebMode,
+  isTauriDesktop,
+  setNativeGlassEnabled,
+} from "../lib/glass";
 import { applyThemeToDocument, installWindowActivityObserver, type AccentColor } from "../lib/theme";
 import componentsCss from "../styles/components.css?raw";
 import glassCss from "../styles/glass.css?raw";
@@ -113,5 +120,29 @@ describe("BotSeat Design System (Phase 0.2)", () => {
     fireEvent.focus(window);
     expect(document.documentElement.dataset.windowInactive).toBe("false");
     cleanup();
+  });
+
+  it("gracefully falls back in Hosted Web mode and syncs GlassCapabilities onto documentElement", async () => {
+    expect(isTauriDesktop()).toBe(false);
+    expect(isHostedWebMode()).toBe(true);
+
+    const caps = await getGlassCapabilities();
+    expect(caps.backend).toBe("css-fallback");
+    expect(caps.platform).toBe("web");
+
+    const disabledCaps = await setNativeGlassEnabled(false);
+    expect(disabledCaps.nativeGlassDisabled).toBe(true);
+
+    applyGlassCapabilitiesToDocument({
+      backend: "mica",
+      platform: "windows",
+      osMajorVersion: 11,
+      reduceTransparency: false,
+      nativeGlassDisabled: false,
+      supportsLiquidGlass: false,
+    });
+    expect(document.documentElement.dataset.platform).toBe("windows");
+    expect(document.documentElement.dataset.glassBackend).toBe("mica");
+    expect(document.documentElement.dataset.glassDisabled).toBe("false");
   });
 });

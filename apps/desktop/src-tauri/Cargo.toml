@@ -1,0 +1,47 @@
+[workspace]
+
+[package]
+name = "botseat-desktop"
+version = "0.1.0"
+description = "BotSeat Lightweight Desktop Client (Tauri v2 + Liquid Glass)"
+authors = ["BotSeat Contributors"]
+edition = "2024"
+rust-version = "1.86"
+license = "MIT"
+
+[lib]
+name = "botseat_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-deep-link = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "NSGeometry", "NSArray", "NSObject", "NSValue"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSAppearance", "NSColor", "NSWorkspace", "NSResponder"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

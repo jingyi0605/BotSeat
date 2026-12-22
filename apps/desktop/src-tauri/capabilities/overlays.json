@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlays-capability",
+  "description": "Strictly isolated minimal capability for credential-free floating surfaces (ScreenBot, BotDock, host screen confirmation).",
+  "windows": [
+    "screenbot",
+    "botdock-capsule",
+    "botdock-invitation",
+    "botdock-composer",
+    "host-screen-confirm"
+  ],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-show",
+    "core:window:allow-hide"
+  ]
+}

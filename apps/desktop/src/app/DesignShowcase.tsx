@@ -1,6 +1,14 @@
-import { useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Blocks, Droplets, LayoutPanelLeft, Moon, Palette, Square, Sun } from "lucide-react";
-import { SegmentedControl, Tooltip, TooltipProvider } from "../components/ui";
+import { Badge, SegmentedControl, Tooltip, TooltipProvider } from "../components/ui";
+import {
+  applyGlassCapabilitiesToDocument,
+  getGlassCapabilities,
+  isTauriDesktop,
+  setNativeGlassEnabled,
+  setNativeTheme,
+  type GlassCapabilities,
+} from "../lib/glass";
 import {
   applyThemeToDocument,
   DEFAULT_THEME_STATE,
@@ -25,18 +33,72 @@ const ACCENTS: { value: AccentColor; key: ShowcaseMessageKey }[] = [
 export function DesignShowcase() {
   const [theme, setTheme] = useState<ThemeState>(DEFAULT_THEME_STATE);
   const [activeTab, setActiveTab] = useState<ShowcaseTab>("workspace");
+  const [hostCaps, setHostCaps] = useState<GlassCapabilities | null>(null);
+  const desktopHost = isTauriDesktop();
 
   useLayoutEffect(() => {
     applyThemeToDocument(theme);
-  }, [theme]);
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.hostMode = desktopHost ? "desktop" : "web";
+      if (hostCaps) {
+        document.documentElement.dataset.platform = hostCaps.platform;
+      }
+    }
+  }, [theme, desktopHost, hostCaps]);
+
+  useEffect(() => {
+    if (!desktopHost) {
+      return;
+    }
+    let cancelled = false;
+    void getGlassCapabilities().then((caps) => {
+      if (cancelled) return;
+      setHostCaps(caps);
+      applyGlassCapabilitiesToDocument(caps);
+      setTheme((prev) => ({
+        ...prev,
+        glassDisabled: caps.nativeGlassDisabled || caps.reduceTransparency,
+        glassBackend: caps.backend,
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopHost]);
 
   const t = (key: ShowcaseMessageKey) => tShowcase(theme.locale, key);
 
+  const backendBadgeLabel = !desktopHost
+    ? theme.glassDisabled
+      ? "Web · Solid"
+      : "Web · CSS Glass"
+    : hostCaps?.reduceTransparency
+      ? "System Reduce Transparency"
+      : theme.glassDisabled
+        ? "Native · Solid"
+        : hostCaps?.backend === "liquid-glass"
+          ? `macOS ${hostCaps.osMajorVersion} · NSGlassEffectView`
+          : hostCaps?.backend === "visual-effect"
+            ? `macOS ${hostCaps.osMajorVersion} · VisualEffect`
+            : hostCaps?.backend === "mica"
+              ? "Win11 · Mica"
+              : "Desktop · Fallback";
+
   return (
     <TooltipProvider>
-      <div className="relative min-h-screen w-full" style={{ background: "var(--wallpaper)", backgroundAttachment: "fixed" }}>
+      <div
+        className="relative min-h-screen w-full"
+        style={{
+          background:
+            desktopHost && !theme.glassDisabled ? "transparent" : "var(--wallpaper)",
+          backgroundAttachment: "fixed",
+        }}
+      >
         {/* Floating liquid glass control bar */}
-        <header className="sticky top-0 z-[var(--z-sticky)] px-3 pt-3 md:px-6">
+        <header
+          data-tauri-drag-region={desktopHost ? "" : undefined}
+          className={`sticky top-0 z-[var(--z-sticky)] px-3 md:px-6 ${desktopHost ? "pt-9" : "pt-3"}`}
+        >
           <div className="bs-glass-floating mx-auto flex max-w-[1460px] flex-wrap items-center gap-x-3 gap-y-2 rounded-[18px] py-2 pl-2.5 pr-2.5">
             <div className="flex min-w-0 items-center gap-2.5 pr-1">
               <span
@@ -56,6 +118,19 @@ export function DesignShowcase() {
                 </h1>
                 <p className="truncate text-[11px] leading-[14px] text-[var(--text-tertiary)]">{t("subtitle")}</p>
               </div>
+              <Badge
+                size="sm"
+                tone={
+                  hostCaps?.reduceTransparency
+                    ? "warning"
+                    : !theme.glassDisabled && hostCaps?.backend === "liquid-glass"
+                      ? "success"
+                      : "neutral"
+                }
+                dot
+              >
+                {backendBadgeLabel}
+              </Badge>
             </div>
 
             <SegmentedControl<ShowcaseTab>
@@ -76,7 +151,10 @@ export function DesignShowcase() {
                 ariaLabel="Appearance"
                 size="xs"
                 value={theme.appearance === "dark" ? "dark" : "light"}
-                onChange={(appearance) => setTheme((prev) => ({ ...prev, appearance }))}
+                onChange={(appearance) => {
+                  setTheme((prev) => ({ ...prev, appearance }));
+                  void setNativeTheme(appearance);
+                }}
                 options={[
                   { value: "light", label: t("themeLight"), icon: <Sun strokeWidth={1.75} /> },
                   { value: "dark", label: t("themeDark"), icon: <Moon strokeWidth={1.75} /> },
@@ -94,13 +172,25 @@ export function DesignShowcase() {
                 ariaLabel="Glass mode"
                 size="xs"
                 value={theme.glassDisabled ? "solid" : "liquid"}
-                onChange={(mode) =>
+                onChange={(mode) => {
+                  const enabled = mode === "liquid";
                   setTheme((prev) => ({
                     ...prev,
-                    glassDisabled: mode === "solid",
-                    glassBackend: mode === "solid" ? "css-fallback" : "liquid-glass",
-                  }))
-                }
+                    glassDisabled: !enabled,
+                    glassBackend: enabled ? "liquid-glass" : "css-fallback",
+                  }));
+                  void setNativeGlassEnabled(enabled).then((caps) => {
+                    if (desktopHost) {
+                      setHostCaps(caps);
+                      applyGlassCapabilitiesToDocument(caps);
+                      setTheme((prev) => ({
+                        ...prev,
+                        glassDisabled: caps.nativeGlassDisabled || caps.reduceTransparency,
+                        glassBackend: caps.backend,
+                      }));
+                    }
+                  });
+                }}
                 options={[
                   { value: "liquid", label: t("glassLiquid"), icon: <Droplets strokeWidth={1.75} /> },
                   { value: "solid", label: t("glassSolid"), icon: <Square strokeWidth={1.75} /> },

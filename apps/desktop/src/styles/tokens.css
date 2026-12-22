@@ -139,7 +139,7 @@
   /* Surfaces */
   --bg-window: #ecedf2;
   --bg-glass-sidebar: rgba(246, 247, 250, 0.5);
-  --bg-glass-sidebar-native: rgba(246, 247, 250, 0.26);
+  --bg-glass-sidebar-native: rgba(247, 248, 251, 0.36);
   --bg-canvas: #f7f8fa;
   --bg-canvas-elevated: #ffffff;
   --bg-surface-subtle: rgba(17, 19, 24, 0.036);
@@ -322,7 +322,7 @@
   /* Surfaces — neutral obsidian, zero muddy blue cast */
   --bg-window: #0b0b0d;
   --bg-glass-sidebar: rgba(22, 22, 26, 0.52);
-  --bg-glass-sidebar-native: rgba(22, 22, 26, 0.3);
+  --bg-glass-sidebar-native: rgba(20, 21, 26, 0.42);
   --bg-canvas: #0f1013;
   --bg-canvas-elevated: #16171b;
   --bg-surface-subtle: rgba(255, 255, 255, 0.046);
@@ -643,6 +643,17 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
+  }
+
+  /* In Tauri desktop windows with native OS glass active, html/body MUST be
+   * transparent so NSGlassEffectView / NSVisualEffectView / DWM Mica shines through. */
+  html[data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="liquid-glass"],
+  html[data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="liquid-glass"] body,
+  html[data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="visual-effect"],
+  html[data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="visual-effect"] body,
+  html[data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="mica"],
+  html[data-host-mode="desktop"][data-glass-disabled="false"][data-glass-backend="mica"] body {
+    background: transparent;
   }
 
   ::selection {
