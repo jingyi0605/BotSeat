@@ -40,6 +40,7 @@ import type {
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   PluginCenterSnapshot,
+  PluginSkillSummary,
   PluginWebhookBaseUrlView,
   RoutineRecord,
   SearchResponse,
@@ -1204,6 +1205,29 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async getPluginCenter(): Promise<PluginCenterSnapshot> {
     return structuredClone(this.pluginCenter);
+  }
+
+  async listPluginSkills(): Promise<PluginSkillSummary[]> {
+    return [
+      {
+        id: "skill-weekly-report",
+        slug: "weekly-report",
+        name: "Weekly Report",
+        description: "Summarize weekly progress, blockers, and next milestones",
+      },
+      {
+        id: "skill-code-review",
+        slug: "code-review",
+        name: "Code Review",
+        description: "Inspect diffs for correctness, security, and maintainability",
+      },
+      {
+        id: "skill-web-research",
+        slug: "web-research",
+        name: "Web Research",
+        description: "Gather multi-source facts with citations",
+      },
+    ];
   }
 
   async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {

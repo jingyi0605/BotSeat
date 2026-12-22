@@ -1,5 +1,14 @@
 import { BotAvatar } from "../../components/brand/BotAvatar";
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   AlertTriangle,
   ArrowUp,
@@ -38,6 +47,7 @@ import type {
   ChannelDetailSnapshot,
   ChatMessage,
   DurableSendEntry,
+  PluginSkillSummary,
   PreviewDocumentTarget,
 } from "../../lib/types";
 import {
@@ -46,6 +56,31 @@ import {
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
 import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
+
+interface ComposerMentionOption {
+  id: string;
+  kind: "skill" | "bot" | "everyone";
+  label: string;
+  handle: string;
+  description?: string | null;
+  icon?: string | null;
+  color?: string | null;
+}
+
+interface ActiveMentionQuery {
+  start: number;
+  end: number;
+  query: string;
+}
+
+function detectMentionQuery(text: string, caretPos: number): ActiveMentionQuery | null {
+  const before = text.slice(0, Math.max(0, caretPos));
+  const match = before.match(/(?:^|\s)@([\p{L}\p{N}:._-]*)$/u);
+  if (!match) return null;
+  const query = match[1] ?? "";
+  const start = caretPos - query.length - 1;
+  return { start, end: caretPos, query: query.toLocaleLowerCase("en-US") };
+}
 
 export interface ChatViewProps {
   api: WorkspaceApi | null;
@@ -93,14 +128,116 @@ export function ChatView({
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
-  const [showMentionBar, setShowMentionBar] = useState(false);
+  const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
+  const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const localSchedulerRef = useRef<DurableSendScheduler | null>(null);
   const sharedDurableSend = useDurableSend();
+
+  useEffect(() => {
+    if (!api?.listPluginSkills) {
+      setSkills([]);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listPluginSkills()
+      .then((list) => {
+        if (!cancelled) setSkills(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (!cancelled) setSkills([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const mentionOptions = useMemo<ComposerMentionOption[]>(() => {
+    const skillItems: ComposerMentionOption[] = skills.map((s) => ({
+      id: `skill:${s.id}`,
+      kind: "skill",
+      label: s.name || s.slug,
+      handle: (s.slug || s.name).replace(/\s+/g, "-"),
+      description: s.description,
+    }));
+    const everyoneItem: ComposerMentionOption[] =
+      bots.length >= 2
+        ? [{ id: "__everyone__", kind: "everyone", label: "everyone", handle: "everyone" }]
+        : [];
+    const botItems: ComposerMentionOption[] = bots.map((b) => ({
+      id: `bot:${b.id}`,
+      kind: "bot",
+      label: b.name,
+      handle: b.name.replace(/\s+/g, "-"),
+      description: b.title || b.description,
+      icon: b.icon,
+      color: b.color,
+    }));
+    return [...skillItems, ...everyoneItem, ...botItems];
+  }, [skills, bots]);
+
+  const filteredMentions = useMemo(() => {
+    if (!mentionQuery) return [];
+    const q = mentionQuery.query;
+    if (!q) return mentionOptions;
+    return mentionOptions.filter(
+      (opt) =>
+        opt.label.toLocaleLowerCase("en-US").includes(q) ||
+        opt.handle.toLocaleLowerCase("en-US").includes(q) ||
+        (opt.description ?? "").toLocaleLowerCase("en-US").includes(q),
+    );
+  }, [mentionOptions, mentionQuery]);
+
+  const syncMentionAtCaret = (nextValue: string, caretPos: number | null) => {
+    const found = detectMentionQuery(nextValue, caretPos ?? nextValue.length);
+    setMentionQuery(found);
+    setMentionIndex(0);
+  };
+
+  const applyMentionOption = (option: ComposerMentionOption) => {
+    if (!mentionQuery) return;
+    const inserted = `@${option.handle} `;
+    const nextDraft = `${draft.slice(0, mentionQuery.start)}${inserted}${draft.slice(mentionQuery.end)}`;
+    const nextCaret = mentionQuery.start + inserted.length;
+    setDraft(nextDraft);
+    setMentionQuery(null);
+    setMentionIndex(0);
+    window.requestAnimationFrame(() => {
+      const el = composerInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  };
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (!mentionQuery) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setMentionQuery(null);
+      return;
+    }
+    if (filteredMentions.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setMentionIndex((i) => (i + 1) % filteredMentions.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setMentionIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length);
+    } else if (event.key === "Enter" || event.key === "Tab") {
+      event.preventDefault();
+      const target = filteredMentions[mentionIndex] ?? filteredMentions[0];
+      if (target) applyMentionOption(target);
+    }
+  };
 
   const appendDeliveredMessage = (delivered: ChatMessage) => {
     setDetail((prev) => {
@@ -272,7 +409,7 @@ export function ChatView({
       setDraft("");
       setReplyTo(null);
       setPendingFiles([]);
-      setShowMentionBar(false);
+      setMentionQuery(null);
     } catch {
       setAttachError(t("durableQueueEnqueueFailed"));
     } finally {
@@ -692,7 +829,94 @@ export function ChatView({
           </div>
         )}
 
-        <div className="max-w-[760px] mx-auto bs-glass-floating rounded-[var(--radius-composer)] px-3.5 py-2 space-y-2">
+        <div className="relative max-w-[760px] mx-auto bs-glass-floating rounded-[var(--radius-composer)] px-3.5 py-2 space-y-2">
+          {/* Inline @ Skill & Bot Mention Popover */}
+          {mentionQuery !== null && (
+            <div
+              role="listbox"
+              aria-label={t("mentionSuggestionsLabel")}
+              data-testid="composer-mention-popover"
+              className="bs-mention-popover bs-glass-overlay"
+            >
+              {filteredMentions.length === 0 ? (
+                <div className="px-3 py-2.5 space-y-0.5">
+                  <div className="text-body-sm text-[var(--text-primary)]">
+                    {mentionQuery.query ? t("mentionNoMatches") : t("mentionEmptyQuery")}
+                  </div>
+                  <div className="text-micro text-[var(--text-tertiary)]">
+                    {t("mentionEscHint")}
+                  </div>
+                </div>
+              ) : (
+                <div className="max-h-[268px] overflow-y-auto p-1.5 space-y-0.5">
+                  {filteredMentions.map((option, idx) => {
+                    const active = idx === mentionIndex;
+                    return (
+                      <button
+                        key={option.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        data-testid={`mention-option-${option.handle}`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyMentionOption(option);
+                        }}
+                        onPointerMove={() => setMentionIndex(idx)}
+                        className={`w-full flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span className="size-5 shrink-0 grid place-items-center overflow-hidden rounded-full">
+                          {option.kind === "bot" ? (
+                            <BotAvatar icon={option.icon} color={option.color} size={20}>
+                              <span
+                                className="size-5 rounded-full inline-flex items-center justify-center text-[10px] font-semibold"
+                                style={{
+                                  background: "var(--avatar-indigo)",
+                                  color: "var(--avatar-fg)",
+                                }}
+                              >
+                                {option.label.slice(0, 1).toUpperCase()}
+                              </span>
+                            </BotAvatar>
+                          ) : (
+                            <span className="size-5 rounded-full inline-flex items-center justify-center bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)] text-[11px] font-semibold text-[var(--text-secondary)]">
+                              {option.kind === "skill" ? (
+                                <Sparkles className="size-3" strokeWidth={1.75} />
+                              ) : (
+                                "@"
+                              )}
+                            </span>
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
+                            {option.label}
+                          </span>
+                          {option.description ? (
+                            <span className="block truncate text-[11px] leading-[15px] text-[var(--text-tertiary)]">
+                              {option.description}
+                            </span>
+                          ) : null}
+                        </span>
+                        <Badge tone={option.kind === "skill" ? "info" : "neutral"} size="sm">
+                          {option.kind === "skill"
+                            ? t("mentionTypeSkill")
+                            : option.kind === "everyone"
+                              ? t("mentionTypeEveryone")
+                              : t("mentionTypeBot")}
+                        </Badge>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {replyTo && (
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-secondary)]">
               <span className="truncate">
@@ -729,25 +953,6 @@ export function ChatView({
             </div>
           )}
 
-          {showMentionBar && bots.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 px-1">
-              {bots.map((b) => (
-                <Button
-                  key={b.id}
-                  variant="secondary"
-                  size="xs"
-                  pill
-                  onClick={() => {
-                    setDraft((d) => `${d}${d.endsWith(" ") || !d ? "" : " "}@${b.name} `);
-                    setShowMentionBar(false);
-                  }}
-                >
-                  @{b.name}
-                </Button>
-              ))}
-            </div>
-          )}
-
           <div className="flex items-center gap-2">
             <input
               ref={fileInputRef}
@@ -764,18 +969,22 @@ export function ChatView({
             >
               <Paperclip strokeWidth={1.75} />
             </IconButton>
-            <Button
-              variant="ghost"
-              size="xs"
-              pill
-              disabled={enterprisePaused}
-              onClick={() => setShowMentionBar((v) => !v)}
-            >
-              @Bot
-            </Button>
             <input
+              ref={composerInputRef}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDraft(next);
+                syncMentionAtCaret(next, e.target.selectionStart);
+              }}
+              onClick={(e) => {
+                const el = e.currentTarget;
+                syncMentionAtCaret(el.value, el.selectionStart);
+              }}
+              onKeyDown={handleComposerKeyDown}
+              onBlur={() => {
+                window.setTimeout(() => setMentionQuery(null), 120);
+              }}
               disabled={enterprisePaused}
               placeholder={
                 enterprisePaused

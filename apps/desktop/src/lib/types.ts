@@ -396,6 +396,15 @@ export interface PluginCenterSnapshot {
   tools: LazyToolEntry[];
 }
 
+export interface PluginSkillSummary {
+  id: string;
+  botId?: string | null;
+  slug: string;
+  name: string;
+  description?: string | null;
+  sourcePluginId?: string | null;
+}
+
 // ============================================================================
 // Spec 012 Task 2.3 — Settings, VNC Takeover, Live Voice, Shortcuts & Notify
 // ============================================================================

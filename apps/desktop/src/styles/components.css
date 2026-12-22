@@ -1933,6 +1933,22 @@
   }
 
   /* ==========================================================================
+   * Composer Inline @ Mention / Skill Popover
+   * ======================================================================== */
+  .bs-mention-popover {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 8px);
+    z-index: var(--z-popover);
+    width: min(360px, 100%);
+    max-height: 280px;
+    overflow: hidden;
+    border-radius: 12px;
+    animation: bs-pop-in var(--duration-normal) var(--ease-spring);
+    --pop-from: translateY(4px);
+  }
+
+  /* ==========================================================================
    * Floating Settings Modal (inspired by OutcomeGo, styled with BotSeat tokens)
    * ======================================================================== */
   .bs-settings-modal {

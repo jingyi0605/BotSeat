@@ -1191,8 +1191,15 @@ export const ZH_CN = {
   settingsUpdatesServerAgentOnline: "更新代理在线",
   settingsUpdatesServerAgentOffline: "未检测到宿主更新代理",
 
-  // Sidebar Footer Connect Apps
+  // Sidebar Footer Connect Apps & Inline @ Mention / Skill Picker
   connectAppsBtn: "连接应用",
+  mentionSuggestionsLabel: "提及与技能建议",
+  mentionTypeSkill: "技能",
+  mentionTypeBot: "机器人",
+  mentionTypeEveryone: "所有人",
+  mentionEmptyQuery: "暂无可调用的技能或机器人",
+  mentionNoMatches: "未找到匹配的技能或机器人",
+  mentionEscHint: "输入 @ 调用技能或提及机器人 · 按 Esc 关闭",
 } as const;
 
 export type AppMessageKey = keyof typeof ZH_CN;

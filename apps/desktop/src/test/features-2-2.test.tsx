@@ -118,6 +118,51 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     await waitFor(() => expect(detailSpy.mock.calls.length).toBeGreaterThan(initialCalls));
   });
 
+  it("removes @Bot button and triggers inline @ skill & bot mention popover on typing @", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const bootstrap = await api.getClientBootstrap();
+
+    render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          channelId="chan-nova"
+          channelTitle="Nova"
+          bots={bootstrap.bots}
+          enterprisePaused={false}
+          isEnterprise={false}
+        />
+      </TooltipProvider>,
+    );
+
+    const composer = (await screen.findByPlaceholderText(/向 Nova 发送消息/)) as HTMLInputElement;
+    // The legacy @Bot button is removed
+    expect(screen.queryByRole("button", { name: "@Bot" })).not.toBeInTheDocument();
+
+    // Typing @ directly opens the inline skill + bot mention popover
+    fireEvent.change(composer, { target: { value: "@", selectionStart: 1 } });
+    const popover = await screen.findByTestId("composer-mention-popover");
+    expect(popover).toBeInTheDocument();
+
+    // Contains both a skill option and a bot option
+    const skillOption = await screen.findByTestId("mention-option-weekly-report");
+    expect(skillOption).toBeInTheDocument();
+
+    // Selecting the skill inserts `@weekly-report ` and closes the popover
+    fireEvent.mouseDown(skillOption);
+    expect(composer.value).toBe("@weekly-report ");
+    expect(screen.queryByTestId("composer-mention-popover")).not.toBeInTheDocument();
+
+    // Typing another @ filters and inserts a bot via keyboard Enter
+    fireEvent.change(composer, {
+      target: { value: "@weekly-report @", selectionStart: "@weekly-report @".length },
+    });
+    await screen.findByTestId("composer-mention-popover");
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(composer.value).toMatch(/^@weekly-report @\S+ $/);
+  });
+
   it("renders multi-Bot group relay, GroupGoal board, question/handoff/location/user_form cards and stops relay", async () => {
     const api = new DemoWorkspaceApi("enterprise");
     const bootstrap = await api.getClientBootstrap();

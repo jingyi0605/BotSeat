@@ -42,6 +42,7 @@ import type {
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   PluginCenterSnapshot,
+  PluginSkillSummary,
   PluginWebhookBaseUrlView,
   RoutineRecord,
   SearchHit,
@@ -168,6 +169,7 @@ export interface WorkspaceApi {
     patch: { pinned?: boolean; trashed?: boolean },
   ): Promise<LibraryItem>;
   getPluginCenter(): Promise<PluginCenterSnapshot>;
+  listPluginSkills?(botId?: string): Promise<PluginSkillSummary[]>;
   togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot>;
   importCustomConnector(
     kind: "mcp" | "openapi" | "url",
@@ -961,6 +963,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 16,
       tools: Array.isArray(raw?.tools) ? raw.tools : [],
     };
+  }
+
+  async listPluginSkills(botId?: string): Promise<PluginSkillSummary[]> {
+    const query = botId ? `?botId=${encodeURIComponent(botId)}` : "";
+    const raw = await this.request<{ skills?: PluginSkillSummary[] }>(
+      `/api/v0/plugin-skills${query}`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw?.skills) ? raw.skills : [];
   }
 
   async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {

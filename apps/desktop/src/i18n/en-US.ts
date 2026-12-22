@@ -1204,6 +1204,13 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsUpdatesServerAgentOnline: "Update agent online",
   settingsUpdatesServerAgentOffline: "No host update agent detected",
 
-  // Sidebar Footer Connect Apps
+  // Sidebar Footer Connect Apps & Inline @ Mention / Skill Picker
   connectAppsBtn: "Connect apps",
+  mentionSuggestionsLabel: "Skill and mention suggestions",
+  mentionTypeSkill: "Skill",
+  mentionTypeBot: "Bot",
+  mentionTypeEveryone: "Everyone",
+  mentionEmptyQuery: "No skills or bots available yet",
+  mentionNoMatches: "No matching skills or bots",
+  mentionEscHint: "Type @ to invoke a skill or mention a bot · Press Esc to close",
 };
