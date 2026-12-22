@@ -15,6 +15,13 @@ import {
   validateShortcutClient,
   type KeyboardShortcutsView,
 } from "./shortcuts";
+import {
+  clearWebAuthToken,
+  readWebAuthToken,
+  subscribeCrossTabWebSignOut,
+  writeWebAuthToken,
+} from "./web-auth-storage";
+import { normalizeOriginUrl, resolveRuntimeApiBaseUrl } from "./runtime-url";
 import type { AccentColor, AppearanceMode, Locale } from "./theme";
 import type {
   DurableSendJournal,
@@ -25,7 +32,6 @@ import type {
   SpaceKind,
 } from "./types";
 
-const WEB_TOKEN_STORAGE_KEY = "botseat:web-auth-token";
 const WEB_PROFILE_STORAGE_KEY = "botseat:last-connection-profile";
 const WEB_PREFS_STORAGE_KEY = "botseat:desktop-prefs";
 const WEB_SHORTCUTS_STORAGE_KEY = "botseat:keyboard-shortcuts";
@@ -192,23 +198,11 @@ export function buildAuthScope(params: {
 }
 
 export function normalizeServerOrigin(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, "");
-  if (!trimmed) {
-    return "";
-  }
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.origin;
-  } catch {
-    return trimmed;
-  }
+  return normalizeOriginUrl(rawUrl);
 }
 
 export function resolveApiBaseUrl(configuredServerUrl: string): string {
-  if (isHostedWebMode() && typeof window !== "undefined" && window.location?.origin) {
-    return window.location.origin;
-  }
-  return normalizeServerOrigin(configuredServerUrl);
+  return resolveRuntimeApiBaseUrl(configuredServerUrl);
 }
 
 function safeStorageGet(key: string): string | null {
@@ -645,7 +639,7 @@ export const hostBridge: HostBridge = {
     if (isTauriDesktop()) {
       return invoke<string | null>("auth_store_read", { scope });
     }
-    return safeStorageGet(WEB_TOKEN_STORAGE_KEY);
+    return readWebAuthToken();
   },
 
   async writeAuthToken(scope: string, token: string): Promise<void> {
@@ -653,7 +647,7 @@ export const hostBridge: HostBridge = {
       await invoke<void>("auth_store_write", { scope, token });
       return;
     }
-    safeStorageSet(WEB_TOKEN_STORAGE_KEY, token);
+    writeWebAuthToken(token);
   },
 
   async clearAuthToken(scope: string): Promise<void> {
@@ -661,7 +655,7 @@ export const hostBridge: HostBridge = {
       await invoke<void>("auth_store_clear", { scope });
       return;
     }
-    safeStorageRemove(WEB_TOKEN_STORAGE_KEY);
+    clearWebAuthToken();
   },
 
   readLastProfile(): SavedConnectionProfile | null {
@@ -724,13 +718,7 @@ export const hostBridge: HostBridge = {
     if (typeof window === "undefined" || isTauriDesktop()) {
       return () => {};
     }
-    const listener = (event: StorageEvent) => {
-      if (event.key === WEB_TOKEN_STORAGE_KEY && event.newValue === null) {
-        onSignOut();
-      }
-    };
-    window.addEventListener("storage", listener);
-    return () => window.removeEventListener("storage", listener);
+    return subscribeCrossTabWebSignOut(onSignOut);
   },
 
   async getShortcuts(): Promise<KeyboardShortcutsView> {

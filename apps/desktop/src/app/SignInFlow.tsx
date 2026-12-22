@@ -97,7 +97,7 @@ export function SignInFlow({
 
   return (
     <div
-      className="min-h-screen w-full flex flex-col"
+      className="bs-app-viewport w-full flex flex-col overflow-y-auto"
       style={{
         background: desktopHost ? "transparent" : "var(--wallpaper)",
         backgroundAttachment: "fixed",

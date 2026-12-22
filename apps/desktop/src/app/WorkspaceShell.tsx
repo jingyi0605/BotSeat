@@ -452,7 +452,12 @@ export function WorkspaceShell({
     refreshSnapshot,
   } = useWorkspace();
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(max-width: 767px)").matches;
+    }
+    return false;
+  });
   const [searchQuery, setSearchQuery] = useState("");
   const [inspectorTab, setInspectorTab] = useState<"activity" | "vnc" | "voice">("activity");
   const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView>({
@@ -775,9 +780,9 @@ export function WorkspaceShell({
     <DurableSendProvider scope={session?.authScope ?? "default"} api={api} bridge={bridge}>
     <DesktopOverlayBridge locale={locale} appearance={appearance} />
     <div
-      className="h-screen w-screen flex overflow-hidden relative"
+      data-testid="workspace-viewport"
+      className="bs-app-viewport w-full flex overflow-hidden relative"
       style={{
-        padding: "var(--frame-gap)",
         gap: "var(--frame-gap)",
         background:
           desktopHost && !glassDisabled
@@ -787,9 +792,23 @@ export function WorkspaceShell({
               : "var(--wallpaper)",
       }}
     >
-      {/* Left Liquid Glass Sidebar */}
+      {/* Mobile backdrop for slide-over sidebar drawer (< 768px) */}
       {!sidebarCollapsed && (
-        <aside className="w-[252px] shrink-0 flex flex-col justify-between px-2.5 pb-2.5 select-none overflow-hidden">
+        <button
+          type="button"
+          data-testid="mobile-sidebar-backdrop"
+          aria-label={t("mobileDrawerClose")}
+          onClick={() => setSidebarCollapsed(true)}
+          className="md:hidden fixed inset-0 z-[var(--z-backdrop)] bg-[var(--bg-scrim)] backdrop-blur-[2px] border-0 p-0 cursor-default"
+        />
+      )}
+
+      {/* Left Liquid Glass Sidebar (docked on >= 768px, slide-over drawer on < 768px) */}
+      {!sidebarCollapsed && (
+        <aside
+          data-testid="workspace-sidebar"
+          className="fixed md:static inset-y-0 left-0 z-[var(--z-drawer)] md:z-auto w-[264px] md:w-[252px] shrink-0 flex flex-col justify-between px-2.5 bs-mobile-safe-top pb-[max(10px,env(safe-area-inset-bottom))] select-none overflow-hidden bg-[var(--bg-window)] md:bg-transparent shadow-2xl md:shadow-none"
+        >
           <div className="flex flex-col min-h-0 flex-1">
             {/* macOS traffic-lights safe zone + drag region */}
             <div
@@ -817,8 +836,13 @@ export function WorkspaceShell({
             {/* Search button triggering global search modal */}
             <button
               type="button"
-              onClick={() => setSearchOpen(true)}
-              className="mt-1.5 w-full text-left cursor-pointer"
+              onClick={() => {
+                setSearchOpen(true);
+                if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
+                  setSidebarCollapsed(true);
+                }
+              }}
+              className="mt-1.5 w-full text-left cursor-pointer bs-touch-target"
             >
               <SearchInput
                 readOnly
@@ -837,8 +861,13 @@ export function WorkspaceShell({
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveSection(item.id)}
-                    className={`w-full h-8 px-2.5 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                    onClick={() => {
+                      setActiveSection(item.id);
+                      if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
+                        setSidebarCollapsed(true);
+                      }
+                    }}
+                    className={`w-full h-8 px-2.5 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 transition-colors cursor-pointer bs-touch-target ${
                       active
                         ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)] font-medium"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
@@ -872,8 +901,13 @@ export function WorkspaceShell({
                         <button
                           key={bot.id}
                           type="button"
-                          onClick={() => selectBot(bot.id)}
-                          className={`w-full px-2 py-1.5 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-left transition-colors cursor-pointer ${
+                          onClick={() => {
+                            selectBot(bot.id);
+                            if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
+                              setSidebarCollapsed(true);
+                            }
+                          }}
+                          className={`w-full px-2 py-1.5 rounded-[var(--radius-sm)] flex items-center gap-2.5 text-left transition-colors cursor-pointer bs-touch-target ${
                             active
                               ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
                               : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
@@ -924,8 +958,13 @@ export function WorkspaceShell({
                           <button
                             key={chan.id}
                             type="button"
-                            onClick={() => selectChannel(chan.id)}
-                            className={`w-full h-7 px-2.5 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 text-body-sm cursor-pointer ${
+                            onClick={() => {
+                              selectChannel(chan.id);
+                              if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
+                                setSidebarCollapsed(true);
+                              }
+                            }}
+                            className={`w-full h-7 px-2.5 rounded-[var(--radius-sm)] flex items-center justify-between gap-2 text-body-sm cursor-pointer bs-touch-target ${
                               active
                                 ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)] font-medium"
                                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)]"
@@ -953,8 +992,13 @@ export function WorkspaceShell({
           <div className="pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => setActiveSection("settings")}
-              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-[var(--radius-md)] bg-[var(--bg-surface-subtle)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center gap-2 text-left cursor-pointer transition-colors"
+              onClick={() => {
+                setActiveSection("settings");
+                if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
+                  setSidebarCollapsed(true);
+                }
+              }}
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-[var(--radius-md)] bg-[var(--bg-surface-subtle)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-hairline)] flex items-center gap-2 text-left cursor-pointer transition-colors bs-touch-target"
             >
               <StatusDot tone={enterprisePaused ? "danger" : "success"} pulse={!enterprisePaused} />
               <div className="min-w-0 flex-1">

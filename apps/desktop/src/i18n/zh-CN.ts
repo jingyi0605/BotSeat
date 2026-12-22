@@ -623,6 +623,9 @@ export const ZH_CN = {
   pluginsOAuthCancelBtn: "取消授权",
   settingsServerLocalDeployBtn: "在这台电脑部署本地 BotSeat",
   error: "操作失败，请稍后重试。",
+  insecureContextMicTitle: "非安全 HTTP 上下文暂不可用麦克风",
+  insecureContextMicDesc: "当前通过局域网 HTTP 访问，浏览器已禁用麦克风采集。请改用 HTTPS、Tailscale 私有 HTTPS 或本机 localhost 访问以启用实时语音。",
+  mobileDrawerClose: "关闭侧边栏",
 } as const;
 
 export type AppMessageKey = keyof typeof ZH_CN;

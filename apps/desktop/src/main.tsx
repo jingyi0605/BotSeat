@@ -3,15 +3,20 @@ import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/glass.css";
 import "./styles/components.css";
+import "./styles/mobile.css";
 import { App } from "./app/App";
 import { installWindowActivityObserver } from "./lib/theme";
+import { installCryptoRandomUuidPolyfill } from "./lib/uuid-polyfill";
+import { installMobileViewportObserver } from "./lib/viewport";
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
   throw new Error("Missing #root mount node");
 }
 
+installCryptoRandomUuidPolyfill();
 installWindowActivityObserver();
+installMobileViewportObserver();
 
 createRoot(rootElement).render(
   <StrictMode>

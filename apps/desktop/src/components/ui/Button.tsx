@@ -121,7 +121,7 @@ export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(f
       data-icon-only=""
       data-pill={pill || undefined}
       data-loading={loading || undefined}
-      className={cn("bs-btn", className)}
+      className={cn("bs-btn bs-touch-target", className)}
       {...props}
     >
       <span className="bs-btn-content">{children}</span>

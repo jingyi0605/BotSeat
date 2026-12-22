@@ -1,0 +1,53 @@
+/* Mobile browser viewport, safe-area insets & touch target ergonomics (Spec 012 §6.2, FP-089) */
+
+@layer components {
+  .bs-app-viewport {
+    height: 100dvh;
+    height: var(--app-vh, 100dvh);
+    min-height: 0;
+    padding-top: calc(var(--frame-gap) + env(safe-area-inset-top, 0px));
+    padding-right: calc(var(--frame-gap) + env(safe-area-inset-right, 0px));
+    padding-bottom: calc(var(--frame-gap) + env(safe-area-inset-bottom, 0px));
+    padding-left: calc(var(--frame-gap) + env(safe-area-inset-left, 0px));
+  }
+
+  .bs-mobile-safe-top {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+
+  .bs-mobile-safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  /* Mobile breakpoint (< 768px): full-screen workspace, >=44px touch targets, 16px inputs */
+  @media (max-width: 767px) {
+    .bs-app-viewport {
+      --frame-gap: 4px;
+    }
+
+    /* Prevent iOS Safari automatic page zoom when focusing inputs/textareas */
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
+
+    /* Enforce >= 44x44px touch targets for interactive mobile controls */
+    .bs-touch-target,
+    .bs-btn[data-icon-only] {
+      min-width: 44px;
+      min-height: 44px;
+    }
+
+    /* Fullscreen modal container on narrow mobile screens (with notch & home-bar safe areas) */
+    .bs-mobile-fullscreen-modal {
+      width: 100vw !important;
+      max-width: 100vw !important;
+      height: var(--app-vh, 100dvh) !important;
+      max-height: var(--app-vh, 100dvh) !important;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+      border-radius: var(--radius-md);
+    }
+  }
+}

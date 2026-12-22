@@ -504,6 +504,7 @@ export function AttachmentPreviewModal({
       onOpenChange={onOpenChange}
       title={doc?.name ?? t("previewOpenBtn")}
       maxWidthClass="max-w-[880px]"
+      fullScreenOnMobile
     >
       {doc && (
         <div className="space-y-4" data-testid="attachment-preview-modal">

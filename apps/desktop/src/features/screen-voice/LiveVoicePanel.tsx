@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AudioLines, Hand, Mic, MicOff, MonitorPlay, PhoneOff, Radio } from "lucide-react";
-import { Badge, Button, Card, SegmentedControl, Switch } from "../../components/ui";
+import { AudioLines, Hand, Mic, MicOff, MonitorPlay, PhoneOff, Radio, ShieldAlert } from "lucide-react";
+import { Badge, Banner, Button, Card, SegmentedControl, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { detectPreferredAudioFormat } from "../../lib/audio-recorder";
+import { isInsecureHttpContext } from "../../lib/runtime-url";
 import type { Locale } from "../../lib/theme";
 import type { LiveVoiceSession } from "../../lib/types";
 
@@ -43,6 +44,7 @@ export function LiveVoicePanel({
   const rafRef = useRef<number | null>(null);
 
   const detectedFormat = useMemo(() => detectPreferredAudioFormat(), []);
+  const insecureHttp = useMemo(() => isInsecureHttpContext(), []);
 
   const teardownCapture = () => {
     if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
@@ -201,6 +203,16 @@ export function LiveVoicePanel({
             {detectedFormat.codec.toUpperCase()} · {detectedFormat.extension}
           </Badge>
         </div>
+
+        {insecureHttp && (
+          <Banner
+            tone="warning"
+            heading={t("insecureContextMicTitle")}
+            icon={<ShieldAlert strokeWidth={1.75} />}
+          >
+            {t("insecureContextMicDesc")}
+          </Banner>
+        )}
 
         {!session ? (
           <Card className="p-4 space-y-3">

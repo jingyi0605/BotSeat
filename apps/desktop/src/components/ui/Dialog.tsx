@@ -21,6 +21,8 @@ export interface ModalProps {
   hideClose?: boolean;
   /** Element to focus on open (defaults to the first focusable element). */
   initialFocusRef?: React.RefObject<HTMLElement | null>;
+  /** Expand to full viewport height/width on mobile (< 768px), e.g. rich preview modals. */
+  fullScreenOnMobile?: boolean;
   className?: string;
 }
 
@@ -48,6 +50,7 @@ export function Modal({
   closeLabel = "Close",
   hideClose = false,
   initialFocusRef,
+  fullScreenOnMobile = false,
   className,
 }: ModalProps) {
   return (
@@ -55,7 +58,12 @@ export function Modal({
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="bs-dialog-overlay" />
         <DialogPrimitive.Content
-          className={cn("bs-dialog bs-glass-overlay", maxWidthClass ?? SIZE_CLASSES[size], className)}
+          className={cn(
+            "bs-dialog bs-glass-overlay",
+            fullScreenOnMobile && "bs-mobile-fullscreen-modal",
+            maxWidthClass ?? SIZE_CLASSES[size],
+            className,
+          )}
           {...(description ? {} : { "aria-describedby": undefined })}
           onOpenAutoFocus={(event) => {
             if (initialFocusRef?.current) {

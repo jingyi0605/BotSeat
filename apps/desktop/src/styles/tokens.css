@@ -100,6 +100,7 @@
   --z-base: 0;
   --z-sticky: 10;
   --z-composer: 20;
+  --z-backdrop: 25;
   --z-drawer: 30;
   --z-modal: 40;
   --z-popover: 50;

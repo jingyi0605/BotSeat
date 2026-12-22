@@ -637,4 +637,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   pluginsOAuthCancelBtn: "Cancel OAuth",
   settingsServerLocalDeployBtn: "Deploy BotSeat on This Computer",
   error: "Operation failed; please try again.",
+  insecureContextMicTitle: "Microphone unavailable over plain HTTP",
+  insecureContextMicDesc: "Browsers restrict microphone capture on non-HTTPS LAN addresses. Switch to HTTPS, Tailscale private HTTPS, or localhost to use live voice.",
+  mobileDrawerClose: "Close sidebar",
 };
