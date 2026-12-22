@@ -264,6 +264,7 @@ pub fn run() {
             local_deploy::background_prefs_set,
             local_deploy::local_server_uninstall,
             local_deploy::local_server_export_diagnostics,
+            plugin_oauth::open_provider_url,
             plugin_oauth::plugin_oauth_start,
             plugin_oauth::plugin_oauth_cancel,
             updater::desktop_update_status,

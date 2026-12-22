@@ -65,7 +65,7 @@ impl DesktopPluginOAuth {
         }
     }
 
-    /// Starts an ephemeral loopback (`127.0.0.1:0`) OAuth callback listener aligned with
+    /// Starts a loopback OAuth callback listener aligned with
     /// Spec 012 `plugin_oauth_start(scope, connection_id, force)`.
     /// Zero tokens are ever exchanged or stored locally; only the authorization code/status is
     /// delivered back to `main` so the currently selected BotSeat Server exchanges it.
@@ -121,7 +121,15 @@ impl DesktopPluginOAuth {
             ),
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+        // Provider redirects must match the URIs registered by the server.
+        // Other plugin flows continue to use an ephemeral loopback port.
+        let (port, callback_path) = match scope.as_str() {
+            "inference:openai-codex" => (1455, "/auth/callback"),
+            "inference:claude-code" => (53692, "/callback"),
+            "inference:google-ai-ultra" => (8085, "/oauth2callback"),
+            _ => (0, "/callback"),
+        };
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| {
             DesktopError::new(
                 "oauth_port_unavailable",
                 format!("Failed to bind loopback OAuth port: {e}"),
@@ -133,7 +141,7 @@ impl DesktopPluginOAuth {
             .port();
 
         let flow_id = uuid::Uuid::new_v4().to_string();
-        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let redirect_uri = format!("http://127.0.0.1:{port}{callback_path}");
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
 
         if let Ok(mut map) = self.active_cancellers.lock() {
@@ -193,6 +201,7 @@ impl DesktopPluginOAuth {
                             &connection_id_clone,
                             &scope_clone,
                             &expected_state_clone,
+                            callback_path,
                         ).await {
                             break payload;
                         }
@@ -245,6 +254,7 @@ async fn handle_oauth_connection(
     connection_id: &str,
     scope: &str,
     expected_state: &str,
+    callback_path: &str,
 ) -> Option<PluginOAuthCallbackPayload> {
     let mut buf = vec![0u8; MAX_HTTP_REQUEST_BYTES];
     let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
@@ -281,7 +291,7 @@ async fn handle_oauth_connection(
         return None;
     };
 
-    if parsed.path() != "/callback" {
+    if parsed.path() != callback_path {
         write_http_response(
             &mut stream,
             "404 Not Found",
@@ -373,6 +383,18 @@ async fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 #[tauri::command]
+pub fn open_provider_url(window: WebviewWindow, url: String) -> DesktopResult<()> {
+    ensure_main_window(&window, "open_provider_url")?;
+    let target = Url::parse(&url).map_err(|_| DesktopError::invalid_input("Invalid URL"))?;
+    if target.scheme() != "https" || !target.has_host() {
+        return Err(DesktopError::invalid_input(
+            "Expected an HTTPS provider link",
+        ));
+    }
+    crate::open_asset::invoke_os_opener(std::path::Path::new(target.as_str()), "open")
+}
+
+#[tauri::command]
 pub async fn plugin_oauth_start(
     window: WebviewWindow,
     app: AppHandle,
@@ -418,6 +440,41 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn inference_listener_accepts_only_the_registered_callback_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                if let Some(payload) = handle_oauth_connection(
+                    stream,
+                    "fixture",
+                    "session",
+                    "inference:openai-codex",
+                    "test-state",
+                    "/auth/callback",
+                )
+                .await
+                {
+                    return payload;
+                }
+            }
+            panic!("No callback received");
+        });
+        for (path, status) in [("/callback", "404"), ("/auth/callback", "200")] {
+            let response = send_raw_http(
+                &addr,
+                &format!(
+                    "GET {path}?code=abc&state=test-state HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        }
+        assert_eq!(task.await.unwrap().code.as_deref(), Some("abc"));
     }
 
     #[tokio::test]

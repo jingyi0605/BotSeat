@@ -264,7 +264,7 @@ fn apply_macos_quarantine(path: &Path) {
     }
 }
 
-fn invoke_os_opener(path: &Path, mode: &str) -> DesktopResult<()> {
+pub(crate) fn invoke_os_opener(path: &Path, mode: &str) -> DesktopResult<()> {
     let path_str = path.to_string_lossy().into_owned();
     #[cfg(target_os = "macos")]
     {
