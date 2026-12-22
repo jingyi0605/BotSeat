@@ -180,6 +180,115 @@
     );
   }
 
+  /* Top-only feather so chat text glides crisply out from the bottom edge
+   * directly behind the floating liquid-glass composer. */
+  .bs-scroll-fade-top {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      black 18px,
+      black 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0px,
+      black 18px,
+      black 100%
+    );
+  }
+
+  /* Floating chat composer dock overlaid above the full-bleed message stream */
+  .bs-chat-composer-dock {
+    position: absolute;
+    inset: auto 0 0 0;
+    z-index: var(--z-composer);
+    padding: 0 20px max(18px, env(safe-area-inset-bottom, 0px));
+    pointer-events: none;
+  }
+
+  /* Liquid Glass floating composer capsule with specular Fresnel rim */
+  .bs-composer-glass {
+    position: relative;
+    isolation: isolate;
+    pointer-events: auto;
+    border-radius: 26px;
+    background-color: var(--composer-glass-bg);
+    background-image: linear-gradient(180deg, var(--composer-glass-sheen) 0%, transparent 48%);
+    backdrop-filter: blur(14px) saturate(200%) contrast(0.92);
+    -webkit-backdrop-filter: blur(14px) saturate(200%) contrast(0.92);
+    box-shadow: var(--composer-glass-shadow);
+    transition:
+      background-color var(--duration-normal) var(--ease-standard),
+      box-shadow var(--duration-normal) var(--ease-standard);
+  }
+
+  .bs-composer-glass::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(
+      148deg,
+      var(--composer-glass-rim-hi) 0%,
+      var(--composer-glass-rim-mid) 26%,
+      var(--composer-glass-rim-lo) 52%,
+      var(--composer-glass-rim-mid) 78%,
+      var(--composer-glass-rim-hi) 100%
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  .bs-composer-glass:focus-within {
+    background-color: var(--composer-glass-bg-focus);
+    box-shadow: var(--composer-glass-shadow-focus);
+  }
+
+  /* Auto-growing composer textarea: 1 to 6 lines, then scrolls internally. */
+  .bs-composer-textarea {
+    display: block;
+    resize: none;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 5px 0;
+    line-height: 22px;
+    min-height: 32px;
+    max-height: calc(22px * 6 + 10px);
+    overflow-y: hidden;
+    scrollbar-width: thin;
+  }
+
+  .bs-composer-textarea[data-overflow="true"] {
+    overflow-y: auto;
+    mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 100%);
+  }
+
+  [data-theme="light"] .bs-composer-glass {
+    backdrop-filter: blur(14px) saturate(190%) brightness(1.04);
+    -webkit-backdrop-filter: blur(14px) saturate(190%) brightness(1.04);
+  }
+
+  [data-glass-disabled="true"] .bs-composer-glass {
+    background-color: var(--bg-surface-card);
+    background-image: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-card);
+  }
+
+  [data-glass-disabled="true"] .bs-composer-glass::before {
+    display: none;
+  }
+
   /* --------------------------------------------------------------------------
    * Status pulse: a calm halo ring that radiates from a solid dot.
    * The dot colour is driven by `color`, so the ring inherits it automatically.
