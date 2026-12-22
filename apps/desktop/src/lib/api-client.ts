@@ -2,10 +2,20 @@ import type {
   ActivityPanelOverview,
   ApiErrorPayload,
   AuthConfigResponse,
+  CalendarFeedConfig,
+  ChannelDetailSnapshot,
+  ChatMessage,
   ClientBootstrapSnapshot,
+  LibraryItem,
   LoginResponse,
+  OutcomeDecision,
+  OutcomeRecord,
+  PluginCenterSnapshot,
+  RoutineRecord,
   SearchHit,
   SearchResponse,
+  ToolApprovalPolicy,
+  ToolCatalogMode,
   WireProductEvent,
 } from "./types";
 
@@ -29,6 +39,7 @@ export interface ApiClientOptions {
 }
 
 export interface WorkspaceApi {
+  // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
   login(username: string, password: string): Promise<LoginResponse>;
   signOut(): Promise<void>;
@@ -36,6 +47,68 @@ export interface WorkspaceApi {
   getActivityPanel(): Promise<ActivityPanelOverview>;
   search(query: string): Promise<SearchResponse>;
   pollEvents(after: string, waitMs?: number, signal?: AbortSignal): Promise<WireProductEvent[]>;
+
+  // Spec 005 Chat & Multi-Bot Relay endpoints
+  getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot>;
+  sendChannelMessage(
+    channelId: string,
+    content: string,
+    replyToId?: string | null,
+  ): Promise<ChatMessage>;
+  stopChannelBranch(channelId: string, branchId: string): Promise<void>;
+  submitCardAction(
+    channelId: string,
+    messageId: string,
+    action: Record<string, unknown>,
+  ): Promise<ChannelDetailSnapshot>;
+
+  // Spec 006 Outcomes & Decision Inbox endpoints
+  listOutcomes(): Promise<OutcomeRecord[]>;
+  createOutcomeIntake(intent: string, ownerBotName: string): Promise<OutcomeRecord>;
+  approveOutcomeContract(outcomeId: string): Promise<OutcomeRecord>;
+  updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord>;
+  toggleOutcomeAutoAccept(outcomeId: string, enabled: boolean): Promise<OutcomeRecord>;
+  updateHumanAction(
+    outcomeId: string,
+    workItemId: string,
+    action: "start" | "pause" | "complete",
+    receipt?: string,
+  ): Promise<OutcomeRecord>;
+  preApproveEvidence(outcomeId: string, evidenceId: string): Promise<OutcomeRecord>;
+  decideOutcomeAcceptance(
+    outcomeId: string,
+    decision: "accept" | "rework",
+    reason?: string,
+  ): Promise<OutcomeRecord>;
+  listDecisions(): Promise<OutcomeDecision[]>;
+  resolveDecision(
+    decisionId: string,
+    selectedOptions: string[],
+    note?: string,
+  ): Promise<OutcomeDecision>;
+  withdrawDecision(decisionId: string): Promise<OutcomeDecision>;
+
+  // Spec 005/006/010 Routines, Library & Plugin Center endpoints
+  listRoutines(): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }>;
+  toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord>;
+  testRunRoutine(routineId: string): Promise<RoutineRecord>;
+  listLibrary(): Promise<LibraryItem[]>;
+  updateLibraryItem(
+    itemId: string,
+    patch: { pinned?: boolean; trashed?: boolean },
+  ): Promise<LibraryItem>;
+  getPluginCenter(): Promise<PluginCenterSnapshot>;
+  togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot>;
+  importCustomConnector(
+    kind: "mcp" | "openapi" | "url",
+    name: string,
+    spec: string,
+  ): Promise<PluginCenterSnapshot>;
+  updateLazyToolPolicy(
+    toolName: string,
+    patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
+  ): Promise<PluginCenterSnapshot>;
+  updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot>;
 }
 
 export class HttpWorkspaceApi implements WorkspaceApi {
@@ -131,10 +204,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async login(username: string, password: string): Promise<LoginResponse> {
     return this.request<LoginResponse>(
       "/api/auth/login",
-      {
-        method: "POST",
-        body: JSON.stringify({ username, password }),
-      },
+      { method: "POST", body: JSON.stringify({ username, password }) },
       false,
     );
   }
@@ -157,7 +227,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       return {
         id: String(rec.botId ?? rec.id ?? idx),
         title: String(rec.summary ?? rec.title ?? rec.name ?? "Active task"),
-        botName: typeof rec.botName === "string" ? rec.botName : typeof rec.name === "string" ? rec.name : undefined,
+        botName:
+          typeof rec.botName === "string"
+            ? rec.botName
+            : typeof rec.name === "string"
+              ? rec.name
+              : undefined,
         status: String(rec.status ?? "idle"),
         updatedAt: String(rec.updatedAt ?? new Date().toISOString()),
       };
@@ -212,5 +287,230 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       { method: "GET", signal },
     );
     return Array.isArray(raw.events) ? raw.events : [];
+  }
+
+  async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
+    return this.request<ChannelDetailSnapshot>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/history`,
+      { method: "GET" },
+    );
+  }
+
+  async sendChannelMessage(
+    channelId: string,
+    content: string,
+    replyToId?: string | null,
+  ): Promise<ChatMessage> {
+    return this.request<ChatMessage>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          content,
+          replyToMessageId: replyToId ?? undefined,
+          nonce: `msg-${Date.now()}`,
+        }),
+      },
+    );
+  }
+
+  async stopChannelBranch(channelId: string, branchId: string): Promise<void> {
+    await this.request<unknown>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/branches/${encodeURIComponent(branchId)}/stop`,
+      { method: "POST" },
+    );
+  }
+
+  async submitCardAction(
+    channelId: string,
+    messageId: string,
+    action: Record<string, unknown>,
+  ): Promise<ChannelDetailSnapshot> {
+    await this.request<unknown>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-response`,
+      { method: "POST", body: JSON.stringify(action) },
+    );
+    return this.getChannelDetail(channelId);
+  }
+
+  async listOutcomes(): Promise<OutcomeRecord[]> {
+    const raw = await this.request<{ outcomes?: OutcomeRecord[] }>("/api/v0/outcomes", {
+      method: "GET",
+    });
+    return raw.outcomes ?? [];
+  }
+
+  async createOutcomeIntake(intent: string, ownerBotName: string): Promise<OutcomeRecord> {
+    return this.request<OutcomeRecord>("/api/v0/outcomes/intake", {
+      method: "POST",
+      body: JSON.stringify({ intent, ownerBotName }),
+    });
+  }
+
+  async approveOutcomeContract(outcomeId: string): Promise<OutcomeRecord> {
+    return this.request<OutcomeRecord>(
+      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/contract/approve`,
+      { method: "POST" },
+    );
+  }
+
+  async updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord> {
+    return this.request<OutcomeRecord>(
+      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/schedule`,
+      { method: "PATCH", body: JSON.stringify({ dueDate }) },
+    );
+  }
+
+  async toggleOutcomeAutoAccept(outcomeId: string, enabled: boolean): Promise<OutcomeRecord> {
+    return this.request<OutcomeRecord>(
+      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/auto-accept`,
+      { method: "PATCH", body: JSON.stringify({ enabled }) },
+    );
+  }
+
+  async updateHumanAction(
+    outcomeId: string,
+    workItemId: string,
+    action: "start" | "pause" | "complete",
+    receipt?: string,
+  ): Promise<OutcomeRecord> {
+    const path =
+      action === "complete"
+        ? `/api/v0/work-items/${encodeURIComponent(workItemId)}/receipts`
+        : `/api/v0/work-items/${encodeURIComponent(workItemId)}/${action}`;
+    await this.request<unknown>(path, {
+      method: "POST",
+      body: JSON.stringify({ outcomeId, receipt }),
+    });
+    const list = await this.listOutcomes();
+    const found = list.find((o) => o.id === outcomeId);
+    if (!found) {
+      throw new BotSeatApiError({ code: "not_found", message: "Outcome not found", status: 404 });
+    }
+    return found;
+  }
+
+  async preApproveEvidence(outcomeId: string, evidenceId: string): Promise<OutcomeRecord> {
+    return this.request<OutcomeRecord>(
+      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/evidences/${encodeURIComponent(evidenceId)}/pre-approve`,
+      { method: "POST" },
+    );
+  }
+
+  async decideOutcomeAcceptance(
+    outcomeId: string,
+    decision: "accept" | "rework",
+    reason?: string,
+  ): Promise<OutcomeRecord> {
+    return this.request<OutcomeRecord>(
+      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/acceptance`,
+      { method: "POST", body: JSON.stringify({ decision, reason }) },
+    );
+  }
+
+  async listDecisions(): Promise<OutcomeDecision[]> {
+    const raw = await this.request<{ decisions?: OutcomeDecision[] }>("/api/v0/outcome-inbox", {
+      method: "GET",
+    });
+    return raw.decisions ?? [];
+  }
+
+  async resolveDecision(
+    decisionId: string,
+    selectedOptions: string[],
+    note?: string,
+  ): Promise<OutcomeDecision> {
+    return this.request<OutcomeDecision>(
+      `/api/v0/decisions/${encodeURIComponent(decisionId)}/resolve`,
+      { method: "POST", body: JSON.stringify({ selectedOptions, note }) },
+    );
+  }
+
+  async withdrawDecision(decisionId: string): Promise<OutcomeDecision> {
+    return this.request<OutcomeDecision>(
+      `/api/v0/decisions/${encodeURIComponent(decisionId)}/withdraw`,
+      { method: "POST" },
+    );
+  }
+
+  async listRoutines(): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }> {
+    return this.request<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }>(
+      "/api/v0/routines",
+      { method: "GET" },
+    );
+  }
+
+  async toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord> {
+    return this.request<RoutineRecord>(`/api/v0/routines/${encodeURIComponent(routineId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  async testRunRoutine(routineId: string): Promise<RoutineRecord> {
+    return this.request<RoutineRecord>(
+      `/api/v0/routines/${encodeURIComponent(routineId)}/test-run`,
+      { method: "POST" },
+    );
+  }
+
+  async listLibrary(): Promise<LibraryItem[]> {
+    const raw = await this.request<{ items?: LibraryItem[] }>("/api/v0/library", {
+      method: "GET",
+    });
+    return raw.items ?? [];
+  }
+
+  async updateLibraryItem(
+    itemId: string,
+    patch: { pinned?: boolean; trashed?: boolean },
+  ): Promise<LibraryItem> {
+    return this.request<LibraryItem>(`/api/v0/library/${encodeURIComponent(itemId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async getPluginCenter(): Promise<PluginCenterSnapshot> {
+    return this.request<PluginCenterSnapshot>("/api/v0/plugins", { method: "GET" });
+  }
+
+  async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>(
+      `/api/v0/plugins/${encodeURIComponent(pluginId)}/${install ? "install" : "uninstall"}`,
+      { method: "POST" },
+    );
+    return this.getPluginCenter();
+  }
+
+  async importCustomConnector(
+    kind: "mcp" | "openapi" | "url",
+    name: string,
+    spec: string,
+  ): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/import", {
+      method: "POST",
+      body: JSON.stringify({ kind, name, spec }),
+    });
+    return this.getPluginCenter();
+  }
+
+  async updateLazyToolPolicy(
+    toolName: string,
+    patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
+  ): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/lazy-catalog/tools", {
+      method: "PATCH",
+      body: JSON.stringify({ toolName, ...patch }),
+    });
+    return this.getPluginCenter();
+  }
+
+  async updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/lazy-catalog/threshold", {
+      method: "PATCH",
+      body: JSON.stringify({ threshold }),
+    });
+    return this.getPluginCenter();
   }
 }

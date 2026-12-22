@@ -1,0 +1,283 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { MarkdownText, TooltipProvider } from "../components/ui";
+import { ChatView } from "../features/chat/ChatView";
+import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
+import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { LibraryView } from "../features/workspace/LibraryView";
+import { PluginsView } from "../features/workspace/PluginsView";
+import { RoutinesView } from "../features/workspace/RoutinesView";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
+
+const FEATURE_SOURCES = import.meta.glob<string>("../features/**/*.{ts,tsx}", {
+  query: "?raw",
+  import: "default",
+  eager: true,
+});
+
+describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
+  it("handles chat approval card, secret_input zero-plaintext persistence, quote reply and message send", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const bootstrap = await api.getClientBootstrap();
+
+    render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          channelId="chan-atlas"
+          channelTitle="项目管家 Atlas"
+          bots={bootstrap.bots}
+          enterprisePaused={false}
+          isEnterprise
+        />
+      </TooltipProvider>,
+    );
+
+    // Wait for channel messages including external_draft approval card & secret_input card
+    await screen.findByText(/即将通过 飞书项目群 发送外部消息/);
+    expect(screen.getByText(/安全凭据直交（不留明文）/)).toBeInTheDocument();
+
+    // Verify Markdown bold & GFM table rendered cleanly (no raw "**" markers)
+    const boldProgress = screen.getByText("78%", { selector: "strong" });
+    expect(boldProgress.tagName).toBe("STRONG");
+    expect(screen.queryByText(/\*\*78%\*\*/)).not.toBeInTheDocument();
+    expect(screen.getByRole("table")).toBeInTheDocument();
+    expect(screen.getByText("数据迁移")).toBeInTheDocument();
+
+    // 1. Approve external_draft card
+    fireEvent.click(screen.getByRole("button", { name: "仅本次允许" }));
+    await screen.findByText("已本次允许");
+
+    // 2. Submit secret_input and verify plaintext is wiped and redacted receipt is shown
+    const secretField = screen.getByPlaceholderText(/输入敏感令牌或密码/);
+    fireEvent.change(secretField, { target: { value: "super-secret-erp-token-9981" } });
+    fireEvent.click(screen.getByRole("button", { name: "安全提交" }));
+
+    await screen.findByText(/已加密直交执行引擎/);
+    expect(screen.queryByText(/super-secret-erp-token-9981/)).not.toBeInTheDocument();
+
+    // 3. Quote reply and send a new message
+    fireEvent.click(screen.getAllByRole("button", { name: /引用/ })[0]);
+    const composer = screen.getByPlaceholderText(/向 项目管家 Atlas 发送消息/);
+    fireEvent.change(composer, { target: { value: "周三例会前把 UAT 预算追加说明补齐。" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+
+    await screen.findByText("周三例会前把 UAT 预算追加说明补齐。");
+  });
+
+  it("renders multi-Bot group relay, GroupGoal board, question/handoff/location/user_form cards and stops relay", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const bootstrap = await api.getClientBootstrap();
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          channelId="chan-warroom"
+          channelTitle="星河 ERP 联合交付群"
+          bots={bootstrap.bots}
+          enterprisePaused={false}
+          isEnterprise
+        />
+      </TooltipProvider>,
+    );
+
+    await screen.findByText(/多 Bot 接力中 · 当前：财务分析师 Ledger/);
+    expect(screen.getByText(/本周五前完成星河 ERP 升级终验交付包/)).toBeInTheDocument();
+    expect(screen.getByText(/人工登录接管（Computer Handoff）/)).toBeInTheDocument();
+    expect(screen.getByText(/星河中心 T2 · 18F 作战室/)).toBeInTheDocument();
+
+    // Stop active multi-Bot relay branch
+    fireEvent.click(screen.getByRole("button", { name: "立即停止分支" }));
+    await screen.findByText("多 Bot 接力已手动停止");
+
+    // Confirm question card
+    fireEvent.click(screen.getByRole("button", { name: "确认回答" }));
+    await screen.findByText(/你的选择：动用 10% 预备金/);
+
+    // Complete computer handoff
+    fireEvent.click(screen.getByRole("button", { name: "我已完成登录，交回 Bot 继续" }));
+    await screen.findByText("已交回继续");
+
+    // Verify 6th interactive card: user_form in chan-ledger
+    rerender(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          channelId="chan-ledger"
+          channelTitle="财务分析师 Ledger"
+          bots={bootstrap.bots}
+          enterprisePaused={false}
+          isEnterprise
+        />
+      </TooltipProvider>,
+    );
+    await screen.findByText("终验发票开具信息确认");
+    fireEvent.click(screen.getByRole("button", { name: "提交表单" }));
+    await screen.findByText("已提交");
+  });
+
+  it("supports Outcome intake, contract approval, human-action receipt, evidence pre-approval and Decision Inbox", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+
+    render(
+      <TooltipProvider>
+        <OutcomesView api={api} enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+
+    // Wait for seeded outcomes
+    await screen.findByText("Q4-交付验收报告.pdf");
+
+    // 1. Pre-approve L3 evidence and submit human-action receipt
+    fireEvent.click(screen.getByRole("button", { name: "预审采纳" }));
+    await waitFor(() => {
+      expect(screen.getAllByText("已预审采纳")).toHaveLength(2);
+    });
+
+    const receiptInput = screen.getByPlaceholderText(/填写现实动作回执/);
+    fireEvent.change(receiptInput, { target: { value: "预算追加 8,200 元已获财务总监签批" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交回执" }));
+    await screen.findByText(/回执记录：预算追加 8,200 元已获财务总监签批/);
+
+    // 2. Switch to contract_review outcome and approve contract
+    fireEvent.click(screen.getByText("2027 供应商框架协议风险审查"));
+    const approveBtn = await screen.findByRole("button", { name: "批准合同并启动执行" });
+    fireEvent.click(approveBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "批准合同并启动执行" })).not.toBeInTheDocument();
+    });
+
+    // 3. Create new outcome via intake
+    const intentInput = screen.getByPlaceholderText(/输入新交付目标意图/);
+    fireEvent.change(intentInput, { target: { value: "自动整理 Q1 客户续约风险清单" } });
+    fireEvent.click(screen.getByRole("button", { name: "意图接单" }));
+    await waitFor(() => {
+      expect(screen.getAllByText("自动整理 Q1 客户续约风险清单").length).toBeGreaterThanOrEqual(1);
+    });
+
+    // 4. Decision Inbox resolve & withdraw
+    render(
+      <TooltipProvider>
+        <DecisionInboxView api={api} enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+
+    await screen.findByText(/UAT 验收因外部团队加班超支/);
+    const confirmBtns = screen.getAllByRole("button", { name: "提交裁决" });
+    fireEvent.click(confirmBtns[0]);
+
+    // Switch filter to All and verify resolved result renders
+    fireEvent.click(screen.getByRole("radio", { name: /全部/ }));
+    await screen.findByText(/裁决结果：从项目预备金池划拨补足/);
+  });
+
+  it("supports Routines/CalDAV, Library pin/trash/restore, and Plugin Center + LazyToolCatalog + OpenAPI import", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+
+    // 1. Routines + CalDAV
+    const { unmount: unmountRoutines } = render(
+      <TooltipProvider>
+        <RoutinesView api={api} enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+    await screen.findByText("每周五项目进度与预算周报");
+    expect(screen.getByText(/iCalendar \/ CalDAV 日历订阅/)).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "立即试跑" })[0]);
+    await screen.findByText(/手动试跑完成/);
+    unmountRoutines();
+
+    // 2. Library pin + trash + restore
+    const { unmount: unmountLib } = render(
+      <TooltipProvider>
+        <LibraryView api={api} enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+    await screen.findByText("Q4-交付验收报告.pdf");
+    fireEvent.click(screen.getByRole("radio", { name: /回收站/ }));
+    await screen.findByText("W48-旧版草稿备份.pdf");
+    fireEvent.click(screen.getByRole("button", { name: "从回收站恢复" }));
+    fireEvent.click(screen.getByRole("radio", { name: /全部资料/ }));
+    await screen.findByText("W48-旧版草稿备份.pdf");
+    unmountLib();
+
+    // 3. Plugin Center: Pipedream + Composio + OpenAPI import + LazyToolCatalog
+    render(
+      <TooltipProvider>
+        <PluginsView api={api} isEnterprise enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+    await screen.findByText("飞书协作与消息");
+    expect(screen.getByText("GitHub Issues & PR")).toBeInTheDocument();
+    expect(screen.getByText("Hub 托管只读")).toBeInTheDocument();
+
+    // Switch to LazyToolCatalog tab and verify folding threshold & per-tool controls
+    fireEvent.click(screen.getByRole("radio", { name: /LazyToolCatalog/ }));
+    await screen.findByText("feishu.message.send");
+    expect(screen.getByText(/智能 LazyToolCatalog 折叠阈值与写操作审批/)).toBeInTheDocument();
+
+    // Import OpenAPI 3.x connector
+    fireEvent.click(screen.getByRole("button", { name: "导入 MCP / OpenAPI" }));
+    fireEvent.change(screen.getByLabelText("连接器名称"), {
+      target: { value: "ERP 财务审批 OpenAPI" },
+    });
+    fireEvent.change(screen.getByLabelText(/规格定义/), {
+      target: { value: 'openapi: "3.1.0"' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解析并导入" }));
+
+    fireEvent.click(await screen.findByRole("radio", { name: /连接器目录/ }));
+    await screen.findByText("ERP 财务审批 OpenAPI");
+  });
+
+  it("renders Markdown headings, inline styles, code blocks, tables, lists and blocks unsafe javascript links", () => {
+    const sample = [
+      "## 架构摘要",
+      "",
+      "支持 **粗体**、*斜体*、~~删除线~~、`pnpm build`、[安全链接](https://botseat.dev) 与 [恶意链接](javascript:alert(1))。",
+      "",
+      "- [x] 已完成任务",
+      "- [ ] 待办任务",
+      "",
+      "```ts",
+      "const ok = true;",
+      "```",
+    ].join("\n");
+
+    render(<MarkdownText content={sample} />);
+
+    expect(screen.getByRole("heading", { level: 2, name: "架构摘要" })).toBeInTheDocument();
+    expect(screen.getByText("粗体").tagName).toBe("STRONG");
+    expect(screen.getByText("斜体").tagName).toBe("EM");
+    expect(screen.getByText("删除线").tagName).toBe("DEL");
+    expect(screen.getByText("pnpm build").tagName).toBe("CODE");
+
+    const safeLink = screen.getByRole("link", { name: "安全链接" });
+    expect(safeLink).toHaveAttribute("href", "https://botseat.dev");
+    expect(screen.queryByRole("link", { name: "恶意链接" })).not.toBeInTheDocument();
+    expect(screen.getByText(/恶意链接/)).toBeInTheDocument();
+
+    expect(screen.getByText("已完成任务")).toBeInTheDocument();
+    expect(screen.getByText("const ok = true;")).toBeInTheDocument();
+  });
+
+  it("enforces zero cross-feature circular imports across features/{chat,outcomes,workspace}", () => {
+    const entries = Object.entries(FEATURE_SOURCES);
+    expect(entries.length).toBeGreaterThanOrEqual(7);
+    const domains = ["chat", "outcomes", "workspace"] as const;
+
+    for (const [filePath, source] of entries) {
+      const domainMatch = filePath.match(/^\.\.\/features\/(chat|outcomes|workspace)\//);
+      if (!domainMatch) continue;
+      const currentDomain = domainMatch[1];
+      for (const other of domains) {
+        if (other === currentDomain) continue;
+        const forbiddenPattern = new RegExp(`from\\s+["']\\.\\.\\/${other}(\\/|["'])`);
+        expect(
+          forbiddenPattern.test(source),
+          `${filePath} must not import directly from ../${other}`,
+        ).toBe(false);
+      }
+    }
+  });
+});

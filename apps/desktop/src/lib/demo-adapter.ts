@@ -2,24 +2,471 @@ import type { WorkspaceApi } from "./api-client";
 import type {
   ActivityPanelOverview,
   AuthConfigResponse,
+  CalendarFeedConfig,
+  ChannelDetailSnapshot,
+  ChatMessage,
   ClientBootstrapSnapshot,
+  LibraryItem,
   LoginResponse,
+  OutcomeDecision,
+  OutcomeRecord,
+  PluginCenterSnapshot,
+  RoutineRecord,
   SearchResponse,
   SpaceKind,
+  ToolApprovalPolicy,
+  ToolCatalogMode,
   WireProductEvent,
 } from "./types";
 
 /**
- * Thin, strictly isolated Demo Mode adapter (Spec 012 non-functional requirement 3.3).
- * Lives exclusively behind the `WorkspaceApi` contract inside `src/lib/` so business
- * UI components NEVER branch on `if (demo)` and swap cleanly to live `Spec 004-011` servers.
+ * Stateful, strictly isolated Demo Mode adapter (Spec 012 NFR 3.3).
+ * Implements the full `WorkspaceApi` contract in memory so all Task 2.2
+ * workflows (chat cards, multi-bot relay, outcomes/decisions, routines,
+ * library, plugins + LazyToolCatalog) work interactively offline.
  */
 export class DemoWorkspaceApi implements WorkspaceApi {
   private readonly spaceKind: SpaceKind;
   private cursorSeq = 1042;
+  private channels: Record<string, ChannelDetailSnapshot>;
+  private outcomes: OutcomeRecord[];
+  private decisions: OutcomeDecision[];
+  private routines: RoutineRecord[];
+  private calendar: CalendarFeedConfig;
+  private library: LibraryItem[];
+  private pluginCenter: PluginCenterSnapshot;
 
   constructor(spaceKind: SpaceKind = "enterprise") {
     this.spaceKind = spaceKind;
+    const isEnterprise = spaceKind === "enterprise";
+
+    this.channels = {
+      "chan-atlas": {
+        channelId: "chan-atlas",
+        messages: [
+          {
+            id: "msg-100",
+            channelId: "chan-atlas",
+            senderKind: "user",
+            senderName: isEnterprise ? "周明远" : "Jackson",
+            content:
+              "帮我汇总本周「星河 ERP 升级」的进度和预算消耗，生成周报摘要并在飞书发送前让我确认。",
+            createdAt: "2026-12-22T06:29:00Z",
+            readReceipt: true,
+          },
+          {
+            id: "msg-101",
+            channelId: "chan-atlas",
+            senderKind: "bot",
+            senderBotId: "bot-atlas",
+            senderName: "项目管家 Atlas",
+            content: [
+              "### 星河 ERP 升级 · 第 51 周周报摘要",
+              "",
+              "整体进度 **78%**，预算已消耗 **¥369,400 / ¥390,000（94.7%）**。其中 UAT 验收超支 **16.4%**，建议周三例会确认是否追加预算。",
+              "",
+              "| 工作流 | 进度 | 已消耗 / 预算 | 状态 |",
+              "| :--- | :---: | ---: | :--- |",
+              "| 数据迁移 | 92% | ¥186,400 / ¥200,000 | 正常 |",
+              "| 接口联调 | 78% | ¥124,800 / ¥140,000 | 正常 |",
+              "| UAT 验收 | 45% | ¥58,200 / ¥50,000 | **超支 16.4%** |",
+            ].join("\n"),
+            createdAt: "2026-12-22T06:30:12Z",
+            thinkingDurationSec: 2.4,
+            thinkingSummary: "核对 W51 里程碑工时表、拉取财务实付明细并交叉比对企业知识库风险阈值。",
+            toolCalls: [
+              {
+                id: "tc-1",
+                toolName: "sheets.query",
+                summary: "读取项目账单与周报",
+                durationMs: 410,
+                status: "success",
+                paramsPreview: '{ "file": "营收汇总.xlsx", "range": "Q4!A1:F48" }',
+                resultPreview: 'rows: 3 · spent: 369400 / 390000 · over_budget: ["UAT 验收"]',
+              },
+              {
+                id: "tc-2",
+                toolName: "kb.search",
+                summary: "检索企业知识库",
+                durationMs: 580,
+                status: "success",
+                paramsPreview: '{ "query": "星河 ERP UAT 预算阈值" }',
+                resultPreview: "命中 2 条制度文档（超支 > 15% 须立项人确认）",
+              },
+            ],
+            card: {
+              kind: "external_draft",
+              cardId: "draft-feishu-w51",
+              channelLabel: "飞书项目群",
+              toolName: "feishu.message.send",
+              recipients: "星河 ERP 升级项目组 · 23 人（@周明远、@林晓）",
+              preview:
+                "【W51 周报】整体进度 78%，预算消耗 94.7%（¥369,400/¥390,000），UAT 超支 16.4% 待例会确认。",
+              pausedSteps: 1,
+              status: "pending",
+            },
+          },
+          {
+            id: "msg-101b",
+            channelId: "chan-atlas",
+            senderKind: "bot",
+            senderBotId: "bot-atlas",
+            senderName: "项目管家 Atlas",
+            content: "另外为了拉取外部供应商对账单，我需要你补充一个临时凭证或确认登录态：",
+            createdAt: "2026-12-22T06:31:00Z",
+            card: {
+              kind: "secret_input",
+              cardId: "sec-erp-token",
+              title: "安全凭据直交（不留明文）",
+              hint: "密文仅直传给本次授权工具执行，绝不写入对话历史与日志。",
+              fieldLabel: "供应商对账 API Token",
+              status: "pending",
+            },
+          },
+        ],
+      },
+      "chan-warroom": {
+        channelId: "chan-warroom",
+        relay: {
+          active: true,
+          branchId: "branch-w51",
+          currentBotName: "财务分析师 Ledger",
+          queue: ["项目管家 Atlas（已完成）", "财务分析师 Ledger（执行中）", "合同审阅 Lex（排队）"],
+          subagents: [
+            { id: "sub-1", label: "核对 12 月供应商发票流水", status: "running" },
+            { id: "sub-2", label: "拉取 UAT 缺陷关闭曲线", status: "done" },
+          ],
+        },
+        groupGoal: {
+          id: "goal-w51",
+          title: "本周五前完成星河 ERP 升级终验交付包",
+          progressPercent: 72,
+          tasks: [
+            { id: "gt-1", title: "数据迁移压测核对", assigneeBot: "Atlas", status: "done" },
+            { id: "gt-2", title: "预算超支归因与对账表", assigneeBot: "Ledger", status: "in_progress" },
+            { id: "gt-3", title: "终验 SLA 法律条款复核", assigneeBot: "Lex", status: "todo" },
+          ],
+        },
+        messages: [
+          {
+            id: "msg-201",
+            channelId: "chan-warroom",
+            senderKind: "bot",
+            senderBotId: "bot-atlas",
+            senderName: "项目管家 Atlas",
+            branchId: "branch-w51",
+            content: "我已汇总技术侧迁移报告，请 @Ledger 复核预算偏差，并请负责人确认例会地点。",
+            createdAt: "2026-12-22T06:20:00Z",
+            card: {
+              kind: "question",
+              cardId: "q-uat-budget",
+              prompt: "UAT 验收超支 16.4%，是否先按预备金池自动划拨？",
+              options: ["动用 10% 预备金", "周三例会表决后再定", "冻结非关键需求"],
+              status: "pending",
+            },
+          },
+          {
+            id: "msg-202",
+            channelId: "chan-warroom",
+            senderKind: "bot",
+            senderBotId: "bot-ledger",
+            senderName: "财务分析师 Ledger",
+            branchId: "branch-w51",
+            content: "已锁定供应商门户账单页，但需要你人工扫码登录一次企业网银对账后台：",
+            createdAt: "2026-12-22T06:24:00Z",
+            card: {
+              kind: "computer_handoff",
+              cardId: "handoff-bank",
+              title: "人工登录接管（Computer Handoff）",
+              targetUrl: "https://finance.xinghe.internal/reconcile",
+              reason: "触发 UKey / 扫码二次验证，完成后点「我已完成，交回 Bot」继续执行。",
+              status: "waiting_human",
+            },
+          },
+          {
+            id: "msg-203",
+            channelId: "chan-warroom",
+            senderKind: "bot",
+            senderBotId: "bot-nova",
+            senderName: "增长运营 Nova",
+            branchId: "branch-w51",
+            content: "顺便补充周五线下验收复盘会的会议地点卡片与表单确认：",
+            createdAt: "2026-12-22T06:26:00Z",
+            card: {
+              kind: "location_card",
+              cardId: "loc-1",
+              placeName: "星河中心 T2 · 18F 作战室",
+              address: "上海市徐汇区漕河泾开发区宜山路 900 号",
+              latitude: 31.1695,
+              longitude: 121.4042,
+            },
+          },
+        ],
+      },
+      "chan-ledger": {
+        channelId: "chan-ledger",
+        messages: [
+          {
+            id: "msg-301",
+            channelId: "chan-ledger",
+            senderKind: "bot",
+            senderBotId: "bot-ledger",
+            senderName: "财务分析师 Ledger",
+            content: "Q4 回款预测已更新，请确认以下发票抬头与税号预填信息：",
+            createdAt: "2026-12-22T06:10:00Z",
+            card: {
+              kind: "user_form",
+              cardId: "form-invoice",
+              title: "终验发票开具信息确认",
+              fields: [
+                { key: "title", label: "发票抬头", value: "星河智能科技有限公司" },
+                { key: "taxId", label: "纳税人识别号", value: "91310104MA1FR8821X" },
+                { key: "amount", label: "开票金额（元）", value: "369400" },
+              ],
+              status: "pending",
+            },
+          },
+        ],
+      },
+    };
+
+    this.outcomes = [
+      {
+        id: "out-erp-w51",
+        title: "星河 ERP 升级 · Q4 终验交付包",
+        ownerBotName: "项目管家 Atlas",
+        status: "pending_acceptance",
+        dueDate: "2026-12-26",
+        autoAcceptEnabled: false,
+        contractVersion: 3,
+        contractSummary: "输出数据迁移压测报告、接口联调签收单、预算核算表与上线回滚演练记录。",
+        contractDiffAdded: [
+          "新增 L4 级压测原始日志与第三方安全扫描报告",
+          "明确 UAT 超支 15% 以上自动触发预算裁决卡",
+        ],
+        contractDiffRemoved: ["移除旧版手工 Excel 周报截图依据（升级为自动校验附件）"],
+        planningNotes: [
+          "v1：确立 4 项核心交付物与截止日 12-24",
+          "v2：补充财务对账单与法务 SLA 审查工作项",
+          "v3：因 UAT 外部测试延后 2 天，截止日顺延至 12-26",
+        ],
+        workItems: [
+          { id: "wi-1", title: "完成 120 万条历史订单迁移校验", kind: "bot", assignee: "Atlas", status: "done" },
+          { id: "wi-2", title: "生成 Q4 营收与成本差异审计表", kind: "bot", assignee: "Ledger", status: "done" },
+          {
+            id: "wi-3",
+            title: "线下签署纸质 UAT 验收确认函并上传扫描件",
+            kind: "human_action",
+            assignee: isEnterprise ? "周明远（本人）" : "Jackson（本人）",
+            status: "in_progress",
+          },
+        ],
+        evidences: [
+          {
+            id: "ev-1",
+            level: 4,
+            title: "Q4-交付验收报告.pdf",
+            fileSize: "2.4 MB · 12 页",
+            summary: "含压测吞吐曲线、全部 38 项接口联调通过截图与 SHA-256 校验清单",
+            preApproved: true,
+          },
+          {
+            id: "ev-2",
+            level: 3,
+            title: "营收汇总与预算核算.xlsx",
+            fileSize: "186 KB · 48 行",
+            summary: "按工作流拆解预算执行率，高亮标注 UAT 超支明细",
+            preApproved: false,
+          },
+        ],
+      },
+      {
+        id: "out-sla-2027",
+        title: "2027 供应商框架协议风险审查",
+        ownerBotName: "合同审阅 Lex",
+        status: "contract_review",
+        dueDate: "2026-12-30",
+        autoAcceptEnabled: true,
+        contractVersion: 1,
+        contractSummary: "扫描 14 份供应商年度框架协议，定位违约金上限、数据跨境与知识产权隐患。",
+        contractDiffAdded: ["要求所有高风险条款附带红线修改建议文本"],
+        contractDiffRemoved: [],
+        planningNotes: ["v1：合同草案待批准后启动批量扫描"],
+        workItems: [
+          { id: "wi-4", title: "批量解析 PDF 合同并抽取条款矩阵", kind: "bot", assignee: "Lex", status: "todo" },
+        ],
+        evidences: [],
+      },
+    ];
+
+    this.decisions = [
+      {
+        id: "dec-1",
+        outcomeId: "out-erp-w51",
+        outcomeTitle: "星河 ERP 升级 · Q4 终验交付包",
+        botName: "项目管家 Atlas",
+        question: "UAT 验收因外部团队加班超支 ¥8,200（+16.4%），请裁决预算处理方案：",
+        options: ["从项目预备金池划拨补足", "追加 Q4 专项预算（需财务复核）", "缩减次要报表需求以持平预算"],
+        multiSelect: false,
+        status: "pending",
+        createdAt: "2026-12-22T06:28:00Z",
+      },
+      {
+        id: "dec-2",
+        outcomeId: "out-sla-2027",
+        outcomeTitle: "2027 供应商框架协议风险审查",
+        botName: "合同审阅 Lex",
+        question: "审查标准需要覆盖以下哪些合规基线？（可多选）",
+        options: ["数据境内存储红线", "SLA 99.95% 违约赔付", "开源组件许可合规"],
+        multiSelect: true,
+        status: "pending",
+        createdAt: "2026-12-22T05:40:00Z",
+      },
+    ];
+
+    this.routines = [
+      {
+        id: "rt-1",
+        name: "每周五项目进度与预算周报",
+        botName: "项目管家 Atlas",
+        triggerKind: "cron",
+        scheduleExpr: "0 16 * * 5",
+        enabled: true,
+        lastRunAt: "2026-12-18 16:00",
+        lastStatus: "success",
+        history: [
+          { id: "rh-1", ranAt: "2026-12-18 16:00", status: "success", summary: "生成 W50 周报并提交飞书草稿审批" },
+          { id: "rh-2", ranAt: "2026-12-11 16:00", status: "success", summary: "生成 W49 周报，零预算异常" },
+        ],
+      },
+      {
+        id: "rt-2",
+        name: "每 4 小时巡检云电脑与回款异常",
+        botName: "财务分析师 Ledger",
+        triggerKind: "interval",
+        scheduleExpr: "every 4h",
+        enabled: true,
+        lastRunAt: "2026-12-22 12:00",
+        lastStatus: "success",
+        history: [
+          { id: "rh-3", ranAt: "2026-12-22 12:00", status: "success", summary: "发现 1 笔逾期 3 天应收账款已提醒" },
+        ],
+      },
+      {
+        id: "rt-3",
+        name: "新合同上传自动触发法务初筛",
+        botName: "合同审阅 Lex",
+        triggerKind: "event",
+        scheduleExpr: "on library.upload (*.pdf)",
+        enabled: false,
+        lastRunAt: "2026-12-20 09:15",
+        lastStatus: "success",
+        history: [],
+      },
+    ];
+
+    this.calendar = {
+      icalUrl: "https://botseat.local/calendar/feed/demo-token.ics",
+      caldavUrl: "https://botseat.local/caldav/users/me/",
+      enabled: true,
+      lastSyncedAt: "2026-12-22 14:30",
+    };
+
+    this.library = [
+      {
+        id: "lib-1",
+        name: "Q4-交付验收报告.pdf",
+        kind: "pdf",
+        sizeLabel: "2.4 MB",
+        sourceLabel: "Outcome · 星河 ERP 升级",
+        pinned: true,
+        trashed: false,
+        updatedAt: "今天 14:31",
+      },
+      {
+        id: "lib-2",
+        name: "营收汇总与预算核算.xlsx",
+        kind: "spreadsheet",
+        sizeLabel: "186 KB",
+        sourceLabel: "对话 · 项目管家 Atlas",
+        pinned: true,
+        trashed: false,
+        updatedAt: "今天 14:28",
+      },
+      {
+        id: "lib-3",
+        name: "2027-供应商框架协议模板.docx",
+        kind: "doc",
+        sizeLabel: "412 KB",
+        sourceLabel: "对话 · 合同审阅 Lex",
+        pinned: false,
+        trashed: false,
+        updatedAt: "昨天 18:10",
+      },
+      {
+        id: "lib-4",
+        name: "W48-旧版草稿备份.pdf",
+        kind: "pdf",
+        sizeLabel: "920 KB",
+        sourceLabel: "回收站",
+        pinned: false,
+        trashed: true,
+        updatedAt: "3 天前",
+      },
+    ];
+
+    this.pluginCenter = {
+      lazyThreshold: 20,
+      plugins: [
+        {
+          id: "plg-feishu",
+          name: "飞书协作与消息",
+          source: "pipedream",
+          description: "通过 Pipedream Connect 零配置接入飞书群消息、多维表格与日程。",
+          installed: true,
+          connected: true,
+          authKind: "oauth",
+          version: "2.4.0",
+        },
+        {
+          id: "plg-github-composio",
+          name: "GitHub Issues & PR",
+          source: "composio",
+          description: "Composio 托管连接器，支持代码库检索、Issue 追踪与 PR 审阅。",
+          installed: true,
+          connected: true,
+          authKind: "oauth",
+          version: "1.9.2",
+        },
+        {
+          id: "plg-erp-openapi",
+          name: "星河 ERP 内部 API (OpenAPI 3.1)",
+          source: isEnterprise ? "enterprise_private" : "openapi",
+          description: "零代码导入 OpenAPI 3.1 文档，自动生成带私网保护的受控 HTTP 工具。",
+          installed: true,
+          connected: true,
+          authKind: "api_key",
+          enterpriseLocked: isEnterprise,
+          version: "3.1.0",
+        },
+        {
+          id: "plg-wechat-ilink",
+          name: "微信 iLink 桥接",
+          source: "marketplace",
+          description: "支持扫码配对与外发消息草稿审阅卡片。",
+          installed: false,
+          connected: false,
+          authKind: "qr",
+          version: "1.3.0",
+        },
+      ],
+      tools: [
+        { name: "feishu.message.send", source: "Pipedream", access: "write", catalogMode: "pin", approval: "ask" },
+        { name: "sheets.query", source: "Composio", access: "read", catalogMode: "auto", approval: "allow" },
+        { name: "openapi.erp.export", source: "OpenAPI", access: "write", catalogMode: "lazy", approval: "ask" },
+        { name: "mcp.github.list_prs", source: "MCP", access: "read", catalogMode: "auto", approval: "allow" },
+      ],
+    };
   }
 
   async getAuthConfig(): Promise<AuthConfigResponse> {
@@ -39,13 +486,10 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         },
       };
     }
-
     return {
       mode: "disabled",
       serverKind: "personal",
-      space: {
-        spaceKind: "personal",
-      },
+      space: { spaceKind: "personal" },
     };
   }
 
@@ -62,9 +506,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async signOut(): Promise<void> {
-    // No-op for local demo
-  }
+  async signOut(): Promise<void> {}
 
   async getClientBootstrap(): Promise<ClientBootstrapSnapshot> {
     const isEnterprise = this.spaceKind === "enterprise";
@@ -143,16 +585,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           updatedAt: now,
         },
         {
-          id: "chan-ledger",
-          kind: "direct",
-          name: "财务分析师 Ledger",
-          description: "Q4 回款预测",
-          groupMode: "direct",
-          notificationsMuted: false,
-          hiddenFromSidebar: false,
-          updatedAt: now,
-        },
-        {
           id: "chan-warroom",
           kind: "group",
           name: "星河项目作战室",
@@ -162,30 +594,30 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           hiddenFromSidebar: false,
           updatedAt: now,
         },
-      ],
-      latestMessages: [
         {
-          id: "msg-101",
-          sequence: "1042",
-          channelId: "chan-atlas",
-          senderKind: "bot",
-          senderBotId: "bot-atlas",
-          status: "waiting_approval",
-          content:
-            "整体进度 78%，预算已消耗 ¥369,400 / ¥390,000（94.7%）。UAT 验收超支 16.4%，飞书周报草稿等待你的审批。",
-          createdAt: now,
+          id: "chan-ledger",
+          kind: "direct",
+          name: "财务分析师 Ledger",
+          description: "Q4 回款预测",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: now,
         },
-        {
-          id: "msg-102",
-          sequence: "1039",
-          channelId: "chan-ledger",
-          senderKind: "bot",
-          senderBotId: "bot-ledger",
+      ],
+      latestMessages: Object.values(this.channels).map((ch) => {
+        const last = ch.messages[ch.messages.length - 1];
+        return {
+          id: last?.id ?? "m0",
+          sequence: String(this.cursorSeq),
+          channelId: ch.channelId,
+          senderKind: last?.senderKind ?? "bot",
+          senderBotId: last?.senderBotId ?? null,
           status: "completed",
-          content: "Q4 回款预测已更新，预计本月净回款 ¥2,140,000。",
-          createdAt: now,
-        },
-      ],
+          content: last?.content ?? "",
+          createdAt: last?.createdAt ?? now,
+        };
+      }),
       activeRuns: [
         {
           id: "run-w51",
@@ -220,24 +652,24 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async getActivityPanel(): Promise<ActivityPanelOverview> {
-    const now = new Date().toISOString();
+    const pendingDecisions = this.decisions.filter((d) => d.status === "pending").length;
     return {
       runningCount: 2,
-      needsMeCount: 2,
+      needsMeCount: pendingDecisions,
       items: [
         {
           id: "act-1",
           title: "等待批准飞书项目群周报发送",
           botName: "项目管家 Atlas",
           status: "needs_approval",
-          updatedAt: now,
+          updatedAt: new Date().toISOString(),
         },
         {
           id: "act-2",
-          title: "生成 A/B 投放素材与转化对比",
-          botName: "增长运营 Nova",
+          title: "多 Bot 作战室接力核对预算",
+          botName: "财务分析师 Ledger",
           status: "running",
-          updatedAt: now,
+          updatedAt: new Date().toISOString(),
         },
       ],
     };
@@ -266,11 +698,11 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       },
       {
         id: "hit-3",
-        kind: "bot",
-        title: "财务分析师 Ledger",
-        snippet: "Q4 回款预测与预算异常监控机器人。",
-        channelId: "chan-ledger",
-        botId: "bot-ledger",
+        kind: "group",
+        title: "星河项目作战室（多 Bot 接力群）",
+        snippet: "统筹目标进度 72% · Atlas / Ledger / Lex 协同中。",
+        channelId: "chan-warroom",
+        botId: null,
         createdAt: new Date().toISOString(),
       },
     ];
@@ -288,5 +720,290 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async pollEvents(): Promise<WireProductEvent[]> {
     return [];
+  }
+
+  async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
+    const existing = this.channels[channelId];
+    if (existing) {
+      return structuredClone(existing);
+    }
+    return { channelId, messages: [] };
+  }
+
+  async sendChannelMessage(
+    channelId: string,
+    content: string,
+    replyToId?: string | null,
+  ): Promise<ChatMessage> {
+    this.cursorSeq += 1;
+    const snap = this.channels[channelId] ?? { channelId, messages: [] };
+    this.channels[channelId] = snap;
+
+    const replyTarget = replyToId ? snap.messages.find((m) => m.id === replyToId) : undefined;
+    const msg: ChatMessage = {
+      id: `msg-${this.cursorSeq}`,
+      channelId,
+      senderKind: "user",
+      senderName: this.spaceKind === "enterprise" ? "周明远" : "Jackson",
+      content,
+      createdAt: new Date().toISOString(),
+      readReceipt: true,
+      replyTo: replyTarget
+        ? {
+            id: replyTarget.id,
+            senderName: replyTarget.senderName,
+            excerpt: replyTarget.content.slice(0, 60),
+          }
+        : null,
+    };
+    snap.messages.push(msg);
+    return structuredClone(msg);
+  }
+
+  async stopChannelBranch(channelId: string): Promise<void> {
+    const snap = this.channels[channelId];
+    if (snap?.relay) {
+      snap.relay.active = false;
+    }
+  }
+
+  async submitCardAction(
+    channelId: string,
+    messageId: string,
+    action: Record<string, unknown>,
+  ): Promise<ChannelDetailSnapshot> {
+    const snap = this.channels[channelId];
+    if (!snap) {
+      return { channelId, messages: [] };
+    }
+    const msg = snap.messages.find((m) => m.id === messageId);
+    if (msg?.card) {
+      if (msg.card.kind === "external_draft") {
+        const decision = String(action.decision ?? "approved_once");
+        msg.card.status =
+          decision === "approved_always"
+            ? "approved_always"
+            : decision === "rejected"
+              ? "rejected"
+              : "approved_once";
+      } else if (msg.card.kind === "question") {
+        if (action.dismiss) {
+          msg.card.status = "dismissed";
+        } else {
+          msg.card.status = "answered";
+          msg.card.answer = String(action.answer ?? "");
+        }
+      } else if (msg.card.kind === "user_form") {
+        msg.card.status = "submitted";
+      } else if (msg.card.kind === "secret_input") {
+        // Security invariant: never retain plaintext secret in message card history
+        msg.card.status = "submitted";
+        msg.card.redactedReceipt = "已加密直交执行引擎（SHA-256 指纹已脱敏归档，历史无明文）";
+      } else if (msg.card.kind === "computer_handoff") {
+        msg.card.status = "resumed";
+      }
+    }
+    return structuredClone(snap);
+  }
+
+  async listOutcomes(): Promise<OutcomeRecord[]> {
+    return structuredClone(this.outcomes);
+  }
+
+  async createOutcomeIntake(intent: string, ownerBotName: string): Promise<OutcomeRecord> {
+    const created: OutcomeRecord = {
+      id: `out-${Date.now()}`,
+      title: intent.trim(),
+      ownerBotName: ownerBotName || "项目管家 Atlas",
+      status: "contract_review",
+      dueDate: "2027-01-08",
+      autoAcceptEnabled: false,
+      contractVersion: 1,
+      contractSummary: `围绕「${intent.trim()}」拆解关键里程碑、交付依据等级（L3+）与验收清单。`,
+      contractDiffAdded: ["自动生成首版交付目标合同草案"],
+      contractDiffRemoved: [],
+      planningNotes: ["v1：由桌面端意图接单创建"],
+      workItems: [
+        { id: `wi-${Date.now()}`, title: "生成详细执行计划与风险核查表", kind: "bot", assignee: ownerBotName || "Atlas", status: "in_progress" },
+      ],
+      evidences: [],
+    };
+    this.outcomes = [created, ...this.outcomes];
+    return structuredClone(created);
+  }
+
+  async approveOutcomeContract(outcomeId: string): Promise<OutcomeRecord> {
+    const target = this.outcomes.find((o) => o.id === outcomeId)!;
+    target.status = "executing";
+    return structuredClone(target);
+  }
+
+  async updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord> {
+    const target = this.outcomes.find((o) => o.id === outcomeId)!;
+    target.dueDate = dueDate;
+    return structuredClone(target);
+  }
+
+  async toggleOutcomeAutoAccept(outcomeId: string, enabled: boolean): Promise<OutcomeRecord> {
+    const target = this.outcomes.find((o) => o.id === outcomeId)!;
+    target.autoAcceptEnabled = enabled;
+    return structuredClone(target);
+  }
+
+  async updateHumanAction(
+    outcomeId: string,
+    workItemId: string,
+    action: "start" | "pause" | "complete",
+    receipt?: string,
+  ): Promise<OutcomeRecord> {
+    const target = this.outcomes.find((o) => o.id === outcomeId)!;
+    const wi = target.workItems.find((w) => w.id === workItemId);
+    if (wi) {
+      wi.status = action === "start" ? "in_progress" : action === "pause" ? "paused" : "done";
+      if (receipt) wi.receipt = receipt;
+    }
+    return structuredClone(target);
+  }
+
+  async preApproveEvidence(outcomeId: string, evidenceId: string): Promise<OutcomeRecord> {
+    const target = this.outcomes.find((o) => o.id === outcomeId)!;
+    const ev = target.evidences.find((e) => e.id === evidenceId);
+    if (ev) ev.preApproved = !ev.preApproved;
+    return structuredClone(target);
+  }
+
+  async decideOutcomeAcceptance(
+    outcomeId: string,
+    decision: "accept" | "rework",
+    reason?: string,
+  ): Promise<OutcomeRecord> {
+    const target = this.outcomes.find((o) => o.id === outcomeId)!;
+    target.status = decision === "accept" ? "accepted" : "rework";
+    if (reason) {
+      target.planningNotes.push(`验收反馈：${reason}`);
+    }
+    return structuredClone(target);
+  }
+
+  async listDecisions(): Promise<OutcomeDecision[]> {
+    return structuredClone(this.decisions);
+  }
+
+  async resolveDecision(
+    decisionId: string,
+    selectedOptions: string[],
+    note?: string,
+  ): Promise<OutcomeDecision> {
+    const target = this.decisions.find((d) => d.id === decisionId)!;
+    target.status = "resolved";
+    target.selectedOptions = selectedOptions;
+    target.note = note;
+    return structuredClone(target);
+  }
+
+  async withdrawDecision(decisionId: string): Promise<OutcomeDecision> {
+    const target = this.decisions.find((d) => d.id === decisionId)!;
+    target.status = "withdrawn";
+    return structuredClone(target);
+  }
+
+  async listRoutines(): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }> {
+    return {
+      routines: structuredClone(this.routines),
+      calendar: structuredClone(this.calendar),
+    };
+  }
+
+  async toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord> {
+    const rt = this.routines.find((r) => r.id === routineId)!;
+    rt.enabled = enabled;
+    return structuredClone(rt);
+  }
+
+  async testRunRoutine(routineId: string): Promise<RoutineRecord> {
+    const rt = this.routines.find((r) => r.id === routineId)!;
+    const nowLabel = "刚刚（试跑）";
+    rt.lastRunAt = nowLabel;
+    rt.lastStatus = "success";
+    rt.history.unshift({
+      id: `rh-${Date.now()}`,
+      ranAt: nowLabel,
+      status: "success",
+      summary: "手动试跑完成，执行链路正常",
+    });
+    return structuredClone(rt);
+  }
+
+  async listLibrary(): Promise<LibraryItem[]> {
+    return structuredClone(this.library);
+  }
+
+  async updateLibraryItem(
+    itemId: string,
+    patch: { pinned?: boolean; trashed?: boolean },
+  ): Promise<LibraryItem> {
+    const item = this.library.find((i) => i.id === itemId)!;
+    if (typeof patch.pinned === "boolean") item.pinned = patch.pinned;
+    if (typeof patch.trashed === "boolean") item.trashed = patch.trashed;
+    return structuredClone(item);
+  }
+
+  async getPluginCenter(): Promise<PluginCenterSnapshot> {
+    return structuredClone(this.pluginCenter);
+  }
+
+  async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {
+    const plg = this.pluginCenter.plugins.find((p) => p.id === pluginId);
+    if (plg && !plg.enterpriseLocked) {
+      plg.installed = install;
+      plg.connected = install;
+    }
+    return structuredClone(this.pluginCenter);
+  }
+
+  async importCustomConnector(
+    kind: "mcp" | "openapi" | "url",
+    name: string,
+    _spec: string,
+  ): Promise<PluginCenterSnapshot> {
+    const cleanName = name.trim() || (kind === "openapi" ? "Custom OpenAPI" : "Custom MCP");
+    this.pluginCenter.plugins.unshift({
+      id: `plg-${Date.now()}`,
+      name: cleanName,
+      source: kind === "openapi" ? "openapi" : "mcp",
+      description:
+        kind === "openapi"
+          ? "已通过 OpenAPI 3.x 零代码解析导入受控 HTTP 工具。"
+          : "已通过自定义 MCP JSON 导入并接入延迟工具目录。",
+      installed: true,
+      connected: true,
+      authKind: "api_key",
+      version: "1.0.0",
+    });
+    this.pluginCenter.tools.unshift({
+      name: `${kind}.${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}.call`,
+      source: kind === "openapi" ? "OpenAPI" : "MCP",
+      access: "write",
+      catalogMode: "auto",
+      approval: "ask",
+    });
+    return structuredClone(this.pluginCenter);
+  }
+
+  async updateLazyToolPolicy(
+    toolName: string,
+    patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
+  ): Promise<PluginCenterSnapshot> {
+    const tool = this.pluginCenter.tools.find((t) => t.name === toolName);
+    if (tool) {
+      if (patch.catalogMode) tool.catalogMode = patch.catalogMode;
+      if (patch.approval) tool.approval = patch.approval;
+    }
+    return structuredClone(this.pluginCenter);
+  }
+
+  async updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot> {
+    this.pluginCenter.lazyThreshold = Math.max(5, Math.min(100, Math.round(threshold)));
+    return structuredClone(this.pluginCenter);
   }
 }

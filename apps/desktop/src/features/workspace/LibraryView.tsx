@@ -1,0 +1,160 @@
+import { useEffect, useState } from "react";
+import { FileSpreadsheet, FileText, FolderOpen, Pin, RotateCcw, Trash2 } from "lucide-react";
+import { Badge, Button, Card, SearchInput, SegmentedControl, Spinner } from "../../components/ui";
+import type { WorkspaceApi } from "../../lib/api-client";
+import type { LibraryItem } from "../../lib/types";
+
+export interface LibraryViewProps {
+  api: WorkspaceApi | null;
+  enterprisePaused: boolean;
+}
+
+export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
+  const [items, setItems] = useState<LibraryItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState<"active" | "pinned" | "trash">("active");
+  const [query, setQuery] = useState("");
+
+  useEffect(() => {
+    if (!api) return;
+    let cancelled = false;
+    setLoading(true);
+    void api
+      .listLibrary()
+      .then((list) => {
+        if (!cancelled) setItems(list);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const updateItem = async (id: string, patch: { pinned?: boolean; trashed?: boolean }) => {
+    if (!api) return;
+    const updated = await api.updateLibraryItem(id, patch);
+    setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+  };
+
+  const filtered = items.filter((item) => {
+    if (tab === "trash" ? !item.trashed : item.trashed) return false;
+    if (tab === "pinned" && !item.pinned) return false;
+    if (!query.trim()) return true;
+    const q = query.trim().toLowerCase();
+    return item.name.toLowerCase().includes(q) || item.sourceLabel.toLowerCase().includes(q);
+  });
+
+  if (loading && items.length === 0) {
+    return (
+      <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
+        <Spinner size={16} />
+        <span>加载资料空间...</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 min-h-0 overflow-y-auto p-5">
+      <div className="max-w-[920px] mx-auto space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <FolderOpen className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
+            <h2 className="text-h1 text-[var(--text-primary)]">资料空间（Library）</h2>
+          </div>
+          <SegmentedControl<"active" | "pinned" | "trash">
+            ariaLabel="Library filter"
+            size="xs"
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: "active", label: `全部资料 (${items.filter((i) => !i.trashed).length})` },
+              { value: "pinned", label: `已置顶 (${items.filter((i) => !i.trashed && i.pinned).length})` },
+              { value: "trash", label: `回收站 (${items.filter((i) => i.trashed).length})` },
+            ]}
+          />
+        </div>
+
+        <SearchInput
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="按文件名或来源频道/目标检索资料..."
+          shortcutHint=""
+        />
+
+        {filtered.length === 0 ? (
+          <Card className="p-8 text-center text-body-sm text-[var(--text-secondary)]">
+            当前分类下暂无资料。
+          </Card>
+        ) : (
+          <div className="space-y-2">
+            {filtered.map((item) => (
+              <Card key={item.id} className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="bs-card-icon" data-tone={item.kind === "spreadsheet" ? "success" : "info"}>
+                    {item.kind === "spreadsheet" ? (
+                      <FileSpreadsheet strokeWidth={1.75} />
+                    ) : (
+                      <FileText strokeWidth={1.75} />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
+                        {item.name}
+                      </span>
+                      {item.pinned && !item.trashed && (
+                        <Badge tone="accent" size="sm">
+                          置顶
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="text-micro text-[var(--text-tertiary)] tabular-nums">
+                      {item.sourceLabel} · {item.sizeLabel} · {item.updatedAt}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {!item.trashed ? (
+                    <>
+                      <Button
+                        variant={item.pinned ? "secondary" : "ghost"}
+                        size="xs"
+                        disabled={enterprisePaused}
+                        leftIcon={<Pin strokeWidth={1.75} />}
+                        onClick={() => void updateItem(item.id, { pinned: !item.pinned })}
+                      >
+                        {item.pinned ? "取消置顶" : "置顶"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={enterprisePaused}
+                        leftIcon={<Trash2 strokeWidth={1.75} />}
+                        onClick={() => void updateItem(item.id, { trashed: true })}
+                      >
+                        移入回收站
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      disabled={enterprisePaused}
+                      leftIcon={<RotateCcw strokeWidth={1.75} />}
+                      onClick={() => void updateItem(item.id, { trashed: false })}
+                    >
+                      从回收站恢复
+                    </Button>
+                  )}
+                </div>
+              </Card>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

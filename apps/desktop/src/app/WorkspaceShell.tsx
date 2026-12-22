@@ -2,7 +2,6 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   Activity,
   AlertTriangle,
-  ArrowUp,
   Blocks,
   CalendarClock,
   Droplets,
@@ -44,6 +43,12 @@ import {
   Tooltip,
 } from "../components/ui";
 import { translate, type AppMessageKey } from "../i18n";
+import { ChatView } from "../features/chat/ChatView";
+import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
+import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { LibraryView } from "../features/workspace/LibraryView";
+import { PluginsView } from "../features/workspace/PluginsView";
+import { RoutinesView } from "../features/workspace/RoutinesView";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
 import { useWorkspace, type WorkspaceNavSection } from "../stores/workspace";
@@ -83,7 +88,7 @@ export function WorkspaceShell({
   onToggleGlassDisabled,
   onOpenShowcase,
 }: WorkspaceShellProps) {
-  const { session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb } = useAuth();
+  const { api, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb } = useAuth();
   const {
     snapshot,
     activity,
@@ -109,7 +114,6 @@ export function WorkspaceShell({
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [composerDraft, setComposerDraft] = useState("");
 
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -122,8 +126,6 @@ export function WorkspaceShell({
     snapshot?.bots.find((b) => b.id === selectedBotId) ?? snapshot?.bots[0] ?? null;
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
-  const latestChannelMessage =
-    snapshot?.latestMessages.find((m) => m.channelId === selectedChannel?.id) ?? null;
 
   // Global Cmd/Ctrl+K search shortcut
   useEffect(() => {
@@ -602,76 +604,24 @@ export function WorkspaceShell({
             </div>
           </div>
         ) : activeSection === "chat" ? (
-          <>
-            <div className="flex-1 overflow-y-auto px-6 py-5">
-              <div className="max-w-[760px] mx-auto space-y-4">
-                {selectedBot ? (
-                  <Card className="p-5 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-h2 text-[var(--text-primary)]">{selectedBot.name}</div>
-                      <Badge tone={selectedBot.status === "running" ? "success" : "neutral"} dot>
-                        {selectedBot.status}
-                      </Badge>
-                    </div>
-                    <p className="text-body text-[var(--text-primary)]">
-                      {latestChannelMessage?.content || selectedBot.description || t("emptyBotsDesc")}
-                    </p>
-                    <div className="text-micro text-[var(--text-tertiary)] tabular-nums">
-                      {selectedChannel?.name || selectedBot.id} · {t("cursorLabel")} #{cursor}
-                    </div>
-                  </Card>
-                ) : (
-                  <Card className="p-6 text-center space-y-2">
-                    <h2 className="text-h2 text-[var(--text-primary)]">{t("emptyBots")}</h2>
-                    <p className="text-body-sm text-[var(--text-secondary)]">{t("emptyBotsDesc")}</p>
-                  </Card>
-                )}
-              </div>
-            </div>
-
-            {/* Bottom Floating CSS Frosted Glass Composer */}
-            <div className="px-5 pb-4 pt-2">
-              <div className="max-w-[760px] mx-auto space-y-1.5">
-                <div className="bs-glass-floating rounded-[var(--radius-composer)] px-3.5 py-2 flex items-center gap-2">
-                  <input
-                    value={composerDraft}
-                    onChange={(e) => setComposerDraft(e.target.value)}
-                    disabled={enterprisePaused}
-                    placeholder={
-                      enterprisePaused
-                        ? t("composerEnterprisePausedPlaceholder")
-                        : t("composerPlaceholder")
-                    }
-                    className="flex-1 min-w-0 bg-transparent text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
-                  />
-                  <IconButton
-                    label={t("sendBtn")}
-                    variant="primary"
-                    size="md"
-                    pill
-                    disabled={enterprisePaused || !composerDraft.trim()}
-                    onClick={() => setComposerDraft("")}
-                  >
-                    <ArrowUp strokeWidth={2} />
-                  </IconButton>
-                </div>
-                <div className="text-center text-micro text-[var(--text-tertiary)]">
-                  {t("composerPhaseHint")}
-                </div>
-              </div>
-            </div>
-          </>
+          <ChatView
+            api={api}
+            channelId={selectedChannel?.id ?? null}
+            channelTitle={selectedChannel?.name || selectedBot?.name || t("navChat")}
+            bots={snapshot?.bots ?? []}
+            enterprisePaused={enterprisePaused}
+            isEnterprise={isEnterprise}
+          />
+        ) : activeSection === "outcomes" ? (
+          <OutcomesView api={api} enterprisePaused={enterprisePaused} />
+        ) : activeSection === "inbox" ? (
+          <DecisionInboxView api={api} enterprisePaused={enterprisePaused} />
+        ) : activeSection === "routines" ? (
+          <RoutinesView api={api} enterprisePaused={enterprisePaused} />
+        ) : activeSection === "library" ? (
+          <LibraryView api={api} enterprisePaused={enterprisePaused} />
         ) : (
-          <div className="flex-1 flex items-center justify-center p-6">
-            <Card className="max-w-[460px] p-6 text-center space-y-2">
-              <h2 className="text-h2 text-[var(--text-primary)]">
-                {navItems.find((n) => n.id === activeSection)?.label}
-              </h2>
-              <p className="text-body-sm text-[var(--text-secondary)]">
-                {t("sectionReadyInNextTask")}
-              </p>
-            </Card>
-          </div>
+          <PluginsView api={api} isEnterprise={isEnterprise} enterprisePaused={enterprisePaused} />
         )}
       </section>
 
