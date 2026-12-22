@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -76,6 +76,16 @@ export function SignInFlow(props: SignInFlowProps) {
   const confirmationRef = useRef<HTMLInputElement>(null);
   const [view, setView] = useState<EntryView>("choose");
   const [direction, setDirection] = useState<"forward" | "back">("forward");
+
+  useEffect(() => {
+    if (probedServerUrl) {
+      setServerUrl(probedServerUrl);
+    }
+  }, [probedServerUrl]);
+
+  useEffect(() => {
+    setWantEnterprise(initialEnterprise);
+  }, [initialEnterprise]);
 
   const t = (key: AppMessageKey) => translate(locale, key);
   const canDeployLocally = desktopHost && !isHostedWeb;

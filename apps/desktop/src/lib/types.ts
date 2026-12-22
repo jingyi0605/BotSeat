@@ -161,6 +161,8 @@ export interface SavedConnectionProfile {
   enterpriseId?: string | null;
   enterpriseName?: string | null;
   mode: ConnectionMode;
+  authMode?: AuthMode;
+  user?: UserSummary | null;
 }
 
 export interface ApiErrorPayload {

@@ -18,6 +18,13 @@ import {
   resolveApiBaseUrl,
   type HostBridge,
 } from "../lib/host-bridge";
+import type {
+  AuthConfigResponse,
+  ConnectionMode,
+  SavedConnectionProfile,
+  SpaceKind,
+  UserSummary,
+} from "../lib/types";
 
 /**
  * Demo Mode is opt-in and strictly separated from the production bundle:
@@ -33,15 +40,36 @@ export function isDemoModeAvailable(): boolean {
   }
   return false;
 }
-import type {
-  AuthConfigResponse,
-  ConnectionMode,
-  SavedConnectionProfile,
-  SpaceKind,
-  UserSummary,
-} from "../lib/types";
 
-export type AuthPhase = "checking" | "welcome" | "credentials" | "setup" | "authenticated";
+const AUTO_RECONNECT_INTERVAL_MS = 3_000;
+
+function isAuthRejectionError(err: unknown): boolean {
+  if (!(err instanceof BotSeatApiError)) {
+    return false;
+  }
+  return (
+    err.status === 401 ||
+    err.code === "unauthorized" ||
+    err.code === "invalid_credentials" ||
+    err.code === "enterprise_session_revoked" ||
+    err.code === "enterprise_member_blocked"
+  );
+}
+
+function isTransientConnectionError(err: unknown): boolean {
+  if (err instanceof BotSeatApiError) {
+    return err.status === 0 || err.status >= 500 || err.code === "network_unreachable";
+  }
+  return true;
+}
+
+export type AuthPhase =
+  | "checking"
+  | "welcome"
+  | "credentials"
+  | "setup"
+  | "enterprise_paused_offline"
+  | "authenticated";
 
 export interface ActiveSession {
   mode: ConnectionMode;
@@ -70,9 +98,11 @@ export interface AuthContextValue {
   isHostedWeb: boolean;
   demoModeAvailable: boolean;
   probeServer: (serverUrl: string, connectToEnterprise: boolean) => Promise<void>;
+  retryRestore: () => Promise<void>;
   signIn: (username: string, password: string) => Promise<void>;
   enterDemoMode: (spaceKind: SpaceKind) => Promise<void>;
   signOut: () => Promise<void>;
+  switchServer: () => void;
   resetToWelcome: () => void;
   setEnterprisePaused: (paused: boolean) => void;
   handleUnauthorized: () => void;
@@ -100,8 +130,13 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
   const tokenRef = useRef<string | null>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
+  const probedConfigRef = useRef<AuthConfigResponse | null>(null);
+  const authGenRef = useRef(0);
+  const restoreInFlightRef = useRef<Promise<void> | null>(null);
+
   sessionRef.current = session;
   tokenRef.current = session?.token ?? null;
+  probedConfigRef.current = probedConfig;
 
   const demoModeAvailable = isDemoModeAvailable();
 
@@ -119,41 +154,88 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     [createHttpApi],
   );
 
-  const clearSessionInMemory = useCallback(async (clearStoredToken: boolean) => {
-    const active = sessionRef.current;
-    tokenRef.current = null;
-    setEnterprisePaused(false);
-    setSession(null);
-    setDemoApis({});
-    if (clearStoredToken && active && active.mode === "live") {
-      // Clear BOTH the user-partitioned scope and the server-level `"session"` scope
-      // so desktop Keyring never resurrects an expired/signed-out credential on next probe.
+  const readStoredSessionToken = useCallback(
+    async (params: {
+      spaceKind: SpaceKind;
+      serverUrl: string;
+      enterpriseId?: string | null;
+      userId?: string | null;
+    }): Promise<{ token: string | null; scope: string }> => {
       const sessionScope = buildAuthScope({
-        spaceKind: active.spaceKind,
-        serverUrl: active.serverUrl,
-        enterpriseId: active.enterpriseId,
+        spaceKind: params.spaceKind,
+        serverUrl: params.serverUrl,
+        enterpriseId: params.enterpriseId,
         userId: "session",
       });
-      const scopesToClear = new Set([active.authScope, sessionScope]);
-      for (const scope of scopesToClear) {
+      const sessionToken = await bridge.readAuthToken(sessionScope).catch(() => null);
+      if (sessionToken) {
+        return { token: sessionToken, scope: sessionScope };
+      }
+      if (params.userId && params.userId !== "session") {
+        const userScope = buildAuthScope({
+          spaceKind: params.spaceKind,
+          serverUrl: params.serverUrl,
+          enterpriseId: params.enterpriseId,
+          userId: params.userId,
+        });
+        const userToken = await bridge.readAuthToken(userScope).catch(() => null);
+        if (userToken) {
+          return { token: userToken, scope: userScope };
+        }
+      }
+      return { token: null, scope: sessionScope };
+    },
+    [bridge],
+  );
+
+  const clearStoredScopes = useCallback(
+    async (scopes: Iterable<string>) => {
+      const unique = new Set(scopes);
+      for (const scope of unique) {
         try {
           await bridge.clearAuthToken(scope);
         } catch {
           // Ignore keyring cleanup errors during forced sign-out
         }
       }
-    }
-    if (bridge.isHostedWeb) {
-      setPhase("credentials");
-    } else {
-      setPhase("welcome");
-    }
-  }, [bridge]);
+    },
+    [bridge],
+  );
+
+  const clearSessionInMemory = useCallback(
+    async (clearStoredToken: boolean, options?: { preferCredentials?: boolean }) => {
+      authGenRef.current += 1;
+      const active = sessionRef.current;
+      tokenRef.current = null;
+      setEnterprisePaused(false);
+      setSession(null);
+      setDemoApis({});
+      if (clearStoredToken && active && active.mode === "live") {
+        // Clear BOTH the user-partitioned scope and the server-level `"session"` scope
+        // so desktop Keyring never resurrects an expired/signed-out credential on next probe.
+        const sessionScope = buildAuthScope({
+          spaceKind: active.spaceKind,
+          serverUrl: active.serverUrl,
+          enterpriseId: active.enterpriseId,
+          userId: "session",
+        });
+        await clearStoredScopes([active.authScope, sessionScope]);
+      }
+      if (bridge.isHostedWeb) {
+        setPhase("credentials");
+      } else if (options?.preferCredentials && (probedConfigRef.current || active)) {
+        setPhase("credentials");
+      } else {
+        setPhase("welcome");
+      }
+    },
+    [bridge, clearStoredScopes],
+  );
 
   const handleUnauthorized = useCallback(() => {
     setErrorCode("unauthorized");
     setErrorMessage(null);
-    void clearSessionInMemory(true);
+    void clearSessionInMemory(true, { preferCredentials: true });
   }, [clearSessionInMemory]);
 
   const api = useMemo<WorkspaceApi | null>(() => {
@@ -207,6 +289,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           enterpriseId: params.config.space.enterpriseId ?? null,
           enterpriseName: params.config.space.enterpriseName ?? null,
           mode: params.mode,
+          authMode: params.config.mode,
+          user: params.user,
         };
         bridge.writeLastProfile(profile);
 
@@ -232,22 +316,31 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     [bridge],
   );
 
+  const resolveServerUrl = useCallback(
+    (rawUrl: string): string =>
+      bridge.isHostedWeb ? resolveApiBaseUrl(rawUrl) : normalizeServerOrigin(rawUrl),
+    [bridge.isHostedWeb],
+  );
+
   const probeServer = useCallback(
     async (rawServerUrl: string, wantEnterprise: boolean) => {
-      const resolvedUrl = resolveApiBaseUrl(rawServerUrl);
+      const resolvedUrl = resolveServerUrl(rawServerUrl);
       if (!resolvedUrl || (!resolvedUrl.startsWith("http://") && !resolvedUrl.startsWith("https://"))) {
         setErrorCode("invalid_url");
         setErrorMessage("Please enter a valid http:// or https:// URL");
         return;
       }
 
+      const gen = authGenRef.current;
       setBusy(true);
       setErrorCode(null);
       setErrorMessage(null);
 
       try {
-        const probeApi = makeLiveApi(resolvedUrl, handleUnauthorized);
+        // Pass a no-op onUnauthorized during probe so 401 token checks are handled locally.
+        const probeApi = makeLiveApi(resolvedUrl, () => {});
         const config = await probeApi.getAuthConfig();
+        if (gen !== authGenRef.current) return;
 
         // Enforce explicit personal/enterprise separation on desktop welcome flow
         if (!bridge.isHostedWeb) {
@@ -283,17 +376,18 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         }
 
         // Check existing saved credential for this space scope
-        const authScope = buildAuthScope({
+        const { token: storedToken, scope: tokenScope } = await readStoredSessionToken({
           spaceKind: config.space.spaceKind,
           serverUrl: resolvedUrl,
           enterpriseId: config.space.enterpriseId,
-          userId: "session",
         });
-        const storedToken = await bridge.readAuthToken(authScope).catch(() => null);
+        if (gen !== authGenRef.current) return;
+
         if (storedToken) {
           tokenRef.current = storedToken;
           try {
             const snap = await probeApi.getClientBootstrap();
+            if (gen !== authGenRef.current) return;
             await activateAuthenticatedSession({
               mode: "live",
               serverUrl: resolvedUrl,
@@ -306,14 +400,35 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
               persistToken: false,
             });
             return;
-          } catch {
+          } catch (err) {
+            if (gen !== authGenRef.current) return;
             tokenRef.current = null;
-            await bridge.clearAuthToken(authScope).catch(() => {});
+            if (isAuthRejectionError(err)) {
+              await clearStoredScopes([tokenScope]);
+            } else {
+              // Preserve the saved credential during transient 5xx/network errors.
+              if (config.space.spaceKind === "enterprise") {
+                setErrorCode(err instanceof BotSeatApiError ? err.code : "network_unreachable");
+                setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
+                setPhase("enterprise_paused_offline");
+                return;
+              }
+              await activateAuthenticatedSession({
+                mode: "live",
+                serverUrl: resolvedUrl,
+                config,
+                token: storedToken,
+                user: null,
+                persistToken: false,
+              });
+              return;
+            }
           }
         }
 
         setPhase("credentials");
       } catch (err) {
+        if (gen !== authGenRef.current) return;
         if (err instanceof BotSeatApiError) {
           setErrorCode(err.code);
           setErrorMessage(err.message);
@@ -322,11 +437,260 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
         }
       } finally {
-        setBusy(false);
+        if (gen === authGenRef.current) {
+          setBusy(false);
+        }
       }
     },
-    [activateAuthenticatedSession, bridge, handleUnauthorized, makeLiveApi],
+    [
+      activateAuthenticatedSession,
+      bridge,
+      clearStoredScopes,
+      makeLiveApi,
+      readStoredSessionToken,
+      resolveServerUrl,
+    ],
   );
+
+  /**
+   * Restores the last logged-in desktop space automatically on launch (or reconnect).
+   * - Online + valid credential (or disabled auth): enters `authenticated` directly.
+   * - Personal space offline/5xx with saved credential: preserves offline tolerance, enters
+   *   `authenticated` so WorkspaceProvider retries bootstrap and opens the main page on recovery.
+   * - Enterprise space offline/5xx with saved credential: fails closed into
+   *   `enterprise_paused_offline` (never falls back to personal) and auto-retries until Hub recovers.
+   * - Explicit 401/revocation: clears the stale token and opens `credentials` for that server.
+   * - Signed out (no saved token & auth required): lands cleanly on `welcome`.
+   */
+  const restoreSavedProfile = useCallback(
+    async (saved: SavedConnectionProfile, options?: { silentIfSignedOut?: boolean }) => {
+      if (restoreInFlightRef.current) {
+        return restoreInFlightRef.current;
+      }
+
+      const task = (async () => {
+        const gen = authGenRef.current;
+        const resolvedUrl = resolveServerUrl(saved.serverUrl);
+        if (!resolvedUrl || (!resolvedUrl.startsWith("http://") && !resolvedUrl.startsWith("https://"))) {
+          if (gen === authGenRef.current) {
+            setPhase("welcome");
+          }
+          return;
+        }
+
+        const expectedSpace: SpaceKind =
+          saved.spaceKind === "enterprise" || saved.connectToEnterprise ? "enterprise" : "personal";
+        setProbedServerUrl(resolvedUrl);
+        setConnectToEnterprise(expectedSpace === "enterprise");
+
+        const initialStored = await readStoredSessionToken({
+          spaceKind: expectedSpace,
+          serverUrl: resolvedUrl,
+          enterpriseId: saved.enterpriseId,
+          userId: saved.user?.id,
+        });
+        if (gen !== authGenRef.current) return;
+
+        setBusy(true);
+        try {
+          const probeApi = makeLiveApi(resolvedUrl, () => {});
+          const config = await probeApi.getAuthConfig();
+          if (gen !== authGenRef.current) return;
+
+          if (expectedSpace === "enterprise" && config.space.spaceKind !== "enterprise") {
+            setErrorCode("space_mismatch_enterprise");
+            setErrorMessage(null);
+            setPhase("welcome");
+            return;
+          }
+          if (expectedSpace === "personal" && config.space.spaceKind === "enterprise") {
+            setErrorCode("space_mismatch_personal");
+            setErrorMessage(null);
+            setPhase("welcome");
+            return;
+          }
+
+          setProbedConfig(config);
+          setProbedServerUrl(resolvedUrl);
+          setConnectToEnterprise(config.space.spaceKind === "enterprise");
+
+          if (config.mode === "disabled" && config.space.spaceKind === "personal") {
+            await activateAuthenticatedSession({
+              mode: "live",
+              serverUrl: resolvedUrl,
+              config,
+              token: null,
+              user: null,
+              persistToken: false,
+            });
+            return;
+          }
+
+          if (config.space.spaceKind === "personal" && config.ownerSetup) {
+            setErrorCode(null);
+            setErrorMessage(null);
+            setPhase("setup");
+            return;
+          }
+
+          // Re-check token with the authoritative enterpriseId returned by `/api/auth/config`
+          const stored = initialStored.token
+            ? initialStored
+            : await readStoredSessionToken({
+                spaceKind: config.space.spaceKind,
+                serverUrl: resolvedUrl,
+                enterpriseId: config.space.enterpriseId,
+                userId: saved.user?.id,
+              });
+          if (gen !== authGenRef.current) return;
+
+          if (!stored.token) {
+            setErrorCode(null);
+            setErrorMessage(null);
+            setPhase(options?.silentIfSignedOut ? "welcome" : "credentials");
+            return;
+          }
+
+          tokenRef.current = stored.token;
+          try {
+            const snap = await probeApi.getClientBootstrap();
+            if (gen !== authGenRef.current) return;
+            await activateAuthenticatedSession({
+              mode: "live",
+              serverUrl: resolvedUrl,
+              config,
+              token: stored.token,
+              user: {
+                id: snap.workspace.userId,
+                username: snap.workspace.username,
+              },
+              persistToken: false,
+            });
+            return;
+          } catch (err) {
+            if (gen !== authGenRef.current) return;
+            tokenRef.current = null;
+            if (isAuthRejectionError(err)) {
+              const sessionScope = buildAuthScope({
+                spaceKind: config.space.spaceKind,
+                serverUrl: resolvedUrl,
+                enterpriseId: config.space.enterpriseId,
+                userId: "session",
+              });
+              await clearStoredScopes([stored.scope, sessionScope]);
+              setErrorCode("unauthorized");
+              setErrorMessage(null);
+              setPhase("credentials");
+              return;
+            }
+
+            // Transient outage during bootstrap verification: keep stored credential intact
+            if (config.space.spaceKind === "enterprise") {
+              setErrorCode(err instanceof BotSeatApiError ? err.code : "network_unreachable");
+              setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
+              setPhase("enterprise_paused_offline");
+              return;
+            }
+
+            await activateAuthenticatedSession({
+              mode: "live",
+              serverUrl: resolvedUrl,
+              config,
+              token: stored.token,
+              user: saved.user ?? null,
+              persistToken: false,
+            });
+            return;
+          }
+        } catch (err) {
+          if (gen !== authGenRef.current) return;
+          if (isAuthRejectionError(err)) {
+            if (initialStored.token) {
+              await clearStoredScopes([initialStored.scope]);
+            }
+            setErrorCode(err instanceof BotSeatApiError ? err.code : "unauthorized");
+            setErrorMessage(err instanceof Error ? err.message : null);
+            setPhase("credentials");
+            return;
+          }
+
+          const hasSavedCredentials =
+            Boolean(initialStored.token) ||
+            (expectedSpace === "personal" && saved.authMode === "disabled");
+
+          if (!hasSavedCredentials) {
+            // Signed-out user: stay cleanly on welcome without showing an unexpected offline error
+            setErrorCode(null);
+            setErrorMessage(null);
+            setPhase("welcome");
+            return;
+          }
+
+          if (isTransientConnectionError(err)) {
+            if (expectedSpace === "enterprise") {
+              setErrorCode(err instanceof BotSeatApiError ? err.code : "network_unreachable");
+              setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
+              setPhase("enterprise_paused_offline");
+              return;
+            }
+
+            const fallbackConfig: AuthConfigResponse = {
+              mode: saved.authMode ?? "required",
+              serverKind: "personal",
+              space: { spaceKind: "personal" },
+            };
+            await activateAuthenticatedSession({
+              mode: "live",
+              serverUrl: resolvedUrl,
+              config: fallbackConfig,
+              token: initialStored.token,
+              user: saved.user ?? null,
+              persistToken: false,
+            });
+            return;
+          }
+
+          setErrorCode(err instanceof BotSeatApiError ? err.code : "network_unreachable");
+          setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
+          setPhase("welcome");
+        } finally {
+          if (gen === authGenRef.current) {
+            setBusy(false);
+          }
+        }
+      })().finally(() => {
+        restoreInFlightRef.current = null;
+      });
+
+      restoreInFlightRef.current = task;
+      return task;
+    },
+    [
+      activateAuthenticatedSession,
+      clearStoredScopes,
+      makeLiveApi,
+      readStoredSessionToken,
+      resolveServerUrl,
+    ],
+  );
+
+  const retryRestore = useCallback(async () => {
+    if (bridge.isHostedWeb) {
+      const origin = resolveApiBaseUrl("");
+      if (origin && (origin.startsWith("http://") || origin.startsWith("https://"))) {
+        await probeServer(origin, false);
+      }
+      return;
+    }
+    const saved = bridge.readLastProfile();
+    if (saved && saved.mode === "live" && saved.serverUrl) {
+      await restoreSavedProfile(saved, { silentIfSignedOut: false });
+      return;
+    }
+    if (probedServerUrl) {
+      await probeServer(probedServerUrl, connectToEnterprise);
+    }
+  }, [bridge, connectToEnterprise, probeServer, probedServerUrl, restoreSavedProfile]);
 
   const signIn = useCallback(
     async (username: string, password: string) => {
@@ -334,6 +698,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         setErrorCode("missing_server");
         return;
       }
+      authGenRef.current += 1;
+      const gen = authGenRef.current;
       setBusy(true);
       setErrorCode(null);
       setErrorMessage(null);
@@ -341,6 +707,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       try {
         const loginApi = makeLiveApi(probedServerUrl, handleUnauthorized);
         const res = await loginApi.login(username, password, phase === "setup" ? "setup" : "login");
+        if (gen !== authGenRef.current) return;
         const sessionScope = buildAuthScope({
           spaceKind: probedConfig.space.spaceKind,
           serverUrl: probedServerUrl,
@@ -358,6 +725,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           persistToken: false,
         });
       } catch (err) {
+        if (gen !== authGenRef.current) return;
         if (err instanceof BotSeatApiError) {
           if (err.code === "owner_already_exists") {
             setProbedConfig({ ...probedConfig, ownerSetup: undefined });
@@ -370,7 +738,9 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           setErrorMessage(err instanceof Error ? err.message : "Sign-in failed");
         }
       } finally {
-        setBusy(false);
+        if (gen === authGenRef.current) {
+          setBusy(false);
+        }
       }
     },
     [activateAuthenticatedSession, bridge, handleUnauthorized, makeLiveApi, phase, probedConfig, probedServerUrl],
@@ -381,15 +751,19 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       if (!demoModeAvailable || sessionRef.current?.spaceKind === spaceKind) {
         return;
       }
+      authGenRef.current += 1;
+      const gen = authGenRef.current;
       setBusy(true);
       setErrorCode(null);
       setErrorMessage(null);
       try {
         // Dynamically chunk DemoWorkspaceApi out of the default production entry bundle
         const { DemoWorkspaceApi } = await import("../lib/demo-adapter");
+        if (gen !== authGenRef.current) return;
         const demoApi = demoApis[spaceKind] ?? new DemoWorkspaceApi(spaceKind);
         const config = await demoApi.getAuthConfig();
         const loginRes = await demoApi.login(spaceKind === "enterprise" ? "zhoumingyuan" : "jackson");
+        if (gen !== authGenRef.current) return;
         const demoUrl =
           spaceKind === "enterprise" ? "https://hub.xinghe.demo" : "http://127.0.0.1:8787";
         setDemoApis((prev) => ({ ...prev, [spaceKind]: demoApi }));
@@ -402,7 +776,9 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           persistToken: false,
         });
       } finally {
-        setBusy(false);
+        if (gen === authGenRef.current) {
+          setBusy(false);
+        }
       }
     },
     [activateAuthenticatedSession, demoApis, demoModeAvailable],
@@ -417,18 +793,44 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         // Proceed with local cleanup even if server is offline
       }
     }
+    if (active && active.mode === "live") {
+      // Keep the server address for "Last used", but clear cached user/authMode so next launch stays signed out.
+      const saved = bridge.readLastProfile();
+      if (saved && saved.mode === "live") {
+        bridge.writeLastProfile({
+          serverUrl: saved.serverUrl,
+          connectToEnterprise: saved.connectToEnterprise,
+          spaceKind: saved.spaceKind,
+          enterpriseId: saved.enterpriseId ?? null,
+          enterpriseName: saved.enterpriseName ?? null,
+          mode: saved.mode,
+        });
+      }
+    }
     await clearSessionInMemory(true);
-  }, [api, clearSessionInMemory]);
+  }, [api, bridge, clearSessionInMemory]);
+
+  const switchServer = useCallback(() => {
+    authGenRef.current += 1;
+    tokenRef.current = null;
+    setEnterprisePaused(false);
+    setSession(null);
+    setDemoApis({});
+    setErrorCode(null);
+    setErrorMessage(null);
+    setPhase(bridge.isHostedWeb ? "credentials" : "welcome");
+  }, [bridge.isHostedWeb]);
 
   const resetToWelcome = useCallback(() => {
+    authGenRef.current += 1;
     setErrorCode(null);
     setErrorMessage(null);
     setEnterprisePaused(false);
     setPhase(bridge.isHostedWeb ? "credentials" : "welcome");
   }, [bridge.isHostedWeb]);
 
-  // Initial bootstrap: Hosted Web skips welcome and auto-probes same-origin;
-  // Desktop restores last URL into welcome form (never silently enters demo mode).
+  // Initial bootstrap: Hosted Web auto-probes same-origin; Desktop automatically restores
+  // and signs into the last logged-in live space (never silently enters demo mode).
   useEffect(() => {
     let active = true;
     const init = async () => {
@@ -445,8 +847,11 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
       const saved = bridge.readLastProfile();
       if (saved && saved.mode === "live" && saved.serverUrl) {
-        setProbedServerUrl(normalizeServerOrigin(saved.serverUrl));
-        setConnectToEnterprise(saved.connectToEnterprise);
+        await restoreSavedProfile(saved, { silentIfSignedOut: true });
+        if (active && sessionRef.current === null) {
+          setPhase((prev) => (prev === "checking" ? "welcome" : prev));
+        }
+        return;
       }
       if (active) {
         setPhase("welcome");
@@ -465,6 +870,64 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Auto-reconnect loop when Enterprise Hub is offline at startup or Hosted Web initial probe failed.
+  useEffect(() => {
+    const shouldAutoReconnectEnterprise = phase === "enterprise_paused_offline";
+    const shouldAutoReconnectHosted =
+      bridge.isHostedWeb && !probedConfig && phase !== "authenticated" && phase !== "checking";
+
+    if (!shouldAutoReconnectEnterprise && !shouldAutoReconnectHosted) {
+      return;
+    }
+
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      clearTimer();
+      timer = setTimeout(() => {
+        timer = null;
+        void runAttempt();
+      }, AUTO_RECONNECT_INTERVAL_MS);
+    };
+
+    const runAttempt = async () => {
+      if (cancelled) return;
+      await retryRestore();
+      if (!cancelled) {
+        scheduleNext();
+      }
+    };
+
+    const nudge = () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      clearTimer();
+      void runAttempt();
+    };
+
+    scheduleNext();
+    window.addEventListener("online", nudge);
+    window.addEventListener("focus", nudge);
+    document.addEventListener("visibilitychange", nudge);
+
+    return () => {
+      cancelled = true;
+      clearTimer();
+      window.removeEventListener("online", nudge);
+      window.removeEventListener("focus", nudge);
+      document.removeEventListener("visibilitychange", nudge);
+    };
+  }, [bridge.isHostedWeb, phase, probedConfig, retryRestore]);
+
   const value = useMemo<AuthContextValue>(
     () => ({
       phase,
@@ -481,9 +944,11 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       isHostedWeb: bridge.isHostedWeb,
       demoModeAvailable,
       probeServer,
+      retryRestore,
       signIn,
       enterDemoMode,
       signOut,
+      switchServer,
       resetToWelcome,
       setEnterprisePaused,
       handleUnauthorized,
@@ -502,9 +967,11 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       bridge,
       demoModeAvailable,
       probeServer,
+      retryRestore,
       signIn,
       enterDemoMode,
       signOut,
+      switchServer,
       resetToWelcome,
       handleUnauthorized,
     ],
