@@ -35,7 +35,7 @@
 - **录音格式自适应策略**：所有基于 `MediaRecorder` 的录音入口（语音备忘录与 `ScreenBot` 听写）启动前通过 `MediaRecorder.isTypeSupported` 探测：优先 `audio/webm;codecs=opus` / `audio/webm`，在 macOS 14/15 旧 WebKit 不支持时自动回退 `audio/mp4`（与 `Spec 008` 转写端点完全兼容），并随上传透传实际 `mimeType`。
 - **服务端静态托管**：Rust `crates/botseat-server/src/web_static.rs`（基于 `axum` + `tokio::fs` + `mime_guess`），在 `docker/worker.Dockerfile` 中增设 `web-build` 独立阶段（仅安装 Node/Bun 构建前端静态产物，零桌面二进制依赖）并拷贝至 `/app/web`，默认设置 `BOTSEAT_WEB_ROOT=/app/web`。
 - **本地部署与更新器职责分工**：复用 `Spec 003` 单静态二进制 `botseat`（`botseat.exe`），按 `--sandbox=none|docker|local-vm|e2b|daytona|boat|wuying` 自适应编排（`docker` 为 `worker` + `computer` 双容器，`none`/云沙箱为 `worker` 单容器，按需 `caddy` 及个人模式 `voice-local`）。**`VerifiedDownloader`** 专职负责独立静态 `botseat` CLI 载体与托管引擎资产的 HTTP Range 断点续传 + SHA-256 + Ed25519/Sigstore 校验换版；桌面端应用自身自更新统一交由 **`tauri-plugin-updater`** 单一通道闭环执行，不重复造两套应用更新器。
-- **认证、企业双仓与 Demo 模式边界**：个人空间支持 Cookie/Bearer 令牌（桌面端存 OS Keyring，托管 Web 端存 `localStorage`）；企业空间严格遵守双仓规范，纯按新代 BotSeat Hub 单前缀协议对接（不维护老版 OutcomeGo Hub 过渡分支），全端隐藏模型设置并强制断连暂停。并行开发与离线视觉评审期间允许通过 `apps/desktop/src/lib/demo-adapter.ts` 提供独立可切换的 `DemoAdapter` 夹具层（位于 `ApiClient`/`HostBridge` 之后、默认关闭），严禁在业务页面内写 `if (demo)` 分支。
+- **认证、企业双仓与 Demo 模式边界**：个人空间支持 Cookie/Bearer 令牌（桌面端：正式签名 Release 包以单条目聚合存 OS Keyring `dev.botseat.desktop` / `auth-sessions-v1`，开发态及未签名/ad-hoc 签名 macOS 产物存应用内部 `0600` 文件 `<appData>/auth-sessions.json`；托管 Web 端存 `localStorage`）；企业空间严格遵守双仓规范，纯按新代 BotSeat Hub 单前缀协议对接（不维护老版 OutcomeGo Hub 过渡分支），全端隐藏模型设置并强制断连暂停。并行开发与离线视觉评审期间允许通过 `apps/desktop/src/lib/demo-adapter.ts` 提供独立可切换的 `DemoAdapter` 夹具层（位于 `ApiClient`/`HostBridge` 之后、默认关闭），严禁在业务页面内写 `if (demo)` 分支。
 - **分发方式**：macOS 走 Developer ID 签名 + Apple Notarization 公证 DMG/ZIP；Windows 走 NSIS 安装包；Linux 走 AppImage/deb。
 
 ## 2. 架构
@@ -302,7 +302,7 @@ flowchart TB
 #### 3.3.2 通用宿主能力、快捷键与安全凭据命令（`FP-084`）
 
 - 类型：Tauri Commands & Events
-- 标识：`auth_store_read`、`auth_store_write`、`auth_store_clear`（仅限 `main` 窗体调用，读写 OS Keyring）；`shortcuts_get`、`shortcuts_set(action, binding)`、`shortcuts_set_recording(bool)`；`notification_show(payload)`（带 5 秒每会话节流）与 `botseat://notification-click` 事件。
+- 标识：`auth_store_read`、`auth_store_write`、`auth_store_clear`（仅限 `main` 窗体调用；正式签名 Release 包读写单条目 OS Keyring，开发态及未签名/ad-hoc macOS 构建读写 `<appData>/auth-sessions.json` `0600` 文件）；`shortcuts_get`、`shortcuts_set(action, binding)`、`shortcuts_set_recording(bool)`；`notification_show(payload)`（带 5 秒每会话节流）与 `botseat://notification-click` 事件。
 - 校验：快捷键保存前统一校验系统保留键（macOS `⌘A/C/V/X/Z/Q/W/Tab/Space/Shift+3/4/5` 等，Windows/Linux `Ctrl+A/C/V/X/Z/Alt+F4/Alt+Tab` 与 Windows `Ctrl+Alt` AltGr 冲突）及与 `ScreenBot` 快捷键互冲突。
 
 #### 3.3.3 耐用发送与附件 Staging 命令（`FP-085`）
@@ -356,7 +356,7 @@ flowchart TB
 
 | 文件 / 目录 | 位置 | 权限 | 说明 |
 | --- | --- | --- | --- |
-| 会话凭据 | OS Keyring（macOS Keychain / Windows Credential Manager / Linux Secret Service） | 系统加密 | 仅 `main` 窗体可访问，绝不写明文 JSON |
+| 会话凭据 | 正式签名 Release：单条目 OS Keyring（`dev.botseat.desktop` / `auth-sessions-v1`）；开发态/未签名 macOS：`<appData>/auth-sessions.json` | 系统加密 / `0600` | 仅 `main` 窗体可访问；多服务器会话聚合于单条目，避免多服反复弹窗 |
 | 耐用发送双槽日志 | `<appData>/durable-send/<scopeHash>.{a,b}.json` | `0600` | 双槽交替原子落盘，每槽上限 4 MiB |
 | 耐用发送附件暂存 | `<appData>/durable-staging/<uuid>.bin` | `0600` | 上传完成或拒绝即删，启动时清理孤儿文件 |
 | `BotDock` 配置 | `<appData>/botdock-settings.json` | `0600` | `enabled`、`position`、`hiddenUntil`，原子 `rename` |
