@@ -1,0 +1,340 @@
+name: CLI Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans advisories
+
+      - name: Run botseat-cli tests
+        run: cargo test -p botseat-cli --all-targets
+
+  build-cli:
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin: botseat
+            artifact: botseat-linux-x86_64
+            use_musl: true
+            cross: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin: botseat
+            artifact: botseat-linux-aarch64
+            use_musl: true
+            cross: false
+          - os: macos-14
+            target: aarch64-apple-darwin
+            bin: botseat
+            artifact: botseat-darwin-arm64
+            use_musl: false
+            cross: false
+          - os: macos-14
+            target: x86_64-apple-darwin
+            bin: botseat
+            artifact: botseat-darwin-x86_64
+            use_musl: false
+            cross: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: botseat.exe
+            artifact: botseat-windows-x86_64.exe
+            use_musl: false
+            cross: false
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools on Linux
+        if: matrix.use_musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build single static botseat binary (POSIX)
+        if: runner.os != 'Windows'
+        run: cargo build --release -p botseat-cli --target ${{ matrix.target }}
+
+      - name: Build single static botseat binary (Windows static CRT)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release -p botseat-cli --target ${{ matrix.target }}
+
+      - name: Verify size <= 15 MiB and cold start < 20 ms (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          SIZE=$(wc -c < "$BIN" | tr -d ' ')
+          echo "Binary size: ${SIZE} bytes"
+          if [ "$SIZE" -gt 15728640 ]; then
+            echo "Binary exceeds 15 MiB limit!" >&2
+            exit 1
+          fi
+          if [ "${{ matrix.cross }}" != "true" ]; then
+            "$BIN" --version
+            python3 -c '
+            import subprocess, time, sys
+            bin_path = sys.argv[1]
+            times = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                subprocess.run([bin_path, "--version"], check=True, stdout=subprocess.DEVNULL)
+                times.append((time.perf_counter() - t0) * 1000.0)
+            median = sorted(times)[len(times)//2]
+            print(f"Cold start timings (ms): {times}, median={median:.2f}ms")
+            assert median < 20.0, f"Cold start too slow: {median:.2f}ms"
+            ' "$BIN"
+          fi
+
+      - name: Verify size <= 15 MiB and cold start < 20 ms (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          $size = (Get-Item $bin).Length
+          Write-Host "Binary size: $size bytes"
+          if ($size -gt 15728640) { throw "Binary exceeds 15 MiB limit!" }
+          & $bin --version
+          $times = @()
+          for ($i = 0; $i -lt 5; $i++) {
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            & $bin --version | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "botseat --version failed with exit code $LASTEXITCODE" }
+            $sw.Stop()
+            $times += $sw.Elapsed.TotalMilliseconds
+          }
+          $sorted = $times | Sort-Object
+          $median = $sorted[2]
+          Write-Host ("Cold start timings (ms): {0}, median={1:N2}ms" -f (($times | ForEach-Object { "{0:N2}" -f $_ }) -join ", "), $median)
+          if ($median -ge 20.0) { throw ("Cold start too slow: {0:N2}ms" -f $median) }
+
+      - name: Package artifact and SHA256SUM
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          (cd dist && shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  release:
+    needs: build-cli
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Generate canonical dual-container compose.yaml
+        shell: bash
+        run: |
+          cat > release-bundle/compose.yaml << 'EOF'
+          services:
+            worker:
+              image: ghcr.io/jingyi0605/botseat-worker:${BOTSEAT_VERSION:-latest}
+              restart: unless-stopped
+              stop_grace_period: 60s
+              ports:
+                - "${BOTSEAT_BIND_HOST:-127.0.0.1}:${BOTSEAT_API_PORT:-8787}:${BOTSEAT_PORT:-8787}"
+              environment:
+                BOTSEAT_PORT: "${BOTSEAT_PORT:-8787}"
+                BOTSEAT_SERVER_KIND: "${BOTSEAT_SERVER_KIND:-personal}"
+                BOTSEAT_DB_MODE: "${BOTSEAT_DB_MODE:-embedded}"
+                DATABASE_URL: "${DATABASE_URL:-}"
+                BOTSEAT_ACCESS_MODE: "${BOTSEAT_ACCESS_MODE:-local}"
+                BOTSEAT_AUTH_SECRET: "${BOTSEAT_AUTH_SECRET}"
+                BOTSEAT_CONTROL_TOKEN: "${BOTSEAT_CONTROL_TOKEN}"
+                BOTSEAT_SESSION_SECRET: "${BOTSEAT_SESSION_SECRET}"
+                BOTSEAT_ENCRYPTION_SECRET: "${BOTSEAT_ENCRYPTION_SECRET}"
+                BOTSEAT_WORKER_CONCURRENCY: "${BOTSEAT_WORKER_CONCURRENCY:-4}"
+                BOTSEAT_COMPUTER_URL: "http://computer:8790"
+                BOTSEAT_UPDATE_CHANNEL: "${BOTSEAT_UPDATE_CHANNEL:-stable}"
+                BOTSEAT_HUB_URL: "${BOTSEAT_HUB_URL:-}"
+                BOTSEAT_ENTERPRISE_ID: "${BOTSEAT_ENTERPRISE_ID:-}"
+                BOTSEAT_HUB_INSTANCE_TOKEN: "${BOTSEAT_HUB_INSTANCE_TOKEN:-}"
+                HTTP_PROXY: "${HTTP_PROXY:-}"
+                HTTPS_PROXY: "${HTTPS_PROXY:-}"
+                NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}"
+              volumes:
+                - botseat_worker_pg:/data/postgres
+                - botseat_assets:/data/assets
+                - botseat_agent_data:/data/agent-data
+                - botseat_workspace:/workspace:ro
+                - botseat_voice_models:/voice-models:ro
+              depends_on:
+                - computer
+              healthcheck:
+                test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${BOTSEAT_PORT:-8787}/api/v0/health || exit 1"]
+                interval: 10s
+                timeout: 5s
+                retries: 12
+
+            computer:
+              image: ghcr.io/jingyi0605/botseat-computer:${BOTSEAT_VERSION:-latest}
+              restart: unless-stopped
+              stop_grace_period: 30s
+              mem_limit: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
+              memswap_limit: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
+              ports:
+                - "${BOTSEAT_VIEWER_BIND_HOST:-127.0.0.1}:${BOTSEAT_VIEWER_PORT_START:-6200}-${BOTSEAT_VIEWER_PORT_END:-6299}:6200-6299"
+              environment:
+                BOTSEAT_CONTROL_TOKEN: "${BOTSEAT_CONTROL_TOKEN}"
+                BOTSEAT_COMPUTER_MEMORY_LIMIT: "${BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}"
+                DESKTOP_MEMORY_LIMIT: "${DESKTOP_MEMORY_LIMIT:-2g}"
+                HTTP_PROXY: "${HTTP_PROXY:-}"
+                HTTPS_PROXY: "${HTTPS_PROXY:-}"
+                NO_PROXY: "${NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}"
+              volumes:
+                - botseat_agent_data:/home/box/agent-data
+                - botseat_workspace:/workspace
+                - botseat_computer_home:/home/box
+                - botseat_computer_local:/usr/local
+                - botseat_box_store:/var/lib/botseat-box
+              healthcheck:
+                test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8790/health || exit 1"]
+                interval: 10s
+                timeout: 5s
+                retries: 12
+
+            caddy:
+              image: caddy:2-alpine
+              profiles: ["https"]
+              restart: unless-stopped
+              ports:
+                - "80:80"
+                - "443:443"
+              environment:
+                BOTSEAT_PUBLIC_DOMAIN: "${BOTSEAT_PUBLIC_DOMAIN:-}"
+                BOTSEAT_PORT: "${BOTSEAT_PORT:-8787}"
+              volumes:
+                - caddy_data:/data
+                - caddy_config:/config
+              depends_on:
+                - worker
+
+            voice-local:
+              image: ghcr.io/jingyi0605/botseat-voice-local:${BOTSEAT_VERSION:-latest}
+              profiles: ["voice-local"]
+              restart: unless-stopped
+              volumes:
+                - botseat_voice_models:/voice-models
+
+          volumes:
+            botseat_worker_pg:
+            botseat_assets:
+            botseat_agent_data:
+            botseat_workspace:
+            botseat_voice_models:
+            botseat_computer_home:
+            botseat_computer_local:
+            botseat_box_store:
+            caddy_data:
+            caddy_config:
+          EOF
+          sed -i 's/^          //' release-bundle/compose.yaml
+
+      - name: Assemble unified SHA256SUMS
+        shell: bash
+        run: |
+          rm -f release-bundle/*.sha256
+          ASSETS=(
+            compose.yaml
+            botseat-linux-x86_64
+            botseat-linux-aarch64
+            botseat-darwin-arm64
+            botseat-darwin-x86_64
+            botseat-windows-x86_64.exe
+          )
+          (
+            cd release-bundle
+            for f in "${ASSETS[@]}"; do
+              test -f "$f" || { echo "Missing release asset: $f" >&2; exit 1; }
+            done
+            sha256sum "${ASSETS[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Install Cosign for keyless Sigstore signing
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign release assets with Sigstore OIDC bundles
+        shell: bash
+        run: |
+          cd release-bundle
+          for asset in \
+            compose.yaml \
+            SHA256SUMS \
+            botseat-linux-x86_64 \
+            botseat-linux-aarch64 \
+            botseat-darwin-arm64 \
+            botseat-darwin-x86_64 \
+            botseat-windows-x86_64.exe
+          do
+            cosign sign-blob --yes --bundle "${asset}.sigstore.json" "${asset}"
+          done
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: botseat-release-bundle
+          path: release-bundle/*
+
+      - name: Publish GitHub Release assets on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-bundle/compose.yaml
+            release-bundle/SHA256SUMS
+            release-bundle/botseat-*
+            release-bundle/*.sigstore.json

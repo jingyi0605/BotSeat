@@ -1,0 +1,870 @@
+//! Non-interactive `botseat bootstrap` (`FP-008`):
+//! - Reads owner credentials JSON strictly from non-TTY stdin (max 4,096 bytes, 1,500 ms timeout);
+//!   emits structured NDJSON `stage: failed` + `error` events even when stdin validation fails (P1-2)
+//! - Streams every NDJSON event (`stage`, `pull-retry`, `log`, `action-required`, `error`, `result`)
+//!   immediately with `writeln!` + `flush()` (P1-2)
+//! - Handles OS `SIGINT` / `SIGTERM` via `tokio::select!` alongside `BOTSEAT_BOOTSTRAP_CANCEL_FILE`,
+//!   rolling back created/modified files & stopping started stack with exit code `130` (P1-3)
+//! - Preserves existing 4 secrets & restores prior config on non-fresh failure (P1-4)
+//! - Downloads & verifies release Compose via `compose_release_urls` + SHA256SUMS + Sigstore (P1-5)
+//! - Aligns username validation strictly to Spec 004 `3..=30` chars (P1-14/15).
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::args::BootstrapArgs;
+use crate::commands::CommandContext;
+use crate::compose::ComposeProject;
+use crate::compose::ports::{
+    DEFAULT_VIEWER_PORT_END, DEFAULT_VIEWER_PORT_START, ensure_api_port_available,
+};
+use crate::config::atomic::{create_exclusive_0600, ensure_dir_0700, write_atomic_0600};
+use crate::config::env::{
+    REQUIRED_SECRET_KEYS, SpaceEnvResolver, default_personal_env, read_env_file, write_env_file,
+};
+use crate::config::manifest::{
+    DEFAULT_PROJECT_NAME, DEFAULT_REPOSITORY, DeployState, InstallationManifest,
+};
+use crate::control_api::ControlApiClient;
+use crate::engine::{
+    default_memory_limits, default_worker_concurrency, detect_host_resources,
+    resolve_engine_provider,
+};
+use crate::errors::{ActionRequired, CliError, CliResult, DeployErrorCode};
+use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
+use crate::redaction::SensitiveRedactor;
+use crate::release::image_pull::{
+    DEFAULT_IMAGE_MIRRORS, select_fastest_image_prefix, write_compose_image_override,
+};
+use crate::release::verify::{sha256_hex, verify_compose_release};
+use crate::release::{
+    checksums_release_urls, compose_release_urls, download_with_fallback, signature_release_urls,
+};
+use crate::update::durable::emit_stdout_line_flushed;
+
+pub const BOOTSTRAP_STDIN_MAX_BYTES: usize = 4096;
+pub const BOOTSTRAP_STDIN_TIMEOUT_MS: u64 = 1500;
+const MIN_BOOTSTRAP_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MIN_BOOTSTRAP_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const PULL_MAX_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapStdinPayload {
+    pub schema_version: u32,
+    pub owner: BootstrapOwnerInput,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BootstrapOwnerInput {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressEvent {
+    schema_version: u32,
+    ts: String,
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<ActionRequired>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+}
+
+struct BootstrapEmitter {
+    json_progress: bool,
+    stream_stdout: bool,
+    redactor: SensitiveRedactor,
+    log_file: Option<std::fs::File>,
+    output_lines: Vec<String>,
+}
+
+impl BootstrapEmitter {
+    fn emit_event(&mut self, ev: ProgressEvent) {
+        if self.json_progress
+            && let Ok(line) = serde_json::to_string(&ev)
+        {
+            if self.stream_stdout {
+                emit_stdout_line_flushed(&line);
+            }
+            self.output_lines.push(line);
+        }
+    }
+
+    fn emit_stage(&mut self, stage: &str, status: &str, message: &str) {
+        let safe_msg = self.redactor.redact(message);
+        self.write_log(&format!("[stage:{stage}:{status}] {safe_msg}"));
+        self.emit_event(ProgressEvent {
+            schema_version: 1,
+            ts: Utc::now().to_rfc3339(),
+            event_type: "stage".to_owned(),
+            stage: Some(stage.to_owned()),
+            status: Some(status.to_owned()),
+            attempt: None,
+            total: None,
+            message: Some(safe_msg),
+            code: None,
+            retryable: None,
+            field: None,
+            action: None,
+            result: None,
+        });
+    }
+
+    fn emit_log(&mut self, stage: Option<&str>, message: &str) {
+        let safe_msg = self.redactor.redact(message);
+        self.write_log(&safe_msg);
+        self.emit_event(ProgressEvent {
+            schema_version: 1,
+            ts: Utc::now().to_rfc3339(),
+            event_type: "log".to_owned(),
+            stage: stage.map(ToOwned::to_owned),
+            status: None,
+            attempt: None,
+            total: None,
+            message: Some(safe_msg),
+            code: None,
+            retryable: None,
+            field: None,
+            action: None,
+            result: None,
+        });
+    }
+
+    fn emit_pull_retry(&mut self, attempt: u32, total: u32, message: &str) {
+        let safe_msg = self.redactor.redact(message);
+        self.write_log(&format!("[pull-retry {attempt}/{total}] {safe_msg}"));
+        self.emit_event(ProgressEvent {
+            schema_version: 1,
+            ts: Utc::now().to_rfc3339(),
+            event_type: "pull-retry".to_owned(),
+            stage: Some("pull".to_owned()),
+            status: None,
+            attempt: Some(attempt),
+            total: Some(total),
+            message: Some(safe_msg),
+            code: None,
+            retryable: None,
+            field: None,
+            action: None,
+            result: None,
+        });
+    }
+
+    fn emit_action_required(&mut self, action: ActionRequired) {
+        self.write_log(&format!("[action-required] {}", action.kind));
+        self.emit_event(ProgressEvent {
+            schema_version: 1,
+            ts: Utc::now().to_rfc3339(),
+            event_type: "action-required".to_owned(),
+            stage: None,
+            status: None,
+            attempt: None,
+            total: None,
+            message: action.detail.clone(),
+            code: None,
+            retryable: None,
+            field: None,
+            action: Some(action),
+            result: None,
+        });
+    }
+
+    fn emit_error(&mut self, stage: &str, err: &CliError) {
+        let safe_msg = self.redactor.redact(&err.message);
+        if let Some(action) = err.action.as_deref() {
+            self.emit_action_required(action.clone());
+        }
+        self.emit_stage(stage, "failed", &safe_msg);
+        self.emit_event(ProgressEvent {
+            schema_version: 1,
+            ts: Utc::now().to_rfc3339(),
+            event_type: "error".to_owned(),
+            stage: Some(stage.to_owned()),
+            status: None,
+            attempt: None,
+            total: None,
+            message: Some(safe_msg),
+            code: Some(err.code.as_str().to_owned()),
+            retryable: Some(err.retryable),
+            field: err.field.as_deref().map(ToOwned::to_owned),
+            action: err.action.as_deref().cloned(),
+            result: None,
+        });
+    }
+
+    fn emit_result(&mut self, result: serde_json::Value) {
+        self.write_log("bootstrap completed successfully");
+        self.emit_event(ProgressEvent {
+            schema_version: 1,
+            ts: Utc::now().to_rfc3339(),
+            event_type: "result".to_owned(),
+            stage: None,
+            status: None,
+            attempt: None,
+            total: None,
+            message: None,
+            code: None,
+            retryable: None,
+            field: None,
+            action: None,
+            result: Some(result),
+        });
+    }
+
+    fn write_log(&mut self, line: &str) {
+        if let Some(f) = &mut self.log_file {
+            let safe = self.redactor.redact(line);
+            let _ = writeln!(f, "{} {}", Utc::now().to_rfc3339(), safe);
+        }
+    }
+}
+
+/// Read and validate `BootstrapStdinPayload` enforcing non-TTY, <= 4,096 bytes,
+/// username length `3..=30` (aligned to Spec 004 `owner-credentials`), password >= 8 chars.
+pub fn parse_bootstrap_stdin(raw: &[u8], is_tty: bool) -> CliResult<BootstrapStdinPayload> {
+    if is_tty {
+        return Err(CliError::invalid_input(
+            "`botseat bootstrap` requires owner credentials JSON via non-TTY stdin.",
+        )
+        .with_field("stdin"));
+    }
+    if raw.len() > BOOTSTRAP_STDIN_MAX_BYTES {
+        return Err(CliError::invalid_input(format!(
+            "Bootstrap stdin payload exceeds {BOOTSTRAP_STDIN_MAX_BYTES} bytes limit."
+        ))
+        .with_field("stdin"));
+    }
+    let payload: BootstrapStdinPayload = serde_json::from_slice(raw).map_err(|e| {
+        CliError::invalid_input(format!("Invalid bootstrap stdin JSON: {e}")).with_field("stdin")
+    })?;
+    if payload.schema_version != 1 {
+        return Err(CliError::invalid_input(format!(
+            "Unsupported bootstrap schemaVersion {} (expected 1)",
+            payload.schema_version
+        ))
+        .with_field("stdin"));
+    }
+    let uname = payload.owner.username.trim();
+    if uname.len() < 3 || uname.len() > 30 {
+        return Err(
+            CliError::invalid_input("Owner username must be between 3 and 30 characters.")
+                .with_field("username"),
+        );
+    }
+    if payload.owner.password.len() < 8 {
+        return Err(
+            CliError::invalid_input("Owner password must be at least 8 characters.")
+                .with_field("password"),
+        );
+    }
+    Ok(payload)
+}
+
+#[cfg(unix)]
+struct TerminationSignals {
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl TerminationSignals {
+    /// Register OS signal handlers UPFRONT before any blocking or async work starts.
+    fn register() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        Self {
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigterm: signal(SignalKind::terminate()).ok(),
+        }
+    }
+
+    async fn recv(&mut self) {
+        let sigint = &mut self.sigint;
+        let sigterm = &mut self.sigterm;
+        tokio::select! {
+            _ = async {
+                if let Some(s) = sigint {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct TerminationSignals;
+
+#[cfg(not(unix))]
+impl TerminationSignals {
+    fn register() -> Self {
+        Self
+    }
+
+    async fn recv(&mut self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+pub async fn run(ctx: &CommandContext, args: &BootstrapArgs) -> CliResult<String> {
+    let mut term_signals = TerminationSignals::register();
+    ensure_no_pending_engine_recovery(&ctx.paths)?;
+    let _lock = OperationLockGuard::acquire(&ctx.paths, "bootstrap")?;
+
+    let fresh_install = !ctx.paths.is_installed();
+    // Snapshot prior config files (P1-4) so non-fresh installs never lose existing secrets or config on error.
+    let prior_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
+    let prior_compose_bytes = std::fs::read(ctx.paths.compose_file()).ok();
+    let prior_manifest_bytes = std::fs::read(ctx.paths.manifest_file()).ok();
+    let prior_env_map = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
+
+    let mut redactor = SensitiveRedactor::new();
+    redactor.register_env_map(&ctx.env);
+    redactor.register_env_map(&prior_env_map);
+
+    let log_file = open_bootstrap_log(&ctx.paths.logs_dir()).ok();
+    let mut emitter = BootstrapEmitter {
+        json_progress: args.json_progress,
+        stream_stdout: ctx.stream_stdout,
+        redactor: redactor.clone(),
+        log_file,
+        output_lines: Vec::new(),
+    };
+
+    // P1-2: Stdin read/validation failure MUST still emit NDJSON `stage: failed` + `error` event!
+    let payload = match ctx
+        .read_stdin_bounded(
+            BOOTSTRAP_STDIN_MAX_BYTES,
+            Duration::from_millis(BOOTSTRAP_STDIN_TIMEOUT_MS),
+        )
+        .and_then(|raw| parse_bootstrap_stdin(&raw, ctx.is_tty && ctx.stdin_data.is_none()))
+    {
+        Ok(p) => p,
+        Err(err) => {
+            emitter.emit_error("detect", &err);
+            return Err(err.with_stage("detect"));
+        }
+    };
+    emitter.redactor.register_secret(&payload.owner.password);
+
+    let cancel_file = ctx
+        .env
+        .get("BOTSEAT_BOOTSTRAP_CANCEL_FILE")
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+
+    let mut current_stage = "detect";
+    let mut stack_started = false;
+    let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+    let mut chosen_provider: Option<std::sync::Arc<dyn crate::engine::EngineProvider>> = None;
+
+    let run_res: CliResult<serde_json::Value> = {
+        let work = async {
+            // Stage 1: detect
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage(
+                "detect",
+                "started",
+                "Detecting host resources, port, and container engine",
+            );
+            let api_port = args.api_port.unwrap_or(8787);
+            ensure_api_port_available(
+                "127.0.0.1",
+                api_port,
+                DEFAULT_VIEWER_PORT_START,
+                DEFAULT_VIEWER_PORT_END,
+            )?;
+
+            let host = detect_host_resources(&ctx.paths.root);
+            if !args.accept_low_memory && host.memory_bytes < MIN_BOOTSTRAP_RAM_BYTES {
+                return Err(CliError::new(
+                    DeployErrorCode::MemoryLow,
+                    "Host memory is below 4 GiB minimum. Pass `--accept-low-memory` to continue.",
+                )
+                .with_action(
+                    "confirm-low-memory",
+                    Some("Confirm low-memory installation with --accept-low-memory.".to_owned()),
+                ));
+            }
+            if host.free_disk_bytes < MIN_BOOTSTRAP_DISK_BYTES {
+                return Err(CliError::new(
+                    DeployErrorCode::DiskSpaceLow,
+                    "Insufficient free disk space (minimum 4 GiB required).",
+                )
+                .with_action(
+                    "free-disk",
+                    Some("Free at least 4 GiB of disk space.".to_owned()),
+                ));
+            }
+
+            let existing_manifest =
+                InstallationManifest::read_optional(&ctx.paths.manifest_file())?;
+            let provider = resolve_engine_provider(
+                args.engine,
+                existing_manifest.as_ref(),
+                ctx.runner.as_ref(),
+            )?;
+            chosen_provider = Some(provider.clone());
+            emitter.emit_stage(
+                "detect",
+                "completed",
+                &format!(
+                    "Selected engine `{}` on port {api_port}",
+                    provider.kind().as_str()
+                ),
+            );
+
+            // Stage 2: engine
+            current_stage = "engine";
+            check_cancel(cancel_file.as_deref())?;
+            if provider.kind().is_managed() {
+                emitter.emit_stage(
+                    "engine",
+                    "started",
+                    "Ensuring managed container engine is ready",
+                );
+                let det = provider.ensure_ready(ctx.runner.as_ref())?;
+                emitter.emit_stage(
+                    "engine",
+                    "completed",
+                    &format!("Managed engine ready (docker={:?})", det.docker_version),
+                );
+            } else {
+                let det = provider.ensure_ready(ctx.runner.as_ref())?;
+                emitter.emit_stage(
+                    "engine",
+                    "skipped",
+                    &format!("Using external Docker engine {:?}", det.docker_version),
+                );
+            }
+
+            // Stage 3: release (P1-5: always download & verify via compose_release_urls + SHA256SUMS + Sigstore)
+            current_stage = "release";
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage(
+                "release",
+                "started",
+                "Fetching and verifying dual-container Compose release",
+            );
+            let version = args
+                .version
+                .clone()
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            let repo = args.repository.as_deref().unwrap_or(DEFAULT_REPOSITORY);
+
+            let compose_urls = match &args.compose_url {
+                Some(u) => vec![u.clone()],
+                None => compose_release_urls(repo, &version),
+            };
+            emitter.emit_log(
+                Some("release"),
+                &format!("Downloading compose from {}", compose_urls[0]),
+            );
+            let compose_bytes =
+                download_with_fallback(&compose_urls, Duration::from_secs(30)).await?;
+
+            let sums_text = match &args.checksum_url {
+                Some(cu) => String::from_utf8_lossy(
+                    &download_with_fallback(std::slice::from_ref(cu), Duration::from_secs(20))
+                        .await?,
+                )
+                .into_owned(),
+                None if args.allow_unsigned && args.compose_url.is_some() => {
+                    format!("{}  compose.yaml\n", sha256_hex(&compose_bytes))
+                }
+                None => String::from_utf8_lossy(
+                    &download_with_fallback(
+                        &checksums_release_urls(repo, &version),
+                        Duration::from_secs(20),
+                    )
+                    .await?,
+                )
+                .into_owned(),
+            };
+
+            let sig_bytes = if args.allow_unsigned {
+                None
+            } else {
+                let sig_urls = match &args.signature_url {
+                    Some(su) => vec![su.clone()],
+                    None => signature_release_urls(repo, &version),
+                };
+                Some(download_with_fallback(&sig_urls, Duration::from_secs(20)).await?)
+            };
+
+            verify_compose_release(
+                &compose_bytes,
+                &sums_text,
+                sig_bytes.as_deref(),
+                repo,
+                args.allow_unsigned,
+            )?;
+            let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();
+            emitter.emit_stage(
+                "release",
+                "completed",
+                &format!("Verified BotSeat {version} compose definition"),
+            );
+
+            // Stage 4: configure (P1-4: preserve existing 4 secrets & settings if re-bootstrapping!)
+            current_stage = "configure";
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage(
+                "configure",
+                "started",
+                "Writing atomic 0600 configuration files",
+            );
+            let (comp_mem, desk_mem) = default_memory_limits(host.memory_bytes);
+            let concurrency = default_worker_concurrency(host.cpu_cores);
+            let mut file_env =
+                default_personal_env(&version, api_port, comp_mem, desk_mem, concurrency);
+            // Preserve any existing valid secrets & user overrides from existing `.env`.
+            for (k, v) in &prior_env_map {
+                let keep_secret =
+                    REQUIRED_SECRET_KEYS.contains(&k.as_str()) && v.trim().len() >= 32;
+                let keep_extra = !file_env.contains_key(k) && k != "BOTSEAT_SPACE_MODE";
+                if keep_secret || keep_extra {
+                    file_env.insert(k.clone(), v.clone());
+                }
+            }
+            for k in [
+                "BOTSEAT_SERVER_KIND",
+                "BOTSEAT_DB_MODE",
+                "DATABASE_URL",
+                "BOTSEAT_HUB_URL",
+                "BOTSEAT_ENTERPRISE_ID",
+                "BOTSEAT_HUB_INSTANCE_TOKEN",
+            ] {
+                if let Some(v) = ctx.env.get(k)
+                    && !v.trim().is_empty()
+                {
+                    file_env.insert(k.to_owned(), v.trim().to_owned());
+                }
+            }
+            let resolved = SpaceEnvResolver::resolve(&ctx.env, &file_env)?;
+            file_env.insert(
+                "BOTSEAT_SERVER_KIND".to_owned(),
+                resolved.server_kind.as_str().to_owned(),
+            );
+            file_env.insert(
+                "BOTSEAT_DB_MODE".to_owned(),
+                resolved.db_mode.as_str().to_owned(),
+            );
+            emitter.redactor.register_env_map(&file_env);
+
+            ensure_dir_0700(&ctx.paths.root)?;
+            write_atomic_0600(&ctx.paths.compose_file(), compose_yaml.as_bytes())?;
+            if fresh_install {
+                created_files.push(ctx.paths.compose_file());
+            }
+            write_env_file(&ctx.paths.env_file(), &file_env)?;
+            if fresh_install {
+                created_files.push(ctx.paths.env_file());
+            }
+
+            let mut manifest = existing_manifest.unwrap_or_else(|| {
+                InstallationManifest::new(
+                    &version,
+                    repo,
+                    compose_urls[0].clone(),
+                    DEFAULT_PROJECT_NAME,
+                    provider.kind(),
+                )
+            });
+            manifest.version = version.clone();
+            manifest.updated_at = Utc::now().to_rfc3339();
+            manifest.write(&ctx.paths.manifest_file())?;
+            if fresh_install {
+                created_files.push(ctx.paths.manifest_file());
+            }
+            emitter.emit_stage(
+                "configure",
+                "completed",
+                "Configuration written with mode 0600",
+            );
+
+            // Stage 5: pull (with managed-engine multi-mirror probe + retry emitting `pull-retry`)
+            current_stage = "pull";
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage(
+                "pull",
+                "started",
+                "Pulling dual-container images (worker + computer)",
+            );
+            let project = ComposeProject::from_installation(&ctx.paths, &manifest);
+            project.check_no_legacy_volume_conflict(
+                provider.as_ref(),
+                ctx.runner.as_ref(),
+                &resolved,
+            )?;
+
+            let mut extra_pull_files = Vec::new();
+            if provider.kind().is_managed() {
+                let fastest =
+                    select_fastest_image_prefix(DEFAULT_IMAGE_MIRRORS, Duration::from_secs(3))
+                        .await;
+                if let Ok(ov_path) =
+                    write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
+                {
+                    extra_pull_files.push(ov_path.display().to_string());
+                }
+            }
+
+            let mut pull_ok = false;
+            let mut last_pull_err = String::new();
+            for attempt in 1..=PULL_MAX_ATTEMPTS {
+                check_cancel(cancel_file.as_deref())?;
+                let proj_c = project.clone();
+                let prov_c = provider.clone();
+                let runner_c = ctx.runner.clone();
+                let extra_c = extra_pull_files.clone();
+                let pull_out = tokio::task::spawn_blocking(move || {
+                    proj_c.pull(prov_c.as_ref(), runner_c.as_ref(), &extra_c)
+                })
+                .await
+                .map_err(|e| CliError::unknown(format!("Pull task panicked: {e}")))??;
+                if pull_out.success() {
+                    pull_ok = true;
+                    break;
+                }
+                last_pull_err = pull_out.stderr.trim().to_owned();
+                if attempt < PULL_MAX_ATTEMPTS {
+                    emitter.emit_pull_retry(
+                        attempt,
+                        PULL_MAX_ATTEMPTS,
+                        &format!("Image pull failed, retrying: {last_pull_err}"),
+                    );
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+            if !pull_ok {
+                return Err(CliError::new(
+                    DeployErrorCode::ImagePullFailed,
+                    format!("Failed to pull BotSeat images: {last_pull_err}"),
+                ));
+            }
+            emitter.emit_stage("pull", "completed", "Images ready");
+
+            // Stage 6: start
+            current_stage = "start";
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage(
+                "start",
+                "started",
+                "Starting dual-container stack (worker + computer)",
+            );
+            let proj_up = project.clone();
+            let prov_up = provider.clone();
+            let runner_up = ctx.runner.clone();
+            let up_out = tokio::task::spawn_blocking(move || {
+                proj_up.up(prov_up.as_ref(), runner_up.as_ref())
+            })
+            .await
+            .map_err(|e| CliError::unknown(format!("Start task panicked: {e}")))??;
+            if !up_out.success() {
+                return Err(CliError::new(
+                    DeployErrorCode::StackStartFailed,
+                    format!("Failed to start stack: {}", up_out.stderr.trim()),
+                ));
+            }
+            stack_started = true;
+            emitter.emit_stage("start", "completed", "Dual-container stack started");
+
+            // Stage 7: health
+            current_stage = "health";
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage("health", "started", "Waiting for /api/v0/health readiness");
+            let token = file_env
+                .get("BOTSEAT_CONTROL_TOKEN")
+                .cloned()
+                .unwrap_or_default();
+            let client = match &ctx.control_base_url_override {
+                Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
+                None => ControlApiClient::new(api_port, token, Duration::from_secs(5))?,
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                check_cancel(cancel_file.as_deref())?;
+                if let Ok(h) = client.health().await
+                    && h.status.eq_ignore_ascii_case("ready")
+                {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(CliError::new(
+                        DeployErrorCode::HealthTimeout,
+                        "Timed out waiting for BotSeat /api/v0/health to become ready.",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            emitter.emit_stage("health", "completed", "Service health ready");
+
+            // Stage 8: owner (credentials injected strictly via worker stdin, NEVER argv!)
+            current_stage = "owner";
+            check_cancel(cancel_file.as_deref())?;
+            emitter.emit_stage(
+                "owner",
+                "started",
+                "Configuring initial owner credentials via worker stdin",
+            );
+            let owner_stdin = serde_json::json!({
+                "operation": "setup",
+                "username": payload.owner.username.trim(),
+                "password": payload.owner.password,
+            });
+            let mut exec_spec = provider
+                .compose_command(
+                    &ctx.paths,
+                    manifest.effective_project_name(),
+                    &project.compose_files(),
+                    &[
+                        "exec".to_owned(),
+                        "--no-TTY".to_owned(),
+                        "worker".to_owned(),
+                        "botseat-daemon".to_owned(),
+                        "owner-credentials".to_owned(),
+                    ],
+                )
+                .timeout(Some(Duration::from_secs(30)));
+            exec_spec.stdin = Some(serde_json::to_vec(&owner_stdin)?);
+            let owner_out = ctx.runner.run(&exec_spec)?;
+            if !owner_out.success() {
+                return Err(CliError::new(
+                    DeployErrorCode::OwnerCreateFailed,
+                    format!(
+                        "Failed to create owner account: {}",
+                        emitter.redactor.redact(owner_out.stderr.trim())
+                    ),
+                ));
+            }
+
+            manifest.owner_username = Some(payload.owner.username.trim().to_owned());
+            manifest.updated_at = Utc::now().to_rfc3339();
+            manifest.write(&ctx.paths.manifest_file())?;
+            DeployState::remove_if_exists(&ctx.paths.deploy_state_file());
+            emitter.emit_stage("owner", "completed", "Owner account configured");
+
+            Ok(serde_json::json!({
+                "url": format!("http://127.0.0.1:{api_port}"),
+                "username": payload.owner.username.trim(),
+                "directory": ctx.paths.root.display().to_string(),
+                "engine": provider.kind().as_str(),
+                "version": version,
+            }))
+        };
+
+        tokio::select! {
+            res = work => res,
+            _ = term_signals.recv() => {
+                Err(CliError::cancelled("Bootstrap cancelled by termination signal (SIGINT/SIGTERM)."))
+            }
+        }
+    };
+
+    match run_res {
+        Ok(result) => {
+            emitter.emit_result(result);
+            if args.json_progress {
+                if ctx.stream_stdout {
+                    Ok(String::new())
+                } else {
+                    Ok(emitter.output_lines.join("\n"))
+                }
+            } else {
+                Ok(format!(
+                    "BotSeat bootstrap complete for user `{}`.",
+                    payload.owner.username.trim()
+                ))
+            }
+        }
+        Err(err) => {
+            // Roll back cleanly: stop any started stack, delete fresh files or restore prior config!
+            if stack_started && let Some(prov) = &chosen_provider {
+                let proj = ComposeProject::new(ctx.paths.clone(), DEFAULT_PROJECT_NAME);
+                let _ = proj.down(prov.as_ref(), ctx.runner.as_ref(), false);
+            }
+            if fresh_install {
+                for f in created_files {
+                    let _ = std::fs::remove_file(f);
+                }
+            } else {
+                if let Some(b) = prior_env_bytes {
+                    let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+                }
+                if let Some(b) = prior_compose_bytes {
+                    let _ = write_atomic_0600(&ctx.paths.compose_file(), &b);
+                }
+                if let Some(b) = prior_manifest_bytes {
+                    let _ = write_atomic_0600(&ctx.paths.manifest_file(), &b);
+                }
+            }
+            emitter.emit_error(current_stage, &err);
+            Err(err.with_stage(current_stage))
+        }
+    }
+}
+
+fn check_cancel(cancel_file: Option<&str>) -> CliResult<()> {
+    if let Some(path) = cancel_file
+        && Path::new(path).exists()
+    {
+        return Err(CliError::cancelled("Bootstrap cancelled via cancel file."));
+    }
+    Ok(())
+}
+
+fn open_bootstrap_log(logs_dir: &Path) -> CliResult<std::fs::File> {
+    ensure_dir_0700(logs_dir)?;
+    if let Ok(entries) = std::fs::read_dir(logs_dir) {
+        let mut logs: Vec<std::path::PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("bootstrap-") && n.ends_with(".log"))
+            })
+            .collect();
+        logs.sort();
+        while logs.len() >= 5 {
+            let oldest = logs.remove(0);
+            let _ = std::fs::remove_file(oldest);
+        }
+    }
+    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let short = &Uuid::new_v4().to_string()[..8];
+    create_exclusive_0600(&logs_dir.join(format!("bootstrap-{ts}-{short}.log")))
+}

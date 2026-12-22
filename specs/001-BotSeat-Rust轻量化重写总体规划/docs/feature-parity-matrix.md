@@ -51,16 +51,16 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-007` | 跨平台单静态二进制 `botseat`（支持 `--dir`、中英文双语 `--help`、标准退出码 `0`/`2`） | 基础 CLI | `SIMPLIFY` | Linux/macOS/Windows 构建产物 + 冷启动 `<20ms` 校验 | `TODO` |
-| `FP-008` | `install` / `setup` / `bootstrap`（仅 stdin 读凭据 JSON + `--json-progress` 流式输出） | 基础 CLI | `KEEP` | CLI E2E（验证凭据绝不出现在进程参数与日志） | `TODO` |
-| `FP-009` | `status` / `health`（纯只读 `--json`）与 `doctor`（容器/DB/队列/Computer/短推理深度探测） | 基础 CLI | `KEEP` | CLI E2E 退出码与模拟故障诊断报告验证 | `TODO` |
-| `FP-010` | `update` 持久化升级作业（断线附着进度、SHA-256 与签名校验、健康失败回滚、`--when-idle`）与更新通道选择 | 基础 + 演进 | `KEEP` | 模拟升级断线重连、坏包拒装与启动失败自动回滚 E2E | `TODO` |
-| `FP-011` | `start` / `stop` / `restart` / `logs` / `containers` / `uninstall`（默认保数据，`--purge` 全清） | 基础 CLI | `KEEP` | 容器栈启停与卸载清理回归测试 | `TODO` |
-| `FP-012` | `provider`（`list`/`login`/`logout`/`add`/`remove`，禁删激活项）、`model`（含只读 `usage`）与 `account update` | 基础 CLI | `KEEP` | CLI E2E + 改密全端会话吊销联动验证 | `TODO` |
-| `FP-013` | `engine`（外部 Docker 与托管 Lima/WSL2 引擎状态/启停/升级回滚）与 `resources`（内存/CPU/并发配额） | 演进能力 | `KEEP` | `engine status --json` 与 `resources set` 边界测试 | `TODO` |
-| `FP-014` | `proxy`（stdin JSON 配置与连通性测试）、`autostart`（开机自启）、`notifications`（APNs `.p8` 加密导入） | 基础 + 演进 | `KEEP` | 代理测试与 APNs 签名本地校验黑盒测试 | `TODO` |
-| `FP-015` | 远程访问多模式：`tailscale`（私有 HTTPS 映射、绝不开 Funnel、失败回滚）与公网反向代理/自动 HTTPS 支持 | 基础运维 | `KEEP` | `tailscale status/enable/disable` 模拟与回滚测试 | `TODO` |
-| `FP-016` | 升级前自动备份、磁盘空间维护与旧镜像清理（`disk-maintenance`） | 基础运维 | `KEEP` | 升级备份留存与退役镜像清理验证 | `TODO` |
+| `FP-007` | 跨平台单静态二进制 `botseat`（支持 `--dir`、中英文双语 `--help`、标准退出码 `0`/`2`） | 基础 CLI | `SIMPLIFY` | Linux/macOS/Windows 构建产物 + 冷启动 `<20ms` 校验 | `DONE` |
+| `FP-008` | `install` / `setup` / `bootstrap`（仅 stdin 读凭据 JSON + `--json-progress` 流式输出） | 基础 CLI | `KEEP` | CLI E2E（验证凭据绝不出现在进程参数与日志） | `DONE` |
+| `FP-009` | `status` / `health`（纯只读 `--json`）与 `doctor`（容器/DB/队列/Computer/短推理深度探测） | 基础 CLI | `KEEP` | CLI E2E 退出码与模拟故障诊断报告验证 | `DONE` |
+| `FP-010` | `update` 持久化升级作业（断线附着进度、SHA-256 与签名校验、健康失败回滚、`--when-idle`）与更新通道选择 | 基础 + 演进 | `KEEP` | 模拟升级断线重连、坏包拒装与启动失败自动回滚 E2E | `DONE` |
+| `FP-011` | `start` / `stop` / `restart` / `logs` / `containers` / `uninstall`（默认保数据，`--purge` 全清） | 基础 CLI | `KEEP` | 容器栈启停与卸载清理回归测试 | `DONE` |
+| `FP-012` | `provider`（`list`/`login`/`logout`/`add`/`remove`，禁删激活项）、`model`（含只读 `usage`）与 `account update` | 基础 CLI | `KEEP` | CLI E2E + 改密全端会话吊销联动验证 | `DONE` |
+| `FP-013` | `engine`（外部 Docker 与托管 Lima/WSL2 引擎状态/启停/升级回滚）与 `resources`（内存/CPU/并发配额） | 演进能力 | `KEEP` | `engine status --json` 与 `resources set` 边界测试 | `DONE` |
+| `FP-014` | `proxy`（stdin JSON 配置与连通性测试）、`autostart`（开机自启）、`notifications`（APNs `.p8` 加密导入） | 基础 + 演进 | `KEEP` | 代理测试与 APNs 签名本地校验黑盒测试 | `DONE` |
+| `FP-015` | 远程访问多模式：`tailscale`（私有 HTTPS 映射、绝不开 Funnel、失败回滚）与公网反向代理/自动 HTTPS 支持 | 基础运维 | `KEEP` | `tailscale status/enable/disable` 模拟与回滚测试 | `DONE` |
+| `FP-016` | 升级前自动备份、磁盘空间维护与旧镜像清理（`disk-maintenance`） | 基础运维 | `KEEP` | 升级备份留存与退役镜像清理验证 | `DONE` |
 
 ---
 

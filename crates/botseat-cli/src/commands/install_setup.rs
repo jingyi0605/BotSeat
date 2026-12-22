@@ -1,0 +1,533 @@
+//! Interactive `botseat install` & `botseat setup` commands (`FP-008`, `FP-015`):
+//! - Default `install` downloads and verifies release Compose (`SHA256SUMS` + Sigstore) (P1-5)
+//! - Preserves existing 4 secrets & restores prior configuration on failure (P1-4)
+//! - Interactive wizard supports all 6 remote access modes, `--advanced`, `--no-setup`,
+//!   restarting stack after `setup` changes, and waiting for `/api/v0/health` after `install` (P1-6).
+
+use std::collections::BTreeMap;
+use std::io::BufRead;
+use std::time::Duration;
+
+use crate::args::{EngineSelector, InstallArgs, SetupArgs};
+use crate::commands::CommandContext;
+use crate::compose::ComposeProject;
+use crate::config::atomic::{ensure_dir_0700, write_atomic_0600};
+use crate::config::env::{
+    REQUIRED_SECRET_KEYS, SpaceEnvResolver, default_personal_env, read_env_file, write_env_file,
+};
+use crate::config::manifest::{
+    DEFAULT_PROJECT_NAME, DEFAULT_REPOSITORY, InstallationManifest, validate_project_name,
+};
+use crate::control_api::ControlApiClient;
+use crate::engine::{
+    default_memory_limits, default_worker_concurrency, detect_host_resources, provider_for_kind,
+    resolve_engine_provider,
+};
+use crate::errors::{CliError, CliResult, DeployErrorCode};
+use crate::guards::lock::{OperationLockGuard, ensure_no_pending_engine_recovery};
+use crate::release::image_pull::{
+    DEFAULT_IMAGE_MIRRORS, select_fastest_image_prefix, write_compose_image_override,
+};
+use crate::release::verify::{sha256_hex, verify_compose_release};
+use crate::release::{
+    checksums_release_urls, compose_release_urls, download_with_fallback, signature_release_urls,
+};
+
+/// Supported 6 remote access modes (Spec 003 Requirement 9.1).
+pub const VALID_ACCESS_MODES: &[&str] =
+    &["local", "private", "tailscale", "https", "proxy", "http"];
+
+/// Apply remote access mode settings to `.env`, enforcing loopback bind hosts and HTTPS public URL
+/// for `https`, `proxy`, and `tailscale` modes.
+pub fn apply_access_mode_to_env(
+    env: &mut BTreeMap<String, String>,
+    mode: &str,
+    public_url: Option<&str>,
+    public_domain: Option<&str>,
+    enable_voice_local: bool,
+) -> CliResult<()> {
+    let m = mode.trim().to_ascii_lowercase();
+    if !VALID_ACCESS_MODES.contains(&m.as_str()) {
+        return Err(CliError::invalid_input(format!(
+            "Unsupported access mode `{mode}`. Allowed: {}",
+            VALID_ACCESS_MODES.join(", ")
+        )));
+    }
+
+    env.insert("BOTSEAT_ACCESS_MODE".to_owned(), m.clone());
+
+    let mut profiles = vec!["direct".to_owned()];
+    match m.as_str() {
+        "local" => {
+            env.insert("BOTSEAT_BIND_HOST".to_owned(), "127.0.0.1".to_owned());
+            env.insert(
+                "BOTSEAT_VIEWER_BIND_HOST".to_owned(),
+                "127.0.0.1".to_owned(),
+            );
+            env.remove("BOTSEAT_PUBLIC_URL");
+            env.remove("BOTSEAT_PUBLIC_DOMAIN");
+        }
+        "private" | "http" => {
+            env.insert("BOTSEAT_BIND_HOST".to_owned(), "0.0.0.0".to_owned());
+            env.insert("BOTSEAT_VIEWER_BIND_HOST".to_owned(), "0.0.0.0".to_owned());
+            if let Some(u) = public_url {
+                env.insert("BOTSEAT_PUBLIC_URL".to_owned(), u.to_owned());
+            }
+        }
+        "https" | "proxy" | "tailscale" => {
+            env.insert("BOTSEAT_BIND_HOST".to_owned(), "127.0.0.1".to_owned());
+            env.insert(
+                "BOTSEAT_VIEWER_BIND_HOST".to_owned(),
+                "127.0.0.1".to_owned(),
+            );
+            if let Some(u) = public_url {
+                if !u.starts_with("https://") {
+                    return Err(CliError::invalid_input(format!(
+                        "Access mode `{m}` requires an `https://` public URL (got `{u}`)."
+                    )));
+                }
+                env.insert("BOTSEAT_PUBLIC_URL".to_owned(), u.to_owned());
+            }
+            if m == "https" {
+                let domain = public_domain
+                    .filter(|d| !d.trim().is_empty())
+                    .ok_or_else(|| {
+                        CliError::invalid_input(
+                            "Access mode `https` (built-in Caddy) requires a public domain.",
+                        )
+                    })?;
+                env.insert("BOTSEAT_PUBLIC_DOMAIN".to_owned(), domain.to_owned());
+                if public_url.is_none() {
+                    env.insert("BOTSEAT_PUBLIC_URL".to_owned(), format!("https://{domain}"));
+                }
+                profiles.push("https".to_owned());
+            }
+        }
+        _ => {}
+    }
+
+    if enable_voice_local {
+        profiles.push("voice-local".to_owned());
+    }
+    env.insert("COMPOSE_PROFILES".to_owned(), profiles.join(","));
+    Ok(())
+}
+
+/// Interactive wizard answers collected from TTY / stdin lines.
+#[derive(Debug, Default)]
+struct WizardAnswers {
+    access_mode: Option<String>,
+    public_domain: Option<String>,
+    public_url: Option<String>,
+    api_port: Option<u16>,
+    voice_local: bool,
+}
+
+fn read_wizard_answers(ctx: &CommandContext, advanced: bool) -> WizardAnswers {
+    // Support scripted/TTY line-by-line wizard answers from stdin_data (in tests) or interactive TTY.
+    let mut lines: Vec<String> = if let Some(raw) = &ctx.stdin_data {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .collect()
+    } else if ctx.is_tty {
+        let mut collected = Vec::new();
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut buf = String::new();
+        eprintln!(
+            "{}",
+            ctx.language.text(
+                "Select remote access mode [local/private/tailscale/https/proxy/http] (default: local):",
+                "选择远程访问模式 [local/private/tailscale/https/proxy/http]（默认 local）："
+            )
+        );
+        if lock.read_line(&mut buf).is_ok() {
+            collected.push(buf.trim().to_owned());
+        }
+        if matches!(collected.first().map(String::as_str), Some("https")) {
+            buf.clear();
+            eprintln!(
+                "{}",
+                ctx.language.text(
+                    "Enter public HTTPS domain (e.g. botseat.example.com):",
+                    "请输入公网 HTTPS 域名（如 botseat.example.com）："
+                )
+            );
+            if lock.read_line(&mut buf).is_ok() {
+                collected.push(buf.trim().to_owned());
+            }
+        } else if matches!(
+            collected.first().map(String::as_str),
+            Some("proxy" | "http")
+        ) {
+            buf.clear();
+            eprintln!(
+                "{}",
+                ctx.language
+                    .text("Enter public URL:", "请输入公开访问地址：")
+            );
+            if lock.read_line(&mut buf).is_ok() {
+                collected.push(buf.trim().to_owned());
+            }
+        }
+        if advanced {
+            buf.clear();
+            eprintln!(
+                "{}",
+                ctx.language.text(
+                    "API host port (default 8787):",
+                    "宿主机 API 端口（默认 8787）："
+                )
+            );
+            if lock.read_line(&mut buf).is_ok() {
+                collected.push(buf.trim().to_owned());
+            }
+            buf.clear();
+            eprintln!(
+                "{}",
+                ctx.language.text(
+                    "Enable offline voice-local profile? [y/N]:",
+                    "是否启用个人离线语音容器 voice-local？[y/N]："
+                )
+            );
+            if lock.read_line(&mut buf).is_ok() {
+                collected.push(buf.trim().to_owned());
+            }
+        }
+        collected
+    } else {
+        Vec::new()
+    };
+
+    let mut ans = WizardAnswers::default();
+    let mut iter = lines.drain(..);
+    if let Some(mode) = iter.next().filter(|s| !s.is_empty()) {
+        if mode == "https" {
+            ans.public_domain = iter.next().filter(|s| !s.is_empty());
+        } else if mode == "proxy" || mode == "http" {
+            ans.public_url = iter.next().filter(|s| !s.is_empty());
+        }
+        ans.access_mode = Some(mode);
+    }
+    if advanced {
+        if let Some(port_s) = iter.next().filter(|s| !s.is_empty()) {
+            ans.api_port = port_s.parse::<u16>().ok();
+        }
+        if let Some(vl) = iter.next() {
+            ans.voice_local =
+                matches!(vl.to_ascii_lowercase().as_str(), "y" | "yes" | "1" | "true");
+        }
+    }
+    ans
+}
+
+pub async fn run_install(ctx: &CommandContext, args: &InstallArgs) -> CliResult<String> {
+    ensure_no_pending_engine_recovery(&ctx.paths)?;
+    let _lock = OperationLockGuard::acquire(&ctx.paths, "install")?;
+
+    let project_name = args.project_name.as_deref().unwrap_or(DEFAULT_PROJECT_NAME);
+    validate_project_name(project_name)?;
+
+    let version = args
+        .version
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let repo = args.repository.as_deref().unwrap_or(DEFAULT_REPOSITORY);
+
+    let prior_manifest = InstallationManifest::read_optional(&ctx.paths.manifest_file())?;
+    let prior_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
+    let prior_compose_bytes = std::fs::read(ctx.paths.compose_file()).ok();
+    let prior_manifest_bytes = std::fs::read(ctx.paths.manifest_file()).ok();
+    let prior_env_map = read_env_file(&ctx.paths.env_file()).unwrap_or_default();
+
+    let provider = resolve_engine_provider(
+        EngineSelector::Auto,
+        prior_manifest.as_ref(),
+        ctx.runner.as_ref(),
+    )?;
+    provider.ensure_ready(ctx.runner.as_ref())?;
+
+    // P1-5: Always download & verify release Compose from compose_url or official GitHub release URLs.
+    let compose_urls = match &args.compose_url {
+        Some(u) => vec![u.clone()],
+        None => compose_release_urls(repo, &version),
+    };
+    let compose_bytes = download_with_fallback(&compose_urls, Duration::from_secs(30)).await?;
+    let sums = match &args.checksum_url {
+        Some(cu) => String::from_utf8_lossy(
+            &download_with_fallback(std::slice::from_ref(cu), Duration::from_secs(20)).await?,
+        )
+        .into_owned(),
+        None if args.allow_unsigned && args.compose_url.is_some() => {
+            format!("{}  compose.yaml\n", sha256_hex(&compose_bytes))
+        }
+        None => String::from_utf8_lossy(
+            &download_with_fallback(
+                &checksums_release_urls(repo, &version),
+                Duration::from_secs(20),
+            )
+            .await?,
+        )
+        .into_owned(),
+    };
+    let sig = if args.allow_unsigned {
+        None
+    } else {
+        let urls = match &args.signature_url {
+            Some(su) => vec![su.clone()],
+            None => signature_release_urls(repo, &version),
+        };
+        Some(download_with_fallback(&urls, Duration::from_secs(20)).await?)
+    };
+    verify_compose_release(
+        &compose_bytes,
+        &sums,
+        sig.as_deref(),
+        repo,
+        args.allow_unsigned,
+    )?;
+    let compose_yaml = String::from_utf8_lossy(&compose_bytes).into_owned();
+
+    let host = detect_host_resources(&ctx.paths.root);
+    let (comp_mem, desk_mem) = default_memory_limits(host.memory_bytes);
+    let concurrency = default_worker_concurrency(host.cpu_cores);
+    let mut env_map = default_personal_env(&version, 8787, comp_mem, desk_mem, concurrency);
+
+    // P1-4: Preserve existing 4 required secrets & existing settings if reinstalling.
+    for (k, v) in &prior_env_map {
+        let keep_secret = REQUIRED_SECRET_KEYS.contains(&k.as_str()) && v.trim().len() >= 32;
+        let keep_extra = !env_map.contains_key(k) && k != "BOTSEAT_SPACE_MODE";
+        if keep_secret || keep_extra {
+            env_map.insert(k.clone(), v.clone());
+        }
+    }
+
+    for k in [
+        "BOTSEAT_SERVER_KIND",
+        "BOTSEAT_DB_MODE",
+        "DATABASE_URL",
+        "BOTSEAT_HUB_URL",
+        "BOTSEAT_ENTERPRISE_ID",
+        "BOTSEAT_HUB_INSTANCE_TOKEN",
+    ] {
+        if let Some(v) = ctx.env.get(k)
+            && !v.trim().is_empty()
+        {
+            env_map.insert(k.to_owned(), v.trim().to_owned());
+        }
+    }
+
+    // P1-6: Unless `--no-setup`, apply interactive wizard answers.
+    if !args.no_setup {
+        let ans = read_wizard_answers(ctx, args.advanced);
+        if let Some(port) = ans.api_port {
+            env_map.insert("BOTSEAT_API_PORT".to_owned(), port.to_string());
+        }
+        if let Some(mode) = &ans.access_mode {
+            apply_access_mode_to_env(
+                &mut env_map,
+                mode,
+                ans.public_url.as_deref(),
+                ans.public_domain.as_deref(),
+                ans.voice_local,
+            )?;
+        }
+    }
+
+    let resolved = SpaceEnvResolver::resolve(&ctx.env, &env_map)?;
+    env_map.insert(
+        "BOTSEAT_SERVER_KIND".to_owned(),
+        resolved.server_kind.as_str().to_owned(),
+    );
+    env_map.insert(
+        "BOTSEAT_DB_MODE".to_owned(),
+        resolved.db_mode.as_str().to_owned(),
+    );
+
+    let apply_res: CliResult<()> = async {
+        ensure_dir_0700(&ctx.paths.root)?;
+        write_atomic_0600(&ctx.paths.compose_file(), compose_yaml.as_bytes())?;
+        write_env_file(&ctx.paths.env_file(), &env_map)?;
+
+        let mut manifest = prior_manifest.clone().unwrap_or_else(|| {
+            InstallationManifest::new(
+                &version,
+                repo,
+                compose_urls[0].clone(),
+                project_name,
+                provider.kind(),
+            )
+        });
+        manifest.version = version.clone();
+        manifest.updated_at = chrono::Utc::now().to_rfc3339();
+        manifest.write(&ctx.paths.manifest_file())?;
+
+        let project = ComposeProject::from_installation(&ctx.paths, &manifest);
+        project.check_no_legacy_volume_conflict(
+            provider.as_ref(),
+            ctx.runner.as_ref(),
+            &resolved,
+        )?;
+
+        let mut extra_pull = Vec::new();
+        if let Some(prefix) = &args.image_prefix {
+            if let Ok(ov) =
+                write_compose_image_override(&ctx.paths, &compose_bytes, prefix, &version)
+            {
+                extra_pull.push(ov.display().to_string());
+            }
+        } else if provider.kind().is_managed() {
+            let fastest =
+                select_fastest_image_prefix(DEFAULT_IMAGE_MIRRORS, Duration::from_secs(3)).await;
+            if let Ok(ov) =
+                write_compose_image_override(&ctx.paths, &compose_bytes, &fastest, &version)
+            {
+                extra_pull.push(ov.display().to_string());
+            }
+        }
+
+        let pull = project.pull(provider.as_ref(), ctx.runner.as_ref(), &extra_pull)?;
+        if !pull.success() {
+            return Err(CliError::new(
+                DeployErrorCode::ImagePullFailed,
+                format!(
+                    "Failed to pull dual-container images: {}",
+                    pull.stderr.trim()
+                ),
+            ));
+        }
+        let up = project.up(provider.as_ref(), ctx.runner.as_ref())?;
+        if !up.success() {
+            return Err(CliError::new(
+                DeployErrorCode::StackStartFailed,
+                format!("Failed to start dual-container stack: {}", up.stderr.trim()),
+            ));
+        }
+
+        // P1-6: Wait for `/api/v0/health` readiness after starting stack.
+        let api_port: u16 = env_map
+            .get("BOTSEAT_API_PORT")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8787);
+        let token = env_map
+            .get("BOTSEAT_CONTROL_TOKEN")
+            .cloned()
+            .unwrap_or_default();
+        let client = match &ctx.control_base_url_override {
+            Some(u) => ControlApiClient::with_base_url(u, token, Duration::from_secs(5))?,
+            None => ControlApiClient::new(api_port, token, Duration::from_secs(5))?,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(h) = client.health().await
+                && h.status.eq_ignore_ascii_case("ready")
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CliError::new(
+                    DeployErrorCode::HealthTimeout,
+                    "Timed out waiting for BotSeat /api/v0/health after install.",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = apply_res {
+        // Restore previous configuration cleanly if reinstall failed.
+        if let Some(b) = prior_env_bytes {
+            let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+        }
+        if let Some(b) = prior_compose_bytes {
+            let _ = write_atomic_0600(&ctx.paths.compose_file(), &b);
+        }
+        if let Some(b) = prior_manifest_bytes {
+            let _ = write_atomic_0600(&ctx.paths.manifest_file(), &b);
+        }
+        return Err(err);
+    }
+
+    Ok(format!(
+        "Installed BotSeat {version} into {} (project `{project_name}`, engine `{}`).",
+        ctx.paths.root.display(),
+        provider.kind().as_str()
+    ))
+}
+
+pub async fn run_setup(ctx: &CommandContext, args: &SetupArgs) -> CliResult<String> {
+    if !ctx.paths.is_installed() {
+        let install_args = InstallArgs {
+            advanced: args.advanced,
+            no_setup: false,
+            ..Default::default()
+        };
+        return run_install(ctx, &install_args).await;
+    }
+
+    ensure_no_pending_engine_recovery(&ctx.paths)?;
+    let _lock = OperationLockGuard::acquire(&ctx.paths, "setup")?;
+
+    let manifest = InstallationManifest::read(&ctx.paths.manifest_file())?;
+    let prior_env_bytes = std::fs::read(ctx.paths.env_file()).ok();
+    let mut env_map = read_env_file(&ctx.paths.env_file())?;
+
+    let ans = read_wizard_answers(ctx, args.advanced);
+    let access_mode = ans
+        .access_mode
+        .or_else(|| ctx.env.get("BOTSEAT_SETUP_ACCESS_MODE").cloned())
+        .or_else(|| env_map.get("BOTSEAT_ACCESS_MODE").cloned())
+        .unwrap_or_else(|| "local".to_owned());
+    let public_url = ans
+        .public_url
+        .as_deref()
+        .or_else(|| ctx.env.get("BOTSEAT_SETUP_PUBLIC_URL").map(String::as_str));
+    let public_domain = ans.public_domain.as_deref().or_else(|| {
+        ctx.env
+            .get("BOTSEAT_SETUP_PUBLIC_DOMAIN")
+            .map(String::as_str)
+    });
+    let voice_local = ans.voice_local
+        || ctx.env.get("BOTSEAT_SETUP_VOICE_LOCAL").map(String::as_str) == Some("1");
+    if let Some(port) = ans.api_port {
+        env_map.insert("BOTSEAT_API_PORT".to_owned(), port.to_string());
+    }
+
+    apply_access_mode_to_env(
+        &mut env_map,
+        &access_mode,
+        public_url,
+        public_domain,
+        voice_local,
+    )?;
+    let _ = SpaceEnvResolver::resolve(&ctx.env, &env_map)?;
+    write_env_file(&ctx.paths.env_file(), &env_map)?;
+
+    // P1-6: Apply `.env` changes to running stack via `compose up -d --remove-orphans`, rolling back on failure.
+    let provider = provider_for_kind(manifest.engine.kind);
+    let project = ComposeProject::from_installation(&ctx.paths, &manifest);
+    let up = project.up(provider.as_ref(), ctx.runner.as_ref())?;
+    if !up.success() {
+        if let Some(b) = prior_env_bytes {
+            let _ = write_atomic_0600(&ctx.paths.env_file(), &b);
+        }
+        return Err(CliError::new(
+            DeployErrorCode::StackStartFailed,
+            format!(
+                "Failed to apply updated setup configuration: {}",
+                up.stderr.trim()
+            ),
+        ));
+    }
+
+    Ok(format!(
+        "BotSeat setup updated and applied (accessMode={access_mode}, profiles={}).",
+        env_map
+            .get("COMPOSE_PROFILES")
+            .map(String::as_str)
+            .unwrap_or("direct")
+    ))
+}

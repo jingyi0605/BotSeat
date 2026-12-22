@@ -1,6 +1,12 @@
 # 设计文档 - 单静态二进制 CLI 与双容器编排
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录（开发中增量指引）**
+> 依据 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md) §3.1：
+> 1. **按 `--sandbox` / `BOTSEAT_SANDBOX_PROVIDER` 模式编排**：`docker`（默认双容器 `worker` + `computer`）、`none` 或云沙箱（`e2b`/`daytona`/`boat`/`wuying`）采用 `COMPOSE_PROFILES=worker-only` 仅启单 `worker` 容器、`local-vm`（macOS 26+ Apple Silicon）启动 `worker` 并探测宿主机 Apple `container` CLI；
+> 2. **健康与生命周期按沙箱模式自适应**：当 `BOTSEAT_SANDBOX_PROVIDER != docker` 时，`status`/`doctor`/`start`/`stop`/`restart`/`update` 不再将缺失本地 `computer` 容器判为失败；
+> 3. **清理旧版 OutcomeGo Hub 兼容**：`SpaceEnvResolver` 与 `guards::enterprise` 移除 `OUTCOMEGO_*` 历史前缀回退，统一仅认 `BOTSEAT_*`。
 
 ## 1. 概述
 
@@ -148,12 +154,12 @@ flowchart LR
    - `downloading`：下载并校验新 `compose.yaml` + `SHA256SUMS` + Sigstore 签名 → 写入 `compose.yaml.next` → 预检（磁盘 ≥ 4 GiB、引擎连通、`compose config --quiet`）→ 采集当前镜像集 `previousImages`；
    - `pulling`：拉取新版双容器镜像（托管引擎启用多源测速并写入镜像覆写文件）；
    - **最后空闲关口**：若 `--when-idle`，再次检查 `/api/v0/internal/busy-bots`，忙碌则清理 `compose.yaml.next` 零副作用退出；
-   - `backing-up`：**严禁先停 `worker` 再对已停容器 `exec pg_dump`**。个人内嵌 PG17 模式采用两种合规路径之一：① **维护模式在线备份（默认）**：先 `stop -t 30 computer` 切断沙箱侧写入、排空 `worker` 写入，在 `worker` 与内嵌 PG17 仍运行时执行 `docker compose exec -T worker botseat-daemon db dump --format=plain` 落盘校验并登记 `backup-retention.json`，随后再执行 `stop -t 60 worker`；② **独立 PG-only 离线维护入口**：若需完全离线备份，先停双容器再运行一次性维护命令 `docker compose run --rm --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance --dump`（仅拉起 PG17，禁启 `botseat-daemon` 与自动迁移）。外接 PG17（个人外接或企业外部库）跳过本地 `dropdb`/覆盖式备份，仅 `stop -t 60` 停服；
+   - `backing-up`：**严禁先停 `worker` 再对已停容器 `exec pg_dump`**。个人内嵌 PG17 模式严格对齐 [Spec 004 设计文档](../004-worker合并主进程与事件流/design.md#231-worker-容器双模式启动离线维护入口与-pid-1-60s-优雅停机fp-017) 的两种合规路径：① **维护模式在线备份（默认）**：先 `stop -t 30 computer` 切断沙箱侧写入、排空 `worker` 写入，在 `worker` 与内嵌 PG17 仍运行时执行 `docker compose exec -T worker pg_dump -U botseat -d botseat --clean --if-exists` 落盘校验并登记 `backup-retention.json`，随后再执行 `stop -t 60 worker`；② **独立 PG-only 离线维护入口（降级/离线路径）**：若在线 `exec` 不可用或处于完全离线维护，先停双容器再运行一次性维护命令 `docker compose run --rm --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance -- pg_dump -U botseat -d botseat --clean --if-exists`（仅拉起 PG17，禁启 `botseat-daemon` 与自动迁移）。外接 PG17（个人外接或企业外部库）跳过本地 `dropdb`/覆盖式备份，仅 `stop -t 60` 停服；
    - `restarting`：原子覆盖 `.env`、`compose.yaml`（含 `mem_limit`/`memswap_limit` 与 `stop_grace_period`）、镜像源覆写 → 执行双容器 `up --detach --remove-orphans --wait --wait-timeout 180`；
    - `verifying`：轮询 `/api/v0/health` 直至 `status == "ready"` 且 `release.releaseVersion == target` → 写入新 `installation.json`；
    - `updating-cli`：若存在暂存新版 CLI，等待 Windows follower 退出后原子替换当前可执行文件；
    - **成功收尾**：执行 `retainStackImages()` 与 `retainDatabaseBackups()` → 写入 `status: "complete"`；
-   - **失败回滚（`rolling-back`）**：采集 `compose ps` 与 `worker` 最近 200 行日志追加至 `update.log` → `stop -t 60` 停掉故障新栈 → 恢复旧 `compose.yaml`/`.env`/`compose.local.yaml`/`installation.json` → 个人内嵌模式通过**独立 PG-only 离线维护入口**（`docker compose run --rm --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance --restore` 仅启 PG17、禁自动迁移）还原刚才创建的 SQL 备份 → 重启旧栈并报告最终恢复状态。
+   - **失败回滚（`rolling-back`）**：采集 `compose ps` 与 `worker` 最近 200 行日志追加至 `update.log` → `stop -t 60` 停掉故障新栈 → 恢复旧 `compose.yaml`/`.env`/`compose.local.yaml`/`installation.json` → 个人内嵌模式通过**独立 PG-only 离线维护入口**（`docker compose run --rm -T --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance -- psql -v ON_ERROR_STOP=1 -U botseat -d botseat`，stdin 喂入本次升级前 SQL 备份，仅启 PG17、禁自动迁移）还原刚才创建的 SQL 备份 → 重启旧栈并复验 `/api/v0/health` 报告最终恢复状态（若回滚自身失败则明确输出 `ROLLBACK_FAILED` 与人工恢复路径）。
 
 ## 3. 组件和接口
 
@@ -214,10 +220,12 @@ flowchart LR
   - `GET /api/v0/internal/workspace/token-usage`（`model usage` 只读个人用量查询，字段经严格白名单过滤）
   - `GET/PUT/DELETE /api/internal/server-settings/notifications`（APNs 配置状态读取、热更新与清除）
   - `GET/PUT /api/v0/internal/inference/*`（个人空间模型/服务商目录、OAuth/API Key 登录、自定义服务商管理与模型校验）
-- 容器内一次性指令（仅通过 `docker compose exec --no-TTY worker` + stdin 传参，或离线维护 `docker compose run --rm --no-deps`）：
-  - `botseat-daemon owner-credentials`（接收 `{ "operation": "setup"|"update", "username", "password" }`）
-  - `botseat-daemon db dump`（在线维护模式备份，仅 `BOTSEAT_DB_MODE=embedded`）与 `botseat-worker-init --pg-only-maintenance --dump|--restore`（独立 PG-only 离线备份/恢复，禁启 daemon 与自动迁移）
-  - `botseat-daemon archive export` / `botseat-daemon archive import`（`Portable Archive v1` 跨版本老安装迁移与全量备份）
+- 容器内一次性指令（严格对齐 [Spec 004 设计文档](../004-worker合并主进程与事件流/design.md#231-worker-容器双模式启动离线维护入口与-pid-1-60s-优雅停机fp-017)，仅通过 `docker compose exec -T worker` + stdin 传参，或离线维护 `docker compose run --rm --no-deps --entrypoint botseat-worker-init worker`）：
+  - `botseat-daemon owner-credentials`（仅从 stdin 接收 `{ "operation": "setup"|"update", "username", "password" }`，用户名长度 `3..=30`）
+  - 在线维护模式备份（仅 `BOTSEAT_DB_MODE=embedded`）：`docker compose exec -T worker pg_dump -U botseat -d botseat --clean --if-exists`
+  - 离线 PG-only 维护备份（仅 `BOTSEAT_DB_MODE=embedded`，禁启 daemon 与自动迁移）：`docker compose run --rm --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance -- pg_dump -U botseat -d botseat --clean --if-exists`
+  - 离线 PG-only 维护还原（仅 `BOTSEAT_DB_MODE=embedded`，stdin 喂入备份 SQL）：`docker compose run --rm -T --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance -- psql -v ON_ERROR_STOP=1 -U botseat -d botseat`
+  - `botseat migrate export` / `botseat migrate import`：直连外接 PG17 或通过 `botseat-worker-init --pg-only-maintenance` 临时回环桥接内嵌 PG17，调用 `botseat-db` 原生 `Portable Archive v1`（JSONL + SHA-256 资产清单）完成跨版本迁移与全量导出/导入。
 
 #### 3.3.2 桌面端 ↔ CLI 进程协议
 
@@ -391,7 +399,7 @@ flowchart LR
 - **Windows 单静态自升级文件锁**：Windows 正在运行的 `botseat.exe` 不能原地覆盖，必须严格延续“follower 退出等待 + 暂存路径接力原子替换 + 后台 `UpdateAgent` 拷贝副本运行”的机制，并在 Windows 真机 CI 上回归验证。
 - **托管引擎（Lima / WSL2）宿主机真机差异**：macOS Apple Virtualization 端口转发与 Windows WSL2 NAT/镜像网络探测高度依赖真实宿主环境，除 Mock 单元测试外必须在 M2/M3 阶段安排 macOS 与 Windows 真机冒烟验收。
 
-### 8.2 待确认项
+### 8.2 待确认项与跨 Spec 契约对齐
 
 - 复核 [docs/cli-contract.md](docs/cli-contract.md) 中 `provider` / `model` 与 `worker` 控制面内部端点 `/api/v0/internal/inference/*` 的路径命名，确保与后续 `Spec 004` / `Spec 008` 完全一致；
-- 确认个人内嵌 PG17 模式下 `botseat-daemon db dump / restore` 子命令在 `worker` 镜像中的具体参数约定，并与 `Spec 004` 对齐。
+- **已对齐（跨 Spec 登记）**：个人内嵌 PG17 模式下的 CLI ↔ `worker` 在线/离线数据库维护参数约定已与 [Spec 004 设计文档](../004-worker合并主进程与事件流/design.md#231-worker-容器双模式启动离线维护入口与-pid-1-60s-优雅停机fp-017) 双向锁定为 `docker compose exec -T worker pg_dump -U botseat -d botseat --clean --if-exists` 以及 `botseat-worker-init --pg-only-maintenance -- pg_dump|psql ...`（`-U botseat -d botseat`）。

@@ -1,6 +1,13 @@
 # 设计文档 - `worker` 合并主进程、鉴权、事件流与活动面板
 
-状态：Ready for Review
+状态：Ready for Review（2026-12-22 架构增量修订）
+
+> **2026-12-22 架构修订变更记录（增量适配指引）**
+> 依据 [20261222-Rakazo能力集成决策与后续演进路线图](../../docs/development/20261222-Rakazo能力集成决策与后续演进路线图.md) §3.2（详见 `tasks.md` 阶段 5 增量收口）：
+> 1. **清理旧版 OutcomeGo Hub 过渡兼容**：`SpaceEnvResolver` 移除 `OUTCOMEGO_*` 回退；`HubProxyAuthMiddleware` 移除 `x-outcomego-hub-*` 头组与 `400 hub_proxy_headers_conflict` 分支，仅校验唯一标准头组 `x-botseat-hub-*`；
+> 2. **`worker` 承接大脑与按需 `pi-model-bridge`（方案 B1）**：`docker/worker.Dockerfile` 纳入轻量 Bun 与 `/app/pi-model-bridge`（Unix Socket `/run/botseat/pi-bridge.sock`，总镜像预算调整为 `160–200 MB`），个人模式按需懒启动并支持空闲回收与 `SIGTERM` 同步关闭，企业模式零启动（0 进程、0 内存）；
+> 3. **健康探针按 `BOTSEAT_SANDBOX_PROVIDER` 自适应**：仅 `docker` 模式将本地 `computer:8790` 列为必需核心依赖，`none`（`computer: disabled`）与云沙箱/`local-vm`（`computer: on_demand`）均保持整机 `200 ready`；
+> 4. **预留内部代理与注入点**：在 `botseat-daemon` 预留 `LlmGateway` / `SandboxDriver` 注入点与 `/api/internal/acp-model-proxy/*` 内部受保护代理路由骨架。
 
 ## 1. 概述
 
@@ -86,8 +93,12 @@ flowchart TD
    - **企业空间 Fail-Closed**：只要解析结果为 `enterprise_employee_instance` 或存在任一 `BOTSEAT_*`/`OUTCOMEGO_*` 企业信号（含老 Hub 零改配置仅注入 `OUTCOMEGO_*` 场景），必须满足外部 `DATABASE_URL` 完整有效且禁用内嵌库；否则 PID 1 在**触碰 `/data/postgres` 与调用 `initdb` 前立即 Fail-Closed 非零退出**，严禁回落内嵌库。
    - **外部数据库模式**（个人配置 `BOTSEAT_DB_MODE=external` 或企业完整外部库）：**绝不初始化、绝不拉起内嵌 PG17（0 进程、0 内存）**。
    - **个人内嵌数据库模式**（`BOTSEAT_SERVER_KIND=personal` 且 `BOTSEAT_DB_MODE=embedded`）：挂载新卷 **`botseat_worker_pg`** 到 `/data/postgres`。检查 `/data/postgres/PG_VERSION`：若为空目录，以非 root `postgres` 用户执行 `initdb -D /data/postgres --encoding=UTF8 --locale=C.UTF-8`；拉起内嵌 PG17（仅监听 `127.0.0.1:5432` 或 Unix Socket `/run/postgresql`）并等待 `pg_isready`（上限 30s）；随后校验库中不存在旧版 Prisma/v1 标志表（否则立即 Fail-Closed 终止并提示使用 `Spec 003` `botseat migrate export/import` 迁移）。
-2. **PG-only 离线维护与恢复入口（配合升级备份/回滚）**：
-   - 镜像（`docker/worker.Dockerfile`）保留 `pg_dump` 与 `psql` 二进制；当以 `botseat-worker-init --pg-only-maintenance` 启动一次性维护容器时，PID 1 **仅拉起内嵌 PG17 并执行指定 `pg_dump` 或 `psql` 还原任务，严禁拉起 `botseat-daemon`、严禁触发 `sqlx` 自动迁移**，任务完成后即执行 `pg_ctl stop -m fast` 退出。
+2. **PG-only 离线维护与恢复入口（配合升级备份/回滚，与 [Spec 003 设计文档](../003-单静态二进制CLI与双容器编排/design.md#233-持久化升级与自动回滚状态机) 双向约定）**：
+   - 镜像（`docker/worker.Dockerfile`）保留 `pg_dump` 与 `psql` 二进制，内嵌 PG17 默认库与角色固定为 `-U botseat -d botseat`；
+   - **在线维护模式备份**（`worker` 运行态、`computer` 已停）：CLI 执行 `docker compose exec -T worker pg_dump -U botseat -d botseat --clean --if-exists`；
+   - **离线 PG-only 备份**：CLI 执行 `docker compose run --rm --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance -- pg_dump -U botseat -d botseat --clean --if-exists`；
+   - **离线 PG-only 还原**：CLI 执行 `docker compose run --rm -T --no-deps --entrypoint botseat-worker-init worker --pg-only-maintenance -- psql -v ON_ERROR_STOP=1 -U botseat -d botseat`（stdin 喂入备份 SQL）；
+   - 当以 `botseat-worker-init --pg-only-maintenance -- <cmd...>` 启动一次性维护容器时，PID 1 **仅拉起内嵌 PG17 并执行 `--` 后的指定维护命令（如 `pg_dump` / `psql`），严禁拉起 `botseat-daemon`、严禁触发 `sqlx` 自动迁移**，命令完成后即执行 `pg_ctl stop -m fast` 退出。
 3. **主进程启动（唯一迁移执行者）**：
    - PID 1 仅管进程生命周期，拉起 `botseat-daemon --role=${BOTSEAT_DAEMON_ROLE:-all}`；
    - **统一由 `botseat-daemon` 执行 `botseat_db::migrate::run(&pool)`** 完成 83 张 PG17 表幂等建表/升级；
