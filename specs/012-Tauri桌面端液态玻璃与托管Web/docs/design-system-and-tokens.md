@@ -59,7 +59,7 @@ BotSeat 桌面端（Tauri v2）与托管 Web 端统一采用 **「Calm Spatial L
 | Semantic Token | Ceramic（浅色 Light） | Obsidian（深色 Dark） | 用途说明 |
 | --- | --- | --- | --- |
 | `--bg-window` | `transparent`（实色降级 `#ECEDF2`） | `transparent`（实色降级 `#0B0B0D`） | 原生液态玻璃窗体底层（`html/body`） |
-| `--bg-glass-sidebar` | `rgba(246, 247, 250, 0.50)`（原生态 `0.26`，降级实色） | `rgba(22, 22, 26, 0.52)`（原生态 `0.30`，降级实色） | 侧边栏与标题栏覆盖微染（macOS 26 原生玻璃态下进一步降至 `0.26`/`0.30` 释放折射） |
+| `--bg-glass-sidebar` | `rgba(246, 247, 250, 0.50)`（原生态 `0.36`，降级实色） | `rgba(22, 22, 26, 0.52)`（原生态 `0.42`，降级实色） | 侧边栏与标题栏覆盖微染（macOS 26/27 原生玻璃态叠加柔和 `tintColor` + `0.36`/`0.42` 托底微染兼顾折射与可读性） |
 | `--bg-canvas` | `#F7F8FA` | `#0F1013` | 主工作区画布（对话流、工作台底板） |
 | `--bg-canvas-elevated` | `#FFFFFF` | `#16171B` | 右侧预览窗格、设置主内容卡、独立阅读区 |
 | `--bg-surface-subtle` | `rgba(17, 19, 24, 0.036)` | `rgba(255, 255, 255, 0.046)` | 悬停底色、思考折叠块、工具调用内嵌条、次级输入底 |

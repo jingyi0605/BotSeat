@@ -76,8 +76,8 @@
 
 ## 阶段 1：Tauri v2 原生宿主骨架与 macOS 26 液态玻璃地基（`FP-083`）
 
-- [ ] 1.1 初始化 `apps/desktop`（Tauri v2 + React 19 + Vite + Tailwind CSS v4）、包身份/权限清单与最小权限 Capability
-  - 状态：TODO
+- [x] 1.1 初始化 `apps/desktop`（Tauri v2 + React 19 + Vite + Tailwind CSS v4）、包身份/权限清单与最小权限 Capability
+  - 状态：DONE
   - 这一步到底做什么：搭建 `apps/desktop/src-tauri` 与全新极简前端 `apps/desktop/src` 工程骨架，延续现有应用 ID **`dev.botseat.desktop`**，补全 macOS `Info.plist` 与 `entitlements`（`NSMicrophoneUsageDescription`、`NSLocalNetworkUsageDescription`、`com.apple.security.device.audio-input` 及 `NSAppTransportSecurity` 局域网明文 HTTP 连接策略），配好透明窗体、覆盖式标题栏（`macOSPrivateApi: true`）、单实例唤回、`botseat://` 深链注册、OS Keyring 凭据读写和按窗口标签隔离的 Capability 权限表。
   - 做完你能看到什么：执行开发环境命令能秒开一个透明轻量化桌面窗口，权限与局域网 HTTP 策略配置到位，同时前端可以正常输出纯 Web 静态构建产物。
   - 先依赖什么：0.1（建议完成 0.2）
@@ -103,8 +103,8 @@
   - 对应需求：`requirements.md` 需求 1 / 验收 1.2、1.4、1.6（`FP-083`）
   - 对应设计：`design.md` §1.3、§2.1、§3.3.2、`docs/ipc-and-ui-contracts.md` §1
 
-- [ ] 1.2 评估 Tauri 2.12 液态玻璃 PR 并实现跨平台 `GlassHost`（含分层边界、坐标校准与运行时关闭开关）
-  - 状态：TODO
+- [x] 1.2 评估 Tauri 2.12 液态玻璃 PR 并实现跨平台 `GlassHost`（含分层边界、坐标校准与运行时关闭开关）
+  - 状态：DONE
   - 这一步到底做什么：动工前先评估 Tauri 2.12 内置液态玻璃 PR 的稳定性与能力覆盖；在 Rust 宿主实现跨平台 `GlassHost`——macOS 26+ 仅在主窗体**侧边栏、标题栏、窗体框架以及独立浮窗（`BotDock`/`ScreenBot`/控屏确认窗）**挂载真实 `NSGlassEffectView` / `NSGlassEffectContainerView`（页内底部浮动胶囊与页内弹窗用 CSS 毛玻璃或独立 `NSPanel`）；实现含 `webview_zoom`、窗口内容区偏移与 AppKit 翻转坐标系的校准算法；增加**运行时玻璃关闭开关**（偏好项 + 环境变量兜底）；在 macOS 14/15 自动降级 `NSVisualEffectView`，Windows 11 挂载 DWM Mica/Acrylic，Linux 与“降低透明度”平滑回退。
   - 做完你能看到什么：在 macOS 26 与 macOS 27 真机签名包上拖动/缩放窗口、跨屏迁移 DPI、自定义协议重载、切深浅色、折叠侧边栏与测试点击穿透均零崩溃无闪白，随时可一键关闭原生玻璃降级；在 macOS 15 和 Windows 11 上平滑呈现对应原生材质。
   - 先依赖什么：1.1
@@ -127,8 +127,8 @@
   - 对应需求：`requirements.md` 需求 1 / 验收 1.1–1.3（`FP-083`）
   - 对应设计：`design.md` §2.3.1、§3.2.1、§3.3.1、§6.1
 
-- [ ] 1.3 实现旧版 Electron 本地数据一次性可重入迁移任务
-  - 状态：TODO
+- [x] 1.3 实现旧版 Electron 本地数据一次性可重入迁移任务
+  - 状态：DONE
   - 这一步到底做什么：在 Rust 宿主实现 `ElectronDataMigrator`，首次启动检测到旧版 Electron 用户数据目录时，按固定顺序执行幂等可重入迁移：将 `durable-send-files` 迁至 `durable-staging/`、将 `durable-send-journal` 转换为双槽原子耐用日志、将 `bot-dock-settings.json` 迁至 `botdock-settings.json`、迁移旧登录态中的服务器地址与空间偏好（旧会话允许按策略重登）；写入分项与完成标记，校验前保留旧目录只读备份且不覆盖新数据。
   - 做完你能看到什么：存量 Electron 用户覆盖升级到新 Tauri 桌面端后，未发送草稿、大附件待发记录、`BotDock` 位置偏好与服务器地址全部无损衔接，不会静默丢失。
   - 先依赖什么：1.1
@@ -148,8 +148,8 @@
 
 ### 阶段 1 检查
 
-- [ ] 1.4 阶段 1 检查点（桌面原生壳、液态玻璃零崩溃与存量迁移站稳）
-  - 状态：TODO
+- [x] 1.4 阶段 1 检查点（桌面原生壳、液态玻璃零崩溃与存量迁移站稳）
+  - 状态：DONE
   - 这一步到底做什么：确认原生壳体体积、冷启动速度、macOS 26/27 签名包零崩溃、运行时玻璃关闭开关、权限清单与 Electron 数据迁移全部站稳。
   - 做完你能看到什么：后续全部业务页面和悬浮窗都可以直接往这副轻量化液态玻璃骨架里安全填内容。
   - 先依赖什么：1.1、1.2、1.3
