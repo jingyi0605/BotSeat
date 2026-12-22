@@ -22,12 +22,19 @@ import {
   Building2,
   CalendarDays,
   Check,
+  ChevronDown,
+  ChevronRight,
+  FolderInput,
+  FolderMinus,
   FolderOpen,
+  FolderPlus,
   Inbox,
   LogOut,
   Monitor,
+  MoreHorizontal,
   PanelLeft,
   PanelRight,
+  Pencil,
   Phone,
   Pin,
   PinOff,
@@ -36,6 +43,9 @@ import {
   Search,
   Settings,
   Target,
+  Trash2,
+  ArrowDown,
+  ArrowUp,
   UserRound,
   Users,
   Wifi,
@@ -74,6 +84,7 @@ import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginsView } from "../features/workspace/PluginsView";
 import { RoutinesView } from "../features/workspace/RoutinesView";
+import { useSidebarLayout } from "../features/workspace/useSidebarLayout";
 import {
   DEFAULT_IN_APP_SHORTCUTS,
   formatBindingForDisplay,
@@ -153,18 +164,6 @@ interface SidebarRosterItem {
   isWorking: boolean;
   updatedAt: string;
   avatarIndex: number;
-}
-
-function readPinnedRosterIds(storageKey: string, fallbackIds: string[]): string[] {
-  if (typeof window === "undefined") return fallbackIds;
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return fallbackIds;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : fallbackIds;
-  } catch {
-    return fallbackIds;
-  }
 }
 
 /**
@@ -614,25 +613,27 @@ export function WorkspaceShell({
     y: number;
   } | null>(null);
 
-  const pinStorageKey = `botseat:sidebar-pinned:${session?.authScope ?? "default"}`;
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
-    readPinnedRosterIds(pinStorageKey, []),
-  );
+  // Pins and sections are stored on the server so desktop, hosted web and mobile share them.
+  const sidebarLayout = useSidebarLayout(api, session?.authScope ?? "default");
+  const { pinnedIds, sections: sidebarSections, sectionByChannel } = sidebarLayout;
+  const togglePinItem = sidebarLayout.togglePinned;
+  const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
+  const [sectionNameDraft, setSectionNameDraft] = useState("");
 
-  useEffect(() => {
-    setPinnedIds(readPinnedRosterIds(pinStorageKey, []));
-  }, [pinStorageKey]);
+  const startEditingSection = (sectionId: string, name: string) => {
+    setSectionNameDraft(name);
+    setEditingSectionId(sectionId);
+  };
 
-  const togglePinItem = (itemId: string) => {
-    setPinnedIds((prev) => {
-      const next = prev.includes(itemId) ? prev.filter((id) => id !== itemId) : [itemId, ...prev];
-      try {
-        window.localStorage.setItem(pinStorageKey, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
+  const commitSectionName = () => {
+    if (editingSectionId) sidebarLayout.renameSection(editingSectionId, sectionNameDraft);
+    setEditingSectionId(null);
+  };
+
+  const createSectionFor = (itemId?: string) => {
+    const name = t("sectionDefaultName");
+    const sectionId = sidebarLayout.createSection(name, itemId);
+    startEditingSection(sectionId, name);
   };
 
   useEffect(() => {
@@ -740,6 +741,117 @@ export function WorkspaceShell({
     () => rosterItems.filter((item) => !pinnedSet.has(item.id)),
     [rosterItems, pinnedSet],
   );
+  const sectionGroups = useMemo(
+    () =>
+      sidebarSections.map((section) => ({
+        section,
+        items: unpinnedRosterItems.filter((item) => sectionByChannel[item.id] === section.id),
+      })),
+    [sidebarSections, unpinnedRosterItems, sectionByChannel],
+  );
+  const ungroupedRosterItems = useMemo(() => {
+    const sectionIds = new Set(sidebarSections.map((section) => section.id));
+    return unpinnedRosterItems.filter((item) => {
+      const sectionId = sectionByChannel[item.id];
+      return !sectionId || !sectionIds.has(sectionId);
+    });
+  }, [sidebarSections, unpinnedRosterItems, sectionByChannel]);
+
+  const renderRosterRow = (item: SidebarRosterItem) => {
+    const selected =
+      activeSection === "chat" &&
+      (item.kind === "bot"
+        ? selectedBot?.id === item.bot?.id
+        : selectedChannelId === item.channelId);
+    const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
+    return (
+      <div
+        key={item.id}
+        className="group relative"
+        onContextMenu={(e) => handleRowContextMenu(e, item.id)}
+      >
+        <button
+          type="button"
+          data-selected={selected ? "true" : undefined}
+          onClick={() => handleSelectRosterItem(item)}
+          className="bs-bot-row bs-touch-target"
+        >
+          <span className="relative inline-flex shrink-0">
+            <span className="w-9 h-9 rounded-full overflow-hidden inline-flex items-center justify-center">
+              {item.bot ? (
+                <BotAvatar icon={item.bot.icon} color={item.bot.color} size={36}>
+                  <span
+                    className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[13px] font-semibold"
+                    style={{
+                      background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
+                      color: "var(--avatar-fg)",
+                      boxShadow: "var(--avatar-rim)",
+                    }}
+                  >
+                    {initial}
+                  </span>
+                </BotAvatar>
+              ) : (
+                <span
+                  className="w-9 h-9 rounded-full inline-flex items-center justify-center"
+                  style={{
+                    background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
+                    color: "var(--avatar-fg)",
+                    boxShadow: "var(--avatar-rim)",
+                  }}
+                >
+                  <Users className="w-4 h-4" strokeWidth={1.75} />
+                </span>
+              )}
+            </span>
+            {item.isWorking && <span className="bs-working-dot" data-size="md" />}
+          </span>
+
+          <div className="min-w-0 flex-1 pr-5">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[13.5px] leading-[18px] font-medium text-[var(--text-primary)] truncate">
+                  {item.name}
+                </span>
+                {item.kind === "group" && (
+                  <Badge tone="neutral" size="sm">
+                    {t("groupTag")}
+                  </Badge>
+                )}
+              </span>
+              {item.muted && (
+                <BellOff
+                  className="w-3.5 h-3.5 shrink-0 text-[var(--text-tertiary)]"
+                  strokeWidth={1.75}
+                />
+              )}
+            </div>
+            {item.preview && (
+              <div className="mt-0.5 text-[12.5px] leading-[17px] text-[var(--text-tertiary)] truncate">
+                {item.preview}
+              </div>
+            )}
+          </div>
+
+          {item.unread > 0 && !item.muted && (
+            <CountBadge count={item.unread} tone="danger" size="sm" />
+          )}
+        </button>
+        <button
+          type="button"
+          aria-label={t("pinBot")}
+          title={t("pinBot")}
+          onClick={(e) => {
+            e.stopPropagation();
+            togglePinItem(item.id);
+          }}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-active)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+        >
+          <Pin className="w-3.5 h-3.5" strokeWidth={1.75} />
+        </button>
+      </div>
+    );
+  };
 
   const closeSidebarOnMobile = () => {
     if (typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)")?.matches) {
@@ -1310,105 +1422,115 @@ export function WorkspaceShell({
               )}
 
               {/* Unified 1:1 Bot Roster (no separate Bot vs Channel headings) */}
-              {unpinnedRosterItems.length > 0 ? (
-                <div data-testid="sidebar-bot-list" className="space-y-0.5 pb-2">
-                  {unpinnedRosterItems.map((item) => {
-                    const selected =
-                      activeSection === "chat" &&
-                      (item.kind === "bot"
-                        ? selectedBot?.id === item.bot?.id
-                        : selectedChannelId === item.channelId);
-                    const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
-                    return (
-                      <div
-                        key={item.id}
-                        className="group relative"
-                        onContextMenu={(e) => handleRowContextMenu(e, item.id)}
+              {sectionGroups.map(({ section, items }) => (
+                <div
+                  key={section.id}
+                  data-testid="sidebar-section"
+                  data-section-id={section.id}
+                  className="pb-1"
+                >
+                  <div className="group/section relative flex items-center gap-1 px-1.5 pt-2 pb-1">
+                    {editingSectionId === section.id ? (
+                      <input
+                        autoFocus
+                        aria-label={t("sectionNamePlaceholder")}
+                        placeholder={t("sectionNamePlaceholder")}
+                        value={sectionNameDraft}
+                        maxLength={48}
+                        onChange={(e) => setSectionNameDraft(e.target.value)}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onBlur={commitSectionName}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitSectionName();
+                          if (e.key === "Escape") setEditingSectionId(null);
+                        }}
+                        className="flex-1 min-w-0 h-6 px-1.5 rounded-md text-[12px] font-medium bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        aria-expanded={!section.collapsed}
+                        onClick={() => sidebarLayout.toggleSectionCollapsed(section.id)}
+                        onDoubleClick={() => startEditingSection(section.id, section.name)}
+                        className="flex-1 min-w-0 flex items-center gap-1 h-6 rounded-md text-left text-[12px] font-medium text-[var(--text-tertiary)] hover:text-[var(--text-secondary)] cursor-pointer"
                       >
+                        {section.collapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                        )}
+                        <span className="truncate">{section.name || t("sectionDefaultName")}</span>
+                        <span className="shrink-0 tabular-nums opacity-70">{items.length}</span>
+                      </button>
+                    )}
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
                         <button
                           type="button"
-                          data-selected={selected ? "true" : undefined}
-                          onClick={() => handleSelectRosterItem(item)}
-                          className="bs-bot-row bs-touch-target"
+                          aria-label={t("sectionMoreActions")}
+                          title={t("sectionMoreActions")}
+                          className="w-6 h-6 shrink-0 rounded-md inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-active)] opacity-0 group-hover/section:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 transition-opacity cursor-pointer"
                         >
-                          <span className="relative inline-flex shrink-0">
-                            <span className="w-9 h-9 rounded-full overflow-hidden inline-flex items-center justify-center">
-                              {item.bot ? (
-                                <BotAvatar icon={item.bot.icon} color={item.bot.color} size={36}>
-                                  <span
-                                    className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[13px] font-semibold"
-                                    style={{
-                                      background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
-                                      color: "var(--avatar-fg)",
-                                      boxShadow: "var(--avatar-rim)",
-                                    }}
-                                  >
-                                    {initial}
-                                  </span>
-                                </BotAvatar>
-                              ) : (
-                                <span
-                                  className="w-9 h-9 rounded-full inline-flex items-center justify-center"
-                                  style={{
-                                    background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
-                                    color: "var(--avatar-fg)",
-                                    boxShadow: "var(--avatar-rim)",
-                                  }}
-                                >
-                                  <Users className="w-4 h-4" strokeWidth={1.75} />
-                                </span>
-                              )}
-                            </span>
-                            {item.isWorking && <span className="bs-working-dot" data-size="md" />}
-                          </span>
-
-                          <div className="min-w-0 flex-1 pr-5">
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="flex items-center gap-1.5 min-w-0">
-                                <span className="text-[13.5px] leading-[18px] font-medium text-[var(--text-primary)] truncate">
-                                  {item.name}
-                                </span>
-                                {item.kind === "group" && (
-                                  <Badge tone="neutral" size="sm">
-                                    {t("groupTag")}
-                                  </Badge>
-                                )}
-                              </span>
-                              {item.muted && (
-                                <BellOff
-                                  className="w-3.5 h-3.5 shrink-0 text-[var(--text-tertiary)]"
-                                  strokeWidth={1.75}
-                                />
-                              )}
-                            </div>
-                            {item.preview && (
-                              <div className="mt-0.5 text-[12.5px] leading-[17px] text-[var(--text-tertiary)] truncate">
-                                {item.preview}
-                              </div>
-                            )}
-                          </div>
-
-                          {item.unread > 0 && !item.muted && (
-                            <CountBadge count={item.unread} tone="danger" size="sm" />
-                          )}
+                          <MoreHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
                         </button>
-                        <button
-                          type="button"
-                          aria-label={t("pinBot")}
-                          title={t("pinBot")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            togglePinItem(item.id);
-                          }}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-active)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="min-w-[148px]">
+                        <DropdownMenuItem
+                          icon={<Pencil strokeWidth={1.75} />}
+                          onSelect={() => startEditingSection(section.id, section.name)}
                         >
-                          <Pin className="w-3.5 h-3.5" strokeWidth={1.75} />
-                        </button>
-                      </div>
-                    );
-                  })}
+                          {t("sectionRename")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          icon={<ArrowUp strokeWidth={1.75} />}
+                          disabled={sidebarSections[0]?.id === section.id}
+                          onSelect={() => sidebarLayout.moveSection(section.id, -1)}
+                        >
+                          {t("sectionMoveUp")}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          icon={<ArrowDown strokeWidth={1.75} />}
+                          disabled={sidebarSections[sidebarSections.length - 1]?.id === section.id}
+                          onSelect={() => sidebarLayout.moveSection(section.id, 1)}
+                        >
+                          {t("sectionMoveDown")}
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem
+                          danger
+                          icon={<Trash2 strokeWidth={1.75} />}
+                          onSelect={() => sidebarLayout.deleteSection(section.id)}
+                        >
+                          {t("sectionDelete")}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                  {!section.collapsed && (
+                    <div className="space-y-0.5">
+                      {items.length > 0 ? (
+                        items.map(renderRosterRow)
+                      ) : (
+                        <div className="px-3 py-1.5 text-[12px] text-[var(--text-tertiary)]">
+                          {t("sectionEmpty")}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
-              ) : pinnedRosterItems.length === 0 ? (
+              ))}
+
+              {/* Ungrouped 1:1 Bot Roster */}
+              {ungroupedRosterItems.length > 0 ? (
+                <div data-testid="sidebar-bot-list" className="space-y-0.5 pb-2">
+                  {sidebarSections.length > 0 && (
+                    <div className="px-2.5 pt-2 pb-1 text-[12px] font-medium text-[var(--text-tertiary)]">
+                      {t("sectionUngrouped")}
+                    </div>
+                  )}
+                  {ungroupedRosterItems.map(renderRosterRow)}
+                </div>
+              ) : pinnedRosterItems.length === 0 && sidebarSections.length === 0 ? (
                 <div className="px-2.5 py-4 text-caption text-[var(--text-tertiary)]">
                   {loading ? t("loading") : t("emptyBots")}
                 </div>
@@ -1921,7 +2043,7 @@ export function WorkspaceShell({
         }}
       />
 
-      {/* Sidebar Bot Row Right-Click Context Menu (Pin / Unpin) */}
+      {/* Sidebar Bot Row Right-Click Context Menu (Pin / Unpin / Move to section) */}
       {contextMenu && (
         <div
           role="menu"
@@ -1947,6 +2069,66 @@ export function WorkspaceShell({
             </span>
             <span>{pinnedSet.has(contextMenu.itemId) ? t("unpinBot") : t("pinBot")}</span>
           </button>
+          <div role="separator" className="bs-menu-separator" />
+          {sidebarSections.length > 0 && (
+            <div className="bs-menu-label px-2.5 pt-1 pb-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+              {t("sectionMoveTo")}
+            </div>
+          )}
+          {sidebarSections.map((section) => {
+            const current = sectionByChannel[contextMenu.itemId] === section.id;
+            return (
+              <button
+                key={section.id}
+                type="button"
+                role="menuitem"
+                disabled={current}
+                className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)] disabled:cursor-default"
+                onClick={() => {
+                  sidebarLayout.moveToSection(contextMenu.itemId, section.id);
+                  setContextMenu(null);
+                }}
+              >
+                <span className="bs-menu-item-icon">
+                  {current ? <Check strokeWidth={1.75} /> : <FolderInput strokeWidth={1.75} />}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-left">
+                  {section.name || t("sectionDefaultName")}
+                </span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            role="menuitem"
+            className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)]"
+            onClick={() => {
+              createSectionFor(contextMenu.itemId);
+              setContextMenu(null);
+            }}
+          >
+            <span className="bs-menu-item-icon">
+              <FolderPlus strokeWidth={1.75} />
+            </span>
+            <span>{t("sectionNew")}</span>
+          </button>
+          {sectionByChannel[contextMenu.itemId] &&
+            sidebarSections.some((s) => s.id === sectionByChannel[contextMenu.itemId]) && (
+              <button
+                type="button"
+                role="menuitem"
+                className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)]"
+                onClick={() => {
+                  sidebarLayout.moveToSection(contextMenu.itemId, null);
+                  setContextMenu(null);
+                }}
+              >
+                <span className="bs-menu-item-icon">
+                  <FolderMinus strokeWidth={1.75} />
+                </span>
+                <span>{t("sectionRemoveFrom")}</span>
+              </button>
+            )}
         </div>
       )}
 

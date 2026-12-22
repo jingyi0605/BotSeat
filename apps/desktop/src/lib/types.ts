@@ -169,7 +169,36 @@ export interface ApiErrorPayload {
   code: string;
   message: string;
   status: number;
+  details?: unknown;
 }
+
+/** User-defined sidebar section (bot grouping), persisted on the server. */
+export interface SidebarSectionPreference {
+  id: string;
+  name: string;
+  collapsed: boolean;
+}
+
+/** Server-persisted sidebar layout: pinned roster ids, sections and roster-to-section mapping. */
+export interface SidebarLayoutPreferences {
+  version: 2;
+  pinnedIds: string[];
+  sections: SidebarSectionPreference[];
+  sectionByChannel: Record<string, string>;
+}
+
+/** Server-assigned layout version; a write must name the version it was edited from. */
+export interface SidebarLayoutVersion {
+  revision: number;
+  updatedAt: string;
+}
+
+export type SidebarLayoutSaved = SidebarLayoutPreferences & SidebarLayoutVersion;
+
+export type SidebarLayoutWrite = SidebarLayoutPreferences & {
+  baseRevision: number;
+  baseUpdatedAt: string;
+};
 
 // ============================================================================
 // Task 2.2 Domain DTOs — Chat, Multi-Bot Relay, Interactive Cards,

@@ -51,6 +51,8 @@ import type {
   ServerUpdateView,
   SettingsWorkspaceSnapshot,
   SystemActivityView,
+  SidebarLayoutSaved,
+  SidebarLayoutWrite,
   SystemVersionView,
   ToolApprovalPolicy,
   ToolCatalogMode,
@@ -72,12 +74,14 @@ import type {
 export class BotSeatApiError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly details?: unknown;
 
   constructor(payload: ApiErrorPayload) {
     super(payload.message);
     this.name = "BotSeatApiError";
     this.code = payload.code;
     this.status = payload.status;
+    this.details = payload.details;
   }
 }
 
@@ -290,6 +294,9 @@ export interface WorkspaceApi {
   deleteExecutionEnvironment?(id: string): Promise<void>;
   testExecutionEnvironment?(id: string): Promise<ExecutionEnvironmentTestResult>;
   getExecutionEnvironmentsTelemetry?(): Promise<{ items: CloudComputerTelemetryItem[] }>;
+  // Server-persisted sidebar layout (pins + sections), shared by every client of the account
+  getSidebarLayout?(): Promise<SidebarLayoutSaved>;
+  saveSidebarLayout?(write: SidebarLayoutWrite): Promise<SidebarLayoutSaved>;
   getBrowserNetworkSettings?(): Promise<BrowserNetworkConfigView>;
   patchBrowserNetworkSettings?(patch: {
     mode?: string;
@@ -427,12 +434,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     if (!response.ok) {
       const errObj =
         parsed && typeof parsed === "object" && "error" in parsed
-          ? (parsed as { error?: { code?: string; message?: string } }).error
+          ? (parsed as { error?: { code?: string; message?: string; details?: unknown } }).error
           : null;
       throw new BotSeatApiError({
         code: errObj?.code ?? `http_${response.status}`,
         message: errObj?.message ?? (text || `Request failed (${response.status})`),
         status: response.status,
+        details: errObj?.details,
       });
     }
 
@@ -1469,6 +1477,17 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       { method: "GET" },
     );
     return { items: raw.items ?? [] };
+  }
+
+  async getSidebarLayout(): Promise<SidebarLayoutSaved> {
+    return this.request<SidebarLayoutSaved>("/api/v0/settings/sidebar", { method: "GET" });
+  }
+
+  async saveSidebarLayout(write: SidebarLayoutWrite): Promise<SidebarLayoutSaved> {
+    return this.request<SidebarLayoutSaved>("/api/v0/settings/sidebar", {
+      method: "PATCH",
+      body: JSON.stringify(write),
+    });
   }
 
   async getBrowserNetworkSettings(): Promise<BrowserNetworkConfigView> {
