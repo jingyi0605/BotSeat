@@ -1,0 +1,9 @@
+# 补充文档目录
+
+本目录用于存放与 `Spec 012：Tauri v2 桌面端（macOS 26 液态玻璃）与托管 Web` 直接关联的施工级契约、视觉规范与验收记录。
+
+## 目录清单
+
+- [ipc-and-ui-contracts.md](ipc-and-ui-contracts.md) — Tauri IPC Commands / Events 全表、macOS 26 液态玻璃分层令牌与窗口配置、全新极简前端页面与设置清单、断点续传下载与校验协议、托管 Web 路由缓存与移动端 `dvh`/安全区 CSS 契约
+- `acceptance-checklist.md`（编码验收阶段补充）— 真机液态玻璃、内存/体积预算、桌面端与托管 Web 黑盒验收检查清单
+- `acceptance-result.md`（验收完成后归档）— macOS 26/15、Windows 11、Linux 及移动浏览器实测结果记录

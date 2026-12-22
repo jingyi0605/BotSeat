@@ -1,0 +1,222 @@
+# 补充文档：全量功能对账总表（Feature Parity Matrix）
+
+> 状态：Ready for Review（全量 100 项 `FP-001` ～ `FP-100` 已裁决锁定）  
+> 维护规则：本表汇总现有 BotSeat 全量已上线能力，按唯一编号 `FP-001` ～ `FP-100` 逐条登记并 100% 映射到 `Spec 002` ～ `Spec 014`。  
+> **零遗漏铁律**：任何现有能力要么挂靠到明确子 Spec 需求并绑定黑盒测试，要么经决策者明确标为 `DEFER`（延后/裁剪并注明原因），**绝不允许无声消失**。
+
+---
+
+## 处置策略说明
+
+- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 85 项）。
+- **`SIMPLIFY`**：保留完整外部业务能力，但在底层架构上做轻量化收敛（默认双容器 `worker` + `computer`、单静态 Rust 二进制、PG17 83 表单一字典等，共 11 项）。
+- **`DEFER`**：已确认首期延后或交由外部 MCP / 二期独立扩展承接（共 4 项：`FP-075`、`FP-076`、`FP-093`、`FP-094`）。
+
+---
+
+## 0. 已拍板裁决汇总（全部 12 项核心裁决已锁定）
+
+| 编号 | 能力名称 | 所属子 Spec | 最终处置 | 决策备注 |
+| --- | --- | --- | --- | --- |
+| `FP-059` | 容器自装软件跨重建自动重放（`apt`/`pip`/`npm -g`） | `Spec 007` | **`SIMPLIFY`**（保留） | 保留清单记录与重建自动重放，精简实现复杂度 |
+| `FP-075` | 海外/长尾原生插件（1Password / Plaid / Ramp / Granola / Linear / Slack / Google 全家桶 / Signal / WhatsApp） | `Spec 010` | **`DEFER`**（延后） | 首期通过通用 MCP 按需接入，不内置维护 |
+| `FP-076` | X 公开搜索插件（`x-search`） | `Spec 010` | **`DEFER`**（延后） | 归入二期或外部插件仓 |
+| `FP-086` | `ScreenBot` 全局快捷键截屏问答与听写浮窗 | `Spec 012` | **`KEEP`**（保留） | 纳入 Tauri v2 桌面端首期能力 |
+| `FP-087` | 悬浮 `BotDock` 常驻小窗与全局文件拖拽 | `Spec 012` | **`KEEP`**（保留） | 纳入 Tauri v2 桌面端首期能力，适配 macOS 26 原生液态玻璃 |
+| `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | `Spec 013` | **`DEFER`**（延后） | 首期延后，作为可选插件/二期能力 |
+| `FP-094` | macOS 通讯录读取桥接（`contacts`） | `Spec 013` | **`DEFER`**（延后） | 随 `FP-093` 一并首期延后 |
+| `FP-095` | 宿主机 Chrome Cookie 本地提取桥接（`chrome-cookies`） | `Spec 013` | **`KEEP`**（保留） | 纳入本机桥接首期能力 |
+| `FP-096` | 全新跨平台移动端客户端（iOS + Android） | **`Spec 014`** | **`KEEP`**（选型 M1，排期阶段 6） | 采用 **Flutter + Rust Core（`flutter_rust_bridge` / `UniFFI`）**；延续 Android 原包名/签名/公钥；iOS 保留通知服务扩展，Siri 延后 |
+| `FP-097` | 原 OutcomeGo Hub 向前兼容层（双前缀 env/头、Ed25519 验签、Shadow Session、交接登记与新旧混合联调） | **`Spec 011`** | **`KEEP`**（锁定） | 详见 [hub-compatibility-and-evolution.md](hub-compatibility-and-evolution.md) |
+| `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`/`CopyToBox`/`CopyFromBox`、`host/jobs`、`256 MiB` 上限） | **`Spec 013`** | **`KEEP`**（复核补齐） | 补齐现有已上线宿主机桥接工具链与授权门禁 |
+| `FP-099` | `T3 Code` 插件个人模式集成 | **`Spec 010`** | **`KEEP`**（用户拍板保留） | 纳入 `Spec 010` 个人模式内置连接器清单 |
+| `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | **`Spec 012`** | **`KEEP`**（复核补齐） | 补齐现有桌面端完整本地辅助能力 |
+
+---
+
+## 1. 第一波：底座与运维（`Spec 002` ～ `Spec 003`）
+
+### `Spec 002`：核心领域模型、PG17 精简库与数据迁移
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-001` | Rust Cargo Workspace 单向分层骨架与 `cargo-deny` 质量/依赖门禁 | 基础架构 | `KEEP` | `cargo clippy` + `cargo deny check` + 循环依赖检查 | `TODO` |
+| `FP-002` | 纯领域类型、统一错误结构（`{code, message, retryable, details}`）与零 IO 状态机集合 | 基础架构 | `KEEP` | `botseat-core` 单测 + `proptest` 属性测试（≥90% 覆盖） | `TODO` |
+| `FP-003` | PostgreSQL 17 规范化原生 Schema（原 119 个模型无损映射至 `Spec 002` 定义的 **83 张独立物理表**）与 `sqlx` 内置自动迁移 | 基础数据 | `SIMPLIFY` | 临时 PG17 容器空库建表（精确 83 表计数）+ 重复迁移幂等测试 | `TODO` |
+| `FP-004` | 原生 PG `FOR UPDATE SKIP LOCKED` 持久作业队列（替代原 Node `pg-boss`）与 `LISTEN/NOTIFY` 唤醒 | 基础数据 | `SIMPLIFY` | 多并发 Worker 抢占无重复执行集成测试 | `TODO` |
+| `FP-005` | 请求幂等记录（`idempotency_keys`）与高副作用工具调用防重放记录（`run_side_effects`） | 基础数据 | `KEEP` | 重复提交与超时重试幂等黑盒测试 | `TODO` |
+| `FP-006` | `Portable Archive`（JSONL + SHA-256 资产清单）旧版全量无损导出/导入与备份还原 | 迁移与运维 | `KEEP` | 旧版测试库导出 → 新 Rust 实例导入逐表与 SHA-256 校验 | `TODO` |
+
+### `Spec 003`：单静态二进制 CLI 与双容器编排
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-007` | 跨平台单静态二进制 `botseat`（支持 `--dir`、中英文双语 `--help`、标准退出码 `0`/`2`） | 基础 CLI | `SIMPLIFY` | Linux/macOS/Windows 构建产物 + 冷启动 `<20ms` 校验 | `TODO` |
+| `FP-008` | `install` / `setup` / `bootstrap`（仅 stdin 读凭据 JSON + `--json-progress` 流式输出） | 基础 CLI | `KEEP` | CLI E2E（验证凭据绝不出现在进程参数与日志） | `TODO` |
+| `FP-009` | `status` / `health`（纯只读 `--json`）与 `doctor`（容器/DB/队列/Computer/短推理深度探测） | 基础 CLI | `KEEP` | CLI E2E 退出码与模拟故障诊断报告验证 | `TODO` |
+| `FP-010` | `update` 持久化升级作业（断线附着进度、SHA-256 与签名校验、健康失败回滚、`--when-idle`）与更新通道选择 | 基础 + 演进 | `KEEP` | 模拟升级断线重连、坏包拒装与启动失败自动回滚 E2E | `TODO` |
+| `FP-011` | `start` / `stop` / `restart` / `logs` / `containers` / `uninstall`（默认保数据，`--purge` 全清） | 基础 CLI | `KEEP` | 容器栈启停与卸载清理回归测试 | `TODO` |
+| `FP-012` | `provider`（`list`/`login`/`logout`/`add`/`remove`，禁删激活项）、`model`（含只读 `usage`）与 `account update` | 基础 CLI | `KEEP` | CLI E2E + 改密全端会话吊销联动验证 | `TODO` |
+| `FP-013` | `engine`（外部 Docker 与托管 Lima/WSL2 引擎状态/启停/升级回滚）与 `resources`（内存/CPU/并发配额） | 演进能力 | `KEEP` | `engine status --json` 与 `resources set` 边界测试 | `TODO` |
+| `FP-014` | `proxy`（stdin JSON 配置与连通性测试）、`autostart`（开机自启）、`notifications`（APNs `.p8` 加密导入） | 基础 + 演进 | `KEEP` | 代理测试与 APNs 签名本地校验黑盒测试 | `TODO` |
+| `FP-015` | 远程访问多模式：`tailscale`（私有 HTTPS 映射、绝不开 Funnel、失败回滚）与公网反向代理/自动 HTTPS 支持 | 基础运维 | `KEEP` | `tailscale status/enable/disable` 模拟与回滚测试 | `TODO` |
+| `FP-016` | 升级前自动备份、磁盘空间维护与旧镜像清理（`disk-maintenance`） | 基础运维 | `KEEP` | 升级备份留存与退役镜像清理验证 | `TODO` |
+
+---
+
+## 2. 第二波：核心服务与对话协同（`Spec 004` ～ `Spec 006`）
+
+### `Spec 004`：`worker` 合并主进程、鉴权、事件流与活动面板
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-017` | 单一 `worker` 容器架构（合并 Server + Worker + Migrate + 个人模式内嵌 PG17 / 企业模式零启动 PG17 + PID 1 优雅停机） | 核心架构 | `SIMPLIFY` | 个人/企业双模式启停、`SIGTERM` 零脏停与镜像/内存压测 | `TODO` |
+| `FP-018` | 所有者认证（`required`/`disabled`、Cookie/Bearer 会话、Argon2、登录/登出、改密全端吊销）与内部控制面密钥鉴权 | 基础安全 | `KEEP` | 认证全链路 E2E（覆盖原 `test:auth:e2e`） | `TODO` |
+| `FP-019` | `/api/v0/health` 与 `/api/v0/system/version`、客户端引导 `/api/v0/client-bootstrap` & `/client-runtime` | 基础服务 | `KEEP` | 容器健康混沌测试（覆盖原 `test:health:chaos`） | `TODO` |
+| `FP-020` | 强有序增量事件流：SSE `/api/v0/events` + 长轮询 `/api/v0/events/poll`（单批 64 条）与 `snapshot.required` 断层恢复 | 基础通信 | `KEEP` | 并发写入、断网重连与过期/超前游标恢复黑盒测试 | `TODO` |
+| `FP-021` | SHA-256 内容寻址附件资产存储（上传、去重、下载、保留清理）与全局搜索 `/api/v0/search` | 基础服务 | `KEEP` | 附件校验去重与全文检索黑盒测试 | `TODO` |
+| `FP-022` | 移动推送（APNs/FCM 设备令牌登记）、通知偏好设置与在线活跃感知防重推（`notification-presence`） | 基础通知 | `KEEP` | 桌面在线抑制推送与离线触发投递集成测试 | `TODO` |
+| `FP-023` | Bot 活动状态面板（`/api/v0/activity`、`/activity/panel`、`/needs-me`、`/plugin-work`）与摘要 | 演进能力 | `KEEP` | 多 Bot 并发运行下活动聚合与增量筛选黑盒测试 | `TODO` |
+| `FP-024` | 对话发送后即时终止（`/channels/:id/branches/:bid/stop`、运行中断与状态收敛） | 演进能力 | `KEEP` | 流式回复与工具执行中途停止并校验 `channel.round.stopped` | `TODO` |
+| `FP-025` | 系统基础设置聚合（用户时区 `user-time-zone`、位置共享 `user-location`、特性开关 `feature-settings`、侧边栏排序） | 基础服务 | `KEEP` | 设置读写与跨端同步黑盒测试 | `TODO` |
+
+### `Spec 005`：Bot 身份记忆、群聊接力、统筹群与日程
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-026` | Bot 生命周期管理（创建/编辑/归档/删除、头像与配色、角色指令、模板分享与安装卡 `bot-template/recipe`、单所有者独占） | 基础核心 | `KEEP` | Bot CRUD、独占守卫与模板实例化黑盒测试 | `TODO` |
+| `FP-027` | Bot 身份认知与分层独立记忆（`agent`/`user` 作用域、`profile`/`log`/`note` 层级、`personal_private`/`business_approved` 可见性、修订、周期整理租约） | 基础 + 演进 | `KEEP` | 记忆增删改查、可见性隔离与并发整理互斥测试 | `TODO` |
+| `FP-028` | 长对话上下文自动压缩与归档（`compaction`：Token 估算、压缩历史与离线归档） | 基础核心 | `KEEP` | 超长会话触发自动压缩且历史可回溯黑盒测试 | `TODO` |
+| `FP-029` | 共享技能库与 Bot 私有技能（`SavedSkill` 跨 Bot 共享、重复去重与插件技能目录） | 基础核心 | `KEEP` | 技能创建、跨 Bot 可见与插件技能注入测试 | `TODO` |
+| `FP-030` | 私聊文本直出优化与基础聊天能力（分页历史、已读回执、未读计数、回复引用预览 `reply-preview`、静默回复 `silent-reply`） | 基础 + 演进 | `KEEP` | 私聊往返、未读状态与回复引用黑盒测试 | `TODO` |
+| `FP-031` | 对话富交互基础卡片：提问卡片生命周期（`question-lifecycle` / `widget-response` / `widget-dismiss`）、用户表单卡片（`user-forms` + `prefill`）、敏感凭据安全输入卡（`process-secrets`） | 基础交互 | `KEEP` | 各类卡片状态流转、表单回执与密钥不进明文断言测试 | `TODO` |
+| `FP-032` | 富媒体与地图地点卡片（`rich-response-components` / `place-references`：评分媒体、OpenStreetMap/高德/Google 地图引用） | 基础交互 | `KEEP` | 结构化卡片解析、渲染契约与异常降级测试 | `TODO` |
+| `FP-033` | 多 Bot 群聊接力引擎（`ChannelRound` / `ChannelDelivery`、`@提及` 路由、`bot_run_leases` 防并发写乱）与 Bot 间点对点协作（`agent_dm` / A2A Exchange） | 基础核心 | `KEEP` | 多 Bot 接力顺序、同 Bot 并发锁与 A2A 交换记录测试 | `TODO` |
+| `FP-034` | 统筹群模式（`coordinated` 群目标 `GroupGoal` 阶段推进）与群任务看板（`GroupTask` 父子任务树与状态流转） | 演进能力 | `KEEP` | 统筹阶段推进与群任务 CRUD/事件同步黑盒测试 | `TODO` |
+| `FP-035` | 子代理派发、并发追踪与崩溃恢复（`subagent-dispatch`、`Subagent` 生命周期与状态事件） | 基础核心 | `KEEP` | 子代理并发运行、手动停止与重启恢复测试 | `TODO` |
+| `FP-036` | 例行任务引擎（`cron` 感知用户时区、`interval`、`event` 触发、修订记录、执行历史、`pause`/`resume`/`test`）与 Automation Webhooks | 基础核心 | `KEEP` | Cron/Interval/Webhook 触发与暂停试跑集成测试 | `TODO` |
+| `FP-037` | 日程视图（`/api/v0/schedule`）、iCalendar 订阅流（`/calendar/feed/*`）与 CalDAV 日历双向同步（`/.well-known/caldav`、`/caldav/*`、同步账号管理） | 演进能力 | `KEEP` | iCal 生成、CalDAV PROPFIND/PUT 双向读写集成测试 | `TODO` |
+
+### `Spec 006`：Outcome 交付验收闭环、决策收件箱与资料空间
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-038` | Outcome 统一模型（`standard`/`tracked`/`scheduled_once`/`todo`/`explore_idea`/`note`）、意图接单（`/outcomes/intake`）与类型转换（`/convert`） | 演进核心 | `KEEP` | 全类型创建、接单与类型转换状态机黑盒测试 | `TODO` |
+| `FP-039` | Agent 驱动规划线程（`planner`/`reviewer`）、合同修订与版本冻结（`revisions/:n/approve`）及独立排期/截止日（`/due`、`/schedule` 不破合同） | 演进核心 | `KEEP` | 合同多版本演进、冻结保护与排期修改黑盒测试 | `TODO` |
+| `FP-040` | 决策卡片与收件箱闭环（`/outcome-inbox`、`/outcomes/:id/inbox`、`decisions/:id/{resolve,withdraw}`、工作项挂起与自动唤醒） | 演进核心 | `KEEP` | 决策触发→挂起→裁决唤醒→重复裁决拒斥全链路测试 | `TODO` |
+| `FP-041` | 现实人工任务与知识资料闭环（`OutcomeHumanActionCard`、`/work-items/:wid/{start,pause,receipts}`、知识库检索 `/knowledge/{search,read}`） | 演进核心 | `KEEP` | 人工动作卡启停、回执提交与知识引用黑盒测试 | `TODO` |
+| `FP-042` | 5 级可信度交付依据（`deterministic_check` > `human_confirmed` > `external_record` > `agent_report` > `ai_prereview`）、预审采纳（`adopt-prereview`）、最终验收（`acceptance`）、打回返工（`rework`）与自动验收规则（`auto-accept-rules`） | 演进核心 | `KEEP` | 分级证据评审、所有者越权拒绝、返工与自动验收测试 | `TODO` |
+| `FP-043` | Outcome 运行时恢复、对账与指标（`/recovery`、`/reconcile`、`/metrics`、`/attention`、`/brief`、`/results-summary`、工作线程转录 `/transcript`） | 演进核心 | `KEEP` | 异常中断后对账恢复与指标查询黑盒测试 | `TODO` |
+| `FP-044` | 任务全景视图、Outcome 任务看板与自动登记（`TodoItem` / `ActivityDigest` / 群聊内嵌 Outcome 进度卡） | 演进核心 | `KEEP` | 任务全景聚合与状态联动黑盒测试 | `TODO` |
+| `FP-045` | 资料空间与全量资料聚合（`/api/v0/library/{entries,files,preferences}`、频道资料视图、与 Outcome 附件/交付物/回执联动、回收站软删） | 演进核心 | `KEEP` | 跨源资料聚合、检索、关联与软删恢复黑盒测试 | `TODO` |
+
+---
+
+## 3. 第三波：虚拟电脑与多模态执行（`Spec 007` ～ `Spec 009`）
+
+### `Spec 007`：虚拟电脑、`botseat-box-init`、控屏与多云电脑
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-046` | 单一 `computer` 容器自举：Rust PID 1 `botseat-box-init`（卷权限初始化、私有 `cgroup v2` 75% 宿主机内存封顶与子组隔离、禁用 swap、降权），彻底消除 `computer-memory-init` 与 4 个 `*-init` 容器 | 核心架构 | `SIMPLIFY` | Linux 容器内存上限/swap=0 验证与重启不死循环测试 | `TODO` |
+| `FP-047` | Computer 控制面 8790 全端点（`/health/*`、`/v1/runtime/{lifecycle,drain,wipe-user-state}`、`/v1/system/telemetry`、`/v1/task-capabilities`、`/v1/workspaces/*`、`/v1/directories`） | 基础核心 | `KEEP` | 8790 控制面契约与优雅排空/清理黑盒测试 | `TODO` |
+| `FP-048` | 原生 Rust Agent 工具循环（动态工具目录、参数修复、输出预算截断、不可信结果隔离包装、中断进度续接、结束轮次保持） | 基础核心 | `SIMPLIFY` | 多轮工具调用、输出限流与中断续接黑盒测试 | `TODO` |
+| `FP-049` | 后台长运行 Shell（PTY）与静默唤醒（`background-shells` + `quiet-revival`）及文件读写/Office 表格处理（`calamine`/`rust_xlsxwriter`） | 基础核心 | `SIMPLIFY` | 长任务后台完成异步唤醒与 Excel 读写黑盒测试 | `TODO` |
+| `FP-050` | 原生 WebSocket CDP 浏览器自动化（替代重型 Node 驱动）：多标签页、页面快照/点击/输入、下载/上传、Browser Profile 权威持久化与优雅关机保存登录态 | 基础核心 | `SIMPLIFY` | 浏览器导航/下载/崩溃恢复与重启保留 Cookie 测试 | `TODO` |
+| `FP-051` | 虚拟电脑 VNC 一次性票据代理（URL 零令牌零密码）、默认只读 RFB 逐帧拦截与 `generation` 原子控制权互斥接管（含 `computer-handoff` 人工登录接管卡） | 基础核心 | `KEEP` | 协议级屏幕接管混沌测试（随机 RFB 分片 + 延迟断连 + 代次切换 + 真实 `SIGKILL` 连续 20 轮零失败） | `TODO` |
+| `FP-052` | 虚拟电脑显示参数（分辨率/DPI `display-settings`）、容器时区同步（`box-clock`）、剪贴板与屏幕截图/帧流 | 基础核心 | `KEEP` | 分辨率切换、截图与剪贴板读写黑盒测试 | `TODO` |
+| `FP-053` | 虚拟电脑网络出口治理与防火墙策略（`computer-network-policy`：默认隔离、放宽需验证与所有者审批、局域网访问策略） | 演进能力 | `KEEP` | Linux 容器网络拦截与审批放行黑盒测试（覆盖原 `test-computer-network-linux`） | `TODO` |
+| `FP-054` | 宿主机浏览器网络出口隧道（`browser-network` 多路复用隧道、质量探测与出口切换） | 演进能力 | `KEEP` | Linux 浏览器隧道与混沌断连恢复测试（覆盖原 `test-browser-network-linux`） | `TODO` |
+| `FP-055` | 文件暂存与同步（`box-store-sync`、`agent-store`、`transcript-mirror`）及磁盘压力监控告警（`disk-pressure`） | 基础核心 | `KEEP` | 大文件暂存 GC 与低磁盘告警测试 | `TODO` |
+| `FP-056` | 多云电脑管理与 Bot 执行环境分配（`default_shared` / `dedicated_isolated` / `ephemeral_per_task` / `headless_only`、生命周期状态机与定制镜像基线） | 演进能力 | `KEEP` | 多 Computer 注册、路由分配与排空切换测试 | `TODO` |
+| `FP-057` | 多 Agent 运行时与 ACP（Agent Client Protocol）接入（`/v1/runtime/acp/health` 与工具桥接） | 演进能力 | `KEEP` | ACP 健康探测与外部 Agent 工具桥接集成测试 | `TODO` |
+| `FP-058` | 慢工具语音旁白触发与流式语音推流辅助（`voice-narration` / `voice-stream`） | 演进能力 | `KEEP` | 慢工具耗时触发旁白事件集成测试 | `TODO` |
+| `FP-059` | 容器内用户/Bot 自装软件跨重建自动重放（`apt`/`pip`/`npm -g` 持久化记录与启动重放，精简实现） | 基础核心 | `SIMPLIFY` | 重建 `computer` 容器后已记录软件包自动恢复测试 | `TODO` |
+
+### `Spec 008`：LLM 多服务商网关、生图、网页工具与用量统计
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-060` | 四大 LLM 协议原生流式适配（OpenAI Chat、OpenAI Responses、Anthropic Messages、Google Gemini）：文本/思考链/多模态图像输入/工具调用/429 降级重试 | 基础核心 | `KEEP` | 4 大协议 Mock 流式对拍与错误分类降级测试 | `TODO` |
+| `FP-061` | 38 个国内外与本地模型声明式服务商预设（含 DeepSeek/智谱/通义/月之暗面/火山/混元/Ollama/LMStudio 等）及自定义服务商 CRUD + 连通性测试 | 基础 + 演进 | `KEEP` | 预设加载与自定义服务商新增/测试/删除黑盒测试 | `TODO` |
+| `FP-062` | 多服务商 OAuth 浏览器登录与多账号池/订阅认证（`provider-connections`、`account-pool`） | 基础 + 演进 | `KEEP` | OAuth 流程、Token 刷新与失效降级测试 | `TODO` |
+| `FP-063` | 网页搜索与网页抓取多提供商调度（`web-providers`：Bing/Brave/Exa/Firecrawl/Perplexity/Parallel 等配置、探测与自动回退） | 演进能力 | `KEEP` | 多提供商优先级调度、配额/超时回退黑盒测试 | `TODO` |
+| `FP-064` | 机器人生图能力（`/v1/image-generation/*`、OpenAI/OpenRouter 适配、垫图输入与大小限制） | 演进能力 | `KEEP` | 生图配置测试与多图输入产出附件验证 | `TODO` |
+| `FP-065` | 离线语音备忘录转写（`/api/v0/transcriptions`、自定义转写服务与模型检查） | 基础能力 | `KEEP` | 音频文件上传转写与模型探测黑盒测试 | `TODO` |
+| `FP-066` | 个人空间多维度模型 Token 用量统计（按 Bot/时间/模型统计 `model_usage_records`） | 演进能力 | `KEEP` | 推理调用准确入账与多维聚合查询测试 | `TODO` |
+
+### `Spec 009`：实时语音对话、本地语音与级联流式控屏
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-067` | 单聊实时语音对话会话（`POST /api/v0/voice/sessions` + WS Opus 全双工音频流、VAD/Silero VAD、打断 `barge-in`、字幕卡片） | 演进能力 | `KEEP` | WebSocket 模拟 Opus 音频流、打断与会话回收无泄漏测试 | `TODO` |
+| `FP-068` | 多语音引擎适配（Volcengine / Deepgram / Gemini Live / OpenAI 兼容协议）与本地语音容器 `voice-local` 按需联调 | 演进能力 | `KEEP` | 引擎切换、健康探测与本地模型管理接口测试 | `TODO` |
+| `FP-069` | 群聊实时语音对话（多 Bot 轮次协调、发言权切换与字幕归属） | 演进能力 | `KEEP` | 群聊多参与者语音会话轮次仲裁集成测试 | `TODO` |
+| `FP-070` | 实时语音控屏与“普通实时语音 + 默认 LLM”级联流式控屏（无图 AX 降级、逐行流式指令、路由协商与失败原因提示） | 演进能力 | `KEEP` | 流式多模态推理 `/v1/infer/stream` 与级联控屏闭环测试 | `TODO` |
+
+---
+
+## 4. 第四波：外部生态与企业双仓（`Spec 010` ～ `Spec 011`）
+
+### `Spec 010`：插件扩展体系、MCP、外发通知与外部消息
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-071` | 插件包清单校验（路径穿越防护、SHA-256 资产校验）、插件源/市场同步、压缩包/URL 导入与自定义 MCP-JSON 输入 | 基础 + 演进 | `KEEP` | 恶意路径包拒装、MCP-JSON 解析与安装卸载测试 | `TODO` |
+| `FP-072` | 宿主专属工具强隔离门禁（`events.pollTool`/`drafts.tool`/`notifications.deliverTool`/`messaging.*`/`deviceLink.*` 严禁暴露给 Bot）与插件事件源泛化（触发 Routine） | 基础 + 演进 | `KEEP` | 安全黑盒测试：Bot 工具列表零泄露、强制调用必拒 | `TODO` |
+| `FP-073` | 外部发送草稿审阅与提醒（`external-draft` + `connector-draft-reminder`，含所有者白名单例外及发送前二次账号验证）、设备扫码配对（`device-link`）、OAuth 回调页与插件文件传输 | 基础能力 | `KEEP` | 非白名单未审阅绝不外发、发前二次账号核验、草稿确认发送与过期提醒测试 | `TODO` |
+| `FP-074` | 外部消息服务框架与核心原生连接器：微信 iLink、飞书 Bot/通知、钉钉 Bot/工作区、Email（IMAP/SMTP）、Bitwarden/Vaultwarden 按次读审批门禁、Notion、GitHub、NAS/WebDAV、思源笔记、HomeAssistant、DSH-WEB（含会话去重）、CodexHost、高德/OSM 地图、全套外发通知（Bark/Gotify/Ntfy/PushPlus/ServerChan/SMTP/Telegram/Discord/WeCom） | 基础 + 演进 | `KEEP` | 核心连接器契约测试、Bitwarden 未审批必拒与外部消息入站/出站去重测试 | `TODO` |
+| `FP-075` | 海外/长尾原生插件（1Password / Plaid / Ramp / Granola / Linear / Slack / Google 全家桶 / Signal / WhatsApp） | 基础插件 | `DEFER` | 首期通过通用 MCP 替代链路验证，不内置维护 | `TODO` |
+| `FP-076` | X 公开搜索插件（`x-search`） | 演进插件 | `DEFER` | 归入二期或外部插件仓 | `TODO` |
+| `FP-099` | `T3 Code` 插件个人模式集成（按原有 `plugin.json` 能力接入） | 演进插件 | `KEEP` | 个人模式 `T3 Code` 连接、工具调用与单元测试回归 | `TODO` |
+
+### `Spec 011`：企业空间接入、跨员工委派、模板与离职交接
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-077` | 个人/企业分服连接与多端身份隔离（地址页“连接到企业”接 Hub；断连暂停受影响任务、绝不自动回退个人服务器；切回个人不带走企业任务/凭据/费用） | 企业双仓 | `KEEP` | 企业 E2E（模拟 Hub 断连、切服状态清理校验） | `TODO` |
+| `FP-078` | 企业统一模型治理与只读 Token 用量（全端隐藏全部模型配置入口，禁止自定义模型，语音/生图/后台任务全走 Hub 网关，仅展示本人只读 Token 用量） | 企业双仓 | `KEEP` | 企业空间调用模型修改接口返回 403、只读用量脱敏校验 | `TODO` |
+| `FP-079` | 企业目录、企业频道绑定、跨员工 Outcome 委派与自动接单规则（转派保留原始发起人范围、出站协作脱敏器） | 企业双仓 | `KEEP` | 跨员工委派、自动接单、脱敏不传私聊/记忆校验 | `TODO` |
+| `FP-080` | 机器人所有权数据隔离与离职交接两阶段协议（`freeze` → `export` → `stage-import` → `activate` → `finalize` / `rollback`；递增 `ownershipEpoch`；旧会话失效；不含个人 Bot/私聊/`personal_private`/原 Outcome 验收权） | 企业双仓 | `KEEP` | 离职交接全流程 + 回滚 + 旧凭据与越权验收拦截测试 | `TODO` |
+| `FP-081` | 角色模板、Outcome 工作流模板提交审核与企业技能/知识资产闭环（`TemplateProvenance` 策略校验、企业技能安装、知识文件挂载） | 企业双仓 | `KEEP` | 模板导入、策略撤销拦截与企业知识作用域校验 | `TODO` |
+| `FP-082` | 企业版插件中心 Hub 权限联动、运行时拦截、企业私有插件包下载与内网 HTTP-MCP 集成 | 企业双仓 | `KEEP` | Hub 策略禁用插件实时生效与内网 MCP 连通测试 | `TODO` |
+| `FP-097` | 原 OutcomeGo Hub 双向协议向前兼容层（`BOTSEAT_*`/`OUTCOMEGO_*` 双前缀环境变量与请求头回退、Ed25519 代理验签与 Shadow Session 同步、企业模式外接 DB 零启内嵌 PG17、新旧员工实例混合委派与跨代交接） | 企业双仓 | `KEEP` | 老版 OutcomeGo Hub + Rust `worker` 混合联调与断连保护测试 | `TODO` |
+
+---
+
+## 5. 第五波：桌面、Web 与本机融合（`Spec 012` ～ `Spec 013`）
+
+### `Spec 012`：Tauri v2 桌面端（macOS 26 液态玻璃）与托管 Web
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-083` | Tauri v2 轻量原生宿主与 **macOS 26 原生 `NSGlassEffectView` 液态玻璃**（仅作用于侧边栏/标题栏/窗体框架与独立浮窗 `NSPanel`，页内胶囊与弹窗采用 CSS 毛玻璃；macOS 14/15 自动降级 `NSVisualEffectView`；Windows Mica/Acrylic；Developer ID 签名 + 公证 DMG） | 新架构核心 | `SIMPLIFY` | macOS 26/27/15 & Windows 真机签名包视觉、安装包 `10–25 MB`、内存 `80–150 MB` 实测 | `TODO` |
+| `FP-084` | 核心业务完整界面：个人/企业双入口登录、聊天与多 Bot 群聊、Outcome 规划/看板/决策收件箱、例行任务、资料空间、插件与设置、VNC 接管视图、实时语音面板、中英文完整 i18n | 基础 + 演进 | `SIMPLIFY` | 桌面端核心用户旅程 E2E 冒烟与中英文词条零缺失检查 | `TODO` |
+| `FP-085` | 全格式富媒体与附件预览（流式 Markdown、KaTeX 公式、Mermaid 图表、Shiki 代码高亮、PDF 缩放、Excel 表格、图片与音频）及离线耐用发送队列（`durable-send-journal`） | 基础核心 | `KEEP` | 富媒体样例渲染冒烟与断网排队恢复补发测试 | `TODO` |
+| `FP-086` | `ScreenBot` 全局快捷键截屏问答与语音听写浮窗 | 基础能力 | `KEEP` | 全局快捷键呼出、框选截屏与直发指定 Bot 实测 | `TODO` |
+| `FP-087` | 悬浮 `BotDock` 常驻小窗与全局文件拖拽投放（适配 macOS 26 原生液态玻璃） | 基础能力 | `KEEP` | 悬浮窗液态玻璃显示、拖拽文件触发对话实测 | `TODO` |
+| `FP-088` | 桌面端一键本地部署与托盘服务管理（拉起本地 `botseat` CLI/托管引擎、断点续传下载与摘要/签名校验、系统代理同步、OAuth 深度链接回调、桌面端自动更新） | 演进能力 | `KEEP` | 本地部署向导、托盘启停、下载断点续传与更新校验实测 | `TODO` |
+| `FP-089` | 服务端托管 Web 端与免地址登录（同一套前端产物由 `worker` 容器托管，自动识别访问服务空间、适配移动浏览器 `dvh` 与安全区） | 演进能力 | `KEEP` | 桌面浏览器与 iOS Safari / Android Chrome 响应式验收 | `TODO` |
+| `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | 基础能力 | `KEEP` | Tailscale 设置 IPC 启停验证、图标缓存抓取与系统默认应用唤起实测 | `TODO` |
+
+### `Spec 013`：本机屏幕控制与宿主机桥接
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-090` | 本机屏幕控制闭环（Rust 原生跨平台屏幕抓取、像素差分/稳定性检测、键鼠输入注入、高风险操作确认浮层、控屏边框提示浮层与隐私遮挡） | 演进能力 | `KEEP` | macOS/Windows 本机控屏权限校验、确认拦截与紧急中断实测 | `TODO` |
+| `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`（防重装重复记录）、设备类型区分（电脑/手机）、一键清理离线重复设备与 `HostMachineGrant` 权限授予/吊销 | 基础 + 演进 | `KEEP` | 同机重注册去重、授权范围校验与实时吊销黑盒测试 | `TODO` |
+| `FP-092` | 移动设备与宿主机浏览器网络出口注册及状态协同（配合新跨平台移动端与桌面端） | 演进能力 | `KEEP` | 设备注册与浏览器网络出口隧道端到端测试 | `TODO` |
+| `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | 基础桥接 | `DEFER` | 首期延后，作为二期/可选插件能力 | `TODO` |
+| `FP-094` | macOS 通讯录本地读取桥接（`contacts`） | 基础桥接 | `DEFER` | 随 `FP-093` 一并首期延后 | `TODO` |
+| `FP-095` | 宿主机 Chrome Cookie 本地提取桥接（`chrome-cookies`） | 基础桥接 | `KEEP` | 宿主机授权读取、加密传输与安全清理黑盒测试 | `TODO` |
+| `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`、`CopyToBox`、`CopyFromBox`、`host/jobs`、`256 MiB` 单文件上限与 `HostMachineGrant` 授权校验） | 基础桥接 | `KEEP` | 宿主机命令执行、256 MiB 上下传边界与授权吊销即时中止黑盒测试 | `TODO` |
+
+---
+
+## 6. 第六波：全新跨平台移动端（`Spec 014`）
+
+### `Spec 014`：跨平台移动端客户端（iOS & Android，iOS 液态玻璃风格）
+
+| 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
+| --- | --- | --- | --- | --- | --- |
+| `FP-096` | 全新跨平台 iOS & Android 客户端（**Flutter + Rust Core via `flutter_rust_bridge` / `UniFFI`**）：功能完整参考现有 Android 客户端（个人/企业双入口登录、聊天与多 Bot 群聊、全功能 Outcome/决策收件箱、例行任务、资料库、插件管理、实时语音/Opus、云电脑 VNC 视图、APNs/FCM 推送、系统分享入口、移动网络出口、触觉反馈、签名更新与中英文 i18n），双端视觉统一采用 120fps iOS 26 液态玻璃（Liquid Glass）风格 | 移动核心 | `KEEP` | iOS 与 Android 真机全功能 E2E 对拍 + 双端液态玻璃视觉走查 | `TODO` |
