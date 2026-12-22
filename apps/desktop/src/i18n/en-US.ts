@@ -84,6 +84,11 @@ export const EN_US: Record<AppMessageKey, string> = {
   enterpriseRestoreConnect: "Restore Hub Link",
   enterpriseModelHiddenNotice:
     "Models and keys are centrally managed by BotSeat Hub: all model provider and custom model controls are hidden, showing only your read-only token usage.",
+  connectingToServer: "Connecting to BotSeat…",
+  reconnectingAutoHint: "The workspace will load automatically once the connection recovers.",
+  connectionLostBannerTitle: "Disconnected from server",
+  connectionLostBannerDesc: "Reconnecting automatically. Latest state will reload once connected.",
+  useDifferentServer: "Use a different server",
 
   // Workspace chrome & navigation
   searchPlaceholder: "Search chats, bots, or files",

@@ -73,6 +73,11 @@ export const ZH_CN = {
   enterpriseSimulateDisconnect: "模拟 Hub 断连",
   enterpriseRestoreConnect: "恢复 Hub 连接",
   enterpriseModelHiddenNotice: "企业空间由 Hub 统一治理模型与密钥：全部模型服务商与自定义模型入口已彻底隐藏，仅展示本人只读 Token 用量。",
+  connectingToServer: "正在连接到 BotSeat…",
+  reconnectingAutoHint: "连接恢复后将自动加载主页面。",
+  connectionLostBannerTitle: "与服务器的连接已断开",
+  connectionLostBannerDesc: "正在自动重连，恢复连接后将自动同步最新状态。",
+  useDifferentServer: "切换其他服务器",
 
   // Workspace chrome & navigation
   searchPlaceholder: "搜索对话、Bot 或资料",

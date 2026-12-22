@@ -85,6 +85,7 @@ export class EventStreamClient {
   private cursor: string;
   private controller: AbortController | null = null;
   private stopped = false;
+  private wakeupSleep: (() => void) | null = null;
 
   constructor(options: EventStreamOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -106,9 +107,16 @@ export class EventStreamClient {
 
   stop(): void {
     this.stopped = true;
+    this.wakeupSleep?.();
+    this.wakeupSleep = null;
     this.controller?.abort();
     this.controller = null;
     this.callbacks.onTransportChange?.("disconnected");
+  }
+
+  /** Cancels any pending backoff sleep so the loop attempts reconnection immediately. */
+  nudgeReconnect(): void {
+    this.wakeupSleep?.();
   }
 
   updateCursor(nextCursor: string): void {
@@ -146,10 +154,30 @@ export class EventStreamClient {
         consecutiveSseFailures += 1;
         this.callbacks.onTransportChange?.("disconnected");
         this.callbacks.onConnectionError?.(err instanceof Error ? err : new Error(String(err)));
-        await sleep(backoffMs, signal);
+        await this.sleepWithWakeup(backoffMs, signal);
         backoffMs = Math.min(backoffMs * 2, 10_000);
       }
     }
+  }
+
+  private sleepWithWakeup(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (this.stopped || signal.aborted) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        if (this.wakeupSleep === finish) {
+          this.wakeupSleep = null;
+        }
+        resolve();
+      };
+      this.wakeupSleep = finish;
+      const timer = setTimeout(finish, ms);
+      signal.addEventListener("abort", finish, { once: true });
+    });
   }
 
   private buildHeaders(accept: string): Record<string, string> {
@@ -268,22 +296,4 @@ export class EventStreamClient {
       this.callbacks.onEvents(events);
     }
   }
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

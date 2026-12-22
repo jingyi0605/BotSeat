@@ -427,15 +427,17 @@ export function WorkspaceShell({
   onToggleGlassDisabled,
 }: WorkspaceShellProps) {
   const {
-    api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb,
+    api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, switchServer, isHostedWeb,
     enterDemoMode, busy,
   } = useAuth();
   const {
     snapshot,
     activity,
     loading,
+    loadError,
     cursor,
     transport,
+    reconnectSeq,
     recentEvents,
     activeSection,
     selectedBotId,
@@ -453,6 +455,7 @@ export function WorkspaceShell({
     setSearchOpen,
     runSearch,
     refreshSnapshot,
+    nudgeReconnect,
   } = useWorkspace();
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -1085,6 +1088,17 @@ export function WorkspaceShell({
                     })}
                   </>
                 )}
+                {!isHostedWeb && session?.mode === "live" && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      icon={<RefreshCw strokeWidth={1.75} />}
+                      onSelect={() => switchServer()}
+                    >
+                      {t("switchServer")}
+                    </DropdownMenuItem>
+                  </>
+                )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   danger
@@ -1192,7 +1206,7 @@ export function WorkspaceShell({
                     if (session?.mode === "demo") {
                       setEnterprisePaused(false);
                     } else {
-                      void refreshSnapshot();
+                      nudgeReconnect();
                     }
                   }}
                 >
@@ -1201,6 +1215,28 @@ export function WorkspaceShell({
               }
             >
               {t("enterprisePausedDesc")}
+            </Banner>
+          </div>
+        )}
+
+        {/* Personal Space Live Disconnect / Auto-Reconnect Banner */}
+        {!isEnterprise && session?.mode === "live" && transport === "disconnected" && loadError && (
+          <div className="px-4 pt-3">
+            <Banner
+              tone="warning"
+              heading={t("connectionLostBannerTitle")}
+              icon={<WifiOff strokeWidth={1.75} />}
+              action={
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => nudgeReconnect()}
+                >
+                  {t("retry")}
+                </Button>
+              }
+            >
+              {t("connectionLostBannerDesc")}
             </Banner>
           </div>
         )}
@@ -1257,7 +1293,7 @@ export function WorkspaceShell({
             locale={locale}
             enterprisePaused={enterprisePaused}
             isEnterprise={isEnterprise}
-            refreshSeq={selectedChannel ? (channelEventSeq[selectedChannel.id] ?? 0) : 0}
+            refreshSeq={(selectedChannel ? (channelEventSeq[selectedChannel.id] ?? 0) : 0) + reconnectSeq}
             stopBranchSignal={stopBranchSignal}
             queuedPrompt={queuedPrompt}
             onPreviewAttachment={setPreviewDoc}

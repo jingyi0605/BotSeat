@@ -47,7 +47,7 @@ export interface OnboardingGateProps {
  */
 export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
   const { session, api, signOut } = useAuth();
-  const { refreshSnapshot, selectBot } = useWorkspace();
+  const { snapshot, refreshSnapshot, selectBot } = useWorkspace();
   const storageKey = session ? onboardingStorageKey(session.authScope) : "";
   const eligible = Boolean(session && session.mode === "live" && api);
   const [decision, setDecision] = useState<Decision>(() =>
@@ -63,32 +63,44 @@ export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
       setDecision({ kind: "skip" });
       return;
     }
+    if (!snapshot) {
+      setDecision({ kind: "checking" });
+      return;
+    }
+
     let cancelled = false;
-    setDecision({ kind: "checking" });
     const enterprise = session.spaceKind === "enterprise";
-    void Promise.all([
-      api.getClientBootstrap(),
-      enterprise ? Promise.resolve(null) : api.getInferenceSettings().catch(() => null),
-    ])
-      .then(([snap, settings]) => {
+    const needsBot = snapshot.bots.length === 0;
+
+    if (enterprise) {
+      if (!needsBot) {
+        writeDone(storageKey);
+        setDecision({ kind: "skip" });
+      } else {
+        setDecision({ kind: "show", existingBotCount: snapshot.bots.length });
+      }
+      return;
+    }
+
+    setDecision({ kind: "checking" });
+    void api
+      .getInferenceSettings()
+      .catch(() => null)
+      .then((settings) => {
         if (cancelled) return;
-        const needsBot = snap.bots.length === 0;
-        const needsAi = !enterprise && !settings?.inference?.modelId;
+        const needsAi = !settings?.inference?.modelId;
         if (!needsBot && !needsAi) {
           writeDone(storageKey);
           setDecision({ kind: "skip" });
         } else {
-          setDecision({ kind: "show", existingBotCount: snap.bots.length });
+          setDecision({ kind: "show", existingBotCount: snapshot.bots.length });
         }
-      })
-      .catch(() => {
-        // Never block the workspace on a failed check; the workspace surfaces load errors itself.
-        if (!cancelled) setDecision({ kind: "skip" });
       });
+
     return () => {
       cancelled = true;
     };
-  }, [api, eligible, session, storageKey]);
+  }, [api, eligible, session, snapshot, storageKey]);
 
   if (decision.kind === "checking") {
     return (
