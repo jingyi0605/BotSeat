@@ -537,3 +537,65 @@ fn account_pool_failover_cooldown_recovery_and_five_credential_refs() {
     );
     assert!(resolve_credential_ref("env:PATH", None, &auth_store).is_ok());
 }
+
+#[tokio::test]
+async fn cancelling_during_token_exchange_discards_the_response() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let notify = started.clone();
+    let wait = release.clone();
+    let base = start_mock(Router::new().route(
+        "/token",
+        post(move || async move {
+            notify.notify_one();
+            wait.notified().await;
+            Json(json!({"access_token":"fixture","refresh_token":"fixture","expires_in":3600}))
+        }),
+    ))
+    .await;
+    let manager = AuthSessionManager::new();
+    let mut config = botseat_messaging::default_oauth_provider_config("openai-codex").unwrap();
+    config.token_url = format!("{base}/token");
+    manager.set_oauth_provider_override(config).await;
+    let session = manager
+        .start_session("openai-codex", AuthMethod::Oauth, None)
+        .await
+        .unwrap();
+    let exchange = manager.clone();
+    let id = session.session_id.clone();
+    let response =
+        tokio::spawn(async move { exchange.respond(&id, "fixture", None).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    manager.cancel(&session.session_id).await.unwrap();
+    release.notify_one();
+    let outcome = response.await.unwrap();
+    assert_eq!(outcome.view.status, AuthSessionStatus::Cancelled);
+    assert!(outcome.credentials.is_none());
+}
+
+#[tokio::test]
+async fn cancellation_waits_for_an_in_progress_credential_commit() {
+    let manager = AuthSessionManager::new();
+    let session = manager
+        .start_session("openai", AuthMethod::ApiKey, None)
+        .await
+        .unwrap();
+    let sid = &session.session_id;
+    manager
+        .prepare_response_at(sid, "fixture", Utc::now())
+        .await
+        .unwrap();
+    let guard = manager.lock_completion(sid).await.unwrap();
+    let cancel = manager.cancel(sid);
+    tokio::pin!(cancel);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut cancel)
+            .await
+            .is_err()
+    );
+    manager.finish_response(sid, true).await.unwrap();
+    drop(guard);
+    assert_eq!(cancel.await.unwrap().status, AuthSessionStatus::Connected);
+}

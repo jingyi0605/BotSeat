@@ -139,6 +139,34 @@ pub struct AddInferenceProviderRequest {
     pub account_slots: Option<Vec<AccountSlot>>,
 }
 
+async fn discover_catalog(
+    state: &AppState,
+    id: &str,
+    api: InferenceApiFormat,
+    url: &str,
+    auth: &ProviderAuthMaterial,
+) -> ApiResult<Vec<DiscoveredModel>> {
+    match discover_provider_models(
+        state.model_gateway.hub_client.http_client(),
+        id,
+        api,
+        url,
+        auth,
+    )
+    .await
+    {
+        Ok(models) => Ok(models),
+        Err(e) if e.classification.category == ModelErrorCategory::AuthInvalid => {
+            Err(ApiError::bad_request(
+                "provider_key_rejected",
+                "The provider rejected these credentials",
+            ))
+        }
+        // Compatible endpoints may omit /models. Let the user enter an ID and run a real test.
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 /// `POST /api/v0/inference-providers`
 pub async fn post_inference_provider(
     State(state): State<AppState>,
@@ -227,15 +255,7 @@ pub async fn post_inference_provider(
             api_key: effective_key.clone(),
             ..Default::default()
         };
-        discover_provider_models(
-            state.model_gateway.hub_client.http_client(),
-            &provider_id,
-            api_format,
-            &base_url,
-            &auth_mat,
-        )
-        .await
-        .unwrap_or_default()
+        discover_catalog(&state, &provider_id, api_format, &base_url, &auth_mat).await?
     };
 
     let now = Utc::now();
@@ -253,8 +273,6 @@ pub async fn post_inference_provider(
         created_at: now,
         updated_at: now,
     };
-    repo.upsert(&record).await?;
-
     if effective_key.is_some() || req.account_slots.is_some() {
         let mut creds = serde_json::Map::new();
         creds.insert("kind".to_owned(), json!(auth_kind.as_str()));
@@ -268,14 +286,12 @@ pub async fn post_inference_provider(
                     .map_err(|e| ApiError::bad_request("invalid_account_slots", e.to_string()))?,
             );
         }
-        record = repo
-            .save_credentials_json(
-                &provider_id,
-                &state.config.auth_secret,
-                &Value::Object(creds),
-            )
-            .await?;
+        record.credentials_enc = Some(botseat_db::encrypt_secret(
+            &state.config.auth_secret,
+            Value::Object(creds).to_string().as_bytes(),
+        )?);
     }
+    let record = repo.upsert(&record).await?;
 
     Ok((
         StatusCode::CREATED,
@@ -479,6 +495,7 @@ pub async fn test_inference_settings(
     let gw = &state.model_gateway.routed_gateway;
     let mut tried = HashSet::new();
     let mut last_err: Option<String> = None;
+    let mut rejected = false;
 
     while let Some(slot) = pool.select_slot(&provider_id, Some("chat"), false, &tried, Utc::now()) {
         tried.insert(slot.profile_id.clone());
@@ -519,10 +536,19 @@ pub async fn test_inference_settings(
 
         match res {
             Ok(mut stream) => {
+                let mut replied = false;
+                let mut completed = false;
                 let mut stream_err: Option<(ModelErrorCategory, Option<u64>, String)> = None;
                 while let Some(ev) = stream.next().await {
                     match ev {
-                        Ok(InferenceStreamEvent::Done { .. }) => break,
+                        Ok(InferenceStreamEvent::TextDelta { delta }) => {
+                            replied |= !delta.trim().is_empty();
+                        }
+                        Ok(InferenceStreamEvent::Done { finish_reason, .. }) => {
+                            completed =
+                                finish_reason.is_some_and(|reason| !reason.trim().is_empty());
+                            break;
+                        }
                         Ok(_) => {}
                         Err(e) => {
                             stream_err = Some((
@@ -547,6 +573,7 @@ pub async fn test_inference_settings(
                             &msg,
                         )
                         .await;
+                        rejected = cat == ModelErrorCategory::AuthInvalid;
                         last_err = Some(msg);
                         continue;
                     }
@@ -556,6 +583,14 @@ pub async fn test_inference_settings(
                         "modelId": model_id,
                         "profileId": slot.profile_id,
                         "error": msg,
+                    })));
+                }
+                if !replied || !completed {
+                    return Ok(Json(json!({
+                        "ok": false,
+                        "providerId": provider_id,
+                        "modelId": model_id,
+                        "error": "The model returned an empty or incomplete reply",
                     })));
                 }
                 let latency_ms = started.elapsed().as_millis() as u64;
@@ -580,6 +615,7 @@ pub async fn test_inference_settings(
                         &err.message,
                     )
                     .await;
+                    rejected = err.classification.category == ModelErrorCategory::AuthInvalid;
                     last_err = Some(err.message);
                     continue;
                 }
@@ -598,6 +634,7 @@ pub async fn test_inference_settings(
         "ok": false,
         "providerId": provider_id,
         "modelId": model_id,
+        "rejected": rejected,
         "error": last_err.unwrap_or_else(|| "No healthy account slots available for provider".to_owned()),
     })))
 }
@@ -680,6 +717,8 @@ pub struct RespondAuthSessionRequest {
     #[serde(default)]
     pub value: String,
     pub credentials: Option<Value>,
+    #[serde(default)]
+    pub discover_models: bool,
 }
 
 /// `POST /api/v0/inference-provider-auth-sessions/:sid/respond`
@@ -692,21 +731,53 @@ pub async fn respond_auth_session(
         state.config.space_env.space_type,
         "inference_auth_sessions",
     )?;
-    let outcome = state
-        .model_gateway
-        .auth_sessions
-        .respond(&sid, &req.value, req.credentials)
+    let sessions = &state.model_gateway.auth_sessions;
+    let outcome = sessions
+        .prepare_response_at(&sid, &req.value, Utc::now())
         .await
         .map_err(|e| ApiError::bad_request("auth_session_error", e))?;
-
+    let mut view = outcome.view;
     if let Some(creds) = outcome.credentials {
-        let provider_id = outcome.view.provider_id.clone();
-        let repo = InferenceProviderRepo::new(state.pool.clone());
-        if repo.get(&provider_id).await?.is_none()
-            && let Some(builtin) = find_builtin_provider(&provider_id)
+        let prepared =
+            prepare_session_provider(&state, &view.provider_id, creds, req.discover_models).await;
+        let _completion = sessions.lock_completion(&sid).await.ok_or_else(|| {
+            ApiError::not_found("auth_session_not_found", "Auth session not found")
+        })?;
+        if let Some(cancelled) = sessions.get_session(&sid).await
+            && cancelled.status == botseat_messaging::AuthSessionStatus::Cancelled
         {
+            return Ok(Json(json!(cancelled)));
+        }
+        let result = match prepared {
+            Ok(record) => InferenceProviderRepo::new(state.pool.clone())
+                .upsert(&record)
+                .await
+                .map_err(ApiError::from),
+            Err(e) => Err(e),
+        };
+        view = sessions
+            .finish_response(&sid, result.is_ok())
+            .await
+            .map_err(|e| ApiError::bad_request("auth_session_error", e))?;
+        result?;
+    }
+    Ok(Json(json!(view)))
+}
+
+async fn prepare_session_provider(
+    state: &AppState,
+    provider_id: &str,
+    creds: Value,
+    discover_models: bool,
+) -> ApiResult<InferenceProvider> {
+    let repo = InferenceProviderRepo::new(state.pool.clone());
+    let mut record = match repo.get(provider_id).await? {
+        Some(record) => record,
+        None => {
+            let builtin = find_builtin_provider(provider_id)
+                .ok_or_else(|| ApiError::not_found("provider_not_found", "Provider not found"))?;
             let now = Utc::now();
-            repo.upsert(&InferenceProvider {
+            InferenceProvider {
                 id: builtin.id.to_owned(),
                 display_name: builtin.display_name.to_owned(),
                 api_format: builtin.default_api.as_str().to_owned(),
@@ -714,8 +785,7 @@ pub async fn respond_auth_session(
                 auth_kind: builtin.auth_kind.as_str().to_owned(),
                 credentials_enc: None,
                 models_json: if builtin.id == "google-ai-ultra" {
-                    serde_json::to_value(botseat_messaging::google_ai_ultra_plan_catalog())
-                        .unwrap_or_else(|_| json!([]))
+                    json!(botseat_messaging::google_ai_ultra_plan_catalog())
                 } else {
                     json!([])
                 },
@@ -723,17 +793,29 @@ pub async fn respond_auth_session(
                 enabled: true,
                 created_at: now,
                 updated_at: now,
-            })
-            .await?;
+            }
         }
-        let _ = repo
-            .save_credentials_json(&provider_id, &state.config.auth_secret, &creds)
-            .await;
+    };
+    record.credentials_enc = Some(botseat_db::encrypt_secret(
+        &state.config.auth_secret,
+        creds.to_string().as_bytes(),
+    )?);
+    record.enabled = true;
+    if discover_models {
+        let auth = extract_provider_auth(&state.config.auth_secret, &record)?;
+        let models = discover_catalog(
+            state,
+            &record.id,
+            InferenceApiFormat::parse(&record.api_format)?,
+            &record.base_url,
+            &auth,
+        )
+        .await?;
+        if !models.is_empty() {
+            record.models_json = json!(models);
+        }
     }
-
-    Ok(Json(
-        serde_json::to_value(&outcome.view).unwrap_or_else(|_| json!({})),
-    ))
+    Ok(record)
 }
 
 /// `DELETE /api/v0/inference-provider-auth-sessions/:sid`

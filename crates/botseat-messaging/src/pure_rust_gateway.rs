@@ -765,7 +765,8 @@ fn spawn_sse_decoder(
         if !st.emitted_done {
             let _ = tx
                 .send(Ok(InferenceStreamEvent::Done {
-                    finish_reason: st.pending_finish_reason.or_else(|| Some("stop".to_owned())),
+                    // EOF without a finish marker is not an explicit provider stop.
+                    finish_reason: st.pending_finish_reason,
                     usage: st.last_usage,
                     fallback,
                 }))
@@ -891,14 +892,14 @@ fn decode_sse_frame(
                         });
                     }
                 }
-            } else if st.last_usage.is_some() && !st.emitted_done {
+            } else if st.last_usage.is_some()
+                && st.pending_finish_reason.is_some()
+                && !st.emitted_done
+            {
                 // Separate trailing usage-only chunk (`choices: []`, `usage: {...}`)
                 st.emitted_done = true;
                 out.push(InferenceStreamEvent::Done {
-                    finish_reason: st
-                        .pending_finish_reason
-                        .clone()
-                        .or_else(|| Some("stop".to_owned())),
+                    finish_reason: st.pending_finish_reason.clone(),
                     usage: st.last_usage.clone(),
                     fallback: fallback.clone(),
                 });

@@ -98,6 +98,7 @@ pub struct AuthSessionView {
 
 #[derive(Debug, Clone)]
 struct AuthSessionRecord {
+    completion: Arc<Mutex<()>>,
     session_id: String,
     provider_id: String,
     method: AuthMethod,
@@ -114,7 +115,6 @@ struct AuthSessionRecord {
     pkce: Option<PkcePair>,
     dpop_key: Option<DpopJwk>,
     oauth_state: Option<String>,
-    completed_credentials: Option<Value>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -279,6 +279,7 @@ impl AuthSessionManager {
             });
 
         let mut rec = AuthSessionRecord {
+            completion: Arc::default(),
             session_id: session_id.clone(),
             provider_id: provider_id.to_owned(),
             method,
@@ -295,7 +296,6 @@ impl AuthSessionManager {
             pkce: None,
             dpop_key: None,
             oauth_state: None,
-            completed_credentials: None,
             created_at: now,
             updated_at: now,
         };
@@ -392,6 +392,20 @@ impl AuthSessionManager {
         _extra_credentials: Option<Value>,
         now: DateTime<Utc>,
     ) -> Result<AuthSessionResponseOutcome, String> {
+        let mut outcome = self.prepare_response_at(session_id, value, now).await?;
+        if outcome.credentials.is_some() {
+            outcome.view = self.finish_response(session_id, true).await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Keep the public session running while the caller validates and stores credentials.
+    pub async fn prepare_response_at(
+        &self,
+        session_id: &str,
+        value: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AuthSessionResponseOutcome, String> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             return Err("Response value must not be empty".to_owned());
@@ -405,9 +419,9 @@ impl AuthSessionManager {
             let rec = map
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Auth session '{session_id}' not found"))?;
-            if rec.status.is_terminal() {
+            if rec.status != AuthSessionStatus::Waiting {
                 return Err(format!(
-                    "Auth session '{session_id}' is already in terminal state '{:?}'",
+                    "Auth session '{session_id}' cannot accept a response in state '{:?}'",
                     rec.status
                 ));
             }
@@ -417,10 +431,8 @@ impl AuthSessionManager {
                     "kind": "api_key",
                     "apiKey": trimmed,
                 });
-                rec.completed_credentials = Some(creds.clone());
-                rec.status = AuthSessionStatus::Connected;
+                rec.status = AuthSessionStatus::Running;
                 rec.prompt = None;
-                rec.messages.push("API key saved".to_owned());
                 rec.updated_at = now;
                 return Ok(AuthSessionResponseOutcome {
                     view: rec.to_view(),
@@ -508,12 +520,17 @@ impl AuthSessionManager {
         rec.updated_at = Utc::now();
         rec.prompt = None;
 
+        if rec.status == AuthSessionStatus::Cancelled {
+            return Ok(AuthSessionResponseOutcome {
+                view: rec.to_view(),
+                credentials: None,
+            });
+        }
         match exchange_res {
             Ok(bundle) => {
                 let creds = serde_json::to_value(&bundle)
                     .map_err(|e| format!("Failed serializing OAuth credentials: {e}"))?;
-                rec.completed_credentials = Some(creds.clone());
-                rec.status = AuthSessionStatus::Connected;
+                rec.status = AuthSessionStatus::Running;
                 rec.messages
                     .push("OAuth token exchange completed".to_owned());
                 Ok(AuthSessionResponseOutcome {
@@ -532,6 +549,29 @@ impl AuthSessionManager {
         }
     }
 
+    /// Publish a terminal status only once persistence has succeeded or failed.
+    pub async fn finish_response(
+        &self,
+        session_id: &str,
+        saved: bool,
+    ) -> Result<AuthSessionView, String> {
+        let mut map = self.inner.lock().await;
+        let rec = map
+            .get_mut(session_id)
+            .ok_or_else(|| "Auth session not found".to_owned())?;
+        if rec.status == AuthSessionStatus::Running {
+            rec.updated_at = Utc::now();
+            if saved {
+                rec.status = AuthSessionStatus::Connected;
+                rec.messages.push("Credentials saved".to_owned());
+            } else {
+                rec.status = AuthSessionStatus::Failed;
+                rec.error = Some("Could not validate or store provider credentials".to_owned());
+            }
+        }
+        Ok(rec.to_view())
+    }
+
     /// Push a sanitized notice onto a running/waiting session (non-https or credentialed URLs are stripped).
     pub async fn add_notice(&self, session_id: &str, title: &str, url: Option<String>) {
         let mut map = self.inner.lock().await;
@@ -540,7 +580,22 @@ impl AuthSessionManager {
         }
     }
 
+    /// Serialize cancellation with the final database write and its status update.
+    /// Token exchange and model discovery run outside this per-session lock.
+    pub async fn lock_completion(
+        &self,
+        session_id: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let completion = {
+            let mut map = self.inner.lock().await;
+            Self::prune_locked(&mut map, Utc::now());
+            map.get(session_id)?.completion.clone()
+        };
+        Some(completion.lock_owned().await)
+    }
+
     pub async fn cancel(&self, session_id: &str) -> Option<AuthSessionView> {
+        let _completion = self.lock_completion(session_id).await?;
         let mut map = self.inner.lock().await;
         let now = Utc::now();
         Self::prune_locked(&mut map, now);
@@ -558,7 +613,10 @@ impl AuthSessionManager {
         let terminal_cutoff = now - Duration::minutes(AUTH_SESSION_TERMINAL_TTL_MINS);
 
         for rec in map.values_mut() {
-            if !rec.status.is_terminal() && rec.created_at <= active_cutoff {
+            if !rec.status.is_terminal()
+                && rec.created_at <= active_cutoff
+                && rec.completion.try_lock().is_ok()
+            {
                 rec.status = AuthSessionStatus::Cancelled;
                 rec.prompt = None;
                 rec.error = Some("Authentication session timed out after 15 minutes".to_owned());

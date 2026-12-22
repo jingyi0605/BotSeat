@@ -354,3 +354,130 @@ async fn enterprise_feature_settings_redacts_models_and_blocks_model_writes_with
     assert_eq!(ok_patch.status(), StatusCode::OK);
     assert_eq!(response_json(ok_patch).await["streamBotReplies"], false);
 }
+
+#[tokio::test]
+async fn provider_setup_persists_keys_and_preserves_existing_service_on_rejection() {
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+    let post = |uri: &str, body: serde_json::Value| {
+        app.send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let start = post(
+        "/api/v0/inference-providers/openai/auth-sessions",
+        json!({"method":"api_key"}),
+    )
+    .await;
+    assert_eq!(start.status(), StatusCode::CREATED);
+    let session = response_json(start).await;
+    let sid = session["sessionId"].as_str().unwrap();
+    let finish = post(
+        &format!("/api/v0/inference-provider-auth-sessions/{sid}/respond"),
+        json!({"value":"fixture-key"}),
+    )
+    .await;
+    let result = response_json(finish).await;
+    assert_eq!(result["status"], "connected");
+    assert!(!result.to_string().contains("fixture-key"));
+    let repo = botseat_db::InferenceProviderRepo::new(app.pool.clone());
+    assert!(
+        repo.get("openai")
+            .await
+            .unwrap()
+            .unwrap()
+            .credentials_enc
+            .is_some()
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let router = axum::Router::new()
+          .route("/v1/chat/completions",axum::routing::post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+              let response = match body["model"].as_str().unwrap() {
+                  "empty" => "data: [DONE]\n\n",
+                  "partial-usage" => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":1}}\n\n",
+                  "truncated" => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                  _ => "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+              };
+              ([(header::CONTENT_TYPE,"text/event-stream")],response)
+          }))
+          .fallback(|| async { StatusCode::UNAUTHORIZED });
+        axum::serve(listener, router).await.unwrap();
+    });
+    let mut payload =
+        json!({"name":"Fixture","apiKey":"first","baseUrl":base,"skipDiscovery":true});
+    let added = response_json(post("/api/v0/inference-providers", payload.clone()).await).await;
+    let id = added["id"].as_str().unwrap();
+    let before = repo
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .credentials_enc
+        .unwrap();
+    payload["apiKey"] = json!("second");
+    payload["skipDiscovery"] = json!(false);
+    let refused = post("/api/v0/inference-providers", payload).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(refused).await["error"]["code"],
+        "provider_key_rejected"
+    );
+    assert_eq!(
+        repo.get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credentials_enc
+            .unwrap(),
+        before
+    );
+
+    let start = post(
+        &format!("/api/v0/inference-providers/{id}/auth-sessions"),
+        json!({"method":"api_key"}),
+    )
+    .await;
+    let session = response_json(start).await;
+    let sid = session["sessionId"].as_str().unwrap();
+    let path = format!("/api/v0/inference-provider-auth-sessions/{sid}");
+    let failed = post(
+        &format!("{path}/respond"),
+        json!({"value":"rejected","discoverModels":true}),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
+    let status = app
+        .send(
+            Request::builder()
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response_json(status).await["status"], "failed");
+    for (model, expected) in [
+        ("empty", false),
+        ("truncated", false),
+        ("partial-usage", false),
+        ("valid", true),
+    ] {
+        let res = post(
+            "/api/v0/server-settings/inference/test",
+            json!({"providerId":id,"modelId":model}),
+        )
+        .await;
+        let value = response_json(res).await;
+        assert_eq!(value["ok"], expected, "{model} {value}");
+    }
+    server.abort();
+}
