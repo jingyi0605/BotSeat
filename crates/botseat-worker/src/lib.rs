@@ -1,4 +1,16 @@
-//! BotSeat background scheduler and relay worker (placeholder crate for Spec 002 workspace).
+//! BotSeat background scheduler, queue runtime, and native APNs/FCM push dispatcher.
+
+pub mod push;
+pub mod runtime;
 
 pub use botseat_core;
 pub use botseat_db;
+pub use push::{
+    ApnsClient, ApnsConfig, ApnsEnvironment, DrainReport, FcmClient, FcmConfig,
+    NotificationRouting, PushError, PushNotificationDispatcher, PushOutboxPayload,
+    retry_backoff_secs, suppress_mobile_notification,
+};
+pub use runtime::{
+    JobHandler, OUTBOX_DELIVERING_STALE_SECS, StartupRecoveryReport, WakeupCallback, WorkerConfig,
+    WorkerHandle, WorkerRuntime,
+};

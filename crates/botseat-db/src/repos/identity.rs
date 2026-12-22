@@ -74,6 +74,91 @@ impl IdentityRepo {
         row.as_ref().map(row_to_user).transpose()
     }
 
+    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, username, display_name, email, account_source,
+                   password_hash, password_algo, is_shadow, created_at, updated_at
+            FROM users WHERE lower(username) = lower($1)
+            "#,
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    pub async fn get_local_owner(&self) -> Result<Option<User>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, username, display_name, email, account_source,
+                   password_hash, password_algo, is_shadow, created_at, updated_at
+            FROM users
+            WHERE is_shadow = false AND account_source = 'local'
+            ORDER BY created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_user).transpose()
+    }
+
+    pub async fn get_session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<Session>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, user_id, token_hash, source, refreshed_at, expires_at, revoked_at, created_at
+            FROM sessions
+            WHERE token_hash = $1
+            "#,
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|r| -> Result<Session, DbError> {
+            Ok(Session {
+                id: r.try_get("id")?,
+                user_id: r.try_get("user_id")?,
+                token_hash: r.try_get("token_hash")?,
+                source: r.try_get::<String, _>("source")?.parse()?,
+                refreshed_at: r.try_get("refreshed_at")?,
+                expires_at: r.try_get("expires_at")?,
+                revoked_at: r.try_get("revoked_at")?,
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn refresh_session_sliding(
+        &self,
+        session_id: &str,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE sessions SET refreshed_at = now(), expires_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(new_expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_session(&self, session_id: &str) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            "UPDATE sessions SET revoked_at = COALESCE(revoked_at, now()) WHERE id = $1",
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Verify user password; if stored as legacy `scrypt`, transparently rehash to `argon2id` in PostgreSQL.
     pub async fn verify_and_upgrade_password(
         &self,
@@ -283,6 +368,55 @@ impl IdentityRepo {
             expires_at: row.try_get::<DateTime<Utc>, _>("expires_at")?,
             updated_at: row.try_get("updated_at")?,
         })
+    }
+
+    /// Row-level ordered presence upsert without global advisory locks.
+    /// Rejects out-of-order updates (`client_seq <= existing`) and user/platform mismatches.
+    pub async fn upsert_presence_ordered(
+        &self,
+        p: &NotificationPresence,
+    ) -> Result<Option<NotificationPresence>, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO notification_presences (
+                client_id, user_id, platform, channel_id, client_seq, active, expires_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+            ON CONFLICT (client_id) DO UPDATE SET
+                channel_id = EXCLUDED.channel_id,
+                client_seq = EXCLUDED.client_seq,
+                active = EXCLUDED.active,
+                expires_at = EXCLUDED.expires_at,
+                updated_at = now()
+            WHERE notification_presences.client_seq < EXCLUDED.client_seq
+              AND notification_presences.user_id = EXCLUDED.user_id
+              AND notification_presences.platform = EXCLUDED.platform
+            RETURNING client_id, user_id, platform, channel_id, client_seq, active, expires_at, updated_at
+            "#,
+        )
+        .bind(&p.client_id)
+        .bind(&p.user_id)
+        .bind(&p.platform)
+        .bind(p.channel_id)
+        .bind(p.client_seq)
+        .bind(p.active)
+        .bind(p.expires_at)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|r| -> Result<NotificationPresence, DbError> {
+            Ok(NotificationPresence {
+                client_id: r.try_get("client_id")?,
+                user_id: r.try_get("user_id")?,
+                platform: r.try_get("platform")?,
+                channel_id: r.try_get::<Option<Uuid>, _>("channel_id")?,
+                client_seq: r.try_get("client_seq")?,
+                active: r.try_get("active")?,
+                expires_at: r.try_get::<DateTime<Utc>, _>("expires_at")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .transpose()
     }
 }
 

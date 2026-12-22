@@ -27,7 +27,7 @@ pub use crypto::{
 pub use error::DbError;
 pub use events::{
     EVENTS_ADVISORY_LOCK_KEY1, EVENTS_ADVISORY_LOCK_KEY2, EVENTS_NOTIFY_CHANNEL, EventLogRepo,
-    EventWindow,
+    EventWindow, PublicEventWindow,
 };
 pub use idempotency::{IdempotencyAcquire, IdempotencyRepo, SideEffectCheck, SideEffectGuardRepo};
 pub use migrate::{EXPECTED_PHYSICAL_TABLE_COUNT, MigrationReport, run_migrations};

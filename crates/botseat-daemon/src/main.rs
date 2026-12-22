@@ -1,0 +1,284 @@
+//! Merged BotSeat daemon (`botseat-daemon`) combining HTTP/SSE/WS server, 83-table PG17
+//! auto-migrations (sole migration executor), background worker loops, and `owner-credentials`
+//! stdin-only credential management (`FP-017`, `FP-018`).
+
+use std::io::Read;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::ServiceExt;
+use axum::extract::Request;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use botseat_core::enums::SettingsNamespace;
+use botseat_db::{IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
+use botseat_server::{
+    AppState, EventWakeupHub, OwnerCredentialsInput, ServerConfig, build_app,
+    execute_owner_credentials,
+};
+use botseat_worker::{ApnsClient, ApnsConfig, FcmClient, FcmConfig, WorkerConfig, WorkerRuntime};
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DaemonRole {
+    All,
+    Server,
+    Worker,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "botseat-daemon",
+    version,
+    about = "BotSeat merged server + worker daemon"
+)]
+struct Cli {
+    /// Sub-roles enabled in this daemon process (`all`, `server`, or `worker`).
+    #[arg(long, env = "BOTSEAT_DAEMON_ROLE", value_enum, default_value_t = DaemonRole::All)]
+    role: DaemonRole,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Manage local owner credentials (reads JSON strictly from stdin, revokes all sessions).
+    OwnerCredentials,
+}
+
+#[tokio::main]
+async fn main() {
+    init_tracing();
+
+    let cli = Cli::parse();
+
+    if let Some(Commands::OwnerCredentials) = cli.command {
+        if let Err(err) = run_owner_credentials_cmd().await {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Err(err) = run_daemon(cli.role).await {
+        error!(error = %err, "botseat-daemon exited with error");
+        std::process::exit(1);
+    }
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}
+
+async fn run_owner_credentials_cmd() -> Result<(), String> {
+    let mut raw = String::new();
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("Failed to read owner-credentials JSON from stdin: {e}"))?;
+    let input: OwnerCredentialsInput = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid owner-credentials JSON on stdin: {e}"))?;
+
+    let db_url = std::env::var("DATABASE_URL")
+        .map_err(|_| "DATABASE_URL must be set for owner-credentials".to_owned())?;
+    let pool = PgPoolFactory::connect(&db_url, 4)
+        .await
+        .map_err(|e| format!("Failed to connect to PostgreSQL: {e}"))?;
+
+    // Ensure schema exists before mutating users/sessions
+    let _ = run_migrations(&pool)
+        .await
+        .map_err(|e| format!("Failed to verify database migrations: {e}"))?;
+
+    let output = execute_owner_credentials(&pool, &input)
+        .await
+        .map_err(|e| format!("owner-credentials failed: {e:?}"))?;
+
+    let json =
+        serde_json::to_string(&output).map_err(|e| format!("Failed to serialize output: {e}"))?;
+    println!("{json}");
+    pool.close().await;
+    Ok(())
+}
+
+async fn run_daemon(role: DaemonRole) -> Result<(), String> {
+    let config = ServerConfig::from_env().map_err(|e| format!("Invalid configuration: {e}"))?;
+    let db_url = config
+        .space_env
+        .database_url
+        .clone()
+        .ok_or_else(|| "DATABASE_URL is required by botseat-daemon".to_owned())?;
+
+    let max_conns = std::env::var("BOTSEAT_DB_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(20);
+
+    let pool = PgPoolFactory::connect(&db_url, max_conns)
+        .await
+        .map_err(|e| format!("Failed to connect to PostgreSQL 17: {e}"))?;
+
+    // Sole migration executor per Spec 004 `FP-017`
+    let report = run_migrations(&pool)
+        .await
+        .map_err(|e| format!("PostgreSQL 17 migration failed: {e}"))?;
+    info!(
+        role = ?role,
+        server_kind = config.space_env.server_kind.as_str(),
+        db_mode = config.space_env.db_mode.as_str(),
+        table_count = report.table_count,
+        migration_ms = report.elapsed_ms,
+        "Database migrations verified"
+    );
+
+    let cancel = CancellationToken::new();
+    let wakeup = Arc::new(EventWakeupHub::new());
+
+    // Install POSIX SIGTERM + SIGINT handler triggering graceful CancellationToken drain
+    {
+        let cancel_sig = cancel.clone();
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            info!("Shutdown signal received; initiating graceful drain");
+            cancel_sig.cancel();
+        });
+    }
+
+    // Start worker sub-role when role is `all` or `worker`
+    let worker_handle = if matches!(role, DaemonRole::All | DaemonRole::Worker) {
+        let apns = load_apns_client(&pool, &config.auth_secret).await;
+        let fcm = load_fcm_client();
+        let wakeup_cb = {
+            let hub = Arc::clone(&wakeup);
+            Arc::new(move || {
+                hub.notify();
+            })
+        };
+        let worker_cfg = WorkerConfig::default();
+        let worker = Arc::new(WorkerRuntime::new(
+            pool.clone(),
+            worker_cfg,
+            apns,
+            fcm,
+            Some(wakeup_cb),
+        ));
+        if let Err(e) = worker.run_startup_recovery().await {
+            warn!(error = %e, "Startup recovery encountered an error; continuing");
+        }
+        Some(worker.start(cancel.clone()))
+    } else {
+        None
+    };
+
+    // Start server sub-role when role is `all` or `server`
+    let pg_listener_handle = if matches!(role, DaemonRole::All | DaemonRole::Server) {
+        Some(wakeup.spawn_pg_listener(pool.clone(), cancel.clone()))
+    } else {
+        None
+    };
+
+    if matches!(role, DaemonRole::All | DaemonRole::Server) {
+        let addr_str = format!("{}:{}", config.host, config.port);
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("Invalid bind address '{addr_str}': {e}"))?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("Failed to bind HTTP server on {addr}: {e}"))?;
+        info!(%addr, "HTTP/SSE server listening");
+
+        let state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone());
+        let app = build_app(state);
+        let service = ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(app);
+
+        let shutdown_tok = cancel.clone();
+        axum::serve(listener, service)
+            .with_graceful_shutdown(async move {
+                shutdown_tok.cancelled().await;
+            })
+            .await
+            .map_err(|e| format!("HTTP server error: {e}"))?;
+        info!("HTTP server stopped accepting new connections");
+    } else {
+        // Worker-only mode waits until shutdown signal
+        cancel.cancelled().await;
+    }
+
+    // Drain in-flight worker jobs (up to 30s budget)
+    if let Some(handle) = worker_handle {
+        let drained = handle.wait_drained(Duration::from_secs(30)).await;
+        info!(drained, "Worker runtime drain finished");
+    }
+
+    if let Some(listener_task) = pg_listener_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), listener_task).await;
+    }
+
+    pool.close().await;
+    info!("botseat-daemon shutdown complete");
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+
+        match (sigterm.as_mut(), sigint.as_mut()) {
+            (Some(t), Some(i)) => {
+                tokio::select! {
+                    _ = t.recv() => {}
+                    _ = i.recv() => {}
+                }
+            }
+            (Some(t), None) => {
+                let _ = t.recv().await;
+            }
+            (None, Some(i)) => {
+                let _ = i.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn load_apns_client(pool: &sqlx::PgPool, auth_secret: &[u8]) -> Option<Arc<ApnsClient>> {
+    let repo = IdentityRepo::new(pool.clone());
+    let setting = repo.get_setting(SettingsNamespace::Apns).await.ok()??;
+    let key_id = setting.value.get("keyId")?.as_str()?;
+    let team_id = setting.value.get("teamId")?.as_str()?;
+    let topic = setting.value.get("topic")?.as_str()?;
+    let enc_b64 = setting.value.get("privateKeyEnc")?.as_str()?;
+    let enc_bytes = STANDARD.decode(enc_b64.as_bytes()).ok()?;
+    let plain = decrypt_secret(auth_secret, &enc_bytes).ok()?;
+    let pem = String::from_utf8(plain).ok()?;
+    ApnsClient::new(ApnsConfig::new(key_id, team_id, topic, pem))
+        .ok()
+        .map(Arc::new)
+}
+
+fn load_fcm_client() -> Option<Arc<FcmClient>> {
+    let project_id = std::env::var("BOTSEAT_FCM_PROJECT_ID").ok()?;
+    let client_email = std::env::var("BOTSEAT_FCM_CLIENT_EMAIL").ok()?;
+    let private_key_pem = std::env::var("BOTSEAT_FCM_PRIVATE_KEY_PEM").ok()?;
+    FcmClient::new(FcmConfig::new(project_id, client_email, private_key_pem))
+        .ok()
+        .map(Arc::new)
+}

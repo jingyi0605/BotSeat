@@ -1,0 +1,256 @@
+//! Full Axum HTTP/SSE router assembly with `/api/v0/*` -> `/api/*` normalization,
+//! unified authentication & enterprise capability gate, and optional static Web hosting.
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::middleware;
+use axum::routing::{delete, get, patch, post, put};
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::activity::routes as activity_routes;
+use crate::assets::http as asset_http;
+use crate::auth::routes as auth_routes;
+use crate::bootstrap;
+use crate::events::stream as event_stream;
+use crate::health;
+use crate::middleware::auth::{ApiV0NormalizeLayer, auth_middleware};
+use crate::notifications::routes as notif_routes;
+use crate::search;
+use crate::settings::{features, location, sidebar, time_zone};
+use crate::state::AppState;
+use crate::stop::routes as stop_routes;
+use crate::version;
+
+/// Build the inner Axum `Router` (all routes registered under canonical `/api/*` and `/health`).
+pub fn build_api_router(state: AppState) -> Router {
+    let mut router = Router::new()
+        // Health & Version (public)
+        .route("/health", get(health::get_health))
+        .route("/api/health", get(health::get_health))
+        .route("/api/system/version", get(version::get_system_version))
+        // Auth endpoints (public + explicitly disabled direct paths)
+        .route("/api/auth/config", get(auth_routes::auth_config))
+        .route("/api/auth/login", post(auth_routes::auth_login))
+        .route("/api/auth/sign-out", post(auth_routes::auth_sign_out))
+        .route(
+            "/api/auth/sign-in/username",
+            post(auth_routes::disabled_auth_path),
+        )
+        .route(
+            "/api/auth/sign-up/email",
+            post(auth_routes::disabled_auth_path),
+        )
+        .route(
+            "/api/auth/forget-password",
+            post(auth_routes::disabled_auth_path),
+        )
+        .route(
+            "/api/auth/reset-password",
+            post(auth_routes::disabled_auth_path),
+        )
+        // Server updates, bootstrap, runtime, activity & busy-bots (`FP-019`)
+        .route(
+            "/api/system/update",
+            get(version::get_system_update).post(version::post_system_update),
+        )
+        .route(
+            "/api/system/update-channel",
+            get(version::get_update_channel).put(version::put_update_channel),
+        )
+        .route("/api/system/activity", get(version::get_system_activity))
+        .route("/api/system/busy-bots", get(version::get_busy_bots))
+        .route(
+            "/api/client-bootstrap",
+            get(bootstrap::get_client_bootstrap),
+        )
+        .route("/api/client-runtime", get(bootstrap::get_client_runtime))
+        // Internal control-plane endpoints (`BOTSEAT_CONTROL_TOKEN`)
+        .route(
+            "/api/internal/system/update-agent",
+            post(version::post_internal_update_agent),
+        )
+        .route("/api/internal/busy-bots", get(version::get_busy_bots))
+        .route(
+            "/api/internal/shell-completions",
+            post(version::post_internal_shell_completions),
+        )
+        .route(
+            "/api/internal/automation-events",
+            post(version::post_internal_automation_events),
+        )
+        .route(
+            "/api/internal/models/authorize-step",
+            post(version::post_internal_models_authorize_step),
+        )
+        .route(
+            "/api/internal/machines/register",
+            post(version::post_internal_machines_register),
+        )
+        .route(
+            "/api/internal/machines/observe",
+            post(version::post_internal_machines_observe),
+        )
+        .route(
+            "/api/internal/machines/preferred",
+            get(version::get_internal_machines_preferred),
+        )
+        .route(
+            "/api/internal/server-settings/notifications",
+            get(notif_routes::get_internal_notification_settings)
+                .put(notif_routes::put_internal_notification_settings)
+                .delete(notif_routes::delete_internal_notification_settings),
+        )
+        // Commit-ordered incremental event stream (`FP-020`)
+        .route("/api/events", get(event_stream::stream_events))
+        .route("/api/events/poll", get(event_stream::poll_events))
+        // SHA-256 content-addressed assets & full-text search (`FP-021`)
+        .route(
+            "/api/assets",
+            post(asset_http::upload_asset).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/assets/{sha256}",
+            get(asset_http::get_asset).head(asset_http::head_asset),
+        )
+        .route("/api/search", get(search::search_handler))
+        // Mobile push, notification preferences, presence & read/mute (`FP-022`)
+        .route(
+            "/api/notification-devices",
+            post(notif_routes::register_notification_device),
+        )
+        .route(
+            "/api/notification-devices/{installation_id}",
+            delete(notif_routes::delete_notification_device),
+        )
+        .route(
+            "/api/notification-presence",
+            post(notif_routes::upsert_notification_presence)
+                .put(notif_routes::upsert_notification_presence),
+        )
+        .route(
+            "/api/notification-preferences",
+            get(notif_routes::get_notification_preferences)
+                .patch(notif_routes::patch_notification_preferences),
+        )
+        .route(
+            "/api/notification-state",
+            get(notif_routes::get_notification_state),
+        )
+        .route(
+            "/api/channels/{id}/read",
+            post(notif_routes::post_channel_read),
+        )
+        .route(
+            "/api/channels/{id}/notification-mute",
+            patch(notif_routes::patch_channel_notification_mute),
+        )
+        // Activity, Needs-Me, Plugin-Work & 3-layer Activity Status Panel (`FP-023`)
+        .route("/api/activity", get(activity_routes::get_activity_handler))
+        .route(
+            "/api/activity/requests/{request_run_id}",
+            get(activity_routes::get_activity_request_handler),
+        )
+        .route(
+            "/api/activity/requests/{request_run_id}/stop",
+            post(activity_routes::stop_activity_request_handler),
+        )
+        .route("/api/needs-me", get(activity_routes::get_needs_me_handler))
+        .route(
+            "/api/plugin-work",
+            get(activity_routes::get_plugin_work_handler),
+        )
+        .route(
+            "/api/plugin-work/{work_id}/acknowledge",
+            post(activity_routes::acknowledge_plugin_work_handler),
+        )
+        .route(
+            "/api/activity/panel",
+            get(activity_routes::get_panel_overview_handler),
+        )
+        .route(
+            "/api/activity/panel/bots/{bot_id}",
+            get(activity_routes::get_panel_bot_handler),
+        )
+        .route(
+            "/api/activity/panel/tasks/{task_id}",
+            get(activity_routes::get_panel_task_handler),
+        )
+        .route(
+            "/api/activity/panel/tasks/{task_id}/dismiss",
+            post(activity_routes::dismiss_panel_task_handler),
+        )
+        .route(
+            "/api/activity/panel/approvals/{approval_id}/approve",
+            post(activity_routes::approve_panel_approval_handler),
+        )
+        .route(
+            "/api/activity/panel/approvals/{approval_id}/reject",
+            post(activity_routes::reject_panel_approval_handler),
+        )
+        // Immediate conversation stop (`FP-024`)
+        .route(
+            "/api/channels/{id}/branches",
+            get(stop_routes::get_channel_branches_handler),
+        )
+        .route(
+            "/api/channels/{id}/branches/{bid}/stop",
+            post(stop_routes::stop_channel_branch_handler),
+        )
+        .route(
+            "/api/runs/{id}/cancel",
+            post(stop_routes::cancel_run_handler),
+        )
+        .route(
+            "/api/channels/{id}/round/stop",
+            post(stop_routes::stop_channel_round_handler),
+        )
+        .route("/api/bots/{id}/stop", post(stop_routes::stop_bot_handler))
+        // System basic settings aggregation (`FP-025`)
+        .route(
+            "/api/time-zone",
+            get(time_zone::get_time_zone).patch(time_zone::patch_time_zone),
+        )
+        .route(
+            "/api/location",
+            get(location::get_location)
+                .put(location::put_location)
+                .delete(location::delete_location),
+        )
+        .route("/api/location/sharing", put(location::put_location_sharing))
+        .route(
+            "/api/feature-settings",
+            get(features::get_feature_settings).patch(features::patch_feature_settings),
+        )
+        .route("/api/settings", get(sidebar::get_root_settings))
+        .route(
+            "/api/settings/sidebar",
+            patch(sidebar::patch_sidebar_settings),
+        )
+        .route(
+            "/api/active-agent",
+            get(sidebar::get_active_agent).patch(sidebar::patch_active_agent),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    if let Some(web_root) = &state.config.web_root
+        && web_root.is_dir()
+    {
+        let index_file = web_root.join("index.html");
+        let serve = ServeDir::new(web_root).not_found_service(ServeFile::new(index_file));
+        router = router.fallback_service(serve);
+    }
+
+    router
+}
+
+/// Build the full HTTP service wrapped with `ApiV0NormalizeLayer` so `/api/v0/*` transparently
+/// normalizes to `/api/*` before route matching.
+pub fn build_app(state: AppState) -> crate::middleware::auth::ApiV0NormalizeService<Router> {
+    use tower::Layer as _;
+    let router = build_api_router(state);
+    ApiV0NormalizeLayer.layer(router)
+}

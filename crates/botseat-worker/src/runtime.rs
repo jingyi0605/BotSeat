@@ -1,0 +1,612 @@
+//! Background worker runtime: startup recovery (including stale `outbox_deliveries`
+//! `'delivering'` crash recovery), explicit `JobHandler` registry (strictly claiming ONLY
+//! registered queues so unregistered Spec 005..011 queues are never silently dropped),
+//! 5 periodic maintenance/scheduling loops, and graceful `CancellationToken` drain.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use botseat_core::enums::JobQueueName;
+use botseat_core::event_topics;
+use botseat_core::models::{JobRecord, NewEvent};
+use botseat_db::{DbError, EventLogRepo, JobQueueRepo};
+use serde_json::json;
+use sqlx::PgPool;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
+
+use crate::push::{ApnsClient, FcmClient, PushNotificationDispatcher};
+
+/// Callback invoked after background transactions commit events, allowing zero-latency
+/// in-process wakeup of SSE/Long-Poll subscribers when running in `--role=all`.
+pub type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Lease window (seconds) after which a crashed `outbox_deliveries` `'delivering'` row is reclaimed.
+pub const OUTBOX_DELIVERING_STALE_SECS: i64 = 60;
+
+/// Explicit handler trait for a persistent `job_queue` queue name.
+/// Only queues with a registered `JobHandler` are claimed by `WorkerRuntime`, preventing
+/// unhandled domain queues (owned by Spec 005..011) from being claimed and silently dropped.
+#[async_trait]
+pub trait JobHandler: Send + Sync {
+    async fn handle(&self, job: &JobRecord) -> Result<(), DbError>;
+}
+
+struct PushQueueHandler {
+    dispatcher: PushNotificationDispatcher,
+}
+
+#[async_trait]
+impl JobHandler for PushQueueHandler {
+    async fn handle(&self, _job: &JobRecord) -> Result<(), DbError> {
+        let _ = self.dispatcher.drain().await?;
+        Ok(())
+    }
+}
+
+struct MaintenanceQueueHandler {
+    pool: PgPool,
+    event_log: EventLogRepo,
+    keep_latest: i64,
+}
+
+#[async_trait]
+impl JobHandler for MaintenanceQueueHandler {
+    async fn handle(&self, _job: &JobRecord) -> Result<(), DbError> {
+        let _ = self.event_log.prune_events(self.keep_latest).await?;
+        sqlx::query(
+            "DELETE FROM notification_presences WHERE expires_at < now() - interval '24 hours'",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+/// Worker runtime configuration.
+#[derive(Clone)]
+pub struct WorkerConfig {
+    pub worker_id: String,
+    pub bot_wake_concurrency: usize,
+    pub graceful_drain_timeout: Duration,
+    pub job_lease_secs: i64,
+    pub event_retention_keep_latest: i64,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        let concurrency = std::env::var("BOTSEAT_WORKER_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, 64);
+        Self {
+            worker_id: format!("worker-{}", botseat_core::new_uuid_v7()),
+            bot_wake_concurrency: concurrency,
+            graceful_drain_timeout: Duration::from_secs(30),
+            job_lease_secs: 60,
+            event_retention_keep_latest: 100_000,
+        }
+    }
+}
+
+/// Summary produced by startup recovery.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StartupRecoveryReport {
+    pub recovered_rounds: u64,
+    pub recovered_durable_jobs: u64,
+    pub recovered_stale_outbox: u64,
+    pub recovered_request_progress: u64,
+    pub recovered_routine_executions: u64,
+    pub recovered_outcome_work_items: u64,
+    pub recovered_memory_curations: u64,
+    pub drained_push_deliveries: usize,
+}
+
+/// Handle to a running `WorkerRuntime` supporting bounded graceful drain.
+pub struct WorkerHandle {
+    tasks: JoinSet<()>,
+}
+
+impl WorkerHandle {
+    /// Wait for all worker tasks to exit gracefully up to `timeout`, aborting any remaining
+    /// tasks if the budget expires.
+    pub async fn wait_drained(mut self, timeout: Duration) -> bool {
+        let drained = tokio::time::timeout(timeout, async {
+            while let Some(res) = self.tasks.join_next().await {
+                if let Err(e) = res
+                    && !e.is_cancelled()
+                {
+                    warn!(error = %e, "Worker background task ended with join error");
+                }
+            }
+        })
+        .await
+        .is_ok();
+
+        if !drained {
+            warn!("Worker graceful drain timed out; aborting remaining tasks");
+            self.tasks.abort_all();
+            while self.tasks.join_next().await.is_some() {}
+        }
+        drained
+    }
+}
+
+/// Core background scheduler and queue consumer runtime.
+pub struct WorkerRuntime {
+    pool: PgPool,
+    config: WorkerConfig,
+    job_queue: JobQueueRepo,
+    event_log: EventLogRepo,
+    push_dispatcher: PushNotificationDispatcher,
+    handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)>,
+    on_event_committed: Option<WakeupCallback>,
+}
+
+impl WorkerRuntime {
+    /// Create a new `WorkerRuntime` with Spec 004's built-in handlers (`push` and `maintenance`)
+    /// pre-registered. Subsequent specs register their own handlers via `register_handler`.
+    pub fn new(
+        pool: PgPool,
+        config: WorkerConfig,
+        apns: Option<Arc<ApnsClient>>,
+        fcm: Option<Arc<FcmClient>>,
+        on_event_committed: Option<WakeupCallback>,
+    ) -> Self {
+        let job_queue = JobQueueRepo::new(pool.clone());
+        let event_log = EventLogRepo::new(pool.clone());
+        let push_dispatcher = PushNotificationDispatcher::new(pool.clone(), apns, fcm);
+
+        let mut handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)> = HashMap::new();
+        handlers.insert(
+            JobQueueName::Push,
+            (
+                1,
+                Arc::new(PushQueueHandler {
+                    dispatcher: push_dispatcher.clone(),
+                }),
+            ),
+        );
+        handlers.insert(
+            JobQueueName::Maintenance,
+            (
+                1,
+                Arc::new(MaintenanceQueueHandler {
+                    pool: pool.clone(),
+                    event_log: event_log.clone(),
+                    keep_latest: config.event_retention_keep_latest,
+                }),
+            ),
+        );
+
+        Self {
+            pool,
+            config,
+            job_queue,
+            event_log,
+            push_dispatcher,
+            handlers,
+            on_event_committed,
+        }
+    }
+
+    /// Register a concrete `JobHandler` for `queue_name` with desired concurrency.
+    pub fn register_handler(
+        &mut self,
+        queue_name: JobQueueName,
+        concurrency: usize,
+        handler: Arc<dyn JobHandler>,
+    ) {
+        let conc = concurrency.clamp(1, 64);
+        self.handlers.insert(queue_name, (conc, handler));
+    }
+
+    /// Return the list of queue names currently registered for claiming.
+    pub fn registered_queues(&self) -> Vec<JobQueueName> {
+        self.handlers.keys().copied().collect()
+    }
+
+    pub fn push_dispatcher(&self) -> &PushNotificationDispatcher {
+        &self.push_dispatcher
+    }
+
+    fn notify_wakeup(&self) {
+        if let Some(cb) = &self.on_event_committed {
+            cb();
+        }
+    }
+
+    /// Execute deterministic startup recovery before opening queue consumers.
+    pub async fn run_startup_recovery(&self) -> Result<StartupRecoveryReport, DbError> {
+        let mut report = StartupRecoveryReport::default();
+
+        // 1. recover_rounds: release expired bot_run_leases
+        let expired_leases = sqlx::query("DELETE FROM bot_run_leases WHERE expires_at < now()")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        report.recovered_rounds = expired_leases;
+
+        // 2. recover_durable_work: reset expired running jobs back to queued (or dead_letter)
+        let dead_lettered = sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'dead_letter',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                last_error = COALESCE(last_error, 'worker restart with exhausted attempts'),
+                updated_at = now()
+            WHERE status = 'running'
+              AND lease_expires_at < now()
+              AND attempts >= max_attempts
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        let requeued = sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'queued',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE status = 'running'
+              AND lease_expires_at < now()
+              AND attempts < max_attempts
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        report.recovered_durable_jobs = dead_lettered + requeued;
+
+        // 3. recover_stale_outbox (P1-6): reclaim crashed `delivering` rows in `outbox_deliveries`
+        report.recovered_stale_outbox = self
+            .push_dispatcher
+            .recover_stale_delivering(OUTBOX_DELIVERING_STALE_SECS)
+            .await?;
+
+        // 4. recover_request_progress: reschedule overdue request_next_check_at
+        report.recovered_request_progress = sqlx::query(
+            r#"
+            UPDATE runs
+            SET request_next_check_at = now(), updated_at = now()
+            WHERE status = 'running'
+              AND request_next_check_at IS NOT NULL
+              AND request_next_check_at < now() - interval '5 minutes'
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        // 5. recover_routine_executions: mark stale orphaned 'running' executions without live runs
+        report.recovered_routine_executions = sqlx::query(
+            r#"
+            UPDATE routine_executions re
+            SET status = 'failed',
+                completed_at = now(),
+                error = COALESCE(error, 'recovered after worker restart')
+            WHERE re.status = 'running'
+              AND re.started_at < now() - interval '15 minutes'
+              AND NOT EXISTS (
+                  SELECT 1 FROM runs r WHERE r.id = re.run_id AND r.status IN ('queued', 'running')
+              )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        // 6. recover_outcome_work_items: reset orphaned in_progress work items with no active run
+        report.recovered_outcome_work_items = sqlx::query(
+            r#"
+            UPDATE outcome_work_items owi
+            SET status = 'queued',
+                status_reason = COALESCE(status_reason, 'recovered_on_startup'),
+                updated_at = now()
+            WHERE owi.status = 'running'
+              AND owi.updated_at < now() - interval '15 minutes'
+              AND NOT EXISTS (
+                  SELECT 1 FROM runs r
+                  WHERE r.outcome_work_item_id = owi.id
+                    AND r.status IN ('queued', 'running')
+              )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        // 7. recover_memory_curation: clear expired curation leases
+        report.recovered_memory_curations = sqlx::query(
+            r#"
+            UPDATE memory_curations
+            SET lease_owner_id = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE lease_expires_at IS NOT NULL
+              AND lease_expires_at < now()
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        // 8. Initial push drain
+        let drain = self.push_dispatcher.drain().await?;
+        report.drained_push_deliveries = drain.claimed;
+
+        if report.recovered_durable_jobs > 0
+            || report.recovered_stale_outbox > 0
+            || report.recovered_routine_executions > 0
+            || report.recovered_outcome_work_items > 0
+        {
+            let _ = self
+                .event_log
+                .append(&NewEvent {
+                    topic: event_topics::RUNTIME_RECOVERED.to_owned(),
+                    entity_id: None,
+                    payload: json!({
+                        "workerId": self.config.worker_id,
+                        "recoveredDurableJobs": report.recovered_durable_jobs,
+                        "recoveredStaleOutbox": report.recovered_stale_outbox,
+                        "recoveredRoutineExecutions": report.recovered_routine_executions,
+                        "recoveredOutcomeWorkItems": report.recovered_outcome_work_items,
+                    }),
+                })
+                .await;
+            self.notify_wakeup();
+        }
+
+        info!(?report, "Worker startup recovery completed");
+        Ok(report)
+    }
+
+    /// Spawn queue consumers ONLY for queues with registered `JobHandler`s, plus 5 periodic loops,
+    /// bound to `cancel`.
+    pub fn start(self: Arc<Self>, cancel: CancellationToken) -> WorkerHandle {
+        let mut tasks = JoinSet::new();
+
+        for (&queue_name, &(concurrency, _)) in &self.handlers {
+            for slot in 0..concurrency {
+                let runtime = Arc::clone(&self);
+                let token = cancel.clone();
+                tasks.spawn(async move {
+                    runtime.run_queue_consumer(queue_name, slot, token).await;
+                });
+            }
+        }
+
+        // 5 periodic loops per Spec 004 §2.3.1:
+        // 1. Routine pass (1s)
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic(
+                        "routine-pass",
+                        Duration::from_secs(1),
+                        token,
+                        |rt| async move { rt.periodic_routine_pass().await },
+                    )
+                    .await;
+            });
+        }
+
+        // 2. Push drain (2s)
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic(
+                        "push-drain",
+                        Duration::from_secs(2),
+                        token,
+                        |rt| async move {
+                            let _ = rt
+                                .push_dispatcher
+                                .recover_stale_delivering(OUTBOX_DELIVERING_STALE_SECS)
+                                .await?;
+                            let _ = rt.push_dispatcher.drain().await?;
+                            Ok(())
+                        },
+                    )
+                    .await;
+            });
+        }
+
+        // 3. Agent-store reconcile (5s)
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic(
+                        "agent-store-reconcile",
+                        Duration::from_secs(5),
+                        token,
+                        |rt| async move { rt.periodic_agent_store_reconcile().await },
+                    )
+                    .await;
+            });
+        }
+
+        // 4. Memory review pass (5s)
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic(
+                        "memory-review",
+                        Duration::from_secs(5),
+                        token,
+                        |rt| async move { rt.periodic_memory_review().await },
+                    )
+                    .await;
+            });
+        }
+
+        // 5. Stalled wake + presence/event/outbox maintenance (30s)
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic(
+                        "stalled-wake",
+                        Duration::from_secs(30),
+                        token,
+                        |rt| async move { rt.periodic_stalled_wake_and_maintenance().await },
+                    )
+                    .await;
+            });
+        }
+
+        WorkerHandle { tasks }
+    }
+
+    async fn run_queue_consumer(
+        &self,
+        queue_name: JobQueueName,
+        slot: usize,
+        cancel: CancellationToken,
+    ) {
+        let Some((_, handler)) = self.handlers.get(&queue_name) else {
+            return;
+        };
+        let consumer_id = format!("{}:{}:{}", self.config.worker_id, queue_name.as_str(), slot);
+        let queues = [queue_name];
+
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            match self
+                .job_queue
+                .claim_batch(&queues, &consumer_id, self.config.job_lease_secs, 4)
+                .await
+            {
+                Ok(jobs) if !jobs.is_empty() => {
+                    for job in jobs {
+                        if let Some(lease_token) = job.lease_token {
+                            debug!(
+                                job_id = %job.id,
+                                queue = job.queue_name.as_str(),
+                                "Executing registered queue job"
+                            );
+                            match handler.handle(&job).await {
+                                Ok(()) => {
+                                    let _ = self.job_queue.complete(job.id, lease_token).await;
+                                }
+                                Err(err) => {
+                                    let backoff = crate::push::retry_backoff_secs(job.attempts);
+                                    let _ = self
+                                        .job_queue
+                                        .fail(job.id, lease_token, &err.to_string(), backoff)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(queue = queue_name.as_str(), error = %e, "Job claim failed");
+                }
+            }
+
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    }
+
+    async fn run_periodic<F, Fut>(
+        self: &Arc<Self>,
+        name: &'static str,
+        interval: Duration,
+        cancel: CancellationToken,
+        f: F,
+    ) where
+        F: Fn(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<(), DbError>>,
+    {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Err(e) = f(Arc::clone(self)).await {
+                        error!(loop_name = name, error = %e, "Periodic worker loop error");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn periodic_routine_pass(&self) -> Result<(), DbError> {
+        let _due_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM routines WHERE enabled = true AND next_run_at IS NOT NULL AND next_run_at <= now()",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn periodic_agent_store_reconcile(&self) -> Result<(), DbError> {
+        let _ = sqlx::query("DELETE FROM bot_run_leases WHERE expires_at < now()")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn periodic_memory_review(&self) -> Result<(), DbError> {
+        let _ = sqlx::query(
+            "UPDATE memory_curations SET lease_owner_id = NULL, lease_expires_at = NULL WHERE lease_expires_at < now()",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn periodic_stalled_wake_and_maintenance(&self) -> Result<(), DbError> {
+        let _ = self
+            .push_dispatcher
+            .recover_stale_delivering(OUTBOX_DELIVERING_STALE_SECS)
+            .await?;
+        self.cleanup_expired_presences().await?;
+        let _ = self
+            .event_log
+            .prune_events(self.config.event_retention_keep_latest)
+            .await?;
+        Ok(())
+    }
+
+    async fn cleanup_expired_presences(&self) -> Result<(), DbError> {
+        sqlx::query(
+            "DELETE FROM notification_presences WHERE expires_at < now() - interval '24 hours'",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

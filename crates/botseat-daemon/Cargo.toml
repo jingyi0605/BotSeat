@@ -1,0 +1,51 @@
+[package]
+name = "botseat-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "botseat-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "botseat-worker-init"
+path = "src/bin/worker_init.rs"
+
+[[test]]
+name = "worker_lifecycle"
+path = "../../tests/blackbox/worker_lifecycle.rs"
+
+[[test]]
+name = "auth_and_health"
+path = "../../tests/blackbox/auth_and_health.rs"
+
+[[test]]
+name = "events_push_panel_stop"
+path = "../../tests/blackbox/events_push_panel_stop.rs"
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+botseat-core = { workspace = true }
+botseat-db = { workspace = true }
+botseat-server = { workspace = true }
+botseat-worker = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+reqwest = { workspace = true }
+tempfile = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }

@@ -1,0 +1,11 @@
+# Exclude heavy local build artifacts, Git metadata, worktrees, and docs from Docker build context
+target/
+.git/
+.wt/
+docs/
+specs/
+tests/
+scripts/
+*.log
+.env
+.env.*

@@ -1,0 +1,356 @@
+mod common;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use botseat_core::ids::new_uuid_v7;
+use botseat_server::auth::hub_proxy::{HubProxyContext, encode_ed25519_public_key_pem};
+use botseat_server::{
+    OwnerCredentialsInput, OwnerCredentialsOperation, ServerConfig, execute_owner_credentials,
+};
+use chrono::Utc;
+use common::{ENTERPRISE_CAPS_HEADER, TestApp, response_json};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::json;
+use tempfile::TempDir;
+
+async fn setup_bearer(app: &TestApp) -> String {
+    execute_owner_credentials(
+        &app.pool,
+        &OwnerCredentialsInput {
+            operation: OwnerCredentialsOperation::Setup,
+            username: Some("setuser".to_owned()),
+            password: Some("SettingsPass1!".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    let resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "setuser", "password": "SettingsPass1!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    response_json(resp).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn time_zone_location_optimistic_lock_signout_clear_and_sidebar() {
+    // Part A: location disabled returns 404 location_disabled
+    let tmp_off = TempDir::new().unwrap();
+    let mut cfg_off = ServerConfig::for_tests(tmp_off.path().to_path_buf());
+    cfg_off.location_enabled = false;
+    let app_off = TestApp::with_config(cfg_off, tmp_off).await;
+    let bearer_off = setup_bearer(&app_off).await;
+
+    let loc_off = app_off
+        .send(
+            Request::builder()
+                .uri("/api/v0/location")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer_off}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(loc_off.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(loc_off).await["error"]["code"],
+        "location_disabled"
+    );
+
+    // Part B: location enabled + time-zone + sidebar + active-agent
+    let app = TestApp::new_personal().await;
+    let bearer = setup_bearer(&app).await;
+
+    // 1. Time zone fallback: default UTC -> detected -> override -> clear override
+    let tz0 = response_json(
+        app.send(
+            Request::builder()
+                .uri("/api/v0/time-zone")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tz0["timeZone"], "UTC");
+
+    let tz1 = response_json(
+        app.send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v0/time-zone")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"detectedTimeZone": "Asia/Shanghai", "overrideTimeZone": "America/New_York"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tz1["timeZone"], "America/New_York");
+
+    let tz2 = response_json(
+        app.send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v0/time-zone")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"overrideTimeZone": null}).to_string()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tz2["timeZone"], "Asia/Shanghai");
+
+    // 2. Location sharing optimistic lock & sign-out clear
+    let loc0 = response_json(
+        app.send(
+            Request::builder()
+                .uri("/api/v0/location")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let rev0 = loc0["sharing"]["revision"].as_str().unwrap().to_owned();
+    assert_eq!(loc0["sharing"]["enabled"], false);
+
+    // Writing fix while disabled -> 409 location_sharing_changed
+    let put_disabled = app
+        .send(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v0/location")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "fix": {"latitude": 31.23, "longitude": 121.47, "capturedAt": Utc::now().to_rfc3339(), "device": "phone"},
+                        "sharingRevision": rev0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(put_disabled.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(put_disabled).await["error"]["code"],
+        "location_sharing_changed"
+    );
+
+    // Enable sharing with matching expectedRevision -> rotates revision
+    let enabled = response_json(
+        app.send(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v0/location/sharing")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"enabled": true, "expectedRevision": rev0}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let rev1 = enabled["sharing"]["revision"].as_str().unwrap().to_owned();
+    assert_ne!(rev0, rev1);
+
+    // Stale revision fails with 409; current revision succeeds
+    let stale_put = app
+        .send(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v0/location")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "fix": {"latitude": 31.23, "longitude": 121.47, "capturedAt": Utc::now().to_rfc3339(), "device": "phone"},
+                        "sharingRevision": rev0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
+
+    let ok_put = app
+        .send(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v0/location")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "fix": {"latitude": 31.23, "longitude": 121.47, "capturedAt": Utc::now().to_rfc3339(), "device": "phone"},
+                        "sharingRevision": rev1
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_put.status(), StatusCode::OK);
+    assert_eq!(response_json(ok_put).await["location"]["latitude"], 31.23);
+
+    // 3. Sidebar array rejected with 400 invalid_sidebar_preferences; object succeeds
+    let bad_sb = app
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v0/settings/sidebar")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!(["not", "an", "object"]).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_sb.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(bad_sb).await["error"]["code"],
+        "invalid_sidebar_preferences"
+    );
+
+    let agent_id = new_uuid_v7().to_string();
+    let set_agent = app
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v0/active-agent")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"activeAgentId": agent_id}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(set_agent.status(), StatusCode::OK);
+    assert_eq!(response_json(set_agent).await["activeAgentId"], agent_id);
+
+    // 4. Sign out clears location & rotates revision!
+    let so = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/sign-out")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(so.status(), StatusCode::OK);
+
+    let raw_loc: serde_json::Value =
+        sqlx::query_scalar("SELECT value FROM system_settings WHERE namespace = 'user_location'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let user_entry = raw_loc.as_object().unwrap().values().next().unwrap();
+    assert_eq!(user_entry["sharing"]["enabled"], false);
+    assert!(user_entry["location"].is_null());
+    assert_ne!(user_entry["sharing"]["revision"].as_str().unwrap(), rev1);
+}
+
+#[tokio::test]
+async fn enterprise_feature_settings_redacts_models_and_blocks_model_writes_with_403() {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pem = encode_ed25519_public_key_pem(kp.public_key().as_ref());
+
+    let app = TestApp::new_enterprise("ent-settings", Some(pem)).await;
+
+    let ctx = HubProxyContext {
+        enterprise_id: "ent-settings".to_owned(),
+        member_id: "emp-1".to_owned(),
+        session_id: "sess-1".to_owned(),
+        auth_version: None,
+        member_type: None,
+        trace_id: None,
+        issued_at: Utc::now().to_rfc3339(),
+        username: Some("emp-1".to_owned()),
+        display_name: None,
+        email: None,
+    };
+    let ctx_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(kp.sign(ctx_b64.as_bytes()).as_ref());
+
+    // GET /api/v0/feature-settings redacts all model override fields
+    let get_resp = app
+        .send(
+            Request::builder()
+                .uri("/api/v0/feature-settings")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let fj = response_json(get_resp).await;
+    assert!(fj.get("plannerModel").is_none());
+    assert!(fj.get("reviewerModel").is_none());
+    assert!(fj.get("utilityModel").is_none());
+    assert!(fj.get("routineModel").is_none());
+
+    // PATCH model override in enterprise space -> 403 enterprise_model_managed_by_hub
+    let bad_patch = app
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v0/feature-settings")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"plannerModel": "gpt-4o"}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_patch.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(bad_patch).await["error"]["code"],
+        "enterprise_model_managed_by_hub"
+    );
+
+    // Non-model feature setting update still succeeds
+    let ok_patch = app
+        .send(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v0/feature-settings")
+                .header("x-botseat-client-capabilities", ENTERPRISE_CAPS_HEADER)
+                .header("x-botseat-hub-context", &ctx_b64)
+                .header("x-botseat-hub-signature", &sig_b64)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"streamBotReplies": false}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ok_patch.status(), StatusCode::OK);
+    assert_eq!(response_json(ok_patch).await["streamBotReplies"], false);
+}

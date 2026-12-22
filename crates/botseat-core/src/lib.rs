@@ -2,10 +2,12 @@
 
 pub mod enums;
 pub mod error;
+pub mod event_topics;
 pub mod fsm;
 pub mod ids;
 pub mod models;
 pub mod space;
+pub mod space_env;
 
 pub use enums::*;
 pub use error::{ApiErrorBody, ApiErrorEnvelope, CoreError, normalize_enterprise_error_code};
@@ -17,3 +19,4 @@ pub use space::{
     ENTERPRISE_EXIT_NOTICE_CAPABILITY, MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES, OwnershipGuard,
     SpaceContext, SpacePolicyGuard,
 };
+pub use space_env::{AuthMode, DbMode, ResolvedSpaceEnv, SpaceEnvResolver};

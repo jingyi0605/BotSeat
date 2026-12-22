@@ -1,4 +1,39 @@
-//! BotSeat HTTP/SSE/WS API server (placeholder crate for Spec 002 workspace).
+//! BotSeat HTTP/SSE/WS API server (`Spec 004` — `FP-018` .. `FP-025`).
+
+pub mod activity;
+pub mod assets;
+pub mod auth;
+pub mod bootstrap;
+pub mod computer_client;
+pub mod config;
+pub mod error;
+pub mod events;
+pub mod health;
+pub mod middleware;
+pub mod notifications;
+pub mod router;
+pub mod search;
+pub mod settings;
+pub mod state;
+pub mod stop;
+pub mod version;
 
 pub use botseat_core;
 pub use botseat_db;
+
+pub use activity::{
+    DefaultPanelApprovalPorts, PanelApprovalAction, PanelApprovalDecisionResponse,
+    PanelApprovalPorts,
+};
+pub use assets::AssetStore;
+pub use auth::AuthContext;
+pub use auth::credentials::{
+    OwnerCredentialsInput, OwnerCredentialsOperation, OwnerCredentialsOutput,
+    execute_owner_credentials,
+};
+pub use computer_client::{ComputerClient, HttpComputerClient, TurnCancelOutcome};
+pub use config::{AccessMode, ServerConfig};
+pub use error::{ApiError, ApiResult};
+pub use events::EventWakeupHub;
+pub use router::{build_api_router, build_app};
+pub use state::AppState;

@@ -70,15 +70,15 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-017` | 单一 `worker` 容器架构（合并 Server + Worker + Migrate + 个人模式内嵌 PG17 / 企业模式零启动 PG17 + PID 1 优雅停机） | 核心架构 | `SIMPLIFY` | 个人/企业双模式启停、`SIGTERM` 零脏停与镜像/内存压测 | `TODO` |
-| `FP-018` | 所有者认证（`required`/`disabled`、Cookie/Bearer 会话、Argon2、登录/登出、改密全端吊销）与内部控制面密钥鉴权 | 基础安全 | `KEEP` | 认证全链路 E2E（覆盖原 `test:auth:e2e`） | `TODO` |
-| `FP-019` | `/api/v0/health` 与 `/api/v0/system/version`、客户端引导 `/api/v0/client-bootstrap` & `/client-runtime` | 基础服务 | `KEEP` | 容器健康混沌测试（覆盖原 `test:health:chaos`） | `TODO` |
-| `FP-020` | 强有序增量事件流：SSE `/api/v0/events` + 长轮询 `/api/v0/events/poll`（单批 64 条）与 `snapshot.required` 断层恢复 | 基础通信 | `KEEP` | 并发写入、断网重连与过期/超前游标恢复黑盒测试 | `TODO` |
-| `FP-021` | SHA-256 内容寻址附件资产存储（上传、去重、下载、保留清理）与全局搜索 `/api/v0/search` | 基础服务 | `KEEP` | 附件校验去重与全文检索黑盒测试 | `TODO` |
-| `FP-022` | 移动推送（APNs/FCM 设备令牌登记）、通知偏好设置与在线活跃感知防重推（`notification-presence`） | 基础通知 | `KEEP` | 桌面在线抑制推送与离线触发投递集成测试 | `TODO` |
-| `FP-023` | Bot 活动状态面板（`/api/v0/activity`、`/activity/panel`、`/needs-me`、`/plugin-work`）与摘要 | 演进能力 | `KEEP` | 多 Bot 并发运行下活动聚合与增量筛选黑盒测试 | `TODO` |
-| `FP-024` | 对话发送后即时终止（`/channels/:id/branches/:bid/stop`、运行中断与状态收敛） | 演进能力 | `KEEP` | 流式回复与工具执行中途停止并校验 `channel.round.stopped` | `TODO` |
-| `FP-025` | 系统基础设置聚合（用户时区 `user-time-zone`、位置共享 `user-location`、特性开关 `feature-settings`、侧边栏排序） | 基础服务 | `KEEP` | 设置读写与跨端同步黑盒测试 | `TODO` |
+| `FP-017` | 单一 `worker` 容器架构（合并 Server + Worker + Migrate + 个人模式内嵌 PG17 / 企业模式零启动 PG17 + PID 1 优雅停机） | 核心架构 | `SIMPLIFY` | 个人/企业双模式启停、`SIGTERM` 零脏停与镜像/内存压测 | `DONE` |
+| `FP-018` | 所有者认证（`required`/`disabled`、Cookie/Bearer 会话、Argon2、登录/登出、改密全端吊销）与内部控制面密钥鉴权 | 基础安全 | `KEEP` | 认证全链路 E2E（覆盖原 `test:auth:e2e`） | `DONE` |
+| `FP-019` | `/api/v0/health` 与 `/api/v0/system/version`、客户端引导 `/api/v0/client-bootstrap` & `/client-runtime` | 基础服务 | `KEEP` | 容器健康混沌测试（覆盖原 `test:health:chaos`） | `DONE` |
+| `FP-020` | 强有序增量事件流：SSE `/api/v0/events` + 长轮询 `/api/v0/events/poll`（单批 64 条）与 `snapshot.required` 断层恢复 | 基础通信 | `KEEP` | 并发写入、断网重连与过期/超前游标恢复黑盒测试 | `DONE` |
+| `FP-021` | SHA-256 内容寻址附件资产存储（上传、去重、下载、保留清理）与全局搜索 `/api/v0/search` | 基础服务 | `KEEP` | 附件校验去重与全文检索黑盒测试 | `DONE` |
+| `FP-022` | 移动推送（APNs/FCM 设备令牌登记）、通知偏好设置与在线活跃感知防重推（`notification-presence`） | 基础通知 | `KEEP` | 桌面在线抑制推送与离线触发投递集成测试 | `DONE` |
+| `FP-023` | Bot 活动状态面板（`/api/v0/activity`、`/activity/panel`、`/needs-me`、`/plugin-work`）与摘要 | 演进能力 | `KEEP` | 多 Bot 并发运行下活动聚合与增量筛选黑盒测试 | `DONE` |
+| `FP-024` | 对话发送后即时终止（`/channels/:id/branches/:bid/stop`、运行中断与状态收敛） | 演进能力 | `KEEP` | 流式回复与工具执行中途停止并校验 `channel.round.stopped` | `DONE` |
+| `FP-025` | 系统基础设置聚合（用户时区 `user-time-zone`、位置共享 `user-location`、特性开关 `feature-settings`、侧边栏排序） | 基础服务 | `KEEP` | 设置读写与跨端同步黑盒测试 | `DONE` |
 
 ### `Spec 005`：Bot 身份记忆、群聊接力、统筹群与日程
 

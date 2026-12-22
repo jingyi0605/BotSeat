@@ -25,6 +25,26 @@ pub enum EventWindow {
     },
 }
 
+/// Public stream window result with explicit cursor gap reason (`cursor_expired` vs `cursor_ahead`),
+/// filtering out internal `outcome.*` fact topics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicEventWindow {
+    Events {
+        events: Vec<ProductEvent>,
+        /// Highest raw sequence scanned (including filtered internal `outcome.*` rows) so
+        /// callers can advance their cursor past filtered internal rows without stalling.
+        scanned_through: i64,
+    },
+    CursorExpired {
+        oldest_available: Option<i64>,
+        latest_available: Option<i64>,
+    },
+    CursorAhead {
+        oldest_available: Option<i64>,
+        latest_available: Option<i64>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct EventLogRepo {
     pool: PgPool,
@@ -162,6 +182,136 @@ impl EventLogRepo {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(EventWindow::Events(events))
+    }
+
+    /// Read up to `limit` (clamped `1..=64`) public events (`topic NOT LIKE 'outcome.%'`)
+    /// after `after_sequence`, distinguishing `cursor_expired` vs `cursor_ahead`.
+    /// Computes `oldest_available` strictly over public topics (`topic NOT LIKE 'outcome.%'`)
+    /// so retained internal `outcome.*` evidence rows never mask `cursor_expired` for public clients.
+    pub async fn read_public_after(
+        &self,
+        after_sequence: i64,
+        limit: i64,
+    ) -> Result<PublicEventWindow, DbError> {
+        let clamped_limit = limit.clamp(1, 64);
+
+        let bounds = sqlx::query(
+            r#"
+            SELECT MIN(sequence) FILTER (WHERE topic NOT LIKE 'outcome.%') AS min_pub_seq,
+                   MAX(sequence) AS max_seq
+            FROM events
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        let min_pub_seq: Option<i64> = bounds.try_get("min_pub_seq")?;
+        let max_seq: Option<i64> = bounds.try_get("max_seq")?;
+
+        match (min_pub_seq, max_seq) {
+            (_, None) => {
+                if after_sequence > 0 {
+                    return Ok(PublicEventWindow::CursorAhead {
+                        oldest_available: None,
+                        latest_available: None,
+                    });
+                }
+                return Ok(PublicEventWindow::Events {
+                    events: Vec::new(),
+                    scanned_through: 0,
+                });
+            }
+            (min_pub, Some(max_s)) => {
+                if after_sequence > max_s {
+                    return Ok(PublicEventWindow::CursorAhead {
+                        oldest_available: min_pub,
+                        latest_available: Some(max_s),
+                    });
+                }
+                if let Some(min_s) = min_pub
+                    && after_sequence > 0
+                    && after_sequence < min_s - 1
+                {
+                    return Ok(PublicEventWindow::CursorExpired {
+                        oldest_available: Some(min_s),
+                        latest_available: Some(max_s),
+                    });
+                }
+            }
+        }
+
+        let rows = sqlx::query(
+            r#"
+            SELECT sequence, topic, entity_id, payload, created_at
+            FROM events
+            WHERE sequence > $1
+              AND topic NOT LIKE 'outcome.%'
+            ORDER BY sequence ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(after_sequence)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let events = rows
+            .iter()
+            .map(|r| -> Result<ProductEvent, DbError> {
+                Ok(ProductEvent {
+                    sequence: r.try_get("sequence")?,
+                    topic: r.try_get("topic")?,
+                    entity_id: r.try_get("entity_id")?,
+                    payload: r.try_get("payload")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let scanned_through = events
+            .last()
+            .map(|e| e.sequence)
+            .or(max_seq)
+            .unwrap_or(after_sequence);
+
+        Ok(PublicEventWindow::Events {
+            events,
+            scanned_through,
+        })
+    }
+
+    /// Prune old events keeping at least the latest `keep_latest` rows (default `100_000`),
+    /// while exempting `outcome.*` evidence source events whose outcome is not yet accepted/archived.
+    pub async fn prune_events(&self, keep_latest: i64) -> Result<u64, DbError> {
+        let keep = keep_latest.max(1);
+        let max_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM events")
+            .fetch_one(&self.pool)
+            .await?;
+        let cutoff = max_seq.saturating_sub(keep);
+        if cutoff <= 0 {
+            return Ok(0);
+        }
+
+        let res = sqlx::query(
+            r#"
+            DELETE FROM events e
+            WHERE e.sequence <= $1
+              AND NOT (
+                  e.topic LIKE 'outcome.%'
+                  AND EXISTS (
+                      SELECT 1
+                      FROM outcomes o
+                      WHERE o.id::text = e.entity_id
+                        AND o.accepted_at IS NULL
+                        AND o.archived_at IS NULL
+                  )
+              )
+            "#,
+        )
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Return current high-water mark sequence (0 when empty).
