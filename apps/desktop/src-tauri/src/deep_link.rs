@@ -1,0 +1,235 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use url::Url;
+
+use crate::error::{DesktopError, DesktopResult};
+use crate::window::{MAIN_WINDOW_LABEL, ensure_main_window, focus_main_window};
+
+pub const DEEP_LINK_OPEN_EVENT: &str = "deep-link:open";
+
+const ALLOWED_SETTINGS_SECTIONS: &[&str] = &[
+    "general",
+    "appearance",
+    "shortcuts",
+    "notifications",
+    "server",
+    "local-services",
+    "remote-access",
+    "updates",
+    "about",
+];
+
+const ALLOWED_SETTINGS_PANELS: &[&str] = &["logs", "resources", "proxy", "deploy"];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "route"
+)]
+pub enum DeepLinkRoute {
+    Settings {
+        section: String,
+        panel: Option<String>,
+    },
+    Chat {
+        channel_id: Option<String>,
+        message_id: Option<String>,
+    },
+    Outcomes {
+        outcome_id: Option<String>,
+    },
+    OAuthCallback {
+        flow_id: Option<String>,
+        code: Option<String>,
+        state: Option<String>,
+        error: Option<String>,
+    },
+}
+
+/// Buffers a cold-start deep link so the main renderer never misses events fired before
+/// React mounts its `deep-link:open` listener.
+#[derive(Default)]
+pub struct DeepLinkState {
+    pending: Mutex<Option<DeepLinkRoute>>,
+}
+
+impl DeepLinkState {
+    pub fn store_pending(&self, route: DeepLinkRoute) {
+        if let Ok(mut g) = self.pending.lock() {
+            *g = Some(route);
+        }
+    }
+
+    pub fn take_pending(&self) -> Option<DeepLinkRoute> {
+        self.pending.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+fn is_safe_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !value.contains("..")
+}
+
+/// Strictly validates and parses `botseat://app/v1/...` deep links against an explicit allowlist.
+pub fn parse_deep_link(raw_url: &str) -> DesktopResult<DeepLinkRoute> {
+    let trimmed = raw_url.trim();
+    if trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(DesktopError::new(
+            "INVALID_DEEP_LINK",
+            "Deep link contains invalid control characters or exceeds length limit",
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| DesktopError::new("INVALID_DEEP_LINK", format!("Malformed deep link: {e}")))?;
+
+    if parsed.scheme() != "botseat" || parsed.host_str() != Some("app") {
+        return Err(DesktopError::new(
+            "INVALID_DEEP_LINK",
+            "Only botseat://app/v1/... deep links are permitted",
+        ));
+    }
+
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+
+    match parsed.path() {
+        "/v1/settings" => {
+            let section = params
+                .get("id")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "general".to_string());
+            if !ALLOWED_SETTINGS_SECTIONS.contains(&section.as_str()) {
+                return Err(DesktopError::new(
+                    "INVALID_DEEP_LINK",
+                    format!("Unsupported settings deep link section '{section}'"),
+                ));
+            }
+            let panel = match params.get("panel") {
+                Some(p) => {
+                    let norm = p.trim().to_ascii_lowercase();
+                    if !ALLOWED_SETTINGS_PANELS.contains(&norm.as_str()) {
+                        return Err(DesktopError::new(
+                            "INVALID_DEEP_LINK",
+                            format!("Unsupported settings panel '{norm}'"),
+                        ));
+                    }
+                    Some(norm)
+                }
+                None => None,
+            };
+            Ok(DeepLinkRoute::Settings { section, panel })
+        }
+        "/v1/chat" => {
+            let channel_id = params.get("channelId").cloned();
+            let message_id = params.get("messageId").cloned();
+            if let Some(ref cid) = channel_id {
+                if !is_safe_identifier(cid) {
+                    return Err(DesktopError::new("INVALID_DEEP_LINK", "Invalid channelId"));
+                }
+            }
+            if let Some(ref mid) = message_id {
+                if !is_safe_identifier(mid) {
+                    return Err(DesktopError::new("INVALID_DEEP_LINK", "Invalid messageId"));
+                }
+            }
+            Ok(DeepLinkRoute::Chat {
+                channel_id,
+                message_id,
+            })
+        }
+        "/v1/outcomes" => {
+            let outcome_id = params.get("id").cloned();
+            if let Some(ref oid) = outcome_id {
+                if !is_safe_identifier(oid) {
+                    return Err(DesktopError::new("INVALID_DEEP_LINK", "Invalid outcome id"));
+                }
+            }
+            Ok(DeepLinkRoute::Outcomes { outcome_id })
+        }
+        "/v1/oauth/callback" => Ok(DeepLinkRoute::OAuthCallback {
+            flow_id: params.get("flowId").cloned(),
+            code: params.get("code").cloned(),
+            state: params.get("state").cloned(),
+            error: params.get("error").cloned(),
+        }),
+        other => Err(DesktopError::new(
+            "INVALID_DEEP_LINK",
+            format!("Deep link route '{other}' is not allowlisted"),
+        )),
+    }
+}
+
+/// Stores a cold-start deep link so React can drain it once mounted via `deep_link_take_pending`.
+pub fn buffer_cold_start_deep_link(app: &AppHandle, raw_url: &str) -> DesktopResult<DeepLinkRoute> {
+    let route = parse_deep_link(raw_url)?;
+    if let Some(state) = app.try_state::<DeepLinkState>() {
+        state.store_pending(route.clone());
+    }
+    Ok(route)
+}
+
+/// Validates and dispatches a live runtime deep link strictly to the `main` window without
+/// re-buffering into cold-start pending state (prevents duplicate replay on remount).
+pub fn dispatch_deep_link(app: &AppHandle, raw_url: &str) -> DesktopResult<DeepLinkRoute> {
+    let route = parse_deep_link(raw_url)?;
+    focus_main_window(app);
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, DEEP_LINK_OPEN_EVENT, &route);
+    Ok(route)
+}
+
+#[tauri::command]
+pub fn deep_link_take_pending(
+    window: WebviewWindow,
+    state: State<'_, DeepLinkState>,
+) -> DesktopResult<Option<DeepLinkRoute>> {
+    ensure_main_window(&window, "deep_link_take_pending")?;
+    Ok(state.take_pending())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_allowlisted_routes_and_serializes_camel_case_fields() {
+        let chat =
+            parse_deep_link("botseat://app/v1/chat?channelId=ch_01&messageId=msg-9").unwrap();
+        let json = serde_json::to_value(&chat).unwrap();
+        assert_eq!(json["route"], "chat");
+        assert_eq!(json["channelId"], "ch_01");
+        assert_eq!(json["messageId"], "msg-9");
+        assert!(json.get("channel_id").is_none());
+
+        assert_eq!(
+            parse_deep_link("botseat://app/v1/settings?id=local-services&panel=logs").unwrap(),
+            DeepLinkRoute::Settings {
+                section: "local-services".into(),
+                panel: Some("logs".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_non_allowlisted_and_malicious_deep_links() {
+        for bad in [
+            "https://evil.example/v1/settings",
+            "botseat://other/v1/settings",
+            "botseat://app/v2/settings",
+            "botseat://app/v1/exec?cmd=rm",
+            "botseat://app/v1/settings?id=../../etc/passwd",
+            "botseat://app/v1/chat?channelId=../../secret",
+            "botseat://app/v1/settings\r\nInjected",
+        ] {
+            let err = parse_deep_link(bad).unwrap_err();
+            assert_eq!(err.code, "INVALID_DEEP_LINK");
+        }
+    }
+}

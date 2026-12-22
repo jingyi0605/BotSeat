@@ -1,17 +1,27 @@
 pub mod auth_store;
 pub mod botdock;
+pub mod deep_link;
+pub mod downloader;
 pub mod durable_send;
 pub mod error;
 pub mod glass;
+pub mod link_favicons;
+pub mod local_deploy;
 pub mod migration;
 pub mod notifications;
+pub mod open_asset;
+pub mod plugin_oauth;
 pub mod prefs;
 pub mod screenbot;
 pub mod shortcuts;
+pub mod tailscale;
+pub mod tray;
+pub mod updater;
 pub mod window;
 
 use std::time::{Duration, Instant};
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
+use tauri_plugin_deep_link::DeepLinkExt;
 use tracing_subscriber::EnvFilter;
 
 pub fn run() {
@@ -21,25 +31,48 @@ pub fn run() {
         )
         .try_init();
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            window::focus_main_window(app);
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let mut handled_deep_link = false;
+            for arg in args {
+                if arg.starts_with("botseat://") {
+                    let _ = deep_link::dispatch_deep_link(app, &arg);
+                    handled_deep_link = true;
+                    break;
+                }
+            }
+            if !handled_deep_link {
+                window::focus_main_window(app);
+            }
         }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(|app, event| {
-            let _ = botdock::handle_native_menu_action(app, event.id().as_ref());
+            let id = event.id().as_ref();
+            if tray::handle_tray_menu_action(app, id) {
+                return;
+            }
+            let _ = botdock::handle_native_menu_action(app, id);
         })
         .on_window_event(|win, event| {
-            if win.label() == window::MAIN_WINDOW_LABEL
-                && matches!(
-                    event,
-                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-                )
-            {
-                screenbot::reset_screenbot_on_main_lifecycle(win.app_handle());
-                botdock::reset_botdock_on_main_lifecycle(win.app_handle());
+            if win.label() == window::MAIN_WINDOW_LABEL {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if tray::handle_main_close_requested(win.app_handle()) {
+                            api.prevent_close();
+                        } else {
+                            screenbot::reset_screenbot_on_main_lifecycle(win.app_handle());
+                            botdock::reset_botdock_on_main_lifecycle(win.app_handle());
+                        }
+                    }
+                    WindowEvent::Destroyed => {
+                        screenbot::reset_screenbot_on_main_lifecycle(win.app_handle());
+                        botdock::reset_botdock_on_main_lifecycle(win.app_handle());
+                    }
+                    _ => {}
+                }
             }
         })
         .setup(|app| {
@@ -50,10 +83,19 @@ pub fn run() {
             let durable_send_store = durable_send::DurableSendStore::from_app(app.handle());
             let screenbot_controller = screenbot::ScreenBotController::from_app(app.handle());
             let botdock_controller = botdock::BotDockController::from_app(app.handle());
+            let local_deploy_manager = local_deploy::LocalDeployManager::from_app(app.handle());
+            let tray_controller = tray::TrayController::default();
+            let plugin_oauth = plugin_oauth::DesktopPluginOAuth::default();
+            let deep_link_state = deep_link::DeepLinkState::default();
+            let updater_state = updater::DesktopUpdaterState::default();
 
             if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                 if let Err(err) = glass::apply_window_glass(&main_win, &prefs_store) {
                     tracing::warn!("Initial native glass setup fell back cleanly: {err}");
+                }
+                // Honor `--minimized` autostart launch flag cleanly
+                if std::env::args().any(|a| a == "--minimized") {
+                    let _ = main_win.hide();
                 }
             }
             app.manage(migration::MigrationState::new(migration_marker));
@@ -63,6 +105,33 @@ pub fn run() {
             app.manage(durable_send_store);
             app.manage(screenbot_controller);
             app.manage(botdock_controller);
+            app.manage(local_deploy_manager);
+            app.manage(tray_controller);
+            app.manage(plugin_oauth);
+            app.manage(deep_link_state);
+            app.manage(updater_state);
+
+            // Initialize system tray (macOS monochrome template icon / Windows taskbar + shutdown hook)
+            tray::init_system_tray(app.handle());
+
+            // Capture any cold-start `botseat://` URL before React mounts + subscribe live deep links
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    if let Err(err) =
+                        deep_link::buffer_cold_start_deep_link(app.handle(), url.as_str())
+                    {
+                        tracing::warn!("Ignored cold-start deep link '{}': {err}", url);
+                    }
+                }
+            }
+            let dl_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    if let Err(err) = deep_link::dispatch_deep_link(&dl_handle, url.as_str()) {
+                        tracing::warn!("Ignored deep link '{}': {err}", url);
+                    }
+                }
+            });
 
             // Start OS global shortcut registration, macOS chord/Fn listener, and BotDock drag monitor
             screenbot::sync_global_shortcut(app.handle());
@@ -165,7 +234,56 @@ pub fn run() {
             botdock::botdock_drag_start,
             botdock::botdock_drag_end,
             botdock::botdock_context_menu,
+            deep_link::deep_link_take_pending,
+            local_deploy::local_deploy_status,
+            local_deploy::local_deploy_engines,
+            local_deploy::local_deploy_drives,
+            local_deploy::local_deploy_set_location,
+            local_deploy::local_deploy_ensure_cli,
+            local_deploy::local_deploy_start,
+            local_deploy::local_deploy_cancel,
+            local_deploy::local_server_enable_wsl,
+            local_deploy::local_server_status,
+            local_deploy::local_server_containers,
+            local_deploy::local_server_lifecycle,
+            local_deploy::local_server_restart_service,
+            local_deploy::local_server_logs,
+            local_deploy::local_server_resources_get,
+            local_deploy::local_server_resources_set,
+            local_deploy::local_server_proxy_get,
+            local_deploy::local_server_proxy_set,
+            local_deploy::local_server_proxy_test,
+            local_deploy::system_proxy_detect,
+            local_deploy::local_server_autostart_get,
+            local_deploy::local_server_autostart_set,
+            local_deploy::desktop_autostart_get,
+            local_deploy::desktop_autostart_set,
+            local_deploy::background_prefs_get,
+            local_deploy::background_prefs_set,
+            local_deploy::local_server_uninstall,
+            local_deploy::local_server_export_diagnostics,
+            plugin_oauth::plugin_oauth_start,
+            plugin_oauth::plugin_oauth_cancel,
+            updater::desktop_update_status,
+            updater::desktop_update_set_track,
+            updater::desktop_update_release_notes,
+            updater::desktop_update_check,
+            updater::desktop_update_download,
+            updater::desktop_update_install,
+            tailscale::local_server_tailscale_status,
+            tailscale::local_server_tailscale_enable,
+            tailscale::local_server_tailscale_disable,
+            link_favicons::link_favicon_fetch,
+            open_asset::open_asset,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running BotSeat desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building BotSeat desktop application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { .. } = event {
+            if let Some(ctrl) = app_handle.try_state::<tray::TrayController>() {
+                ctrl.mark_quitting();
+            }
+        }
+    });
 }
