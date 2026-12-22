@@ -5,6 +5,7 @@
 use axum::Json;
 use axum::extract::State;
 use botseat_core::enums::SettingsNamespace;
+use botseat_core::model_governance::WorkspaceModelGuard;
 use botseat_db::IdentityRepo;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +37,8 @@ async fn build_root_settings_view(state: &AppState) -> ApiResult<Value> {
     }
 
     let is_enterprise = state.config.is_enterprise();
+    let mut sidebar_val = sidebar_val;
+    WorkspaceModelGuard::sanitize_bot_view_for_space(&mut sidebar_val, is_enterprise);
     let features_view = sanitize_feature_settings_for_space(features, is_enterprise);
 
     let mut root = json!({

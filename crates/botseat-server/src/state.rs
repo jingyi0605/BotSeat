@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use botseat_messaging::PiBridgeLeaseProvider;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +16,7 @@ use crate::computer_client::{ComputerClient, HttpComputerClient};
 use crate::config::ServerConfig;
 use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
+use crate::model_gateway::{ModelGatewayState, WorkerLlmGateway};
 use crate::runtime_ports::{LlmGateway, SandboxDriver};
 use crate::spec005::Spec005State;
 use crate::version::UpdateOrchestrationState;
@@ -35,6 +37,7 @@ pub struct AppState {
     pub assets: Arc<AssetStore>,
     pub computer: Arc<dyn ComputerClient>,
     pub approval_ports: Arc<dyn PanelApprovalPorts>,
+    pub model_gateway: ModelGatewayState,
     pub llm_gateway: Option<Arc<dyn LlmGateway>>,
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     pub spec005: Arc<Spec005State>,
@@ -52,9 +55,16 @@ impl AppState {
             config.computer_control_token.clone(),
         ));
         let assets = Arc::new(AssetStore::new(config.asset_root.clone()));
+        let config = Arc::new(config);
+        let model_gateway = ModelGatewayState::for_space(config.is_enterprise(), None);
+        let default_llm_gateway: Arc<dyn LlmGateway> = Arc::new(WorkerLlmGateway::new(
+            pool.clone(),
+            Arc::clone(&config),
+            Arc::clone(&model_gateway.hub_client),
+        ));
         Self {
             pool,
-            config: Arc::new(config),
+            config,
             wakeup,
             health: Arc::new(HealthProbeService::new()),
             login_rate_limiter: Arc::new(LoginRateLimiter::new()),
@@ -66,7 +76,8 @@ impl AppState {
             assets,
             computer,
             approval_ports: Arc::new(DefaultPanelApprovalPorts),
-            llm_gateway: None,
+            model_gateway,
+            llm_gateway: Some(default_llm_gateway),
             sandbox_driver: None,
             spec005: Arc::new(Spec005State::new()),
             shutdown,
@@ -85,6 +96,20 @@ impl AppState {
 
     pub fn with_llm_gateway(mut self, gateway: Arc<dyn LlmGateway>) -> Self {
         self.llm_gateway = Some(gateway);
+        self
+    }
+
+    /// Inject the lazy `PiModelBridgeSupervisor` lease provider into `ModelGatewayState`.
+    /// Strictly ignored in enterprise space (0 `pi-model-bridge` processes).
+    pub fn with_pi_bridge_lease_provider(
+        mut self,
+        provider: Arc<dyn PiBridgeLeaseProvider>,
+    ) -> Self {
+        self.model_gateway = self.model_gateway.with_pi_bridge_lease_provider(
+            self.config.is_enterprise(),
+            self.config.pi_bridge_socket_path.clone(),
+            provider,
+        );
         self
     }
 

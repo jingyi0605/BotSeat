@@ -1,0 +1,13 @@
+{
+  "name": "botseat-pi-model-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "@mariozechner/pi-ai": "0.73.1"
+  },
+  "scripts": {
+    "start": "bun run index.ts"
+  }
+}

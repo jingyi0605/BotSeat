@@ -204,6 +204,21 @@ impl ServerConfig {
         self.space_env.space_type == SpaceType::Enterprise
     }
 
+    /// Canonical space identifier for token usage and governance records:
+    /// - Enterprise: configured `enterprise_id` (falling back to `"enterprise"`).
+    /// - Personal: optional `BOTSEAT_SPACE_ID` override (falling back to `"personal"`).
+    pub fn effective_space_id(&self) -> String {
+        if self.is_enterprise() {
+            self.space_env
+                .enterprise_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "enterprise".to_owned())
+        } else {
+            env_non_empty("BOTSEAT_SPACE_ID").unwrap_or_else(|| "personal".to_owned())
+        }
+    }
+
     pub fn effective_auth_mode(&self) -> AuthMode {
         if self.is_enterprise() {
             AuthMode::Required

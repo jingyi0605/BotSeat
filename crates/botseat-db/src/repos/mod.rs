@@ -5,6 +5,8 @@ pub mod bot;
 pub mod channel;
 pub mod enterprise;
 pub mod identity;
+pub mod inference_providers;
+pub mod model_usage;
 pub mod outcome;
 pub mod plugin;
 pub mod runtime;
@@ -15,12 +17,15 @@ pub mod spec005_groups;
 pub mod spec005_memory;
 pub mod spec005_routines;
 pub mod spec005_skills;
+pub mod system_settings_models;
 
 pub use automation::AutomationRepo;
 pub use bot::BotRepo;
 pub use channel::ChannelRepo;
 pub use enterprise::EnterpriseRepo;
 pub use identity::IdentityRepo;
+pub use inference_providers::InferenceProviderRepo;
+pub use model_usage::{ModelUsageRepo, PersonalUsageSummaryView};
 pub use outcome::OutcomeRepo;
 pub use plugin::PluginRepo;
 pub use runtime::{AuthoritativeRunContext, RuntimeRepo};
@@ -34,3 +39,10 @@ pub use spec005_groups::{DelegationBatchResult, ReportWorkOutcome, Spec005GroupR
 pub use spec005_memory::{AddMemoryInput, Spec005MemoryRepo, memory_revision_scope};
 pub use spec005_routines::{CreateRoutineInput, Spec005RoutineRepo, UpdateRoutineInput};
 pub use spec005_skills::{Spec005SkillRepo, normalize_skill_slug};
+pub use system_settings_models::{
+    InferenceSelectionSettings, ModelSettingsRepo, PublicTranscriptionSettings,
+    PublicWebProviderState, PublicWebProvidersView, ResolvedWebRuntimeProvider,
+    StoredTranscriptionSettings, TranscriptionSettingsUpdate, WEB_PROVIDER_ADVISORY_LOCK_KEY1,
+    WEB_PROVIDER_ADVISORY_LOCK_KEY2, WebProviderCheckRecord, WebProviderSecretMutation,
+    WebRuntimeDispatchPlan,
+};

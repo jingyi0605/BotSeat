@@ -237,8 +237,7 @@ pub fn build_api_router(state: AppState) -> Router {
         );
 
     let router = crate::spec005::mount_routes(router);
-
-    let mut router = router
+    let mut router = crate::model_gateway::mount_model_gateway_routes(router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

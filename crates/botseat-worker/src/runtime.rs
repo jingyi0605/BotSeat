@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::push::{ApnsClient, FcmClient, PushNotificationDispatcher};
+use crate::usage_projection::{UsageProjectionService, UsageReportedEvent};
 
 /// Callback invoked after background transactions commit events, allowing zero-latency
 /// in-process wakeup of SSE/Long-Poll subscribers when running in `--role=all`.
@@ -66,6 +67,26 @@ impl JobHandler for MaintenanceQueueHandler {
     }
 }
 
+struct UsageReportedQueueHandler {
+    projection: UsageProjectionService,
+}
+
+#[async_trait]
+impl JobHandler for UsageReportedQueueHandler {
+    async fn handle(&self, job: &JobRecord) -> Result<(), DbError> {
+        let payload = if job.payload.get("event").and_then(|v| v.as_str()) == Some("usage.reported")
+            && let Some(inner) = job.payload.get("payload")
+        {
+            inner.clone()
+        } else {
+            job.payload.clone()
+        };
+        let event: UsageReportedEvent = serde_json::from_value(payload)?;
+        let _ = self.projection.project_usage_event(&event).await?;
+        Ok(())
+    }
+}
+
 /// Worker runtime configuration.
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -74,6 +95,12 @@ pub struct WorkerConfig {
     pub graceful_drain_timeout: Duration,
     pub job_lease_secs: i64,
     pub event_retention_keep_latest: i64,
+    /// Enterprise Hub URL for periodic `model_usage_records` flush (`None` in personal space).
+    pub hub_url: Option<String>,
+    /// Enterprise Hub instance bearer token for `POST /api/v1/models/usage-reports`.
+    pub hub_instance_token: Option<String>,
+    /// Interval for flushing unreported enterprise usage records to Hub.
+    pub enterprise_usage_flush_interval: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -83,12 +110,21 @@ impl Default for WorkerConfig {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(8)
             .clamp(1, 64);
+        let hub_url = std::env::var("BOTSEAT_HUB_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let hub_instance_token = std::env::var("BOTSEAT_HUB_INSTANCE_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         Self {
             worker_id: format!("worker-{}", botseat_core::new_uuid_v7()),
             bot_wake_concurrency: concurrency,
             graceful_drain_timeout: Duration::from_secs(30),
             job_lease_secs: 60,
             event_retention_keep_latest: 100_000,
+            hub_url,
+            hub_instance_token,
+            enterprise_usage_flush_interval: Duration::from_secs(5),
         }
     }
 }
@@ -143,14 +179,16 @@ pub struct WorkerRuntime {
     job_queue: JobQueueRepo,
     event_log: EventLogRepo,
     push_dispatcher: PushNotificationDispatcher,
+    usage_projection: UsageProjectionService,
     handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)>,
     bot_run_executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
     on_event_committed: Option<WakeupCallback>,
 }
 
 impl WorkerRuntime {
-    /// Create a new `WorkerRuntime` with Spec 004's built-in handlers (`push` and `maintenance`)
-    /// pre-registered. Subsequent specs register their own handlers via `register_handler`.
+    /// Create a new `WorkerRuntime` with built-in handlers (`push`, `maintenance`, and
+    /// `transcript_project` for `usage.reported` events) pre-registered.
+    /// Subsequent specs register their own handlers via `register_handler`.
     pub fn new(
         pool: PgPool,
         config: WorkerConfig,
@@ -161,6 +199,7 @@ impl WorkerRuntime {
         let job_queue = JobQueueRepo::new(pool.clone());
         let event_log = EventLogRepo::new(pool.clone());
         let push_dispatcher = PushNotificationDispatcher::new(pool.clone(), apns, fcm);
+        let usage_projection = UsageProjectionService::new(pool.clone());
 
         let mut handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)> = HashMap::new();
         handlers.insert(
@@ -183,6 +222,15 @@ impl WorkerRuntime {
                 }),
             ),
         );
+        handlers.insert(
+            JobQueueName::TranscriptProject,
+            (
+                1,
+                Arc::new(UsageReportedQueueHandler {
+                    projection: usage_projection.clone(),
+                }),
+            ),
+        );
 
         Self {
             pool,
@@ -190,6 +238,7 @@ impl WorkerRuntime {
             job_queue,
             event_log,
             push_dispatcher,
+            usage_projection,
             handlers,
             bot_run_executor: None,
             on_event_committed,
@@ -222,6 +271,10 @@ impl WorkerRuntime {
 
     pub fn push_dispatcher(&self) -> &PushNotificationDispatcher {
         &self.push_dispatcher
+    }
+
+    pub fn usage_projection(&self) -> &UsageProjectionService {
+        &self.usage_projection
     }
 
     fn notify_wakeup(&self) {
@@ -483,6 +536,20 @@ impl WorkerRuntime {
             });
         }
 
+        // 6. Enterprise Hub usage report batch flush (active only when `hub_url` is configured)
+        if self.config.hub_url.is_some() {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            let interval = self.config.enterprise_usage_flush_interval;
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic("enterprise-usage-flush", interval, token, |rt| async move {
+                        rt.periodic_enterprise_usage_flush().await
+                    })
+                    .await;
+            });
+        }
+
         WorkerHandle { tasks }
     }
 
@@ -620,6 +687,26 @@ impl WorkerRuntime {
         )
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn periodic_enterprise_usage_flush(&self) -> Result<(), DbError> {
+        let Some(hub_url) = self.config.hub_url.as_deref() else {
+            return Ok(());
+        };
+        match self
+            .usage_projection
+            .flush_pending_reports_to_hub(hub_url, self.config.hub_instance_token.as_deref(), 100)
+            .await
+        {
+            Ok(flushed) if flushed > 0 => {
+                info!(flushed, "Flushed enterprise model usage batch to Hub");
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "Enterprise Hub usage flush deferred; will retry on next tick");
+            }
+        }
         Ok(())
     }
 }

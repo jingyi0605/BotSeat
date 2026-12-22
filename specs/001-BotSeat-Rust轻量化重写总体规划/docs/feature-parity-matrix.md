@@ -137,13 +137,13 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-060` | 四大 LLM 协议原生流式适配（OpenAI Chat、OpenAI Responses、Anthropic Messages、Google Gemini）：文本/思考链/多模态图像输入/工具调用/429 降级重试 | 基础核心 | `KEEP` | 4 大协议 Mock 流式对拍与错误分类降级测试 | `TODO` |
-| `FP-061` | 38 个国内外与本地模型声明式服务商预设（含 DeepSeek/智谱/通义/月之暗面/火山/混元/Ollama/LMStudio 等）及自定义服务商 CRUD + 连通性测试 | 基础 + 演进 | `KEEP` | 预设加载与自定义服务商新增/测试/删除黑盒测试 | `TODO` |
-| `FP-062` | 多服务商 OAuth 浏览器登录与多账号池/订阅认证（`provider-connections`、`account-pool`） | 基础 + 演进 | `KEEP` | OAuth 流程、Token 刷新与失效降级测试 | `TODO` |
-| `FP-063` | 网页搜索与网页抓取多提供商调度（`web-providers`：Bing/Brave/Exa/Firecrawl/Perplexity/Parallel 等配置、探测与自动回退） | 演进能力 | `KEEP` | 多提供商优先级调度、配额/超时回退黑盒测试 | `TODO` |
-| `FP-064` | 机器人生图能力（`/v1/image-generation/*`、OpenAI/OpenRouter 适配、垫图输入与大小限制） | 演进能力 | `KEEP` | 生图配置测试与多图输入产出附件验证 | `TODO` |
-| `FP-065` | 离线语音备忘录转写（`/api/v0/transcriptions`、自定义转写服务与模型检查） | 基础能力 | `KEEP` | 音频文件上传转写与模型探测黑盒测试 | `TODO` |
-| `FP-066` | 个人空间多维度模型 Token 用量统计（按 Bot/时间/模型统计 `model_usage_records`） | 演进能力 | `KEEP` | 推理调用准确入账与多维聚合查询测试 | `TODO` |
+| `FP-060` | 四大 LLM 协议原生流式适配（OpenAI Chat、OpenAI Responses、Anthropic Messages、Google Gemini）：文本/思考链/多模态图像输入/工具调用/429 降级重试 | 基础核心 | `KEEP` | 4 大协议 Mock 流式对拍与错误分类降级测试 | `DONE` |
+| `FP-061` | 38 个国内外与本地模型声明式服务商预设（含 DeepSeek/智谱/通义/月之暗面/火山/混元/Ollama/LMStudio 等）及自定义服务商 CRUD + 连通性测试 | 基础 + 演进 | `KEEP` | 预设加载与自定义服务商新增/测试/删除黑盒测试 | `DONE` |
+| `FP-062` | 多服务商 OAuth 浏览器登录与多账号池/订阅认证（`provider-connections`、`account-pool`） | 基础 + 演进 | `KEEP` | OAuth 流程、Token 刷新与失效降级测试 | `DONE` |
+| `FP-063` | 网页搜索与网页抓取多提供商调度（`web-providers`：Bing/Brave/Exa/Firecrawl/Perplexity/Parallel 等配置、探测与自动回退） | 演进能力 | `KEEP` | 多提供商优先级调度、配额/超时回退黑盒测试 | `DONE` |
+| `FP-064` | 机器人生图能力（`/v1/image-generation/*`、OpenAI/OpenRouter 适配、垫图输入与大小限制） | 演进能力 | `KEEP` | 生图配置测试与多图输入产出附件验证 | `DONE` |
+| `FP-065` | 离线语音备忘录转写（`/api/v0/transcriptions`、自定义转写服务与模型检查） | 基础能力 | `KEEP` | 音频文件上传转写与模型探测黑盒测试 | `DONE` |
+| `FP-066` | 个人空间多维度模型 Token 用量统计（按 Bot/时间/模型统计 `model_usage_records`） | 演进能力 | `KEEP` | 推理调用准确入账与多维聚合查询测试 | `DONE` |
 
 ### `Spec 009`：实时语音对话、本地语音与级联流式控屏
 

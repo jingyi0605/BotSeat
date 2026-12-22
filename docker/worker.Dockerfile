@@ -5,7 +5,11 @@
 # - Includes lightweight Bun runtime + `/app/pi-model-bridge` (lazy on-demand Unix socket in
 #   personal space; ZERO processes / ZERO memory in enterprise space)
 # - Enterprise / external DB mode starts ZERO embedded PostgreSQL processes (0 procs, 0 MB)
-# - Target image size: 160-200 MB; `--role=all` idle RSS < 40 MB
+# - Measured full image size: ~480-520 MB uncompressed (509 MB measured on Alpine 3.21:
+#   botseat-daemon 9.8 MB + botseat-worker-init 0.5 MB + UPX Bun 47.6 MB +
+#   `@mariozechner/pi-ai@0.73.1` node_modules 138.1 MB + embedded PG17 + ffmpeg + poppler-utils
+#   ~313 MB; expanded from the base Spec 004 160-200 MB footprint to bundle Plan B1 `pi-ai`,
+#   whitelisted `ffmpeg` audio decode, and `pdftotext` PDF extraction); `--role=all` idle RSS < 40 MB
 
 FROM rust:1.93-alpine AS builder
 WORKDIR /src
@@ -19,7 +23,10 @@ RUN cargo build --release -p botseat-daemon --bin botseat-daemon --bin botseat-w
     strip /src/target/release/botseat-daemon /src/target/release/botseat-worker-init
 
 FROM oven/bun:1.5.0-alpine AS bun-runtime
-RUN apk add --no-cache upx && \
+WORKDIR /app/pi-model-bridge
+COPY services/pi-model-bridge/package.json services/pi-model-bridge/bun.lock ./
+RUN bun install --frozen-lockfile --production && \
+    apk add --no-cache upx && \
     upx --lzma /usr/local/bin/bun && \
     /usr/local/bin/bun --version && \
     [ "$(/usr/local/bin/bun -e 'console.log(1+1)')" = "2" ]
@@ -27,13 +34,15 @@ RUN apk add --no-cache upx && \
 FROM alpine:3.21 AS runtime
 
 # Install PostgreSQL 17 server + client (keeps postgres, initdb, pg_ctl, pg_isready, pg_dump, psql),
-# CA certificates, tzdata, and libstdc++/libgcc required by Alpine musl Bun runtime.
-# Trim docs/man/apk cache to stay well within the 160-200 MB image budget.
+# CA certificates, tzdata, libstdc++/libgcc (Bun musl), ffmpeg (safe pipe audio decode),
+# and poppler-utils (`pdftotext` for builtin PDF web fetch).
 RUN apk add --no-cache \
         ca-certificates \
         tzdata \
         libstdc++ \
         libgcc \
+        ffmpeg \
+        poppler-utils \
         postgresql17 \
         postgresql17-client && \
     rm -rf /usr/share/doc /usr/share/man /var/cache/apk/* && \
@@ -42,8 +51,10 @@ RUN apk add --no-cache \
     chown -R postgres:postgres /data/postgres /run/postgresql
 
 COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=bun-runtime /app/pi-model-bridge/node_modules /app/pi-model-bridge/node_modules
 COPY --from=builder /src/target/release/botseat-worker-init /usr/local/bin/botseat-worker-init
 COPY --from=builder /src/target/release/botseat-daemon /usr/local/bin/botseat-daemon
+COPY services/pi-model-bridge/package.json services/pi-model-bridge/index.ts /app/pi-model-bridge/
 
 ENV BOTSEAT_SERVER_HOST=0.0.0.0 \
     BOTSEAT_PORT=8787 \

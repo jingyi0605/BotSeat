@@ -21,6 +21,7 @@ license = "MIT"
 [workspace.dependencies]
 botseat-core = { version = "0.1.0", path = "crates/botseat-core" }
 botseat-db = { version = "0.1.0", path = "crates/botseat-db" }
+botseat-messaging = { version = "0.1.0", path = "crates/botseat-messaging" }
 botseat-server = { version = "0.1.0", path = "crates/botseat-server" }
 botseat-worker = { version = "0.1.0", path = "crates/botseat-worker" }
 
@@ -53,12 +54,12 @@ unicode-normalization = "0.1"
 base64 = "0.22"
 url = "2"
 tempfile = "3"
-axum = { version = "0.8", features = ["macros", "ws"] }
+axum = { version = "0.8", features = ["macros", "ws", "multipart"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors", "fs", "limit", "set-header"] }
 bytes = "1"
 http = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-webpki-roots", "json", "http2", "stream", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-webpki-roots", "json", "http2", "stream", "socks", "multipart"] }
 regex = "1"
 percent-encoding = "2"
 async-trait = "0.1"

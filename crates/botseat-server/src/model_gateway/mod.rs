@@ -1,0 +1,217 @@
+//! Spec 008 server-side model gateway, multimodal tools, usage metering, and enterprise governance.
+
+pub mod acp_proxy;
+pub mod hub_client;
+pub mod image_generation;
+pub mod inference_routes;
+pub mod transcription;
+pub mod usage;
+pub mod web_providers;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{delete, get, patch, post};
+use botseat_messaging::web_tools::{WebFetchEndpoints, WebSearchEndpoints};
+use botseat_messaging::{
+    AuthSessionManager, PiBridgeGateway, PiBridgeLeaseProvider, PureRustGateway, RoutedLlmGateway,
+};
+
+use crate::model_gateway::hub_client::HubModelClient;
+use crate::model_gateway::transcription::TranscriptionRuntime;
+use crate::state::AppState;
+
+pub use acp_proxy::WorkerLlmGateway;
+pub use hub_client::HubModelClient as EnterpriseHubModelClient;
+pub use image_generation::{execute_enterprise_image_generation, store_generated_image_as_asset};
+pub use transcription::{decode_audio_to_pcm_chunks_whitelisted, pcm_s16le_to_wav_bytes};
+
+/// Shared state for Spec 008 services mounted inside `AppState`.
+#[derive(Clone)]
+pub struct ModelGatewayState {
+    pub auth_sessions: AuthSessionManager,
+    pub hub_client: Arc<HubModelClient>,
+    pub routed_gateway: Arc<RoutedLlmGateway>,
+    pub transcription: TranscriptionRuntime,
+    pub web_search_endpoints: WebSearchEndpoints,
+    pub web_fetch_endpoints: WebFetchEndpoints,
+}
+
+impl Default for ModelGatewayState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelGatewayState {
+    pub fn new() -> Self {
+        Self::for_space(false, None)
+    }
+
+    /// Construct `ModelGatewayState` respecting Plan B1 space rules:
+    /// enterprise spaces STRICTLY attach `PureRustGateway` only (`pi_bridge = None`).
+    pub fn for_space(is_enterprise: bool, pi_bridge: Option<Arc<PiBridgeGateway>>) -> Self {
+        let pure_rust = Arc::new(PureRustGateway::new());
+        let routed_gateway = Arc::new(RoutedLlmGateway::for_space(
+            is_enterprise,
+            pure_rust,
+            pi_bridge,
+        ));
+        Self {
+            auth_sessions: AuthSessionManager::new(),
+            hub_client: Arc::new(HubModelClient::new()),
+            routed_gateway,
+            transcription: TranscriptionRuntime::new(),
+            web_search_endpoints: WebSearchEndpoints::default(),
+            web_fetch_endpoints: WebFetchEndpoints::default(),
+        }
+    }
+
+    /// Attach a lazy `PiBridgeLeaseProvider` (e.g. `PiModelBridgeSupervisor`) in personal space.
+    /// In enterprise space this is an unconditional no-op (strictly 0 bridge processes).
+    pub fn with_pi_bridge_lease_provider(
+        mut self,
+        is_enterprise: bool,
+        socket_path: PathBuf,
+        provider: Arc<dyn PiBridgeLeaseProvider>,
+    ) -> Self {
+        let pure_rust = Arc::new(PureRustGateway::new());
+        let pi_bridge = if is_enterprise {
+            None
+        } else {
+            Some(Arc::new(
+                PiBridgeGateway::new(socket_path, false).with_lease_provider(provider),
+            ))
+        };
+        self.routed_gateway = Arc::new(RoutedLlmGateway::for_space(
+            is_enterprise,
+            pure_rust,
+            pi_bridge,
+        ));
+        self
+    }
+}
+
+/// Mount all Spec 008 public & internal routes onto the canonical `/api/*` router.
+/// (`ApiV0NormalizeLayer` automatically rewrites `/api/v0/*` -> `/api/*`.)
+pub fn mount_model_gateway_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        // Inference provider presets, CRUD, selection & test (`FP-060`, `FP-061`)
+        .route(
+            "/api/inference-provider-presets",
+            get(inference_routes::get_inference_provider_presets),
+        )
+        .route(
+            "/api/server-settings",
+            get(inference_routes::get_server_settings),
+        )
+        .route(
+            "/api/inference-providers",
+            post(inference_routes::post_inference_provider),
+        )
+        .route(
+            "/api/inference-custom-providers/{id}",
+            delete(inference_routes::delete_custom_inference_provider),
+        )
+        .route(
+            "/api/inference-providers/{id}",
+            delete(inference_routes::disconnect_inference_provider),
+        )
+        .route(
+            "/api/server-settings/inference",
+            patch(inference_routes::patch_inference_settings),
+        )
+        .route(
+            "/api/server-settings/inference/test",
+            post(inference_routes::test_inference_settings),
+        )
+        // 5-state OAuth / API Key auth sessions (`FP-062`)
+        .route(
+            "/api/inference-providers/{id}/auth-sessions",
+            post(inference_routes::start_auth_session),
+        )
+        .route(
+            "/api/inference-provider-auth-sessions/{sid}",
+            get(inference_routes::get_auth_session).delete(inference_routes::cancel_auth_session),
+        )
+        .route(
+            "/api/inference-provider-auth-sessions/{sid}/respond",
+            post(inference_routes::respond_auth_session),
+        )
+        // Web Search & Fetch providers (`FP-063`)
+        .route(
+            "/api/server-settings/web-providers",
+            get(web_providers::get_web_providers).patch(web_providers::patch_web_providers),
+        )
+        .route(
+            "/api/server-settings/web-providers/check",
+            post(web_providers::check_web_provider),
+        )
+        .route(
+            "/api/internal/web-providers/runtime",
+            get(web_providers::get_internal_web_runtime),
+        )
+        .route(
+            "/api/internal/web-providers/hub-proxy/{tool}",
+            post(web_providers::post_internal_web_hub_proxy),
+        )
+        // Image Generation & Edit settings & test (`FP-064`)
+        .route(
+            "/api/server-settings/image-generation",
+            get(image_generation::get_image_generation_settings)
+                .put(image_generation::put_image_generation_settings),
+        )
+        .route(
+            "/api/server-settings/image-generation/test",
+            post(image_generation::test_image_generation),
+        )
+        .route(
+            "/api/internal/image-generation/execute",
+            post(image_generation::post_internal_image_generation_execute),
+        )
+        // Offline Voice-Note Transcription (`FP-065`)
+        .route(
+            "/api/server-settings/transcription",
+            get(transcription::get_transcription_settings)
+                .put(transcription::put_transcription_settings),
+        )
+        .route(
+            "/api/server-settings/transcription/models",
+            post(transcription::discover_transcription_models),
+        )
+        .route(
+            "/api/server-settings/transcription/check",
+            post(transcription::check_transcription_connection),
+        )
+        .route(
+            "/api/transcriptions",
+            post(transcription::post_transcription).layer(DefaultBodyLimit::disable()),
+        )
+        // Workspace model policy, personal 4-dim usage, enterprise 8-field usage & side-effect verification (`FP-066`)
+        .route(
+            "/api/workspace/model-policy",
+            get(usage::get_workspace_model_policy),
+        )
+        .route(
+            "/api/workspace/token-usage",
+            get(usage::get_workspace_token_usage),
+        )
+        .route(
+            "/api/internal/workspace/token-usage",
+            get(usage::get_internal_workspace_token_usage),
+        )
+        .route(
+            "/api/workspace/token-usage/details",
+            get(usage::get_workspace_token_usage_details),
+        )
+        .route(
+            "/api/runs/{id}/verification",
+            post(usage::post_run_verification),
+        )
+        .route(
+            "/api/runs/{id}/verification-decision",
+            post(usage::post_run_verification),
+        )
+}

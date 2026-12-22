@@ -103,6 +103,20 @@ impl PiBridgeLease {
     }
 }
 
+impl botseat_messaging::BridgeLeaseHandle for PiBridgeLease {
+    fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+#[async_trait::async_trait]
+impl botseat_messaging::PiBridgeLeaseProvider for PiModelBridgeSupervisor {
+    async fn acquire_lease(&self) -> Result<Box<dyn botseat_messaging::BridgeLeaseHandle>, String> {
+        let lease = self.acquire().await?;
+        Ok(Box::new(lease))
+    }
+}
+
 impl Drop for PiBridgeLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.last_used.lock() {

@@ -10,6 +10,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod middleware;
+pub mod model_gateway;
 pub mod notifications;
 pub mod router;
 pub mod runtime_ports;
@@ -37,6 +38,7 @@ pub use computer_client::{ComputerClient, HttpComputerClient, TurnCancelOutcome}
 pub use config::{AccessMode, ServerConfig};
 pub use error::{ApiError, ApiResult};
 pub use events::EventWakeupHub;
+pub use model_gateway::{ModelGatewayState, WorkerLlmGateway};
 pub use router::{build_api_router, build_app};
 pub use runtime_ports::{LlmGateway, SandboxDriver};
 pub use state::AppState;

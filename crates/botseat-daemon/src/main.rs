@@ -201,7 +201,19 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 hub.notify();
             })
         };
-        let worker_cfg = WorkerConfig::default();
+        let worker_cfg = WorkerConfig {
+            hub_url: if config.is_enterprise() {
+                config.space_env.hub_url.clone()
+            } else {
+                None
+            },
+            hub_instance_token: if config.is_enterprise() {
+                config.space_env.hub_instance_token.clone()
+            } else {
+                None
+            },
+            ..WorkerConfig::default()
+        };
         let worker_id = worker_cfg.worker_id.clone();
         let mut worker = WorkerRuntime::new(pool.clone(), worker_cfg, apns, fcm, Some(wakeup_cb));
         botseat_worker::spec005::register_spec005_handlers(
@@ -237,6 +249,11 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         info!(%addr, "HTTP/SSE server listening");
 
         let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone());
+        if !pi_bridge.is_enterprise() {
+            let lease_provider: Arc<dyn botseat_messaging::PiBridgeLeaseProvider> =
+                Arc::clone(&pi_bridge) as Arc<dyn botseat_messaging::PiBridgeLeaseProvider>;
+            state = state.with_pi_bridge_lease_provider(lease_provider);
+        }
         if let Some(gateway) = hooks.llm_gateway {
             state = state.with_llm_gateway(gateway);
         }

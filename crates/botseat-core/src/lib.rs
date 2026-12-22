@@ -9,12 +9,17 @@ pub mod event_topics;
 pub mod fsm;
 pub mod group;
 pub mod ids;
+pub mod image_generation;
+pub mod inference;
 pub mod memory;
+pub mod model_governance;
 pub mod models;
 pub mod routine;
 pub mod space;
 pub mod space_env;
 pub mod subagent;
+pub mod transcription;
+pub mod web_tools;
 
 pub use enums::*;
 pub use error::{ApiErrorBody, ApiErrorEnvelope, CoreError, normalize_enterprise_error_code};
