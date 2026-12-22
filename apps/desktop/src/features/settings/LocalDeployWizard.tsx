@@ -1,5 +1,13 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CheckCircle2, Download, HardDrive, Play, ShieldAlert, Square } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  Download,
+  HardDrive,
+  Play,
+  ShieldAlert,
+  Square,
+} from "lucide-react";
 import {
   Badge,
   Banner,
@@ -46,6 +54,8 @@ export interface LocalDeployWizardProps {
   bridge?: HostBridge;
   onDeployedConnect?: (localUrl: string, credentials?: { username: string; password: string }) => void;
   onClose?: () => void;
+  /** Renders without card chrome/header and folds engine, sandbox, port and location into "Advanced". */
+  embedded?: boolean;
 }
 
 export function LocalDeployWizard({
@@ -53,6 +63,7 @@ export function LocalDeployWizard({
   bridge = hostBridge,
   onDeployedConnect,
   onClose,
+  embedded = false,
 }: LocalDeployWizardProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -71,6 +82,7 @@ export function LocalDeployWizard({
   const [actionRequired, setActionRequired] = useState<string | null>(null);
   const [progress, setProgress] = useState<LocalDeployProgressEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(!embedded);
   const [deployedInfo, setDeployedInfo] = useState<{
     url: string;
     username: string;
@@ -189,8 +201,14 @@ export function LocalDeployWizard({
     ? DEPLOY_STAGES.findIndex((s) => activeStage.toLowerCase().includes(s.id))
     : -1;
 
+  const Frame = embedded ? "div" : Card;
+
   return (
-    <Card className="bs-glass-overlay p-5 space-y-4" data-testid="local-deploy-wizard">
+    <Frame
+      className={embedded ? "space-y-4" : "bs-glass-overlay p-5 space-y-4"}
+      data-testid="local-deploy-wizard"
+    >
+      {!embedded && (
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-start gap-3">
           <span className="bs-card-icon" data-tone="accent">
@@ -209,6 +227,7 @@ export function LocalDeployWizard({
           </Button>
         )}
       </div>
+      )}
 
       {/* Host Preflight Summary */}
       {preflight && (
@@ -326,6 +345,40 @@ export function LocalDeployWizard({
       )}
 
       <form onSubmit={(e) => void handleStart(e)} className="space-y-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Input
+            label={t("localDeployOwnerUserLabel")}
+            value={ownerUsername}
+            onChange={(e) => setOwnerUsername(e.target.value)}
+            autoComplete="username"
+            required
+          />
+          <PasswordInput
+            label={t("localDeployOwnerPassLabel")}
+            value={ownerPassword}
+            onChange={(e) => setOwnerPassword(e.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </div>
+
+        {embedded && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 text-caption font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+          >
+            {t("localDeployAdvanced")}
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform ${advancedOpen ? "rotate-180" : ""}`}
+              strokeWidth={1.75}
+            />
+          </button>
+        )}
+
+        {advancedOpen && (
+        <div className="space-y-3.5">
         <div className="space-y-1.5">
           <div className="text-caption font-medium text-[var(--text-secondary)]">
             {t("localDeployEngineLabel")}
@@ -395,28 +448,15 @@ export function LocalDeployWizard({
           </div>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <Input
-            label={t("localDeployOwnerUserLabel")}
-            value={ownerUsername}
-            onChange={(e) => setOwnerUsername(e.target.value)}
-            autoComplete="username"
-            required
-          />
-          <PasswordInput
-            label={t("localDeployOwnerPassLabel")}
-            value={ownerPassword}
-            onChange={(e) => setOwnerPassword(e.target.value)}
-            autoComplete="new-password"
-            required
-          />
         </div>
+        )}
 
         <div className="flex items-center gap-2 pt-1">
           <Button
             type="submit"
             variant="primary"
-            size="md"
+            size={embedded ? "lg" : "md"}
+            className={embedded ? "flex-1" : undefined}
             loading={running}
             disabled={running || !ownerUsername.trim() || ownerPassword.length < 8}
             leftIcon={<Play strokeWidth={1.75} />}
@@ -450,6 +490,6 @@ export function LocalDeployWizard({
           </pre>
         </div>
       )}
-    </Card>
+    </Frame>
   );
 }

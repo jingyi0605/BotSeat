@@ -3,7 +3,7 @@ import type { AppMessageKey } from "./zh-CN";
 export const EN_US: Record<AppMessageKey, string> = {
   // Brand & common
   appName: "BotSeat",
-  tagline: "Lightweight Personal & Enterprise AI Agent Workspace",
+  tagline: "A professional local matrix of intelligent bots",
   loading: "Loading...",
   retry: "Retry",
   cancel: "Cancel",
@@ -16,6 +16,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   signOut: "Sign Out",
   switchServer: "Switch Server",
   demoBadge: "Demo Mode",
+  switchSpace: "Switch space",
   personalSpace: "Personal Space",
   enterpriseSpace: "Enterprise Space",
   connected: "Connected",
@@ -43,23 +44,28 @@ export const EN_US: Record<AppMessageKey, string> = {
   entryDemoMode: "Enter Demo Preview Mode",
   entryDemoModeDesc:
     "Explore the Liquid Glass workspace and enterprise fail-closed guards offline without a backend.",
-  demoEnterpriseBtn: "Try Enterprise Demo",
-  demoPersonalBtn: "Try Personal Demo",
 
   serverUrlLabel: "Server URL",
   serverUrlPlaceholder: "http://127.0.0.1:8787 or https://botseat.example.com",
-  serverUrlHint: "Supports loopback, LAN HTTP, or reverse-proxied HTTPS endpoints.",
-  connectToEnterpriseLabel: "Connect to Enterprise (BotSeat Hub)",
-  connectToEnterpriseHint:
-    "Enforces enterprise-only endpoints, hides all model settings, and pauses safely without falling back to personal servers.",
-  probeServerBtn: "Connect & Continue",
-  probingServer: "Probing server...",
+  connectToEnterpriseLabel: "Connect to Enterprise",
+  probeServerBtn: "Continue",
+  probingServer: "Connecting…",
   serverSpaceMismatchEnterprise:
     "Target server is a Personal instance, but 'Connect to Enterprise' is checked. Verify your Hub URL or uncheck it.",
   serverSpaceMismatchPersonal:
     "Target server is an Enterprise space. Please check 'Connect to Enterprise' to proceed.",
   serverUnreachable: "Unable to reach the server. Verify the URL and ensure the service is running.",
 
+  ownerSetupTitle: "Create admin account",
+  ownerSetupSubtitle: "Set up the first administrator for this server.",
+  ownerSetupRemote: "Open localhost on the server computer to create the first administrator, then retry here.",
+  ownerSetupSubmit: "Create and continue",
+  ownerAlreadyExists: "An administrator already exists. Sign in to continue.",
+  ownerUsernameRange: "Use 3–30 characters for the username",
+  ownerPasswordRange: "Use 8–128 characters for the password",
+  confirmPasswordLabel: "Confirm password",
+  confirmPasswordPlaceholder: "Enter your password again",
+  passwordMismatch: "Passwords do not match",
   usernameLabel: "Username",
   usernamePlaceholder: "Enter username",
   passwordLabel: "Password",
@@ -638,4 +644,23 @@ export const EN_US: Record<AppMessageKey, string> = {
   insecureContextMicTitle: "Microphone unavailable over plain HTTP",
   insecureContextMicDesc: "Browsers restrict microphone capture on non-HTTPS LAN addresses. Switch to HTTPS, Tailscale private HTTPS, or localhost to use live voice.",
   mobileDrawerClose: "Close sidebar",
+
+  // First-run entry & onboarding
+  heroChipLocal: "Local-first",
+  heroChipTeam: "Multi-bot teamwork",
+  heroChipComputer: "Own virtual computer",
+  entryTitle: "Get started",
+  entrySubtitle: "Choose how to connect",
+  entryConnectExisting: "Connect existing service",
+  entryConnectExistingDesc: "Connect to a personal server or enterprise Hub",
+  entryDeployLocal: "Deploy local service",
+  entryDeployLocalDesc: "Set up a service on this computer",
+  entryDesktopOnly: "Desktop app",
+  entryLastServer: "Last used",
+  entryDemoLabel: "Try demo",
+  signInSubtitle: "Sign in with your account on this service",
+  deploySubtitle: "BotSeat prepares everything it needs, then signs you in.",
+  localDeployAdvanced: "Advanced options",
+  toggleAppearance: "Toggle appearance",
+  toggleLanguage: "Switch language",
 };

@@ -1,25 +1,26 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowRight,
   Building2,
+  CirclePlay,
   HardDrive,
-  Moon,
+  Monitor,
   Server,
   ShieldAlert,
-  Sparkles,
-  Sun,
+  ShieldCheck,
+  Users,
 } from "lucide-react";
 import {
   Badge,
   Banner,
   Button,
-  Card,
+  IconButton,
   Input,
   PasswordInput,
-  SegmentedControl,
   Switch,
 } from "../components/ui";
+import { BotMatrix, EntryChrome, EntryControls } from "../components/brand";
 import { translate, type AppMessageKey } from "../i18n";
 import { LocalDeployWizard } from "../features/settings/LocalDeployWizard";
 import type { AppearanceMode, Locale } from "../lib/theme";
@@ -33,13 +34,18 @@ export interface SignInFlowProps {
   onChangeAppearance: (appearance: AppearanceMode) => void;
 }
 
-export function SignInFlow({
-  locale,
-  appearance,
-  desktopHost,
-  onChangeLocale,
-  onChangeAppearance,
-}: SignInFlowProps) {
+type EntryView = "choose" | "connect" | "deploy";
+
+function displayHost(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+export function SignInFlow(props: SignInFlowProps) {
+  const { locale, desktopHost } = props;
   const {
     phase,
     probedConfig,
@@ -65,9 +71,19 @@ export function SignInFlow({
   const [wantEnterprise, setWantEnterprise] = useState(initialEnterprise);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [localDeployOpen, setLocalDeployOpen] = useState(false);
+  const [confirmation, setConfirmation] = useState("");
+  const [confirmationTouched, setConfirmationTouched] = useState(false);
+  const confirmationRef = useRef<HTMLInputElement>(null);
+  const [view, setView] = useState<EntryView>("choose");
+  const [direction, setDirection] = useState<"forward" | "back">("forward");
 
   const t = (key: AppMessageKey) => translate(locale, key);
+  const canDeployLocally = desktopHost && !isHostedWeb;
+
+  const go = (next: EntryView, dir: "forward" | "back" = "forward") => {
+    setDirection(dir);
+    setView(next);
+  };
 
   const resolvedError = (() => {
     if (!errorCode) return null;
@@ -76,6 +92,10 @@ export function SignInFlow({
     if (errorCode === "invalid_credentials" || errorCode === "unauthorized") {
       return t("invalidCredentials");
     }
+    if (errorCode === "owner_already_exists") return t("ownerAlreadyExists");
+    if (errorCode === "local_setup_required") return t("ownerSetupRemote");
+    if (errorCode === "invalid_username") return t("ownerUsernameRange");
+    if (errorCode === "invalid_password") return t("ownerPasswordRange");
     if (errorCode === "network_unreachable") return t("serverUnreachable");
     return errorMessage ?? errorCode;
   })();
@@ -85,301 +105,329 @@ export function SignInFlow({
     void probeServer(serverUrl, wantEnterprise);
   };
 
+  const setup = phase === "setup";
+  const passwordMismatch = setup && password !== confirmation;
+
   const handleLoginSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (passwordMismatch) {
+      setConfirmationTouched(true);
+      confirmationRef.current?.focus();
+      return;
+    }
     void signIn(username, password);
   };
 
   const isEnterpriseProbed = probedConfig?.space.spaceKind === "enterprise";
+  const showCredentials = setup || phase === "credentials";
+  const activeKey = showCredentials ? phase : view;
+
+  const errorBanner = resolvedError ? (
+    <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
+      {resolvedError}
+    </Banner>
+  ) : null;
+
+  const viewHeader = (title: string, subtitle: string | null, onBack?: () => void) => (
+    <div className="mb-7">
+      <div className="bs-entry-heading" data-tauri-drag-region={desktopHost ? "" : undefined}>
+        {onBack ? (
+          <IconButton
+            label={t("back")}
+            variant="glass"
+            size="sm"
+            pill
+            className="bs-entry-back"
+            onClick={onBack}
+          >
+            <ArrowLeft strokeWidth={1.9} />
+          </IconButton>
+        ) : (
+          <h1 className="bs-entry-title">{title}</h1>
+        )}
+        <EntryControls
+          className="max-[920px]:hidden"
+          locale={locale}
+          appearance={props.appearance}
+          onChangeLocale={props.onChangeLocale}
+          onChangeAppearance={props.onChangeAppearance}
+        />
+      </div>
+      {onBack && <h1 className="bs-entry-title mt-5">{title}</h1>}
+      {subtitle && <p className="bs-entry-subtitle break-words">{subtitle}</p>}
+    </div>
+  );
+
+  let content: ReactNode;
+  const backToConnect = isHostedWeb ? undefined : () => {
+    setPassword("");
+    setConfirmation("");
+    setConfirmationTouched(false);
+    resetToWelcome();
+    go("connect", "back");
+  };
+
+  const remoteSetup = setup && probedConfig?.ownerSetup === "remote";
+  if (remoteSetup || (isHostedWeb && !probedConfig)) {
+    content = (
+      <>
+        {viewHeader(
+          remoteSetup ? t("ownerSetupTitle") : t("entryConnectExisting"),
+          remoteSetup ? t("ownerSetupRemote") : null,
+          backToConnect,
+        )}
+        {errorBanner}
+        <Button
+          className="w-full"
+          size="lg"
+          loading={busy}
+          onClick={() => void probeServer(probedServerUrl || window.location.origin, false)}
+        >
+          {t("retry")}
+        </Button>
+      </>
+    );
+  } else if (showCredentials) {
+    content = (
+      <>
+        {viewHeader(
+          setup ? t("ownerSetupTitle") : isHostedWeb ? t("hostedWebLoginTitle") : t("signInBtn"),
+          setup ? t("ownerSetupSubtitle") : t("signInSubtitle"),
+          backToConnect,
+        )}
+        <div className="flex flex-wrap items-center gap-2 -mt-2 mb-5">
+          <Badge tone={isEnterpriseProbed ? "enterprise" : "neutral"} dot>
+            {isEnterpriseProbed
+              ? `${t("enterpriseSpace")}${probedConfig?.space.enterpriseName ? ` · ${probedConfig.space.enterpriseName}` : ""}`
+              : t("personalSpace")}
+          </Badge>
+          {!isHostedWeb && probedServerUrl && (
+            <span className="text-caption text-[var(--text-tertiary)] truncate">
+              {displayHost(probedServerUrl)}
+            </span>
+          )}
+        </div>
+        <form onSubmit={handleLoginSubmit} className="space-y-4">
+          {errorBanner}
+          <Input
+            label={t("usernameLabel")}
+            placeholder={setup ? t("ownerUsernameRange") : t("usernamePlaceholder")}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            autoComplete="username"
+            autoFocus
+            required
+          />
+          <PasswordInput
+            label={t("passwordLabel")}
+            placeholder={setup ? t("ownerPasswordRange") : t("passwordPlaceholder")}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            autoComplete={setup ? "new-password" : "current-password"}
+            required
+          />
+          {setup && (
+            <PasswordInput
+              ref={confirmationRef}
+              label={t("confirmPasswordLabel")}
+              placeholder={t("confirmPasswordPlaceholder")}
+              value={confirmation}
+              onChange={(e) => setConfirmation(e.target.value)}
+              onBlur={() => setConfirmationTouched(true)}
+              error={confirmationTouched && passwordMismatch ? t("passwordMismatch") : undefined}
+              autoComplete="new-password"
+              required
+            />
+          )}
+          <Button
+            type="submit"
+            variant="primary"
+            size="lg"
+            loading={busy}
+            className="w-full !mt-6"
+            rightIcon={<ArrowRight strokeWidth={1.75} />}
+          >
+            {setup ? t("ownerSetupSubmit") : busy ? t("signingIn") : t("signInBtn")}
+          </Button>
+        </form>
+      </>
+    );
+  } else if (view === "connect") {
+    content = (
+      <>
+        {viewHeader(t("entryConnectExisting"), null, () => go("choose", "back"))}
+        <form onSubmit={handleProbeSubmit} className="space-y-4">
+          {errorBanner}
+          <Input
+            label={t("serverUrlLabel")}
+            placeholder={t("serverUrlPlaceholder")}
+            value={serverUrl}
+            onChange={(e) => setServerUrl(e.target.value)}
+            clearable
+            onClear={() => setServerUrl("")}
+            autoFocus
+            required
+          />
+          <label className="bs-entry-option-row">
+            <span className="flex items-center gap-2.5 text-body-sm font-medium text-[var(--text-primary)]">
+              <Building2
+                className="w-4 h-4 shrink-0 text-[var(--status-enterprise-fg)]"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              {t("connectToEnterpriseLabel")}
+            </span>
+            <Switch
+              checked={wantEnterprise}
+              onCheckedChange={setWantEnterprise}
+              ariaLabel={t("connectToEnterpriseLabel")}
+            />
+          </label>
+          <Button
+            type="submit"
+            variant="primary"
+            size="lg"
+            loading={busy}
+            className="w-full !mt-6"
+            rightIcon={<ArrowRight strokeWidth={1.75} />}
+          >
+            {busy ? t("probingServer") : t("probeServerBtn")}
+          </Button>
+        </form>
+      </>
+    );
+  } else if (view === "deploy") {
+    content = (
+      <>
+        {viewHeader(t("entryDeployLocal"), t("deploySubtitle"), () => go("choose", "back"))}
+        <div className="space-y-4">
+          {errorBanner}
+          <LocalDeployWizard
+            locale={locale}
+            embedded
+            onDeployedConnect={(localUrl, creds) => {
+              setServerUrl(localUrl);
+              setWantEnterprise(false);
+              void probeServer(localUrl, false).then(() => {
+                if (creds) {
+                  setUsername(creds.username);
+                  void signIn(creds.username, creds.password);
+                }
+              });
+            }}
+          />
+        </div>
+      </>
+    );
+  } else {
+    content = (
+      <>
+        {viewHeader(t("entryTitle"), t("entrySubtitle"))}
+        <div className="space-y-3">
+          {errorBanner}
+          <button type="button" className="bs-entry-choice" onClick={() => go("connect")}>
+            <span className="bs-entry-choice-icon" data-tone="indigo">
+              <Server strokeWidth={1.6} />
+            </span>
+            <span className="flex-1 min-w-0">
+              <span className="block text-h2 text-[var(--text-primary)]">
+                {t("entryConnectExisting")}
+              </span>
+              <span className="block mt-0.5 text-caption text-[var(--text-secondary)] break-words">
+                {probedServerUrl
+                  ? `${t("entryLastServer")} · ${displayHost(probedServerUrl)}`
+                  : t("entryConnectExistingDesc")}
+              </span>
+            </span>
+            <span className="bs-entry-choice-go" aria-hidden="true">
+              <ArrowRight strokeWidth={2} />
+            </span>
+          </button>
+          <button
+            type="button"
+            className="bs-entry-choice"
+            disabled={!canDeployLocally}
+            onClick={() => go("deploy")}
+          >
+            <span className="bs-entry-choice-icon" data-tone="teal">
+              <HardDrive strokeWidth={1.6} />
+            </span>
+            <span className="flex-1 min-w-0">
+              <span className="flex items-center gap-2 text-h2 text-[var(--text-primary)]">
+                {t("entryDeployLocal")}
+                {!canDeployLocally && (
+                  <Badge tone="neutral" size="sm">
+                    {t("entryDesktopOnly")}
+                  </Badge>
+                )}
+              </span>
+              <span className="block mt-0.5 text-caption text-[var(--text-secondary)]">
+                {t("entryDeployLocalDesc")}
+              </span>
+            </span>
+            <span className="bs-entry-choice-go" aria-hidden="true">
+              <ArrowRight strokeWidth={2} />
+            </span>
+          </button>
+        </div>
+      </>
+    );
+  }
+
+  const demoFooter =
+    demoModeAvailable && !showCredentials && view === "choose" ? (
+      <div className="bs-entry-sheet-foot">
+        <button
+          type="button"
+          className="bs-entry-pill max-md:min-h-11"
+          disabled={busy}
+          onClick={() => void enterDemoMode("personal")}
+        >
+          <CirclePlay size={16} strokeWidth={1.75} aria-hidden="true" />
+          {t("entryDemoLabel")}
+        </button>
+      </div>
+    ) : null;
 
   return (
-    <div
-      className="bs-app-viewport w-full flex flex-col overflow-y-auto"
-      style={{
-        background: desktopHost ? "transparent" : "var(--wallpaper)",
-        backgroundAttachment: "fixed",
-      }}
-    >
-      {/* Top chrome bar with macOS drag region & quick theme/locale controls */}
-      <header
-        data-tauri-drag-region={desktopHost ? "" : undefined}
-        className={`flex items-center justify-between gap-3 px-5 ${desktopHost ? "pt-10 pb-3" : "py-4"}`}
-      >
-        <div className="flex items-center gap-2.5">
-          <span
-            aria-hidden="true"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] text-[14px] font-semibold text-[var(--accent-fg)]"
-            style={{
-              backgroundColor: "var(--accent)",
-              backgroundImage: "var(--accent-sheen)",
-              boxShadow: "var(--shadow-accent)",
-            }}
-          >
-            B
-          </span>
-          <div>
-            <div className="text-h3 text-[var(--text-primary)]">{t("appName")}</div>
-            <div className="text-micro text-[var(--text-tertiary)]">{t("tagline")}</div>
+    <EntryChrome {...props} className="bs-entry">
+      <main className="bs-entry-main">
+        <section className="bs-entry-hero">
+          <div className="bs-entry-hero-visual">
+            <BotMatrix />
           </div>
-        </div>
+          <h2 className="bs-entry-wordmark">{t("appName")}</h2>
+          <p className="bs-entry-slogan">{t("tagline")}</p>
+          <div className="bs-entry-chips">
+            <span className="bs-entry-chip">
+              <ShieldCheck strokeWidth={1.75} />
+              {t("heroChipLocal")}
+            </span>
+            <span className="bs-entry-chip">
+              <Users strokeWidth={1.75} />
+              {t("heroChipTeam")}
+            </span>
+            <span className="bs-entry-chip">
+              <Monitor strokeWidth={1.75} />
+              {t("heroChipComputer")}
+            </span>
+          </div>
+        </section>
 
-        <div className="flex items-center gap-2">
-          <SegmentedControl<"light" | "dark">
-            ariaLabel="Appearance"
-            size="xs"
-            value={appearance === "dark" ? "dark" : "light"}
-            onChange={(val) => onChangeAppearance(val)}
-            options={[
-              { value: "light", label: t("appearanceLight"), icon: <Sun strokeWidth={1.75} /> },
-              { value: "dark", label: t("appearanceDark"), icon: <Moon strokeWidth={1.75} /> },
-            ]}
-          />
-          <SegmentedControl<Locale>
-            ariaLabel={t("languageLabel")}
-            size="xs"
-            value={locale}
-            onChange={onChangeLocale}
-            options={[
-              { value: "zh-CN", label: "ZH" },
-              { value: "en-US", label: "EN" },
-            ]}
-          />
-        </div>
-      </header>
-
-      <main className="flex-1 flex items-center justify-center px-4 pb-10 pt-2">
-        <div className="w-full max-w-[540px] space-y-4">
-          {resolvedError && (
-            <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
-              {resolvedError}
-            </Banner>
-          )}
-
-          {phase === "credentials" ? (
-            <Card className="bs-glass-overlay p-6 space-y-5">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <Badge tone={isEnterpriseProbed ? "enterprise" : "neutral"} dot>
-                    {isEnterpriseProbed
-                      ? `${t("enterpriseSpace")}${probedConfig?.space.enterpriseName ? ` · ${probedConfig.space.enterpriseName}` : ""}`
-                      : t("personalSpace")}
-                  </Badge>
-                  {!isHostedWeb && (
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      leftIcon={<ArrowLeft strokeWidth={1.75} />}
-                      onClick={resetToWelcome}
-                    >
-                      {t("switchServer")}
-                    </Button>
-                  )}
-                </div>
-
-                <h1 className="text-h1 text-[var(--text-primary)]">
-                  {isHostedWeb ? t("hostedWebLoginTitle") : t("signInBtn")}
-                </h1>
-                <p className="text-caption text-[var(--text-secondary)] break-all">
-                  {isHostedWeb ? t("hostedWebLoginSubtitle") : probedServerUrl}
-                </p>
+        <section className="bs-entry-panel-wrap">
+          <div
+            className="bs-entry-panel bs-liquid-glass"
+            data-wide={activeKey === "deploy" ? "true" : undefined}
+          >
+            <div className="bs-entry-sheet-body">
+              <div key={activeKey} className="bs-entry-view" data-direction={direction}>
+                {content}
               </div>
-
-              <form onSubmit={handleLoginSubmit} className="space-y-4">
-                <Input
-                  label={t("usernameLabel")}
-                  placeholder={t("usernamePlaceholder")}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  autoComplete="username"
-                  autoFocus
-                  required
-                />
-                <PasswordInput
-                  label={t("passwordLabel")}
-                  placeholder={t("passwordPlaceholder")}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  required
-                />
-
-                {isEnterpriseProbed && (
-                  <p className="text-caption text-[var(--text-tertiary)]">
-                    {t("enterpriseModelHiddenNotice")}
-                  </p>
-                )}
-
-                <Button
-                  type="submit"
-                  variant="primary"
-                  size="lg"
-                  loading={busy}
-                  className="w-full"
-                  rightIcon={<ArrowRight strokeWidth={1.75} />}
-                >
-                  {busy ? t("signingIn") : t("signInBtn")}
-                </Button>
-              </form>
-            </Card>
-          ) : (
-            <div className="space-y-3.5">
-              <div className="text-center space-y-1.5 mb-2">
-                <h1 className="text-display text-[var(--text-primary)]">{t("welcomeTitle")}</h1>
-                <p className="text-body-sm text-[var(--text-secondary)]">{t("welcomeSubtitle")}</p>
-              </div>
-
-              {/* Entry 1: Connect to existing Personal Server or Enterprise Hub */}
-              <Card className="bs-glass-overlay p-5 space-y-4">
-                <div className="flex items-start gap-3">
-                  <span className="bs-card-icon" data-tone="accent">
-                    <Server strokeWidth={1.75} />
-                  </span>
-                  <div className="min-w-0">
-                    <h2 className="text-h2 text-[var(--text-primary)]">{t("entryConnectServer")}</h2>
-                    <p className="mt-0.5 text-caption text-[var(--text-secondary)]">
-                      {t("entryConnectServerDesc")}
-                    </p>
-                  </div>
-                </div>
-
-                <form onSubmit={handleProbeSubmit} className="space-y-3.5">
-                  <Input
-                    label={t("serverUrlLabel")}
-                    hint={t("serverUrlHint")}
-                    placeholder={t("serverUrlPlaceholder")}
-                    value={serverUrl}
-                    onChange={(e) => setServerUrl(e.target.value)}
-                    clearable
-                    onClear={() => setServerUrl("")}
-                    required
-                  />
-
-                  <div className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <Building2
-                        className="w-4 h-4 mt-0.5 shrink-0 text-[var(--status-enterprise-fg)]"
-                        strokeWidth={1.75}
-                      />
-                      <div className="min-w-0">
-                        <div className="text-body-sm font-medium text-[var(--text-primary)]">
-                          {t("connectToEnterpriseLabel")}
-                        </div>
-                        <div className="text-micro text-[var(--text-tertiary)] mt-0.5">
-                          {t("connectToEnterpriseHint")}
-                        </div>
-                      </div>
-                    </div>
-                    <Switch
-                      checked={wantEnterprise}
-                      onCheckedChange={setWantEnterprise}
-                      ariaLabel={t("connectToEnterpriseLabel")}
-                    />
-                  </div>
-
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="md"
-                    loading={busy}
-                    className="w-full"
-                    rightIcon={<ArrowRight strokeWidth={1.75} />}
-                  >
-                    {busy ? t("probingServer") : t("probeServerBtn")}
-                  </Button>
-                </form>
-              </Card>
-
-              {/* Entry 2 & opt-in Entry 3: One-Click Local Deploy (Phase 5) + Explicit Demo Preview */}
-              {localDeployOpen ? (
-                <LocalDeployWizard
-                  locale={locale}
-                  onClose={() => setLocalDeployOpen(false)}
-                  onDeployedConnect={(localUrl, creds) => {
-                    setLocalDeployOpen(false);
-                    setServerUrl(localUrl);
-                    setWantEnterprise(false);
-                    void probeServer(localUrl, false).then(() => {
-                      if (creds) {
-                        setUsername(creds.username);
-                        void signIn(creds.username, creds.password);
-                      }
-                    });
-                  }}
-                />
-              ) : (
-                <div className={`grid grid-cols-1 ${demoModeAvailable ? "sm:grid-cols-2" : ""} gap-3`}>
-                  <Card className="p-4 flex flex-col justify-between gap-3">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="bs-card-icon">
-                          <HardDrive strokeWidth={1.75} />
-                        </span>
-                        <Badge tone="neutral" size="sm">
-                          {t("entryLocalDeployTag")}
-                        </Badge>
-                      </div>
-                      <div className="text-h3 text-[var(--text-primary)] pt-1">
-                        {t("entryLocalDeploy")}
-                      </div>
-                      <p className="text-caption text-[var(--text-secondary)]">
-                        {t("entryLocalDeployDesc")}
-                      </p>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={!desktopHost || isHostedWeb}
-                      className="w-full"
-                      onClick={() => setLocalDeployOpen(true)}
-                    >
-                      {t("entryLocalDeploy")}
-                    </Button>
-                  </Card>
-
-                  {demoModeAvailable && (
-                  <Card className="p-4 flex flex-col justify-between gap-3">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="bs-card-icon" data-tone="info">
-                          <Sparkles strokeWidth={1.75} />
-                        </span>
-                        <Badge tone="info" size="sm">
-                          {t("demoBadge")}
-                        </Badge>
-                      </div>
-                      <div className="text-h3 text-[var(--text-primary)] pt-1">
-                        {t("entryDemoMode")}
-                      </div>
-                      <p className="text-caption text-[var(--text-secondary)]">
-                        {t("entryDemoModeDesc")}
-                      </p>
-                    </div>
-                    <div className="flex flex-col gap-1.5">
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        loading={busy}
-                        onClick={() => void enterDemoMode("enterprise")}
-                      >
-                        {t("demoEnterpriseBtn")}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        disabled={busy}
-                        onClick={() => void enterDemoMode("personal")}
-                      >
-                        {t("demoPersonalBtn")}
-                      </Button>
-                    </div>
-                  </Card>
-                )}
-              </div>
-              )}
             </div>
-          )}
-        </div>
+            {demoFooter}
+          </div>
+        </section>
       </main>
-    </div>
+    </EntryChrome>
   );
 }

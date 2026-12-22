@@ -4,6 +4,7 @@ import "./styles/tokens.css";
 import "./styles/glass.css";
 import "./styles/components.css";
 import "./styles/mobile.css";
+import "./styles/entry.css";
 import { App } from "./app/App";
 import { installWindowActivityObserver } from "./lib/theme";
 import { installCryptoRandomUuidPolyfill } from "./lib/uuid-polyfill";

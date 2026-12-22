@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   AudioLines,
   Blocks,
+  Building2,
   CalendarClock,
+  Check,
   FolderOpen,
   Inbox,
   LogOut,
@@ -17,6 +19,7 @@ import {
   Settings,
   SlidersHorizontal,
   Target,
+  UserRound,
   Wifi,
   WifiOff,
   X,
@@ -422,8 +425,10 @@ export function WorkspaceShell({
   onChangeAccent,
   onToggleGlassDisabled,
 }: WorkspaceShellProps) {
-  const { api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb } =
-    useAuth();
+  const {
+    api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb,
+    enterDemoMode, busy,
+  } = useAuth();
   const {
     snapshot,
     activity,
@@ -1050,6 +1055,32 @@ export function WorkspaceShell({
                       ? t("enterpriseRestoreConnect")
                       : t("enterpriseSimulateDisconnect")}
                   </DropdownMenuItem>
+                )}
+                {session?.mode === "demo" && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>{t("switchSpace")}</DropdownMenuLabel>
+                    {(["personal", "enterprise"] as const).map((space) => {
+                      const current = session.spaceKind === space;
+                      const Icon = space === "personal" ? UserRound : Building2;
+                      return (
+                        <DropdownMenuItem
+                          key={space}
+                          icon={<Icon strokeWidth={1.75} />}
+                          aria-current={current || undefined}
+                          disabled={busy}
+                          onSelect={() => {
+                            if (!current) void enterDemoMode(space);
+                          }}
+                        >
+                          <span className="flex items-center justify-between gap-2">
+                            {t(space === "personal" ? "personalSpace" : "enterpriseSpace")}
+                            {current && <Check size={15} strokeWidth={2} aria-hidden="true" />}
+                          </span>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </>
                 )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem

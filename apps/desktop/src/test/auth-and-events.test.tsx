@@ -1,10 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { AuthGate } from "../app/AuthGate";
 import { TooltipProvider } from "../components/ui";
 import { APP_MESSAGES } from "../i18n";
-import type { WorkspaceApi } from "../lib/api-client";
+import { HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
 import { EventStreamClient, parseSseChunk } from "../lib/event-stream";
 import { DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
 import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
@@ -305,9 +305,13 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       </TooltipProvider>,
     );
 
-    await screen.findByText("连接到你的 BotSeat 工作区");
-    fireEvent.click(screen.getByRole("switch", { name: "连接到企业（BotSeat Hub）" }));
-    fireEvent.click(screen.getByRole("button", { name: "探测并继续" }));
+    await screen.findByText("开始使用");
+    fireEvent.click(screen.getByRole("button", { name: /连接现有服务/ }));
+    const enterprise = screen.getByRole("switch", { name: "连接到企业" });
+    expect(screen.queryByText(/支持本机、局域网|自动识别空间类型/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("连接到企业"));
+    expect(enterprise).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
 
     await screen.findByText(/目标地址是个人服务器/);
     expect(mockApi.getAuthConfig).toHaveBeenCalledTimes(1);
@@ -322,7 +326,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     });
 
     render(<App />);
-    const demo = await screen.findByRole("button", { name: "体验个人空间 Demo" });
+    const demo = await screen.findByRole("button", { name: "体验" });
     expect(screen.queryByRole("button", { name: /组件画廊/ })).not.toBeInTheDocument();
 
     fireEvent.click(demo);
@@ -332,10 +336,11 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(screen.queryByRole("menuitem", { name: /组件画廊/ })).not.toBeInTheDocument();
   });
 
-  it("hides model settings completely in Enterprise Demo and displays them in Personal Demo", async () => {
+  it("switches demo spaces from one entry without changing the saved live profile", async () => {
+    const writeLastProfile = vi.fn();
     render(
       <TooltipProvider>
-        <AuthProvider bridge={createFakeBridge()}>
+        <AuthProvider bridge={createFakeBridge({ writeLastProfile })}>
           <WorkspaceProvider>
             <AuthGate
               locale="zh-CN"
@@ -354,19 +359,83 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       </TooltipProvider>,
     );
 
-    // 1. Enter Enterprise Demo -> open Settings -> model config MUST NOT exist
-    await screen.findByText("体验企业空间 Demo");
-    fireEvent.click(screen.getByRole("button", { name: "体验企业空间 Demo" }));
+    const demo = await screen.findByRole("button", { name: "体验" });
+    expect(screen.getAllByRole("button", { name: /体验/ })).toHaveLength(1);
+    expect(screen.getAllByText("BotSeat")).toHaveLength(1);
+    fireEvent.click(demo);
 
-    await screen.findByText("星河科技");
-    fireEvent.click(screen.getByText("星河科技"));
+    const switchSpace = async (from: string, to: string) => {
+      fireEvent.keyDown(screen.getByRole("button", { name: "设置" }), { key: "Enter" });
+      await screen.findByText("切换空间");
+      expect(screen.getByRole("menuitem", { name: from, current: true })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("menuitem", { name: to, current: false }));
+    };
 
+    fireEvent.click(await screen.findByText("jackson"));
+    expect(screen.queryByRole("radiogroup", { name: "Demo 模式" })).not.toBeInTheDocument();
+    await screen.findByTestId("personal-model-settings");
+
+    await switchSpace("个人空间", "企业空间");
+    fireEvent.click(await screen.findByText("星河科技"));
     await screen.findByTestId("enterprise-readonly-usage");
     expect(screen.queryByTestId("personal-model-settings")).not.toBeInTheDocument();
     expect(screen.getByText("未知")).toBeInTheDocument();
+
+    await switchSpace("企业空间", "个人空间");
+    fireEvent.click(await screen.findByText("jackson"));
+    await screen.findByTestId("personal-model-settings");
+    expect(screen.queryByTestId("enterprise-readonly-usage")).not.toBeInTheDocument();
+    expect(writeLastProfile).not.toHaveBeenCalled();
   });
 
-  it("clears both user and session Keyring token scopes on sign-out and 401 (P1-6 regression)", async () => {
+  it("rechecks a hosted server before setup and handles a concurrent owner creation", async () => {
+    const config = { mode: "required", serverKind: "personal", space: { spaceKind: "personal" } };
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ ...config, ownerSetup: "remote" }))
+      .mockResolvedValueOnce(Response.json({ ...config, ownerSetup: "local" }))
+      .mockResolvedValueOnce(Response.json({ error: { code: "owner_already_exists" } }, { status: 409 }));
+    const api = new HttpWorkspaceApi({ baseUrl: window.location.origin, getToken: () => null, fetchImpl });
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={createFakeBridge({ isHostedWeb: true, isDesktop: false })} createHttpApi={() => api}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN" appearance="light" accent="black" glassDisabled={false}
+              glassBackend="css-fallback" desktopHost={false}
+              onChangeLocale={() => {}} onChangeAppearance={() => {}}
+              onChangeAccent={() => {}} onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+    const retry = await screen.findByRole("button", { name: "重试" });
+    expect(screen.queryByLabelText("密码")).not.toBeInTheDocument();
+    fireEvent.click(retry);
+    await screen.findByText(/请在运行服务的电脑上/);
+    expect(screen.queryByLabelText("密码")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    fireEvent.change(await screen.findByLabelText("用户名"), { target: { value: "alice" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "pass1234" } });
+    const confirmation = screen.getByLabelText("确认密码");
+    expect(confirmation).toBeRequired();
+    fireEvent.change(confirmation, { target: { value: "pass1234 " } });
+    fireEvent.click(screen.getByRole("button", { name: "创建并继续" }));
+    expect(screen.getByText("两次输入的密码不一致")).toBeInTheDocument();
+    expect(confirmation).toHaveFocus();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    fireEvent.change(confirmation, { target: { value: "pass1234" } });
+    expect(screen.queryByText("两次输入的密码不一致")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "创建并继续" }));
+    await screen.findByText("管理员账号已创建，请登录。");
+    expect(fetchImpl).toHaveBeenLastCalledWith(
+      window.location.origin + "/api/auth/setup", expect.objectContaining({ method: "POST" }),
+    );
+    expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
+  });
+
+  it.each(["login", "setup"] as const)("authenticates through %s and clears keyring scopes on 401", async (action) => {
     const keyring = new Map<string, string>();
     const bridge = createFakeBridge({
       async readAuthToken(scope) {
@@ -385,6 +454,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       getAuthConfig: vi.fn(async () => ({
         mode: "required" as const,
         serverKind: "personal" as const,
+        ownerSetup: action === "setup" ? "local" as const : undefined,
         space: { spaceKind: "personal" as const },
       })),
       login: vi.fn(async (username: string) => ({
@@ -494,18 +564,29 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       </TooltipProvider>,
     );
 
-    await screen.findByText("连接到你的 BotSeat 工作区");
-    fireEvent.click(screen.getByRole("button", { name: "探测并继续" }));
+    await screen.findByText("开始使用");
+    fireEvent.click(screen.getByRole("button", { name: /连接现有服务/ }));
+    fireEvent.click(screen.getByRole("button", { name: "继续" }));
     await screen.findByLabelText("用户名");
 
+    if (action === "setup") {
+      expect(screen.getByRole("heading", { name: "创建管理员账号" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "登录" })).not.toBeInTheDocument();
+    }
     fireEvent.change(screen.getByLabelText("用户名"), { target: { value: "alice" } });
-    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "pass123" } });
-    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "pass1234" } });
+    if (action === "setup") {
+      fireEvent.change(screen.getByLabelText("确认密码"), { target: { value: "pass1234" } });
+    } else {
+      expect(screen.queryByLabelText("确认密码")).not.toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("button", { name: action === "setup" ? "创建并继续" : "登录" }));
+    expect(mockApi.login).toHaveBeenCalledWith("alice", "pass1234", action);
 
     await waitFor(() => expect(keyring.size).toBe(1));
 
     // Simulate server 401 (password rotated / token revoked)
-    holder.trigger401?.();
+    act(() => holder.trigger401?.());
 
     await waitFor(() => expect(keyring.size).toBe(0));
   });

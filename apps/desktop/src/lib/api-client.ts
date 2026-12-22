@@ -47,7 +47,7 @@ export interface ApiClientOptions {
 export interface WorkspaceApi {
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
-  login(username: string, password: string): Promise<LoginResponse>;
+  login(username: string, password: string, action?: "login" | "setup"): Promise<LoginResponse>;
   signOut(): Promise<void>;
   getClientBootstrap(): Promise<ClientBootstrapSnapshot>;
   getActivityPanel(): Promise<ActivityPanelOverview>;
@@ -251,9 +251,9 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<AuthConfigResponse>("/api/auth/config", { method: "GET" }, false);
   }
 
-  async login(username: string, password: string): Promise<LoginResponse> {
+  async login(username: string, password: string, action: "login" | "setup" = "login"): Promise<LoginResponse> {
     return this.request<LoginResponse>(
-      "/api/auth/login",
+      action === "setup" ? "/api/auth/setup" : "/api/auth/login",
       { method: "POST", body: JSON.stringify({ username, password }) },
       false,
     );
