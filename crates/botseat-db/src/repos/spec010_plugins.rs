@@ -1,0 +1,2331 @@
+//! Spec 010 PostgreSQL 17 repositories strictly aligned with Spec 002 83-table SSOT:
+//! Domain 7 tables `59..71` (`plugin_sources`, `plugin_installations`, `plugin_drafts`,
+//! `plugin_connections`, `plugin_invocations`, `plugin_work_items`, `plugin_activities`,
+//! `external_messaging_bindings`, `external_channel_mappings`, `external_message_receipts`,
+//! `external_outbound_deliveries`, `approval_requests`, `process_secrets`) plus reused
+//! `outbox_deliveries`, `events`, and `saved_skills`.
+
+use botseat_core::enums::{
+    ApprovalKind, ApprovalStatus, ChannelKind, ExternalOutboundStatus, MessageSenderKind,
+    MessageStatus, OutboxStatus, PluginConnectionStatus, PluginInstallationStatus,
+    PluginInvocationStatus,
+};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{
+    ApprovalRequest, ExternalChannelMapping, ExternalMessageReceipt, ExternalMessagingBinding,
+    ExternalOutboundDelivery, NewEvent, PluginActivity, PluginConnection, PluginDraft,
+    PluginInstallation, PluginInvocation, PluginSource, PluginWorkItem, ProcessSecret,
+};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::crypto::{decrypt_secret, encrypt_secret};
+use crate::error::DbError;
+use crate::events::EventLogRepo;
+
+/// Result of recording an inbound external message receipt in `68 external_message_receipts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboundReceiptOutcome {
+    /// Newly recorded receipt with channel message and mapping.
+    Accepted {
+        receipt_id: Uuid,
+        mapping_id: Uuid,
+        channel_id: Uuid,
+        channel_message_id: Uuid,
+    },
+    /// Same `(connection_id, provider_message_id)` and same `content_hash`.
+    Duplicate {
+        receipt_id: Uuid,
+        channel_message_id: Option<Uuid>,
+    },
+    /// Same `(connection_id, provider_message_id)` but different `content_hash`.
+    Conflict { existing_hash: String },
+}
+
+/// Complete Spec 010 repository facade over Domain 7 tables `59..71`.
+#[derive(Debug, Clone)]
+pub struct Spec010PluginRepo {
+    pool: PgPool,
+}
+
+impl Spec010PluginRepo {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    // -------------------------------------------------------------------------
+    // 59. plugin_sources
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_source(&self, src: &PluginSource) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_sources (
+                id, name, kind, url, enabled, last_synced_at, catalog_cache, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                kind = EXCLUDED.kind,
+                url = EXCLUDED.url,
+                enabled = EXCLUDED.enabled,
+                last_synced_at = EXCLUDED.last_synced_at,
+                catalog_cache = EXCLUDED.catalog_cache,
+                updated_at = now()
+            "#,
+        )
+        .bind(src.id)
+        .bind(&src.name)
+        .bind(&src.kind)
+        .bind(&src.url)
+        .bind(src.enabled)
+        .bind(src.last_synced_at)
+        .bind(&src.catalog_cache)
+        .bind(src.created_at)
+        .bind(src.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_sources(&self) -> Result<Vec<PluginSource>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, kind, url, enabled, last_synced_at, catalog_cache, created_at, updated_at
+            FROM plugin_sources
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_source).collect()
+    }
+
+    pub async fn get_source(&self, id: Uuid) -> Result<Option<PluginSource>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, kind, url, enabled, last_synced_at, catalog_cache, created_at, updated_at
+            FROM plugin_sources
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_source).transpose()
+    }
+
+    pub async fn update_source_catalog(
+        &self,
+        id: Uuid,
+        catalog_cache: &Value,
+    ) -> Result<Option<PluginSource>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE plugin_sources
+            SET catalog_cache = $2,
+                last_synced_at = now(),
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, name, kind, url, enabled, last_synced_at, catalog_cache, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(catalog_cache)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_source).transpose()
+    }
+
+    pub async fn delete_source(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM plugin_sources WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // 60. plugin_installations (installed / error ONLY; never drafts)
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_installation(&self, inst: &PluginInstallation) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_installations (
+                id, plugin_key, version, source_id, status, manifest, install_path, sha256, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (plugin_key) DO UPDATE SET
+                version = EXCLUDED.version,
+                source_id = EXCLUDED.source_id,
+                status = EXCLUDED.status,
+                manifest = EXCLUDED.manifest,
+                install_path = EXCLUDED.install_path,
+                sha256 = EXCLUDED.sha256,
+                updated_at = now()
+            "#,
+        )
+        .bind(inst.id)
+        .bind(&inst.plugin_key)
+        .bind(&inst.version)
+        .bind(inst.source_id)
+        .bind(inst.status.as_str())
+        .bind(&inst.manifest)
+        .bind(&inst.install_path)
+        .bind(&inst.sha256)
+        .bind(inst.created_at)
+        .bind(inst.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_installation(
+        &self,
+        plugin_key: &str,
+    ) -> Result<Option<PluginInstallation>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, plugin_key, version, source_id, status, manifest, install_path, sha256, created_at, updated_at
+            FROM plugin_installations
+            WHERE plugin_key = $1
+            "#,
+        )
+        .bind(plugin_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_installation).transpose()
+    }
+
+    pub async fn list_installations(&self) -> Result<Vec<PluginInstallation>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, plugin_key, version, source_id, status, manifest, install_path, sha256, created_at, updated_at
+            FROM plugin_installations
+            ORDER BY plugin_key ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_installation).collect()
+    }
+
+    /// Uninstall a plugin and clean up its connections, process secrets, and synced skills atomically.
+    pub async fn uninstall_plugin(&self, plugin_key: &str) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM plugin_connections WHERE plugin_key = $1")
+            .bind(plugin_key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM process_secrets WHERE owner_key = $1")
+            .bind(format!("plugin:{plugin_key}"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM saved_skills WHERE source_plugin_id = $1")
+            .bind(plugin_key)
+            .execute(&mut *tx)
+            .await?;
+        let res = sqlx::query("DELETE FROM plugin_installations WHERE plugin_key = $1")
+            .bind(plugin_key)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Synchronize a plugin's declared skills into `14 saved_skills` (`source_plugin_id = plugin_key`).
+    pub async fn sync_plugin_skills(
+        &self,
+        plugin_key: &str,
+        skills: &[(String, String, Option<String>, String)],
+    ) -> Result<usize, DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM saved_skills WHERE source_plugin_id = $1")
+            .bind(plugin_key)
+            .execute(&mut *tx)
+            .await?;
+        let mut inserted = 0usize;
+        for (slug, name, desc, body) in skills {
+            let scoped_slug = format!("{plugin_key}--{slug}");
+            sqlx::query(
+                r#"
+                INSERT INTO saved_skills (
+                    id, bot_id, slug, name, description, frontmatter, body, source_plugin_id, created_at, updated_at
+                )
+                VALUES ($1, NULL, $2, $3, $4, '{}'::jsonb, $5, $6, now(), now())
+                ON CONFLICT (COALESCE(bot_id, '00000000-0000-0000-0000-000000000000'::uuid), slug)
+                DO UPDATE SET
+                    name = EXCLUDED.name,
+                    description = EXCLUDED.description,
+                    body = EXCLUDED.body,
+                    source_plugin_id = EXCLUDED.source_plugin_id,
+                    updated_at = now()
+                "#,
+            )
+            .bind(new_uuid_v7())
+            .bind(&scoped_slug)
+            .bind(name)
+            .bind(desc)
+            .bind(body)
+            .bind(plugin_key)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    // -------------------------------------------------------------------------
+    // 61. plugin_drafts (dedicated table; never pollutes plugin_installations)
+    // -------------------------------------------------------------------------
+
+    pub async fn insert_draft(&self, draft: &PluginDraft) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_drafts (
+                id, plugin_key, source_kind, manifest, archive_sha256, validation_errors, status, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "#,
+        )
+        .bind(draft.id)
+        .bind(&draft.plugin_key)
+        .bind(&draft.source_kind)
+        .bind(&draft.manifest)
+        .bind(&draft.archive_sha256)
+        .bind(&draft.validation_errors)
+        .bind(&draft.status)
+        .bind(draft.created_at)
+        .bind(draft.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_draft(&self, id: Uuid) -> Result<Option<PluginDraft>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, plugin_key, source_kind, manifest, archive_sha256, validation_errors, status, created_at, updated_at
+            FROM plugin_drafts
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_draft).transpose()
+    }
+
+    pub async fn list_drafts(&self) -> Result<Vec<PluginDraft>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, plugin_key, source_kind, manifest, archive_sha256, validation_errors, status, created_at, updated_at
+            FROM plugin_drafts
+            ORDER BY updated_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_draft).collect()
+    }
+
+    pub async fn update_draft(
+        &self,
+        id: Uuid,
+        manifest: &Value,
+        validation_errors: &Value,
+        status: &str,
+    ) -> Result<Option<PluginDraft>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE plugin_drafts
+            SET manifest = $2,
+                validation_errors = $3,
+                status = $4,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, plugin_key, source_kind, manifest, archive_sha256, validation_errors, status, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(manifest)
+        .bind(validation_errors)
+        .bind(status)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_draft).transpose()
+    }
+
+    pub async fn delete_draft(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM plugin_drafts WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // 62. plugin_connections (with AES-256-GCM envelope secrets & DB-clock leases)
+    // -------------------------------------------------------------------------
+
+    pub async fn insert_connection(&self, conn: &PluginConnection) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_connections (
+                id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            "#,
+        )
+        .bind(conn.id)
+        .bind(&conn.plugin_key)
+        .bind(&conn.account_label)
+        .bind(conn.status.as_str())
+        .bind(&conn.config)
+        .bind(&conn.secrets_enc)
+        .bind(&conn.device_link_state)
+        .bind(&conn.poll_lease_owner)
+        .bind(conn.poll_lease_expires_at)
+        .bind(&conn.last_error)
+        .bind(conn.created_at)
+        .bind(conn.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_connection(&self, id: Uuid) -> Result<Option<PluginConnection>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                   poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            FROM plugin_connections
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_connection).transpose()
+    }
+
+    pub async fn list_connections(
+        &self,
+        plugin_key: Option<&str>,
+    ) -> Result<Vec<PluginConnection>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                   poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            FROM plugin_connections
+            WHERE ($1::text IS NULL OR plugin_key = $1)
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(plugin_key)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_connection).collect()
+    }
+
+    pub async fn list_connections_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<PluginConnection>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                   poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            FROM plugin_connections
+            WHERE id = ANY($1)
+            "#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_connection).collect()
+    }
+
+    pub async fn update_connection_state(
+        &self,
+        id: Uuid,
+        status: PluginConnectionStatus,
+        config: &Value,
+        secrets_enc: Option<&[u8]>,
+        last_error: Option<&str>,
+    ) -> Result<Option<PluginConnection>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE plugin_connections
+            SET status = $2,
+                config = $3,
+                secrets_enc = COALESCE($4, secrets_enc),
+                last_error = $5,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                      poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(status.as_str())
+        .bind(config)
+        .bind(secrets_enc)
+        .bind(last_error)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_connection).transpose()
+    }
+
+    pub async fn set_connection_secrets(
+        &self,
+        id: Uuid,
+        auth_secret: &[u8],
+        secrets_json: &Value,
+    ) -> Result<(), DbError> {
+        let bytes = serde_json::to_vec(secrets_json)
+            .map_err(|e| DbError::Crypto(format!("Failed serializing connection secrets: {e}")))?;
+        let enc = encrypt_secret(auth_secret, &bytes)?;
+        sqlx::query(
+            "UPDATE plugin_connections SET secrets_enc = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&enc)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decrypt_connection_secrets(
+        &self,
+        conn: &PluginConnection,
+        auth_secret: &[u8],
+    ) -> Result<Value, DbError> {
+        let Some(ref blob) = conn.secrets_enc else {
+            return Ok(json!({}));
+        };
+        let plain = decrypt_secret(auth_secret, blob)?;
+        serde_json::from_slice(&plain)
+            .map_err(|e| DbError::Crypto(format!("Invalid decrypted secrets JSON: {e}")))
+    }
+
+    pub async fn update_device_link_state(
+        &self,
+        id: Uuid,
+        device_link_state: Option<&Value>,
+        status: Option<PluginConnectionStatus>,
+    ) -> Result<Option<PluginConnection>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE plugin_connections
+            SET device_link_state = $2,
+                status = COALESCE($3, status),
+                updated_at = now()
+            WHERE id = $1
+            RETURNING id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                      poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(device_link_state)
+        .bind(status.map(|s| s.as_str()))
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_connection).transpose()
+    }
+
+    pub async fn rename_connection_account(
+        &self,
+        id: Uuid,
+        account_label: &str,
+    ) -> Result<Option<PluginConnection>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE plugin_connections
+            SET account_label = $2, updated_at = now()
+            WHERE id = $1
+            RETURNING id, plugin_key, account_label, status, config, secrets_enc, device_link_state,
+                      poll_lease_owner, poll_lease_expires_at, last_error, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(account_label)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_connection).transpose()
+    }
+
+    pub async fn delete_connection(&self, id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM plugin_connections WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Acquire or renew DB-clock event poll lease on `plugin_connections` (60s lease).
+    pub async fn acquire_connection_poll_lease(
+        &self,
+        connection_id: Uuid,
+        lease_owner: &str,
+        lease_secs: i32,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE plugin_connections
+            SET poll_lease_owner = $2,
+                poll_lease_expires_at = now() + make_interval(secs => $3),
+                updated_at = now()
+            WHERE id = $1
+              AND status = 'ready'
+              AND (
+                  poll_lease_owner IS NULL
+                  OR poll_lease_owner = $2
+                  OR poll_lease_expires_at IS NULL
+                  OR poll_lease_expires_at <= now()
+              )
+            "#,
+        )
+        .bind(connection_id)
+        .bind(lease_owner)
+        .bind(lease_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Update `config.event_cursor` strictly if caller still owns the poll lease.
+    pub async fn advance_connection_event_cursor(
+        &self,
+        connection_id: Uuid,
+        lease_owner: &str,
+        new_cursor: &str,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE plugin_connections
+            SET config = jsonb_set(COALESCE(config, '{}'::jsonb), '{event_cursor}', to_jsonb($3::text)),
+                updated_at = now()
+            WHERE id = $1 AND poll_lease_owner = $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(lease_owner)
+        .bind(new_cursor)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // 63. plugin_invocations (idempotent call_id + Bot attribution lookup)
+    // -------------------------------------------------------------------------
+
+    /// Insert a new invocation row or return the existing row on `call_id` collision.
+    /// Returns `(invocation, created_new)`.
+    pub async fn begin_invocation(
+        &self,
+        inv: &PluginInvocation,
+    ) -> Result<(PluginInvocation, bool), DbError> {
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO plugin_invocations (
+                id, call_id, connection_id, bot_id, run_id, tool_name, status, duration_ms, error, created_at, completed_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            ON CONFLICT (call_id) DO NOTHING
+            RETURNING id, call_id, connection_id, bot_id, run_id, tool_name, status, duration_ms, error, created_at, completed_at
+            "#,
+        )
+        .bind(inv.id)
+        .bind(&inv.call_id)
+        .bind(inv.connection_id)
+        .bind(inv.bot_id)
+        .bind(inv.run_id)
+        .bind(&inv.tool_name)
+        .bind(inv.status.as_str())
+        .bind(inv.duration_ms)
+        .bind(&inv.error)
+        .bind(inv.created_at)
+        .bind(inv.completed_at)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(row) = inserted {
+            return Ok((row_to_invocation(&row)?, true));
+        }
+
+        let existing = self
+            .get_invocation_by_call_id(&inv.call_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::Core(botseat_core::CoreError::not_found(
+                    "plugin_invocation_not_found",
+                    "Plugin invocation record not found after conflict",
+                ))
+            })?;
+        Ok((existing, false))
+    }
+
+    pub async fn get_invocation_by_call_id(
+        &self,
+        call_id: &str,
+    ) -> Result<Option<PluginInvocation>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, call_id, connection_id, bot_id, run_id, tool_name, status, duration_ms, error, created_at, completed_at
+            FROM plugin_invocations
+            WHERE call_id = $1
+            "#,
+        )
+        .bind(call_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_invocation).transpose()
+    }
+
+    pub async fn finish_invocation(
+        &self,
+        call_id: &str,
+        status: PluginInvocationStatus,
+        duration_ms: i32,
+        error: Option<&str>,
+    ) -> Result<Option<PluginInvocation>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE plugin_invocations
+            SET status = $2,
+                duration_ms = $3,
+                error = $4,
+                completed_at = now()
+            WHERE call_id = $1
+            RETURNING id, call_id, connection_id, bot_id, run_id, tool_name, status, duration_ms, error, created_at, completed_at
+            "#,
+        )
+        .bind(call_id)
+        .bind(status.as_str())
+        .bind(duration_ms)
+        .bind(error)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_invocation).transpose()
+    }
+
+    /// Look up whether a Bot locally invoked `created_by_tool` on `connection_id` (trusted attribution).
+    pub async fn find_bot_attribution(
+        &self,
+        connection_id: Uuid,
+        tool_name: &str,
+        call_id_hint: Option<&str>,
+    ) -> Result<Option<(Uuid, Option<Uuid>)>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT bot_id, run_id
+            FROM plugin_invocations
+            WHERE connection_id = $1
+              AND tool_name = $2
+              AND bot_id IS NOT NULL
+              AND ($3::text IS NULL OR call_id = $3)
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(connection_id)
+        .bind(tool_name)
+        .bind(call_id_hint)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|r| {
+            let bot_id: Option<Uuid> = r.try_get("bot_id").ok().flatten();
+            let run_id: Option<Uuid> = r.try_get("run_id").ok().flatten();
+            bot_id.map(|b| (b, run_id))
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // 64. plugin_work_items & 65. plugin_activities (+ plugin_work.changed event)
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_work_item_and_emit_event(
+        &self,
+        item: &PluginWorkItem,
+        plugin_key: &str,
+        revision: u32,
+    ) -> Result<(PluginWorkItem, bool), DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        let prev = sqlx::query(
+            "SELECT state, attention FROM plugin_work_items WHERE connection_id = $1 AND external_id = $2",
+        )
+        .bind(item.connection_id)
+        .bind(&item.external_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let changed = match prev {
+            None => true,
+            Some(r) => {
+                let prev_state: String = r.try_get("state")?;
+                let prev_att: Option<String> = r.try_get("attention")?;
+                prev_state != item.state || prev_att != item.attention
+            }
+        };
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO plugin_work_items (
+                id, connection_id, external_id, agent_type, bot_id, state, attention, summary, updated_at, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (connection_id, external_id) DO UPDATE SET
+                agent_type = COALESCE(EXCLUDED.agent_type, plugin_work_items.agent_type),
+                bot_id = COALESCE(EXCLUDED.bot_id, plugin_work_items.bot_id),
+                state = EXCLUDED.state,
+                attention = EXCLUDED.attention,
+                summary = EXCLUDED.summary,
+                updated_at = now()
+            RETURNING id, connection_id, external_id, agent_type, bot_id, state, attention, summary, updated_at, created_at
+            "#,
+        )
+        .bind(item.id)
+        .bind(item.connection_id)
+        .bind(&item.external_id)
+        .bind(&item.agent_type)
+        .bind(item.bot_id)
+        .bind(&item.state)
+        .bind(&item.attention)
+        .bind(&item.summary)
+        .bind(item.updated_at)
+        .bind(item.created_at)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let saved = row_to_work_item(&row)?;
+
+        if changed {
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: botseat_core::event_topics::PLUGIN_WORK_CHANGED.to_owned(),
+                    entity_id: Some(saved.id.to_string()),
+                    payload: json!({
+                        "connectionId": saved.connection_id,
+                        "pluginKey": plugin_key,
+                        "workItemId": saved.id,
+                        "externalId": saved.external_id,
+                        "state": saved.state,
+                        "attention": saved.attention,
+                        "revision": revision,
+                        "changedAt": saved.updated_at,
+                    }),
+                },
+            )
+            .await?;
+
+            sqlx::query(
+                r#"
+                INSERT INTO plugin_activities (id, connection_id, plugin_key, bot_id, kind, summary, payload, created_at)
+                VALUES ($1, $2, $3, $4, 'work_item_changed', $5, $6, now())
+                "#,
+            )
+            .bind(new_uuid_v7())
+            .bind(saved.connection_id)
+            .bind(plugin_key)
+            .bind(saved.bot_id)
+            .bind(format!("Work item {} -> {}", saved.external_id, saved.state))
+            .bind(json!({
+                "workItemId": saved.id,
+                "externalId": saved.external_id,
+                "state": saved.state,
+                "attention": saved.attention,
+                "revision": revision,
+            }))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok((saved, changed))
+    }
+
+    pub async fn insert_activity(&self, act: &PluginActivity) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO plugin_activities (id, connection_id, plugin_key, bot_id, kind, summary, payload, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "#,
+        )
+        .bind(act.id)
+        .bind(act.connection_id)
+        .bind(&act.plugin_key)
+        .bind(act.bot_id)
+        .bind(&act.kind)
+        .bind(&act.summary)
+        .bind(&act.payload)
+        .bind(act.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_activities(
+        &self,
+        connection_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<PluginActivity>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, connection_id, plugin_key, bot_id, kind, summary, payload, created_at
+            FROM plugin_activities
+            WHERE ($1::uuid IS NULL OR connection_id = $1)
+            ORDER BY created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_activity).collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // 66. external_messaging_bindings (zero sentinel rows!)
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_messaging_binding(
+        &self,
+        binding: &ExternalMessagingBinding,
+    ) -> Result<ExternalMessagingBinding, DbError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO external_messaging_bindings (
+                id, platform, connection_id, bot_id, enabled, inbound_cursor,
+                poll_lease_owner, poll_lease_expires_at, reply_window_hours, config, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (connection_id) DO UPDATE SET
+                platform = EXCLUDED.platform,
+                bot_id = EXCLUDED.bot_id,
+                enabled = EXCLUDED.enabled,
+                reply_window_hours = EXCLUDED.reply_window_hours,
+                config = EXCLUDED.config,
+                updated_at = now()
+            RETURNING id, platform, connection_id, bot_id, enabled, inbound_cursor,
+                      poll_lease_owner, poll_lease_expires_at, reply_window_hours, config, created_at, updated_at
+            "#,
+        )
+        .bind(binding.id)
+        .bind(&binding.platform)
+        .bind(binding.connection_id)
+        .bind(binding.bot_id)
+        .bind(binding.enabled)
+        .bind(&binding.inbound_cursor)
+        .bind(&binding.poll_lease_owner)
+        .bind(binding.poll_lease_expires_at)
+        .bind(binding.reply_window_hours)
+        .bind(&binding.config)
+        .bind(binding.created_at)
+        .bind(binding.updated_at)
+        .fetch_one(&self.pool)
+        .await?;
+        row_to_binding(&row)
+    }
+
+    pub async fn get_messaging_binding_by_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<Option<ExternalMessagingBinding>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, platform, connection_id, bot_id, enabled, inbound_cursor,
+                   poll_lease_owner, poll_lease_expires_at, reply_window_hours, config, created_at, updated_at
+            FROM external_messaging_bindings
+            WHERE connection_id = $1
+            "#,
+        )
+        .bind(connection_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_binding).transpose()
+    }
+
+    pub async fn list_enabled_messaging_bindings(
+        &self,
+    ) -> Result<Vec<ExternalMessagingBinding>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, platform, connection_id, bot_id, enabled, inbound_cursor,
+                   poll_lease_owner, poll_lease_expires_at, reply_window_hours, config, created_at, updated_at
+            FROM external_messaging_bindings
+            WHERE enabled = true
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_binding).collect()
+    }
+
+    pub async fn delete_messaging_binding(&self, connection_id: Uuid) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM external_messaging_bindings WHERE connection_id = $1")
+            .bind(connection_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Acquire or renew DB-clock 60s poll lease on `external_messaging_bindings`.
+    pub async fn acquire_messaging_poll_lease(
+        &self,
+        connection_id: Uuid,
+        lease_owner: &str,
+        lease_secs: i32,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE external_messaging_bindings
+            SET poll_lease_owner = $2,
+                poll_lease_expires_at = now() + make_interval(secs => $3),
+                updated_at = now()
+            WHERE connection_id = $1
+              AND enabled = true
+              AND (
+                  poll_lease_owner IS NULL
+                  OR poll_lease_owner = $2
+                  OR poll_lease_expires_at IS NULL
+                  OR poll_lease_expires_at <= now()
+              )
+            "#,
+        )
+        .bind(connection_id)
+        .bind(lease_owner)
+        .bind(lease_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Advance `inbound_cursor` via CAS strictly if the caller still owns the poll lease.
+    pub async fn advance_messaging_cursor(
+        &self,
+        connection_id: Uuid,
+        lease_owner: &str,
+        new_cursor: &str,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE external_messaging_bindings
+            SET inbound_cursor = $3,
+                updated_at = now()
+            WHERE connection_id = $1 AND poll_lease_owner = $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(lease_owner)
+        .bind(new_cursor)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    // -------------------------------------------------------------------------
+    // 67. external_channel_mappings & 68. external_message_receipts
+    // -------------------------------------------------------------------------
+
+    /// Atomically deduplicate an inbound external message using `(connection_id, provider_message_id)`,
+    /// lock per-peer mapping via `pg_advisory_xact_lock(hashtext(...))`, create or reuse
+    /// `external_channel_mappings`, and optionally insert the user message into `channel_messages`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_inbound_message_atomic(
+        &self,
+        platform: &str,
+        connection_id: Uuid,
+        bot_id: Uuid,
+        owner_user_id: &str,
+        external_chat_id: &str,
+        provider_message_id: &str,
+        content_hash: &str,
+        message_text: &str,
+        metadata: &Value,
+        occurred_at: DateTime<Utc>,
+        suppress_bot_message: bool,
+    ) -> Result<InboundReceiptOutcome, DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        // Serialize concurrent inbound messages for the same (connection_id, external_chat_id)
+        let lock_key = format!("external-peer:{connection_id}:{external_chat_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await?;
+
+        // 1. Check existing receipt
+        if let Some(existing) = sqlx::query(
+            r#"
+            SELECT id, content_hash, channel_message_id
+            FROM external_message_receipts
+            WHERE connection_id = $1 AND provider_message_id = $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(provider_message_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let existing_hash: String = existing.try_get("content_hash")?;
+            let receipt_id: Uuid = existing.try_get("id")?;
+            let channel_message_id: Option<Uuid> = existing.try_get("channel_message_id")?;
+            tx.commit().await?;
+            if existing_hash == content_hash {
+                return Ok(InboundReceiptOutcome::Duplicate {
+                    receipt_id,
+                    channel_message_id,
+                });
+            }
+            return Ok(InboundReceiptOutcome::Conflict { existing_hash });
+        }
+
+        // 2. Get or create pure session mapping in external_channel_mappings
+        let (mapping_id, channel_id) = match sqlx::query(
+            r#"
+            SELECT id, channel_id
+            FROM external_channel_mappings
+            WHERE connection_id = $1 AND external_chat_id = $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(external_chat_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            Some(row) => {
+                let mid: Uuid = row.try_get("id")?;
+                let cid: Uuid = row.try_get("channel_id")?;
+                sqlx::query(
+                    "UPDATE external_channel_mappings SET last_inbound_at = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(mid)
+                .bind(occurred_at)
+                .execute(&mut *tx)
+                .await?;
+                (mid, cid)
+            }
+            None => {
+                let cid = new_uuid_v7();
+                let direct_key = format!("external:{connection_id}:{external_chat_id}");
+                sqlx::query(
+                    r#"
+                    INSERT INTO channels (id, kind, name, direct_key, metadata, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, now(), now())
+                    "#,
+                )
+                .bind(cid)
+                .bind(ChannelKind::ExternalDm.as_str())
+                .bind(format!("{platform}:{external_chat_id}"))
+                .bind(&direct_key)
+                .bind(json!({
+                    "ownerUserId": owner_user_id,
+                    "platform": platform,
+                    "connectionId": connection_id,
+                    "externalChatId": external_chat_id,
+                }))
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    r#"
+                    INSERT INTO channel_members (channel_id, bot_id, ordinal, created_at)
+                    VALUES ($1, $2, 0, now())
+                    ON CONFLICT (channel_id, bot_id) DO NOTHING
+                    "#,
+                )
+                .bind(cid)
+                .bind(bot_id)
+                .execute(&mut *tx)
+                .await?;
+
+                let mid = new_uuid_v7();
+                sqlx::query(
+                    r#"
+                    INSERT INTO external_channel_mappings (
+                        id, platform, connection_id, external_chat_id, bot_id, channel_id,
+                        last_inbound_at, created_at, updated_at
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
+                    "#,
+                )
+                .bind(mid)
+                .bind(platform)
+                .bind(connection_id)
+                .bind(external_chat_id)
+                .bind(bot_id)
+                .bind(cid)
+                .bind(occurred_at)
+                .execute(&mut *tx)
+                .await?;
+                (mid, cid)
+            }
+        };
+
+        // 3. Write channel message (unless renewal reply suppresses bot wake/message)
+        let msg_id = new_uuid_v7();
+        let stored_msg_id = if suppress_bot_message {
+            None
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO channel_messages (
+                    id, channel_id, sender_kind, sender_bot_id, conversation_source,
+                    content, message_status, metadata, created_at, updated_at
+                )
+                VALUES ($1, $2, $3, NULL, 'external', $4, $5, $6, $7, $7)
+                "#,
+            )
+            .bind(msg_id)
+            .bind(channel_id)
+            .bind(MessageSenderKind::User.as_str())
+            .bind(message_text)
+            .bind(MessageStatus::Completed.as_str())
+            .bind(metadata)
+            .bind(occurred_at)
+            .execute(&mut *tx)
+            .await?;
+            Some(msg_id)
+        };
+
+        // 4. Write idempotent receipt
+        let receipt_id = new_uuid_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO external_message_receipts (
+                id, connection_id, provider_message_id, content_hash, channel_message_id, received_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            "#,
+        )
+        .bind(receipt_id)
+        .bind(connection_id)
+        .bind(provider_message_id)
+        .bind(content_hash)
+        .bind(stored_msg_id)
+        .bind(occurred_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(InboundReceiptOutcome::Accepted {
+            receipt_id,
+            mapping_id,
+            channel_id,
+            channel_message_id: msg_id,
+        })
+    }
+
+    pub async fn get_channel_mapping(
+        &self,
+        connection_id: Uuid,
+        external_chat_id: &str,
+    ) -> Result<Option<ExternalChannelMapping>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, platform, connection_id, external_chat_id, bot_id, channel_id,
+                   last_inbound_at, window_reminder_sent_at, created_at, updated_at
+            FROM external_channel_mappings
+            WHERE connection_id = $1 AND external_chat_id = $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(external_chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_channel_mapping).transpose()
+    }
+
+    pub async fn list_channel_mappings_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<Vec<ExternalChannelMapping>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, platform, connection_id, external_chat_id, bot_id, channel_id,
+                   last_inbound_at, window_reminder_sent_at, created_at, updated_at
+            FROM external_channel_mappings
+            WHERE connection_id = $1
+            ORDER BY updated_at DESC
+            "#,
+        )
+        .bind(connection_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_channel_mapping).collect()
+    }
+
+    pub async fn mark_mapping_window_reminder_sent(
+        &self,
+        mapping_id: Uuid,
+        sent_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE external_channel_mappings SET window_reminder_sent_at = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(mapping_id)
+        .bind(sent_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_receipt(
+        &self,
+        connection_id: Uuid,
+        provider_message_id: &str,
+    ) -> Result<Option<ExternalMessageReceipt>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, connection_id, provider_message_id, content_hash, channel_message_id, received_at
+            FROM external_message_receipts
+            WHERE connection_id = $1 AND provider_message_id = $2
+            "#,
+        )
+        .bind(connection_id)
+        .bind(provider_message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_receipt).transpose()
+    }
+
+    // -------------------------------------------------------------------------
+    // 69. external_outbound_deliveries (120s lease, `sending` -> `uncertain` NEVER resends)
+    // -------------------------------------------------------------------------
+
+    /// Create or return an existing outbound delivery by unique `delivery_key`.
+    /// Returns `(delivery, created_new)`.
+    pub async fn create_or_get_outbound_delivery(
+        &self,
+        delivery: &ExternalOutboundDelivery,
+    ) -> Result<(ExternalOutboundDelivery, bool), DbError> {
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO external_outbound_deliveries (
+                id, connection_id, mapping_id, delivery_key, source_message_id, status,
+                lease_owner, lease_expires_at, provider_message_id, payload, attempts, last_error,
+                created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            ON CONFLICT (delivery_key) DO NOTHING
+            RETURNING id, connection_id, mapping_id, delivery_key, source_message_id, status,
+                      lease_owner, lease_expires_at, provider_message_id, payload, attempts, last_error,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(delivery.id)
+        .bind(delivery.connection_id)
+        .bind(delivery.mapping_id)
+        .bind(&delivery.delivery_key)
+        .bind(delivery.source_message_id)
+        .bind(delivery.status.as_str())
+        .bind(&delivery.lease_owner)
+        .bind(delivery.lease_expires_at)
+        .bind(&delivery.provider_message_id)
+        .bind(&delivery.payload)
+        .bind(delivery.attempts)
+        .bind(&delivery.last_error)
+        .bind(delivery.created_at)
+        .bind(delivery.updated_at)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(row) = inserted {
+            return Ok((row_to_outbound_delivery(&row)?, true));
+        }
+
+        let existing = self
+            .get_outbound_delivery_by_key(&delivery.delivery_key)
+            .await?
+            .ok_or_else(|| {
+                DbError::Core(botseat_core::CoreError::not_found(
+                    "external_outbound_delivery_not_found",
+                    "External outbound delivery record not found after conflict",
+                ))
+            })?;
+        Ok((existing, false))
+    }
+
+    pub async fn get_outbound_delivery_by_key(
+        &self,
+        delivery_key: &str,
+    ) -> Result<Option<ExternalOutboundDelivery>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, connection_id, mapping_id, delivery_key, source_message_id, status,
+                   lease_owner, lease_expires_at, provider_message_id, payload, attempts, last_error,
+                   created_at, updated_at
+            FROM external_outbound_deliveries
+            WHERE delivery_key = $1
+            "#,
+        )
+        .bind(delivery_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_outbound_delivery).transpose()
+    }
+
+    pub async fn get_outbound_delivery_by_source_message(
+        &self,
+        source_message_id: Uuid,
+    ) -> Result<Option<ExternalOutboundDelivery>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, connection_id, mapping_id, delivery_key, source_message_id, status,
+                   lease_owner, lease_expires_at, provider_message_id, payload, attempts, last_error,
+                   created_at, updated_at
+            FROM external_outbound_deliveries
+            WHERE source_message_id = $1
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(source_message_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_outbound_delivery).transpose()
+    }
+
+    /// Atomically transition a `pending` delivery to `sending` while claiming a 120s DB-clock lease.
+    /// Will NEVER transition a delivery already in `sending`, `delivered`, `failed`, or `uncertain`.
+    pub async fn claim_outbound_for_sending(
+        &self,
+        id: Uuid,
+        lease_owner: &str,
+        lease_secs: i32,
+    ) -> Result<Option<ExternalOutboundDelivery>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE external_outbound_deliveries
+            SET status = 'sending',
+                lease_owner = $2,
+                lease_expires_at = now() + make_interval(secs => $3),
+                attempts = attempts + 1,
+                updated_at = now()
+            WHERE id = $1
+              AND status = 'pending'
+              AND (lease_owner IS NULL OR lease_owner = $2 OR lease_expires_at IS NULL OR lease_expires_at <= now())
+            RETURNING id, connection_id, mapping_id, delivery_key, source_message_id, status,
+                      lease_owner, lease_expires_at, provider_message_id, payload, attempts, last_error,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(lease_owner)
+        .bind(lease_secs as f64)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_outbound_delivery).transpose()
+    }
+
+    /// Extend the lease heartbeat (10s interval) while `sending`.
+    pub async fn renew_outbound_lease(
+        &self,
+        id: Uuid,
+        lease_owner: &str,
+        lease_secs: i32,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE external_outbound_deliveries
+            SET lease_expires_at = now() + make_interval(secs => $3),
+                updated_at = now()
+            WHERE id = $1 AND status = 'sending' AND lease_owner = $2
+            "#,
+        )
+        .bind(id)
+        .bind(lease_owner)
+        .bind(lease_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Finalize a `sending` outbound delivery into `delivered`, `failed`, or `uncertain`.
+    pub async fn finalize_outbound_delivery(
+        &self,
+        id: Uuid,
+        lease_owner: &str,
+        status: ExternalOutboundStatus,
+        provider_message_id: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<Option<ExternalOutboundDelivery>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE external_outbound_deliveries
+            SET status = $3,
+                provider_message_id = COALESCE($4, provider_message_id),
+                last_error = $5,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE id = $1 AND status = 'sending' AND lease_owner = $2
+            RETURNING id, connection_id, mapping_id, delivery_key, source_message_id, status,
+                      lease_owner, lease_expires_at, provider_message_id, payload, attempts, last_error,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(lease_owner)
+        .bind(status.as_str())
+        .bind(provider_message_id)
+        .bind(last_error)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_outbound_delivery).transpose()
+    }
+
+    /// Crash/lease-expiry recovery for outbound deliveries:
+    /// - Expired `pending` rows become `failed` (`external_delivery_abandoned`);
+    /// - Expired `sending` rows become `uncertain` and are NEVER automatically resent!
+    ///
+    /// Returns `(pending_abandoned, sending_marked_uncertain)`.
+    pub async fn recover_expired_outbound_deliveries(&self) -> Result<(u64, u64), DbError> {
+        let abandoned = sqlx::query(
+            r#"
+            UPDATE external_outbound_deliveries
+            SET status = 'failed',
+                last_error = 'external_delivery_abandoned',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE status = 'pending'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= now()
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        let uncertain = sqlx::query(
+            r#"
+            UPDATE external_outbound_deliveries
+            SET status = 'uncertain',
+                last_error = 'external_delivery_lease_expired_during_send',
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE status = 'sending'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= now()
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
+        Ok((abandoned, uncertain))
+    }
+
+    // -------------------------------------------------------------------------
+    // 70. approval_requests (Bitwarden read, External draft, Plugin tool write)
+    // -------------------------------------------------------------------------
+
+    pub async fn insert_approval(&self, req: &ApprovalRequest) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            INSERT INTO approval_requests (
+                id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                status, policy_version, read_lease_digest, request_payload, decision_payload,
+                expires_at, decided_at, consumed_at, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18
+            )
+            "#,
+        )
+        .bind(req.id)
+        .bind(req.kind.as_str())
+        .bind(&req.owner_user_id)
+        .bind(req.bot_id)
+        .bind(req.run_id)
+        .bind(req.channel_id)
+        .bind(req.message_id)
+        .bind(&req.source_call_id)
+        .bind(req.status.as_str())
+        .bind(req.policy_version)
+        .bind(&req.read_lease_digest)
+        .bind(&req.request_payload)
+        .bind(&req.decision_payload)
+        .bind(req.expires_at)
+        .bind(req.decided_at)
+        .bind(req.consumed_at)
+        .bind(req.created_at)
+        .bind(req.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Idempotently insert an approval request keyed by `source_call_id`.
+    /// Returns `(approval, created_new)`.
+    pub async fn insert_or_get_approval(
+        &self,
+        req: &ApprovalRequest,
+    ) -> Result<(ApprovalRequest, bool), DbError> {
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO approval_requests (
+                id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                status, policy_version, read_lease_digest, request_payload, decision_payload,
+                expires_at, decided_at, consumed_at, created_at, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18
+            )
+            ON CONFLICT (source_call_id) DO NOTHING
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(req.id)
+        .bind(req.kind.as_str())
+        .bind(&req.owner_user_id)
+        .bind(req.bot_id)
+        .bind(req.run_id)
+        .bind(req.channel_id)
+        .bind(req.message_id)
+        .bind(&req.source_call_id)
+        .bind(req.status.as_str())
+        .bind(req.policy_version)
+        .bind(&req.read_lease_digest)
+        .bind(&req.request_payload)
+        .bind(&req.decision_payload)
+        .bind(req.expires_at)
+        .bind(req.decided_at)
+        .bind(req.consumed_at)
+        .bind(req.created_at)
+        .bind(req.updated_at)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if let Some(row) = inserted {
+            return Ok((row_to_approval(&row)?, true));
+        }
+
+        if let Some(ref call_id) = req.source_call_id
+            && let Some(existing) = self.get_approval_by_source_call_id(call_id).await?
+        {
+            return Ok((existing, false));
+        }
+
+        Err(DbError::Core(botseat_core::CoreError::not_found(
+            "approval_not_found",
+            "Approval request not found after conflict",
+        )))
+    }
+
+    pub async fn get_approval_by_source_call_id(
+        &self,
+        source_call_id: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                   status, policy_version, read_lease_digest, request_payload, decision_payload,
+                   expires_at, decided_at, consumed_at, created_at, updated_at
+            FROM approval_requests
+            WHERE source_call_id = $1
+            "#,
+        )
+        .bind(source_call_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Link a channel approval card (`channel_id`, `message_id`) onto an existing approval request.
+    pub async fn link_approval_channel_message(
+        &self,
+        approval_id: Uuid,
+        channel_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET channel_id = COALESCE(channel_id, $2),
+                message_id = COALESCE(message_id, $3),
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(approval_id)
+        .bind(channel_id)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically verify and consume a single-use `host_action` write approval matching
+    /// `(owner_user_id, source_call_id, connection_id, tool_name, args_hash)`.
+    pub async fn consume_plugin_tool_write_approval(
+        &self,
+        owner_user_id: &str,
+        source_call_id: &str,
+        connection_id: Uuid,
+        tool_name: &str,
+        args_hash: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'consumed',
+                consumed_at = now(),
+                updated_at = now()
+            WHERE id = (
+                SELECT id FROM approval_requests
+                WHERE kind = $1
+                  AND owner_user_id = $2
+                  AND source_call_id = $3
+                  AND status = 'approved'
+                  AND (expires_at IS NULL OR expires_at > now())
+                  AND request_payload->>'connectionId' = $4
+                  AND request_payload->>'toolName' = $5
+                  AND request_payload->>'argsHash' = $6
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(ApprovalKind::HostAction.as_str())
+        .bind(owner_user_id)
+        .bind(source_call_id)
+        .bind(connection_id.to_string())
+        .bind(tool_name)
+        .bind(args_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Atomically transition an `external-draft` card from `pending` -> `sending`
+    /// while checking `ownerUserId`, preventing concurrent double-send races.
+    pub async fn claim_external_draft_card_for_send(
+        &self,
+        message_id: Uuid,
+        owner_user_id: &str,
+    ) -> Result<Option<Value>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE channel_messages
+            SET metadata = jsonb_set(
+                    jsonb_set(metadata, '{cardState}', '"sending"'::jsonb, true),
+                    '{sendStartedAt}', to_jsonb(now()::text), true
+                ),
+                updated_at = now()
+            WHERE id = $1
+              AND metadata->>'cardType' = 'external-draft'
+              AND metadata->>'ownerUserId' = $2
+              AND metadata->>'cardState' = 'pending'
+            RETURNING metadata
+            "#,
+        )
+        .bind(message_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(r) => Some(r.try_get("metadata")?),
+            None => None,
+        })
+    }
+
+    pub async fn get_approval(&self, id: Uuid) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                   status, policy_version, read_lease_digest, request_payload, decision_payload,
+                   expires_at, decided_at, consumed_at, created_at, updated_at
+            FROM approval_requests
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Approve an approval request (checking owner isolation and pending status) and store `read_lease_digest`.
+    pub async fn approve_request(
+        &self,
+        id: Uuid,
+        owner_user_id: &str,
+        read_lease_digest: Option<&str>,
+        decision_payload: Option<&Value>,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'approved',
+                read_lease_digest = COALESCE($3, read_lease_digest),
+                decision_payload = COALESCE($4, decision_payload),
+                decided_at = now(),
+                updated_at = now()
+            WHERE id = $1
+              AND owner_user_id = $2
+              AND status IN ('pending', 'approval_pending', 'verification_pending')
+              AND (expires_at IS NULL OR expires_at > now())
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(owner_user_id)
+        .bind(read_lease_digest)
+        .bind(decision_payload)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    pub async fn deny_request(
+        &self,
+        id: Uuid,
+        owner_user_id: &str,
+        decision_payload: Option<&Value>,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'denied',
+                decision_payload = COALESCE($3, decision_payload),
+                decided_at = now(),
+                updated_at = now()
+            WHERE id = $1
+              AND owner_user_id = $2
+              AND status IN ('pending', 'approval_pending', 'verification_pending')
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(owner_user_id)
+        .bind(decision_payload)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Atomically verify and consume a single-use `bitwarden_read` approval matching
+    /// `(owner_user_id, connection_id, item_id, task_scope_id, read_lease_digest)` and bound
+    /// `(bot_id, run_id)` when present on the approval request.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn consume_bitwarden_approval(
+        &self,
+        owner_user_id: &str,
+        connection_id: Uuid,
+        item_id: &str,
+        task_scope_id: &str,
+        expected_digest: &str,
+        bot_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        if expected_digest.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'consumed',
+                consumed_at = now(),
+                updated_at = now()
+            WHERE id = (
+                SELECT id FROM approval_requests
+                WHERE kind = $1
+                  AND owner_user_id = $2
+                  AND status = 'approved'
+                  AND (expires_at IS NULL OR expires_at > now())
+                  AND request_payload->>'connectionId' = $3
+                  AND request_payload->>'itemId' = $4
+                  AND request_payload->>'taskScopeId' = $5
+                  AND read_lease_digest = $6
+                  AND (bot_id IS NULL OR bot_id = $7)
+                  AND (run_id IS NULL OR run_id = $8)
+                ORDER BY decided_at DESC NULLS LAST
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
+                      status, policy_version, read_lease_digest, request_payload, decision_payload,
+                      expires_at, decided_at, consumed_at, created_at, updated_at
+            "#,
+        )
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .bind(owner_user_id)
+        .bind(connection_id.to_string())
+        .bind(item_id)
+        .bind(task_scope_id)
+        .bind(expected_digest)
+        .bind(bot_id)
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Expire overdue pending/approved approval requests using DB clock.
+    pub async fn expire_overdue_approvals(&self) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'expired', updated_at = now()
+            WHERE status IN ('pending', 'approval_pending', 'verification_pending', 'approved')
+              AND expires_at IS NOT NULL
+              AND expires_at <= now()
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    // -------------------------------------------------------------------------
+    // 71. process_secrets (plugin global env uniqueness)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_all_process_secret_names(
+        &self,
+        exclude_owner_key: Option<&str>,
+    ) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT name
+            FROM process_secrets
+            WHERE ($1::text IS NULL OR owner_key <> $1)
+            "#,
+        )
+        .bind(exclude_owner_key)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| Ok(r.try_get::<String, _>("name")?))
+            .collect()
+    }
+
+    pub async fn upsert_process_secret_encrypted(
+        &self,
+        owner_key: &str,
+        name: &str,
+        bot_id: Option<Uuid>,
+        protected: bool,
+        auth_secret: &[u8],
+        plaintext_value: &str,
+    ) -> Result<(), DbError> {
+        let enc = encrypt_secret(auth_secret, plaintext_value.as_bytes())?;
+        let now = Utc::now();
+        let secret = ProcessSecret {
+            owner_key: owner_key.to_owned(),
+            name: name.to_owned(),
+            bot_id,
+            protected,
+            secret_enc: enc,
+            created_at: now,
+            updated_at: now,
+        };
+        crate::PluginRepo::new(self.pool.clone())
+            .upsert_process_secret(&secret)
+            .await
+    }
+
+    pub async fn delete_process_secret(
+        &self,
+        owner_key: &str,
+        name: &str,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query("DELETE FROM process_secrets WHERE owner_key = $1 AND name = $2")
+            .bind(owner_key)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Reused 35. outbox_deliveries (`topic = 'plugin_notification'`)
+    // -------------------------------------------------------------------------
+
+    pub async fn enqueue_plugin_notification(
+        &self,
+        connection_id: Uuid,
+        entity_id: Option<&str>,
+        payload: &Value,
+    ) -> Result<Uuid, DbError> {
+        let id = new_uuid_v7();
+        sqlx::query(
+            r#"
+            INSERT INTO outbox_deliveries (id, channel_key, topic, entity_id, payload, status, attempts, available_at, created_at)
+            VALUES ($1, $2, 'plugin_notification', $3, $4, 'pending', 0, now(), now())
+            "#,
+        )
+        .bind(id)
+        .bind(format!("plugin_conn:{connection_id}"))
+        .bind(entity_id)
+        .bind(payload)
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Cancel all pending/delivering plugin notifications for a disconnected or disabled connection.
+    pub async fn cancel_pending_notifications_for_connection(
+        &self,
+        connection_id: Uuid,
+        reason: &str,
+    ) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE outbox_deliveries
+            SET status = 'failed',
+                last_error = $2
+            WHERE topic = 'plugin_notification'
+              AND channel_key = $1
+              AND status IN ('pending', 'delivering')
+            "#,
+        )
+        .bind(format!("plugin_conn:{connection_id}"))
+        .bind(reason)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Claim at most one pending notification per subscription (`channel_key`) so per-subscription
+    /// concurrency is strictly 1.
+    pub async fn claim_next_plugin_notification(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<Option<(Uuid, Value, i32, DateTime<Utc>)>, DbError> {
+        let channel_key = format!("plugin_conn:{connection_id}");
+        let mut tx: Transaction<'_, Postgres> = self.pool.begin().await?;
+
+        // Enforce strict per-subscription concurrency = 1
+        let active: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM outbox_deliveries
+            WHERE topic = 'plugin_notification'
+              AND channel_key = $1
+              AND status = 'delivering'
+            "#,
+        )
+        .bind(&channel_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active > 0 {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let row = sqlx::query(
+            r#"
+            UPDATE outbox_deliveries
+            SET status = 'delivering',
+                attempts = attempts + 1
+            WHERE id = (
+                SELECT id FROM outbox_deliveries
+                WHERE topic = 'plugin_notification'
+                  AND channel_key = $1
+                  AND status = 'pending'
+                  AND available_at <= now()
+                ORDER BY available_at ASC, created_at ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING id, payload, attempts, created_at
+            "#,
+        )
+        .bind(&channel_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(match row {
+            Some(r) => Some((
+                r.try_get("id")?,
+                r.try_get("payload")?,
+                r.try_get("attempts")?,
+                r.try_get("created_at")?,
+            )),
+            None => None,
+        })
+    }
+
+    pub async fn finish_plugin_notification(
+        &self,
+        id: Uuid,
+        status: OutboxStatus,
+        next_available_at: Option<DateTime<Utc>>,
+        last_error: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            r#"
+            UPDATE outbox_deliveries
+            SET status = $2,
+                available_at = COALESCE($3, available_at),
+                delivered_at = CASE WHEN $2 = 'delivered' THEN now() ELSE delivered_at END,
+                last_error = $4
+            WHERE id = $1
+            "#,
+        )
+        .bind(id)
+        .bind(status.as_str())
+        .bind(next_available_at)
+        .bind(last_error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Reclaim stale `delivering` notifications older than `stale_secs` (120s).
+    pub async fn reclaim_stale_plugin_notifications(
+        &self,
+        stale_secs: i64,
+    ) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE outbox_deliveries
+            SET status = 'pending',
+                available_at = now()
+            WHERE topic = 'plugin_notification'
+              AND status = 'delivering'
+              AND available_at <= now() - make_interval(secs => $1)
+            "#,
+        )
+        .bind(stale_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+}
+
+fn row_to_source(r: &sqlx::postgres::PgRow) -> Result<PluginSource, DbError> {
+    Ok(PluginSource {
+        id: r.try_get("id")?,
+        name: r.try_get("name")?,
+        kind: r.try_get("kind")?,
+        url: r.try_get("url")?,
+        enabled: r.try_get("enabled")?,
+        last_synced_at: r.try_get("last_synced_at")?,
+        catalog_cache: r.try_get("catalog_cache")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_installation(r: &sqlx::postgres::PgRow) -> Result<PluginInstallation, DbError> {
+    Ok(PluginInstallation {
+        id: r.try_get("id")?,
+        plugin_key: r.try_get("plugin_key")?,
+        version: r.try_get("version")?,
+        source_id: r.try_get("source_id")?,
+        status: r
+            .try_get::<String, _>("status")?
+            .parse::<PluginInstallationStatus>()?,
+        manifest: r.try_get("manifest")?,
+        install_path: r.try_get("install_path")?,
+        sha256: r.try_get("sha256")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_draft(r: &sqlx::postgres::PgRow) -> Result<PluginDraft, DbError> {
+    Ok(PluginDraft {
+        id: r.try_get("id")?,
+        plugin_key: r.try_get("plugin_key")?,
+        source_kind: r.try_get("source_kind")?,
+        manifest: r.try_get("manifest")?,
+        archive_sha256: r.try_get("archive_sha256")?,
+        validation_errors: r.try_get("validation_errors")?,
+        status: r.try_get("status")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_connection(r: &sqlx::postgres::PgRow) -> Result<PluginConnection, DbError> {
+    Ok(PluginConnection {
+        id: r.try_get("id")?,
+        plugin_key: r.try_get("plugin_key")?,
+        account_label: r.try_get("account_label")?,
+        status: r
+            .try_get::<String, _>("status")?
+            .parse::<PluginConnectionStatus>()?,
+        config: r.try_get("config")?,
+        secrets_enc: r.try_get("secrets_enc")?,
+        device_link_state: r.try_get("device_link_state")?,
+        poll_lease_owner: r.try_get("poll_lease_owner")?,
+        poll_lease_expires_at: r.try_get("poll_lease_expires_at")?,
+        last_error: r.try_get("last_error")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_invocation(r: &sqlx::postgres::PgRow) -> Result<PluginInvocation, DbError> {
+    Ok(PluginInvocation {
+        id: r.try_get("id")?,
+        call_id: r.try_get("call_id")?,
+        connection_id: r.try_get("connection_id")?,
+        bot_id: r.try_get("bot_id")?,
+        run_id: r.try_get("run_id")?,
+        tool_name: r.try_get("tool_name")?,
+        status: r
+            .try_get::<String, _>("status")?
+            .parse::<PluginInvocationStatus>()?,
+        duration_ms: r.try_get("duration_ms")?,
+        error: r.try_get("error")?,
+        created_at: r.try_get("created_at")?,
+        completed_at: r.try_get("completed_at")?,
+    })
+}
+
+fn row_to_work_item(r: &sqlx::postgres::PgRow) -> Result<PluginWorkItem, DbError> {
+    Ok(PluginWorkItem {
+        id: r.try_get("id")?,
+        connection_id: r.try_get("connection_id")?,
+        external_id: r.try_get("external_id")?,
+        agent_type: r.try_get("agent_type")?,
+        bot_id: r.try_get("bot_id")?,
+        state: r.try_get("state")?,
+        attention: r.try_get("attention")?,
+        summary: r.try_get("summary")?,
+        updated_at: r.try_get("updated_at")?,
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+fn row_to_activity(r: &sqlx::postgres::PgRow) -> Result<PluginActivity, DbError> {
+    Ok(PluginActivity {
+        id: r.try_get("id")?,
+        connection_id: r.try_get("connection_id")?,
+        plugin_key: r.try_get("plugin_key")?,
+        bot_id: r.try_get("bot_id")?,
+        kind: r.try_get("kind")?,
+        summary: r.try_get("summary")?,
+        payload: r.try_get("payload")?,
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+fn row_to_binding(r: &sqlx::postgres::PgRow) -> Result<ExternalMessagingBinding, DbError> {
+    Ok(ExternalMessagingBinding {
+        id: r.try_get("id")?,
+        platform: r.try_get("platform")?,
+        connection_id: r.try_get("connection_id")?,
+        bot_id: r.try_get("bot_id")?,
+        enabled: r.try_get("enabled")?,
+        inbound_cursor: r.try_get("inbound_cursor")?,
+        poll_lease_owner: r.try_get("poll_lease_owner")?,
+        poll_lease_expires_at: r.try_get("poll_lease_expires_at")?,
+        reply_window_hours: r.try_get("reply_window_hours")?,
+        config: r.try_get("config")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_channel_mapping(r: &sqlx::postgres::PgRow) -> Result<ExternalChannelMapping, DbError> {
+    Ok(ExternalChannelMapping {
+        id: r.try_get("id")?,
+        platform: r.try_get("platform")?,
+        connection_id: r.try_get("connection_id")?,
+        external_chat_id: r.try_get("external_chat_id")?,
+        bot_id: r.try_get("bot_id")?,
+        channel_id: r.try_get("channel_id")?,
+        last_inbound_at: r.try_get("last_inbound_at")?,
+        window_reminder_sent_at: r.try_get("window_reminder_sent_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_receipt(r: &sqlx::postgres::PgRow) -> Result<ExternalMessageReceipt, DbError> {
+    Ok(ExternalMessageReceipt {
+        id: r.try_get("id")?,
+        connection_id: r.try_get("connection_id")?,
+        provider_message_id: r.try_get("provider_message_id")?,
+        content_hash: r.try_get("content_hash")?,
+        channel_message_id: r.try_get("channel_message_id")?,
+        received_at: r.try_get("received_at")?,
+    })
+}
+
+fn row_to_outbound_delivery(
+    r: &sqlx::postgres::PgRow,
+) -> Result<ExternalOutboundDelivery, DbError> {
+    Ok(ExternalOutboundDelivery {
+        id: r.try_get("id")?,
+        connection_id: r.try_get("connection_id")?,
+        mapping_id: r.try_get("mapping_id")?,
+        delivery_key: r.try_get("delivery_key")?,
+        source_message_id: r.try_get("source_message_id")?,
+        status: r
+            .try_get::<String, _>("status")?
+            .parse::<ExternalOutboundStatus>()?,
+        lease_owner: r.try_get("lease_owner")?,
+        lease_expires_at: r.try_get("lease_expires_at")?,
+        provider_message_id: r.try_get("provider_message_id")?,
+        payload: r.try_get("payload")?,
+        attempts: r.try_get("attempts")?,
+        last_error: r.try_get("last_error")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+fn row_to_approval(r: &sqlx::postgres::PgRow) -> Result<ApprovalRequest, DbError> {
+    Ok(ApprovalRequest {
+        id: r.try_get("id")?,
+        kind: r.try_get::<String, _>("kind")?.parse::<ApprovalKind>()?,
+        owner_user_id: r.try_get("owner_user_id")?,
+        bot_id: r.try_get("bot_id")?,
+        run_id: r.try_get("run_id")?,
+        channel_id: r.try_get("channel_id")?,
+        message_id: r.try_get("message_id")?,
+        source_call_id: r.try_get("source_call_id")?,
+        status: r
+            .try_get::<String, _>("status")?
+            .parse::<ApprovalStatus>()?,
+        policy_version: r.try_get("policy_version")?,
+        read_lease_digest: r.try_get("read_lease_digest")?,
+        request_payload: r.try_get("request_payload")?,
+        decision_payload: r.try_get("decision_payload")?,
+        expires_at: r.try_get("expires_at")?,
+        decided_at: r.try_get("decided_at")?,
+        consumed_at: r.try_get("consumed_at")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}

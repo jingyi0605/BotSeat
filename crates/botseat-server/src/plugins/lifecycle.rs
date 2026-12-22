@@ -1,0 +1,1222 @@
+//! Plugin catalog, installation/update/rollback/uninstall, sources, independent drafts,
+//! sanitized ZIP export, skills sync, and custom MCP-JSON preview/import (`FP-071`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use botseat_core::PluginPolicyAction;
+use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus, SpaceType};
+use botseat_core::event_topics;
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{
+    NewEvent, PluginConnection, PluginDraft, PluginInstallation, PluginSource,
+};
+use botseat_db::{EventLogRepo, Spec010PluginRepo};
+use botseat_plugins::connectors::{builtin_plugin_catalog, find_builtin_manifest};
+use botseat_plugins::custom_mcp::{
+    CustomMcpTransport, ensure_stdio_confirmed, parse_custom_mcp_json,
+};
+use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
+use botseat_plugins::manifest::{
+    ComponentKind, ConnectorAuth, ConnectorTransport, MAX_PACKAGE_BYTES, PluginConnectorDef,
+    PluginLocalizedText, PluginManifest, export_sanitized_zip, sha256_hex_bytes, validate_manifest,
+    validate_package_files, validate_zip_package,
+};
+use botseat_plugins::mcp_client::{
+    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::plugins::connection_visible_to;
+use crate::state::AppState;
+
+/// `GET /api/plugins`
+pub async fn list_plugins(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let installed = repo.list_installations().await?;
+    let installed_keys: BTreeSet<&str> = installed.iter().map(|i| i.plugin_key.as_str()).collect();
+    let catalog: Vec<Value> = builtin_plugin_catalog()
+        .into_iter()
+        .map(|m| {
+            let is_installed = installed_keys.contains(m.key.as_str());
+            json!({
+                "key": m.key,
+                "version": m.version,
+                "name": m.name,
+                "description": m.description,
+                "personalModeOnly": m.personal_mode_only,
+                "installed": is_installed,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "plugins": catalog, "installed": installed })))
+}
+
+/// `GET /api/plugin-management`
+pub async fn get_plugin_management(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let installations = repo.list_installations().await?;
+    let drafts = repo.list_drafts().await?;
+    let sources = repo.list_sources().await?;
+    let connections: Vec<PluginConnection> = repo
+        .list_connections(None)
+        .await?
+        .into_iter()
+        .filter(|c| connection_visible_to(c, &auth))
+        .collect();
+    Ok(Json(json!({
+        "installations": installations,
+        "drafts": drafts,
+        "sources": sources,
+        "connections": connections,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerQuery {
+    pub bot_id: Option<Uuid>,
+}
+
+/// `GET /api/plugins/composer?botId=<uuid>`
+pub async fn get_plugins_composer(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<ComposerQuery>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let connections = repo.list_connections(None).await?;
+    let ready: Vec<Value> = connections
+        .into_iter()
+        .filter(|c| c.status == PluginConnectionStatus::Ready && connection_visible_to(c, &auth))
+        .map(|c| {
+            let tools = c
+                .config
+                .get("tool_snapshot")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            json!({
+                "connectionId": c.id,
+                "pluginKey": c.plugin_key,
+                "accountLabel": c.account_label,
+                "tools": tools,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "botId": query.bot_id, "connections": ready })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallPluginRequest {
+    pub plugin_key: Option<String>,
+    pub manifest: Option<PluginManifest>,
+    pub source_id: Option<Uuid>,
+}
+
+/// `POST /api/plugins/install`
+pub async fn install_plugin(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<InstallPluginRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let manifest = match (req.manifest, req.plugin_key) {
+        (Some(m), _) => m,
+        (None, Some(key)) => find_builtin_manifest(&key).ok_or_else(|| {
+            ApiError::not_found(
+                "plugin_not_found",
+                format!("Built-in plugin '{key}' not found"),
+            )
+        })?,
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "invalid_manifest",
+                "Either pluginKey or manifest must be supplied",
+            ));
+        }
+    };
+
+    state.plugins.check_policy(
+        &auth,
+        Some(&manifest.key),
+        PluginPolicyAction::InstallPlugin,
+    )?;
+
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing_envs = collect_existing_global_envs(&repo, Some(&manifest.key)).await?;
+    validate_manifest(&manifest, &existing_envs)?;
+
+    let manifest_val = serde_json::to_value(&manifest)
+        .map_err(|e| ApiError::bad_request("invalid_manifest", e.to_string()))?;
+    let sha = sha256_hex_bytes(manifest_val.to_string().as_bytes());
+    let now = Utc::now();
+
+    // Preserve previous manifest in config if upgrading for rollback support
+    let prev = repo.get_installation(&manifest.key).await?;
+    let mut stored_manifest = manifest_val.clone();
+    if let Some(p) = prev
+        && let Some(obj) = stored_manifest.as_object_mut()
+    {
+        obj.insert("_previousVersion".to_owned(), json!(p.version));
+        obj.insert("_previousManifest".to_owned(), p.manifest);
+    }
+
+    let inst = PluginInstallation {
+        id: new_uuid_v7(),
+        plugin_key: manifest.key.clone(),
+        version: manifest.version.clone(),
+        source_id: req.source_id,
+        status: PluginInstallationStatus::Installed,
+        manifest: stored_manifest,
+        install_path: format!("plugins/{}", manifest.key),
+        sha256: sha,
+        created_at: now,
+        updated_at: now,
+    };
+    repo.upsert_installation(&inst).await?;
+
+    // Sync skills into `14 saved_skills`
+    let skills: Vec<(String, String, Option<String>, String)> = manifest
+        .skills
+        .iter()
+        .map(|s| {
+            (
+                s.slug.clone(),
+                s.name.clone(),
+                s.description.clone(),
+                s.content.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let synced_skills = repo.sync_plugin_skills(&manifest.key, &skills).await?;
+
+    // Ensure at least one default connection exists for MCP connectors (preserving existing credentials on upgrade)
+    let existing_conns: Vec<PluginConnection> = repo
+        .list_connections(Some(&manifest.key))
+        .await?
+        .into_iter()
+        .filter(|c| connection_visible_to(c, &auth))
+        .collect();
+    if existing_conns.is_empty() && !manifest.connections.is_empty() {
+        let conn_def = &manifest.connections[0];
+        let discovered: Vec<DiscoveredMcpTool> = conn_def
+            .tools
+            .iter()
+            .map(|t| DiscoveredMcpTool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+                risk: Some(t.risk),
+                annotations: Some(botseat_plugins::host_gate::McpToolAnnotations {
+                    read_only_hint: t.read_only_hint,
+                    ..Default::default()
+                }),
+                meta: if t.host_only {
+                    Some(json!({"hostOnly": true}))
+                } else {
+                    None
+                },
+            })
+            .collect();
+        let visible = filter_bot_visible_tools(Some(conn_def), &discovered);
+        let conn = PluginConnection {
+            id: new_uuid_v7(),
+            plugin_key: manifest.key.clone(),
+            account_label: manifest.name.en.clone(),
+            status: PluginConnectionStatus::Disconnected,
+            config: json!({
+                "ownerUserId": auth.user_id,
+                "values": {},
+                "tool_snapshot": visible,
+                "runtime_generation": 1,
+            }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        };
+        repo.insert_connection(&conn).await?;
+    }
+
+    let mut tx = state.pool.begin().await?;
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::PLUGIN_INSTALLED.to_owned(),
+            entity_id: Some(manifest.key.clone()),
+            payload: json!({"pluginKey": manifest.key, "version": manifest.version}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "installation": inst,
+            "syncedSkills": synced_skills,
+        })),
+    ))
+}
+
+/// `DELETE /api/plugins/:key`
+pub async fn uninstall_plugin(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, Some(&key), PluginPolicyAction::UninstallPlugin)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    // Cancel pending notifications for all connections of this plugin before deleting
+    for conn in repo.list_connections(Some(&key)).await? {
+        if let Err(err) = repo
+            .cancel_pending_notifications_for_connection(conn.id, "plugin_uninstalled")
+            .await
+        {
+            tracing::warn!(connection_id = %conn.id, error = %err, "Failed cancelling pending notifications during plugin uninstall");
+        }
+    }
+    let deleted = repo.uninstall_plugin(&key).await?;
+    if !deleted {
+        return Err(ApiError::not_found(
+            "plugin_not_found",
+            format!("Plugin '{key}' is not installed"),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await?;
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::PLUGIN_UNINSTALLED.to_owned(),
+            entity_id: Some(key.clone()),
+            payload: json!({"pluginKey": key}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    Ok(Json(json!({ "uninstalled": true, "pluginKey": key })))
+}
+
+/// `POST /api/plugins/:key/update`
+pub async fn update_plugin(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+    Json(manifest): Json<PluginManifest>,
+) -> ApiResult<Json<Value>> {
+    if manifest.key != key {
+        return Err(ApiError::bad_request(
+            "invalid_manifest",
+            "Manifest key does not match URL plugin key",
+        ));
+    }
+    state
+        .plugins
+        .check_policy(&auth, Some(&key), PluginPolicyAction::UpdatePlugin)?;
+    let (_, Json(res)) = install_plugin(
+        State(state),
+        Extension(auth),
+        Json(InstallPluginRequest {
+            plugin_key: Some(key),
+            manifest: Some(manifest),
+            source_id: None,
+        }),
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+/// `POST /api/plugins/:key/rollback`
+pub async fn rollback_plugin(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, Some(&key), PluginPolicyAction::RollbackPlugin)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let current = repo.get_installation(&key).await?.ok_or_else(|| {
+        ApiError::not_found("plugin_not_found", format!("Plugin '{key}' not installed"))
+    })?;
+    let prev_manifest = current
+        .manifest
+        .get("_previousManifest")
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "rollback_unavailable",
+                "No previous version snapshot available for rollback",
+            )
+        })?;
+    let prev_version = current
+        .manifest
+        .get("_previousVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("0.0.0")
+        .to_owned();
+    let rolled = PluginInstallation {
+        version: prev_version,
+        manifest: prev_manifest,
+        updated_at: Utc::now(),
+        ..current
+    };
+    repo.upsert_installation(&rolled).await?;
+    Ok(Json(json!({ "rolledBack": true, "installation": rolled })))
+}
+
+/// `POST /api/plugins/sync`
+pub async fn sync_plugins(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let installations = repo.list_installations().await?;
+    Ok(Json(json!({ "synced": installations.len() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvUpdateItem {
+    pub action: String, // "keep" | "replace" | "clear"
+    pub value: Option<String>,
+}
+
+/// `PUT /api/plugins/:key/environment`
+pub async fn update_plugin_environment(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+    Json(updates): Json<BTreeMap<String, EnvUpdateItem>>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, Some(&key), PluginPolicyAction::ConfigureConnection)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let owner_key = format!("plugin:{key}");
+    let other_names: BTreeSet<String> = repo
+        .list_all_process_secret_names(Some(&owner_key))
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut configured_keys = Vec::new();
+    for (name, item) in updates {
+        if other_names.contains(&name) {
+            return Err(ApiError::conflict(
+                "plugin_env_conflict",
+                format!("Environment variable '{name}' conflicts with another plugin"),
+            ));
+        }
+        match item.action.as_str() {
+            "replace" => {
+                let val = item.value.unwrap_or_default();
+                repo.upsert_process_secret_encrypted(
+                    &owner_key,
+                    &name,
+                    None,
+                    true,
+                    &state.config.auth_secret,
+                    &val,
+                )
+                .await?;
+                configured_keys.push(name);
+            }
+            "clear" => {
+                repo.delete_process_secret(&owner_key, &name).await?;
+            }
+            _ => {
+                configured_keys.push(name);
+            }
+        }
+    }
+    // Never echo secret values
+    Ok(Json(
+        json!({ "ok": true, "configuredKeys": configured_keys }),
+    ))
+}
+
+/// `GET /api/plugins/:key/package`
+pub async fn get_plugin_package(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let inst = repo.get_installation(&key).await?.ok_or_else(|| {
+        ApiError::not_found("plugin_not_found", format!("Plugin '{key}' not installed"))
+    })?;
+    Ok(Json(json!({
+        "pluginKey": inst.plugin_key,
+        "version": inst.version,
+        "sha256": inst.sha256,
+        "manifest": inst.manifest,
+    })))
+}
+
+/// `GET /api/plugins/:key/export` (credential-free sanitized ZIP)
+pub async fn export_plugin_zip(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+) -> ApiResult<Response> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let inst = repo.get_installation(&key).await?.ok_or_else(|| {
+        ApiError::not_found("plugin_not_found", format!("Plugin '{key}' not installed"))
+    })?;
+    let manifest: PluginManifest = serde_json::from_value(inst.manifest).map_err(|e| {
+        ApiError::bad_request("invalid_manifest", format!("Stored manifest invalid: {e}"))
+    })?;
+    let zip_bytes = export_sanitized_zip(&manifest, &BTreeMap::new())?;
+    let mut resp = (StatusCode::OK, zip_bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    Ok(resp)
+}
+
+// -----------------------------------------------------------------------------
+// Independent Plugin Drafts (`61 plugin_drafts`)
+// -----------------------------------------------------------------------------
+
+/// `POST /api/plugin-drafts/archive` (raw ZIP body, strict ≤ 20 MiB + path/symlink/SHA-256 checks)
+pub async fn create_draft_from_archive(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageDraft)?;
+    if body.len() > MAX_PACKAGE_BYTES {
+        return Err(ApiError::payload_too_large(
+            "plugin_package_too_large",
+            format!("Plugin archive exceeds {MAX_PACKAGE_BYTES} bytes"),
+        ));
+    }
+
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing_envs = collect_existing_global_envs(&repo, None).await?;
+    let pkg = validate_zip_package(&body, &existing_envs).map_err(|e| {
+        if e.code() == "plugin_package_too_large" {
+            ApiError::payload_too_large(e.code(), e.message())
+        } else {
+            ApiError::from(e)
+        }
+    })?;
+
+    let now = Utc::now();
+    let draft = PluginDraft {
+        id: new_uuid_v7(),
+        plugin_key: pkg.manifest.key.clone(),
+        source_kind: "archive".to_owned(),
+        manifest: serde_json::to_value(&pkg.manifest).unwrap_or_else(|_| json!({})),
+        archive_sha256: Some(pkg.package_sha256),
+        validation_errors: json!([]),
+        status: "draft".to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_draft(&draft).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "draft": draft }))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDraftFilesRequest {
+    pub files: BTreeMap<String, String>,
+}
+
+/// `POST /api/plugin-drafts/import`
+pub async fn create_draft_from_import(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ImportDraftFilesRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageDraft)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing_envs = collect_existing_global_envs(&repo, None).await?;
+    let byte_files: BTreeMap<String, Vec<u8>> = req
+        .files
+        .into_iter()
+        .map(|(k, v)| (k, v.into_bytes()))
+        .collect();
+    let pkg = validate_package_files(byte_files, &existing_envs).map_err(|e| {
+        if e.code() == "plugin_package_too_large" {
+            ApiError::payload_too_large(e.code(), e.message())
+        } else {
+            ApiError::from(e)
+        }
+    })?;
+
+    let now = Utc::now();
+    let draft = PluginDraft {
+        id: new_uuid_v7(),
+        plugin_key: pkg.manifest.key.clone(),
+        source_kind: "import".to_owned(),
+        manifest: serde_json::to_value(&pkg.manifest).unwrap_or_else(|_| json!({})),
+        archive_sha256: Some(pkg.package_sha256),
+        validation_errors: json!([]),
+        status: "draft".to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_draft(&draft).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "draft": draft }))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportDraftUrlRequest {
+    pub url: String,
+}
+
+/// `POST /api/plugin-drafts/url`
+pub async fn create_draft_from_url(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ImportDraftUrlRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageDraft)?;
+    let parsed = botseat_plugins::url_guard::validate_self_hosted_endpoint(&req.url, true)?;
+    let client = reqwest::Client::builder()
+        .timeout(DEFAULT_HTTP_MCP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| ApiError::unavailable("draft_fetch_failed", e.to_string()))?;
+    let resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| ApiError::unavailable("draft_fetch_failed", e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::unavailable(
+            "draft_fetch_failed",
+            format!("URL returned {}", resp.status()),
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| ApiError::unavailable("draft_fetch_failed", e.to_string()))?;
+    if bytes.len() > MAX_PACKAGE_BYTES {
+        return Err(ApiError::payload_too_large(
+            "plugin_package_too_large",
+            "Remote plugin package exceeds 20 MiB",
+        ));
+    }
+
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing_envs = collect_existing_global_envs(&repo, None).await?;
+    let pkg = if bytes.starts_with(b"PK") {
+        validate_zip_package(&bytes, &existing_envs)?
+    } else {
+        let mut files = BTreeMap::new();
+        files.insert("plugin.json".to_owned(), bytes.to_vec());
+        validate_package_files(files, &existing_envs)?
+    };
+
+    let now = Utc::now();
+    let draft = PluginDraft {
+        id: new_uuid_v7(),
+        plugin_key: pkg.manifest.key.clone(),
+        source_kind: "url".to_owned(),
+        manifest: serde_json::to_value(&pkg.manifest).unwrap_or_else(|_| json!({})),
+        archive_sha256: Some(pkg.package_sha256),
+        validation_errors: json!([]),
+        status: "draft".to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_draft(&draft).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "draft": draft }))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDraftRequest {
+    pub manifest: PluginManifest,
+}
+
+/// `PUT /api/plugin-drafts/:id`
+pub async fn update_draft(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateDraftRequest>,
+) -> ApiResult<Json<Value>> {
+    state.plugins.check_policy(
+        &auth,
+        Some(&req.manifest.key),
+        PluginPolicyAction::ManageDraft,
+    )?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing_envs = collect_existing_global_envs(&repo, Some(&req.manifest.key)).await?;
+    validate_manifest(&req.manifest, &existing_envs)?;
+    let mval = serde_json::to_value(&req.manifest).unwrap_or_else(|_| json!({}));
+    let updated = repo
+        .update_draft(id, &mval, &json!([]), "draft")
+        .await?
+        .ok_or_else(|| ApiError::not_found("draft_not_found", "Plugin draft not found"))?;
+    Ok(Json(json!({ "draft": updated })))
+}
+
+/// `DELETE /api/plugin-drafts/:id`
+pub async fn delete_draft(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageDraft)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    if !repo.delete_draft(id).await? {
+        return Err(ApiError::not_found(
+            "draft_not_found",
+            "Plugin draft not found",
+        ));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// `POST /api/plugin-drafts/:id/install`
+pub async fn install_draft(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let draft = repo
+        .get_draft(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("draft_not_found", "Plugin draft not found"))?;
+    let manifest: PluginManifest = serde_json::from_value(draft.manifest).map_err(|e| {
+        ApiError::bad_request("invalid_manifest", format!("Draft manifest invalid: {e}"))
+    })?;
+    let res = install_plugin(
+        State(state.clone()),
+        Extension(auth),
+        Json(InstallPluginRequest {
+            plugin_key: Some(manifest.key.clone()),
+            manifest: Some(manifest),
+            source_id: None,
+        }),
+    )
+    .await?;
+    repo.delete_draft(id).await?;
+    Ok(res)
+}
+
+/// `GET /api/plugin-drafts/:id/export`
+pub async fn export_draft_zip(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Response> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let draft = repo
+        .get_draft(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("draft_not_found", "Plugin draft not found"))?;
+    let manifest: PluginManifest = serde_json::from_value(draft.manifest).map_err(|e| {
+        ApiError::bad_request("invalid_manifest", format!("Draft manifest invalid: {e}"))
+    })?;
+    let zip_bytes = export_sanitized_zip(&manifest, &BTreeMap::new())?;
+    let mut resp = (StatusCode::OK, zip_bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    Ok(resp)
+}
+
+// -----------------------------------------------------------------------------
+// Plugin Sources (`59 plugin_sources`)
+// -----------------------------------------------------------------------------
+
+/// `GET /api/plugin-sources`
+pub async fn list_sources(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    Ok(Json(json!({ "sources": repo.list_sources().await? })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertSourceRequest {
+    pub name: String,
+    pub kind: Option<String>,
+    pub url: String,
+    pub enabled: Option<bool>,
+}
+
+/// `POST /api/plugin-sources`
+pub async fn create_source(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<UpsertSourceRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
+    botseat_plugins::url_guard::validate_self_hosted_endpoint(&req.url, true)?;
+    let now = Utc::now();
+    let src = PluginSource {
+        id: new_uuid_v7(),
+        name: req.name,
+        kind: req.kind.unwrap_or_else(|| "catalog".to_owned()),
+        url: req.url,
+        enabled: req.enabled.unwrap_or(true),
+        last_synced_at: None,
+        catalog_cache: json!([]),
+        created_at: now,
+        updated_at: now,
+    };
+    Spec010PluginRepo::new(state.pool.clone())
+        .upsert_source(&src)
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "source": src }))))
+}
+
+/// `PUT /api/plugin-sources/:id`
+pub async fn update_source(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpsertSourceRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
+    botseat_plugins::url_guard::validate_self_hosted_endpoint(&req.url, true)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing = repo
+        .get_source(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("plugin_source_not_found", "Plugin source not found"))?;
+    let updated = PluginSource {
+        name: req.name,
+        kind: req.kind.unwrap_or(existing.kind),
+        url: req.url,
+        enabled: req.enabled.unwrap_or(existing.enabled),
+        updated_at: Utc::now(),
+        ..existing
+    };
+    repo.upsert_source(&updated).await?;
+    Ok(Json(json!({ "source": updated })))
+}
+
+/// `DELETE /api/plugin-sources/:id`
+pub async fn delete_source(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
+    if !Spec010PluginRepo::new(state.pool.clone())
+        .delete_source(id)
+        .await?
+    {
+        return Err(ApiError::not_found(
+            "plugin_source_not_found",
+            "Plugin source not found",
+        ));
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+/// `POST /api/plugin-sources/:id/refresh`
+pub async fn refresh_source(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageSource)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let src = repo
+        .get_source(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("plugin_source_not_found", "Plugin source not found"))?;
+    let client = reqwest::Client::builder()
+        .timeout(DEFAULT_HTTP_MCP_TIMEOUT)
+        .build()
+        .map_err(|e| ApiError::unavailable("source_refresh_failed", e.to_string()))?;
+    let resp = client
+        .get(&src.url)
+        .send()
+        .await
+        .map_err(|e| ApiError::unavailable("source_refresh_failed", e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::unavailable(
+            "source_refresh_failed",
+            format!("Plugin source returned {}", resp.status()),
+        ));
+    }
+    let catalog: Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request("invalid_source_catalog", e.to_string()))?;
+    let updated = repo
+        .update_source_catalog(id, &catalog)
+        .await?
+        .ok_or_else(|| ApiError::not_found("plugin_source_not_found", "Plugin source not found"))?;
+    Ok(Json(json!({ "source": updated })))
+}
+
+// -----------------------------------------------------------------------------
+// Custom MCP-JSON Preview & Encrypted Import (`FP-071`, Requirement 2)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMcpPreviewRequest {
+    pub raw_json: String,
+}
+
+/// `POST /api/plugins/custom-mcp/preview`
+pub async fn preview_custom_mcp(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<CustomMcpPreviewRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ImportCustomMcp)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing: BTreeSet<String> = repo
+        .list_connections(None)
+        .await?
+        .into_iter()
+        .map(|c| c.account_label.to_ascii_lowercase())
+        .collect();
+    let outcome = parse_custom_mcp_json(&req.raw_json, &existing);
+    Ok(Json(
+        serde_json::to_value(outcome.preview).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMcpImportRequest {
+    pub raw_json: String,
+    #[serde(default)]
+    pub confirm_stdio_execution: bool,
+    #[serde(default)]
+    pub selected_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub skip_probe: bool,
+}
+
+/// `POST /api/plugins/custom-mcp`
+pub async fn import_custom_mcp(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<CustomMcpImportRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ImportCustomMcp)?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing: BTreeSet<String> = repo
+        .list_connections(None)
+        .await?
+        .into_iter()
+        .map(|c| c.account_label.to_ascii_lowercase())
+        .collect();
+
+    let outcome = parse_custom_mcp_json(&req.raw_json, &existing);
+    if !outcome.preview.errors.is_empty() {
+        return Err(ApiError::bad_request(
+            "custom_mcp_parse_error",
+            "Custom MCP JSON contains syntax or validation errors",
+        )
+        .with_details(json!({ "errors": outcome.preview.errors })));
+    }
+
+    let selected: Vec<_> = outcome
+        .payloads
+        .into_iter()
+        .filter(|p| {
+            if let Some(ref names) = req.selected_names {
+                names.contains(&p.name)
+            } else {
+                !p.disabled && !p.conflict
+            }
+        })
+        .collect();
+
+    ensure_stdio_confirmed(&selected, req.confirm_stdio_execution)?;
+    if auth.space_type == SpaceType::Enterprise
+        && selected
+            .iter()
+            .any(|s| s.transport == CustomMcpTransport::Stdio)
+    {
+        return Err(ApiError::forbidden(
+            "enterprise_stdio_forbidden",
+            "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
+        ));
+    }
+
+    let mut created_connections = Vec::new();
+    let now = Utc::now();
+
+    for srv in selected {
+        let plugin_key = format!(
+            "custom-mcp.{}",
+            srv.name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                })
+                .collect::<String>()
+                .trim_matches('-')
+        );
+        let manifest = PluginManifest {
+            schema_version: 1,
+            key: plugin_key.clone(),
+            version: "1.0.0".to_owned(),
+            name: PluginLocalizedText {
+                en: srv.name.clone(),
+                zh_cn: Some(srv.name.clone()),
+            },
+            description: PluginLocalizedText {
+                en: "Custom MCP server".to_owned(),
+                zh_cn: Some("自定义 MCP 服务".to_owned()),
+            },
+            components: vec![ComponentKind::Mcp],
+            icon_data_url: None,
+            personal_mode_only: false,
+            connections: vec![PluginConnectorDef {
+                id: "custom".to_owned(),
+                transport: match srv.transport {
+                    CustomMcpTransport::Http => ConnectorTransport::Http,
+                    CustomMcpTransport::Stdio => ConnectorTransport::Stdio,
+                },
+                auth: ConnectorAuth::None,
+                endpoint: srv.url.clone(),
+                command: srv.command.clone(),
+                args: srv.args.clone(),
+                persistent_state: false,
+                setup: None,
+                tools: Vec::new(),
+                events: None,
+                drafts: None,
+                notifications: None,
+                messaging: None,
+                device_link: None,
+                work_tracking: None,
+            }],
+            skills: Vec::new(),
+            setup_fields: Vec::new(),
+            upstream: None,
+            runtime_assets: Vec::new(),
+        };
+
+        let manifest_val = serde_json::to_value(&manifest).unwrap_or_else(|_| json!({}));
+        let inst = PluginInstallation {
+            id: new_uuid_v7(),
+            plugin_key: plugin_key.clone(),
+            version: "1.0.0".to_owned(),
+            source_id: None,
+            status: PluginInstallationStatus::Installed,
+            manifest: manifest_val,
+            install_path: format!("custom-mcp/{plugin_key}"),
+            sha256: sha256_hex_bytes(srv.name.as_bytes()),
+            created_at: now,
+            updated_at: now,
+        };
+        repo.upsert_installation(&inst).await?;
+
+        // Real probe (`initialize` + `tools/list`) unless explicitly skipped
+        let mut status = PluginConnectionStatus::Disconnected;
+        let mut visible_tools: Vec<DiscoveredMcpTool> = Vec::new();
+        let mut last_error: Option<String> = None;
+
+        if !req.skip_probe {
+            match srv.transport {
+                CustomMcpTransport::Http => {
+                    if let Some(ref url) = srv.url {
+                        match HttpMcpClient::new(
+                            url.clone(),
+                            srv.headers.clone(),
+                            DEFAULT_HTTP_MCP_TIMEOUT,
+                        ) {
+                            Ok(client) => match client.initialize().await {
+                                Ok(_) => match client.list_tools().await {
+                                    Ok(tools) => {
+                                        visible_tools = filter_bot_visible_tools(None, &tools);
+                                        status = PluginConnectionStatus::Ready;
+                                    }
+                                    Err(e) => {
+                                        status = PluginConnectionStatus::Error;
+                                        last_error = Some(e.to_core_error().message().to_owned());
+                                    }
+                                },
+                                Err(e) => {
+                                    status = PluginConnectionStatus::Error;
+                                    last_error = Some(e.to_core_error().message().to_owned());
+                                }
+                            },
+                            Err(e) => {
+                                status = PluginConnectionStatus::Error;
+                                last_error = Some(e.to_core_error().message().to_owned());
+                            }
+                        }
+                    }
+                }
+                CustomMcpTransport::Stdio => {
+                    if let Some(ref cmd) = srv.command {
+                        let client = StdioMcpClient::new(
+                            cmd.clone(),
+                            srv.args.clone(),
+                            srv.env.clone(),
+                            DEFAULT_HTTP_MCP_TIMEOUT,
+                        );
+                        match client.list_tools().await {
+                            Ok(tools) => {
+                                visible_tools = filter_bot_visible_tools(None, &tools);
+                                status = PluginConnectionStatus::Ready;
+                            }
+                            Err(e) => {
+                                status = PluginConnectionStatus::Error;
+                                last_error = Some(e.to_core_error().message().to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let conn_id = new_uuid_v7();
+        let conn = PluginConnection {
+            id: conn_id,
+            plugin_key: plugin_key.clone(),
+            account_label: srv.name.clone(),
+            status,
+            config: json!({
+                "ownerUserId": auth.user_id,
+                "transport": srv.transport,
+                "url": srv.url,
+                "command": srv.command,
+                "args": srv.args,
+                "env_keys": srv.env.keys().collect::<Vec<_>>(),
+                "header_keys": srv.headers.keys().collect::<Vec<_>>(),
+                "tool_snapshot": visible_tools,
+                "runtime_generation": 1,
+            }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error,
+            created_at: now,
+            updated_at: now,
+        };
+        repo.insert_connection(&conn).await?;
+        // Encrypt env & headers into `plugin_connections.secrets_enc` (zero plaintext stored in config!)
+        repo.set_connection_secrets(
+            conn_id,
+            &state.config.auth_secret,
+            &json!({ "env": srv.env, "headers": srv.headers }),
+        )
+        .await?;
+
+        let saved = repo.get_connection(conn_id).await?.unwrap_or(conn);
+        created_connections.push(saved);
+    }
+
+    let mut tx = state.pool.begin().await?;
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::PLUGIN_CUSTOM_MCP_ADDED.to_owned(),
+            entity_id: None,
+            payload: json!({ "count": created_connections.len() }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "imported": created_connections.len(),
+            "connections": created_connections,
+        })),
+    ))
+}
+
+async fn collect_existing_global_envs(
+    repo: &Spec010PluginRepo,
+    exclude_plugin_key: Option<&str>,
+) -> ApiResult<BTreeSet<String>> {
+    let mut envs: BTreeSet<String> = repo
+        .list_all_process_secret_names(exclude_plugin_key.map(|k| format!("plugin:{k}")).as_deref())
+        .await?
+        .into_iter()
+        .collect();
+    for inst in repo.list_installations().await? {
+        if exclude_plugin_key == Some(inst.plugin_key.as_str()) {
+            continue;
+        }
+        if let Ok(m) = serde_json::from_value::<PluginManifest>(inst.manifest) {
+            for f in m.setup_fields {
+                if let Some(e) = f.environment {
+                    envs.insert(e);
+                }
+            }
+            for c in m.connections {
+                if let Some(s) = c.setup {
+                    for f in s.fields {
+                        if let Some(e) = f.environment {
+                            envs.insert(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(envs)
+}

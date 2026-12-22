@@ -1,0 +1,675 @@
+//! Signed plugin webhooks (`POST /api/plugin-webhooks/:connectionId`),
+//! webhook base URL setting (`GET/PUT /api/server-settings/plugin-webhook-base-url`),
+//! and Requirement 9 Platform Leverage routes (OpenAPI 3.x import, Pipedream/Composio dual-track,
+//! and smart `LazyToolCatalog` view/search/load/pin/permission endpoints).
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use botseat_core::PluginPolicyAction;
+use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus, SettingsNamespace};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{PluginConnection, PluginInstallation, PluginWorkItem};
+use botseat_db::{IdempotencyAcquire, IdempotencyRepo, IdentityRepo, Spec010PluginRepo};
+use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
+use botseat_plugins::lazy_catalog::{CatalogToolEntry, LazyToolCatalog, ToolPinMode};
+use botseat_plugins::managed_catalog::{
+    ComposioConfig, ComposioConnector, ComposioMode, PipedreamConfig, PipedreamConnector,
+};
+use botseat_plugins::manifest::sha256_hex_bytes;
+use botseat_plugins::openapi::{OpenApiAuthConfig, parse_openapi_3x};
+use botseat_plugins::permission_gate::ToolPermissionMode;
+use botseat_plugins::url_guard::validate_self_hosted_endpoint;
+use botseat_plugins::work_tracking::{
+    MAX_WEBHOOK_PAYLOAD_BYTES, RawExternalWorkSession, reduce_external_work_session,
+    verify_plugin_webhook,
+};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::plugins::{
+    connection_visible_to, load_owner_tool_catalog_state, save_owner_lazy_catalog_config,
+    save_owner_tool_permission,
+};
+use crate::state::AppState;
+
+// =============================================================================
+// Webhook Base URL Settings (`system_settings(namespace = 'automation_webhook_settings')`)
+// =============================================================================
+
+/// `GET /api/server-settings/plugin-webhook-base-url`
+pub async fn get_plugin_webhook_base_url(
+    State(state): State<AppState>,
+    Extension(_auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let setting = IdentityRepo::new(state.pool.clone())
+        .get_setting(SettingsNamespace::AutomationWebhookSettings)
+        .await?;
+    let base_url = setting
+        .as_ref()
+        .and_then(|s| s.value.get("pluginWebhookBaseUrl"))
+        .and_then(Value::as_str);
+    Ok(Json(json!({ "pluginWebhookBaseUrl": base_url })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutWebhookBaseUrlRequest {
+    pub plugin_webhook_base_url: Option<String>,
+}
+
+/// `PUT /api/server-settings/plugin-webhook-base-url`
+pub async fn put_plugin_webhook_base_url(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<PutWebhookBaseUrlRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    let normalized = match req.plugin_webhook_base_url.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let parsed = validate_self_hosted_endpoint(raw, true)?;
+            Some(parsed.as_str().trim_end_matches('/').to_owned())
+        }
+        _ => None,
+    };
+    let identity = IdentityRepo::new(state.pool.clone());
+    let mut val = identity
+        .get_setting(SettingsNamespace::AutomationWebhookSettings)
+        .await?
+        .map(|s| s.value)
+        .unwrap_or_else(|| json!({}));
+    if !val.is_object() {
+        val = json!({});
+    }
+    val["pluginWebhookBaseUrl"] = json!(normalized);
+    identity
+        .upsert_setting(SettingsNamespace::AutomationWebhookSettings, &val)
+        .await?;
+    Ok(Json(json!({ "pluginWebhookBaseUrl": normalized })))
+}
+
+// =============================================================================
+// Public Signed Plugin Webhook Receiver (`POST /api/plugin-webhooks/:connectionId`)
+// =============================================================================
+
+/// `POST /api/plugin-webhooks/:connectionId`
+/// Enforces:
+/// 1. Body size ≤ 64 KiB (`413 webhook_payload_too_large`)
+/// 2. `hmac-sha256-timestamp-dot-body` signature (`±300s` + constant-time verify, `401 invalid_webhook_signature`)
+/// 3. `idempotency_keys(scope, key)` 24h deduplication on `(connection_id, event_id)`
+/// 4. Declarative 7-state reduction, Bot attribution via local `plugin_invocations`,
+///    and atomic `plugin_work.changed` public event emission.
+pub async fn receive_plugin_webhook(
+    State(state): State<AppState>,
+    Path(connection_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    if body.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return Err(ApiError::payload_too_large(
+            "webhook_payload_too_large",
+            format!("Webhook payload exceeds {MAX_WEBHOOK_PAYLOAD_BYTES} bytes"),
+        ));
+    }
+
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let webhook_secret = secrets
+        .get("WEBHOOK_SECRET")
+        .or_else(|| secrets.get("webhookSecret"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::unauthorized(
+                "invalid_webhook_signature",
+                "Webhook secret is not configured on this connection",
+            )
+        })?;
+
+    let ts_str = headers
+        .get("x-botseat-timestamp")
+        .or_else(|| headers.get("x-webhook-timestamp"))
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::unauthorized(
+                "invalid_webhook_signature",
+                "Missing webhook timestamp header",
+            )
+        })?;
+    let ts_secs: i64 = ts_str.trim().parse().map_err(|_| {
+        ApiError::unauthorized(
+            "invalid_webhook_signature",
+            "Invalid webhook timestamp header",
+        )
+    })?;
+    let sig_hex = headers
+        .get("x-botseat-signature")
+        .or_else(|| headers.get("x-webhook-signature"))
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::unauthorized(
+                "invalid_webhook_signature",
+                "Missing webhook signature header",
+            )
+        })?;
+
+    verify_plugin_webhook(
+        webhook_secret.as_bytes(),
+        ts_secs,
+        sig_hex,
+        &body,
+        Utc::now(),
+    )?;
+
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request("invalid_webhook_json", e.to_string()))?;
+
+    let event_id = payload
+        .get("eventId")
+        .or_else(|| payload.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| sha256_hex_bytes(&body));
+
+    // 24h idempotency deduplication via `05 idempotency_keys`
+    let idem_repo = IdempotencyRepo::new(state.pool.clone());
+    let scope = format!("plugin_webhook:{connection_id}");
+    let body_hash = sha256_hex_bytes(&body);
+    let acquired = idem_repo
+        .begin(&scope, &event_id, &body_hash, 24 * 60 * 60)
+        .await?;
+    let IdempotencyAcquire::Acquired { lease_stamp } = acquired else {
+        return Ok(Json(json!({
+            "accepted": true,
+            "duplicate": true,
+            "eventId": event_id,
+        })));
+    };
+
+    // Reduce work session & resolve trusted Bot attribution strictly from local `plugin_invocations`
+    let mut work_item_id = None;
+    let mut emitted_event = false;
+
+    if let Some(session_val) = payload.get("session")
+        && let Ok(raw_session) =
+            serde_json::from_value::<RawExternalWorkSession>(session_val.clone())
+        && let Some(reduced) = reduce_external_work_session(&raw_session)
+    {
+        let created_by_tool = payload
+            .get("createdByTool")
+            .and_then(Value::as_str)
+            .unwrap_or("start_session");
+        let call_id_hint = payload.get("sourceCallId").and_then(Value::as_str);
+        let bot_attr = repo
+            .find_bot_attribution(connection_id, created_by_tool, call_id_hint)
+            .await?;
+
+        let now = Utc::now();
+        let wi = PluginWorkItem {
+            id: new_uuid_v7(),
+            connection_id,
+            external_id: reduced.external_id.clone(),
+            agent_type: reduced.agent_type.clone(),
+            bot_id: bot_attr.map(|(b, _)| b),
+            state: reduced.state.as_str().to_owned(),
+            attention: reduced.attention.map(|a| a.as_str().to_owned()),
+            summary: json!({
+                "title": raw_session.title,
+                "revision": reduced.revision,
+                "attribution": if bot_attr.is_some() { "bot" } else { "external" },
+                "agentIconDataUrl": reduced.agent_icon_data_url,
+            }),
+            updated_at: now,
+            created_at: now,
+        };
+        let (saved, changed) = repo
+            .upsert_work_item_and_emit_event(&wi, &conn.plugin_key, reduced.revision)
+            .await?;
+        work_item_id = Some(saved.id);
+        emitted_event = changed;
+        if changed {
+            state.wakeup.notify();
+        }
+    }
+
+    let response_body = json!({
+        "accepted": true,
+        "duplicate": false,
+        "eventId": event_id,
+        "workItemId": work_item_id,
+        "pluginWorkChangedEmitted": emitted_event,
+    });
+    idem_repo
+        .complete(&scope, &event_id, lease_stamp, 200, &response_body)
+        .await?;
+
+    Ok(Json(response_body))
+}
+
+// =============================================================================
+// Requirement 9: Platform Leverage Routes (OpenAPI 3.x, Pipedream, Composio, LazyToolCatalog)
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOpenApiRequest {
+    pub name: String,
+    pub spec_text: String,
+    pub base_url_override: Option<String>,
+    #[serde(default)]
+    pub auth: Option<OpenApiAuthConfig>,
+    #[serde(default)]
+    pub allow_private_endpoint: bool,
+}
+
+/// `POST /api/plugins/openapi/import` (zero new tables — reuses `plugin_installations` & `plugin_connections`)
+pub async fn import_openapi_connector(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ImportOpenApiRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ImportOpenApi)?;
+
+    let mut parsed = parse_openapi_3x(req.spec_text.as_bytes())?;
+    if let Some(ref ov) = req.base_url_override
+        && !ov.trim().is_empty()
+    {
+        parsed.base_url = ov.trim_end_matches('/').to_owned();
+    }
+    let tools = parsed.to_discovered_tools();
+    let plugin_key = format!(
+        "openapi.{}",
+        req.name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            })
+            .collect::<String>()
+            .trim_matches('-')
+    );
+    let now = Utc::now();
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+
+    repo.upsert_installation(&PluginInstallation {
+        id: new_uuid_v7(),
+        plugin_key: plugin_key.clone(),
+        version: parsed.version.clone(),
+        source_id: None,
+        status: PluginInstallationStatus::Installed,
+        manifest: json!({
+            "schemaVersion": 1,
+            "key": plugin_key,
+            "version": parsed.version,
+            "kind": "openapi_3x",
+            "title": parsed.title,
+        }),
+        install_path: format!("openapi/{plugin_key}"),
+        sha256: sha256_hex_bytes(req.spec_text.as_bytes()),
+        created_at: now,
+        updated_at: now,
+    })
+    .await?;
+
+    let conn_id = new_uuid_v7();
+    let conn = PluginConnection {
+        id: conn_id,
+        plugin_key: plugin_key.clone(),
+        account_label: req.name,
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": auth.user_id,
+            "kind": "openapi_3x",
+            "baseUrl": parsed.base_url,
+            "openapiSpec": parsed,
+            "tool_snapshot": tools,
+            "allowPrivateEndpoint": req.allow_private_endpoint,
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_connection(&conn).await?;
+
+    let auth_cfg = req.auth.unwrap_or(OpenApiAuthConfig::None);
+    repo.set_connection_secrets(
+        conn_id,
+        &state.config.auth_secret,
+        &serde_json::to_value(&auth_cfg).unwrap_or_else(|_| json!({})),
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "connection": conn,
+            "toolCount": tools.len(),
+            "tools": tools,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectPipedreamRequest {
+    pub app_slug: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub project_id: String,
+    pub environment: Option<String>,
+    pub api_base_url: Option<String>,
+    pub remote_mcp_url: Option<String>,
+}
+
+/// `POST /api/plugins/managed-catalog/pipedream/connect`
+pub async fn connect_pipedream_app(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ConnectPipedreamRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state.plugins.check_policy(
+        &auth,
+        Some(&format!("pipedream.{}", req.app_slug)),
+        PluginPolicyAction::ManageManagedCatalog,
+    )?;
+
+    let cfg = PipedreamConfig {
+        client_id: req.client_id,
+        client_secret: req.client_secret.clone(),
+        project_id: req.project_id,
+        environment: req.environment.unwrap_or_else(|| "production".to_owned()),
+        api_base_url: req.api_base_url.unwrap_or_else(|| {
+            botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_API_BASE.to_owned()
+        }),
+        remote_mcp_url: req.remote_mcp_url.unwrap_or_else(|| {
+            botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_MCP_URL.to_owned()
+        }),
+    };
+    let pd = PipedreamConnector::new(cfg.clone())?;
+    let discovered = pd.discover_app_tools(&auth.user_id, &req.app_slug).await?;
+    let visible = filter_bot_visible_tools(None, &discovered);
+
+    let now = Utc::now();
+    let conn_id = new_uuid_v7();
+    let plugin_key = format!("pipedream.{}", req.app_slug);
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = PluginConnection {
+        id: conn_id,
+        plugin_key,
+        account_label: format!("Pipedream: {}", req.app_slug),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": auth.user_id,
+            "managedProvider": "pipedream",
+            "appSlug": req.app_slug,
+            "remoteMcpUrl": cfg.remote_mcp_url,
+            "tool_snapshot": visible,
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_connection(&conn).await?;
+    repo.set_connection_secrets(
+        conn_id,
+        &state.config.auth_secret,
+        &json!({ "clientSecret": req.client_secret }),
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "connection": conn, "tools": visible })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectComposioRequest {
+    pub mode: String, // "personal_mcp" | "managed_catalog"
+    pub api_key: String,
+    pub mcp_url: Option<String>,
+    pub api_base_url: Option<String>,
+}
+
+/// `POST /api/plugins/managed-catalog/composio/connect`
+pub async fn connect_composio_app(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ConnectComposioRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    state.plugins.check_policy(
+        &auth,
+        Some("composio"),
+        PluginPolicyAction::ManageManagedCatalog,
+    )?;
+
+    let mode = match req.mode.as_str() {
+        "managed_catalog" => ComposioMode::ManagedCatalog,
+        _ => ComposioMode::PersonalMcp,
+    };
+    let cfg = ComposioConfig {
+        mode,
+        api_key: req.api_key.clone(),
+        mcp_url: req.mcp_url.unwrap_or_else(|| {
+            botseat_plugins::managed_catalog::COMPOSIO_PERSONAL_MCP_URL.to_owned()
+        }),
+        api_base_url: req.api_base_url.unwrap_or_else(|| {
+            botseat_plugins::managed_catalog::COMPOSIO_DEFAULT_API_BASE.to_owned()
+        }),
+    };
+    let comp = ComposioConnector::new(cfg.clone())?;
+    let discovered = comp.discover_tools().await?;
+    let visible = filter_bot_visible_tools(None, &discovered);
+
+    let now = Utc::now();
+    let conn_id = new_uuid_v7();
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = PluginConnection {
+        id: conn_id,
+        plugin_key: "composio".to_owned(),
+        account_label: "Composio".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": auth.user_id,
+            "managedProvider": "composio",
+            "mode": req.mode,
+            "mcpUrl": cfg.mcp_url,
+            "tool_snapshot": visible,
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_connection(&conn).await?;
+    repo.set_connection_secrets(
+        conn_id,
+        &state.config.auth_secret,
+        &json!({ "apiKey": req.api_key }),
+    )
+    .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "connection": conn, "tools": visible })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogViewQuery {
+    pub task_context: Option<String>,
+    pub threshold: Option<usize>,
+}
+
+async fn build_live_catalog(
+    state: &AppState,
+    auth: &AuthContext,
+    threshold_override: Option<usize>,
+) -> ApiResult<LazyToolCatalog> {
+    let (mut cfg, _) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
+    if let Some(t) = threshold_override {
+        cfg.threshold = t;
+    }
+    let mut catalog = LazyToolCatalog::new(cfg);
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    for conn in repo.list_connections(None).await? {
+        if conn.status != PluginConnectionStatus::Ready || !connection_visible_to(&conn, auth) {
+            continue;
+        }
+        let tools: Vec<DiscoveredMcpTool> = conn
+            .config
+            .get("tool_snapshot")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        for tool in tools {
+            catalog.register_tool(CatalogToolEntry {
+                tool_id: format!("{}:{}", conn.plugin_key, tool.name),
+                group: conn.plugin_key.clone(),
+                connection_id: conn.id.to_string(),
+                plugin_key: conn.plugin_key.clone(),
+                descriptor: tool,
+            });
+        }
+    }
+    Ok(catalog)
+}
+
+/// `GET /api/plugins/tool-catalog/view`
+pub async fn get_lazy_tool_catalog_view(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(q): Query<CatalogViewQuery>,
+) -> ApiResult<Json<Value>> {
+    let catalog = build_live_catalog(&state, &auth, q.threshold).await?;
+    let view = catalog.resolve_view(q.task_context.as_deref().unwrap_or(""), Utc::now());
+    Ok(Json(
+        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogSearchRequest {
+    pub query: Option<String>,
+    pub group: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `POST /api/plugins/tool-catalog/search`
+pub async fn search_lazy_tool_catalog(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<CatalogSearchRequest>,
+) -> ApiResult<Json<Value>> {
+    let catalog = build_live_catalog(&state, &auth, None).await?;
+    let hits = catalog.search(
+        req.query.as_deref(),
+        req.group.as_deref(),
+        req.limit.unwrap_or(50),
+    );
+    Ok(Json(json!({ "hits": hits })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogLoadRequest {
+    pub tool_ids: Vec<String>,
+}
+
+/// `POST /api/plugins/tool-catalog/load`
+pub async fn load_lazy_tool_catalog(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<CatalogLoadRequest>,
+) -> ApiResult<Json<Value>> {
+    let catalog = build_live_catalog(&state, &auth, None).await?;
+    let res = catalog.load_tools(&req.tool_ids)?;
+    Ok(Json(
+        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPinOverrideRequest {
+    pub tool_id: String,
+    pub mode: ToolPinMode,
+    pub threshold: Option<usize>,
+}
+
+/// `PUT /api/plugins/tool-catalog/pin` (persists per-owner to `system_settings(namespace = 'tool_catalog')` — 0 new tables!)
+pub async fn set_tool_pin_override(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SetPinOverrideRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    let (mut cfg, _) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
+    if let Some(t) = req.threshold {
+        cfg.threshold = t.max(1);
+    }
+    if req.mode == ToolPinMode::Auto {
+        cfg.pin_overrides.remove(&req.tool_id);
+    } else {
+        cfg.pin_overrides.insert(req.tool_id.clone(), req.mode);
+    }
+    let snapshot = save_owner_lazy_catalog_config(&state.pool, &auth.user_id, &cfg).await?;
+    Ok(Json(json!({ "ok": true, "config": snapshot })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPermissionOverrideRequest {
+    pub tool_id: String,
+    pub mode: ToolPermissionMode,
+}
+
+/// `PUT /api/plugins/tool-catalog/permission` (persists per-owner to `system_settings(namespace = 'tool_catalog')`)
+pub async fn set_tool_permission_override(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SetPermissionOverrideRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    save_owner_tool_permission(&state.pool, &auth.user_id, &req.tool_id, req.mode).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "toolId": req.tool_id,
+        "mode": req.mode,
+    })))
+}

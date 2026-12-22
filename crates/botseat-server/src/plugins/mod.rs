@@ -1,0 +1,623 @@
+//! Spec 010 HTTP routes, lifecycle services, OAuth 2.1 / Device Link, External Drafts,
+//! Bitwarden per-read approval gate, signed webhooks, and Requirement 9 Platform Leverage.
+
+pub mod connections;
+pub mod drafts_and_bitwarden;
+pub mod lifecycle;
+pub mod oauth_and_device;
+pub mod webhooks_and_catalog;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use botseat_core::enums::SettingsNamespace;
+use botseat_core::models::PluginConnection;
+use botseat_core::{
+    DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook, PluginPolicyAction,
+    PluginPolicyRequest,
+};
+use botseat_db::IdentityRepo;
+use botseat_plugins::lazy_catalog::LazyCatalogConfig;
+use botseat_plugins::permission_gate::{ToolPermissionGate, ToolPermissionMode};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+/// Single-use OAuth 2.1 state record bound to initiating user/session & connection.
+#[derive(Debug, Clone)]
+pub struct PendingOAuthState {
+    pub connection_id: Uuid,
+    pub owner_user_id: String,
+    pub session_id: Option<String>,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub token_endpoint: Option<String>,
+    pub client_id: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Two-stage plugin file transfer state (`prepare` -> `execute` -> `completed` | `uncertain`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedFileTransfer {
+    pub call_id: String,
+    pub connection_id: Uuid,
+    pub direction: String,
+    pub asset_sha256: String,
+    pub byte_size: u64,
+    pub fingerprint: String,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Ephemeral server-side secure-fill lease holding a real Bitwarden credential
+/// fetched after owner approval so plaintext NEVER leaves the server boundary.
+#[derive(Debug, Clone)]
+pub struct SecureFillLease {
+    pub owner_user_id: String,
+    pub connection_id: Uuid,
+    pub item_id: String,
+    pub field: String,
+    pub value: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Shared in-process state for Spec 010 plugin routes & runtime gates.
+/// Persistent OpenAPI specs, lazy catalog pin overrides, and permission gate overrides
+/// are stored in PG17 (`plugin_connections.config` & `system_settings('tool_catalog')`).
+pub struct PluginServerState {
+    pub policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
+    pub oauth_states: Mutex<HashMap<String, PendingOAuthState>>,
+    pub file_transfers: Mutex<HashMap<String, PreparedFileTransfer>>,
+    pub secure_fill_leases: Mutex<HashMap<String, SecureFillLease>>,
+}
+
+impl Default for PluginServerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginServerState {
+    pub fn new() -> Self {
+        Self {
+            policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
+            oauth_states: Mutex::new(HashMap::new()),
+            file_transfers: Mutex::new(HashMap::new()),
+            secure_fill_leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_policy_hook(policy_hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
+        Self {
+            policy_hook,
+            ..Self::new()
+        }
+    }
+
+    /// Evaluate the unified enterprise plugin policy hook across all management/runtime entrypoints.
+    pub fn check_policy(
+        &self,
+        auth: &AuthContext,
+        plugin_key: Option<&str>,
+        action: PluginPolicyAction,
+    ) -> ApiResult<()> {
+        let req = PluginPolicyRequest::new(
+            auth.space_type,
+            auth.enterprise_id.clone(),
+            auth.user_id.clone(),
+            plugin_key.map(str::to_owned),
+            action,
+        );
+        self.policy_hook.authorize(&req)?;
+        Ok(())
+    }
+}
+
+/// Enforce strict owner isolation on a `plugin_connections` row (`P1-3`).
+pub fn ensure_connection_owner(conn: &PluginConnection, auth: &AuthContext) -> ApiResult<()> {
+    if let Some(owner) = conn.config.get("ownerUserId").and_then(Value::as_str)
+        && !owner.is_empty()
+        && owner != auth.user_id
+    {
+        return Err(ApiError::forbidden(
+            "connection_owner_forbidden",
+            "Plugin connection belongs to another user",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether a `plugin_connections` row is visible to `auth` in list/catalog views (`P1-3`).
+pub fn connection_visible_to(conn: &PluginConnection, auth: &AuthContext) -> bool {
+    match conn.config.get("ownerUserId").and_then(Value::as_str) {
+        Some(owner) if !owner.is_empty() => owner == auth.user_id,
+        _ => true,
+    }
+}
+
+/// Canonical deterministic JSON serialization (sorted object keys) for `argsHash` computation.
+pub fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_string(&map[k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// Load persisted per-owner `LazyCatalogConfig` and `ToolPermissionGate` from
+/// `system_settings(namespace = 'tool_catalog')` (`P1-2`, zero new tables).
+pub async fn load_owner_tool_catalog_state(
+    pool: &PgPool,
+    owner_user_id: &str,
+) -> ApiResult<(LazyCatalogConfig, ToolPermissionGate)> {
+    let setting = IdentityRepo::new(pool.clone())
+        .get_setting(SettingsNamespace::ToolCatalog)
+        .await?;
+    let Some(root) = setting.map(|s| s.value) else {
+        return Ok((LazyCatalogConfig::default(), ToolPermissionGate::new()));
+    };
+    let owner_obj = root
+        .get("owners")
+        .and_then(|o| o.get(owner_user_id))
+        .and_then(Value::as_object);
+
+    let lazy_cfg = owner_obj
+        .and_then(|o| o.get("lazyCatalog"))
+        .and_then(|v| serde_json::from_value::<LazyCatalogConfig>(v.clone()).ok())
+        .unwrap_or_default();
+
+    let mut gate = ToolPermissionGate::new();
+    if let Some(perms) = owner_obj
+        .and_then(|o| o.get("permissions"))
+        .and_then(Value::as_object)
+    {
+        for (tool_id, mode_val) in perms {
+            if let Ok(mode) = serde_json::from_value::<ToolPermissionMode>(mode_val.clone()) {
+                gate.set_mode(tool_id.clone(), mode);
+            }
+        }
+    }
+    Ok((lazy_cfg, gate))
+}
+
+/// Atomically persist per-owner `LazyCatalogConfig` into `system_settings(namespace = 'tool_catalog')`
+/// using a single PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` with `jsonb_set` (zero lost updates under concurrency, `P2-1`).
+pub async fn save_owner_lazy_catalog_config(
+    pool: &PgPool,
+    owner_user_id: &str,
+    cfg: &LazyCatalogConfig,
+) -> ApiResult<Value> {
+    let cfg_val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+    sqlx::query(
+        r#"
+        INSERT INTO system_settings (namespace, value, updated_at)
+        VALUES (
+            $1,
+            jsonb_build_object(
+                'owners',
+                jsonb_build_object($2::text, jsonb_build_object('lazyCatalog', $3::jsonb))
+            ),
+            now()
+        )
+        ON CONFLICT (namespace) DO UPDATE SET
+            value = jsonb_set(
+                CASE
+                    WHEN jsonb_typeof(system_settings.value) = 'object'
+                         AND jsonb_typeof(system_settings.value->'owners') = 'object'
+                    THEN system_settings.value
+                    ELSE jsonb_build_object('owners', '{}'::jsonb)
+                END,
+                ARRAY['owners', $2::text],
+                COALESCE(
+                    CASE
+                        WHEN jsonb_typeof(system_settings.value->'owners'->$2::text) = 'object'
+                        THEN system_settings.value->'owners'->$2::text
+                        ELSE '{}'::jsonb
+                    END,
+                    '{}'::jsonb
+                ) || jsonb_build_object('lazyCatalog', $3::jsonb),
+                true
+            ),
+            updated_at = now()
+        "#,
+    )
+    .bind(SettingsNamespace::ToolCatalog.as_str())
+    .bind(owner_user_id)
+    .bind(&cfg_val)
+    .execute(pool)
+    .await?;
+    Ok(cfg_val)
+}
+
+/// Atomically persist a per-owner `ToolPermissionMode` override into `system_settings(namespace = 'tool_catalog')`
+/// using a single PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` with `jsonb_set` (zero lost updates under concurrency, `P2-1`).
+pub async fn save_owner_tool_permission(
+    pool: &PgPool,
+    owner_user_id: &str,
+    tool_id: &str,
+    mode: ToolPermissionMode,
+) -> ApiResult<()> {
+    let mode_val = serde_json::to_value(mode).unwrap_or_else(|_| json!("ask"));
+    sqlx::query(
+        r#"
+        INSERT INTO system_settings (namespace, value, updated_at)
+        VALUES (
+            $1,
+            jsonb_build_object(
+                'owners',
+                jsonb_build_object(
+                    $2::text,
+                    jsonb_build_object('permissions', jsonb_build_object($3::text, $4::jsonb))
+                )
+            ),
+            now()
+        )
+        ON CONFLICT (namespace) DO UPDATE SET
+            value = jsonb_set(
+                CASE
+                    WHEN jsonb_typeof(system_settings.value) = 'object'
+                         AND jsonb_typeof(system_settings.value->'owners') = 'object'
+                    THEN system_settings.value
+                    ELSE jsonb_build_object('owners', '{}'::jsonb)
+                END,
+                ARRAY['owners', $2::text],
+                COALESCE(
+                    CASE
+                        WHEN jsonb_typeof(system_settings.value->'owners'->$2::text) = 'object'
+                        THEN system_settings.value->'owners'->$2::text
+                        ELSE '{}'::jsonb
+                    END,
+                    '{}'::jsonb
+                ) || jsonb_build_object(
+                    'permissions',
+                    COALESCE(
+                        CASE
+                            WHEN jsonb_typeof(system_settings.value->'owners'->$2::text->'permissions') = 'object'
+                            THEN system_settings.value->'owners'->$2::text->'permissions'
+                            ELSE '{}'::jsonb
+                        END,
+                        '{}'::jsonb
+                    ) || jsonb_build_object($3::text, $4::jsonb)
+                ),
+                true
+            ),
+            updated_at = now()
+        "#,
+    )
+    .bind(SettingsNamespace::ToolCatalog.as_str())
+    .bind(owner_user_id)
+    .bind(tool_id)
+    .bind(&mode_val)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Unified dispatcher for `POST /api/plugins/custom-mcp` bridging Spec 010 (`rawJson` import)
+/// and Spec 011 Enterprise Plugin Center (`{ name, url }` / `enterprise_custom_mcp_blocked`).
+async fn dispatch_custom_mcp_post(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(payload): Json<Value>,
+) -> ApiResult<Response> {
+    if payload.get("rawJson").is_some() {
+        let req: lifecycle::CustomMcpImportRequest = serde_json::from_value(payload)
+            .map_err(|e| ApiError::bad_request("invalid_custom_mcp_request", e.to_string()))?;
+        let resp = lifecycle::import_custom_mcp(State(state), Extension(auth), Json(req)).await?;
+        Ok(resp.into_response())
+    } else {
+        crate::enterprise::plugin_routes::post_add_custom_mcp(
+            State(state),
+            Extension(auth),
+            Json(payload),
+        )
+        .await
+    }
+}
+
+/// Unified dispatcher for `DELETE /api/plugins/{key}` bridging Spec 010 cleanup
+/// and Spec 011 Enterprise Plugin Center (`canUninstall = true`, always permitted).
+async fn dispatch_uninstall_plugin(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if state.config.is_enterprise() {
+        crate::enterprise::plugin_routes::delete_uninstall_plugin(State(state), Path(key)).await
+    } else {
+        lifecycle::uninstall_plugin(State(state), Extension(auth), Path(key)).await
+    }
+}
+
+/// Mount all Spec 010 routes under canonical `/api/*` (transparently aliased from `/api/v0/*`).
+pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        // Catalog, installations, environment, export & custom MCP-JSON (`FP-071`)
+        .route("/api/plugins", get(lifecycle::list_plugins))
+        .route(
+            "/api/plugin-management",
+            get(lifecycle::get_plugin_management),
+        )
+        .route(
+            "/api/plugins/composer",
+            get(lifecycle::get_plugins_composer),
+        )
+        .route("/api/plugins/install", post(lifecycle::install_plugin))
+        .route("/api/plugins/sync", post(lifecycle::sync_plugins))
+        .route(
+            "/api/plugins/custom-mcp/preview",
+            post(lifecycle::preview_custom_mcp),
+        )
+        .route("/api/plugins/custom-mcp", post(dispatch_custom_mcp_post))
+        .route("/api/plugins/{key}", delete(dispatch_uninstall_plugin))
+        .route("/api/plugins/{key}/update", post(lifecycle::update_plugin))
+        .route(
+            "/api/plugins/{key}/rollback",
+            post(lifecycle::rollback_plugin),
+        )
+        .route(
+            "/api/plugins/{key}/environment",
+            put(lifecycle::update_plugin_environment),
+        )
+        .route(
+            "/api/plugins/{key}/package",
+            get(lifecycle::get_plugin_package),
+        )
+        .route(
+            "/api/plugins/{key}/export",
+            get(lifecycle::export_plugin_zip),
+        )
+        // Dedicated plugin drafts (`61 plugin_drafts`)
+        .route(
+            "/api/plugin-drafts/archive",
+            post(lifecycle::create_draft_from_archive)
+                .layer(DefaultBodyLimit::max(21 * 1024 * 1024)),
+        )
+        .route(
+            "/api/plugin-drafts/import",
+            post(lifecycle::create_draft_from_import),
+        )
+        .route(
+            "/api/plugin-drafts/url",
+            post(lifecycle::create_draft_from_url),
+        )
+        .route(
+            "/api/plugin-drafts/{id}",
+            put(lifecycle::update_draft).delete(lifecycle::delete_draft),
+        )
+        .route(
+            "/api/plugin-drafts/{id}/install",
+            post(lifecycle::install_draft),
+        )
+        .route(
+            "/api/plugin-drafts/{id}/export",
+            get(lifecycle::export_draft_zip),
+        )
+        // Plugin sources (`59 plugin_sources`)
+        .route(
+            "/api/plugin-sources",
+            get(lifecycle::list_sources).post(lifecycle::create_source),
+        )
+        .route(
+            "/api/plugin-sources/{id}",
+            put(lifecycle::update_source).delete(lifecycle::delete_source),
+        )
+        .route(
+            "/api/plugin-sources/{id}/refresh",
+            post(lifecycle::refresh_source),
+        )
+        // Connections, configuration, multi-account, DSH pairing, messaging, notifications & invocations
+        .route(
+            "/api/plugin-connections/status",
+            get(connections::batch_connection_status),
+        )
+        .route(
+            "/api/plugin-connections/{id}/configuration",
+            get(connections::get_connection_configuration)
+                .put(connections::put_connection_configuration),
+        )
+        .route(
+            "/api/plugin-connections/{id}/configure",
+            post(connections::post_configure_connection),
+        )
+        .route(
+            "/api/plugin-connections/{id}/connect",
+            post(connections::connect_connection),
+        )
+        .route(
+            "/api/plugin-connections/{id}/disconnect",
+            post(connections::disconnect_connection),
+        )
+        .route(
+            "/api/plugin-connections/{id}/restart",
+            post(connections::restart_connection),
+        )
+        .route(
+            "/api/plugin-connections/{id}/test",
+            post(connections::test_connection),
+        )
+        .route(
+            "/api/plugin-connections/{id}/accounts",
+            post(connections::create_connection_account),
+        )
+        .route(
+            "/api/plugin-connections/{id}/account",
+            patch(connections::rename_connection_account)
+                .delete(connections::delete_connection_account),
+        )
+        .route(
+            "/api/plugin-connections/{id}/instructions",
+            patch(connections::patch_connection_instructions),
+        )
+        .route(
+            "/api/plugin-connections/{id}/invoke",
+            post(connections::invoke_plugin_tool),
+        )
+        .route(
+            "/api/plugin-connections/{id}/dsh-pair",
+            post(connections::post_dsh_pair),
+        )
+        .route(
+            "/api/plugin-connections/{id}/messaging",
+            get(connections::get_messaging_binding)
+                .put(connections::put_messaging_binding)
+                .delete(connections::delete_messaging_binding),
+        )
+        .route(
+            "/api/plugin-connections/{id}/notifications",
+            get(connections::get_notification_subscription)
+                .put(connections::put_notification_subscription),
+        )
+        .route(
+            "/api/plugin-connections/{id}/notifications/test",
+            post(connections::test_notification_subscription),
+        )
+        // OAuth 2.1, manual-auth, CSP callback page, Device Link & two-stage File Transfers (`FP-073`)
+        .route(
+            "/api/plugin-connections/{id}/authenticate",
+            post(oauth_and_device::start_oauth),
+        )
+        .route(
+            "/api/plugin-connections/{id}/authenticate/callback",
+            post(oauth_and_device::post_oauth_callback),
+        )
+        .route(
+            "/api/plugin-connections/{id}/authenticate/manual",
+            post(oauth_and_device::post_manual_auth),
+        )
+        .route(
+            "/api/plugin-connections/{id}/manual-auth",
+            post(oauth_and_device::post_manual_auth),
+        )
+        .route(
+            "/api/plugin-connections/{id}/authenticate/cancel",
+            post(oauth_and_device::cancel_oauth),
+        )
+        .route(
+            "/api/plugin-oauth/callback",
+            get(oauth_and_device::get_oauth_callback_page),
+        )
+        .route(
+            "/api/plugin-connections/{id}/device-link/poll",
+            post(oauth_and_device::poll_device_link),
+        )
+        .route(
+            "/api/plugin-connections/{id}/device-link/cancel",
+            post(oauth_and_device::cancel_device_link),
+        )
+        .route(
+            "/api/plugin-connections/{id}/file-transfers/prepare",
+            post(oauth_and_device::prepare_file_transfer),
+        )
+        .route(
+            "/api/plugin-connections/{id}/file-transfers/execute",
+            post(oauth_and_device::execute_file_transfer),
+        )
+        // External draft review cards & Bitwarden per-read approval gate (`FP-073`, `FP-074`)
+        .route(
+            "/api/external-drafts",
+            post(drafts_and_bitwarden::create_external_draft),
+        )
+        .route(
+            "/api/channel-messages/{mid}/external-draft",
+            post(drafts_and_bitwarden::handle_external_draft_action),
+        )
+        .route(
+            "/api/bitwarden/search",
+            post(drafts_and_bitwarden::search_bitwarden_items),
+        )
+        .route(
+            "/api/bitwarden/request-approval",
+            post(drafts_and_bitwarden::request_bitwarden_approval),
+        )
+        .route(
+            "/api/bitwarden/read",
+            post(drafts_and_bitwarden::read_bitwarden_credential),
+        )
+        .route(
+            "/api/approvals/{id}/approve",
+            post(drafts_and_bitwarden::approve_approval_request),
+        )
+        .route(
+            "/api/approvals/{id}/deny",
+            post(drafts_and_bitwarden::deny_approval_request),
+        )
+        // Signed plugin webhooks, webhook base URL setting, & Requirement 9 Platform Leverage (`FP-074`, `FP-075`)
+        .route(
+            "/api/server-settings/plugin-webhook-base-url",
+            get(webhooks_and_catalog::get_plugin_webhook_base_url)
+                .put(webhooks_and_catalog::put_plugin_webhook_base_url),
+        )
+        .route(
+            "/api/plugin-webhooks/{connection_id}",
+            post(webhooks_and_catalog::receive_plugin_webhook)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
+            "/api/plugins/openapi/import",
+            post(webhooks_and_catalog::import_openapi_connector),
+        )
+        .route(
+            "/api/plugins/managed-catalog/pipedream/connect",
+            post(webhooks_and_catalog::connect_pipedream_app),
+        )
+        .route(
+            "/api/plugins/managed-catalog/composio/connect",
+            post(webhooks_and_catalog::connect_composio_app),
+        )
+        .route(
+            "/api/plugins/tool-catalog/view",
+            get(webhooks_and_catalog::get_lazy_tool_catalog_view),
+        )
+        .route(
+            "/api/plugins/tool-catalog/search",
+            post(webhooks_and_catalog::search_lazy_tool_catalog),
+        )
+        .route(
+            "/api/plugins/tool-catalog/load",
+            post(webhooks_and_catalog::load_lazy_tool_catalog),
+        )
+        .route(
+            "/api/plugins/tool-catalog/pin",
+            put(webhooks_and_catalog::set_tool_pin_override),
+        )
+        .route(
+            "/api/plugins/tool-catalog/permission",
+            put(webhooks_and_catalog::set_tool_permission_override),
+        )
+}

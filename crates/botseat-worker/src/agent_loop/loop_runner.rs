@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::plugins::PluginToolBridge;
 use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHandle};
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -248,6 +249,7 @@ pub struct NativeAgentLoop {
     model: Arc<dyn ModelTurnProvider>,
     sandbox: Arc<dyn SandboxExecutionDriver>,
     web_search: Option<Arc<dyn WebSearchProvider>>,
+    plugin_tools: Option<Arc<dyn PluginToolBridge>>,
     http: reqwest::Client,
     pool: Option<PgPool>,
     catalog: DynamicToolCatalog,
@@ -267,6 +269,7 @@ impl NativeAgentLoop {
             model,
             sandbox,
             web_search: None,
+            plugin_tools: None,
             http,
             pool: None,
             catalog: DynamicToolCatalog::with_defaults(),
@@ -280,6 +283,11 @@ impl NativeAgentLoop {
 
     pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
         self.web_search = Some(provider);
+        self
+    }
+
+    pub fn with_plugin_tool_bridge(mut self, bridge: Arc<dyn PluginToolBridge>) -> Self {
+        self.plugin_tools = Some(bridge);
         self
     }
 
@@ -334,7 +342,15 @@ impl NativeAgentLoop {
                 cfg.compaction_reserve_tokens,
                 cfg.requested_max_output_tokens,
             );
-            let available_tools = self.catalog.visible_tools(sandbox_enabled);
+            let mut available_tools = self.catalog.visible_tools(sandbox_enabled);
+            if let Some(bridge) = &self.plugin_tools {
+                match bridge.visible_plugin_tools(user_prompt).await {
+                    Ok(ptools) => available_tools.extend(ptools),
+                    Err(err) => {
+                        warn!(error = %err, "Failed loading visible plugin tools for agent turn");
+                    }
+                }
+            }
             let model_out = self
                 .model
                 .next_turn(&ModelTurnInput {
@@ -409,17 +425,29 @@ impl NativeAgentLoop {
 
                 let norm_args = normalize_tool_arguments(&call.arguments);
                 let exec_res = self
-                    .dispatch_tool(&call.tool_name, &norm_args, cfg, sandbox_handle)
+                    .dispatch_tool(
+                        &call.call_id,
+                        &call.tool_name,
+                        &norm_args,
+                        cfg,
+                        sandbox_handle,
+                    )
                     .await;
 
                 sequence += 1;
                 match exec_res {
                     Ok(raw_out) => {
-                        let fenced = if self.catalog.is_untrusted_tool(&call.tool_name) {
-                            wrap_untrusted_tool_output(&call.tool_name, &raw_out)
-                        } else {
-                            raw_out
-                        };
+                        let is_plugin_tool = call.tool_name.contains(':')
+                            || matches!(
+                                call.tool_name.as_str(),
+                                "catalog_search" | "catalog_load" | "catalog_execute"
+                            );
+                        let fenced =
+                            if self.catalog.is_untrusted_tool(&call.tool_name) || is_plugin_tool {
+                                wrap_untrusted_tool_output(&call.tool_name, &raw_out)
+                            } else {
+                                raw_out
+                            };
                         records[idx].completed = true;
                         records[idx].output = Some(fenced.clone());
                         messages.push(AgentTurnMessage {
@@ -501,6 +529,7 @@ impl NativeAgentLoop {
 
     async fn dispatch_tool(
         &mut self,
+        call_id: &str,
         tool_name: &str,
         args: &Value,
         cfg: &AgentTurnConfig,
@@ -543,6 +572,14 @@ impl NativeAgentLoop {
                 ));
             };
             return provider.search(query, max_results).await;
+        }
+
+        if let Some(bridge) = &self.plugin_tools
+            && let Some(plugin_out) = bridge
+                .execute_plugin_tool(call_id, tool_name, args, cfg)
+                .await?
+        {
+            return Ok(plugin_out);
         }
 
         // Sandbox primitives routed through `SandboxExecutionDriver` (ZERO LLM keys passed!)

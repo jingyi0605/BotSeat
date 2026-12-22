@@ -437,6 +437,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -536,18 +537,34 @@ dependencies = [
 name = "botseat-plugins"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "async-trait",
  "axum",
+ "base64 0.22.1",
  "botseat-core",
+ "bytes",
+ "chrono",
  "flate2",
  "hex",
+ "percent-encoding",
+ "proptest",
+ "regex",
  "reqwest",
+ "ring",
+ "schemars",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
+ "uuid",
+ "yaml-rust2",
+ "zip",
 ]
 
 [[package]]

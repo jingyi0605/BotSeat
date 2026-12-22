@@ -5,18 +5,39 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "botseat-connector"
+path = "src/bin/botseat-connector.rs"
+
 [dependencies]
+aes = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
 botseat-core = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }
+percent-encoding = { workspace = true }
+regex = { workspace = true }
 reqwest = { workspace = true }
+ring = { workspace = true }
+schemars = { workspace = true }
+semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+yaml-rust2 = { workspace = true }
+zip = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+proptest = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }

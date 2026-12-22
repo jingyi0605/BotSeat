@@ -13,8 +13,8 @@
 | 1 | **微信 iLink** | `wechat` | `stdio`（持久状态）+ `none` | 无静态字段，凭据由二维码配对原子写入 `0600` 隔离目录 | `deviceLink` 5 工具 + `messaging.inbound.pollTool` + `messaging.outbound.deliverTool` | `connection_status`、`list_peers`（只读）；仅允许 `https://*.weixin.qq.com` 域名禁重定向；落盘队列 500 条 / 1 GiB 背压；AES-128-ECB 媒体加解密；单条 1800 字分片与 60s/20 条限速；24h 窗口 + 每日续期提醒 |
 | 2 | **飞书 Bot / 通知** | `feishu-bot`、`feishu-notify` | `stdio` + `none` | Bot：`FEISHU_APP_ID`、`FEISHU_APP_SECRET*`；通知：`FEISHU_WEBHOOK_URL*`、`FEISHU_WEBHOOK_SECRET*` | `feishu-bot`：`messaging.*` + `notifications.deliverTool` + `events.pollTool`；`feishu-notify`：`notifications.deliverTool` | 长连接无需公网；一次性配对码绑定所有者单聊；群通知强制加签；同平台对话已送达自动抑制通知防双发；仅暴露 `list_peers`/`connection_status` |
 | 3 | **钉钉 Bot / 通知 / 个人工作区** | `dingtalk-bot`、`dingtalk-notify`、`dingtalk-workspace` | Bot/通知：`stdio` + `none`；工作区：`skills`（托管 `dws` CLI） | Bot：`DINGTALK_CLIENT_ID`、`DINGTALK_CLIENT_SECRET*`；通知：`DINGTALK_WEBHOOK_URL*`、`DINGTALK_WEBHOOK_SECRET*`；工作区：本机 OAuth 扫码态 | `dingtalk-bot`：`messaging.*` + `notifications.deliverTool` + `events.pollTool`；`dingtalk-notify`：`notifications.deliverTool` | Stream 模式无需公网；配对码单聊与强制加签群通知；`dingtalk-workspace` 固定 `dws` 版本与 SHA-256 校验，覆盖待办、消息、Drive/在线文档受控读写与便携授权包单次迁移清理 |
-| 4 | **Email（IMAP/SMTP）** | `email` | `stdio` + `none` | `EMAIL_ADDRESS`、`EMAIL_PASSWORD*`、`EMAIL_USERNAME`、`IMAP_SERVER`、`SMTP_SERVER`、`OWNER_ADDRESSES` | `events.pollTool`（`poll_new_mail`，`source: email`）+ `drafts.tool`（`send_reviewed_email`，`platform: email`） | 邮件检索/读取/附件/草稿；DMARC 核验识别所有者邮件；所有正式发送强制经 `ExternalDraftService` 审阅卡片（或显式白名单）；调用 `create_draft` 自动附加 `connector-draft-reminder` |
-| 5 | **Bitwarden / Vaultwarden** | `bitwarden` | `builtin`（`botseat://bitwarden`）+ 私有受限执行器 | 每实例独立 5 受保护字段：`BW_SERVER_URL`（纯 HTTPS origin）、`BW_EMAIL`、`BW_CLIENT_ID`、`BW_CLIENT_SECRET*`、`BW_MASTER_PASSWORD*` | 受保护字段与包装脚本全部宿主托管，零 MCP 通用命名空间暴露 | 仅只读 5 动作（`status`/`search`/`username`/`password`/`totp`）；严格校验 Login 类型；读取前强制 `RequestBitwardenReadApproval` 按实例+项审批；明文仅入浏览器安全填充路径，绝不入模型上下文或普通 Shell |
+| 4 | **Email（IMAP/SMTP）** | `email` | `stdio` + `none`（当前实现：`SMTP_GATEWAY_URL` / `IMAP_DRAFT_URL` HTTP 网关形态，原生 `lettre`/IMAP 协议直连为后续迭代项） | `EMAIL_ADDRESS`、`EMAIL_PASSWORD*`、`EMAIL_USERNAME`、`IMAP_SERVER`、`SMTP_SERVER`、`SMTP_GATEWAY_URL`、`OWNER_ADDRESSES` | `events.pollTool`（`poll_new_mail`，`source: email`）+ `drafts.tool`（`send_reviewed_email`，`platform: email`） | 邮件检索/读取/附件/草稿；DMARC 核验识别所有者邮件；所有正式发送强制经 `ExternalDraftService` 审阅卡片（或显式白名单）；调用 `create_draft` 自动附加 `connector-draft-reminder` |
+| 5 | **Bitwarden / Vaultwarden** | `bitwarden` | `builtin`（`botseat://bitwarden`）+ Vault HTTP API（当前支持返回明文字段的 Vault 管理 API + 按次审批/摘要/租约门禁；`EncString` 主密码 KDF 解密与 `botseat-computer` 消费端为后续联调项） | 每实例独立 5 受保护字段：`BW_SERVER_URL`（纯 HTTPS origin）、`BW_EMAIL`、`BW_CLIENT_ID`、`BW_CLIENT_SECRET*`、`BW_MASTER_PASSWORD*` | 受保护字段与包装脚本全部宿主托管，零 MCP 通用命名空间暴露 | 仅只读 5 动作（`status`/`search`/`username`/`password`/`totp`）；严格校验 Login 类型；读取前强制 `RequestBitwardenReadApproval` 按实例+项+`readLeaseDigest`+`botId`/`runId` 审批；明文仅存服务端短期安全填充租约，绝不入 HTTP 响应、模型上下文或普通 Shell |
 | 6 | **Notion** | `notion` | `http`（Remote MCP：`https://mcp.notion.com/mcp`）+ `oauth`（公开客户端动态注册） | 无静态密钥，OAuth PKCE 动态签发 Token 存于 `secrets_enc` | 无 | 页面/数据库搜索、创建、查询、任务与会议沉淀 14 个上游工作流技能（按 SHA-256 校验锁定） |
 | 7 | **GitHub** | `github` | `http`（Remote MCP：`https://api.githubcopilot.com/mcp/`）+ `token` | `token*`（Fine-Grained PAT） | 无 | 仓库检索、代码阅读、Issue 与 PR 协作；遵循 Token 最小仓库授权边界 |
 | 8 | **NAS / WebDAV** | `webdav-nas` | `stdio` + `none` | `WEBDAV_BASE_URL`（公网 HTTPS / 局域网 HTTP）、`WEBDAV_USERNAME`、`WEBDAV_PASSWORD*`、`WEBDAV_ROOT_PATH`（可选） | 无 | 基于 RFC 4918 WebDAV 协议提供目录浏览、属性查看、文件读取、受控上传/创建目录/移动/删除；删除与覆盖明确标注 `destructive` 风险；防路径穿越与单次读取大小限制 |
@@ -112,11 +112,16 @@
 
 ---
 
-## 6. `FP-075` 与 `FP-076` 延后清单及通用 MCP 替代边界
+## 6. `FP-075` 平台生态杠杆承接、`FP-076` 延后边界与首期实现边界说明
 
-经产品裁决，以下两项条目在首期标记为 **`DEFER`**，不纳入 `botseat-plugins` 内置维护，但通过 `Spec 010` 交付的通用能力提供清晰平滑的替代路径：
+1. **`FP-075`（平台杠杆承接，2026-12-22 升级）**：不再手写维护海外长尾原生插件，统一通过 `Spec 010` 需求 9（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x JSON/YAML 零代码连接器与智能 `LazyToolCatalog`）承接。
+2. **`FP-076`（`DEFER`）**：X 公开搜索（`x-search`）归入二期或外部插件仓，首期通过自定义 MCP-JSON 与 `Spec 008` 网页工具替代。
+3. **首期实现边界与后续联调登记**：
+   - **R-1（Bitwarden）**：当前支持返回明文字段的 Vault 管理 API + 服务端按次审批 / `readLeaseDigest` / `botId` 门禁（HTTP 响应零明文）；`EncString` 主密码 KDF 客户端解密与 `botseat-computer` 浏览器安全填充消费端登记为后续联调项；
+   - **R-2（Email）**：当前为经 `validate_ssrf_safe_url` 与草稿审阅二次验真保护的 `SMTP_GATEWAY_URL` / `IMAP_DRAFT_URL` HTTP 网关形态；原生 `lettre` SMTP / IMAP 协议直连登记为后续迭代项；
+   - **P2-7（`stdio` 隔离）**：个人模式采用 `env_clear()` 白名单隔离单机直跑（含 `botseat-connector` 二进制），企业模式严格禁止服务端直跑 `stdio`（`403 enterprise_stdio_forbidden`）；`botseat-computer` 沙箱代理隔离登记为后续增强形态。
 
-| 编号 | 延后范围 | 延后原因 | 首期替代接入路径 |
+| 编号 | 延后/平台承接范围 | 处置口径 | 接入与替代路径 |
 | --- | --- | --- | --- |
 | **`FP-075`** | 海外/长尾原生插件：1Password、Plaid、Ramp、Granola、Linear、Slack、Google 全家桶（Calendar / Drive / Docs / Sheets / Slides / Maps）、Signal、WhatsApp | 海外金融/通讯协议维护成本高、部分依赖重型上游 OAuth 审批或特定逆向协议，首期聚焦国内高频与自托管核心 14 类连接器 | 1. **Remote MCP**：Linear、Slack、Plaid 等官方远程 MCP 可直接通过 `FP-071` 自定义 MCP-JSON（`url` + OAuth/Bearer Header）一键导入；<br>2. **Packaged / Local stdio MCP**：1Password、Google Workspace 社区 MCP Server 可通过自定义 MCP-JSON（`command`/`args`/`env`）或可移植 ZIP 包导入，复用宿主加密凭据、工具发现与企业策略门禁；<br>3. **同位原生替代**：密码库首期以 Bitwarden/Vaultwarden 替代，日历同步由 `Spec 005` CalDAV 覆盖，地图由高德/OSM 覆盖，IM 由微信/飞书/钉钉覆盖 |
 | **`FP-076`** | X 公开搜索插件（`x-search`） | 外部平台检索接口波动频繁，非首期主链路刚需，归入二期或独立外部插件仓 | 1. 通过 `Spec 008` 网页搜索/抓取多提供商（Brave/Exa/Perplexity/Firecrawl）覆盖公开信息检索；<br>2. 如有官方或社区 X MCP Server，可直接经 `FP-071` 自定义 MCP-JSON 接入 |

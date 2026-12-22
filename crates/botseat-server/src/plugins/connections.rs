@@ -1,0 +1,1457 @@
+//! Connection status, configuration (zero plaintext secret echo), multi-account management,
+//! DSH-WEB LAN pairing, external messaging bindings, notification subscriptions, and
+//! host-gated / permission-gated idempotent tool invocation.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use axum::Json;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
+use botseat_core::PluginPolicyAction;
+use botseat_core::enums::{
+    ApprovalKind, ApprovalStatus, BotStatus, MessageSenderKind, MessageStatus,
+    PluginConnectionStatus, PluginInvocationStatus, SpaceType,
+};
+use botseat_core::event_topics;
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{
+    ApprovalRequest, ExternalMessagingBinding, NewEvent, PluginConnection, PluginInvocation,
+};
+use botseat_db::{EventLogRepo, Spec010PluginRepo};
+use botseat_plugins::connectors::comm::EmailConnectorClient;
+use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
+use botseat_plugins::connectors::{
+    NotificationChannelKind, NotificationChannelRequest, deliver_outbound_notification,
+    find_builtin_manifest,
+};
+use botseat_plugins::external_messaging::validate_reminder_time;
+use botseat_plugins::host_gate::{
+    DiscoveredMcpTool, ToolInvocationContext, filter_bot_visible_tools,
+};
+use botseat_plugins::manifest::{PluginConnectorDef, PluginManifest, sha256_hex_bytes};
+use botseat_plugins::mcp_client::{
+    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+};
+use botseat_plugins::notifications::{
+    NotificationCategory, NotificationSubscriptionConfig, PluginNotificationDeliveryInput,
+};
+use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiParsedSpec};
+use botseat_plugins::permission_gate::ToolGateDecision;
+use botseat_plugins::url_guard::{validate_bitwarden_server_origin, validate_self_hosted_endpoint};
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::plugins::drafts_and_bitwarden::resolve_owner_bot_dm_channel;
+use crate::plugins::{
+    canonical_json_string, connection_visible_to, ensure_connection_owner,
+    load_owner_tool_catalog_state,
+};
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct BatchStatusQuery {
+    pub id: Option<String>,
+}
+
+/// `GET /api/plugin-connections/status?id=uuid1,uuid2` (max 50 IDs)
+pub async fn batch_connection_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<BatchStatusQuery>,
+) -> ApiResult<Json<Value>> {
+    let raw = query.id.unwrap_or_default();
+    let ids: Vec<Uuid> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            Uuid::parse_str(s).map_err(|_| {
+                ApiError::bad_request("invalid_connection_id", format!("Invalid UUID '{s}'"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    if ids.len() > 50 {
+        return Err(ApiError::bad_request(
+            "too_many_connection_ids",
+            "Maximum 50 connection IDs per status query",
+        ));
+    }
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conns = repo.list_connections_by_ids(&ids).await?;
+    let statuses: Vec<Value> = conns
+        .into_iter()
+        .filter(|c| connection_visible_to(c, &auth))
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "pluginKey": c.plugin_key,
+                "accountLabel": c.account_label,
+                "status": c.status,
+                "lastError": c.last_error,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "connections": statuses })))
+}
+
+/// `GET /api/plugin-connections/:id/configuration` (NEVER echoes plaintext secrets!)
+pub async fn get_connection_configuration(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let secret_presence: BTreeMap<String, Value> = secrets
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    let configured = match v {
+                        Value::String(s) => !s.is_empty(),
+                        Value::Object(o) => !o.is_empty(),
+                        Value::Null => false,
+                        _ => true,
+                    };
+                    (k.clone(), json!({ "configured": configured }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(Json(json!({
+        "connectionId": conn.id,
+        "pluginKey": conn.plugin_key,
+        "accountLabel": conn.account_label,
+        "status": conn.status,
+        "values": conn.config.get("values").cloned().unwrap_or_else(|| json!({})),
+        "secrets": secret_presence,
+        "instructions": conn.config.get("instructions").cloned().unwrap_or(Value::Null),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretEdit {
+    pub mode: String, // "keep" | "replace" | "clear"
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureConnectionRequest {
+    #[serde(default)]
+    pub values: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretEdit>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+}
+
+/// `PUT /api/plugin-connections/:id/configuration` & `POST /api/plugin-connections/:id/configure`
+pub async fn put_connection_configuration(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ConfigureConnectionRequest>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::ConfigureConnection,
+    )?;
+
+    // Enforce strict URL rules per connector family
+    if conn.plugin_key == "bitwarden"
+        && let Some(raw_url) = req.values.get("BW_SERVER_URL").and_then(Value::as_str)
+    {
+        let allow_local_test = req
+            .values
+            .get("BW_ALLOW_LOCAL_TEST_HTTP")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        validate_bitwarden_url(raw_url, allow_local_test)?;
+    }
+    for url_key in [
+        "WEBDAV_BASE_URL",
+        "SIYUAN_BASE_URL",
+        "HA_BASE_URL",
+        "CODEXHOST_BASE_URL",
+        "T3_CODE_BASE_URL",
+        "MCP_URL",
+        "GOTIFY_SERVER_URL",
+        "NTFY_SERVER_URL",
+        "BARK_SERVER_URL",
+    ] {
+        if let Some(raw_url) = req.values.get(url_key).and_then(Value::as_str)
+            && !raw_url.trim().is_empty()
+        {
+            validate_self_hosted_endpoint(raw_url, true)?;
+        }
+    }
+
+    let mut existing_secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if !existing_secrets.is_object() {
+        existing_secrets = json!({});
+    }
+    let sec_map = existing_secrets.as_object_mut().unwrap();
+    for (k, edit) in req.secrets {
+        match edit.mode.as_str() {
+            "replace" => {
+                sec_map.insert(k, json!(edit.value.unwrap_or_default()));
+            }
+            "clear" => {
+                sec_map.remove(&k);
+            }
+            _ => {}
+        }
+    }
+
+    let mut cfg = conn.config.clone();
+    if !cfg.is_object() {
+        cfg = json!({});
+    }
+    cfg["values"] = serde_json::to_value(&req.values).unwrap_or_else(|_| json!({}));
+
+    repo.set_connection_secrets(id, &state.config.auth_secret, &existing_secrets)
+        .await?;
+    repo.update_connection_state(id, PluginConnectionStatus::Disconnected, &cfg, None, None)
+        .await?;
+    if let Some(label) = req.account_label {
+        repo.rename_connection_account(id, &label).await?;
+    }
+
+    // Return masked configuration view (zero plaintext secrets)
+    get_connection_configuration(State(state), Extension(auth), Path(id)).await
+}
+
+pub async fn post_configure_connection(
+    state: State<AppState>,
+    auth: Extension<AuthContext>,
+    id: Path<Uuid>,
+    req: Json<ConfigureConnectionRequest>,
+) -> ApiResult<Json<Value>> {
+    put_connection_configuration(state, auth, id, req).await
+}
+
+/// `POST /api/plugin-connections/:id/connect`
+pub async fn connect_connection(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state
+        .plugins
+        .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
+
+    if auth.space_type == SpaceType::Enterprise
+        && conn
+            .config
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.trim().is_empty())
+    {
+        return Err(ApiError::forbidden(
+            "enterprise_stdio_forbidden",
+            "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
+        ));
+    }
+
+    let mut cfg = conn.config.clone();
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+
+    // If HTTP MCP endpoint is configured, run real initialize + tools/list probe
+    if let Some(endpoint) = cfg
+        .get("url")
+        .or_else(|| cfg.get("values").and_then(|v| v.get("MCP_URL")))
+        .and_then(Value::as_str)
+        && !endpoint.trim().is_empty()
+    {
+        let secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let mut headers = BTreeMap::new();
+        if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
+            for (k, v) in hdrs {
+                if let Some(s) = v.as_str() {
+                    headers.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        if let Some(tok) = secrets
+            .get("API_TOKEN")
+            .or_else(|| secrets.get("access_token"))
+            .and_then(Value::as_str)
+            && !tok.is_empty()
+        {
+            headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
+        }
+        let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        client
+            .initialize()
+            .await
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        let discovered = client
+            .list_tools()
+            .await
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        let visible = filter_bot_visible_tools(conn_def.as_ref(), &discovered);
+        cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+    } else if let Some(ref def) = conn_def {
+        let declared: Vec<DiscoveredMcpTool> = def
+            .tools
+            .iter()
+            .map(|t| DiscoveredMcpTool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+                risk: Some(t.risk),
+                annotations: Some(botseat_plugins::host_gate::McpToolAnnotations {
+                    read_only_hint: t.read_only_hint,
+                    ..Default::default()
+                }),
+                meta: if t.host_only {
+                    Some(json!({"hostOnly": true}))
+                } else {
+                    None
+                },
+            })
+            .collect();
+        let visible = filter_bot_visible_tools(Some(def), &declared);
+        cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+    }
+
+    let updated = repo
+        .update_connection_state(id, PluginConnectionStatus::Ready, &cfg, None, None)
+        .await?
+        .unwrap_or(conn);
+
+    let mut tx = state.pool.begin().await?;
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::PLUGIN_CONNECTION_READY.to_owned(),
+            entity_id: Some(id.to_string()),
+            payload: json!({"connectionId": id, "pluginKey": updated.plugin_key}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    Ok(Json(json!({ "connection": updated })))
+}
+
+/// `POST /api/plugin-connections/:id/disconnect`
+pub async fn disconnect_connection(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::Disconnect,
+    )?;
+
+    // Immediately cancel pending outbound notifications for disconnected connection (Req 8.2)
+    let cancelled = repo
+        .cancel_pending_notifications_for_connection(id, "connection_disconnected")
+        .await?;
+    let updated = repo
+        .update_connection_state(
+            id,
+            PluginConnectionStatus::Disconnected,
+            &conn.config,
+            None,
+            None,
+        )
+        .await?
+        .unwrap_or(conn);
+
+    let mut tx = state.pool.begin().await?;
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::PLUGIN_CONNECTION_DISCONNECTED.to_owned(),
+            entity_id: Some(id.to_string()),
+            payload: json!({"connectionId": id, "cancelledNotifications": cancelled}),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    Ok(Json(
+        json!({ "connection": updated, "cancelledNotifications": cancelled }),
+    ))
+}
+
+/// `POST /api/plugin-connections/:id/restart`
+pub async fn restart_connection(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    let mut cfg = conn.config.clone();
+    let next_gen = cfg
+        .get("runtime_generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        + 1;
+    cfg["runtime_generation"] = json!(next_gen);
+    repo.update_connection_state(id, conn.status, &cfg, None, None)
+        .await?;
+    connect_connection(State(state), Extension(auth), Path(id)).await
+}
+
+/// `POST /api/plugin-connections/:id/test`
+pub async fn test_connection(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::TestConnection,
+    )?;
+
+    if conn.plugin_key == "bitwarden" {
+        let raw_url = conn
+            .config
+            .get("values")
+            .and_then(|v| v.get("BW_SERVER_URL"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ApiError::bad_request("invalid_bitwarden_server_url", "BW_SERVER_URL is required")
+            })?;
+        let allow_local_test = conn
+            .config
+            .get("values")
+            .and_then(|v| v.get("BW_ALLOW_LOCAL_TEST_HTTP"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        validate_bitwarden_url(raw_url, allow_local_test)?;
+    }
+
+    let updated = repo
+        .update_connection_state(id, PluginConnectionStatus::Ready, &conn.config, None, None)
+        .await?
+        .unwrap_or(conn);
+    Ok(Json(json!({ "ok": true, "connection": updated })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLabelRequest {
+    pub account_label: String,
+}
+
+/// `POST /api/plugin-connections/:id/accounts` (clone additional account under same plugin)
+pub async fn create_connection_account(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AccountLabelRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let base = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&base, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&base.plugin_key),
+        PluginPolicyAction::ConfigureConnection,
+    )?;
+    let now = Utc::now();
+    let created = PluginConnection {
+        id: new_uuid_v7(),
+        plugin_key: base.plugin_key,
+        account_label: req.account_label,
+        status: PluginConnectionStatus::Disconnected,
+        config: json!({
+            "ownerUserId": auth.user_id,
+            "values": {},
+            "tool_snapshot": [],
+            "runtime_generation": 1,
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_connection(&created).await?;
+    Ok((StatusCode::CREATED, Json(json!({ "connection": created }))))
+}
+
+/// `PATCH /api/plugin-connections/:id/account`
+pub async fn rename_connection_account(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AccountLabelRequest>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&existing, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&existing.plugin_key),
+        PluginPolicyAction::ConfigureConnection,
+    )?;
+    let updated = repo
+        .rename_connection_account(id, &req.account_label)
+        .await?
+        .unwrap_or(existing);
+    Ok(Json(json!({ "connection": updated })))
+}
+
+/// `DELETE /api/plugin-connections/:id/account`
+pub async fn delete_connection_account(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let existing = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&existing, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&existing.plugin_key),
+        PluginPolicyAction::ConfigureConnection,
+    )?;
+    if let Err(err) = repo
+        .cancel_pending_notifications_for_connection(id, "connection_deleted")
+        .await
+    {
+        tracing::warn!(connection_id = %id, error = %err, "Failed cancelling pending notifications during connection deletion");
+    }
+    repo.delete_connection(id).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstructionsRequest {
+    pub instructions: Option<String>,
+}
+
+/// `PATCH /api/plugin-connections/:id/instructions`
+pub async fn patch_connection_instructions(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<InstructionsRequest>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::ConfigureConnection,
+    )?;
+    let mut cfg = conn.config.clone();
+    cfg["instructions"] = json!(req.instructions);
+    let updated = repo
+        .update_connection_state(id, conn.status, &cfg, None, conn.last_error.as_deref())
+        .await?
+        .unwrap_or(conn);
+    Ok(Json(json!({ "connection": updated })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvokeToolRequest {
+    pub call_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    pub bot_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    #[serde(default)]
+    pub research_readonly: bool,
+}
+
+/// `POST /api/plugin-connections/:id/invoke`
+/// Enforces:
+/// 1. Connection owner isolation (`403 connection_owner_forbidden`)
+/// 2. `EnterprisePluginPolicyHook` + Enterprise strict prohibition on server-side `stdio` execution
+/// 3. `HostOnlyToolSet` isolation (`403 plugin_host_tool_unsupported` / `404 plugin_tool_not_found`)
+/// 4. `research_readonly` filter (`403 readonly_mcp_tool_required`)
+/// 5. Tiered Read=`Allow` / Write=`Ask` server-side atomic approval (`approval_requests` `approved -> consumed`)
+/// 6. Idempotent `call_id` (`409 plugin_call_conflict` if reused for a different tool)
+/// 7. Real dispatch to persisted OpenAPI 3.x, Remote HTTP MCP, isolated Stdio MCP, or built-in connector protocol clients
+pub async fn invoke_plugin_tool(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<InvokeToolRequest>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    if conn.status != PluginConnectionStatus::Ready {
+        return Err(ApiError::conflict(
+            "plugin_connection_not_ready",
+            format!(
+                "Connection '{}' is not ready (status: {})",
+                conn.account_label, conn.status
+            ),
+        ));
+    }
+
+    if auth.space_type == SpaceType::Enterprise
+        && conn
+            .config
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| !c.trim().is_empty())
+    {
+        return Err(ApiError::forbidden(
+            "enterprise_stdio_forbidden",
+            "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
+        ));
+    }
+
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let discovered: Vec<DiscoveredMcpTool> = conn
+        .config
+        .get("tool_snapshot")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    let ctx = if req.research_readonly {
+        ToolInvocationContext::ResearchReadOnly
+    } else {
+        ToolInvocationContext::BotAgent
+    };
+
+    // Find target tool descriptor (may not exist if host-only or unknown)
+    let placeholder_tool = DiscoveredMcpTool {
+        name: req.tool_name.clone(),
+        description: None,
+        input_schema: json!({"type": "object"}),
+        risk: None,
+        annotations: None,
+        meta: None,
+    };
+    let tool_ref = discovered
+        .iter()
+        .find(|t| t.name == req.tool_name)
+        .unwrap_or(&placeholder_tool);
+
+    let (_, gate) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
+    let decision = gate.evaluate(
+        state.plugins.policy_hook.as_ref(),
+        auth.space_type,
+        auth.enterprise_id.clone(),
+        &auth.user_id,
+        &conn.plugin_key,
+        conn_def.as_ref(),
+        &discovered,
+        &format!("{}:{}", conn.plugin_key, req.tool_name),
+        tool_ref,
+        ctx,
+    )?;
+
+    match decision {
+        ToolGateDecision::RequireExternalDraft { platform, tool_id } => {
+            return Err(ApiError::conflict(
+                "external_draft_required",
+                format!("Tool '{tool_id}' must use DraftExternalMessage for '{platform}' review"),
+            ));
+        }
+        ToolGateDecision::RequireApproval {
+            reason,
+            tool_id,
+            is_destructive,
+        } => {
+            if let Err(err) = repo.expire_overdue_approvals().await {
+                tracing::warn!(error = %err, "Failed expiring overdue approvals before write check");
+            }
+            let args_hash = sha256_hex_bytes(canonical_json_string(&req.arguments).as_bytes());
+            // Atomically consume an approved server-side approval matching (owner, callId, connection, tool, argsHash)
+            let consumed = repo
+                .consume_plugin_tool_write_approval(
+                    &auth.user_id,
+                    &req.call_id,
+                    id,
+                    &req.tool_name,
+                    &args_hash,
+                )
+                .await?;
+
+            if consumed.is_none() {
+                // Check if an approval already exists for this callId in a terminal/mismatched state
+                if let Some(existing) = repo.get_approval_by_source_call_id(&req.call_id).await? {
+                    if existing.owner_user_id != auth.user_id {
+                        return Err(ApiError::forbidden(
+                            "approval_owner_forbidden",
+                            "Write approval for this callId belongs to another user",
+                        ));
+                    }
+                    match existing.status {
+                        ApprovalStatus::Consumed => {
+                            return Err(ApiError::forbidden(
+                                "approval_already_consumed",
+                                "Write approval for this callId has already been consumed and cannot be replayed",
+                            ));
+                        }
+                        ApprovalStatus::Denied => {
+                            return Err(ApiError::forbidden(
+                                "approval_denied",
+                                "Write approval for this callId was denied by owner",
+                            ));
+                        }
+                        ApprovalStatus::Expired => {
+                            return Err(ApiError::forbidden(
+                                "approval_expired",
+                                "Write approval for this callId has expired",
+                            ));
+                        }
+                        ApprovalStatus::Approved => {
+                            return Err(ApiError::forbidden(
+                                "approval_payload_mismatch",
+                                "Approved callId does not match target connection, tool name, or arguments",
+                            ));
+                        }
+                        ApprovalStatus::Pending
+                        | ApprovalStatus::ApprovalPending
+                        | ApprovalStatus::VerificationPending => {
+                            return Ok(Json(json!({
+                                "status": "approval_required",
+                                "approvalId": existing.id,
+                                "channelId": existing.channel_id,
+                                "messageId": existing.message_id,
+                                "reason": reason,
+                            })));
+                        }
+                    }
+                }
+
+                let now = Utc::now();
+                let approval_id = new_uuid_v7();
+                let approval = ApprovalRequest {
+                    id: approval_id,
+                    kind: ApprovalKind::HostAction,
+                    owner_user_id: auth.user_id.clone(),
+                    bot_id: req.bot_id,
+                    run_id: req.run_id,
+                    channel_id: None,
+                    message_id: None,
+                    source_call_id: Some(req.call_id.clone()),
+                    status: ApprovalStatus::ApprovalPending,
+                    policy_version: Some(1),
+                    read_lease_digest: None,
+                    request_payload: json!({
+                        "approvalType": "plugin_tool_write",
+                        "connectionId": conn.id.to_string(),
+                        "pluginKey": conn.plugin_key,
+                        "toolId": tool_id,
+                        "toolName": req.tool_name,
+                        "argsHash": args_hash,
+                        "isDestructive": is_destructive,
+                        "arguments": req.arguments,
+                    }),
+                    decision_payload: None,
+                    expires_at: Some(now + Duration::minutes(15)),
+                    decided_at: None,
+                    consumed_at: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let (mut saved, _created_new) = repo.insert_or_get_approval(&approval).await?;
+
+                // Link a real approval card message in owner's bot_dm channel when bot_id is provided (`P1-5`)
+                if saved.channel_id.is_none()
+                    && let Some(bot_id) = req.bot_id
+                {
+                    let channel_id = resolve_owner_bot_dm_channel(&state, bot_id, None).await?;
+                    let msg_id = new_uuid_v7();
+                    let card_meta = json!({
+                        "cardType": "plugin-tool-write",
+                        "ownerUserId": auth.user_id,
+                        "approvalId": saved.id,
+                        "connectionId": conn.id,
+                        "pluginKey": conn.plugin_key,
+                        "toolId": tool_id,
+                        "toolName": req.tool_name,
+                        "isDestructive": is_destructive,
+                    });
+                    sqlx::query(
+                        r#"
+                        INSERT INTO channel_messages (
+                            id, channel_id, sender_kind, sender_bot_id, conversation_source,
+                            content, message_status, metadata, created_at, updated_at
+                        )
+                        VALUES ($1, $2, $3, $4, 'channel', $5, $6, $7, $8, $8)
+                        "#,
+                    )
+                    .bind(msg_id)
+                    .bind(channel_id)
+                    .bind(MessageSenderKind::Agent.as_str())
+                    .bind(bot_id)
+                    .bind(format!(
+                        "Approval required for plugin tool {}:{}",
+                        conn.plugin_key, req.tool_name
+                    ))
+                    .bind(MessageStatus::Completed.as_str())
+                    .bind(&card_meta)
+                    .bind(now)
+                    .execute(&state.pool)
+                    .await?;
+                    repo.link_approval_channel_message(saved.id, channel_id, msg_id)
+                        .await?;
+                    saved.channel_id = Some(channel_id);
+                    saved.message_id = Some(msg_id);
+                }
+
+                return Ok(Json(json!({
+                    "status": "approval_required",
+                    "approvalId": saved.id,
+                    "channelId": saved.channel_id,
+                    "messageId": saved.message_id,
+                    "reason": reason,
+                })));
+            }
+        }
+        ToolGateDecision::Allow => {}
+    }
+
+    // Idempotent call_id check (`63 plugin_invocations`)
+    let now = Utc::now();
+    let inv = PluginInvocation {
+        id: new_uuid_v7(),
+        call_id: req.call_id.clone(),
+        connection_id: Some(id),
+        bot_id: req.bot_id,
+        run_id: req.run_id,
+        tool_name: req.tool_name.clone(),
+        status: PluginInvocationStatus::Running,
+        duration_ms: None,
+        error: None,
+        created_at: now,
+        completed_at: None,
+    };
+    let (existing_inv, created_new) = repo.begin_invocation(&inv).await?;
+    if !created_new {
+        if existing_inv.tool_name != req.tool_name || existing_inv.connection_id != Some(id) {
+            return Err(ApiError::conflict(
+                "plugin_call_conflict",
+                format!(
+                    "callId '{}' was already used for a different tool invocation",
+                    req.call_id
+                ),
+            ));
+        }
+        return Ok(Json(json!({
+            "idempotentReplay": true,
+            "invocation": existing_inv,
+        })));
+    }
+
+    let started = Instant::now();
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(connection_id = %id, error = %err, "Failed decrypting connection secrets; using empty object");
+            json!({})
+        });
+
+    let persisted_openapi: Option<OpenApiParsedSpec> = conn
+        .config
+        .get("openapiSpec")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    // Dispatch to persisted OpenAPI executor, Remote HTTP MCP, isolated Stdio MCP, or real built-in connector client
+    let exec_result: Result<Value, ApiError> = if let Some(spec) = persisted_openapi {
+        let auth_cfg: OpenApiAuthConfig =
+            serde_json::from_value(secrets.clone()).unwrap_or(OpenApiAuthConfig::None);
+        let allow_priv = conn
+            .config
+            .get("allowPrivateEndpoint")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let executor =
+            botseat_plugins::openapi::OpenApiExecutor::new(spec, None, auth_cfg, allow_priv)?;
+        let res = executor.execute(&req.tool_name, &req.arguments).await?;
+        Ok(json!({ "status": res.status, "body": res.body }))
+    } else if let Some(endpoint) = conn
+        .config
+        .get("url")
+        .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
+        .and_then(Value::as_str)
+        && !endpoint.trim().is_empty()
+    {
+        let mut headers = BTreeMap::new();
+        if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
+            for (k, v) in hdrs {
+                if let Some(s) = v.as_str() {
+                    headers.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        let res = client
+            .call_tool(&req.tool_name, req.arguments.clone())
+            .await
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        Ok(json!({ "content": res.content, "isError": res.is_error }))
+    } else if let Some(cmd) = conn.config.get("command").and_then(Value::as_str)
+        && !cmd.trim().is_empty()
+    {
+        let args: Vec<String> = conn
+            .config
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = BTreeMap::new();
+        if let Some(em) = secrets.get("env").and_then(Value::as_object) {
+            for (k, v) in em {
+                if let Some(s) = v.as_str() {
+                    env.insert(k.clone(), s.to_owned());
+                }
+            }
+        }
+        let client = StdioMcpClient::new(cmd, args, env, DEFAULT_HTTP_MCP_TIMEOUT);
+        let res = client
+            .call_tool(&req.tool_name, req.arguments.clone())
+            .await
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        Ok(json!({ "content": res.content, "isError": res.is_error }))
+    } else {
+        // Real built-in connector dispatch (ZERO fake success stubs!)
+        let empty_values = json!({});
+        let values = conn.config.get("values").unwrap_or(&empty_values);
+        dispatch_builtin_connector_tool(
+            &conn.plugin_key,
+            &req.tool_name,
+            &req.arguments,
+            values,
+            &secrets,
+        )
+        .await
+        .map_err(|err| {
+            if err.code() == "connector_runtime_unavailable" {
+                ApiError::custom(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "connector_runtime_unavailable",
+                    err.message(),
+                    false,
+                )
+            } else {
+                ApiError::from(err)
+            }
+        })
+    };
+
+    let elapsed_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+    match exec_result {
+        Ok(mut val) => {
+            // Append connector-draft-reminder if email connector executed create_draft via MCP
+            if conn_def
+                .as_ref()
+                .and_then(|c| c.drafts.as_ref())
+                .is_some_and(|d| d.platform == "email")
+                && req.tool_name == "create_draft"
+                && let Some(content_str) = val.get("content").and_then(Value::as_str)
+                && !content_str.contains("<system_reminder>")
+            {
+                val["content"] = json!(EmailConnectorClient::maybe_append_draft_reminder(
+                    "create_draft",
+                    content_str
+                ));
+            }
+            let finished = repo
+                .finish_invocation(
+                    &req.call_id,
+                    PluginInvocationStatus::Completed,
+                    elapsed_ms,
+                    None,
+                )
+                .await?;
+            Ok(Json(json!({ "result": val, "invocation": finished })))
+        }
+        Err(err) => {
+            if let Err(fin_err) = repo
+                .finish_invocation(
+                    &req.call_id,
+                    PluginInvocationStatus::Failed,
+                    elapsed_ms,
+                    Some("invocation_failed"),
+                )
+                .await
+            {
+                tracing::warn!(call_id = %req.call_id, error = %fin_err, "Failed recording failed plugin invocation status");
+            }
+            Err(err)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshPairRequest {
+    pub mcp_url: String,
+    pub pairing_code: Option<String>,
+    pub api_token: Option<String>,
+    pub webhook_secret: Option<String>,
+}
+
+/// `POST /api/plugin-connections/:id/dsh-pair` (DSH-WEB one-click LAN pairing)
+pub async fn post_dsh_pair(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<DshPairRequest>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    if conn.plugin_key != "dsh-web" {
+        return Err(ApiError::conflict(
+            "dsh_pairing_unsupported",
+            "One-click DSH pairing is only supported for dsh-web connections",
+        ));
+    }
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::ConfigureConnection,
+    )?;
+
+    let validated = validate_self_hosted_endpoint(&req.mcp_url, true)?;
+    let mut cfg = conn.config.clone();
+    cfg["values"] = json!({ "MCP_URL": validated.as_str() });
+    cfg["url"] = json!(validated.as_str());
+
+    let mut secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(tok) = req.api_token.or(req.pairing_code) {
+        secrets["API_TOKEN"] = json!(tok);
+    }
+    if let Some(ws) = req.webhook_secret {
+        secrets["WEBHOOK_SECRET"] = json!(ws);
+    }
+    repo.set_connection_secrets(id, &state.config.auth_secret, &secrets)
+        .await?;
+    let updated = repo
+        .update_connection_state(id, PluginConnectionStatus::Ready, &cfg, None, None)
+        .await?
+        .unwrap_or(conn);
+
+    Ok(Json(json!({ "paired": true, "connection": updated })))
+}
+
+// -----------------------------------------------------------------------------
+// External Messaging Bindings (`66 external_messaging_bindings`)
+// -----------------------------------------------------------------------------
+
+/// `GET /api/plugin-connections/:id/messaging`
+pub async fn get_messaging_binding(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    if let Some(conn) = repo.get_connection(id).await? {
+        ensure_connection_owner(&conn, &auth)?;
+    }
+    let binding = repo.get_messaging_binding_by_connection(id).await?;
+    Ok(Json(json!({ "binding": binding })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertMessagingBindingRequest {
+    pub bot_id: Uuid,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub platform: Option<String>,
+    pub reply_window_hours: Option<i32>,
+    pub reminder_time: Option<String>,
+    pub time_zone: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `PUT /api/plugin-connections/:id/messaging`
+pub async fn put_messaging_binding(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpsertMessagingBindingRequest>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::ConfigureMessaging,
+    )?;
+
+    // Target bot MUST exist, belong to owner, and be active (running non-subagent bot)
+    let bot_row = sqlx::query("SELECT owner_user_id, status FROM bots WHERE id = $1")
+        .bind(req.bot_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "external_target_unavailable",
+                "Target bot does not exist or is unavailable",
+            )
+        })?;
+    let bot_owner: String = sqlx::Row::try_get(&bot_row, "owner_user_id")?;
+    let bot_status: String = sqlx::Row::try_get(&bot_row, "status")?;
+    if bot_owner != auth.user_id || bot_status != BotStatus::Active.as_str() {
+        return Err(ApiError::conflict(
+            "external_target_unavailable",
+            "External messaging target must be an active bot owned by the current user",
+        ));
+    }
+
+    if let Some(ref rt) = req.reminder_time {
+        validate_reminder_time(rt)?;
+    }
+
+    let now = Utc::now();
+    let platform = req.platform.unwrap_or_else(|| conn.plugin_key.clone());
+    let binding = ExternalMessagingBinding {
+        id: new_uuid_v7(),
+        platform,
+        connection_id: id,
+        bot_id: req.bot_id,
+        enabled: req.enabled,
+        inbound_cursor: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        reply_window_hours: req.reply_window_hours,
+        config: json!({
+            "reminderTime": req.reminder_time,
+            "timeZone": req.time_zone.unwrap_or_else(|| "UTC".to_owned()),
+        }),
+        created_at: now,
+        updated_at: now,
+    };
+    let saved = repo.upsert_messaging_binding(&binding).await?;
+    Ok(Json(json!({ "binding": saved })))
+}
+
+/// `DELETE /api/plugin-connections/:id/messaging`
+pub async fn delete_messaging_binding(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    if let Some(conn) = repo.get_connection(id).await? {
+        ensure_connection_owner(&conn, &auth)?;
+    }
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureMessaging)?;
+    let deleted = repo.delete_messaging_binding(id).await?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+// -----------------------------------------------------------------------------
+// Outbound Notification Subscriptions (`plugin_connections.config.notification_subscription`)
+// -----------------------------------------------------------------------------
+
+/// `GET /api/plugin-connections/:id/notifications`
+pub async fn get_notification_subscription(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    let sub: NotificationSubscriptionConfig = conn
+        .config
+        .get("notification_subscription")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    Ok(Json(json!({ "subscription": sub })))
+}
+
+/// `PUT /api/plugin-connections/:id/notifications`
+pub async fn put_notification_subscription(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(sub): Json<NotificationSubscriptionConfig>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::ConfigureNotifications,
+    )?;
+    if !sub.enabled
+        && let Err(err) = repo
+            .cancel_pending_notifications_for_connection(id, "subscription_disabled")
+            .await
+    {
+        tracing::warn!(connection_id = %id, error = %err, "Failed cancelling pending notifications when disabling subscription");
+    }
+    let mut cfg = conn.config.clone();
+    cfg["notification_subscription"] = serde_json::to_value(&sub).unwrap_or_else(|_| json!({}));
+    repo.update_connection_state(id, conn.status, &cfg, None, conn.last_error.as_deref())
+        .await?;
+    Ok(Json(json!({ "subscription": sub })))
+}
+
+/// `POST /api/plugin-connections/:id/notifications/test`
+pub async fn test_notification_subscription(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+    ensure_connection_owner(&conn, &auth)?;
+    state.plugins.check_policy(
+        &auth,
+        Some(&conn.plugin_key),
+        PluginPolicyAction::ConfigureNotifications,
+    )?;
+
+    let kind = NotificationChannelKind::from_plugin_key(&conn.plugin_key).ok_or_else(|| {
+        ApiError::bad_request(
+            "notifications_unsupported",
+            format!(
+                "Plugin '{}' does not support outbound notifications",
+                conn.plugin_key
+            ),
+        )
+    })?;
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let endpoint = secrets
+        .get("WEBHOOK_URL")
+        .or_else(|| secrets.get("FEISHU_WEBHOOK_URL"))
+        .or_else(|| secrets.get("DINGTALK_WEBHOOK_URL"))
+        .or_else(|| secrets.get("DISCORD_WEBHOOK_URL"))
+        .or_else(|| secrets.get("WECOM_WEBHOOK_URL"))
+        .or_else(|| {
+            conn.config
+                .get("values")
+                .and_then(|v| v.get("GOTIFY_SERVER_URL"))
+        })
+        .or_else(|| {
+            conn.config
+                .get("values")
+                .and_then(|v| v.get("NTFY_SERVER_URL"))
+        })
+        .or_else(|| {
+            conn.config
+                .get("values")
+                .and_then(|v| v.get("BARK_SERVER_URL"))
+        })
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "notification_endpoint_missing",
+                "Notification channel endpoint URL is not configured",
+            )
+        })?;
+
+    let req = NotificationChannelRequest {
+        kind,
+        endpoint_url: endpoint.to_owned(),
+        secret_token: secrets
+            .get("TOKEN")
+            .or_else(|| secrets.get("GOTIFY_APP_TOKEN"))
+            .or_else(|| secrets.get("BARK_DEVICE_KEY"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        signing_secret: secrets
+            .get("FEISHU_WEBHOOK_SECRET")
+            .or_else(|| secrets.get("DINGTALK_WEBHOOK_SECRET"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        target_id: conn
+            .config
+            .get("values")
+            .and_then(|v| v.get("NTFY_TOPIC").or_else(|| v.get("TELEGRAM_CHAT_ID")))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        proxy_url: conn
+            .config
+            .get("values")
+            .and_then(|v| v.get("TELEGRAM_PROXY_URL"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        input: PluginNotificationDeliveryInput {
+            delivery_id: new_uuid_v7(),
+            category: NotificationCategory::Test,
+            title: "BotSeat Notification Test".to_owned(),
+            body: "Outbound notification channel is connected and working.".to_owned(),
+            occurred_at: Utc::now(),
+        },
+    };
+    let outcome = deliver_outbound_notification(&req).await?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
+async fn load_connector_def(
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<PluginConnectorDef> {
+    if let Ok(Some(inst)) = repo.get_installation(plugin_key).await
+        && let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest)
+        && let Some(conn) = manifest.connections.into_iter().next()
+    {
+        return Some(conn);
+    }
+    find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+}
+
+pub(crate) fn validate_bitwarden_url(raw_url: &str, allow_local_test_http: bool) -> ApiResult<()> {
+    if allow_local_test_http {
+        let parsed = validate_self_hosted_endpoint(raw_url, true)?;
+        let is_loopback = parsed
+            .host_str()
+            .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+        if !is_loopback {
+            return Err(ApiError::bad_request(
+                "invalid_bitwarden_server_url",
+                "Local HTTP override for Bitwarden is restricted to loopback hosts only",
+            ));
+        }
+        return Ok(());
+    }
+    validate_bitwarden_server_origin(raw_url)?;
+    Ok(())
+}

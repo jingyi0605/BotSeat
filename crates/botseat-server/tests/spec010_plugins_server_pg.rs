@@ -1,0 +1,1431 @@
+//! Full HTTP + PG17 + Mock-upstream integration tests for Spec 010 `botseat-server` endpoints:
+//! - Plugin lifecycle, drafts, sources, sanitized ZIP export, custom MCP-JSON + live HTTP MCP probe
+//! - Host-only tool isolation gate, research_readonly, idempotent call_id conflict
+//! - External Draft Service (pre-create verify, pending hold, whitelist + second verify, 180s -> unknown, create_draft reminder)
+//! - Device Link QR pairing, OAuth 2.1 CSP callback page + manual-auth, two-stage file transfers
+//! - Bitwarden multi-instance per-read approval gate (403 unapproved/denied/expired/reused, zero plaintext)
+//! - Signed webhooks (HMAC-SHA256, ±300s, 64 KiB cap, 24h dedup, Bot attribution, `plugin_work.changed`)
+//! - Requirement 9 Platform Leverage (OpenAPI 3.x import/exec, Pipedream/Composio connect, LazyToolCatalog, Read=Allow/Write=Ask).
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::body::{Body, to_bytes};
+use axum::extract::State;
+use axum::http::{Method, Request, StatusCode, header};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use botseat_core::enums::{
+    BotStatus, EnterpriseLifecycle, PasswordAlgo, PluginConnectionStatus, PluginInvocationStatus,
+    SpaceType,
+};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{Bot, PluginConnection, PluginInvocation, User};
+use botseat_db::{BotRepo, EventLogRepo, IdentityRepo, PublicEventWindow, Spec010PluginRepo};
+use botseat_plugins::connectors::comm::CONNECTOR_DRAFT_REMINDER_XML;
+use botseat_plugins::manifest::sha256_hex_bytes;
+use botseat_plugins::work_tracking::sign_plugin_webhook;
+use botseat_server::{AppState, EventWakeupHub};
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+use common::TestApp;
+
+async fn spawn_mock(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+async fn send_json_state(
+    state: &AppState,
+    method: Method,
+    uri: &str,
+    cookie: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    let req_body = match body {
+        Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+        None => Body::empty(),
+    };
+    let req = builder.body(req_body).unwrap();
+    let resp = botseat_server::build_app(state.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let val = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, val)
+}
+
+async fn send_json(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    cookie: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_json_state(&app.state, method, uri, cookie, body).await
+}
+
+async fn create_user_and_login(app: &TestApp, user_id: &str, username: &str) -> String {
+    let now = Utc::now();
+    let pwd_hash = botseat_db::hash_password_argon2id("OtherUserPass!2026").unwrap();
+    IdentityRepo::new(app.pool.clone())
+        .upsert_user(&User {
+            id: user_id.to_owned(),
+            username: Some(username.to_owned()),
+            display_name: Some(username.to_owned()),
+            email: Some(format!("{username}@example.com")),
+            account_source: "local".to_owned(),
+            password_hash: Some(pwd_hash),
+            password_algo: PasswordAlgo::Argon2id,
+            is_shadow: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({"username": username, "password": "OtherUserPass!2026"}))
+                .unwrap(),
+        ))
+        .unwrap();
+    let resp = botseat_server::build_app(app.state.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+async fn setup_owner_session_and_bot(app: &TestApp) -> (String, String, Uuid) {
+    let now = Utc::now();
+    let owner_id = "owner-s10-srv".to_owned();
+    let pwd_hash = botseat_db::hash_password_argon2id("StrongPass!2026").unwrap();
+    IdentityRepo::new(app.pool.clone())
+        .upsert_user(&User {
+            id: owner_id.clone(),
+            username: Some("owner".to_owned()),
+            display_name: Some("Owner".to_owned()),
+            email: Some("owner@example.com".to_owned()),
+            account_source: "local".to_owned(),
+            password_hash: Some(pwd_hash),
+            password_algo: PasswordAlgo::Argon2id,
+            is_shadow: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Login to get a real session cookie
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({"username": "owner", "password": "StrongPass!2026"}))
+                .unwrap(),
+        ))
+        .unwrap();
+    let resp = botseat_server::build_app(app.state.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let bot_id = new_uuid_v7();
+    BotRepo::new(app.pool.clone())
+        .insert_bot(&Bot {
+            id: bot_id,
+            owner_user_id: owner_id.clone(),
+            name: "PluginBot".to_owned(),
+            title: None,
+            description: None,
+            instructions: String::new(),
+            voice: None,
+            icon: None,
+            color: None,
+            named_by: None,
+            status: BotStatus::Active,
+            onboarding_status: "completed".to_owned(),
+            space_type: SpaceType::Personal,
+            enterprise_lifecycle: EnterpriseLifecycle::Active,
+            freeze_reason: None,
+            ownership_epoch: 1,
+            environment_mode: "none".to_owned(),
+            target_computer_id: None,
+            required_isolation_rank: 0,
+            default_working_directory: None,
+            inference_config: None,
+            drafting_policy: json!({
+                "allowedRecipients": ["trusted@partner.com"]
+            }),
+            template_recipe: None,
+            notify_level: "all".to_owned(),
+            preferences: json!({}),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .unwrap();
+
+    (owner_id, cookie, bot_id)
+}
+
+#[tokio::test]
+async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
+    let app = TestApp::new_personal().await;
+    let (_owner_id, cookie, bot_id) = setup_owner_session_and_bot(&app).await;
+
+    // Spin up a real local mock HTTP MCP + OpenAPI server
+    let mock_router = Router::new()
+        .route(
+            "/mcp",
+            post(|Json(body): Json<Value>| async move {
+                let method = body["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "serverInfo": {"name": "mock-remote", "version": "1.0"}
+                    }),
+                    "tools/list" => json!({
+                        "tools": [
+                            {
+                                "name": "read_docs",
+                                "description": "Read docs",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": true}
+                            },
+                            {
+                                "name": "write_doc",
+                                "description": "Write doc",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": false}
+                            },
+                            {
+                                "name": "_secret_host_poll",
+                                "description": "Host tool",
+                                "inputSchema": {"type": "object"},
+                                "_meta": {"hostOnly": true}
+                            }
+                        ]
+                    }),
+                    "tools/call" => json!({
+                        "content": [{"type": "text", "text": format!("ok:{}", body["params"]["name"].as_str().unwrap_or(""))}]
+                    }),
+                    _ => json!({}),
+                };
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+            }),
+        )
+        .route("/items/{id}", get(|| async { Json(json!({"item": "book-1"})) }))
+        .route("/items", post(|Json(b): Json<Value>| async move { Json(json!({"saved": b})) }))
+        .route(
+            "/api/tools",
+            get(|| async {
+                Json(json!({
+                    "tools": [
+                        {
+                            "name": "list_workspaces",
+                            "description": "List T3 Code workspaces",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": true}
+                        },
+                        {
+                            "name": "_host_t3_poll",
+                            "description": "Host only",
+                            "inputSchema": {"type": "object"},
+                            "_meta": {"hostOnly": true}
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/tools/list_workspaces",
+            post(|Json(_b): Json<Value>| async move {
+                Json(json!({"workspaces": [{"id": "ws-t3", "name": "RepoA"}]}))
+            }),
+        );
+    let mock_base = spawn_mock(mock_router).await;
+
+    // 1. Install built-in plugin (`notion`) -> syncs skill into `saved_skills`
+    let (st, inst_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({"pluginKey": "notion"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(inst_res["syncedSkills"], 1);
+
+    // 2. Preview + import Custom MCP-JSON pointing to real Mock Remote HTTP MCP
+    let mcp_json = json!({
+        "mcpServers": {
+            "docs-remote": {
+                "url": format!("{mock_base}/mcp"),
+                "headers": {"Authorization": "Bearer secret-mcp-header-777"}
+            }
+        }
+    })
+    .to_string();
+    let (st_prev, prev) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/custom-mcp/preview",
+        &cookie,
+        Some(json!({"rawJson": mcp_json})),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK);
+    assert!(
+        !prev["maskedExportJson"]
+            .as_str()
+            .unwrap()
+            .contains("secret-mcp-header-777")
+    );
+    assert!(
+        prev["maskedExportJson"]
+            .as_str()
+            .unwrap()
+            .contains("********")
+    );
+
+    let (st_imp, imp) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/custom-mcp",
+        &cookie,
+        Some(json!({"rawJson": mcp_json})),
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::CREATED);
+    let conn_id = imp["connections"][0]["id"].as_str().unwrap();
+    let snap = imp["connections"][0]["config"]["tool_snapshot"]
+        .as_array()
+        .unwrap();
+    assert_eq!(snap.len(), 2); // `_secret_host_poll` MUST be stripped!
+
+    // 3. Direct call to host-only tool rejected with 404 plugin_tool_not_found
+    let (st_host, err_host) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-host-1", "toolName": "_secret_host_poll", "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_host, StatusCode::NOT_FOUND);
+    assert_eq!(err_host["error"]["code"], "plugin_tool_not_found");
+
+    // 4. Read tool defaults to Allow and executes live against mock MCP + idempotent callId replay
+    let (st_read, read_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-read-1", "toolName": "read_docs", "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_read, StatusCode::OK);
+    assert_eq!(read_res["result"]["content"][0]["text"], "ok:read_docs");
+
+    // 5. P0-1 & P1-5: Client forged `approvedWrite: true` MUST NOT bypass write approval!
+    //    Repeated Ask with same callId is idempotent (same approvalId) and links a chat approval card!
+    let (st_forged, forged_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "c-write-single-1",
+            "toolName": "write_doc",
+            "arguments": {"title": "Spec 010"},
+            "botId": bot_id,
+            "approvedWrite": true
+        })),
+    )
+    .await;
+    assert_eq!(st_forged, StatusCode::OK);
+    assert_eq!(forged_res["status"], "approval_required");
+    assert!(forged_res["channelId"].as_str().is_some());
+    assert!(forged_res["messageId"].as_str().is_some());
+    let single_appr_id = forged_res["approvalId"].as_str().unwrap().to_owned();
+
+    // Idempotent repeat of same callId returns the exact same approvalId (no 500 duplicate key!)
+    let (st_repeat_ask, repeat_ask) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "c-write-single-1",
+            "toolName": "write_doc",
+            "arguments": {"title": "Spec 010"},
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_repeat_ask, StatusCode::OK);
+    assert_eq!(repeat_ask["approvalId"].as_str().unwrap(), single_appr_id);
+
+    // Owner approves single-use write approval
+    let (st_appr_single, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{single_appr_id}/approve"),
+        &cookie,
+        Some(json!({"alwaysAllowTool": false})),
+    )
+    .await;
+    assert_eq!(st_appr_single, StatusCode::OK);
+
+    // Replaying same callId with TAMPERED arguments MUST be rejected with 403 approval_payload_mismatch!
+    let (st_tamper, tamper_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "c-write-single-1",
+            "toolName": "write_doc",
+            "arguments": {"title": "TAMPERED"},
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_tamper, StatusCode::FORBIDDEN);
+    assert_eq!(tamper_res["error"]["code"], "approval_payload_mismatch");
+
+    // Replaying same callId with EXACT arguments atomically consumes approval and executes once!
+    let (st_exec_once, exec_once) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "c-write-single-1",
+            "toolName": "write_doc",
+            "arguments": {"title": "Spec 010"},
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_exec_once, StatusCode::OK);
+    assert_eq!(exec_once["result"]["content"][0]["text"], "ok:write_doc");
+
+    // Replaying the same callId a second time is rejected (`403 approval_already_consumed`)!
+    let (st_replay_consumed, replay_consumed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "c-write-single-1",
+            "toolName": "write_doc",
+            "arguments": {"title": "Spec 010"},
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_replay_consumed, StatusCode::FORBIDDEN);
+    assert_eq!(
+        replay_consumed["error"]["code"],
+        "approval_already_consumed"
+    );
+
+    // Next write with a new callId -> approve with `alwaysAllowTool: true` (persisted to PG17!)
+    let (st_ask, ask_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-write-always-1", "toolName": "write_doc", "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_ask, StatusCode::OK);
+    assert_eq!(ask_res["status"], "approval_required");
+    let appr_id = ask_res["approvalId"].as_str().unwrap();
+
+    let (st_appr, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{appr_id}/approve"),
+        &cookie,
+        Some(json!({"alwaysAllowTool": true})),
+    )
+    .await;
+    assert_eq!(st_appr, StatusCode::OK);
+
+    // Same callId (`c-read-1`) with different tool (`write_doc`, now allowed) -> 409 plugin_call_conflict
+    let (st_conf, conf_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-read-1", "toolName": "write_doc"})),
+    )
+    .await;
+    assert_eq!(st_conf, StatusCode::CONFLICT);
+    assert_eq!(conf_res["error"]["code"], "plugin_call_conflict");
+
+    // 6. Requirement 9 + P1-2: OpenAPI 3.x import + simulated server restart (brand-new AppState)
+    let openapi_yaml = format!(
+        "openapi: '3.0.3'\ninfo:\n  title: Items\n  version: '1.0.0'\nservers:\n  - url: {mock_base}\npaths:\n  /items/{{id}}:\n    get:\n      operationId: getItem\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: string\n"
+    );
+    let (st_oa, oa_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/openapi/import",
+        &cookie,
+        Some(json!({
+            "name": "Items API",
+            "specText": openapi_yaml,
+            "allowPrivateEndpoint": true
+        })),
+    )
+    .await;
+    assert_eq!(st_oa, StatusCode::CREATED);
+    let oa_conn_id = oa_res["connection"]["id"].as_str().unwrap();
+
+    // Construct a BRAND-NEW AppState on the same PG17 pool (simulates process restart; empty in-memory maps!)
+    let restarted_state = AppState::new(
+        app.pool.clone(),
+        (*app.state.config).clone(),
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    );
+
+    // Persisted OpenAPI spec MUST execute cleanly after restart!
+    let (st_oa_exec, oa_exec) = send_json_state(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{oa_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "oa-call-1", "toolName": "getitem", "arguments": {"id": "1"}})),
+    )
+    .await;
+    assert_eq!(st_oa_exec, StatusCode::OK);
+    assert_eq!(oa_exec["result"]["body"]["item"], "book-1");
+
+    // Persisted `alwaysAllowTool` override MUST still allow `write_doc` after restart!
+    let (st_write_after_restart, write_after_restart) = send_json_state(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "c-write-after-restart", "toolName": "write_doc", "botId": bot_id})),
+    )
+    .await;
+    assert_eq!(st_write_after_restart, StatusCode::OK);
+    assert_eq!(
+        write_after_restart["result"]["content"][0]["text"],
+        "ok:write_doc"
+    );
+
+    // 7. P0-3: Real built-in connector dispatch (t3-code hits real Mock HTTP; unconfigured github returns 501!)
+    let repo = Spec010PluginRepo::new(app.pool.clone());
+    let now = Utc::now();
+    let t3_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: t3_conn_id,
+        plugin_key: "t3-code".to_owned(),
+        account_label: "Local T3".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": _owner_id,
+            "values": { "T3_CODE_BASE_URL": mock_base },
+            "tool_snapshot": [{
+                "name": "list_workspaces",
+                "inputSchema": {"type": "object"},
+                "risk": "read",
+                "annotations": {"readOnlyHint": true}
+            }]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        t3_conn_id,
+        &app.state.config.auth_secret,
+        &json!({"T3_CODE_ACCESS_TOKEN": "t3-live-token-1"}),
+    )
+    .await
+    .unwrap();
+    let (st_t3, t3_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{t3_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "t3-real-1", "toolName": "list_workspaces"})),
+    )
+    .await;
+    assert_eq!(st_t3, StatusCode::OK);
+    assert_eq!(t3_res["result"]["workspaces"][0]["id"], "ws-t3");
+
+    let gh_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: gh_conn_id,
+        plugin_key: "github".to_owned(),
+        account_label: "Unconfigured GH".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": _owner_id,
+            "values": {},
+            "tool_snapshot": [{
+                "name": "search_issues",
+                "inputSchema": {"type": "object"},
+                "risk": "read",
+                "annotations": {"readOnlyHint": true}
+            }]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let (st_gh_unconf, gh_unconf) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{gh_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "gh-unconf-1", "toolName": "search_issues"})),
+    )
+    .await;
+    assert_eq!(st_gh_unconf, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(gh_unconf["error"]["code"], "connector_runtime_unavailable");
+
+    // 8. P1-3: Cross-owner isolation across connection routes -> 403 connection_owner_forbidden
+    let other_cookie = create_user_and_login(&app, "other-user-s10", "intruder").await;
+    let (st_x_cfg, x_cfg) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugin-connections/{conn_id}/configuration"),
+        &other_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_x_cfg, StatusCode::FORBIDDEN);
+    assert_eq!(x_cfg["error"]["code"], "connection_owner_forbidden");
+
+    let (st_x_inv, x_inv) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        &other_cookie,
+        Some(json!({"callId": "x-owner-1", "toolName": "read_docs"})),
+    )
+    .await;
+    assert_eq!(st_x_inv, StatusCode::FORBIDDEN);
+    assert_eq!(x_inv["error"]["code"], "connection_owner_forbidden");
+
+    // 8b. P2-1: Concurrent per-owner `system_settings('tool_catalog')` updates MUST NOT lose updates
+    let (r_p1, r_p2, r_p3) = tokio::join!(
+        send_json(
+            &app,
+            Method::PUT,
+            "/api/v0/plugins/tool-catalog/permission",
+            &cookie,
+            Some(json!({"toolId": "demo:tool_a", "mode": "allow"})),
+        ),
+        send_json(
+            &app,
+            Method::PUT,
+            "/api/v0/plugins/tool-catalog/permission",
+            &other_cookie,
+            Some(json!({"toolId": "demo:tool_b", "mode": "block"})),
+        ),
+        send_json(
+            &app,
+            Method::PUT,
+            "/api/v0/plugins/tool-catalog/pin",
+            &cookie,
+            Some(json!({"toolId": "demo:tool_a", "mode": "pin", "threshold": 15})),
+        ),
+    );
+    assert_eq!(r_p1.0, StatusCode::OK);
+    assert_eq!(r_p2.0, StatusCode::OK);
+    assert_eq!(r_p3.0, StatusCode::OK);
+    let tc_setting = IdentityRepo::new(app.pool.clone())
+        .get_setting(botseat_core::enums::SettingsNamespace::ToolCatalog)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tc_setting.value["owners"]["owner-s10-srv"]["permissions"]["demo:tool_a"],
+        "allow"
+    );
+    assert_eq!(
+        tc_setting.value["owners"]["owner-s10-srv"]["lazyCatalog"]["threshold"],
+        15
+    );
+    assert_eq!(
+        tc_setting.value["owners"]["other-user-s10"]["permissions"]["demo:tool_b"],
+        "block"
+    );
+
+    // LazyToolCatalog view with low threshold=2 folds remaining tools into 3 meta-tools
+    let (st_cat, cat_res) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/tool-catalog/view?threshold=2&taskContext=items",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_cat, StatusCode::OK);
+    assert_eq!(cat_res["lazyModeActive"], true);
+    assert_eq!(cat_res["metaTools"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn external_drafts_oauth_device_link_file_transfers_bitwarden_and_webhooks_e2e() {
+    let app = TestApp::new_personal().await;
+    let (_owner_id, cookie, bot_id) = setup_owner_session_and_bot(&app).await;
+    let repo = Spec010PluginRepo::new(app.pool.clone());
+    let now = Utc::now();
+
+    // Mock SMTP gateway to count real outbound emails
+    let smtp_sent = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&smtp_sent);
+    let smtp_base = spawn_mock(
+        Router::new().route(
+            "/smtp",
+            post(
+                move |State(c): State<Arc<AtomicUsize>>, Json(_b): Json<Value>| async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({"messageId": format!("smtp-msg-{n}")}))
+                },
+            )
+            .with_state(sc),
+        ),
+    )
+    .await;
+
+    // Seed ready Email connection
+    let email_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: email_conn_id,
+        plugin_key: "email".to_owned(),
+        account_label: "Owner Mail".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": _owner_id,
+            "values": {
+                "EMAIL_ADDRESS": "owner@example.com",
+                "SMTP_GATEWAY_URL": format!("{smtp_base}/smtp"),
+                "ALLOW_PRIVATE_SMTP_GATEWAY": true,
+            },
+            "tool_snapshot": [{
+                "name": "create_draft",
+                "inputSchema": {"type": "object"},
+                "risk": "write"
+            }]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // 1. Non-whitelisted draft MUST stay `pending` and NEVER call SMTP
+    let (st_d1, d1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/external-drafts",
+        &cookie,
+        Some(json!({
+            "connectionId": email_conn_id,
+            "botId": bot_id,
+            "from": "owner@example.com",
+            "to": ["stranger@external.com"],
+            "subject": "Confidential",
+            "body": "Needs review"
+        })),
+    )
+    .await;
+    assert_eq!(st_d1, StatusCode::CREATED);
+    assert_eq!(d1["cardState"], "pending");
+    assert_eq!(smtp_sent.load(Ordering::SeqCst), 0);
+
+    // Owner confirms send -> triggers second verify + real SMTP call (count = 1), replay blocked!
+    let mid1 = d1["messageId"].as_str().unwrap();
+    let (st_send1, send1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/channel-messages/{mid1}/external-draft"),
+        &cookie,
+        Some(json!({"action": "send"})),
+    )
+    .await;
+    assert_eq!(st_send1, StatusCode::OK);
+    assert_eq!(send1["cardState"], "sent");
+    assert_eq!(smtp_sent.load(Ordering::SeqCst), 1);
+
+    let (st_replay, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/channel-messages/{mid1}/external-draft"),
+        &cookie,
+        Some(json!({"action": "send"})),
+    )
+    .await;
+    assert_eq!(st_replay, StatusCode::CONFLICT);
+    assert_eq!(smtp_sent.load(Ordering::SeqCst), 1);
+
+    // 2. Whitelisted recipient auto-sends (with second verify) unless waitForReview == true
+    let (st_d2, d2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/external-drafts",
+        &cookie,
+        Some(json!({
+            "connectionId": email_conn_id,
+            "botId": bot_id,
+            "from": "owner@example.com",
+            "to": ["trusted@partner.com"],
+            "subject": "Weekly Sync",
+            "body": "Auto send ok"
+        })),
+    )
+    .await;
+    assert_eq!(st_d2, StatusCode::CREATED);
+    assert_eq!(d2["cardState"], "sent");
+    assert_eq!(smtp_sent.load(Ordering::SeqCst), 2);
+
+    // 3. `create_draft` goes through real server-side approval and appends `<system_reminder>`
+    let (st_cd_ask, cd_ask) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "email-create-draft-1",
+            "toolName": "create_draft",
+            "arguments": {
+                "from": "owner@example.com",
+                "to": ["partner@example.com"],
+                "subject": "Draft Subject",
+                "body": "Hello"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_cd_ask, StatusCode::OK);
+    assert_eq!(cd_ask["status"], "approval_required");
+    let cd_appr_id = cd_ask["approvalId"].as_str().unwrap();
+    let (st_cd_appr, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{cd_appr_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_cd_appr, StatusCode::OK);
+
+    let (st_cd, cd_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/invoke"),
+        &cookie,
+        Some(json!({
+            "callId": "email-create-draft-1",
+            "toolName": "create_draft",
+            "arguments": {
+                "from": "owner@example.com",
+                "to": ["partner@example.com"],
+                "subject": "Draft Subject",
+                "body": "Hello"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_cd, StatusCode::OK);
+    assert!(
+        cd_res["result"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(CONNECTOR_DRAFT_REMINDER_XML)
+    );
+
+    // 4. OAuth 2.1 strict CSP callback page & zero code echo on malformed manual-auth
+    let cb_resp = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/plugin-oauth/callback?state=abc&code=secret_oauth_code_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+    let csp = cb_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(csp.contains("script-src 'nonce-"));
+    assert_eq!(
+        cb_resp.headers().get(header::REFERRER_POLICY).unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(
+        cb_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let cb_html = String::from_utf8(
+        to_bytes(cb_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(cb_html.contains("history.replaceState"));
+
+    let (st_man_err, man_err) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/manual-auth"),
+        &cookie,
+        Some(json!({"callbackUrl": "https://cb.test/cb?code=LEAK_ME_NOT"})),
+    )
+    .await;
+    assert_eq!(st_man_err, StatusCode::BAD_REQUEST);
+    assert!(!man_err.to_string().contains("LEAK_ME_NOT"));
+
+    // 5. Device Link QR pairing: rotation preserves fixed sessionExpiresAt & stale sessionId ignored
+    let (st_dl1, dl1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({
+            "action": "start",
+            "sessionId": "sid-1",
+            "qrCodeDataUrl": "data:image/png;base64,iVBORw0KGgo=",
+            "ttlSeconds": 120
+        })),
+    )
+    .await;
+    assert_eq!(st_dl1, StatusCode::OK);
+    let fixed_exp = dl1["deviceLink"]["sessionExpiresAt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (st_dl2, dl2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({
+            "action": "rotate",
+            "sessionId": "sid-1",
+            "qrCodeDataUrl": "data:image/png;base64,iVBORw0KGgo="
+        })),
+    )
+    .await;
+    assert_eq!(st_dl2, StatusCode::OK);
+    assert_eq!(dl2["deviceLink"]["challengeGeneration"], 2);
+    assert_eq!(dl2["deviceLink"]["sessionExpiresAt"], fixed_exp);
+
+    let (st_stale, stale) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({"action": "poll", "sessionId": "old-sid"})),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::OK);
+    assert_eq!(stale["status"], "stale");
+
+    // 6. Two-stage File Transfers: disconnect -> uncertain, replay blocked with 409
+    let asset_sha = sha256_hex_bytes(b"file-payload");
+    let (st_prep, prep) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/file-transfers/prepare"),
+        &cookie,
+        Some(json!({
+            "callId": "ft-1",
+            "direction": "upload",
+            "assetSha256": asset_sha,
+            "byteSize": 12
+        })),
+    )
+    .await;
+    assert_eq!(st_prep, StatusCode::OK);
+    let fp = prep["transfer"]["fingerprint"].as_str().unwrap();
+
+    let (st_ex1, ex1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/file-transfers/execute"),
+        &cookie,
+        Some(json!({"callId": "ft-1", "fingerprint": fp, "simulateDisconnect": true})),
+    )
+    .await;
+    assert_eq!(st_ex1, StatusCode::OK);
+    assert_eq!(ex1["transfer"]["status"], "uncertain");
+
+    let (st_ex2, ex2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{email_conn_id}/file-transfers/execute"),
+        &cookie,
+        Some(json!({"callId": "ft-1", "fingerprint": fp})),
+    )
+    .await;
+    assert_eq!(st_ex2, StatusCode::CONFLICT);
+    assert_eq!(ex2["error"]["code"], "plugin_call_outcome_unknown");
+
+    // 7. Bitwarden multi-instance per-read approval gate (`P1-1`: real Mock Vaultwarden + required lease digest + bot_id binding)
+    let vault_hits = Arc::new(AtomicUsize::new(0));
+    let vh = Arc::clone(&vault_hits);
+    let mock_vault_base = spawn_mock(
+        Router::new()
+            .route(
+                "/identity/connect/token",
+                post(|| async { Json(json!({"access_token": "vw-token-live-1"})) }),
+            )
+            .route(
+                "/api/ciphers/bw-item-1",
+                get(move |State(c): State<Arc<AtomicUsize>>| async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "id": "bw-item-1",
+                        "type": 1,
+                        "login": {
+                            "username": "corp-user",
+                            "password": "MUST_NEVER_BE_RETURNED"
+                        }
+                    }))
+                })
+                .with_state(vh),
+            ),
+    )
+    .await;
+
+    let bw_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: bw_conn_id,
+        plugin_key: "bitwarden".to_owned(),
+        account_label: "Vault Corp".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": _owner_id,
+            "values": {
+                "BW_SERVER_URL": mock_vault_base,
+                "BW_ALLOW_LOCAL_TEST_HTTP": true
+            },
+            "vault_index": [{
+                "itemId": "bw-item-1",
+                "itemType": "login",
+                "title": "GitHub Corp",
+                "uris": ["https://github.com"],
+                "password": "MUST_NEVER_BE_RETURNED"
+            }]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Search never exposes password
+    let (st_bws, bws) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/search",
+        &cookie,
+        Some(json!({"hostname": "github.com"})),
+    )
+    .await;
+    assert_eq!(st_bws, StatusCode::OK);
+    assert!(!bws.to_string().contains("MUST_NEVER_BE_RETURNED"));
+    assert_eq!(bws["items"][0]["accountLabel"], "Vault Corp");
+
+    // Unapproved read (and missing readLeaseDigest) MUST fail with 403 bitwarden_approval_required
+    let (st_bwr0, bwr0) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/read",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "field": "password",
+            "taskScopeId": "task-bw-1",
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_bwr0, StatusCode::FORBIDDEN);
+    assert_eq!(bwr0["error"]["code"], "bitwarden_approval_required");
+
+    // Without vault credentials configured, approved read MUST honestly fail with 501 bitwarden_vault_unconfigured (no fake stub!)
+    let (st_bwreq0, bwreq0) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/request-approval",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "itemTitle": "GitHub Corp",
+            "targetHostname": "github.com",
+            "fields": ["password"],
+            "taskScopeId": "task-bw-unconf",
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_bwreq0, StatusCode::CREATED);
+    let bw_appr_id0 = bwreq0["approvalId"].as_str().unwrap();
+    let (_, bwapp0) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{bw_appr_id0}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    let digest0 = bwapp0["readLeaseDigest"].as_str().unwrap();
+    let (st_unconf_bw, unconf_bw) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/read",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "field": "password",
+            "taskScopeId": "task-bw-unconf",
+            "readLeaseDigest": digest0,
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_unconf_bw, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(unconf_bw["error"]["code"], "bitwarden_vault_unconfigured");
+
+    // Now configure real Bitwarden vault credentials -> request approval -> owner approves ->
+    // wrong botId rejected 403 -> exact digest + botId fetches from Mock Vaultwarden once -> second read rejected 403!
+    repo.set_connection_secrets(
+        bw_conn_id,
+        &app.state.config.auth_secret,
+        &json!({
+            "BW_EMAIL": "owner@example.com",
+            "BW_CLIENT_ID": "user.123",
+            "BW_CLIENT_SECRET": "bw-secret-abc",
+            "BW_MASTER_PASSWORD": "master-password-xyz"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (st_bwreq, bwreq) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/request-approval",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "itemTitle": "GitHub Corp",
+            "targetHostname": "github.com",
+            "fields": ["password"],
+            "taskScopeId": "task-bw-1",
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_bwreq, StatusCode::CREATED);
+    let bw_appr_id = bwreq["approvalId"].as_str().unwrap();
+
+    let (st_bwapp, bwapp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{bw_appr_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_bwapp, StatusCode::OK);
+    let digest = bwapp["readLeaseDigest"].as_str().unwrap();
+
+    // Wrong botId -> 403
+    let (st_bw_wrong_bot, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/read",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "field": "password",
+            "taskScopeId": "task-bw-1",
+            "readLeaseDigest": digest,
+            "botId": new_uuid_v7()
+        })),
+    )
+    .await;
+    assert_eq!(st_bw_wrong_bot, StatusCode::FORBIDDEN);
+
+    let (st_bwr1, bwr1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/read",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "field": "password",
+            "taskScopeId": "task-bw-1",
+            "readLeaseDigest": digest,
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_bwr1, StatusCode::OK);
+    assert_eq!(bwr1["deliveredToSecureFill"], true);
+    assert_eq!(bwr1["vaultVerified"], true);
+    assert_eq!(vault_hits.load(Ordering::SeqCst), 1);
+    assert!(!bwr1.to_string().contains("MUST_NEVER_BE_RETURNED"));
+
+    // Consumed -> second read MUST return 403!
+    let (st_bwr2, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/bitwarden/read",
+        &cookie,
+        Some(json!({
+            "connectionId": bw_conn_id,
+            "itemId": "bw-item-1",
+            "field": "password",
+            "taskScopeId": "task-bw-1",
+            "readLeaseDigest": digest,
+            "botId": bot_id
+        })),
+    )
+    .await;
+    assert_eq!(st_bwr2, StatusCode::FORBIDDEN);
+
+    // 8. Signed plugin webhook + plugin-webhook-base-url setting + `plugin_work.changed` event
+    let (st_whu, whu) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/server-settings/plugin-webhook-base-url",
+        &cookie,
+        Some(json!({"pluginWebhookBaseUrl": "https://botseat.example.com/"})),
+    )
+    .await;
+    assert_eq!(st_whu, StatusCode::OK);
+    assert_eq!(whu["pluginWebhookBaseUrl"], "https://botseat.example.com");
+
+    let dsh_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: dsh_conn_id,
+        plugin_key: "dsh-web".to_owned(),
+        account_label: "My DSH".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({}),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        dsh_conn_id,
+        &app.state.config.auth_secret,
+        &json!({"WEBHOOK_SECRET": "whsec_test_12345"}),
+    )
+    .await
+    .unwrap();
+    // Seed local invocation for trusted Bot attribution folding
+    repo.begin_invocation(&PluginInvocation {
+        id: new_uuid_v7(),
+        call_id: "dsh-start-1".to_owned(),
+        connection_id: Some(dsh_conn_id),
+        bot_id: Some(bot_id),
+        run_id: None,
+        tool_name: "start_session".to_owned(),
+        status: PluginInvocationStatus::Completed,
+        duration_ms: Some(15),
+        error: None,
+        created_at: now,
+        completed_at: Some(now),
+    })
+    .await
+    .unwrap();
+
+    let wh_body = serde_json::to_vec(&json!({
+        "eventId": "ev-dsh-100",
+        "createdByTool": "start_session",
+        "sourceCallId": "dsh-start-1",
+        "session": {
+            "externalId": "dsh-sess-42",
+            "title": "Fix clippy",
+            "rawStatus": "waiting_owner",
+            "hasPendingQuestion": true,
+            "revision": 2
+        }
+    }))
+    .unwrap();
+    let ts_now = Utc::now().timestamp();
+    let valid_sig = sign_plugin_webhook(b"whsec_test_12345", ts_now, &wh_body);
+
+    // Invalid signature -> 401
+    let bad_wh = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v0/plugin-webhooks/{dsh_conn_id}"))
+                .header("x-botseat-timestamp", ts_now.to_string())
+                .header("x-botseat-signature", "deadbeef")
+                .body(Body::from(wh_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_wh.status(), StatusCode::UNAUTHORIZED);
+
+    // Stale timestamp (>300s) -> 401
+    let old_ts = (Utc::now() - Duration::seconds(600)).timestamp();
+    let old_sig = sign_plugin_webhook(b"whsec_test_12345", old_ts, &wh_body);
+    let stale_wh = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v0/plugin-webhooks/{dsh_conn_id}"))
+                .header("x-botseat-timestamp", old_ts.to_string())
+                .header("x-botseat-signature", old_sig)
+                .body(Body::from(wh_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_wh.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid signature -> accepted, emits `plugin_work.changed`, second call deduped!
+    let ok_wh = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v0/plugin-webhooks/{dsh_conn_id}"))
+                .header("x-botseat-timestamp", ts_now.to_string())
+                .header("x-botseat-signature", valid_sig.clone())
+                .body(Body::from(wh_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_wh.status(), StatusCode::OK);
+    let ok_val: Value =
+        serde_json::from_slice(&to_bytes(ok_wh.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(ok_val["duplicate"], false);
+    assert_eq!(ok_val["pluginWorkChangedEmitted"], true);
+
+    let dup_wh = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v0/plugin-webhooks/{dsh_conn_id}"))
+                .header("x-botseat-timestamp", ts_now.to_string())
+                .header("x-botseat-signature", valid_sig)
+                .body(Body::from(wh_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let dup_val: Value =
+        serde_json::from_slice(&to_bytes(dup_wh.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(dup_val["duplicate"], true);
+
+    let ev_window = EventLogRepo::new(app.pool.clone())
+        .read_public_after(0, 100)
+        .await
+        .unwrap();
+    let PublicEventWindow::Events { events, .. } = ev_window else {
+        panic!("expected Events window");
+    };
+    assert!(
+        events
+            .iter()
+            .any(|e| e.topic == botseat_core::event_topics::PLUGIN_WORK_CHANGED)
+    );
+}

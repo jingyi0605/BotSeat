@@ -8,9 +8,9 @@
 
 ## 处置策略说明
 
-- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 85 项）。
+- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 86 项；含 2026-12-22 升级由平台级生态杠杆承接的 `FP-075`）。
 - **`SIMPLIFY`**：保留完整外部业务能力，但在底层架构上做轻量化收敛（默认双容器 `worker` + `computer`、单静态 Rust 二进制、PG17 83 表单一字典等，共 11 项）。
-- **`DEFER`**：已确认首期延后或交由外部 MCP / 二期独立扩展承接（共 4 项：`FP-075`、`FP-076`、`FP-093`、`FP-094`）。
+- **`DEFER`**：已确认首期延后或交由外部 MCP / 二期独立扩展承接（共 3 项：`FP-076`、`FP-093`、`FP-094`）。
 
 ---
 
@@ -19,7 +19,7 @@
 | 编号 | 能力名称 | 所属子 Spec | 最终处置 | 决策备注 |
 | --- | --- | --- | --- | --- |
 | `FP-059` | 容器自装软件跨重建自动重放（`apt`/`pip`/`npm -g`） | `Spec 007` | **`SIMPLIFY`**（保留） | 保留清单记录与重建自动重放，精简实现复杂度 |
-| `FP-075` | 海外/长尾原生插件（1Password / Plaid / Ramp / Granola / Linear / Slack / Google 全家桶 / Signal / WhatsApp） | `Spec 010` | **`DEFER`**（延后） | 首期通过通用 MCP 按需接入，不内置维护 |
+| `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog`，不手写单个海外长尾原生插件） | `Spec 010` | **`KEEP`**（平台杠杆承接） | 2026-12-22 升级由 `Spec 010` 需求 9 平台级生态杠杆统一承接，零新增表 |
 | `FP-076` | X 公开搜索插件（`x-search`） | `Spec 010` | **`DEFER`**（延后） | 归入二期或外部插件仓 |
 | `FP-086` | `ScreenBot` 全局快捷键截屏问答与听写浮窗 | `Spec 012` | **`KEEP`**（保留） | 纳入 Tauri v2 桌面端首期能力 |
 | `FP-087` | 悬浮 `BotDock` 常驻小窗与全局文件拖拽 | `Spec 012` | **`KEEP`**（保留） | 纳入 Tauri v2 桌面端首期能力，适配 macOS 26 原生液态玻璃 |
@@ -162,13 +162,13 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-071` | 插件包清单校验（路径穿越防护、SHA-256 资产校验）、插件源/市场同步、压缩包/URL 导入与自定义 MCP-JSON 输入 | 基础 + 演进 | `KEEP` | 恶意路径包拒装、MCP-JSON 解析与安装卸载测试 | `TODO` |
-| `FP-072` | 宿主专属工具强隔离门禁（`events.pollTool`/`drafts.tool`/`notifications.deliverTool`/`messaging.*`/`deviceLink.*` 严禁暴露给 Bot）与插件事件源泛化（触发 Routine） | 基础 + 演进 | `KEEP` | 安全黑盒测试：Bot 工具列表零泄露、强制调用必拒 | `TODO` |
-| `FP-073` | 外部发送草稿审阅与提醒（`external-draft` + `connector-draft-reminder`，含所有者白名单例外及发送前二次账号验证）、设备扫码配对（`device-link`）、OAuth 回调页与插件文件传输 | 基础能力 | `KEEP` | 非白名单未审阅绝不外发、发前二次账号核验、草稿确认发送与过期提醒测试 | `TODO` |
-| `FP-074` | 外部消息服务框架与核心原生连接器：微信 iLink、飞书 Bot/通知、钉钉 Bot/工作区、Email（IMAP/SMTP）、Bitwarden/Vaultwarden 按次读审批门禁、Notion、GitHub、NAS/WebDAV、思源笔记、HomeAssistant、DSH-WEB（含会话去重）、CodexHost、高德/OSM 地图、全套外发通知（Bark/Gotify/Ntfy/PushPlus/ServerChan/SMTP/Telegram/Discord/WeCom） | 基础 + 演进 | `KEEP` | 核心连接器契约测试、Bitwarden 未审批必拒与外部消息入站/出站去重测试 | `TODO` |
-| `FP-075` | 海外/长尾原生插件（1Password / Plaid / Ramp / Granola / Linear / Slack / Google 全家桶 / Signal / WhatsApp） | 基础插件 | `DEFER` | 首期通过通用 MCP 替代链路验证，不内置维护 | `TODO` |
-| `FP-076` | X 公开搜索插件（`x-search`） | 演进插件 | `DEFER` | 归入二期或外部插件仓 | `TODO` |
-| `FP-099` | `T3 Code` 插件个人模式集成（按原有 `plugin.json` 能力接入） | 演进插件 | `KEEP` | 个人模式 `T3 Code` 连接、工具调用与单元测试回归 | `TODO` |
+| `FP-071` | 插件包清单校验（路径穿越防护、SHA-256 资产校验）、插件源/市场同步、压缩包/URL 导入与自定义 MCP-JSON 输入 | 基础 + 演进 | `KEEP` | 恶意路径包拒装、MCP-JSON 解析与安装卸载测试 | `DONE` |
+| `FP-072` | 宿主专属工具强隔离门禁（`events.pollTool`/`drafts.tool`/`notifications.deliverTool`/`messaging.*`/`deviceLink.*` 严禁暴露给 Bot）与插件事件源泛化（触发 Routine） | 基础 + 演进 | `KEEP` | 安全黑盒测试：Bot 工具列表零泄露、强制调用必拒 | `DONE` |
+| `FP-073` | 外部发送草稿审阅与提醒（`external-draft` + `connector-draft-reminder`，含所有者白名单例外及发送前二次账号验证）、设备扫码配对（`device-link`）、OAuth 回调页与插件文件传输 | 基础能力 | `KEEP` | 非白名单未审阅绝不外发、发前二次账号核验、草稿确认发送与过期提醒测试 | `DONE` |
+| `FP-074` | 外部消息服务框架与核心原生连接器：微信 iLink、飞书 Bot/通知、钉钉 Bot/工作区、Email（当前 HTTP 网关形态，原生 IMAP/SMTP 待后续迭代）、Bitwarden/Vaultwarden 按次读审批门禁（当前支持 Vault 管理 API + 租约审批门禁，EncString KDF 解密与浏览器安全填充消费端待后续联调）、Notion、GitHub、NAS/WebDAV、思源笔记、HomeAssistant、DSH-WEB（含会话去重）、CodexHost、高德/OSM 地图、全套外发通知（Bark/Gotify/Ntfy/PushPlus/ServerChan/SMTP/Telegram/Discord/WeCom） | 基础 + 演进 | `KEEP` | 核心连接器契约测试、Bitwarden 未审批必拒与外部消息入站/出站去重测试 | `DONE` |
+| `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog` 平台杠杆承接，不手写单个原生插件） | 平台生态杠杆 | `KEEP` | Pipedream/Composio 双轨、OpenAPI 3.x 解析与 SSRF 防护、智能 `LazyToolCatalog` 与读写审批测试 | `DONE` |
+| `FP-076` | X 公开搜索插件（`x-search`） | 演进插件 | `DEFER` | 归入二期或外部插件仓 | `DEFER` |
+| `FP-099` | `T3 Code` 插件个人模式集成（按原有 `plugin.json` 能力接入） | 演进插件 | `KEEP` | 个人模式 `T3 Code` 连接、工具调用与单元测试回归 | `DONE` |
 
 ### `Spec 011`：企业空间接入、跨员工委派、模板与离职交接
 

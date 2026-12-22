@@ -297,10 +297,6 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
             post(plugin_routes::post_install_plugin),
         )
         .route(
-            "/api/plugins/{plugin_key}",
-            delete(plugin_routes::delete_uninstall_plugin),
-        )
-        .route(
             "/api/plugins/{plugin_key}/connections",
             post(plugin_routes::post_connect_plugin),
         )
@@ -311,10 +307,6 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugins/{plugin_key}/invoke",
             post(plugin_routes::post_invoke_plugin_tool),
-        )
-        .route(
-            "/api/plugins/custom-mcp",
-            post(plugin_routes::post_add_custom_mcp),
         )
         .route(
             "/api/plugins/sources",

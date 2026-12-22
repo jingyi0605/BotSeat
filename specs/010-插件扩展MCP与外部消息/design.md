@@ -29,9 +29,12 @@
   - `crates/botseat-plugins`：负责清单解析校验、自定义 MCP-JSON 解析器、宿主工具隔离器、MCP HTTP（Streamable HTTP / SSE）与 stdio 协议客户端、外部消息线协议、工作项状态归约机、外发通知模板与 14 类核心连接器 + `T3 Code`（`FP-099` 个人模式内置）目录注册；
   - `crates/botseat-db`：负责 PG17 异步仓储（`sqlx`）、咨询锁/行锁、加密凭据字段读写（AES-256-GCM 信封加密）与 `external_message_receipts`/`external_outbound_deliveries`/`outbox_deliveries`/`idempotency_keys` 事务封装；
   - `crates/botseat-server`：暴露 `/api/v0/plugins*`、`/api/v0/plugin-connections*`（含 `POST .../configure` 与 `POST .../manual-auth`）、`/api/v0/plugin-drafts*`、`/api/v0/plugin-sources*`、`/api/v0/server-settings/plugin-webhook-base-url`、`/api/v0/plugin-oauth/callback`、`/api/v0/plugin-webhooks/:id`、`/api/v0/channel-messages/:mid/external-draft` 等端点（同时兼容 `/api/*` 前缀）；
-  - `crates/botseat-worker`：承载 5 个后台协程服务——`PluginEventPoller`、`ExternalInboundPoller`、`ExternalReminderService`、`PluginWorkSyncer`、`PluginNotificationDispatcher`；
-  - `crates/botseat-computer`：在 `computer` 沙箱容器侧运行 Packaged `stdio` MCP 子进程、校验并缓存 `runtimeAssets`、维护受控 `exchange/{inbound,outbound}` 媒体交换目录以及受保护的 Bitwarden 私有 wrapper 执行路径。
-- **双容器网络与权限约束**：所有 Packaged `stdio` 连接器运行在 `computer` 容器，`worker` 仅通过内部受鉴权控制面通道向 `computer` 派发工具调用或流式交换媒体文件；`worker` 本身不执行任何插件内不可信本地二进制。
+  - `crates/botseat-worker`：承载后台周期协调器 `Spec010BackgroundCoordinator`（驱动 `PluginEventPoller`、`ExternalInboundPoller`、`ExternalDeliveryService`、`ExternalReminderService`、`PluginWorkSyncer`、`PluginNotificationDispatcher`）以及 `NativeAgentLoop` 插件工具桥接（`DbPluginToolBridge`）；
+  - `crates/botseat-computer`：后续增强形态中用于沙箱容器侧代理托管 Packaged `stdio` MCP 子进程、校验并缓存 `runtimeAssets`、维护受控 `exchange/{inbound,outbound}` 媒体交换目录以及承接 Bitwarden 浏览器安全填充消费端（当前个人模式单机形态采用下述 `env_clear()` 白名单隔离直跑，详见下节边界说明）。
+- **双容器网络与权限约束（含个人模式单机 `stdio` 隔离边界与演进形态）**：
+  - **企业空间**：服务端（`worker` / `botseat-server`）**严禁**执行任何本地 `stdio` MCP 子进程，凡涉及 `stdio` 传输一律在入口返回 `403 enterprise_stdio_forbidden`（仅允许经 Hub 审批的远端 HTTP MCP 或后续 `computer` 沙箱控制面执行）；
+  - **个人空间（当前首期实现形态）**：单机部署下经用户二次确认（`confirmStdioExecution: true`）后直跑受控本地 `stdio` 子进程（含内置 `botseat-connector <plugin-key>` 多路复用二进制），进程启动**强制**先执行 `.env_clear()` 清除宿主全部敏感环境变量（绝不泄露 `DATABASE_URL`、`BOTSEAT_AUTH_SECRET`、`BOTSEAT_CONTROL_TOKEN` 等服务端密钥），仅注入安全基础白名单（`PATH`、`HOME`、`TMPDIR`、`LANG`、`LC_ALL`）及插件显式声明并解密的 `env` 键值；将 `stdio` 迁入 `botseat-computer` 沙箱代理隔离登记为后续安全增强形态；
+  - 全部 `plugin_connections` 均绑定 `ownerUserId` 强制所有者隔离；OpenAPI 3.x 规格与 `ToolPermissionGate` 权限覆写持久化于 PG17（复用 `plugin_connections.config` 与 `system_settings(namespace = 'tool_catalog')` 原子 `jsonb_set`，零新增物理表）。
 - **企业策略联动约束**：所有插件写操作、连接启停、配置保存与运行时调用必须经过 `EnterprisePluginPolicyHook`（个人模式默认放行，企业模式交由 `Spec 011` 实现的 Hub 策略校验实时拦截）。
 
 ## 2. 架构

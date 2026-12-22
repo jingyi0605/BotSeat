@@ -7,6 +7,7 @@ pub mod agent_loop;
 pub mod dispatch_router;
 pub mod enterprise;
 pub mod outcome;
+pub mod plugins;
 pub mod push;
 pub mod runtime;
 pub mod sandbox;
@@ -35,6 +36,10 @@ pub use outcome::{
     OutcomeQueueHandler, OutcomeTurnContext, OutcomeTurnExecutor, TurnExecutionOutcome,
     WorkItemExecutionContext, WorkItemExecutionOutcome, WorkItemOutputPayload,
     resolve_safe_worker_output_path, run_outcome_periodic_tick, spawn_outcome_scheduler,
+};
+pub use plugins::{
+    DbPluginToolBridge, LiveConnectorOutboundTransport, PluginToolBridge,
+    Spec010BackgroundCoordinator, Spec010PeriodicPassReport,
 };
 pub use push::{
     ApnsClient, ApnsConfig, ApnsEnvironment, DrainReport, FcmClient, FcmConfig,

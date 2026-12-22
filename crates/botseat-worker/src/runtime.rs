@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::plugins::Spec010BackgroundCoordinator;
 use crate::push::{ApnsClient, FcmClient, PushNotificationDispatcher};
 use crate::usage_projection::{UsageProjectionService, UsageReportedEvent};
 
@@ -108,6 +109,10 @@ pub struct WorkerConfig {
     pub enterprise_owner_user_id: Option<String>,
     /// Interval for flushing unreported enterprise usage records to Hub.
     pub enterprise_usage_flush_interval: Duration,
+    /// Shared secret for decrypting `plugin_connections.secrets_enc` inside Spec 010 loops.
+    pub auth_secret: Vec<u8>,
+    /// Periodic sweep interval for Spec 010 plugin notifications, event polling, external messaging, and work sync.
+    pub plugin_poll_interval: Duration,
 }
 
 impl Default for WorkerConfig {
@@ -132,6 +137,9 @@ impl Default for WorkerConfig {
         let enterprise_owner_user_id = std::env::var("BOTSEAT_ENTERPRISE_OWNER_USER_ID")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let auth_secret = std::env::var("BOTSEAT_AUTH_SECRET")
+            .unwrap_or_else(|_| "dev-insecure-botseat-auth-secret-32b!".to_owned())
+            .into_bytes();
         Self {
             worker_id: format!("worker-{}", botseat_core::new_uuid_v7()),
             bot_wake_concurrency: concurrency,
@@ -144,6 +152,8 @@ impl Default for WorkerConfig {
             instance_id,
             enterprise_owner_user_id,
             enterprise_usage_flush_interval: Duration::from_secs(5),
+            auth_secret,
+            plugin_poll_interval: Duration::from_secs(5),
         }
     }
 }
@@ -199,6 +209,7 @@ pub struct WorkerRuntime {
     event_log: EventLogRepo,
     push_dispatcher: PushNotificationDispatcher,
     usage_projection: UsageProjectionService,
+    plugin_coordinator: Arc<Spec010BackgroundCoordinator>,
     handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)>,
     bot_run_executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
     enterprise_policy: Option<Arc<EnterpriseRuntimePolicy>>,
@@ -220,6 +231,11 @@ impl WorkerRuntime {
         let event_log = EventLogRepo::new(pool.clone());
         let push_dispatcher = PushNotificationDispatcher::new(pool.clone(), apns, fcm);
         let usage_projection = UsageProjectionService::new(pool.clone());
+        let plugin_coordinator = Arc::new(Spec010BackgroundCoordinator::new(
+            pool.clone(),
+            config.worker_id.clone(),
+            config.auth_secret.clone(),
+        ));
 
         let mut handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)> = HashMap::new();
         handlers.insert(
@@ -259,6 +275,7 @@ impl WorkerRuntime {
             event_log,
             push_dispatcher,
             usage_projection,
+            plugin_coordinator,
             handlers,
             bot_run_executor: None,
             enterprise_policy: None,
@@ -599,6 +616,20 @@ impl WorkerRuntime {
             });
         }
 
+        // 7. Spec 010 plugin notifications, event polling, external messaging, reminders & work sync
+        {
+            let runtime = Arc::clone(&self);
+            let token = cancel.clone();
+            let interval = self.config.plugin_poll_interval;
+            tasks.spawn(async move {
+                runtime
+                    .run_periodic("spec010-plugins", interval, token, |rt| async move {
+                        rt.periodic_spec010_plugins_pass().await
+                    })
+                    .await;
+            });
+        }
+
         WorkerHandle { tasks }
     }
 
@@ -838,6 +869,26 @@ impl WorkerRuntime {
             Ok(_) => {}
             Err(err) => {
                 warn!(error = %err, "Enterprise Hub usage flush deferred; will retry on next tick");
+            }
+        }
+        Ok(())
+    }
+
+    async fn periodic_spec010_plugins_pass(&self) -> Result<(), DbError> {
+        if !self.is_background_consumption_allowed() {
+            return Ok(());
+        }
+        match self.plugin_coordinator.run_periodic_pass().await {
+            Ok(report) => {
+                if report.notifications_delivered > 0
+                    || report.work_connections_synced > 0
+                    || report.inbound_bindings_polled > 0
+                {
+                    self.notify_wakeup();
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Spec 010 periodic plugins pass error");
             }
         }
         Ok(())

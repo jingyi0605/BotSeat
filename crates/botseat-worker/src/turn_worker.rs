@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
 use crate::agent_loop::{AgentTurnConfig, ModelTurnProvider, NativeAgentLoop, WebSearchProvider};
 use crate::dispatch_router::DispatchRouter;
+use crate::plugins::DbPluginToolBridge;
 use crate::runtime::JobHandler;
 use crate::sandbox::{
     AgentHomeStore, BillingGuardrailAction, SandboxDriverRegistry, SandboxExecutionDriver,
@@ -531,8 +532,21 @@ impl JobHandler for AgentTurnJobHandler {
             None
         };
 
+        let space_type = if payload.enterprise_id.is_some() {
+            botseat_core::enums::SpaceType::Enterprise
+        } else {
+            botseat_core::enums::SpaceType::Personal
+        };
+        let plugin_bridge = Arc::new(DbPluginToolBridge::new(
+            self.pool.clone(),
+            self.auth_secret.clone(),
+            owner_user_id.clone(),
+            space_type,
+            payload.enterprise_id.clone(),
+        ));
         let mut agent_loop = NativeAgentLoop::new(Arc::clone(model), Arc::clone(&driver))
-            .with_pg_pool(self.pool.clone());
+            .with_pg_pool(self.pool.clone())
+            .with_plugin_tool_bridge(plugin_bridge);
         if let Some(ws) = &self.web_search {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
         }

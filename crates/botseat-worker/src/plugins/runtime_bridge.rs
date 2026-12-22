@@ -1,0 +1,1189 @@
+//! Production Spec 010 worker runtime wiring (`P0-2`):
+//! 1. `LiveConnectorOutboundTransport`: real `OutboundTransport` over HTTP MCP or built-in connector dispatch.
+//! 2. `Spec010BackgroundCoordinator`: periodic background driver invoked by `WorkerRuntime`
+//!    coordinating `PluginNotificationDispatcher`, `ExternalDeliveryService::recover_expired`,
+//!    `ExternalReminderService`, `PluginEventPoller`, `ExternalInboundPoller`, and `PluginWorkSyncer`.
+//! 3. `PluginToolBridge` / `DbPluginToolBridge`: injects Bot-visible plugin tools (strictly filtered
+//!    through `filter_bot_visible_tools` + `LazyToolCatalog` + `ToolPermissionGate`) into `NativeAgentLoop`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use botseat_core::enums::{
+    ApprovalKind, ApprovalStatus, MessageSenderKind, MessageStatus, PluginConnectionStatus,
+    PluginInvocationStatus, SettingsNamespace, SpaceType,
+};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{ApprovalRequest, PluginConnection, PluginInvocation};
+use botseat_core::{CoreError, DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook};
+use botseat_db::{IdentityRepo, Spec010PluginRepo};
+use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
+use botseat_plugins::connectors::find_builtin_manifest;
+use botseat_plugins::external_messaging::ExternalMessageEnvelope;
+use botseat_plugins::host_gate::{
+    DiscoveredMcpTool, ToolInvocationContext, filter_bot_visible_tools,
+};
+use botseat_plugins::lazy_catalog::{CatalogToolEntry, LazyCatalogConfig, LazyToolCatalog};
+use botseat_plugins::manifest::{
+    PluginConnectorDef, PluginEventSourceKind, PluginManifest, sha256_hex_bytes,
+};
+use botseat_plugins::mcp_client::{DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport};
+use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, OpenApiParsedSpec};
+use botseat_plugins::permission_gate::{ToolGateDecision, ToolPermissionGate, ToolPermissionMode};
+use botseat_plugins::work_tracking::RawExternalWorkSession;
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::agent_loop::{AgentTurnConfig, ToolDescriptor};
+use crate::plugins::{
+    ExternalDeliveryOutcome, ExternalDeliveryService, ExternalInboundPoller,
+    ExternalReminderService, OutboundTransport, PluginEventPoller, PluginNotificationDispatcher,
+    PluginWorkSyncer,
+};
+
+fn build_http_mcp_client_for_connection(
+    conn: &PluginConnection,
+    secrets: &Value,
+) -> Result<Option<HttpMcpClient>, CoreError> {
+    let Some(endpoint) = conn
+        .config
+        .get("url")
+        .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let mut headers = BTreeMap::new();
+    if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
+        for (k, v) in hdrs {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    if let Some(tok) = secrets
+        .get("API_TOKEN")
+        .or_else(|| secrets.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        headers
+            .entry("Authorization".to_owned())
+            .or_insert_with(|| format!("Bearer {tok}"));
+    }
+
+    let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+        .map_err(|e| e.to_core_error())?;
+    Ok(Some(client))
+}
+
+async fn load_connector_def(
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<PluginConnectorDef> {
+    if let Ok(Some(inst)) = repo.get_installation(plugin_key).await
+        && let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest)
+        && let Some(conn) = manifest.connections.into_iter().next()
+    {
+        return Some(conn);
+    }
+    find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+}
+
+/// Real `OutboundTransport` dispatching outbound external messages over configured HTTP MCP
+/// `messaging.send_tool` or built-in protocol clients (never fakes delivery).
+pub struct LiveConnectorOutboundTransport {
+    pool: PgPool,
+    auth_secret: Vec<u8>,
+}
+
+impl LiveConnectorOutboundTransport {
+    pub fn new(pool: PgPool, auth_secret: Vec<u8>) -> Self {
+        Self { pool, auth_secret }
+    }
+}
+
+#[async_trait]
+impl OutboundTransport for LiveConnectorOutboundTransport {
+    async fn deliver(
+        &self,
+        connection_id: Uuid,
+        external_chat_id: &str,
+        delivery_key: &str,
+        payload: &Value,
+    ) -> ExternalDeliveryOutcome {
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+        let conn = match repo.get_connection(connection_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return ExternalDeliveryOutcome::Failed {
+                    error: "plugin_connection_unavailable".to_owned(),
+                };
+            }
+            Err(err) => {
+                return ExternalDeliveryOutcome::Failed {
+                    error: err.to_string(),
+                };
+            }
+        };
+        if conn.status != PluginConnectionStatus::Ready {
+            return ExternalDeliveryOutcome::Failed {
+                error: "plugin_connection_not_ready".to_owned(),
+            };
+        }
+
+        let secrets = repo
+            .decrypt_connection_secrets(&conn, &self.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+        let send_tool = conn_def
+            .as_ref()
+            .and_then(|d| d.messaging.as_ref())
+            .map(|m| m.outbound.deliver_tool.clone())
+            .unwrap_or_else(|| "send_message".to_owned());
+
+        let args = json!({
+            "chatId": external_chat_id,
+            "receiveId": external_chat_id,
+            "peerId": external_chat_id,
+            "deliveryKey": delivery_key,
+            "text": payload.get("text").and_then(Value::as_str).unwrap_or(""),
+            "payload": payload,
+        });
+
+        match build_http_mcp_client_for_connection(&conn, &secrets) {
+            Ok(Some(client)) => match client.call_tool(&send_tool, args).await {
+                Ok(res) if !res.is_error => {
+                    let provider_id = res
+                        .content
+                        .get("messageId")
+                        .or_else(|| res.content.get("providerMessageId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(delivery_key)
+                        .to_owned();
+                    ExternalDeliveryOutcome::Delivered {
+                        provider_message_id: provider_id,
+                    }
+                }
+                Ok(res) => ExternalDeliveryOutcome::Failed {
+                    error: res.content.to_string(),
+                },
+                Err(err)
+                    if matches!(err, botseat_plugins::mcp_client::McpClientError::Timeout(_)) =>
+                {
+                    ExternalDeliveryOutcome::TimeoutOrUnparseable {
+                        reason: format!("{err:?}"),
+                    }
+                }
+                Err(err) => ExternalDeliveryOutcome::Failed {
+                    error: format!("{err:?}"),
+                },
+            },
+            Ok(None) => {
+                let empty = json!({});
+                let values = conn.config.get("values").unwrap_or(&empty);
+                match dispatch_builtin_connector_tool(
+                    &conn.plugin_key,
+                    &send_tool,
+                    &args,
+                    values,
+                    &secrets,
+                )
+                .await
+                {
+                    Ok(val) => {
+                        let provider_id = val
+                            .get("messageId")
+                            .or_else(|| val.get("providerMessageId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(delivery_key)
+                            .to_owned();
+                        ExternalDeliveryOutcome::Delivered {
+                            provider_message_id: provider_id,
+                        }
+                    }
+                    Err(err) => ExternalDeliveryOutcome::Failed {
+                        error: format!("{}: {}", err.code(), err.message()),
+                    },
+                }
+            }
+            Err(err) => ExternalDeliveryOutcome::Failed {
+                error: err.message().to_owned(),
+            },
+        }
+    }
+}
+
+/// Report from a single periodic Spec 010 worker sweep.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Spec010PeriodicPassReport {
+    pub notifications_delivered: usize,
+    pub outbound_abandoned: u64,
+    pub outbound_marked_uncertain: u64,
+    pub reminders_sent: usize,
+    pub event_connections_polled: usize,
+    pub inbound_bindings_polled: usize,
+    pub work_connections_synced: usize,
+}
+
+/// Unified Spec 010 background coordinator registered inside `WorkerRuntime`.
+pub struct Spec010BackgroundCoordinator {
+    pool: PgPool,
+    auth_secret: Vec<u8>,
+    event_poller: PluginEventPoller,
+    inbound_poller: ExternalInboundPoller,
+    delivery_service: ExternalDeliveryService,
+    reminder_service: ExternalReminderService,
+    work_syncer: PluginWorkSyncer,
+    notification_dispatcher: PluginNotificationDispatcher,
+    outbound_transport: LiveConnectorOutboundTransport,
+}
+
+impl Spec010BackgroundCoordinator {
+    pub fn new(pool: PgPool, worker_id: impl Into<String>, auth_secret: Vec<u8>) -> Self {
+        let wid = worker_id.into();
+        Self {
+            event_poller: PluginEventPoller::new(pool.clone(), wid.clone()),
+            inbound_poller: ExternalInboundPoller::new(pool.clone(), wid.clone()),
+            delivery_service: ExternalDeliveryService::new(pool.clone(), wid.clone()),
+            reminder_service: ExternalReminderService::new(pool.clone(), wid),
+            work_syncer: PluginWorkSyncer::new(pool.clone()),
+            notification_dispatcher: PluginNotificationDispatcher::new(
+                pool.clone(),
+                auth_secret.clone(),
+            ),
+            outbound_transport: LiveConnectorOutboundTransport::new(
+                pool.clone(),
+                auth_secret.clone(),
+            ),
+            pool,
+            auth_secret,
+        }
+    }
+
+    /// Execute one non-blocking sweep across all Spec 010 background responsibilities.
+    pub async fn run_periodic_pass(&self) -> Result<Spec010PeriodicPassReport, CoreError> {
+        let now = Utc::now();
+        let mut report = Spec010PeriodicPassReport::default();
+
+        // 1. Outbound plugin notifications (`35 outbox_deliveries` topic = 'plugin_notification')
+        match self.notification_dispatcher.run_tick(now).await {
+            Ok(tick) => {
+                report.notifications_delivered = tick.delivered;
+            }
+            Err(err) => {
+                warn!(error = %err, "Spec 010 notification dispatcher tick error");
+            }
+        }
+
+        // 2. Crash/lease-expiry recovery for `69 external_outbound_deliveries` (`sending` -> `uncertain`)
+        match self.delivery_service.recover_expired().await {
+            Ok((abandoned, uncertain)) => {
+                report.outbound_abandoned = abandoned;
+                report.outbound_marked_uncertain = uncertain;
+            }
+            Err(err) => {
+                warn!(error = %err, "Spec 010 outbound delivery recovery error");
+            }
+        }
+
+        // 3. Daily 24h reply-window renewal reminders
+        match self
+            .reminder_service
+            .run_tick(now, &self.outbound_transport)
+            .await
+        {
+            Ok(sent) => {
+                report.reminders_sent = sent;
+            }
+            Err(err) => {
+                warn!(error = %err, "Spec 010 external reminder tick error");
+            }
+        }
+
+        // 4. Generic plugin event polling + declarative work item sync on ready connections with live MCP endpoints
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+        let connections = repo
+            .list_connections(None)
+            .await
+            .map_err(|e| e.to_core_error())?;
+
+        for conn in &connections {
+            if conn.status != PluginConnectionStatus::Ready {
+                continue;
+            }
+            let secrets = repo
+                .decrypt_connection_secrets(conn, &self.auth_secret)
+                .await
+                .unwrap_or_else(|_| json!({}));
+            let Ok(Some(mcp_client)) = build_http_mcp_client_for_connection(conn, &secrets) else {
+                continue;
+            };
+            let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
+                continue;
+            };
+
+            if let Some(ref ev_def) = conn_def.events {
+                let source_str = match ev_def.source {
+                    PluginEventSourceKind::Email => "email",
+                    PluginEventSourceKind::Plugin => "plugin",
+                };
+                match self
+                    .event_poller
+                    .poll_connection_once(
+                        conn.id,
+                        &conn.plugin_key,
+                        &conn.account_label,
+                        source_str,
+                        &ev_def.poll_tool,
+                        &mcp_client,
+                        now,
+                    )
+                    .await
+                {
+                    Ok(_) => report.event_connections_polled += 1,
+                    Err(err) => {
+                        warn!(connection_id = %conn.id, plugin_key = %conn.plugin_key, error = %err, "Plugin event poll failed");
+                    }
+                }
+            }
+
+            if let Some(ref wt_def) = conn_def.work_tracking {
+                match mcp_client.call_tool(&wt_def.list_tool, json!({})).await {
+                    Ok(res) if !res.is_error => {
+                        let raw_val = res
+                            .content
+                            .get("sessions")
+                            .or_else(|| res.content.get("items"))
+                            .cloned()
+                            .unwrap_or(res.content);
+                        if let Ok(sessions) =
+                            serde_json::from_value::<Vec<RawExternalWorkSession>>(raw_val)
+                        {
+                            let created_by = wt_def.created_by_tool.as_deref();
+                            if let Err(err) = self
+                                .work_syncer
+                                .sync_sessions(
+                                    conn.id,
+                                    &conn.plugin_key,
+                                    created_by,
+                                    false,
+                                    300,
+                                    sessions,
+                                )
+                                .await
+                            {
+                                warn!(connection_id = %conn.id, error = %err, "Plugin work sync failed");
+                            } else {
+                                report.work_connections_synced += 1;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(connection_id = %conn.id, error = ?err, "Plugin work list_tool call failed");
+                    }
+                }
+            }
+        }
+
+        // 5. External inbound messaging poll across enabled `external_messaging_bindings` with live HTTP MCP endpoints
+        let bindings = repo
+            .list_enabled_messaging_bindings()
+            .await
+            .map_err(|e| e.to_core_error())?;
+        for binding in bindings {
+            let Some(conn) = connections.iter().find(|c| c.id == binding.connection_id) else {
+                continue;
+            };
+            if conn.status != PluginConnectionStatus::Ready {
+                continue;
+            }
+            let secrets = repo
+                .decrypt_connection_secrets(conn, &self.auth_secret)
+                .await
+                .unwrap_or_else(|_| json!({}));
+            let Ok(Some(mcp_client)) = build_http_mcp_client_for_connection(conn, &secrets) else {
+                continue;
+            };
+            let poll_tool = load_connector_def(&repo, &conn.plugin_key)
+                .await
+                .and_then(|d| d.messaging)
+                .map(|m| m.inbound.poll_tool)
+                .unwrap_or_else(|| "poll_messages".to_owned());
+
+            match mcp_client
+                .call_tool(&poll_tool, json!({ "cursor": binding.inbound_cursor }))
+                .await
+            {
+                Ok(res) if !res.is_error => {
+                    let raw_val = res
+                        .content
+                        .get("messages")
+                        .or_else(|| res.content.get("envelopes"))
+                        .cloned()
+                        .unwrap_or(res.content);
+                    if let Ok(envelopes) =
+                        serde_json::from_value::<Vec<ExternalMessageEnvelope>>(raw_val)
+                    {
+                        if let Err(err) = self
+                            .inbound_poller
+                            .process_polled_batch(binding.connection_id, envelopes, now)
+                            .await
+                        {
+                            warn!(connection_id = %binding.connection_id, error = %err, "External inbound batch processing failed");
+                        } else {
+                            report.inbound_bindings_polled += 1;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(connection_id = %binding.connection_id, error = ?err, "External inbound poll_tool call failed");
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+// =============================================================================
+// Agent Loop Plugin Tool Bridge (`filter_bot_visible_tools` + `LazyToolCatalog` + `ToolPermissionGate`)
+// =============================================================================
+
+/// Bridge injecting Spec 010 Bot-visible plugin tools into `NativeAgentLoop`.
+#[async_trait]
+pub trait PluginToolBridge: Send + Sync {
+    async fn visible_plugin_tools(
+        &self,
+        task_context: &str,
+    ) -> Result<Vec<ToolDescriptor>, CoreError>;
+
+    async fn execute_plugin_tool(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+    ) -> Result<Option<String>, CoreError>;
+}
+
+fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = String::from("{");
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(&canonical_json_string(&map[k]));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+async fn resolve_or_create_owner_bot_dm(pool: &PgPool, bot_id: Uuid) -> Result<Uuid, CoreError> {
+    let direct_key = format!("bot_dm:{bot_id}");
+    if let Some(existing) =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM channels WHERE direct_key = $1")
+            .bind(&direct_key)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?
+    {
+        return Ok(existing);
+    }
+
+    let cid = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channels (id, kind, name, direct_key, metadata, created_at, updated_at)
+        VALUES ($1, 'bot_dm', 'Bot DM', $2, '{}'::jsonb, now(), now())
+        "#,
+    )
+    .bind(cid)
+    .bind(&direct_key)
+    .execute(pool)
+    .await
+    .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
+    Ok(cid)
+}
+
+/// PG17-backed `PluginToolBridge` strictly enforcing:
+/// 1. Owner-scoped `plugin_connections`
+/// 2. `filter_bot_visible_tools` (host-only tools NEVER exposed)
+/// 3. `LazyToolCatalog` folding (`catalog_search` / `catalog_load` / `catalog_execute`)
+/// 4. `ToolPermissionGate` (Read=`Allow`, Write=`Ask`, Enterprise policy hook)
+pub struct DbPluginToolBridge {
+    pool: PgPool,
+    auth_secret: Vec<u8>,
+    owner_user_id: String,
+    space_type: SpaceType,
+    enterprise_id: Option<String>,
+    policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
+}
+
+impl DbPluginToolBridge {
+    pub fn new(
+        pool: PgPool,
+        auth_secret: Vec<u8>,
+        owner_user_id: impl Into<String>,
+        space_type: SpaceType,
+        enterprise_id: Option<String>,
+    ) -> Self {
+        Self {
+            pool,
+            auth_secret,
+            owner_user_id: owner_user_id.into(),
+            space_type,
+            enterprise_id,
+            policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
+        }
+    }
+
+    async fn load_catalog_and_gate(
+        &self,
+    ) -> Result<(LazyToolCatalog, ToolPermissionGate), CoreError> {
+        let setting = IdentityRepo::new(self.pool.clone())
+            .get_setting(SettingsNamespace::ToolCatalog)
+            .await
+            .map_err(|e| e.to_core_error())?;
+
+        let owner_obj = setting
+            .as_ref()
+            .and_then(|s| s.value.get("owners"))
+            .and_then(|o| o.get(&self.owner_user_id))
+            .and_then(Value::as_object);
+
+        let lazy_cfg = owner_obj
+            .and_then(|o| o.get("lazyCatalog"))
+            .and_then(|v| serde_json::from_value::<LazyCatalogConfig>(v.clone()).ok())
+            .unwrap_or_default();
+
+        let mut gate = ToolPermissionGate::new();
+        if let Some(perms) = owner_obj
+            .and_then(|o| o.get("permissions"))
+            .and_then(Value::as_object)
+        {
+            for (tool_id, mode_val) in perms {
+                if let Ok(mode) = serde_json::from_value::<ToolPermissionMode>(mode_val.clone()) {
+                    gate.set_mode(tool_id.clone(), mode);
+                }
+            }
+        }
+
+        let mut catalog = LazyToolCatalog::new(lazy_cfg);
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+        let conns = repo
+            .list_connections(None)
+            .await
+            .map_err(|e| e.to_core_error())?;
+
+        let ready_owner_conns: Vec<PluginConnection> = conns
+            .into_iter()
+            .filter(|conn| {
+                conn.status == PluginConnectionStatus::Ready
+                    && conn
+                        .config
+                        .get("ownerUserId")
+                        .and_then(Value::as_str)
+                        .is_none_or(|o| o.is_empty() || o == self.owner_user_id)
+            })
+            .collect();
+
+        // Count ready connections per `plugin_key` to disambiguate multi-account connections (`R-4`)
+        let mut counts_by_plugin: BTreeMap<String, usize> = BTreeMap::new();
+        for conn in &ready_owner_conns {
+            *counts_by_plugin.entry(conn.plugin_key.clone()).or_insert(0) += 1;
+        }
+
+        for conn in ready_owner_conns {
+            let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+            let raw_tools: Vec<DiscoveredMcpTool> = conn
+                .config
+                .get("tool_snapshot")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            // ALWAYS pass through `filter_bot_visible_tools` so host-only tools can NEVER leak
+            let safe_tools = filter_bot_visible_tools(conn_def.as_ref(), &raw_tools);
+            let multi_account = counts_by_plugin.get(&conn.plugin_key).copied().unwrap_or(0) > 1;
+            for mut tool in safe_tools {
+                let tool_id = if multi_account {
+                    format!("{}@{}:{}", conn.plugin_key, conn.id, tool.name)
+                } else {
+                    format!("{}:{}", conn.plugin_key, tool.name)
+                };
+                if multi_account {
+                    let base_desc = tool
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| format!("Plugin tool {}", tool.name));
+                    tool.description = Some(format!("[{}] {base_desc}", conn.account_label));
+                }
+                catalog.register_tool(CatalogToolEntry {
+                    tool_id,
+                    group: conn.plugin_key.clone(),
+                    connection_id: conn.id.to_string(),
+                    plugin_key: conn.plugin_key.clone(),
+                    descriptor: tool,
+                });
+            }
+        }
+
+        Ok((catalog, gate))
+    }
+
+    async fn execute_resolved_tool(
+        &self,
+        call_id: &str,
+        plugin_target: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+    ) -> Result<String, CoreError> {
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+
+        // Parse optional `<plugin_key>@<connection_id>` qualification or `_connectionId` argument (`R-4`)
+        let (plugin_key, qualified_conn_id) = match plugin_target.split_once('@') {
+            Some((pk, raw_id)) => {
+                let parsed = Uuid::parse_str(raw_id).map_err(|_| {
+                    CoreError::validation(
+                        "invalid_connection_id",
+                        format!(
+                            "Invalid connection ID '{raw_id}' in tool target '{plugin_target}'"
+                        ),
+                    )
+                })?;
+                (pk, Some(parsed))
+            }
+            None => (plugin_target, None),
+        };
+        let arg_conn_id = args
+            .get("_connectionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                Uuid::parse_str(s).map_err(|_| {
+                    CoreError::validation(
+                        "invalid_connection_id",
+                        format!("Invalid '_connectionId' value '{s}'"),
+                    )
+                })
+            })
+            .transpose()?;
+        let explicit_conn_id = qualified_conn_id.or(arg_conn_id);
+
+        let mut forwarded_args = args.clone();
+        if let Some(obj) = forwarded_args.as_object_mut() {
+            obj.remove("_connectionId");
+        }
+
+        let conns: Vec<PluginConnection> = repo
+            .list_connections(Some(plugin_key))
+            .await
+            .map_err(|e| e.to_core_error())?
+            .into_iter()
+            .filter(|c| {
+                c.status == PluginConnectionStatus::Ready
+                    && c.config
+                        .get("ownerUserId")
+                        .and_then(Value::as_str)
+                        .is_none_or(|o| o.is_empty() || o == self.owner_user_id)
+            })
+            .collect();
+
+        let conn = if let Some(target_id) = explicit_conn_id {
+            conns
+                .into_iter()
+                .find(|c| c.id == target_id)
+                .ok_or_else(|| {
+                    CoreError::not_found(
+                        "plugin_connection_unavailable",
+                        format!(
+                            "No ready connection '{target_id}' owned by user found for plugin '{plugin_key}'"
+                        ),
+                    )
+                })?
+        } else if conns.len() == 1 {
+            conns.into_iter().next().unwrap()
+        } else if conns.is_empty() {
+            return Err(CoreError::not_found(
+                "plugin_connection_unavailable",
+                format!("No ready connection found for plugin '{plugin_key}'"),
+            ));
+        } else {
+            let candidates: Vec<Value> = conns
+                .iter()
+                .map(|c| {
+                    json!({
+                        "connectionId": c.id,
+                        "accountLabel": c.account_label,
+                        "qualifiedToolId": format!("{}@{}:{}", c.plugin_key, c.id, tool_name),
+                    })
+                })
+                .collect();
+            return Err(CoreError::conflict(
+                "ambiguous_plugin_connection",
+                format!(
+                    "Multiple ready connections exist for plugin '{plugin_key}'; specify '_connectionId' or use '<pluginKey>@<connectionId>:{tool_name}'"
+                ),
+            )
+            .with_details(json!({
+                "pluginKey": plugin_key,
+                "candidates": candidates,
+            })));
+        };
+
+        let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+        let raw_tools: Vec<DiscoveredMcpTool> = conn
+            .config
+            .get("tool_snapshot")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let placeholder = DiscoveredMcpTool {
+            name: tool_name.to_owned(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            risk: None,
+            annotations: None,
+            meta: None,
+        };
+        let tool_ref = raw_tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .unwrap_or(&placeholder);
+
+        let (_, gate) = self.load_catalog_and_gate().await?;
+        let tool_id = format!("{plugin_key}:{tool_name}");
+        let decision = gate.evaluate(
+            self.policy_hook.as_ref(),
+            self.space_type,
+            self.enterprise_id.clone(),
+            &self.owner_user_id,
+            &conn.plugin_key,
+            conn_def.as_ref(),
+            &raw_tools,
+            &tool_id,
+            tool_ref,
+            ToolInvocationContext::BotAgent,
+        )?;
+
+        let bot_uuid = Uuid::parse_str(&cfg.bot_id).ok();
+
+        match decision {
+            ToolGateDecision::Allow => {}
+            ToolGateDecision::RequireApproval {
+                reason,
+                tool_id: gated_tool_id,
+                is_destructive,
+            } => {
+                // R-3: Persist real approval_requests + bot_dm card, or atomically consume if approved
+                if let Err(err) = repo.expire_overdue_approvals().await {
+                    warn!(error = %err, "Failed expiring overdue approvals in worker plugin bridge");
+                }
+                let args_hash = sha256_hex_bytes(canonical_json_string(&forwarded_args).as_bytes());
+                let consumed = repo
+                    .consume_plugin_tool_write_approval(
+                        &self.owner_user_id,
+                        call_id,
+                        conn.id,
+                        tool_name,
+                        &args_hash,
+                    )
+                    .await
+                    .map_err(|e| e.to_core_error())?;
+
+                if consumed.is_none() {
+                    if let Some(existing) = repo
+                        .get_approval_by_source_call_id(call_id)
+                        .await
+                        .map_err(|e| e.to_core_error())?
+                    {
+                        if existing.owner_user_id != self.owner_user_id {
+                            return Err(CoreError::forbidden(
+                                "approval_owner_forbidden",
+                                "Write approval for this callId belongs to another user",
+                            ));
+                        }
+                        match existing.status {
+                            ApprovalStatus::Consumed => {
+                                return Err(CoreError::forbidden(
+                                    "approval_already_consumed",
+                                    "Write approval for this callId has already been consumed",
+                                ));
+                            }
+                            ApprovalStatus::Denied => {
+                                return Err(CoreError::forbidden(
+                                    "approval_denied",
+                                    "Write approval for this callId was denied by owner",
+                                ));
+                            }
+                            ApprovalStatus::Expired => {
+                                return Err(CoreError::forbidden(
+                                    "approval_expired",
+                                    "Write approval for this callId has expired",
+                                ));
+                            }
+                            ApprovalStatus::Approved => {
+                                return Err(CoreError::forbidden(
+                                    "approval_payload_mismatch",
+                                    "Approved callId does not match target connection, tool, or arguments",
+                                ));
+                            }
+                            ApprovalStatus::Pending
+                            | ApprovalStatus::ApprovalPending
+                            | ApprovalStatus::VerificationPending => {
+                                return Err(CoreError::forbidden(
+                                    "plugin_tool_approval_required",
+                                    format!(
+                                        "Tool '{gated_tool_id}' requires owner approval before execution: {reason}"
+                                    ),
+                                )
+                                .with_details(json!({
+                                    "approvalId": existing.id,
+                                    "channelId": existing.channel_id,
+                                    "messageId": existing.message_id,
+                                })));
+                            }
+                        }
+                    }
+
+                    let now = Utc::now();
+                    let approval = ApprovalRequest {
+                        id: new_uuid_v7(),
+                        kind: ApprovalKind::HostAction,
+                        owner_user_id: self.owner_user_id.clone(),
+                        bot_id: bot_uuid,
+                        run_id: Some(cfg.run_id),
+                        channel_id: None,
+                        message_id: None,
+                        source_call_id: Some(call_id.to_owned()),
+                        status: ApprovalStatus::ApprovalPending,
+                        policy_version: Some(1),
+                        read_lease_digest: None,
+                        request_payload: json!({
+                            "approvalType": "plugin_tool_write",
+                            "connectionId": conn.id.to_string(),
+                            "pluginKey": conn.plugin_key,
+                            "toolId": gated_tool_id,
+                            "toolName": tool_name,
+                            "argsHash": args_hash,
+                            "isDestructive": is_destructive,
+                            "arguments": forwarded_args,
+                        }),
+                        decision_payload: None,
+                        expires_at: Some(now + Duration::minutes(15)),
+                        decided_at: None,
+                        consumed_at: None,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    let (mut saved, _) = repo
+                        .insert_or_get_approval(&approval)
+                        .await
+                        .map_err(|e| e.to_core_error())?;
+
+                    if saved.channel_id.is_none()
+                        && let Some(bid) = bot_uuid
+                    {
+                        let channel_id = resolve_or_create_owner_bot_dm(&self.pool, bid).await?;
+                        let msg_id = new_uuid_v7();
+                        let card_meta = json!({
+                            "cardType": "plugin-tool-write",
+                            "ownerUserId": self.owner_user_id,
+                            "approvalId": saved.id,
+                            "connectionId": conn.id,
+                            "pluginKey": conn.plugin_key,
+                            "toolId": gated_tool_id,
+                            "toolName": tool_name,
+                            "isDestructive": is_destructive,
+                        });
+                        sqlx::query(
+                            r#"
+                            INSERT INTO channel_messages (
+                                id, channel_id, sender_kind, sender_bot_id, conversation_source,
+                                content, message_status, metadata, created_at, updated_at
+                            )
+                            VALUES ($1, $2, $3, $4, 'channel', $5, $6, $7, $8, $8)
+                            "#,
+                        )
+                        .bind(msg_id)
+                        .bind(channel_id)
+                        .bind(MessageSenderKind::Agent.as_str())
+                        .bind(bid)
+                        .bind(format!(
+                            "Approval required for plugin tool {}:{}",
+                            conn.plugin_key, tool_name
+                        ))
+                        .bind(MessageStatus::Completed.as_str())
+                        .bind(&card_meta)
+                        .bind(now)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
+                        repo.link_approval_channel_message(saved.id, channel_id, msg_id)
+                            .await
+                            .map_err(|e| e.to_core_error())?;
+                        saved.channel_id = Some(channel_id);
+                        saved.message_id = Some(msg_id);
+                    }
+
+                    return Err(CoreError::forbidden(
+                        "plugin_tool_approval_required",
+                        format!(
+                            "Tool '{gated_tool_id}' requires owner approval before execution: {reason}"
+                        ),
+                    )
+                    .with_details(json!({
+                        "approvalId": saved.id,
+                        "channelId": saved.channel_id,
+                        "messageId": saved.message_id,
+                    })));
+                }
+            }
+            ToolGateDecision::RequireExternalDraft { platform, .. } => {
+                return Err(CoreError::conflict(
+                    "external_draft_required",
+                    format!("Tool '{tool_id}' must use DraftExternalMessage for '{platform}'"),
+                ));
+            }
+        }
+
+        // R-3: Record idempotent `63 plugin_invocations` row for Bot-path execution audit & attribution
+        let now = Utc::now();
+        let inv = PluginInvocation {
+            id: new_uuid_v7(),
+            call_id: call_id.to_owned(),
+            connection_id: Some(conn.id),
+            bot_id: bot_uuid,
+            run_id: Some(cfg.run_id),
+            tool_name: tool_name.to_owned(),
+            status: PluginInvocationStatus::Running,
+            duration_ms: None,
+            error: None,
+            created_at: now,
+            completed_at: None,
+        };
+        let (existing_inv, created_new) = repo
+            .begin_invocation(&inv)
+            .await
+            .map_err(|e| e.to_core_error())?;
+        if !created_new {
+            if existing_inv.tool_name != tool_name || existing_inv.connection_id != Some(conn.id) {
+                return Err(CoreError::conflict(
+                    "plugin_call_conflict",
+                    format!("callId '{call_id}' was already used for a different plugin tool"),
+                ));
+            }
+            return Ok(json!({
+                "idempotentReplay": true,
+                "invocationId": existing_inv.id,
+                "status": existing_inv.status,
+            })
+            .to_string());
+        }
+
+        let started = Instant::now();
+        let secrets = repo
+            .decrypt_connection_secrets(&conn, &self.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+
+        let exec_res: Result<String, CoreError> = if let Some(spec) = conn
+            .config
+            .get("openapiSpec")
+            .and_then(|v| serde_json::from_value::<OpenApiParsedSpec>(v.clone()).ok())
+        {
+            let auth_cfg: OpenApiAuthConfig =
+                serde_json::from_value(secrets).unwrap_or(OpenApiAuthConfig::None);
+            let allow_priv = conn
+                .config
+                .get("allowPrivateEndpoint")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exec = OpenApiExecutor::new(spec, None, auth_cfg, allow_priv)?;
+            let res = exec.execute(tool_name, &forwarded_args).await?;
+            Ok(json!({ "status": res.status, "body": res.body }).to_string())
+        } else if let Some(client) = build_http_mcp_client_for_connection(&conn, &secrets)? {
+            let res = client
+                .call_tool(tool_name, forwarded_args.clone())
+                .await
+                .map_err(|e| e.to_core_error())?;
+            Ok(res.content.to_string())
+        } else {
+            let empty = json!({});
+            let values = conn.config.get("values").unwrap_or(&empty);
+            let out = dispatch_builtin_connector_tool(
+                &conn.plugin_key,
+                tool_name,
+                &forwarded_args,
+                values,
+                &secrets,
+            )
+            .await?;
+            Ok(out.to_string())
+        };
+
+        let elapsed_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+        match exec_res {
+            Ok(output) => {
+                if let Err(err) = repo
+                    .finish_invocation(call_id, PluginInvocationStatus::Completed, elapsed_ms, None)
+                    .await
+                {
+                    warn!(call_id, error = %err, "Failed finalizing completed Bot plugin invocation");
+                }
+                Ok(output)
+            }
+            Err(err) => {
+                if let Err(fin_err) = repo
+                    .finish_invocation(
+                        call_id,
+                        PluginInvocationStatus::Failed,
+                        elapsed_ms,
+                        Some(err.code()),
+                    )
+                    .await
+                {
+                    warn!(call_id, error = %fin_err, "Failed finalizing failed Bot plugin invocation");
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl PluginToolBridge for DbPluginToolBridge {
+    async fn visible_plugin_tools(
+        &self,
+        task_context: &str,
+    ) -> Result<Vec<ToolDescriptor>, CoreError> {
+        let (catalog, _) = self.load_catalog_and_gate().await?;
+        let view = catalog.resolve_view(task_context, Utc::now());
+        let mut out = Vec::new();
+        for tool in view.direct_tools {
+            out.push(ToolDescriptor {
+                name: tool.tool_id,
+                namespace: format!("plugin:{}", tool.plugin_key),
+                description: tool
+                    .descriptor
+                    .description
+                    .unwrap_or_else(|| format!("Plugin tool {}", tool.descriptor.name)),
+                requires_sandbox: false,
+                untrusted_output: true,
+            });
+        }
+        if view.lazy_mode_active {
+            for meta in [
+                (
+                    "catalog_search",
+                    "Search folded plugin tools in LazyToolCatalog",
+                ),
+                (
+                    "catalog_load",
+                    "Load schemas for selected folded plugin tools",
+                ),
+                ("catalog_execute", "Execute a folded plugin tool by toolId"),
+            ] {
+                out.push(ToolDescriptor {
+                    name: meta.0.to_owned(),
+                    namespace: "plugin:catalog".to_owned(),
+                    description: meta.1.to_owned(),
+                    requires_sandbox: false,
+                    untrusted_output: true,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn execute_plugin_tool(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+    ) -> Result<Option<String>, CoreError> {
+        match tool_name {
+            "catalog_search" => {
+                let (catalog, _) = self.load_catalog_and_gate().await?;
+                let hits = catalog.search(
+                    args.get("query").and_then(Value::as_str),
+                    args.get("group").and_then(Value::as_str),
+                    args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
+                );
+                Ok(Some(json!({ "hits": hits }).to_string()))
+            }
+            "catalog_load" => {
+                let (catalog, _) = self.load_catalog_and_gate().await?;
+                let ids: Vec<String> = args
+                    .get("toolIds")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let loaded = catalog.load_tools(&ids)?;
+                Ok(Some(
+                    serde_json::to_string(&loaded).unwrap_or_else(|_| "{}".to_owned()),
+                ))
+            }
+            "catalog_execute" => {
+                let tool_id = args.get("toolId").and_then(Value::as_str).ok_or_else(|| {
+                    CoreError::validation("invalid_tool_args", "catalog_execute requires 'toolId'")
+                })?;
+                let (plugin_target, inner_tool) = tool_id.split_once(':').ok_or_else(|| {
+                    CoreError::validation(
+                        "invalid_tool_id",
+                        "toolId must follow '<pluginKey>:<toolName>' or '<pluginKey>@<connectionId>:<toolName>' format",
+                    )
+                })?;
+                let inner_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let res = self
+                    .execute_resolved_tool(call_id, plugin_target, inner_tool, &inner_args, cfg)
+                    .await?;
+                Ok(Some(res))
+            }
+            other if other.contains(':') => {
+                let (plugin_target, inner_tool) = other.split_once(':').unwrap();
+                let res = self
+                    .execute_resolved_tool(call_id, plugin_target, inner_tool, args, cfg)
+                    .await?;
+                Ok(Some(res))
+            }
+            _ => Ok(None),
+        }
+    }
+}

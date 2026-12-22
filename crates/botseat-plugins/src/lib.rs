@@ -1,7 +1,25 @@
-//! BotSeat plugin host, enterprise plugin center policy enforcement (`FP-082`),
-//! Pathway 3 private `.zip` package verification, and Pathway 4 intranet HTTP-MCP integration.
+//! BotSeat plugin host:
+//! - Spec 010: manifest validation, Custom MCP-JSON, Host-Only Tool Isolation Gate, MCP clients,
+//!   14 core native connectors + T3 Code (`FP-099`), OpenAPI 3.x zero-code connector, Pipedream +
+//!   Composio dual-track managed catalog, smart `LazyToolCatalog`, and tiered `ToolPermissionGate`
+//! - Spec 011: Enterprise Plugin Center policy enforcement (`FP-082`), Pathway 3 private `.zip`
+//!   package verification, and Pathway 4 intranet HTTP-MCP integration.
 
+pub mod connectors;
+pub mod custom_mcp;
 pub mod enterprise_policy;
+pub mod external_messaging;
+pub mod host_gate;
+pub mod lazy_catalog;
+pub mod managed_catalog;
+pub mod manifest;
+pub mod mcp_client;
+pub mod notifications;
+pub mod openapi;
+pub mod permission_gate;
+pub mod redactor;
+pub mod url_guard;
+pub mod work_tracking;
 
 pub use botseat_core;
 pub use enterprise_policy::{

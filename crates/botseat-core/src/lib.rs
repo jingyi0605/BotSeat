@@ -20,6 +20,7 @@ pub mod model_governance;
 pub mod models;
 pub mod network_policy;
 pub mod outcome;
+pub mod plugins;
 pub mod rfb;
 pub mod routine;
 pub mod sandbox;
@@ -35,6 +36,10 @@ pub use error::{ApiErrorBody, ApiErrorEnvelope, CoreError, normalize_enterprise_
 pub use ids::{
     SessionId, UserId, new_id_string, new_uuid_v7, sha256_hex, space_partition_key_sha256,
     validate_client_request_id, validate_control_id,
+};
+pub use plugins::{
+    DefaultEnterprisePluginPolicyHook, ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+    EnterprisePluginPolicyHook, PluginPolicyAction, PluginPolicyRequest,
 };
 pub use space::{
     ENTERPRISE_EXIT_NOTICE_CAPABILITY, MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES, OwnershipGuard,

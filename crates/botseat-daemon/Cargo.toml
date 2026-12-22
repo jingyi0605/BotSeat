@@ -41,6 +41,10 @@ path = "../../tests/blackbox/outcome_and_library.rs"
 name = "spec011_enterprise_e2e"
 path = "../../tests/blackbox/spec011_enterprise_e2e.rs"
 
+[[test]]
+name = "spec010_plugins_security_and_mcp"
+path = "../../tests/blackbox/spec010_plugins_security_and_mcp.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -64,9 +68,11 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 botseat-messaging = { workspace = true }
+botseat-plugins = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
 tempfile = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+zip = { workspace = true }

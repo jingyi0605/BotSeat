@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use botseat_core::EnterprisePluginPolicyHook;
 use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_messaging::PiBridgeLeaseProvider;
 use sqlx::PgPool;
@@ -20,6 +21,7 @@ use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
 use crate::host_bridge::HostBridgeState;
 use crate::model_gateway::{ModelGatewayState, WorkerLlmGateway};
+use crate::plugins::PluginServerState;
 use crate::runtime_ports::{LlmGateway, SandboxDriver};
 use crate::screen_vnc::ScreenVncProxy;
 use crate::spec005::Spec005State;
@@ -48,6 +50,7 @@ pub struct AppState {
     pub llm_gateway: Option<Arc<dyn LlmGateway>>,
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     pub spec005: Arc<Spec005State>,
+    pub plugins: Arc<PluginServerState>,
     pub vnc_proxy: Arc<ScreenVncProxy>,
     pub acp_admission: Arc<AcpAdmissionService>,
     pub host_bridge: Arc<HostBridgeState>,
@@ -101,6 +104,7 @@ impl AppState {
             llm_gateway: Some(default_llm_gateway),
             sandbox_driver: None,
             spec005: Arc::new(Spec005State::new()),
+            plugins: Arc::new(PluginServerState::new()),
             vnc_proxy,
             acp_admission: Arc::new(AcpAdmissionService::new()),
             host_bridge: Arc::new(HostBridgeState::new()),
@@ -149,6 +153,11 @@ impl AppState {
 
     pub fn with_enterprise_policy(mut self, policy: Arc<EnterpriseRuntimePolicy>) -> Self {
         self.enterprise_policy = policy;
+        self
+    }
+
+    pub fn with_plugin_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
+        self.plugins = Arc::new(PluginServerState::with_policy_hook(hook));
         self
     }
 
