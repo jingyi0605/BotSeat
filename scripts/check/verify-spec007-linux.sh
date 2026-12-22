@@ -12,7 +12,11 @@
 #    rendered page title & body text over native WebSocket CDP
 # 5. Real Linux `nftables` 5-chain `table inet botseat_network` + `ip rule` (`fwmark 0x4f54` /
 #    `table 18791`) + `rp_filter=2` tolerance + `/v1/computer-network-policy/apply` live reload
-# 6. Reports real `botseat-computer` RSS memory & `/v1/health` latency, and removes all temporary
+# 6. [Browser Tunnel Smoke] Real Linux `BrowserTunnelClient` + local SOCKS5 `:18791` binding,
+#    `/v1/browser-network` telemetry, and Fail-Closed SOCKS5 rejection via `curl --socks5-hostname`
+#    when WS is unreachable (`FP-054`, `P1-2`; startup bind-failure fail-closed exit is verified by
+#    Rust test `fp054_p1_1_startup_socks5_bind_failure_enforces_fail_closed_and_locks_blackhole_proxy`)
+# 7. Reports real `botseat-computer` RSS memory & `/v1/health` latency, and removes all temporary
 #    containers & images on exit (zero residue).
 set -euo pipefail
 
@@ -22,11 +26,12 @@ cd "${ROOT_DIR}"
 RUN_ID="$$-$(date +%s)"
 IMAGE_TAG="botseat-computer-spec007-e2e:${RUN_ID}"
 CONTAINER_NAME="botseat-spec007-e2e-${RUN_ID}"
+TUNNEL_CONTAINER_NAME="botseat-spec007-tunnel-${RUN_ID}"
 TOKEN="spec007-linux-e2e-token-${RUN_ID}"
 
 cleanup() {
-    echo "[spec007-linux] Cleaning up container & temporary image..."
-    docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+    echo "[spec007-linux] Cleaning up containers & temporary image..."
+    docker rm -f "${CONTAINER_NAME}" "${TUNNEL_CONTAINER_NAME}" >/dev/null 2>&1 || true
     docker rmi -f "${IMAGE_TAG}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -46,10 +51,10 @@ wait_for_health() {
     return 1
 }
 
-echo "[spec007-linux] 1/6 Building docker/computer.Dockerfile (${IMAGE_TAG})..."
+echo "[spec007-linux] 1/7 Building docker/computer.Dockerfile (${IMAGE_TAG})..."
 docker build -f docker/computer.Dockerfile -t "${IMAGE_TAG}" .
 
-echo "[spec007-linux] 2/6 Starting real Linux computer container (--cgroupns=private --cap-add=NET_ADMIN, 1.5g mem, swap=0)..."
+echo "[spec007-linux] 2/7 Starting real Linux computer container (--cgroupns=private --cap-add=NET_ADMIN, 1.5g mem, swap=0)..."
 docker run -d \
     --name "${CONTAINER_NAME}" \
     --cgroupns=private \
@@ -107,7 +112,7 @@ for i in 1 2 3 4 5; do
     echo "[spec007-linux]   restart #${i}/5 healthy in $((t1 - t0)) ms (${BASE_URL})"
 done
 
-echo "[spec007-linux] 3/6 Testing real Xvfb + openbox + x11vnc + RFB WS bridge (:6200) + scrot PNG + xdotool..."
+echo "[spec007-linux] 3/7 Testing real Xvfb + openbox + x11vnc + RFB WS bridge (:6200) + scrot PNG + xdotool..."
 SCREEN_JSON="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/v1/screens/bot-e2e")"
 echo "[spec007-linux] Screen session: ${SCREEN_JSON}"
 echo "${SCREEN_JSON}" | grep -q '"liveX11":true' || { echo "Expected liveX11:true" >&2; exit 1; }
@@ -178,7 +183,7 @@ assert opcode == 2 and payload.startswith(b"RFB 003.008"), f"Bad RFB frame: {pay
 s.close()
 PY
 
-echo "[spec007-linux] 4/6 Testing real Chromium on-demand via :8790 /v1/browser/call (native WS CDP)..."
+echo "[spec007-linux] 4/7 Testing real Chromium on-demand via :8790 /v1/browser/call (native WS CDP)..."
 BROWSER_JSON="$(curl -fsS -X POST \
     -H "Authorization: Bearer ${TOKEN}" \
     -H "Content-Type: application/json" \
@@ -188,7 +193,7 @@ echo "[spec007-linux] Browser CDP navigate result: ${BROWSER_JSON}"
 echo "${BROWSER_JSON}" | grep -q "BotSeat Linux E2E" || { echo "Expected real Chromium title!" >&2; exit 1; }
 echo "${BROWSER_JSON}" | grep -q "Real Chromium CDP OK" || { echo "Expected real Chromium body!" >&2; exit 1; }
 
-echo "[spec007-linux] 5/6 Verifying real Linux nftables 5 chains, ip rule policy routing, rp_filter=2 tolerance & rollback..."
+echo "[spec007-linux] 5/7 Verifying real Linux nftables 5 chains, ip rule policy routing, rp_filter=2 tolerance & rollback..."
 docker exec -u 0 "${CONTAINER_NAME}" sh -eu -c '
     NFT_OUT="$(nft list table inet botseat_network)"
     for chain in "chain transport" "chain dns" "chain enforce" "chain rpf" "chain forwarding"; do
@@ -221,7 +226,45 @@ docker exec -u 0 "${CONTAINER_NAME}" sh -eu -c '
     echo "[spec007-linux] Verified atomic nftables failure preserves existing valid table inet botseat_network"
 '
 
-echo "[spec007-linux] 6/6 Recording real RSS memory & /v1/health latency..."
+echo "[spec007-linux] 6/7 [Browser Tunnel Smoke] Verifying Linux BrowserTunnelClient + SOCKS5 :18791 fail-closed & telemetry..."
+BN_BASE_JSON="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" "${BASE_URL}/v1/browser-network")"
+echo "[spec007-linux] Base /v1/browser-network: ${BN_BASE_JSON}"
+echo "${BN_BASE_JSON}" | grep -q '"socks5Port":18791' || { echo "Expected socks5Port:18791" >&2; exit 1; }
+echo "${BN_BASE_JSON}" | grep -q '"dohPort":5353' || { echo "Expected dohPort:5353" >&2; exit 1; }
+
+# Start a short-lived Linux container with tunnel mode enabled pointing at an unreachable WS endpoint
+# to prove real Linux SOCKS5 :18791 binds, reports failClosed=true, and rejects SOCKS5 CONNECT fail-closed.
+docker run -d \
+    --name "${TUNNEL_CONTAINER_NAME}" \
+    --cgroupns=private \
+    --cap-add=NET_ADMIN \
+    --memory=512m \
+    --memory-swap=512m \
+    -p 127.0.0.1::8790 \
+    -e "BOTSEAT_CONTROL_TOKEN=${TOKEN}" \
+    -e "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL=ws://127.0.0.1:1/api/internal/browser-network/ws" \
+    -e "BOTSEAT_COMPUTER_ID=0194b1e8-0000-7000-8000-000000000001" \
+    -e "BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED=1" \
+    "${IMAGE_TAG}" >/dev/null
+TUNNEL_HOST_PORT="$(docker port "${TUNNEL_CONTAINER_NAME}" 8790/tcp | head -n1 | awk -F: '{print $NF}')"
+TUNNEL_BASE_URL="http://127.0.0.1:${TUNNEL_HOST_PORT}"
+wait_for_health "${TUNNEL_BASE_URL}"
+BN_TUNNEL_JSON="$(curl -fsS -H "Authorization: Bearer ${TOKEN}" "${TUNNEL_BASE_URL}/v1/browser-network")"
+echo "[spec007-linux] Tunnel container /v1/browser-network: ${BN_TUNNEL_JSON}"
+echo "${BN_TUNNEL_JSON}" | grep -q '"failClosed":true' || { echo "Expected failClosed:true when WS unreachable" >&2; exit 1; }
+echo "${BN_TUNNEL_JSON}" | grep -q '"socks5ListenAddr":"127.0.0.1:18791"' || { echo "Expected 127.0.0.1:18791 listener" >&2; exit 1; }
+docker exec "${TUNNEL_CONTAINER_NAME}" sh -c '
+    curl -sS --max-time 5 --socks5-hostname 127.0.0.1:18791 http://example.com/ >/dev/null 2>&1
+    rc=$?
+    if [ "${rc}" -eq 0 ]; then
+        echo "[spec007-linux] ERROR: expected SOCKS5 :18791 Fail-Closed rejection while WS unreachable" >&2
+        exit 1
+    fi
+    echo "[spec007-linux] Verified SOCKS5 :18791 Fail-Closed rejection via curl (exit=${rc})"
+'
+docker rm -f "${TUNNEL_CONTAINER_NAME}" >/dev/null 2>&1 || true
+
+echo "[spec007-linux] 7/7 Recording real RSS memory & /v1/health latency..."
 RSS_KB="$(docker exec "${CONTAINER_NAME}" ps -eo rss,args | awk '/\/botseat-computer/{print $1; exit}')"
 HEALTH_MS="$(python3 - "${BASE_URL}/v1/health" <<'PY'
 import sys, time, urllib.request

@@ -14,7 +14,17 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 /// Standard Chromium launch arguments disabling QUIC and non-proxied WebRTC UDP leaks (`FP-050`).
 pub fn chromium_launch_args(debug_port: u16, profile_dir: &std::path::Path) -> Vec<String> {
-    vec![
+    chromium_launch_args_with_proxy(debug_port, profile_dir, None)
+}
+
+/// Chromium launch arguments optionally pinning all browser TCP & DNS traffic through the
+/// local `BrowserTunnelClient` SOCKS5 proxy (e.g., `socks5://127.0.0.1:18791`) (`FP-050`, `FP-054`).
+pub fn chromium_launch_args_with_proxy(
+    debug_port: u16,
+    profile_dir: &std::path::Path,
+    socks5_proxy: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
         format!("--remote-debugging-port={debug_port}"),
         "--remote-debugging-address=127.0.0.1".to_owned(),
         format!("--user-data-dir={}", profile_dir.display()),
@@ -23,7 +33,12 @@ pub fn chromium_launch_args(debug_port: u16, profile_dir: &std::path::Path) -> V
         "--disable-quic".to_owned(),
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
         "--disable-background-networking".to_owned(),
-    ]
+    ];
+    if let Some(proxy) = socks5_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--proxy-server={proxy}"));
+        args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned());
+    }
+    args
 }
 
 /// Discover `webSocketDebuggerUrl` from a Chromium debug HTTP endpoint (`GET /json/version`).

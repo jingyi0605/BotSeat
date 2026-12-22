@@ -2,6 +2,7 @@
 //! `quality` (`speed.cloudflare.com`, 3 latency probes + 1 MiB down / 256 KiB up, 22s timeout, 1m cache)
 //! probes (`FP-054`).
 
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,7 @@ pub struct NetworkProbeRunner {
     secondary_url: String,
     quality_down_url: String,
     quality_up_url: String,
+    socks5_proxy: Mutex<Option<SocketAddr>>,
     egress_cache: Mutex<Option<(Instant, EgressProbeResult)>>,
     quality_cache: Mutex<Option<(Instant, QualityProbeResult)>>,
 }
@@ -54,6 +56,7 @@ impl Default for NetworkProbeRunner {
             secondary_url: "https://www.cloudflare.com/cdn-cgi/trace".to_owned(),
             quality_down_url: "https://speed.cloudflare.com/__down?bytes=1048576".to_owned(),
             quality_up_url: "https://speed.cloudflare.com/__up".to_owned(),
+            socks5_proxy: Mutex::new(None),
             egress_cache: Mutex::new(None),
             quality_cache: Mutex::new(None),
         }
@@ -72,9 +75,28 @@ impl NetworkProbeRunner {
             secondary_url,
             quality_down_url,
             quality_up_url,
+            socks5_proxy: Mutex::new(None),
             egress_cache: Mutex::new(None),
             quality_cache: Mutex::new(None),
         }
+    }
+
+    /// Route `egress` and `quality` HTTP probes through the active local SOCKS5 tunnel proxy
+    /// (e.g., `127.0.0.1:18791`) so measurements reflect the real active browser egress path.
+    pub fn set_socks5_proxy(&self, addr: Option<SocketAddr>) {
+        *self.socks5_proxy.lock().expect("socks5_proxy") = addr;
+        *self.egress_cache.lock().expect("egress cache") = None;
+        *self.quality_cache.lock().expect("quality cache") = None;
+    }
+
+    fn build_http_client(&self, timeout: Duration) -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder().timeout(timeout);
+        if let Some(addr) = *self.socks5_proxy.lock().expect("socks5_proxy") {
+            let proxy = reqwest::Proxy::all(format!("socks5h://{addr}"))
+                .map_err(|e| format!("Invalid SOCKS5 proxy address '{addr}': {e}"))?;
+            builder = builder.proxy(proxy);
+        }
+        builder.build().map_err(|e| e.to_string())
     }
 
     pub async fn probe_egress(&self, force_refresh: bool) -> Result<EgressProbeResult, String> {
@@ -87,10 +109,7 @@ impl NetworkProbeRunner {
             return Ok(copy);
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(EGRESS_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = self.build_http_client(EGRESS_TIMEOUT)?;
         let start = Instant::now();
         let resp = client
             .get(&self.egress_url)
@@ -142,10 +161,7 @@ impl NetworkProbeRunner {
             return Ok(copy);
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(QUALITY_TIMEOUT)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = self.build_http_client(QUALITY_TIMEOUT)?;
 
         // 3 latency probes
         let mut latencies = Vec::with_capacity(3);

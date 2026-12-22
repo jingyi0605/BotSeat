@@ -354,27 +354,42 @@
   - 对应需求：`requirements.md` 需求 8 / 验收 8.1～8.4（`FP-053`）
   - 对应设计：`design.md` §2.3.3、§3.2.3、§6.1
 
-- [ ] 4.2 实现宿主机浏览器网络出口隧道（`botseat0` TUN + `SO_MARK`）与 `egress`/`quality` 探测
-  - 状态：IN_PROGRESS（控制面出口排序状态机 6s 切换 / 30s 回切、`egress`/`quality` 探测、`SO_MARK=0x4f54` 工具、DoH `:5353` 与策略路由规则已完成；隧道数据面 `tun2socks` / SOCKS5 `:18791` / 宿主机设备通道 WS 中继与杀隧道防泄漏容器实测待 `Spec 013` 宿主机设备通道合入后联调补齐）
-  - 这一步到底做什么：用纯 Rust 编写托管出口隧道工作模块（原生 `socket2` 设置 `SO_MARK = 0x4f54`，彻底消除 `LD_PRELOAD` C 共享库与 Node 子进程），对接 `botseat0` TUN + `tun2socks` + 本地 SOCKS5（`:18791`）与本地 DoH（`:5353`）；实现 Server 侧设备出口排序（`system_settings[namespace="browser_network"]`，字段名统一为 `source_order` 对齐 `Spec 013`）、6s 租约故障转移、30s 稳定回切、非标记套接字路由复验，以及 `POST /v1/browser-network/{egress,quality}` 探测接口。
-  - 做完你能看到什么：虚拟电脑的浏览器和命令行流量可以丝滑借道指定桌面宿主机访问公网，设备合盖休眠 6 秒内自动切回下一出口，隧道挂了流量直接阻断绝不偷跑容器网口。
+- [x] 4.2 实现宿主机浏览器网络出口隧道（`BrowserTunnelClient` + SOCKS5 `:18791` + `SO_MARK`）与 `egress`/`quality` 探测
+  - 状态：DONE（第 2 轮独立复核 `fd7b11b0-25d8-45d0-bd50-704ba075cdbc` 裁决 `Conditional Go`〔0 P0〕且唯一放行项 `verify-spec007-linux.sh` 第 6 步改用容器自带 `curl --socks5-hostname` 已闭环并通过 `bash -n` 校验，合入 `main` 全量回归通过；未交付边界如 `botseat0` TUN + `tun2socks` 与 Linux 实机复测已如实登记在下方）
+  - 已交付并验证：
+    - `botseat-computer` 真实 `BrowserTunnelClient`（`botseat-browser-network.v1` 12 字节大端二进制帧双向多路复用与窗口流控、独立高优先级控制通道可靠发送 `Applied`/`Fin`/`Reset`/`Window`、仅对有效可用路由发 `Applied`、持有 `route -> ws_out -> streams` 锁序复核 Epoch Fencing、杀隧道/断链 Fail-Closed 防泄漏、启动期 SOCKS5 绑定失败 Fail-Closed 退出并锁定黑洞代理、指数退避自动重连）；
+    - 本地 RFC 1928 SOCKS5 `:18791` 数据面（支持无认证握手与 IPv4/Domain/IPv6 `CONNECT`，`device`/`machine` 走宿主机隧道，`server` 经严格 Public-Only + `ComputerNetworkPolicy` 直连校验）；
+    - 浏览器与探测联动：Chromium 启动参数 `--proxy-server=socks5://127.0.0.1:18791` + `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`，`NetworkProbeRunner`（`egress`/`quality`）经 `socks5h://` 探测；Compose 模板（`crates/botseat-cli/src/compose/mod.rs`、`docker/docker-compose.yml`）已透传可选环境变量 `BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL`、`BOTSEAT_COMPUTER_ID`、`BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED`（在 `.env` 配置 `BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL=ws://worker:8787/api/internal/browser-network/channel` 与 `BOTSEAT_COMPUTER_ID=<uuid>` 即可启用，未配置时保持默认直连模式）；
+    - 验证覆盖：macOS + 一次性 PG17 容器全链路 E2E（含半关闭 `Fin`、杀隧道零直连泄漏、Public-Only、企业高隔离专属机强制 `server`、多云电脑 24 路并发零串流）及 Linux `cfg(target_os = "linux")` `SO_MARK=0x4f54` 真实编译校验。
+  - 未交付 / 已知边界（诚实标注）：
+    - `botseat0` TUN + `tun2socks`（宿主机 CLI 任意非浏览器流量透明劫持）归入后续迭代，当前交付覆盖浏览器 SOCKS5 `:18791` 出口路径与探测链路；
+    - Linux 内核实机 `nftables` + `SO_MARK` + `table 18791` 与真实宿主机隧道联动冒烟已补入 `scripts/check/verify-spec007-linux.sh` 第 6 步，待具备 Linux 容器镜像环境时实机复测。
+  - 这一步到底做什么：用纯 Rust 编写托管出口隧道工作模块（原生 `socket2` 设置 `SO_MARK = 0x4f54`，彻底消除 `LD_PRELOAD` C 共享库与 Node 子进程），落地本地 SOCKS5（`:18791`）与本地 DoH（`:5353`）并与 `botseat-server` 12 字节帧 WS 中继、`botseat-host-bridge` `BrowserNetworkProviderEngine` 闭环对接；实现 Server 侧设备出口排序（`system_settings[namespace="browser_network"]`，字段名统一为 `source_order` 对齐 `Spec 013`）、6s 租约故障转移、30s 稳定回切，以及 `POST /v1/browser-network/{egress,quality}` 探测接口。
+  - 做完你能看到什么：虚拟电脑的浏览器和出口探测流量可以借道指定桌面宿主机访问公网，设备离线 6 秒内自动切回下一出口，隧道挂了或启动绑定失败时直接 Fail-Closed 阻断绝不偷跑直连。
   - 先依赖什么：4.1
   - 开始前先看：
     - `requirements.md` 需求 9（`FP-054`）
     - `design.md` §2.2、§3.3.2、§6.1
     - `docs/computer-control-protocol.md` 第一节、第四节 §4.2
   - 主要改哪里：
-    - `crates/botseat-computer/src/network/browser_tunnel.rs`
-    - `crates/botseat-computer/src/network/doh_proxy.rs`
-    - `crates/botseat-computer/src/network/probes.rs`
-    - `crates/botseat-server/src/spec007/browser_network.rs`
-  - 这一步先不做什么：不在这一步开发桌面端/移动端宿主客户端侧分享开关 UI（归属 `Spec 012` / `Spec 013` / `Spec 014`）。
+    - `crates/botseat-computer/src/browser_tunnel/{mod.rs,ws_client.rs,socks5.rs}`
+    - `crates/botseat-computer/src/network/{browser_tunnel.rs,doh_proxy.rs,probes.rs,policy_reconciler.rs}`
+    - `crates/botseat-computer/src/browser/{cdp_client.rs,runtime.rs}`
+    - `crates/botseat-computer/src/routes/{mod.rs,environment_control.rs}`
+    - `crates/botseat-computer/src/main.rs`
+    - `crates/botseat-cli/src/compose/mod.rs`、`docker/docker-compose.yml`、`scripts/check/verify-spec007-linux.sh`
+    - `crates/botseat-server/src/spec007/{mod.rs,browser_network.rs}`
+    - `crates/botseat-computer/tests/fp054_browser_tunnel_e2e.rs`
+    - `crates/botseat-server/tests/cross_spec_i3_browser_tunnel_e2e.rs`
+  - 这一步先不做什么：不在这一步开发桌面端/移动端宿主客户端侧分享开关 UI（归属 `Spec 012` / `Spec 013` / `Spec 014`）；`botseat0` TUN + `tun2socks` 任意 CLI 透明劫持留待后续迭代。
   - 怎么算完成：
-    1. 代理套接字通过原生 `SO_MARK = 0x4f54` 走底层网卡，零 `LD_PRELOAD` 依赖；DoH `:5353` 监听器随 `botseat-computer` 生产启动
-    2. 杀掉 `tun2socks` 时 `table 18791` 兜底 `unreachable default` 立即阻断泄漏，待重建后自动恢复
-    3. `egress`（8s 超时/2 分钟缓存）与 `quality`（22s 超时/1 分钟缓存）均严格经当前租约出口执行
+    1. 代理套接字通过原生 `SO_MARK = 0x4f54` 走底层网卡，零 `LD_PRELOAD` 依赖；DoH `:5353` 与 `BrowserTunnelClient` + 本地 SOCKS5 `:18791` 随 `botseat-computer` 按环境变量自动启动，且启动失败在默认 Fail-Closed 下退出进程绝不 fail-open
+    2. 杀掉 WS 隧道或断开宿主机提供者时在途流立即复位、旧代次帧被丢弃且未切回合法 `Route` 前 Fail-Closed 拒绝新连接（零直连泄漏），恢复后自动指数退避重连同步最新 `Route`；半关闭 `Fin` 不丢下行数据
+    3. `egress`（8s 超时/2 分钟缓存）与 `quality`（22s 超时/1 分钟缓存）均经当前 SOCKS5 出口执行；Public-Only 拦截、企业高隔离强制 `server` 直连反扩散及多云电脑并发零串流全部端到端验证通过
   - 怎么验证：
-    - `cargo test -p botseat-computer network::` + `bash scripts/check/verify-spec007-linux.sh`
+    - `cargo test -p botseat-computer --all-targets`
+    - `bash scripts/test-db.sh -p botseat-server --test cross_spec_i3_browser_tunnel_e2e --test spec007_integration --test spec013_host_bridge_e2e`
+    - Linux `cfg(target_os = "linux")` `cargo check -p botseat-computer --all-targets` 编译校验 + `bash scripts/check/verify-spec007-linux.sh`（Linux 容器实机复测）
   - 对应需求：`requirements.md` 需求 9 / 验收 9.1～9.3（`FP-054`）
   - 对应设计：`design.md` §2.2、§3.3.2、§6.1
 

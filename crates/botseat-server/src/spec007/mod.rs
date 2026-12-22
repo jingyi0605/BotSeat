@@ -61,6 +61,10 @@ pub fn router() -> Router<AppState> {
             "/api/internal/browser-network/channel",
             get(browser_network::ws_internal_browser_network),
         )
+        .route(
+            "/api/internal/browser-network/ws",
+            get(browser_network::ws_internal_browser_network),
+        )
         // Multi-computer personal CRUD & telemetry (`FP-056`)
         .route(
             "/api/execution-environments",

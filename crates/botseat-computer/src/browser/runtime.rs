@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::browser::cdp_client::{
-    NativeCdpClient, chromium_launch_args, discover_page_debugger_ws_url,
+    NativeCdpClient, chromium_launch_args_with_proxy, discover_page_debugger_ws_url,
 };
 use crate::browser::tools::{BrowserToolExecutor, BrowserToolRequest, BrowserToolResult};
 use crate::screen::broker::binary_exists;
@@ -58,14 +58,30 @@ impl Drop for BrowserInstance {
 pub struct BrowserRuntimeManager {
     profiles_root: PathBuf,
     instances: Mutex<BTreeMap<String, BrowserInstance>>,
+    socks5_proxy: std::sync::Mutex<Option<String>>,
 }
 
 impl BrowserRuntimeManager {
     pub fn new(profiles_root: PathBuf) -> Self {
+        let initial_proxy = std::env::var("BOTSEAT_BROWSER_SOCKS5_PROXY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             profiles_root,
             instances: Mutex::new(BTreeMap::new()),
+            socks5_proxy: std::sync::Mutex::new(initial_proxy),
         }
+    }
+
+    /// Configure the local SOCKS5 proxy URL (e.g., `socks5://127.0.0.1:18791`) passed to
+    /// newly spawned Chromium instances so browser traffic strictly traverses the tunnel data plane.
+    pub fn set_socks5_proxy(&self, proxy: Option<String>) {
+        *self.socks5_proxy.lock().expect("socks5_proxy") = proxy;
+    }
+
+    pub fn socks5_proxy(&self) -> Option<String> {
+        self.socks5_proxy.lock().expect("socks5_proxy").clone()
     }
 
     /// Register an external CDP WebSocket URL for a bot (useful in tests or external browser setups).
@@ -166,7 +182,8 @@ impl BrowserRuntimeManager {
         }
 
         if need_spawn {
-            let child = spawn_chromium(port, &profile_dir, display)?;
+            let proxy = self.socks5_proxy();
+            let child = spawn_chromium(port, &profile_dir, display, proxy.as_deref())?;
             let mut map = self.instances.lock().await;
             map.insert(
                 bot_id.to_owned(),
@@ -282,6 +299,7 @@ fn spawn_chromium(
     debug_port: u16,
     profile_dir: &Path,
     x_disp: Option<&str>,
+    socks5_proxy: Option<&str>,
 ) -> Result<Child, CoreError> {
     let bin = find_chromium_binary().ok_or_else(|| {
         CoreError::unavailable(
@@ -300,7 +318,7 @@ fn spawn_chromium(
         )
     })?;
 
-    let mut args = chromium_launch_args(debug_port, profile_dir);
+    let mut args = chromium_launch_args_with_proxy(debug_port, profile_dir, socks5_proxy);
     args.extend([
         "--no-sandbox".to_owned(),
         "--disable-setuid-sandbox".to_owned(),

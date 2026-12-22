@@ -2,7 +2,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use botseat_computer::browser_tunnel::{BrowserTunnelConfig, start_configured_browser_tunnel};
 use botseat_computer::network::{DohProxyConfig, build_marked_tcp_socket, spawn_doh_udp_proxy};
 use botseat_computer::{ComputerAppState, build_computer_router};
 use tokio::net::TcpListener;
@@ -34,7 +36,7 @@ async fn main() {
         .unwrap_or_else(|_| PathBuf::from("/home/box/box-store"));
 
     let state = match ComputerAppState::initialize(
-        control_token,
+        control_token.clone(),
         workspace_root,
         state_dir,
         box_store_root,
@@ -60,6 +62,28 @@ async fn main() {
         .unwrap_or(true);
     if doh_enabled {
         spawn_doh_udp_proxy(DohProxyConfig::default(), bg_cancel.clone());
+    }
+
+    // Auto-start real `BrowserTunnelClient` + local SOCKS5 (`:18791`) when server WS URL is configured.
+    // Under default fail-closed policy (`P1-1`), startup failure MUST exit instead of running fail-open!
+    let mut tunnel_handle = None;
+    if let Some(tunnel_cfg) =
+        BrowserTunnelConfig::from_env(&control_token, Some(Arc::clone(&state.network_reconciler)))
+    {
+        match start_configured_browser_tunnel(tunnel_cfg, &state, bg_cancel.clone()).await {
+            Ok(Some(handle)) => {
+                tunnel_handle = Some(handle);
+            }
+            Ok(None) => {
+                warn!(
+                    "BrowserTunnelClient failed to start with fail_closed disabled; continuing without tunnel"
+                );
+            }
+            Err(e) => {
+                error!(error = %e, "Fatal: BrowserTunnelClient startup failed under fail-closed policy; aborting startup");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Verify native SO_MARK=0x4f54 socket capability on Linux when tunnel mode is active.
@@ -88,6 +112,9 @@ async fn main() {
             wait_for_shutdown_signal().await;
             info!("SIGTERM/SIGINT received; running bounded graceful shutdown");
             bg_cancel.cancel();
+            if let Some(handle) = tunnel_handle.take() {
+                handle.shutdown().await;
+            }
             shutdown_state.browser_runtime.stop_all().await;
             let active = shutdown_state.shells.active_shell_ids();
             if !active.is_empty() {

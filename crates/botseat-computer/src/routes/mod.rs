@@ -1570,6 +1570,14 @@ async fn get_browser_network(State(state): State<ComputerAppState>) -> Json<Valu
         "activeSource": net.active_source,
         "activeConnections": net.active_connections,
         "verifyFailed": net.verify_failed,
+        "wsConnected": net.ws_connected,
+        "routeEpoch": net.route_epoch,
+        "failClosed": net.fail_closed,
+        "socks5Port": net.socks5_port,
+        "socks5ListenAddr": net.socks5_listen_addr,
+        "dohPort": net.doh_port,
+        "staleFramesDropped": net.stale_frames_dropped,
+        "rejectedConnections": net.rejected_connections,
         "policy": pol,
     }))
 }

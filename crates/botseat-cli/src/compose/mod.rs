@@ -87,6 +87,9 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_CONTROL_TOKEN: "${{BOTSEAT_CONTROL_TOKEN}}"
       BOTSEAT_COMPUTER_MEMORY_LIMIT: "${{BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}}"
       DESKTOP_MEMORY_LIMIT: "${{DESKTOP_MEMORY_LIMIT:-2g}}"
+      BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL: "${{BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL:-}}"
+      BOTSEAT_COMPUTER_ID: "${{BOTSEAT_COMPUTER_ID:-}}"
+      BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED: "${{BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED:-1}}"
       HTTP_PROXY: "${{HTTP_PROXY:-}}"
       HTTPS_PROXY: "${{HTTPS_PROXY:-}}"
       NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}}"
@@ -523,6 +526,13 @@ mod tests {
         assert!(yaml.contains("profiles: [\"direct\", \"docker\"]"));
         assert!(yaml.contains("BOTSEAT_SANDBOX_PROVIDER:"));
         assert!(yaml.contains("BOTSEAT_COMPUTER_URL: \"${BOTSEAT_COMPUTER_URL:-}\""));
+        assert!(yaml.contains(
+            "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL: \"${BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL:-}\""
+        ));
+        assert!(yaml.contains("BOTSEAT_COMPUTER_ID: \"${BOTSEAT_COMPUTER_ID:-}\""));
+        assert!(yaml.contains(
+            "BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED: \"${BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED:-1}\""
+        ));
         assert!(!yaml.contains("depends_on:\n      - computer"));
         assert!(yaml.contains("botseat_worker_pg:/data/postgres"));
         assert!(yaml.contains("botseat_workspace:/workspace:ro"));

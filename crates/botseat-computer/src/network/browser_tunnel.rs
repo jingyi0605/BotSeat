@@ -47,6 +47,18 @@ pub struct BrowserNetworkState {
     pub verify_failed: bool,
     pub socks5_port: u16,
     pub doh_port: u16,
+    #[serde(default)]
+    pub ws_connected: bool,
+    #[serde(default)]
+    pub route_epoch: Option<String>,
+    #[serde(default)]
+    pub fail_closed: bool,
+    #[serde(default)]
+    pub stale_frames_dropped: u64,
+    #[serde(default)]
+    pub rejected_connections: u64,
+    #[serde(default)]
+    pub socks5_listen_addr: Option<String>,
 }
 
 impl Default for BrowserNetworkState {
@@ -59,6 +71,12 @@ impl Default for BrowserNetworkState {
             verify_failed: false,
             socks5_port: DEFAULT_SOCKS5_PORT,
             doh_port: crate::network::doh_proxy::DEFAULT_DOH_PORT,
+            ws_connected: false,
+            route_epoch: None,
+            fail_closed: false,
+            stale_frames_dropped: 0,
+            rejected_connections: 0,
+            socks5_listen_addr: None,
         }
     }
 }

@@ -68,6 +68,11 @@ pub async fn health_live() -> Response {
 
 pub async fn health_ready(State(state): State<ComputerAppState>) -> Response {
     let lc = state.lifecycle.snapshot();
+    let net = state
+        .browser_network_state
+        .lock()
+        .expect("browser_network_state")
+        .clone();
     let ws_ready = state.workspace_root.is_dir();
     let status_code = if ws_ready {
         StatusCode::OK
@@ -82,6 +87,14 @@ pub async fn health_ready(State(state): State<ComputerAppState>) -> Response {
             "agentExecution": "sandbox_execution_plane",
             "lifecycleMode": lc.lifecycle_mode.as_str(),
             "controlTokenEpoch": lc.current_control_epoch,
+            "browserNetwork": {
+                "ready": net.ready,
+                "mode": net.mode,
+                "wsConnected": net.ws_connected,
+                "failClosed": net.fail_closed,
+                "socks5Port": net.socks5_port,
+                "routeEpoch": net.route_epoch,
+            },
         })),
     )
         .into_response()

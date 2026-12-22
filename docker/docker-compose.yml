@@ -29,6 +29,9 @@ services:
     environment:
       BOTSEAT_CONTROL_TOKEN: ${BOTSEAT_CONTROL_TOKEN:-change-me}
       BOTSEAT_WORKER_INTERNAL_URL: http://worker:8787
+      BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL: ${BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL:-}
+      BOTSEAT_COMPUTER_ID: ${BOTSEAT_COMPUTER_ID:-}
+      BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED: ${BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED:-1}
     volumes:
       - botseat_computer_workspace:/workspace
     restart: unless-stopped

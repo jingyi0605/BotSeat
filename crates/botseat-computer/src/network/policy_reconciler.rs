@@ -67,6 +67,14 @@ impl NetworkPolicyReconciler {
             .clone()
     }
 
+    pub fn last_applied_policy(&self) -> Option<ComputerNetworkPolicy> {
+        self.inner
+            .lock()
+            .expect("reconciler mutex")
+            .last_applied_policy
+            .clone()
+    }
+
     /// Reconcile policy + model URLs; returns `Ok(true)` if kernel rules were actually re-applied,
     /// `Ok(false)` if unchanged (e.g., cloud-only model refresh), or `Err` while retaining the
     /// previous known-good ruleset and reporting `state = "error"`.
