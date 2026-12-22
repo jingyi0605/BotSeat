@@ -569,12 +569,21 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const senderKindRaw = String(rec.senderKind ?? rec.sender_kind ?? "bot");
     const senderKind: ChatMessage["senderKind"] =
       senderKindRaw === "user" || senderKindRaw === "system" ? senderKindRaw : "bot";
+    const rawSenderBotId = rec.senderBotId ?? rec.sender_bot_id;
+    const senderBotId =
+      typeof rawSenderBotId === "string" && rawSenderBotId.trim().length > 0
+        ? rawSenderBotId
+        : null;
+    const rawBranchId = rec.branchId ?? rec.branch_id;
+    const branchId =
+      typeof rawBranchId === "string" && rawBranchId.trim().length > 0 ? rawBranchId : null;
 
     return {
       ...(rec as unknown as ChatMessage),
       id: String(rec.id ?? `msg-${Date.now()}`),
       channelId: String(rec.channelId ?? rec.channel_id ?? fallbackChannelId),
       senderKind,
+      senderBotId,
       senderName: String(
         rec.senderName ?? rec.sender_name ?? rec.senderId ?? rec.sender_id ?? senderKind,
       ),
@@ -588,6 +597,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
             : typeof rec.client_id === "string"
               ? rec.client_id
               : undefined,
+      branchId,
       attachments: attachments.length > 0 ? attachments : undefined,
     };
   }

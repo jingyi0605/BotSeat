@@ -1783,6 +1783,7 @@ export function WorkspaceShell({
             authScope={session?.authScope ?? "default"}
             channelId={selectedChannelId ?? selectedChannel?.id ?? null}
             channelTitle={selectedBot?.name || selectedChannel?.name || t("navChat")}
+            defaultBotId={selectedBot?.id ?? null}
             bots={snapshot?.bots ?? []}
             locale={locale}
             enterprisePaused={enterprisePaused}

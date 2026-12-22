@@ -1,4 +1,4 @@
-import { BotAvatar } from "../../components/brand/BotAvatar";
+import { BotAvatar, botToneVar } from "../../components/brand/BotAvatar";
 import {
   useCallback,
   useEffect,
@@ -98,14 +98,19 @@ function getMessageCopyText(msg: ChatMessage): string {
   return "";
 }
 
-function formatMessageShareText(msg: ChatMessage, channelTitle: string): string {
+function formatMessageShareText(
+  msg: ChatMessage,
+  channelTitle: string,
+  resolvedSenderName?: string,
+): string {
   const body = getMessageCopyText(msg);
   if (!body) return "";
   if (msg.senderKind === "bot") {
+    const senderLabel = resolvedSenderName || msg.senderName || channelTitle;
     const header =
-      msg.senderName && msg.senderName !== channelTitle
-        ? `${msg.senderName} (${channelTitle})`
-        : msg.senderName || channelTitle;
+      senderLabel && senderLabel !== channelTitle
+        ? `${senderLabel} (${channelTitle})`
+        : senderLabel || channelTitle;
     return `${header}:\n${body}`;
   }
   return body;
@@ -146,6 +151,8 @@ export interface ChatViewProps {
   authScope?: string;
   channelId: string | null;
   channelTitle: string;
+  /** Primary Bot ID for a direct 1:1 bot conversation, used as fallback when message lacks senderBotId. */
+  defaultBotId?: string | null;
   bots: BotSummary[];
   locale?: Locale;
   enterprisePaused: boolean;
@@ -168,6 +175,7 @@ export function ChatView({
   authScope = "default",
   channelId,
   channelTitle,
+  defaultBotId = null,
   bots,
   locale = "zh-CN",
   enterprisePaused,
@@ -179,6 +187,40 @@ export function ChatView({
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
+  const resolveBotForMessage = useCallback(
+    (msg: ChatMessage): BotSummary | undefined => {
+      if (msg.senderKind !== "bot") return undefined;
+      const rawBotId =
+        msg.senderBotId ??
+        (msg as ChatMessage & { sender_bot_id?: string | null }).sender_bot_id ??
+        null;
+      if (rawBotId) {
+        const direct = botsById.get(rawBotId);
+        if (direct) return direct;
+      }
+      if (defaultBotId) {
+        const fallback = botsById.get(defaultBotId);
+        if (fallback) return fallback;
+      }
+      if (msg.senderName && msg.senderName !== "bot") {
+        return bots.find((b) => b.name === msg.senderName);
+      }
+      return undefined;
+    },
+    [bots, botsById, defaultBotId],
+  );
+  const resolveSenderDisplayName = useCallback(
+    (msg: ChatMessage): string => {
+      if (msg.senderKind === "bot") {
+        const sender = resolveBotForMessage(msg);
+        if (sender?.name) return sender.name;
+        if (msg.senderName && msg.senderName !== "bot") return msg.senderName;
+        return channelTitle;
+      }
+      return msg.senderName;
+    },
+    [channelTitle, resolveBotForMessage],
+  );
   const [detail, setDetail] = useState<ChannelDetailSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [draft, setDraft] = useState("");
@@ -420,7 +462,7 @@ export function ChatView({
 
   const handleShareMessage = useCallback(
     async (msg: ChatMessage) => {
-      const text = formatMessageShareText(msg, channelTitle);
+      const text = formatMessageShareText(msg, channelTitle, resolveSenderDisplayName(msg));
       if (!text) return;
       if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
         try {
@@ -438,7 +480,7 @@ export function ChatView({
         showActionFeedback(translate(locale, "chatMessageSharedCopied"));
       }
     },
-    [channelTitle, locale, showActionFeedback],
+    [channelTitle, locale, resolveSenderDisplayName, showActionFeedback],
   );
 
   const contextMenuItems = useMemo<ContextMenuItemSpec[]>(() => {
@@ -800,7 +842,8 @@ export function ChatView({
                 );
               }
 
-              const sender = msg.senderBotId ? botsById.get(msg.senderBotId) : undefined;
+              const sender = resolveBotForMessage(msg);
+              const senderDisplayName = resolveSenderDisplayName(msg);
               const showThought = Boolean(expandedThinking[msg.id]);
 
               return (
@@ -818,15 +861,15 @@ export function ChatView({
                         <span
                           className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] font-semibold"
                           style={{
-                            background: "var(--avatar-indigo)",
+                            background: botToneVar(sender?.color),
                             color: "var(--avatar-fg)",
                           }}
                         >
-                          {msg.senderName.slice(0, 1).toUpperCase()}
+                          {senderDisplayName.slice(0, 1).toUpperCase()}
                         </span>
                       </BotAvatar>
                       <span className="text-body-sm font-medium text-[var(--text-primary)]">
-                        {msg.senderName}
+                        {senderDisplayName}
                       </span>
                     </div>
                     <button
@@ -1121,7 +1164,7 @@ export function ChatView({
           {replyTo && (
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-secondary)]">
               <span className="truncate">
-                {t("chatQuotePrefix")} {replyTo.senderName}: {replyTo.content}
+                {t("chatQuotePrefix")} {resolveSenderDisplayName(replyTo)}: {replyTo.content}
               </span>
               <IconButton label={t("cancel")} size="sm" onClick={() => setReplyTo(null)}>
                 <X strokeWidth={1.75} />

@@ -8,6 +8,7 @@ import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginsView } from "../features/workspace/PluginsView";
 import { RoutinesView } from "../features/workspace/RoutinesView";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
+import { HttpWorkspaceApi } from "../lib/api-client";
 
 const FEATURE_SOURCES = import.meta.glob<string>("../features/**/*.{ts,tsx}", {
   query: "?raw",
@@ -475,6 +476,89 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
         value: originalShare,
       });
     }
+  });
+
+  it("renders actual bot robot icon and display name when server history returns snake_case sender_bot_id", async () => {
+    const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/history")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              channelId: "chan-snow",
+              messages: [
+                {
+                  id: "msg-snow-1",
+                  channel_id: "chan-snow",
+                  sender_kind: "bot",
+                  sender_bot_id: "bot-snow",
+                  content: "当前状态：你名下现在只有我一个机器人。",
+                  created_at: "2026-12-22T16:50:00Z",
+                },
+                {
+                  id: "msg-snow-2",
+                  channel_id: "chan-snow",
+                  sender_kind: "bot",
+                  sender_bot_id: null,
+                  content: "兜底匹配当前单聊 Bot 头像。",
+                  created_at: "2026-12-22T16:51:00Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    const liveApi = new HttpWorkspaceApi({
+      baseUrl: "http://127.0.0.1:8787",
+      getToken: () => null,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    const detail = await liveApi.getChannelDetail("chan-snow");
+    expect(detail.messages[0]?.senderBotId).toBe("bot-snow");
+
+    const { container } = render(
+      <TooltipProvider>
+        <ChatView
+          api={liveApi}
+          channelId="chan-snow"
+          channelTitle="雪兔"
+          defaultBotId="bot-snow"
+          bots={[
+            {
+              id: "bot-snow",
+              name: "雪兔",
+              title: "通用助理",
+              description: "默认伙伴",
+              status: "active",
+              spaceType: "personal",
+              enterpriseLifecycle: "active",
+              ownershipEpoch: 1,
+              icon: "robot-v1-bunny-1201",
+              color: "pearl",
+              notifyLevel: "all",
+              updatedAt: "2026-12-22T16:50:00Z",
+            },
+          ]}
+          enterprisePaused={false}
+          isEnterprise={false}
+        />
+      </TooltipProvider>,
+    );
+
+    await screen.findByText(/当前状态：你名下现在只有我一个机器人/);
+    const avatars = container.querySelectorAll('svg[data-robot-icon="robot-v1-bunny-1201"]');
+    expect(avatars).toHaveLength(2);
+    expect(screen.getAllByText("雪兔")).toHaveLength(2);
+    expect(screen.queryByText("bot")).not.toBeInTheDocument();
   });
 
   it("enforces zero cross-feature circular imports across features/{chat,outcomes,workspace}", () => {
