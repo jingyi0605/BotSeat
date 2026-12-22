@@ -582,3 +582,117 @@ export interface PreviewDocumentTarget {
   bytes?: Uint8Array;
   textContent?: string;
 }
+
+// ============================================================================
+// First-run onboarding — inference provider setup & first bot creation
+// (`/api/v0/inference-provider-presets`, `/api/v0/server-settings`, `/api/v0/bots`)
+// ============================================================================
+
+export type InferenceApiFormat =
+  | "openai-completions"
+  | "openai-responses"
+  | "openai-codex-responses"
+  | "anthropic-messages"
+  | "google-generative-ai"
+  | "google-interactions";
+
+export interface InferenceProviderPreset {
+  id: string;
+  group: "vendor" | "cloud" | "relay" | "local";
+  name: string;
+  icon: string;
+  catalog?: string | null;
+  endpoints: {
+    openaiCompletions?: string;
+    openaiResponses?: string;
+    anthropicMessages?: string;
+  };
+  keyPolicy: "required" | "optional" | "no_key";
+  keyUrl: string;
+}
+
+export interface ProviderAuthSession {
+  sessionId: string;
+  providerId: string;
+  method: "oauth" | "api_key";
+  status: "waiting" | "running" | "connected" | "failed" | "cancelled";
+  authorizationUrl?: string;
+  deviceCode?: string;
+  prompt?: { kind: string; message: string; options?: string[] };
+  notices: { title: string; url?: string }[];
+  messages: string[];
+  error?: string;
+}
+
+export interface InferenceProviderView {
+  id: string;
+  displayName: string;
+  apiFormat: string;
+  baseUrl: string;
+  icon: string;
+  authKind: "api_key" | "oauth" | "none" | string;
+  isCustom: boolean;
+  connected: boolean;
+  enabled: boolean;
+  recommendedModels?: string[];
+}
+
+export interface InferenceModelOption {
+  id: string;
+  name: string;
+  contextWindow?: number | null;
+  reasoningLevels?: string[];
+}
+
+export interface InferenceSelection {
+  providerId: string;
+  modelId: string;
+  reasoning: string;
+  contextWindowLimit?: number | null;
+  compactionThresholdPercent?: number | null;
+}
+
+export interface InferenceSettingsView {
+  inference: InferenceSelection | null;
+  providers: InferenceProviderView[];
+  models: InferenceModelOption[];
+  modelProviderId: string;
+}
+
+export interface ConnectInferenceProviderInput {
+  presetId?: string;
+  name?: string;
+  apiFormat?: InferenceApiFormat;
+  baseUrl?: string;
+  apiKey?: string;
+  noAuth?: boolean;
+}
+
+export interface ConnectedInferenceProvider {
+  id: string;
+  displayName: string;
+  models: InferenceModelOption[];
+}
+
+export interface InferenceTestResult {
+  rejected?: boolean;
+  ok: boolean;
+  providerId: string;
+  modelId: string;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface CreateBotInput {
+  name: string;
+  title?: string;
+  description?: string;
+  instructions?: string;
+  icon?: string;
+  color?: string;
+}
+
+export interface CreateBotResult {
+  bot: BotSummary;
+  dmChannelId?: string | null;
+}

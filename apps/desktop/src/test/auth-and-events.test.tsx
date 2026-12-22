@@ -282,6 +282,21 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       interruptLiveVoice: vi.fn(),
       toggleLiveVoiceCascadeHud: vi.fn(),
       stopLiveVoice: vi.fn(),
+      listInferencePresets: vi.fn(async () => []),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      connectInferenceProvider: vi.fn(),
+      startProviderAuth: vi.fn(),
+      getProviderAuth: vi.fn(),
+      respondProviderAuth: vi.fn(),
+      cancelProviderAuth: vi.fn(),
+      selectInferenceModel: vi.fn(),
+      testInference: vi.fn(),
+      createBot: vi.fn(),
     };
 
     render(
@@ -535,6 +550,21 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       interruptLiveVoice: vi.fn(),
       toggleLiveVoiceCascadeHud: vi.fn(),
       stopLiveVoice: vi.fn(),
+      listInferencePresets: vi.fn(async () => []),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      connectInferenceProvider: vi.fn(),
+      startProviderAuth: vi.fn(),
+      getProviderAuth: vi.fn(),
+      respondProviderAuth: vi.fn(),
+      cancelProviderAuth: vi.fn(),
+      selectInferenceModel: vi.fn(),
+      testInference: vi.fn(),
+      createBot: vi.fn(),
     };
 
     render(

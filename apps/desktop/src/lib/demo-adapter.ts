@@ -6,6 +6,14 @@ import type {
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
+  ConnectedInferenceProvider,
+  ConnectInferenceProviderInput,
+  CreateBotInput,
+  CreateBotResult,
+  InferenceProviderPreset,
+  InferenceSelection,
+  InferenceSettingsView,
+  InferenceTestResult,
   LibraryItem,
   LiveVoiceSession,
   LoginResponse,
@@ -1375,5 +1383,90 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     if (this.activeVoice?.sessionId === sessionId) {
       this.activeVoice = null;
     }
+  }
+
+  // ---- First-run onboarding (in-memory, personal space only) ----
+
+  private demoInference: InferenceSelection | null = null;
+
+  private assertPersonalModelSurface() {
+    if (this.spaceKind === "enterprise") {
+      throw new Error("ENTERPRISE_MODEL_CONFIG_FORBIDDEN");
+    }
+  }
+
+  async listInferencePresets(): Promise<InferenceProviderPreset[]> {
+    if (this.spaceKind === "enterprise") return [];
+    return [
+      {
+        id: "deepseek-api",
+        group: "vendor",
+        name: "DeepSeek",
+        icon: "deepseek-color",
+        endpoints: { openaiCompletions: "https://api.deepseek.com/v1" },
+        keyPolicy: "required",
+        keyUrl: "https://platform.deepseek.com/api_keys",
+      },
+    ];
+  }
+
+  async getInferenceSettings(): Promise<InferenceSettingsView> {
+    this.assertPersonalModelSurface();
+    return { inference: this.demoInference, providers: [], models: [], modelProviderId: "" };
+  }
+
+  async connectInferenceProvider(
+    input: ConnectInferenceProviderInput,
+  ): Promise<ConnectedInferenceProvider> {
+    this.assertPersonalModelSurface();
+    const id = input.presetId ?? "custom-demo";
+    return {
+      id,
+      displayName: input.name ?? id,
+      models: [{ id: "demo-chat", name: "Demo Chat" }],
+    };
+  }
+
+  // The offline workspace never starts real provider authorization.
+  async startProviderAuth(): Promise<never> { throw new Error("Offline demo"); }
+  async getProviderAuth(): Promise<never> { throw new Error("Offline demo"); }
+  async respondProviderAuth(): Promise<never> { throw new Error("Offline demo"); }
+  async cancelProviderAuth(): Promise<void> {}
+
+  async selectInferenceModel(selection: {
+    providerId: string;
+    modelId: string;
+    reasoning?: string;
+  }): Promise<InferenceSelection> {
+    this.assertPersonalModelSurface();
+    this.demoInference = { reasoning: "medium", ...selection };
+    return this.demoInference;
+  }
+
+  async testInference(selection: {
+    providerId: string;
+    modelId: string;
+  }): Promise<InferenceTestResult> {
+    return { ok: true, ...selection, latencyMs: 320 };
+  }
+
+  async createBot(input: CreateBotInput): Promise<CreateBotResult> {
+    return {
+      bot: {
+        id: `bot-demo-${this.cursorSeq + 1}`,
+        name: input.name,
+        title: input.title ?? null,
+        description: input.description ?? null,
+        status: "active",
+        spaceType: this.spaceKind,
+        enterpriseLifecycle: "active",
+        ownershipEpoch: 1,
+        icon: input.icon ?? null,
+        color: input.color ?? null,
+        notifyLevel: "every_message",
+        updatedAt: new Date().toISOString(),
+      },
+      dmChannelId: null,
+    };
   }
 }

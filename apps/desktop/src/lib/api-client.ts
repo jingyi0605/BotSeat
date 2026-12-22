@@ -6,6 +6,16 @@ import type {
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
+  ConnectedInferenceProvider,
+  ConnectInferenceProviderInput,
+  CreateBotInput,
+  CreateBotResult,
+  InferenceModelOption,
+  InferenceProviderPreset,
+  ProviderAuthSession,
+  InferenceSelection,
+  InferenceSettingsView,
+  InferenceTestResult,
   LibraryItem,
   LiveVoiceSession,
   LoginResponse,
@@ -159,6 +169,18 @@ export interface WorkspaceApi {
   interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession>;
   toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession>;
   stopLiveVoice(sessionId: string): Promise<void>;
+
+  // First-run onboarding: inference provider setup & first bot creation
+  listInferencePresets(): Promise<InferenceProviderPreset[]>;
+  getInferenceSettings(providerId?: string): Promise<InferenceSettingsView>;
+  connectInferenceProvider(input: ConnectInferenceProviderInput): Promise<ConnectedInferenceProvider>;
+  startProviderAuth(providerId: string, method: ProviderAuthSession["method"]): Promise<ProviderAuthSession>;
+  getProviderAuth(sessionId: string): Promise<ProviderAuthSession>;
+  respondProviderAuth(sessionId: string, value: string): Promise<ProviderAuthSession>;
+  cancelProviderAuth(sessionId: string): Promise<void>;
+  selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection>;
+  testInference(selection: { providerId: string; modelId: string }, signal?: AbortSignal): Promise<InferenceTestResult>;
+  createBot(input: CreateBotInput): Promise<CreateBotResult>;
 }
 
 export class HttpWorkspaceApi implements WorkspaceApi {
@@ -895,6 +917,96 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async stopLiveVoice(sessionId: string): Promise<void> {
     await this.request<unknown>(`/api/v0/voice/live/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
+    });
+  }
+
+  async listInferencePresets(): Promise<InferenceProviderPreset[]> {
+    return this.request<InferenceProviderPreset[]>("/api/v0/inference-provider-presets", {
+      method: "GET",
+    });
+  }
+
+  async getInferenceSettings(providerId?: string): Promise<InferenceSettingsView> {
+    const query = providerId ? `?provider=${encodeURIComponent(providerId)}` : "";
+    const raw = await this.request<Partial<InferenceSettingsView>>(
+      `/api/v0/server-settings${query}`,
+      { method: "GET" },
+    );
+    return {
+      inference: raw.inference ?? null,
+      providers: raw.providers ?? [],
+      models: Array.isArray(raw.models) ? raw.models : [],
+      modelProviderId: raw.modelProviderId ?? "",
+    };
+  }
+
+  async connectInferenceProvider(
+    input: ConnectInferenceProviderInput,
+  ): Promise<ConnectedInferenceProvider> {
+    const raw = await this.request<{
+      id: string;
+      displayName: string;
+      models?: InferenceModelOption[];
+    }>("/api/v0/inference-providers", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    return {
+      id: raw.id,
+      displayName: raw.displayName,
+      models: Array.isArray(raw.models) ? raw.models : [],
+    };
+  }
+
+  async startProviderAuth(providerId: string, method: ProviderAuthSession["method"]) {
+    return this.request<ProviderAuthSession>(
+      `/api/v0/inference-providers/${encodeURIComponent(providerId)}/auth-sessions`,
+      { method: "POST", body: JSON.stringify({ method }) },
+    );
+  }
+
+  private authSessionPath(sessionId: string) {
+    return `/api/v0/inference-provider-auth-sessions/${encodeURIComponent(sessionId)}`;
+  }
+
+  async getProviderAuth(sessionId: string) {
+    return this.request<ProviderAuthSession>(this.authSessionPath(sessionId), { method: "GET" });
+  }
+
+  async respondProviderAuth(sessionId: string, value: string) {
+    return this.request<ProviderAuthSession>(`${this.authSessionPath(sessionId)}/respond`, {
+      method: "POST",
+      body: JSON.stringify({ value, discoverModels: true }),
+    });
+  }
+
+  async cancelProviderAuth(sessionId: string) {
+    await this.request(this.authSessionPath(sessionId), { method: "DELETE" });
+  }
+
+  async selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection> {
+    return this.request<InferenceSelection>("/api/v0/server-settings/inference", {
+      signal,
+      method: "PATCH",
+      body: JSON.stringify(selection),
+    });
+  }
+
+  async testInference(selection: {
+    providerId: string;
+    modelId: string;
+  }, signal?: AbortSignal): Promise<InferenceTestResult> {
+    return this.request<InferenceTestResult>("/api/v0/server-settings/inference/test", {
+      signal,
+      method: "POST",
+      body: JSON.stringify(selection),
+    });
+  }
+
+  async createBot(input: CreateBotInput): Promise<CreateBotResult> {
+    return this.request<CreateBotResult>("/api/v0/bots", {
+      method: "POST",
+      body: JSON.stringify(input),
     });
   }
 }
