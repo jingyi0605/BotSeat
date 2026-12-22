@@ -450,7 +450,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(screen.getByRole("button", { name: "登录" })).toBeInTheDocument();
   });
 
-  it.each(["login", "setup"] as const)("authenticates through %s and clears keyring scopes on 401", async (action) => {
+  it.each(["login", "setup"] as const)("starts onboarding after %s and clears keyring scopes on 401", async (action) => {
     const keyring = new Map<string, string>();
     const bridge = createFakeBridge({
       async readAuthToken(scope) {
@@ -614,6 +614,8 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(mockApi.login).toHaveBeenCalledWith("alice", "pass1234", action);
 
     await waitFor(() => expect(keyring.size).toBe(1));
+    // Fresh personal space without bots opens the first-run setup before the workspace
+    await screen.findByTestId("onboarding-flow");
 
     // Simulate server 401 (password rotated / token revoked)
     act(() => holder.trigger401?.());

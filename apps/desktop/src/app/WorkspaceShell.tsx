@@ -1,3 +1,4 @@
+import { BotAvatar } from "../components/brand/BotAvatar";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
@@ -915,16 +916,18 @@ export function WorkspaceShell({
                               : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                           }`}
                         >
-                          <span
-                            className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center text-[12px] font-semibold"
-                            style={{
-                              background: AVATAR_TONES[idx % AVATAR_TONES.length],
-                              color: "var(--avatar-fg)",
-                              boxShadow: "var(--avatar-rim)",
-                            }}
-                          >
-                            {initial}
-                          </span>
+                          <BotAvatar icon={bot.icon} color={bot.color} size={28}>
+                            <span
+                              className="w-7 h-7 rounded-full shrink-0 inline-flex items-center justify-center text-[12px] font-semibold"
+                              style={{
+                                background: AVATAR_TONES[idx % AVATAR_TONES.length],
+                                color: "var(--avatar-fg)",
+                                boxShadow: "var(--avatar-rim)",
+                              }}
+                            >
+                              {initial}
+                            </span>
+                          </BotAvatar>
                           <div className="min-w-0 flex-1">
                             <div className="text-body-sm font-medium text-[var(--text-primary)] truncate">
                               {bot.name}

@@ -1,6 +1,7 @@
 import { Spinner } from "../components/ui";
 import { translate } from "../i18n";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
+import { OnboardingGate } from "../features/onboarding";
 import { useAuth } from "../stores/auth";
 import { SignInFlow } from "./SignInFlow";
 import { WorkspaceShell } from "./WorkspaceShell";
@@ -42,5 +43,15 @@ export function AuthGate(props: AuthGateProps) {
     );
   }
 
-  return <WorkspaceShell {...props} />;
+  return (
+    <OnboardingGate
+      locale={props.locale}
+      appearance={props.appearance}
+      desktopHost={props.desktopHost}
+      onChangeLocale={props.onChangeLocale}
+      onChangeAppearance={props.onChangeAppearance}
+    >
+      <WorkspaceShell {...props} />
+    </OnboardingGate>
+  );
 }

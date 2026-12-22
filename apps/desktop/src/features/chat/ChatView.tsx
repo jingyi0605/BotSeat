@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { BotAvatar } from "../../components/brand/BotAvatar";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowUp,
@@ -84,6 +85,7 @@ export function ChatView({
   queuedPrompt,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
   const [detail, setDetail] = useState<ChannelDetailSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [draft, setDraft] = useState("");
@@ -467,21 +469,24 @@ export function ChatView({
                 );
               }
 
+              const sender = msg.senderBotId ? botsById.get(msg.senderBotId) : undefined;
               const showThought = Boolean(expandedThinking[msg.id]);
 
               return (
                 <article key={msg.id} className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <span
-                        className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] font-semibold"
-                        style={{
-                          background: "var(--avatar-indigo)",
-                          color: "var(--avatar-fg)",
-                        }}
-                      >
-                        {msg.senderName.slice(0, 1).toUpperCase()}
-                      </span>
+                      <BotAvatar icon={sender?.icon} color={sender?.color} size={24}>
+                        <span
+                          className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] font-semibold"
+                          style={{
+                            background: "var(--avatar-indigo)",
+                            color: "var(--avatar-fg)",
+                          }}
+                        >
+                          {msg.senderName.slice(0, 1).toUpperCase()}
+                        </span>
+                      </BotAvatar>
                       <span className="text-body-sm font-medium text-[var(--text-primary)]">
                         {msg.senderName}
                       </span>
