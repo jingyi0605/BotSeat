@@ -47,7 +47,7 @@ export interface OnboardingGateProps {
  */
 export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
   const { session, api, signOut } = useAuth();
-  const { snapshot, refreshSnapshot, selectBot } = useWorkspace();
+  const { snapshot, loadError, refreshSnapshot, selectBot } = useWorkspace();
   const storageKey = session ? onboardingStorageKey(session.authScope) : "";
   const eligible = Boolean(session && session.mode === "live" && api);
   const [decision, setDecision] = useState<Decision>(() =>
@@ -64,7 +64,9 @@ export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
       return;
     }
     if (!snapshot) {
-      setDecision({ kind: "checking" });
+      // If the server is unreachable after sign-in, show the workspace + top disconnect banner
+      // instead of blocking on a full-screen loading spinner.
+      setDecision(loadError ? { kind: "skip" } : { kind: "checking" });
       return;
     }
 
@@ -82,13 +84,26 @@ export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
       return;
     }
 
+    if (loadError) {
+      setDecision({ kind: "skip" });
+      return;
+    }
+
     setDecision({ kind: "checking" });
     void api
       .getInferenceSettings()
-      .catch(() => null)
-      .then((settings) => {
+      .then(
+        (settings) => ({ ok: true as const, settings }),
+        () => ({ ok: false as const, settings: null }),
+      )
+      .then((res) => {
         if (cancelled) return;
-        const needsAi = !settings?.inference?.modelId;
+        if (!res.ok) {
+          // Transient server/network failure: stay in workspace with the disconnect banner
+          setDecision({ kind: "skip" });
+          return;
+        }
+        const needsAi = !res.settings?.inference?.modelId;
         if (!needsBot && !needsAi) {
           writeDone(storageKey);
           setDecision({ kind: "skip" });
@@ -100,7 +115,7 @@ export function OnboardingGate({ children, ...chrome }: OnboardingGateProps) {
     return () => {
       cancelled = true;
     };
-  }, [api, eligible, session, snapshot, storageKey]);
+  }, [api, eligible, loadError, session, snapshot, storageKey]);
 
   if (decision.kind === "checking") {
     return (

@@ -18,6 +18,10 @@ import type {
   SearchHit,
   WireProductEvent,
 } from "../lib/types";
+import {
+  readCachedWorkspaceSnapshot,
+  writeCachedWorkspaceSnapshot,
+} from "../lib/workspace-cache";
 import { useAuth } from "./auth";
 
 const BOOTSTRAP_RETRY_INTERVAL_MS = 3_000;
@@ -192,6 +196,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   const streamRef = useRef<EventStreamClient | null>(null);
   const snapshotRef = useRef<ClientBootstrapSnapshot | null>(null);
+  const liveSyncedRef = useRef(false);
   const cursorRef = useRef("0");
   const loadErrorRef = useRef<string | null>(null);
   const transportRef = useRef<StreamTransport>("disconnected");
@@ -233,9 +238,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         if (sessionKeyRef.current !== expectedSessionKey) {
           return "0";
         }
+        const wasOfflineOrCached =
+          loadErrorRef.current !== null || (!liveSyncedRef.current && snapshotRef.current !== null);
+        liveSyncedRef.current = true;
         snapshotRef.current = snap;
         cursorRef.current = snap.cursor;
         loadErrorRef.current = null;
+        if (session.mode === "live") {
+          writeCachedWorkspaceSnapshot(session.authScope, snap);
+        }
         setSnapshot(snap);
         setLoadError(null);
         if (panel) {
@@ -265,6 +276,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (initialBot) return resolveBotDirectChannelId(initialBot, snap);
           return snap.channels[0]?.id ?? null;
         });
+        if (wasOfflineOrCached) {
+          setReconnectSeq((n) => n + 1);
+          streamRef.current?.updateCursor(snap.cursor);
+          if (transportRef.current === "disconnected") {
+            streamRef.current?.nudgeReconnect();
+          }
+        }
         return snap.cursor;
       } catch (err) {
         if (sessionKeyRef.current !== expectedSessionKey) {
@@ -299,24 +317,36 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, [refreshSnapshot]);
 
   // Clear all memory caches immediately whenever session/space changes (strict isolation),
-  // then load the initial bootstrap snapshot and auto-retry every 3s until connected.
+  // hydrate from per-scope local cache when available so offline reloads preserve existing
+  // workspace data, then load the live bootstrap snapshot and auto-retry every 3s until synced.
   useEffect(() => {
     streamRef.current?.stop();
     streamRef.current = null;
     refreshInFlightRef.current = null;
-    snapshotRef.current = null;
-    cursorRef.current = "0";
+    liveSyncedRef.current = false;
     loadErrorRef.current = null;
-    setSnapshot(null);
+
+    const cached =
+      session && api && session.mode === "live"
+        ? readCachedWorkspaceSnapshot(session.authScope)
+        : null;
+    const cachedInitialBot = cached?.bots[0] ?? null;
+    const cachedInitialChannelId = cachedInitialBot
+      ? resolveBotDirectChannelId(cachedInitialBot, cached)
+      : (cached?.channels[0]?.id ?? null);
+
+    snapshotRef.current = cached;
+    cursorRef.current = cached?.cursor ?? "0";
+    setSnapshot(cached);
     setActivity(null);
     setLoadError(null);
     setRecentEvents([]);
-    setSelectedBotId(null);
-    setSelectedChannelId(null);
+    setSelectedBotId(cachedInitialBot?.id ?? null);
+    setSelectedChannelId(cachedInitialChannelId);
     setSearchHits([]);
     setUnreadByChannel({});
     setChannelEventSeq({});
-    setCursor("0");
+    setCursor(cached?.cursor ?? "0");
     setTransport("disconnected");
     setReconnectSeq(0);
 
@@ -335,11 +365,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
 
     const attemptBootstrap = async () => {
-      if (cancelled || snapshotRef.current) {
+      if (cancelled || liveSyncedRef.current) {
         return;
       }
       await refreshSnapshot();
-      if (cancelled || snapshotRef.current) {
+      if (cancelled || liveSyncedRef.current) {
         return;
       }
       clearTimer();
@@ -350,7 +380,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
 
     const nudgeBootstrap = () => {
-      if (cancelled || snapshotRef.current) {
+      if (cancelled || liveSyncedRef.current) {
         return;
       }
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
@@ -398,7 +428,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       getToken: () => session.token,
       callbacks: {
         onEvents: (events) => {
-          setSnapshot((prev) => (prev ? applyEventsToSnapshot(prev, events) : prev));
+          setSnapshot((prev) => {
+            if (!prev) return prev;
+            const next = applyEventsToSnapshot(prev, events);
+            writeCachedWorkspaceSnapshot(session.authScope, next);
+            return next;
+          });
           const lastSeq = events[events.length - 1]?.sequence;
           if (lastSeq) {
             setCursor(lastSeq);
@@ -485,7 +520,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           }
 
           hasConnectedOnce = true;
-          if (needsReconnectSync || loadErrorRef.current !== null || !snapshotRef.current) {
+          if (needsReconnectSync || loadErrorRef.current !== null || !liveSyncedRef.current) {
             needsReconnectSync = false;
             void refreshSnapshot().then((freshCursor) => {
               if (cancelled) return;

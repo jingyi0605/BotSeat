@@ -32,6 +32,10 @@ import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
+import {
+  readCachedChannelDetail,
+  writeCachedChannelDetail,
+} from "../../lib/workspace-cache";
 import type { Locale } from "../../lib/theme";
 import type {
   BotSummary,
@@ -100,13 +104,19 @@ export function ChatView({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const localSchedulerRef = useRef<DurableSendScheduler | null>(null);
+  const detailRef = useRef<ChannelDetailSnapshot | null>(null);
+  detailRef.current = detail;
   const sharedDurableSend = useDurableSend();
 
   const appendDeliveredMessage = (delivered: ChatMessage) => {
     setDetail((prev) => {
       if (!prev || prev.channelId !== delivered.channelId) return prev;
       if (prev.messages.some((m) => m.id === delivered.id)) return prev;
-      return { ...prev, messages: [...prev.messages, delivered] };
+      const next = { ...prev, messages: [...prev.messages, delivered] };
+      if (authScope !== "default") {
+        writeCachedChannelDetail(authScope, next);
+      }
+      return next;
     });
   };
 
@@ -158,23 +168,35 @@ export function ChatView({
     }
   }, [queuedPrompt]);
 
-  // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel
+  // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel.
+  // Hydrates from per-scope local cache when available and preserves existing messages on outage.
   useEffect(() => {
     if (!api || !channelId) {
       setDetail(null);
       return;
     }
     let cancelled = false;
-    if (refreshSeq === 0) {
+    const cached = authScope !== "default" ? readCachedChannelDetail(authScope, channelId) : null;
+    const hasCurrentForChannel = detailRef.current?.channelId === channelId;
+    if (cached && !hasCurrentForChannel) {
+      setDetail(cached);
+    }
+    if (refreshSeq === 0 && !cached && !hasCurrentForChannel) {
       setLoading(true);
     }
     void api
       .getChannelDetail(channelId)
       .then((snap) => {
-        if (!cancelled) setDetail(snap);
+        if (cancelled) return;
+        setDetail(snap);
+        if (authScope !== "default") {
+          writeCachedChannelDetail(authScope, snap);
+        }
       })
       .catch(() => {
-        if (!cancelled && refreshSeq === 0) setDetail({ channelId, messages: [] });
+        if (!cancelled && !cached && detailRef.current?.channelId !== channelId) {
+          setDetail({ channelId, messages: [] });
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -182,7 +204,7 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [api, channelId, refreshSeq]);
+  }, [api, authScope, channelId, refreshSeq]);
 
   const handleStopRelay = async () => {
     if (!api || !channelId || !detail?.relay?.active) return;

@@ -18,6 +18,7 @@ import {
   resolveApiBaseUrl,
   type HostBridge,
 } from "../lib/host-bridge";
+import { clearWorkspaceCacheForScope } from "../lib/workspace-cache";
 import type {
   AuthConfigResponse,
   ConnectionMode,
@@ -220,6 +221,10 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           userId: "session",
         });
         await clearStoredScopes([active.authScope, sessionScope]);
+        clearWorkspaceCacheForScope(active.authScope);
+        if (sessionScope !== active.authScope) {
+          clearWorkspaceCacheForScope(sessionScope);
+        }
       }
       if (bridge.isHostedWeb) {
         setPhase("credentials");

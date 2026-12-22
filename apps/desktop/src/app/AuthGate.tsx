@@ -4,7 +4,6 @@ import { translate } from "../i18n";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import { OnboardingGate } from "../features/onboarding";
 import { useAuth } from "../stores/auth";
-import { useWorkspace } from "../stores/workspace";
 import { SignInFlow } from "./SignInFlow";
 import { WorkspaceShell } from "./WorkspaceShell";
 
@@ -32,7 +31,6 @@ function displayHost(url: string): string {
 export function AuthGate(props: AuthGateProps) {
   const {
     phase,
-    session,
     probedServerUrl,
     errorMessage,
     busy,
@@ -40,7 +38,6 @@ export function AuthGate(props: AuthGateProps) {
     retryRestore,
     switchServer,
   } = useAuth();
-  const { snapshot, loadError, loading, refreshSnapshot } = useWorkspace();
 
   if (phase === "checking") {
     return (
@@ -112,54 +109,6 @@ export function AuthGate(props: AuthGateProps) {
         onChangeLocale={props.onChangeLocale}
         onChangeAppearance={props.onChangeAppearance}
       />
-    );
-  }
-
-  if (session?.mode === "live" && !snapshot) {
-    return (
-      <main
-        data-testid="workspace-connecting"
-        aria-live="polite"
-        className="h-screen w-screen flex items-center justify-center p-6 bg-[var(--bg-window)] text-[var(--text-primary)]"
-      >
-        <div className="w-full max-w-[400px] text-center space-y-3">
-          <div className="flex items-center justify-center gap-2.5 text-body-sm text-[var(--text-primary)]">
-            <Spinner size={18} />
-            <span>{translate(props.locale, "connectingToServer")}</span>
-          </div>
-          {session.serverUrl && (
-            <div className="text-caption font-mono text-[var(--text-tertiary)] truncate">
-              {displayHost(session.serverUrl)}
-            </div>
-          )}
-          {loadError && (
-            <div className="space-y-3 pt-1">
-              <p className="text-caption text-[var(--status-danger-fg)] break-words">
-                {loadError}
-              </p>
-              <p className="text-caption text-[var(--text-tertiary)]">
-                {translate(props.locale, "reconnectingAutoHint")}
-              </p>
-              <div className="flex items-center justify-center gap-2 pt-1">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={loading}
-                  leftIcon={<RefreshCw strokeWidth={1.75} />}
-                  onClick={() => void refreshSnapshot()}
-                >
-                  {translate(props.locale, "retry")}
-                </Button>
-                {!isHostedWeb && (
-                  <Button variant="ghost" size="sm" onClick={switchServer}>
-                    {translate(props.locale, "useDifferentServer")}
-                  </Button>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      </main>
     );
   }
 
