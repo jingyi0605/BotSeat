@@ -1,4 +1,5 @@
 pub mod auth_store;
+pub mod durable_send;
 pub mod error;
 pub mod glass;
 pub mod migration;
@@ -28,6 +29,7 @@ pub fn run() {
             let prefs_store = prefs::PrefsStore::from_app(app.handle());
             let shortcuts_store = shortcuts::ShortcutsStore::from_app(app.handle());
             let notification_controller = notifications::NotificationController::default();
+            let durable_send_store = durable_send::DurableSendStore::from_app(app.handle());
             if let Some(main_win) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
                 if let Err(err) = glass::apply_window_glass(&main_win, &prefs_store) {
                     tracing::warn!("Initial native glass setup fell back cleanly: {err}");
@@ -37,6 +39,7 @@ pub fn run() {
             app.manage(prefs_store);
             app.manage(shortcuts_store);
             app.manage(notification_controller);
+            app.manage(durable_send_store);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -55,6 +58,12 @@ pub fn run() {
             shortcuts::shortcuts_set_recording,
             notifications::notification_show,
             notifications::notification_route_click,
+            durable_send::durable_send_read,
+            durable_send::durable_send_write,
+            durable_send::durable_send_stage_file,
+            durable_send::durable_send_read_staged,
+            durable_send::durable_send_discard_staged,
+            durable_send::durable_send_prune_orphans,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BotSeat desktop application");
