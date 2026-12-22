@@ -515,7 +515,7 @@
 ## 阶段 6：服务端托管 Web 端、移动 `dvh` 安全区适配与正式打包验收（`FP-083`、`FP-089`）
 
 - [ ] 6.1 实现 `crates/botseat-server` 静态托管（`web_static.rs`）、`effectiveOrigin` 反代校验与 `worker` 镜像集成
-  - 状态：TODO
+  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `web_static.rs` 全异步/ETag-304/gzip、`auth_request.rs` `https` 映射/fail-closed/32 字节 secret、Compose 环境变量与真实 `botseat-daemon` + PG17 E2E 及 `worker.Dockerfile --target web-build` 13.4 MB 实测；完整含 Rust release 的 `docker build` 待发版流水线补齐）
   - 这一步到底做什么：在 `crates/botseat-server` 新增 `web_static.rs` 挂载于鉴权中间件之前（保留路径放行、`/` → `index.html`、路径穿越/出界软链与桌面浮窗 HTML 屏蔽返 `404`、分层 `Cache-Control` 与 `nosniff`、`BOTSEAT_WEB_ROOT` 缺失安全回退纯 API）；完善 `auth_request.rs` 的 `effectiveOrigin` 计算（直连、Caddy `x-botseat-proxy`、`BOTSEAT_ACCESS_MODE=proxy|tailscale` 放行同源，清除伪造转发头，跨站返 `403`）；在 `docker/worker.Dockerfile` 增加独立 `web-build` 阶段将静态产物打包至 `/app/web` 并默认设 `BOTSEAT_WEB_ROOT=/app/web`。
   - 做完你能看到什么：构建并启动 `worker` 容器后，直接用浏览器访问 `http://127.0.0.1:8787` 或经 Caddy/Tailscale 反代的 HTTPS 地址就能立刻打开完整 Web 端，且静态资源命中长缓存、跨站登录请求被精准挡住。
   - 先依赖什么：2.4、3.1
@@ -538,7 +538,7 @@
   - 对应设计：`design.md` §2.3.6、§3.2.7、§3.3.7、§6.6、`docs/ipc-and-ui-contracts.md` §6.1
 
 - [ ] 6.2 实现托管 Web 免地址登录、非安全 HTTP 兼容与移动浏览器 `100dvh`/安全区响应式适配
-  - 状态：TODO
+  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `--z-backdrop`/`--bg-scrim` 遮罩、移动端抽屉自动收起、`bs-touch-target`、`AttachmentPreviewModal` 全屏安全区、`--app-vh` 单次扣减防双重挤压与真实组件渲染单测；iOS Safari / Android Chrome 真机走查待实机补齐）
   - 这一步到底做什么：在前端落地统一 `isHostedWebMode()` 判定（锁定 `API_BASE = window.location.origin`，跳过服务器地址/本地部署页直达账号密码登录并识别个人/企业空间，隐藏桌面专属设置项与版本误报）；实现 `localStorage` 令牌持久化与跨标签页 `storage` 同步登出；补齐非安全 HTTP 上下文 `crypto.randomUUID` polyfill 与麦克风安全上下文降级提示；完成移动浏览器 `<meta viewport>`（`viewport-fit=cover, interactive-widget=resizes-content`）、`100dvh` + `visualViewport` 软键盘防遮挡、`env(safe-area-inset-*)` 灵动岛/手势条适配、窄屏抽屉式侧边栏与 `>= 44×44px` 触控热区。
   - 做完你能看到什么：电脑浏览器和手机浏览器（iOS Safari / Android Chrome）打开服务器地址都免填地址直接输账号密码登录，局域网 HTTP 也能正常登录聊天不报错，手机端弹起输入法时输入框稳稳贴在键盘上方不被挡住。
   - 先依赖什么：6.1
@@ -562,7 +562,7 @@
   - 对应设计：`design.md` §2.3.6、§4.2.4、§6.6、`docs/ipc-and-ui-contracts.md` §6.2
 
 - [ ] 6.3 跨平台正式打包、macOS Developer ID 签名与 Apple 公证及质量预算门禁
-  - 状态：TODO
+  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `tauri.conf.json` 目标收窄、`create-release` 串行建草稿、`TAURI_UPDATER_PUBKEY` 绝对路径注入、macOS DMG `notarytool`+`stapler`、CDN 同步更新包与 `latest.json` 重写、全平台 `check-budgets.sh` 门禁；Linux AppImage 因内含 WebKitGTK 运行时预算单独放宽至 `<= 85 MB`，macOS DMG / Windows NSIS 严守 `<= 25 MB`；首次正式签名密钥与公证演练待 CI 首跑补齐）
   - 这一步到底做什么：配置 Tauri v2 跨平台发布流水线（延续 `dev.botseat.desktop` 标识与完备 `Info.plist`/`entitlements`），产出 macOS Developer ID 签名并经 Apple Notarization 公证的 DMG/ZIP、Windows NSIS 安装包与 Linux AppImage，加入自动化体积/冷启动/首屏耗时/内存/零重复模块与依赖边界门禁检查并归档发布说明。
   - 做完你能看到什么：三端正式安装包一键编出，macOS DMG 在干净机器与 macOS 26/27 上双击安装无 Gatekeeper 拦截且稳定运行，体积、首屏耗时和内存全部严守轻量化红线。
   - 先依赖什么：4.3、5.5、6.2

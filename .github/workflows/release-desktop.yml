@@ -1,0 +1,349 @@
+name: Release BotSeat Desktop (Tauri v2)
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to build (e.g. desktop-v0.2.0 or desktop-v0.2.0-beta.1)"
+        required: true
+        type: string
+      track:
+        description: "Release update channel track (stable or beta)"
+        required: true
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  budget-and-test:
+    name: Quality & Budget Gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck & unit tests
+        working-directory: apps/desktop
+        run: |
+          pnpm run typecheck
+          CI=1 pnpm exec vitest run --pool=forks --poolOptions.forks.singleFork
+      - name: Build production frontend & enforce size/preload/dependency budgets
+        run: |
+          pnpm --dir apps/desktop run build
+          bash scripts/desktop/check-budgets.sh
+
+  create-release:
+    name: Create Draft Release
+    needs: budget-and-test
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      track: ${{ steps.meta.outputs.track }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      release_id: ${{ steps.release.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve & validate release tag and track
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.version }}"
+            TRACK="${{ inputs.track }}"
+          else
+            TAG="${{ github.ref_name }}"
+            if [[ "$TAG" == *-* ]]; then
+              TRACK="beta"
+            else
+              TRACK="stable"
+            fi
+          fi
+          if [[ ! "$TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "FAIL: Invalid release tag '$TAG' (expected desktop-vX.Y.Z[-prerelease])" >&2
+            exit 1
+          fi
+          PRERELEASE="false"
+          if [[ "$TRACK" == "beta" ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "track=$TRACK" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Create or reuse single draft GitHub Release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXISTING_ID=$(gh api "repos/${{ github.repository }}/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1 || true)
+          if [[ -n "$EXISTING_ID" ]]; then
+            echo "Reusing existing release id=$EXISTING_ID for $TAG"
+            echo "release_id=$EXISTING_ID" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ARGS=(release create "$TAG" --draft --title "BotSeat Desktop $TAG" --notes "Automated Tauri v2 release ($TAG)")
+          if [[ "$PRERELEASE" == "true" ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh "${ARGS[@]}"
+          NEW_ID=$(gh api "repos/${{ github.repository }}/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1)
+          if [[ -z "$NEW_ID" ]]; then
+            echo "FAIL: Could not resolve created GitHub release ID for $TAG" >&2
+            exit 1
+          fi
+          echo "release_id=$NEW_ID" >> "$GITHUB_OUTPUT"
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.platform }})
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            os: macos-15
+            target: aarch64-apple-darwin
+            appimage_max_mb: "25"
+          - platform: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            appimage_max_mb: "25"
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            appimage_max_mb: "25"
+          - platform: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            appimage_max_mb: "85"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux Tauri & Keyring system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libsecret-1-dev \
+            libdbus-1-dev \
+            pkg-config
+      - name: Install frontend dependencies
+        working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+      - name: Rust fmt, clippy & tests
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Generate signed Tauri updater override config
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TRACK: ${{ needs.create-release.outputs.track }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAURI_UPDATER_PUBKEY:-}" ]]; then
+            echo "FAIL: secrets.TAURI_UPDATER_PUBKEY must be configured for signed releases" >&2
+            exit 1
+          fi
+          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "FAIL: secrets.TAURI_SIGNING_PRIVATE_KEY must be configured for signed releases" >&2
+            exit 1
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const cfg = {
+              plugins: {
+                updater: {
+                  pubkey: process.env.TAURI_UPDATER_PUBKEY,
+                  endpoints: [
+                    `https://releases.botseat.dev/desktop/${process.env.TRACK}/latest.json`
+                  ]
+                }
+              }
+            };
+            fs.writeFileSync("apps/desktop/src-tauri/tauri.release.override.json", JSON.stringify(cfg, null, 2));
+          '
+      - name: Build & sign Tauri v2 bundle (Developer ID + Notarization on macOS)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          BOTSEAT_RELEASE_PUBKEY_HEX: ${{ secrets.BOTSEAT_RELEASE_PUBKEY_HEX }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: apps/desktop
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          includeUpdaterJson: true
+          args: --target ${{ matrix.target }} --config ${{ github.workspace }}/apps/desktop/src-tauri/tauri.release.override.json
+      - name: Notarize DMG & verify macOS Developer ID signature + Apple stapler
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          APP_PATH=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name "*.app" | head -n 1 || true)
+          DMG_PATH=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name "*.dmg" | head -n 1 || true)
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            if [[ -n "$APP_PATH" ]]; then
+              spctl -a -vv --type execute "$APP_PATH"
+              xcrun stapler validate "$APP_PATH"
+            fi
+            if [[ -n "$DMG_PATH" ]]; then
+              xcrun notarytool submit "$DMG_PATH" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+              xcrun stapler validate "$DMG_PATH"
+            fi
+          else
+            echo "INFO: APPLE_SIGNING_IDENTITY not set; skipping Gatekeeper/stapler validation in unsigned build."
+          fi
+      - name: Verify release installer size budget (all platforms including Windows NSIS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          bash scripts/desktop/check-budgets.sh \
+            --bundle-dir "$BUNDLE_DIR" \
+            --appimage-max-mb "${{ matrix.appimage_max_mb }}"
+
+  publish-updater-feed:
+    name: Validate & Publish Updater latest.json
+    needs: [create-release, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download updater bundles, rewrite URLs to public CDN & validate latest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+          TRACK: ${{ needs.create-release.outputs.track }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/updater-feed/assets
+          gh release download "$TAG" --pattern "latest.json" --dir /tmp/updater-feed --clobber
+          gh release download "$TAG" --pattern "*.tar.gz" --pattern "*.tar.gz.sig" \
+            --pattern "*.nsis.zip" --pattern "*.nsis.zip.sig" \
+            --pattern "*.AppImage" --pattern "*.AppImage.sig" \
+            --pattern "*.exe" --pattern "*.exe.sig" \
+            --dir /tmp/updater-feed/assets --clobber || true
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const track = process.env.TRACK;
+            const tag = process.env.TAG;
+            const feedPath = "/tmp/updater-feed/latest.json";
+            const assetsDir = "/tmp/updater-feed/assets";
+            const feed = JSON.parse(fs.readFileSync(feedPath, "utf8"));
+            if (!feed.version || typeof feed.platforms !== "object") {
+              throw new Error("Malformed latest.json: missing version or platforms");
+            }
+            const required = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-x86_64"];
+            for (const key of required) {
+              const entry = feed.platforms[key];
+              if (!entry || !entry.signature || !entry.url) {
+                throw new Error(`latest.json missing signed platform entry: ${key}`);
+              }
+              const filename = decodeURIComponent(path.basename(new URL(entry.url).pathname));
+              if (!fs.existsSync(path.join(assetsDir, filename))) {
+                throw new Error(`Updater payload missing from draft release assets: ${filename}`);
+              }
+              // Rewrite draft GitHub Release URL to public releases.botseat.dev CDN path
+              entry.url = `https://releases.botseat.dev/desktop/${track}/${tag}/${encodeURIComponent(filename)}`;
+            }
+            fs.writeFileSync(feedPath, JSON.stringify(feed, null, 2));
+            console.log(`Validated & rewritten latest.json v${feed.version} for ${required.join(", ")}`);
+          '
+      - name: Archive latest.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-updater-feed-${{ needs.create-release.outputs.track }}
+          path: /tmp/updater-feed/latest.json
+      - name: Publish updater payloads & latest.json to releases.botseat.dev/desktop/{track}/
+        shell: bash
+        env:
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+          TRACK: ${{ needs.create-release.outputs.track }}
+          RELEASES_S3_ENDPOINT: ${{ secrets.RELEASES_S3_ENDPOINT }}
+          RELEASES_S3_BUCKET: ${{ secrets.RELEASES_S3_BUCKET }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.RELEASES_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASES_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASES_S3_BUCKET:-}" || -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+            echo "FAIL: RELEASES_S3_BUCKET / RELEASES_S3_ACCESS_KEY_ID / RELEASES_S3_SECRET_ACCESS_KEY must be configured to publish desktop/${TRACK}/latest.json" >&2
+            exit 1
+          fi
+          EXTRA_ARGS=()
+          if [[ -n "${RELEASES_S3_ENDPOINT:-}" ]]; then
+            EXTRA_ARGS+=(--endpoint-url "$RELEASES_S3_ENDPOINT")
+          fi
+          aws s3 sync /tmp/updater-feed/assets \
+            "s3://${RELEASES_S3_BUCKET}/desktop/${TRACK}/${TAG}/" \
+            "${EXTRA_ARGS[@]}" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp /tmp/updater-feed/latest.json \
+            "s3://${RELEASES_S3_BUCKET}/desktop/${TRACK}/latest.json" \
+            "${EXTRA_ARGS[@]}" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "no-cache"
