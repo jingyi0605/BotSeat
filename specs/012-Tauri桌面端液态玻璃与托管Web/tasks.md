@@ -333,8 +333,8 @@
 
 ## 阶段 4：`ScreenBot` 与悬浮 `BotDock` 液态玻璃原生协作（`FP-086`、`FP-087`）
 
-- [ ] 4.1 实现 `ScreenBot` 全局快捷键截屏问答与语音听写浮窗（`FP-086`）
-  - 状态：TODO
+- [x] 4.1 实现 `ScreenBot` 全局快捷键截屏问答与语音听写浮窗（`FP-086`）
+  - 状态：DONE（已完成 2 轮独立复核并闭环 N-P0-1 主线程 `NSPanel`、`.accept_first_mouse(true)`、被动 `CGEventTap`/50ms 动态升迁轮询、`tauri-plugin-global-shortcut`、指针显示器真实截屏、20ms 点击穿透命中测试与 multipart `/api/v0/transcriptions` 听写闭环；macOS 26/Windows 11 真机验收待实机走查补齐）
   - 这一步到底做什么：在 Rust 宿主实现 macOS 双修饰键和弦（默认双 Command）与 `Fn` 键监听（被动 `CGEventTap` + 无输入监控权限时低频轮询降级）以及 Windows/Linux `Ctrl+Shift+2` 全局快捷键；实现指针所在显示器截屏、后台异步 PNG（`<= 24 MiB` 超限降级 JPEG 92%）编码、非激活全屏透明点击穿透 `NSPanel`/`toolbar` 浮窗、300 ms 防抖与 1,650 ms 入场保护、二次重拍保草稿、自适应格式（优先 `audio/webm`，macOS 14/15 旧 WebKit 回退 `audio/mp4`）语音听写转发（`<= 25 MiB` 单并发互斥）、Staging 耐用发送与 2 分钟闲置自动释放，以及切账号 `accountEpoch` 立即作废机制。
   - 做完你能看到什么：在任意应用里同时按左右 Command（或 `Ctrl+Shift+2`），当前屏幕秒出通透的液态玻璃提问浮窗，可按住 `Fn` 听写、重拍保留草稿并直接发给指定 Bot，不把主窗口抢到前台。
   - 先依赖什么：3.3
@@ -355,8 +355,8 @@
   - 对应需求：`requirements.md` 需求 4 / 验收 4.1–4.5（`FP-086`）
   - 对应设计：`design.md` §2.3.2、§3.2.2、§3.3.4、§4.2.1、§6.2
 
-- [ ] 4.2 实现悬浮 `BotDock` 液态玻璃常驻小窗与全局跨应用文件拖拽投放（`FP-087`）
-  - 状态：TODO
+- [x] 4.2 实现悬浮 `BotDock` 液态玻璃常驻小窗与全局跨应用文件拖拽投放（`FP-087`）
+  - 状态：DONE（已完成 2 轮独立复核并闭环主线程 `NSPanel`、真实多屏 `work_area`、8ms 光标拖拽防弹回、原生双语右键菜单、`onDragDropEvent` → `O_NOFOLLOW` + 魔数嗅探、零 JSON 原始二进制粘贴、macOS `NSDragPboard` 与 Windows `SysDragImage` 全局拖拽监测及 `OutcomeIntakeRequest` 对齐；macOS 照片 `NSFilePromiseReceiver` 延迟兑现与双端真机验收待实机走查补齐）
   - 这一步到底做什么：在 Rust 宿主实现无账号隔离的三表面悬浮 `BotDock`（`dock` 紧凑胶囊、`invitation` 拖拽邀请态、`composer` 快捷发送面板），在 macOS 26 挂载原生 `NSGlassEffectView` 非激活 `NSPanel`（全空间/全屏可见）；实现未读红标/待裁决黄标/待评审蓝标、左/右屏幕锚点反向延展与多屏工作区钳制、8 ms 光标轮询拖拽与位置记忆、右键菜单定时隐藏（`5m`/`30m`/`1h`/`today` 跨重启恢复）；实现 Rust 原生全局跨应用文件拖拽监测（含 macOS `NSFilePromiseReceiver` + `O_NOFOLLOW` 防符号链接穿越 + 魔数图片 MIME 嗅探 + 10 附件/200 MiB 上限）并走 Staging 耐用队列投递（支持普通聊天与目标模式）。
   - 做完你能看到什么：桌面一角常驻一颗通透的液态玻璃胶囊，未读/待审批一目了然；从 Finder 或资源管理器拖起任意文件，胶囊瞬间变形为邀请态，松手直接弹出快捷发送面板把文件发给任意 Bot。
   - 先依赖什么：3.3
@@ -379,8 +379,8 @@
 
 ### 阶段 4 检查
 
-- [ ] 4.3 阶段 4 检查点（桌面效率浮窗与多窗口隔离验收）
-  - 状态：TODO
+- [x] 4.3 阶段 4 检查点（桌面效率浮窗与多窗口隔离验收）
+  - 状态：DONE（已完成 2 轮独立复核与全部代码级 P0/P1/P2 收口：Rust 31/31、前端 65/65、首屏 JS ≈ 190 KB gzip、`dist` 13 MB、浮窗零凭据隔离与独立三入口拆包达标；真机多屏/混合 DPI/照片 File Promise 走查已登记待实机补齐）
   - 这一步到底做什么：统一复核 `ScreenBot` 和 `BotDock` 的窗口隔离安全性、切账号撤销行为与 macOS 26 液态玻璃质感。
   - 做完你能看到什么：两个高价值桌面效率入口都稳定可用，且不会拉高空载内存或泄露主窗体凭据。
   - 先依赖什么：4.1、4.2

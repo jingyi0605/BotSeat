@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -8,10 +9,23 @@ export default defineConfig({
     host: "0.0.0.0",
   },
   plugins: [react(), tailwindcss()],
+  esbuild: {
+    target: "es2022",
+  },
+  optimizeDeps: {
+    esbuildOptions: {
+      target: "es2022",
+    },
+  },
   build: {
     target: "es2022",
     sourcemap: false,
     rollupOptions: {
+      input: {
+        main: resolve(__dirname, "index.html"),
+        screenbot: resolve(__dirname, "screenbot.html"),
+        botdock: resolve(__dirname, "botdock.html"),
+      },
       output: {
         manualChunks(id) {
           if (id.includes("node_modules/@radix-ui")) return "radix-vendor";

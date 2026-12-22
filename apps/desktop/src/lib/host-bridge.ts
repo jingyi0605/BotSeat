@@ -239,6 +239,44 @@ function safeStorageRemove(key: string): void {
   }
 }
 
+export interface ScreenBotShortcutConfigPayload {
+  kind: "chord" | "accelerator";
+  modifier?: "command" | "option" | "shift" | "control";
+  accelerator?: string;
+}
+
+export interface ScreenBotShortcutStatusView {
+  shortcut: ScreenBotShortcutConfigPayload;
+  watchFn: boolean;
+  mode: "tap" | "poll" | "shortcut" | null;
+  fnWatching: boolean;
+  inputMonitoringGranted: boolean;
+  screenRecordingGranted: boolean;
+  displayLabel: string;
+}
+
+/**
+ * Formats any thrown JS Error or serialized Tauri `DesktopError` (`{ code, message }`)
+ * cleanly for display, preventing `[object Object]`.
+ */
+export function formatDesktopError(err: unknown, fallback = "Operation failed"): string {
+  if (typeof err === "string" && err.trim()) return err;
+  if (err instanceof Error && err.message.trim()) return err.message;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return rec.message;
+    }
+    if (typeof rec.error === "string" && rec.error.trim()) {
+      return rec.error;
+    }
+    if (typeof rec.code === "string" && rec.code.trim()) {
+      return rec.code;
+    }
+  }
+  return fallback;
+}
+
 export interface HostBridge {
   readonly isDesktop: boolean;
   readonly isHostedWeb: boolean;
@@ -269,6 +307,75 @@ export interface HostBridge {
   durableSendReadStaged(scope: string, stagingId: string): Promise<Uint8Array>;
   durableSendDiscardStaged(scope: string, stagingId: string): Promise<void>;
   durableSendPruneOrphans(scope: string, keepIds: string[]): Promise<number>;
+  // Phase 4 — ScreenBot & BotDock desktop overlay coordination (no-op in Hosted Web)
+  publishScreenBotRoster?(roster: Record<string, unknown> | null): Promise<number>;
+  triggerScreenBotCapture?(): Promise<unknown>;
+  getScreenBotShortcutStatus?(): Promise<ScreenBotShortcutStatusView>;
+  setScreenBotShortcut?(
+    shortcut: ScreenBotShortcutConfigPayload,
+    watchFn: boolean,
+  ): Promise<ScreenBotShortcutStatusView>;
+  requestInputMonitoring?(check: boolean): Promise<boolean>;
+  replyScreenBotDelivery?(reply: {
+    shotId: string;
+    accountEpoch: number;
+    ok: boolean;
+    error?: string | null;
+  }): Promise<void>;
+  replyScreenBotTranscription?(reply: {
+    shotId: string;
+    requestId: string;
+    accountEpoch: number;
+    ok: boolean;
+    text?: string | null;
+    error?: string | null;
+  }): Promise<void>;
+  subscribeScreenBotEvents?(handlers: {
+    onDeliver?: (payload: {
+      shotId: string;
+      accountEpoch: number;
+      nonce: string;
+      botId: string;
+      content: string;
+      stagingId: string;
+      fileName: string;
+      mimeType: string;
+      byteSize: number;
+    }) => void;
+    onTranscribe?: (payload: {
+      shotId: string;
+      requestId: string;
+      accountEpoch: number;
+      mimeType: string;
+      audioBase64: string;
+    }) => void;
+    onOpenChat?: (botId: string) => void;
+  }): () => void;
+  publishBotDockState?(state: Record<string, unknown> | null): Promise<string>;
+  setBotDockEnabled?(enabled: boolean): Promise<string>;
+  replyBotDockDelivery?(reply: {
+    deliveryId: string;
+    accountEpoch: number;
+    ok: boolean;
+    error?: string | null;
+  }): Promise<string>;
+  subscribeBotDockEvents?(handlers: {
+    onDeliver?: (payload: {
+      deliveryId: string;
+      nonce: string;
+      accountEpoch: number;
+      botId: string;
+      mode: "chat" | "outcome";
+      content: string;
+      stagedAttachments: Array<{
+        stagingId: string;
+        fileName: string;
+        mimeType: string;
+        byteSize: number;
+      }>;
+    }) => void;
+    onNavigate?: (payload: { section: "chat" | "outcomes"; botId?: string }) => void;
+  }): () => void;
 }
 
 export const hostBridge: HostBridge = {
@@ -585,5 +692,174 @@ export const hostBridge: HostBridge = {
     const prefix = `${scope}::`;
     const keepKeys = new Set(keepIds.map((id) => `${prefix}${id}`));
     return webStagingPrunePrefix(prefix, keepKeys);
+  },
+
+  async publishScreenBotRoster(roster: Record<string, unknown> | null): Promise<number> {
+    if (!isTauriDesktop()) return 0;
+    return invoke<number>("screenbot_publish_roster", { roster });
+  },
+
+  async triggerScreenBotCapture(): Promise<unknown> {
+    if (!isTauriDesktop()) return null;
+    return invoke("screenbot_trigger_capture");
+  },
+
+  async getScreenBotShortcutStatus(): Promise<ScreenBotShortcutStatusView> {
+    if (isTauriDesktop()) {
+      return invoke<ScreenBotShortcutStatusView>("screenbot_shortcut_status");
+    }
+    const isMac =
+      typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+    return {
+      shortcut: isMac
+        ? { kind: "chord", modifier: "command" }
+        : { kind: "accelerator", accelerator: "Ctrl+Shift+2" },
+      watchFn: isMac,
+      mode: isMac ? "poll" : "shortcut",
+      fnWatching: isMac,
+      inputMonitoringGranted: false,
+      screenRecordingGranted: true,
+      displayLabel: isMac ? "DoubleCommand" : "Ctrl+Shift+2",
+    };
+  },
+
+  async setScreenBotShortcut(
+    shortcut: ScreenBotShortcutConfigPayload,
+    watchFn: boolean,
+  ): Promise<ScreenBotShortcutStatusView> {
+    if (isTauriDesktop()) {
+      return invoke<ScreenBotShortcutStatusView>("screenbot_shortcut_set", { shortcut, watchFn });
+    }
+    return {
+      shortcut,
+      watchFn,
+      mode: shortcut.kind === "chord" ? "poll" : "shortcut",
+      fnWatching: watchFn,
+      inputMonitoringGranted: false,
+      screenRecordingGranted: true,
+      displayLabel:
+        shortcut.kind === "chord"
+          ? `Double${(shortcut.modifier ?? "command").replace(/^\w/, (c) => c.toUpperCase())}`
+          : (shortcut.accelerator ?? "Ctrl+Shift+2"),
+    };
+  },
+
+  async requestInputMonitoring(check: boolean): Promise<boolean> {
+    if (!isTauriDesktop()) return false;
+    return invoke<boolean>("screenbot_request_input_monitoring", { check });
+  },
+
+  async replyScreenBotDelivery(reply: {
+    shotId: string;
+    accountEpoch: number;
+    ok: boolean;
+    error?: string | null;
+  }): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke("screenbot_reply_delivery", { reply });
+  },
+
+  async replyScreenBotTranscription(reply: {
+    shotId: string;
+    requestId: string;
+    accountEpoch: number;
+    ok: boolean;
+    text?: string | null;
+    error?: string | null;
+  }): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke("screenbot_reply_transcription", { reply });
+  },
+
+  subscribeScreenBotEvents(handlers): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    const unsubs: Array<() => void> = [];
+    const register = <T,>(event: string, cb: (payload: T) => void) => {
+      void listen<T>(event, (ev) => {
+        if (!disposed) cb(ev.payload);
+      }).then((u) => {
+        if (disposed) {
+          u();
+        } else {
+          unsubs.push(u);
+        }
+      });
+    };
+
+    if (handlers.onDeliver) {
+      register<Parameters<NonNullable<typeof handlers.onDeliver>>[0]>(
+        "screenbot:deliver",
+        (p) => handlers.onDeliver?.(p),
+      );
+    }
+    if (handlers.onTranscribe) {
+      register<Parameters<NonNullable<typeof handlers.onTranscribe>>[0]>(
+        "screenbot:transcribe",
+        (p) => handlers.onTranscribe?.(p),
+      );
+    }
+    if (handlers.onOpenChat) {
+      register<{ botId: string }>("screenbot:open-chat", (p) => {
+        if (p?.botId) handlers.onOpenChat?.(p.botId);
+      });
+    }
+    return () => {
+      disposed = true;
+      for (const u of unsubs) u();
+    };
+  },
+
+  async publishBotDockState(state: Record<string, unknown> | null): Promise<string> {
+    if (!isTauriDesktop()) return "off";
+    return invoke<string>("botdock_publish_state", { state });
+  },
+
+  async setBotDockEnabled(enabled: boolean): Promise<string> {
+    if (!isTauriDesktop()) return "off";
+    return invoke<string>("botdock_set_enabled", { enabled });
+  },
+
+  async replyBotDockDelivery(reply: {
+    deliveryId: string;
+    accountEpoch: number;
+    ok: boolean;
+    error?: string | null;
+  }): Promise<string> {
+    if (!isTauriDesktop()) return "off";
+    return invoke<string>("botdock_reply_delivery", { reply });
+  },
+
+  subscribeBotDockEvents(handlers): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    const unsubs: Array<() => void> = [];
+    const register = <T,>(event: string, cb: (payload: T) => void) => {
+      void listen<T>(event, (ev) => {
+        if (!disposed) cb(ev.payload);
+      }).then((u) => {
+        if (disposed) {
+          u();
+        } else {
+          unsubs.push(u);
+        }
+      });
+    };
+
+    if (handlers.onDeliver) {
+      register<Parameters<NonNullable<typeof handlers.onDeliver>>[0]>(
+        "botdock:deliver",
+        (p) => handlers.onDeliver?.(p),
+      );
+    }
+    if (handlers.onNavigate) {
+      register<{ section: "chat" | "outcomes"; botId?: string }>("botdock:navigate", (p) =>
+        handlers.onNavigate?.(p),
+      );
+    }
+    return () => {
+      disposed = true;
+      for (const u of unsubs) u();
+    };
   },
 };

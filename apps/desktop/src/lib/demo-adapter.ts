@@ -941,6 +941,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return encoder.encode(`Demo document payload (${sha256OrUrl})`);
   }
 
+  async transcribeAudio(_audioBytes: Uint8Array, _mimeType: string): Promise<{ text: string }> {
+    return {
+      text: "请结合当前屏幕内容核对预算偏差并给出下一步建议。",
+    };
+  }
+
   async stopChannelBranch(channelId: string): Promise<void> {
     const snap = this.channels[channelId];
     if (snap?.relay) {

@@ -32,6 +32,14 @@ export interface EnqueueSendParams {
   nonce?: string;
 }
 
+export interface EnqueuePreStagedParams {
+  channelId: string;
+  content: string;
+  nonce: string;
+  stagedAttachments: StagedAttachmentRef[];
+  replyToId?: string | null;
+}
+
 export interface DurableSendSchedulerOptions {
   scope: string;
   api: WorkspaceApi;
@@ -231,6 +239,39 @@ export class DurableSendScheduler {
     return entry;
   }
 
+  /**
+   * Enqueues a message whose attachments were already written into Rust host Staging
+   * by an isolated overlay (`ScreenBot` or `BotDock`), avoiding duplicate WebView IPC copies.
+   */
+  async enqueueStaged(params: EnqueuePreStagedParams): Promise<DurableSendEntry> {
+    if (this.restorePromise) {
+      await this.restorePromise;
+    }
+
+    const entry: DurableSendEntry = {
+      nonce: params.nonce,
+      channelId: params.channelId,
+      content: params.content,
+      replyToId: params.replyToId ?? null,
+      attachments: params.stagedAttachments.map((a) => ({ ...a })),
+      status: "queued",
+      retryCount: 0,
+      nextAttemptAt: 0,
+      createdAt: new Date().toISOString(),
+      lastError: null,
+    };
+
+    if (!this.items.some((existing) => existing.nonce === entry.nonce)) {
+      const candidateItems = [...this.items, entry];
+      await this.bridge.durableSendWrite(this.scope, { version: 1, items: candidateItems });
+      this.items = candidateItems;
+      this.emitChange();
+    }
+
+    await this.flush(false);
+    return entry;
+  }
+
   async discard(nonce: string): Promise<void> {
     const target = this.items.find((i) => i.nonce === nonce);
     if (!target) return;
@@ -381,6 +422,7 @@ export class DurableSendScheduler {
 export interface DurableSendContextValue {
   items: DurableSendEntry[];
   enqueue: (params: EnqueueSendParams) => Promise<DurableSendEntry>;
+  enqueueStaged: (params: EnqueuePreStagedParams) => Promise<DurableSendEntry>;
   retryNow: (nonce?: string) => Promise<void>;
   discard: (nonce: string) => Promise<void>;
   subscribeDelivered: (listener: (msg: ChatMessage) => void) => () => void;
@@ -446,6 +488,12 @@ export function DurableSendProvider({ scope, api, bridge, children }: DurableSen
           throw new Error("DurableSendScheduler not initialized");
         }
         return schedulerRef.current.enqueue(params);
+      },
+      enqueueStaged: async (params) => {
+        if (!schedulerRef.current) {
+          throw new Error("DurableSendScheduler not initialized");
+        }
+        return schedulerRef.current.enqueueStaged(params);
       },
       retryNow: async (nonce) => {
         await schedulerRef.current?.retryNow(nonce);

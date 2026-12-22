@@ -35,7 +35,12 @@ import {
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { detectPreferredAudioFormat } from "../../lib/audio-recorder";
-import { hostBridge, type HostBridge } from "../../lib/host-bridge";
+import {
+  formatDesktopError,
+  hostBridge,
+  type HostBridge,
+  type ScreenBotShortcutStatusView,
+} from "../../lib/host-bridge";
 import {
   DEFAULT_IN_APP_SHORTCUTS,
   detectShortcutPlatform,
@@ -162,6 +167,7 @@ export function SettingsView({
   const [settings, setSettings] = useState<SettingsWorkspaceSnapshot | null>(null);
   const [pluginTools, setPluginTools] = useState<PluginCenterSnapshot | null>(null);
   const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView | null>(null);
+  const [screenbotStatus, setScreenbotStatus] = useState<ScreenBotShortcutStatusView | null>(null);
   const [recordingAction, setRecordingAction] = useState<string | null>(null);
   const [shortcutError, setShortcutError] = useState<string | null>(null);
   const [botDockEnabled, setBotDockEnabled] = useState(false);
@@ -186,16 +192,20 @@ export function SettingsView({
     setLoading(true);
     const loadAll = async () => {
       try {
-        const [ws, plugins, sc, prefs] = await Promise.all([
+        const [ws, plugins, sc, sbStatus, prefs] = await Promise.all([
           api ? api.getSettingsWorkspace() : Promise.resolve(null),
           api ? api.getPluginCenter().catch(() => null) : Promise.resolve(null),
           !isHostedWeb ? bridge.getShortcuts().catch(() => null) : Promise.resolve(null),
+          !isHostedWeb
+            ? (bridge.getScreenBotShortcutStatus?.().catch(() => null) ?? Promise.resolve(null))
+            : Promise.resolve(null),
           bridge.readPrefs().catch(() => null),
         ]);
         if (!cancelled) {
           if (ws) setSettings(ws);
           if (plugins) setPluginTools(plugins);
           if (sc) setShortcuts(sc);
+          if (sbStatus) setScreenbotStatus(sbStatus);
           if (prefs && typeof prefs.botdockEnabled === "boolean") {
             setBotDockEnabled(prefs.botdockEnabled);
           }
@@ -277,6 +287,7 @@ export function SettingsView({
   const handleToggleBotDock = (checked: boolean) => {
     setBotDockEnabled(checked);
     void bridge.writePrefs({ botdockEnabled: checked });
+    void bridge.setBotDockEnabled?.(checked).catch(() => {});
   };
 
   const handleTestNotification = async () => {
@@ -567,55 +578,188 @@ export function SettingsView({
                   );
                 })}
 
-                <div className="py-3 flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-body-sm font-medium text-[var(--text-primary)]">
-                      {t("settingsShortcutScreenbotTitle")}
+                <div className="py-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-body-sm font-medium text-[var(--text-primary)]">
+                          {t("settingsShortcutScreenbotTitle")}
+                        </span>
+                        {screenbotStatus?.mode && (
+                          <Badge tone={screenbotStatus.mode === "tap" ? "success" : "info"} size="sm">
+                            {screenbotStatus.mode === "tap"
+                              ? t("screenbotModeTap")
+                              : screenbotStatus.mode === "poll"
+                                ? t("screenbotModePoll")
+                                : t("screenbotModeShortcut")}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="text-micro text-[var(--text-tertiary)]">
+                        {t("settingsShortcutScreenbotHint")}
+                      </div>
                     </div>
-                    <div className="text-micro text-[var(--text-tertiary)]">
-                      {t("settingsShortcutScreenbotHint")}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <kbd className="bs-kbd">
-                      {recordingAction === "screenbot"
-                        ? t("settingsShortcutRecording")
-                        : shortcuts.screenbotShortcut}
-                    </kbd>
-                    <Button
-                      variant={recordingAction === "screenbot" ? "primary" : "secondary"}
-                      size="xs"
-                      onClick={() => {
-                        setShortcutError(null);
-                        const next = recordingAction === "screenbot" ? null : "screenbot";
-                        setRecordingAction(next);
-                        onRecordingChange?.(Boolean(next));
-                        void bridge.setShortcutRecording(Boolean(next));
-                      }}
-                    >
-                      {recordingAction === "screenbot"
-                        ? t("cancel")
-                        : t("settingsShortcutRecordBtn")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => {
-                        setShortcutError(null);
-                        void bridge
-                          .setShortcut("screenbot", defaultScreenbotKey)
-                          .then((res) => {
-                            setShortcuts(res);
-                            onShortcutsChanged?.(res);
-                          })
-                          .catch((err) =>
-                            setShortcutError(err instanceof Error ? err.message : String(err)),
+                    <div className="flex flex-wrap items-center gap-2">
+                      <kbd className="bs-kbd">
+                        {recordingAction === "screenbot"
+                          ? t("settingsShortcutRecording")
+                          : (screenbotStatus?.displayLabel ?? shortcuts.screenbotShortcut)}
+                      </kbd>
+                      <Button
+                        variant={recordingAction === "screenbot" ? "primary" : "secondary"}
+                        size="xs"
+                        onClick={() => {
+                          setShortcutError(null);
+                          const next = recordingAction === "screenbot" ? null : "screenbot";
+                          setRecordingAction(next);
+                          onRecordingChange?.(Boolean(next));
+                          void bridge.setShortcutRecording(Boolean(next));
+                        }}
+                      >
+                        {recordingAction === "screenbot"
+                          ? t("cancel")
+                          : t("settingsShortcutRecordBtn")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setShortcutError(null);
+                          void bridge
+                            .setShortcut("screenbot", defaultScreenbotKey)
+                            .then((res) => {
+                              setShortcuts(res);
+                              onShortcutsChanged?.(res);
+                            })
+                            .catch((err) =>
+                              setShortcutError(
+                                formatDesktopError(err, t("settingsShortcutErrorHeading")),
+                              ),
+                            );
+                        }}
+                      >
+                        {t("settingsShortcutReset")}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        onClick={() => {
+                          setShortcutError(null);
+                          void bridge.triggerScreenBotCapture?.().catch((err) =>
+                            setShortcutError(formatDesktopError(err, t("screenbotDeliveryFailed"))),
                           );
-                      }}
-                    >
-                      {t("settingsShortcutReset")}
-                    </Button>
+                        }}
+                      >
+                        {t("screenbotTriggerTestBtn")}
+                      </Button>
+                    </div>
                   </div>
+
+                  {screenbotStatus && (
+                    <div className="pl-2 border-l-2 border-[var(--border-hairline)] space-y-2.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            [{ kind: "chord", modifier: "command" }, t("screenbotShortcutChordCmd")],
+                            [{ kind: "chord", modifier: "option" }, t("screenbotShortcutChordOpt")],
+                            [{ kind: "chord", modifier: "shift" }, t("screenbotShortcutChordShift")],
+                            [{ kind: "chord", modifier: "control" }, t("screenbotShortcutChordCtrl")],
+                            [
+                              { kind: "accelerator", accelerator: "Ctrl+Shift+2" },
+                              t("screenbotShortcutWinDefault"),
+                            ],
+                          ] as const
+                        ).map(([preset, label]) => (
+                          <Button
+                            key={label}
+                            size="xs"
+                            variant={
+                              (preset.kind === "chord" &&
+                                screenbotStatus.shortcut.kind === "chord" &&
+                                screenbotStatus.shortcut.modifier === preset.modifier) ||
+                              (preset.kind === "accelerator" &&
+                                screenbotStatus.shortcut.kind === "accelerator" &&
+                                screenbotStatus.shortcut.accelerator === preset.accelerator)
+                                ? "primary"
+                                : "secondary"
+                            }
+                            onClick={() => {
+                              setShortcutError(null);
+                              void bridge
+                                .setScreenBotShortcut?.({ ...preset }, screenbotStatus.watchFn)
+                                .then((next) => {
+                                  if (next) setScreenbotStatus(next);
+                                })
+                                .catch((err) =>
+                                  setShortcutError(
+                                    formatDesktopError(err, t("settingsShortcutErrorHeading")),
+                                  ),
+                                );
+                            }}
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-caption font-medium text-[var(--text-primary)]">
+                            {t("screenbotWatchFnLabel")}
+                          </div>
+                          <div className="text-micro text-[var(--text-tertiary)]">
+                            {t("screenbotWatchFnDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={screenbotStatus.watchFn}
+                          ariaLabel={t("screenbotWatchFnLabel")}
+                          onCheckedChange={(checked) => {
+                            setShortcutError(null);
+                            void bridge
+                              .setScreenBotShortcut?.(screenbotStatus.shortcut, checked)
+                              .then((next) => {
+                                if (next) setScreenbotStatus(next);
+                              })
+                              .catch((err) =>
+                                setShortcutError(
+                                  formatDesktopError(err, t("settingsShortcutErrorHeading")),
+                                ),
+                              );
+                          }}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-micro text-[var(--text-tertiary)]">
+                        <span>
+                          {screenbotStatus.inputMonitoringGranted
+                            ? t("screenbotInputMonitoringGranted")
+                            : t("screenbotInputMonitoringNeeded")}
+                        </span>
+                        {!screenbotStatus.inputMonitoringGranted && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => {
+                              void bridge.requestInputMonitoring?.(false).then((granted) => {
+                                setScreenbotStatus((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        inputMonitoringGranted: granted,
+                                        mode: granted ? "tap" : prev.mode,
+                                      }
+                                    : prev,
+                                );
+                              });
+                            }}
+                          >
+                            {t("screenbotInputMonitoringBtn")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </Card>

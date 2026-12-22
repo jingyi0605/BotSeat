@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -61,7 +61,7 @@ import {
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import type { PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
-import { DurableSendProvider } from "../stores/durable-send";
+import { DurableSendProvider, useDurableSend } from "../stores/durable-send";
 import { useWorkspace, type WorkspaceNavSection } from "../stores/workspace";
 
 export interface WorkspaceShellProps {
@@ -85,6 +85,332 @@ const AVATAR_TONES = [
   "var(--avatar-slate)",
   "var(--avatar-teal)",
 ];
+
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+/**
+ * Coordinates desktop overlay surfaces (`ScreenBot` and `BotDock`) with the main window's
+ * active account scope, snapshot state, transcription API, and workspace-level `DurableSendProvider`.
+ */
+function DesktopOverlayBridge({
+  locale,
+  appearance,
+}: {
+  locale: Locale;
+  appearance: AppearanceMode;
+}) {
+  const { api, bridge, session, isHostedWeb } = useAuth();
+  const { snapshot, activity, unreadByChannel, selectBot, setActiveSection } = useWorkspace();
+  const durableSend = useDurableSend();
+
+  // Keep latest reactive references in refs so event subscriptions mount ONCE (zero listener leak)
+  const latestRef = useRef({ api, session, snapshot, durableSend, selectBot, setActiveSection });
+  latestRef.current = { api, session, snapshot, durableSend, selectBot, setActiveSection };
+
+  // Publish active account roster & BotDock state to Rust host
+  useEffect(() => {
+    if (isHostedWeb || !session || !snapshot) return;
+    const bots = snapshot.bots.map((b, idx) => ({
+      id: b.id,
+      name: b.name,
+      title: b.title ?? null,
+      isPrimary: idx === 0,
+    }));
+
+    void bridge
+      .publishScreenBotRoster?.({
+        accountScope: session.authScope,
+        locale,
+        appearance,
+        bots,
+      })
+      .catch(() => {});
+
+    const activeDockBots = snapshot.bots
+      .map((b) => {
+        const directChan = snapshot.channels.find(
+          (c) => c.kind === "direct" && (c.name === b.name || c.id.includes(b.id)),
+        );
+        const unread = directChan ? (unreadByChannel[directChan.id] ?? 0) : 0;
+        const goals =
+          activity?.items.filter((it) => it.botName === b.name && it.status === "needs_approval")
+            .length ?? 0;
+        return {
+          id: b.id,
+          name: b.name,
+          messages: unread,
+          goals,
+          running: b.status === "running",
+          channelId: directChan?.id ?? null,
+        };
+      })
+      .filter((item) => item.messages + item.goals > 0);
+
+    const roster = snapshot.bots.map((b, idx) => ({
+      id: b.id,
+      name: b.name,
+      title: b.title ?? null,
+      isPrimary: idx === 0,
+      channelId:
+        snapshot.channels.find(
+          (c) => c.kind === "direct" && (c.name === b.name || c.id.includes(b.id)),
+        )?.id ?? null,
+    }));
+
+    const actionCount = activity?.needsMeCount ?? 0;
+    const reviewCount =
+      activity?.items.filter(
+        (it) => it.status === "awaiting_acceptance" || it.status === "review",
+      ).length ?? 0;
+
+    void bridge
+      .publishBotDockState?.({
+        accountScope: session.authScope,
+        locale,
+        appearance,
+        bots: activeDockBots,
+        roster,
+        outcomes:
+          actionCount + reviewCount > 0 ? { action: actionCount, review: reviewCount } : null,
+        anyRunning: (activity?.runningCount ?? 0) > 0,
+      })
+      .catch(() => {});
+  }, [bridge, isHostedWeb, session, snapshot, activity, unreadByChannel, locale, appearance]);
+
+  // Clear overlays on unmount, sign-out, or page reload to enforce instant accountEpoch revocation
+  useEffect(() => {
+    if (isHostedWeb) return;
+    const clearOverlays = () => {
+      void bridge.publishScreenBotRoster?.(null).catch(() => {});
+      void bridge.publishBotDockState?.(null).catch(() => {});
+    };
+    window.addEventListener("beforeunload", clearOverlays);
+    return () => {
+      window.removeEventListener("beforeunload", clearOverlays);
+      clearOverlays();
+    };
+  }, [bridge, isHostedWeb]);
+
+  // Mount ScreenBot & BotDock listeners ONCE per bridge instance (reads fresh refs inside callbacks)
+  useEffect(() => {
+    if (isHostedWeb) return;
+
+    const resolveDirectChannelForBot = (botId: string): string | null => {
+      const snap = latestRef.current.snapshot;
+      if (!snap) return null;
+      const bot = snap.bots.find((b) => b.id === botId);
+      const direct = snap.channels.find(
+        (c) =>
+          c.kind === "direct" &&
+          (c.id === `chan-${botId}` || c.id.includes(botId) || (bot && c.name === bot.name)),
+      );
+      return direct?.id ?? null;
+    };
+
+    const unsubScreenBot = bridge.subscribeScreenBotEvents?.({
+      onOpenChat: (botId) => {
+        latestRef.current.selectBot(botId);
+        latestRef.current.setActiveSection("chat");
+      },
+      onTranscribe: (payload) => {
+        const curApi = latestRef.current.api;
+        if (!curApi) {
+          void bridge
+            .replyScreenBotTranscription?.({
+              shotId: payload.shotId,
+              requestId: payload.requestId,
+              accountEpoch: payload.accountEpoch,
+              ok: false,
+              error: "Not signed in",
+            })
+            .catch(() => {});
+          return;
+        }
+        try {
+          const bytes = decodeBase64ToBytes(payload.audioBase64);
+          void curApi
+            .transcribeAudio(bytes, payload.mimeType)
+            .then((res) =>
+              bridge.replyScreenBotTranscription?.({
+                shotId: payload.shotId,
+                requestId: payload.requestId,
+                accountEpoch: payload.accountEpoch,
+                ok: true,
+                text: res.text,
+              }),
+            )
+            .catch((err) =>
+              bridge.replyScreenBotTranscription?.({
+                shotId: payload.shotId,
+                requestId: payload.requestId,
+                accountEpoch: payload.accountEpoch,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+        } catch (err) {
+          void bridge
+            .replyScreenBotTranscription?.({
+              shotId: payload.shotId,
+              requestId: payload.requestId,
+              accountEpoch: payload.accountEpoch,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+            .catch(() => {});
+        }
+      },
+      onDeliver: (payload) => {
+        const channelId = resolveDirectChannelForBot(payload.botId);
+        const curDurable = latestRef.current.durableSend;
+        if (!channelId || !curDurable) {
+          void bridge
+            .replyScreenBotDelivery?.({
+              shotId: payload.shotId,
+              accountEpoch: payload.accountEpoch,
+              ok: false,
+              error: "No direct channel matched target Bot",
+            })
+            .catch(() => {});
+          return;
+        }
+        void curDurable
+          .enqueueStaged({
+            channelId,
+            content: payload.content,
+            nonce: payload.nonce,
+            stagedAttachments: [
+              {
+                stagingId: payload.stagingId,
+                name: payload.fileName,
+                mimeType: payload.mimeType,
+                byteSize: payload.byteSize,
+              },
+            ],
+          })
+          .then(() =>
+            bridge.replyScreenBotDelivery?.({
+              shotId: payload.shotId,
+              accountEpoch: payload.accountEpoch,
+              ok: true,
+            }),
+          )
+          .catch((err) =>
+            bridge.replyScreenBotDelivery?.({
+              shotId: payload.shotId,
+              accountEpoch: payload.accountEpoch,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+      },
+    });
+
+    const unsubBotDock = bridge.subscribeBotDockEvents?.({
+      onNavigate: (nav) => {
+        if (nav.botId) latestRef.current.selectBot(nav.botId);
+        latestRef.current.setActiveSection(nav.section === "outcomes" ? "outcomes" : "chat");
+      },
+      onDeliver: (payload) => {
+        const { api: curApi, session: curSession, snapshot: curSnap, durableSend: curDurable } =
+          latestRef.current;
+        const fail = (message: string) => {
+          void bridge
+            .replyBotDockDelivery?.({
+              deliveryId: payload.deliveryId,
+              accountEpoch: payload.accountEpoch,
+              ok: false,
+              error: message,
+            })
+            .catch(() => {});
+        };
+
+        if (payload.mode === "outcome" && curApi) {
+          const scope = curSession?.authScope ?? "default";
+          const botName = curSnap?.bots.find((b) => b.id === payload.botId)?.name ?? payload.botId;
+          const runOutcome = async () => {
+            const uploaded: Array<{
+              sha256: string;
+              fileName: string;
+              mimeType: string;
+              byteSize: number;
+            }> = [];
+            try {
+              for (const att of payload.stagedAttachments) {
+                const rawBytes = await bridge.durableSendReadStaged(scope, att.stagingId);
+                const meta = await curApi.uploadAsset(att.fileName, att.mimeType, rawBytes);
+                uploaded.push({
+                  sha256: meta.sha256,
+                  fileName: att.fileName,
+                  mimeType: att.mimeType,
+                  byteSize: att.byteSize,
+                });
+              }
+              await curApi.createOutcomeIntake(
+                payload.content || "BotDock Outcome",
+                botName,
+                uploaded,
+                { botId: payload.botId, clientRequestId: payload.nonce },
+              );
+              for (const att of payload.stagedAttachments) {
+                await bridge.durableSendDiscardStaged(scope, att.stagingId).catch(() => {});
+              }
+              await bridge.replyBotDockDelivery?.({
+                deliveryId: payload.deliveryId,
+                accountEpoch: payload.accountEpoch,
+                ok: true,
+              });
+            } catch (err) {
+              fail(err instanceof Error ? err.message : String(err));
+            }
+          };
+          void runOutcome();
+          return;
+        }
+
+        const channelId = resolveDirectChannelForBot(payload.botId);
+        if (!channelId || !curDurable) {
+          fail("No direct channel matched target Bot");
+          return;
+        }
+        void curDurable
+          .enqueueStaged({
+            channelId,
+            content: payload.content,
+            nonce: payload.nonce,
+            stagedAttachments: payload.stagedAttachments.map((a) => ({
+              stagingId: a.stagingId,
+              name: a.fileName,
+              mimeType: a.mimeType,
+              byteSize: a.byteSize,
+            })),
+          })
+          .then(() =>
+            bridge.replyBotDockDelivery?.({
+              deliveryId: payload.deliveryId,
+              accountEpoch: payload.accountEpoch,
+              ok: true,
+            }),
+          )
+          .catch((err) => fail(err instanceof Error ? err.message : String(err)));
+      },
+    });
+
+    return () => {
+      unsubScreenBot?.();
+      unsubBotDock?.();
+    };
+  }, [bridge, isHostedWeb]);
+
+  return null;
+}
 
 export function WorkspaceShell({
   locale,
@@ -395,6 +721,7 @@ export function WorkspaceShell({
 
   return (
     <DurableSendProvider scope={session?.authScope ?? "default"} api={api} bridge={bridge}>
+    <DesktopOverlayBridge locale={locale} appearance={appearance} />
     <div
       className="h-screen w-screen flex overflow-hidden relative"
       style={{

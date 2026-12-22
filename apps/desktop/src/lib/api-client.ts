@@ -71,6 +71,7 @@ export interface WorkspaceApi {
     bytes: Uint8Array,
   ): Promise<UploadedAssetMeta>;
   downloadAsset(sha256OrUrl: string): Promise<Uint8Array>;
+  transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }>;
   stopChannelBranch(channelId: string, branchId: string): Promise<void>;
   submitCardAction(
     channelId: string,
@@ -85,7 +86,12 @@ export interface WorkspaceApi {
 
   // Spec 006 Outcomes & Decision Inbox endpoints
   listOutcomes(): Promise<OutcomeRecord[]>;
-  createOutcomeIntake(intent: string, ownerBotName: string): Promise<OutcomeRecord>;
+  createOutcomeIntake(
+    intent: string,
+    ownerBotName: string,
+    attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>,
+    options?: { botId?: string | null; clientRequestId?: string },
+  ): Promise<OutcomeRecord>;
   approveOutcomeContract(outcomeId: string): Promise<OutcomeRecord>;
   updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord>;
   toggleOutcomeAutoAccept(outcomeId: string, enabled: boolean): Promise<OutcomeRecord>;
@@ -517,6 +523,53 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return new Uint8Array(await res.arrayBuffer());
   }
 
+  /**
+   * Uploads recorded audio via `multipart/form-data` (`file` field carrying real extension
+   * `voice.webm` / `voice.m4a` and MIME type) to `POST /api/v0/transcriptions`,
+   * matching `crates/botseat-server/src/model_gateway/transcription.rs`.
+   */
+  async transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }> {
+    const resolvedMime = mimeType || "audio/webm";
+    const ext = resolvedMime.includes("mp4") || resolvedMime.includes("m4a") ? "m4a" : "webm";
+    const copy = new Uint8Array(audioBytes.byteLength);
+    copy.set(audioBytes);
+    const form = new FormData();
+    form.append("file", new Blob([copy], { type: resolvedMime }), `voice.${ext}`);
+
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+    const token = this.getToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v0/transcriptions`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+      throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });
+    }
+    if (!res.ok) {
+      let msg = `Transcription failed (${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: { message?: string } };
+        if (errBody?.error?.message) msg = errBody.error.message;
+      } catch {
+        // ignore non-JSON body
+      }
+      throw new BotSeatApiError({
+        status: res.status,
+        code: `http_${res.status}`,
+        message: msg,
+      });
+    }
+    const data = (await res.json()) as { text?: string };
+    return { text: String(data.text ?? "") };
+  }
+
   async stopChannelBranch(channelId: string, branchId: string): Promise<void> {
     await this.request<unknown>(
       `/api/v0/channels/${encodeURIComponent(channelId)}/branches/${encodeURIComponent(branchId)}/stop`,
@@ -563,10 +616,25 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return raw.outcomes ?? [];
   }
 
-  async createOutcomeIntake(intent: string, ownerBotName: string): Promise<OutcomeRecord> {
+  async createOutcomeIntake(
+    intent: string,
+    ownerBotName: string,
+    attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>,
+    options?: { botId?: string | null; clientRequestId?: string },
+  ): Promise<OutcomeRecord> {
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const clientRequestId =
+      options?.clientRequestId ?? `intake-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     return this.request<OutcomeRecord>("/api/v0/outcomes/intake", {
       method: "POST",
-      body: JSON.stringify({ intent, ownerBotName }),
+      body: JSON.stringify({
+        text: intent,
+        ownerBotName,
+        botId: options?.botId && uuidPattern.test(options.botId) ? options.botId : undefined,
+        clientRequestId,
+        attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      }),
     });
   }
 
