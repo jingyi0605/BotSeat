@@ -217,11 +217,14 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
         expect(screen.queryByTestId("workspace-sidebar")).toBeNull();
       });
 
-      // Re-open drawer, verify safe-area bottom + touch targets + auto-close on nav click
+      // Re-open drawer, verify floating footer + safe-area bottom clearance + touch targets + auto-close on nav click
       fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
       const sidebar = screen.getByTestId("workspace-sidebar");
-      expect(sidebar.className).toContain("pb-[max(10px,env(safe-area-inset-bottom))]");
+      expect(sidebar.className).toContain("relative");
       expect(sidebar.className).not.toContain("pb-2.5");
+      const sidebarNav = sidebar.querySelector("nav");
+      expect(sidebarNav?.className).toContain("pb-[calc(54px+env(safe-area-inset-bottom,0px))]");
+      expect(sidebar.querySelector(".bs-sidebar-footer")).not.toBeNull();
 
       // Sidebar action buttons mount real bs-touch-target class
       const sidebarButtons = sidebar.querySelectorAll("button");
@@ -305,6 +308,10 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       const leftSidebar = screen.getByTestId("workspace-sidebar");
       expect(leftSidebar.getAttribute("data-state")).toBe("open");
 
+      // Footer account trigger opens the account menu directly
+      const accountTrigger = screen.getByTestId("sidebar-account-trigger");
+      expect(accountTrigger.getAttribute("aria-haspopup")).toBe("menu");
+
       // Chat view removes top title bar and renders only the floating Liquid Glass capsule with Live Voice + Computer
       expect(container.querySelector("header.bs-workspace-header")).toBeNull();
       const floatingPill = screen.getByTestId("chat-floating-actions");
@@ -354,6 +361,12 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       await waitFor(() => {
         expect(screen.queryByTestId("workspace-inspector")).toBeNull();
       });
+
+      // Clicking "Connect apps" expands the pill and navigates to Plugins
+      const connectAppsBtn = screen.getByTestId("sidebar-connect-apps");
+      expect(connectAppsBtn.getAttribute("data-expanded")).toBeNull();
+      fireEvent.click(connectAppsBtn);
+      expect(connectAppsBtn.getAttribute("data-expanded")).toBe("true");
 
       unmount();
     } finally {

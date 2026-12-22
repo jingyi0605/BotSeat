@@ -1,6 +1,17 @@
 import { BotAvatar } from "../components/brand/BotAvatar";
 import { robotLook } from "../components/brand/robotLooks";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type MouseEvent,
+} from "react";
+import calendarLogo from "../assets/apps/google-calendar.svg?url";
+import notionLogo from "../assets/apps/notion.svg?url";
+import slackLogo from "../assets/apps/slack.svg?url";
 import {
   Activity,
   AlertTriangle,
@@ -24,7 +35,6 @@ import {
   RefreshCw,
   Search,
   Settings,
-  SlidersHorizontal,
   Target,
   UserRound,
   Users,
@@ -1108,7 +1118,7 @@ export function WorkspaceShell({
         <aside
           data-testid="workspace-sidebar"
           data-state={sidebarPresence.shown ? "open" : "closed"}
-          className="bs-sidebar-panel flex flex-col justify-between px-3 pt-[max(6px,env(safe-area-inset-top))] pb-[max(10px,env(safe-area-inset-bottom))] select-none overflow-hidden bg-[var(--bg-window)] md:bg-transparent shadow-2xl md:shadow-none"
+          className="bs-sidebar-panel relative flex flex-col px-3 pt-[max(6px,env(safe-area-inset-top))] select-none overflow-hidden bg-[var(--bg-window)] md:bg-transparent shadow-2xl md:shadow-none"
         >
           <div className="flex flex-col min-h-0 flex-1">
             {/* macOS traffic-lights + sidebar toggle safe zone + top utility actions (Search / Calendar / Add Menu) */}
@@ -1218,7 +1228,7 @@ export function WorkspaceShell({
             {/* Unified scrollable roster (Pinned Grid + 1:1 Bot List) */}
             <nav
               aria-label={t("appName")}
-              className="flex-1 min-h-0 overflow-y-auto flex flex-col pr-0.5"
+              className="flex-1 min-h-0 overflow-y-auto flex flex-col pr-0.5 pb-[calc(54px+env(safe-area-inset-bottom,0px))]"
             >
               {/* Pinned Bots Grid (OutcomeGo-style circular avatars with centered names) */}
               {pinnedRosterItems.length > 0 && (
@@ -1406,158 +1416,175 @@ export function WorkspaceShell({
             </nav>
           </div>
 
-          {/* Bottom Account Bar & Connect Apps / Space Menu (OutcomeGo-style footer) */}
-          <div className="pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-1">
-            <button
-              type="button"
-              data-testid="sidebar-settings-trigger"
-              onClick={() => {
-                setDeepLinkSettingsTab(null);
-                setDeepLinkSettingsPanel(null);
-                setSettingsOpen(true);
-                closeSidebarOnMobile();
-              }}
-              className="flex-1 min-w-0 px-2 py-1.5 rounded-[var(--radius-md)] hover:bg-[var(--bg-surface-hover)] flex items-center gap-2.5 text-left cursor-pointer transition-colors bs-touch-target"
-            >
-              <span className="relative inline-flex shrink-0">
-                <span className="w-8 h-8 rounded-full bg-[var(--bg-surface-active)] border border-[var(--border-subtle)] inline-flex items-center justify-center text-[11px] font-semibold text-[var(--text-primary)]">
-                  {accountInitials(accountDisplayName)}
-                </span>
-                <span className="absolute -bottom-0.5 -right-0.5">
-                  <StatusDot tone={enterprisePaused ? "danger" : "success"} />
-                </span>
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="text-[13px] leading-[17px] font-medium text-[var(--text-primary)] truncate">
-                  {accountDisplayName}
-                </div>
-                <div className="text-[11px] leading-[14px] text-[var(--text-tertiary)] truncate">
-                  {accountSubtitle}
-                </div>
-              </div>
-            </button>
-
-            <div className="flex items-center gap-0.5 shrink-0">
-              <Tooltip content={t("navPlugins")}>
-                <IconButton
-                  label={t("navPlugins")}
-                  size="sm"
-                  nativeTitle={false}
-                  aria-current={activeSection === "plugins" ? "page" : undefined}
-                  className={
-                    activeSection === "plugins"
-                      ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
-                      : undefined
-                  }
-                  onClick={() => {
-                    setActiveSection("plugins");
+          {/* Floating Bottom Account Bar & Spring-Expanding "Connect apps" Pill */}
+          <div className="bs-sidebar-footer">
+            <div className="bs-sidebar-footer-bar">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    data-testid="sidebar-account-trigger"
+                    aria-label={accountDisplayName}
+                    title={accountDisplayName}
+                    className="bs-sidebar-account-btn bs-touch-target"
+                  >
+                    <span className="bs-sidebar-account-avatar">
+                      <span>{accountInitials(accountDisplayName)}</span>
+                      <span className="absolute -bottom-0.5 -right-0.5">
+                        <StatusDot tone={enterprisePaused ? "danger" : "success"} />
+                      </span>
+                    </span>
+                    <span className="bs-sidebar-account-meta">
+                      <span className="text-[12.5px] leading-[15px] font-medium text-[var(--text-primary)] truncate">
+                        {accountDisplayName}
+                      </span>
+                      <span className="text-[10.5px] leading-[13px] text-[var(--text-tertiary)] truncate">
+                        {accountSubtitle}
+                      </span>
+                    </span>
+                  </button>
+                </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" side="top">
+                <DropdownMenuLabel>{accountDisplayName}</DropdownMenuLabel>
+                <DropdownMenuItem
+                  icon={<Settings strokeWidth={1.75} />}
+                  onSelect={() => {
+                    setDeepLinkSettingsTab(null);
+                    setDeepLinkSettingsPanel(null);
+                    setSettingsOpen(true);
                     closeSidebarOnMobile();
                   }}
                 >
-                  <Blocks strokeWidth={1.75} />
-                </IconButton>
-              </Tooltip>
-
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <IconButton label={t("navSettings")} size="sm">
-                    <SlidersHorizontal strokeWidth={1.75} />
-                  </IconButton>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" side="top">
-                  <DropdownMenuLabel>{accountDisplayName}</DropdownMenuLabel>
+                  {t("navSettings")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  icon={<Inbox strokeWidth={1.75} />}
+                  onSelect={() => {
+                    setActiveSection("inbox");
+                    closeSidebarOnMobile();
+                  }}
+                >
+                  {t("navInbox")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  icon={<FolderOpen strokeWidth={1.75} />}
+                  onSelect={() => {
+                    setActiveSection("library");
+                    closeSidebarOnMobile();
+                  }}
+                >
+                  {t("navLibrary")}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  icon={<RefreshCw strokeWidth={1.75} />}
+                  onSelect={() => void refreshSnapshot()}
+                >
+                  {t("refreshSnapshot")}
+                </DropdownMenuItem>
+                {isEnterprise && session?.mode === "demo" && (
                   <DropdownMenuItem
-                    icon={<Settings strokeWidth={1.75} />}
-                    onSelect={() => {
-                      setDeepLinkSettingsTab(null);
-                      setDeepLinkSettingsPanel(null);
-                      setSettingsOpen(true);
-                      closeSidebarOnMobile();
-                    }}
+                    icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
+                    onSelect={() => setEnterprisePaused(!enterprisePaused)}
                   >
-                    {t("navSettings")}
+                    {enterprisePaused
+                      ? t("enterpriseRestoreConnect")
+                      : t("enterpriseSimulateDisconnect")}
                   </DropdownMenuItem>
-                  <DropdownMenuItem
-                    icon={<Inbox strokeWidth={1.75} />}
-                    onSelect={() => {
-                      setActiveSection("inbox");
-                      closeSidebarOnMobile();
-                    }}
-                  >
-                    {t("navInbox")}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    icon={<FolderOpen strokeWidth={1.75} />}
-                    onSelect={() => {
-                      setActiveSection("library");
-                      closeSidebarOnMobile();
-                    }}
-                  >
-                    {t("navLibrary")}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    icon={<RefreshCw strokeWidth={1.75} />}
-                    onSelect={() => void refreshSnapshot()}
-                  >
-                    {t("refreshSnapshot")}
-                  </DropdownMenuItem>
-                  {isEnterprise && session?.mode === "demo" && (
+                )}
+                {session?.mode === "demo" && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>{t("switchSpace")}</DropdownMenuLabel>
+                    {(["personal", "enterprise"] as const).map((space) => {
+                      const current = session.spaceKind === space;
+                      const Icon = space === "personal" ? UserRound : Building2;
+                      return (
+                        <DropdownMenuItem
+                          key={space}
+                          icon={<Icon strokeWidth={1.75} />}
+                          aria-current={current || undefined}
+                          disabled={busy}
+                          onSelect={() => {
+                            if (!current) void enterDemoMode(space);
+                          }}
+                        >
+                          <span className="flex items-center justify-between gap-2">
+                            {t(space === "personal" ? "personalSpace" : "enterpriseSpace")}
+                            {current && <Check size={15} strokeWidth={2} aria-hidden="true" />}
+                          </span>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </>
+                )}
+                {!isHostedWeb && session?.mode === "live" && (
+                  <>
+                    <DropdownMenuSeparator />
                     <DropdownMenuItem
-                      icon={enterprisePaused ? <Wifi strokeWidth={1.75} /> : <WifiOff strokeWidth={1.75} />}
-                      onSelect={() => setEnterprisePaused(!enterprisePaused)}
+                      icon={<RefreshCw strokeWidth={1.75} />}
+                      onSelect={() => switchServer()}
                     >
-                      {enterprisePaused
-                        ? t("enterpriseRestoreConnect")
-                        : t("enterpriseSimulateDisconnect")}
+                      {t("switchServer")}
                     </DropdownMenuItem>
-                  )}
-                  {session?.mode === "demo" && (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuLabel>{t("switchSpace")}</DropdownMenuLabel>
-                      {(["personal", "enterprise"] as const).map((space) => {
-                        const current = session.spaceKind === space;
-                        const Icon = space === "personal" ? UserRound : Building2;
-                        return (
-                          <DropdownMenuItem
-                            key={space}
-                            icon={<Icon strokeWidth={1.75} />}
-                            aria-current={current || undefined}
-                            disabled={busy}
-                            onSelect={() => {
-                              if (!current) void enterDemoMode(space);
-                            }}
-                          >
-                            <span className="flex items-center justify-between gap-2">
-                              {t(space === "personal" ? "personalSpace" : "enterpriseSpace")}
-                              {current && <Check size={15} strokeWidth={2} aria-hidden="true" />}
-                            </span>
-                          </DropdownMenuItem>
-                        );
-                      })}
-                    </>
-                  )}
-                  {!isHostedWeb && session?.mode === "live" && (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem
-                        icon={<RefreshCw strokeWidth={1.75} />}
-                        onSelect={() => switchServer()}
-                      >
-                        {t("switchServer")}
-                      </DropdownMenuItem>
-                    </>
-                  )}
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    danger
-                    icon={<LogOut strokeWidth={1.75} />}
-                    onSelect={() => void signOut()}
-                  >
-                    {t("signOut")}
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
+                  </>
+                )}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  danger
+                  icon={<LogOut strokeWidth={1.75} />}
+                  onSelect={() => void signOut()}
+                >
+                  {t("signOut")}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+
+            <button
+              type="button"
+              data-testid="sidebar-connect-apps"
+              data-expanded={activeSection === "plugins" ? "true" : undefined}
+              aria-label={t("connectAppsBtn")}
+              aria-pressed={activeSection === "plugins"}
+              onClick={() => {
+                setActiveSection("plugins");
+                closeSidebarOnMobile();
+              }}
+              className="bs-connect-apps bs-touch-target"
+            >
+              <span className="bs-connect-glyph" aria-hidden="true">
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="3" y="3" width="7" height="7" rx="1" />
+                  <rect x="14" y="3" width="7" height="7" rx="1" />
+                  <rect x="3" y="14" width="7" height="7" rx="1" />
+                  <path d="M17.5 14v7M14 17.5h7" />
+                </svg>
+              </span>
+              <span className="bs-connect-content" aria-hidden="true">
+                <span>{t("connectAppsBtn")}</span>
+                <span className="bs-connect-logos">
+                  {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
+                    <span
+                      key={logo}
+                      className="bs-connect-logo"
+                      style={{ "--logo-index": index } as CSSProperties}
+                    >
+                      <span className="bs-connect-logo-face">
+                        <img alt="" draggable={false} height="14" src={logo} width="14" />
+                      </span>
+                    </span>
+                  ))}
+                </span>
+              </span>
+            </button>
             </div>
           </div>
         </aside>

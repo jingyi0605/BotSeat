@@ -1203,4 +1203,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsUpdatesServerTriggerBtn: "Update server",
   settingsUpdatesServerAgentOnline: "Update agent online",
   settingsUpdatesServerAgentOffline: "No host update agent detected",
+
+  // Sidebar Footer Connect Apps
+  connectAppsBtn: "Connect apps",
 };

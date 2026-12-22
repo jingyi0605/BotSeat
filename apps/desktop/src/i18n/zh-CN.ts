@@ -1190,6 +1190,9 @@ export const ZH_CN = {
   settingsUpdatesServerTriggerBtn: "触发服务端更新",
   settingsUpdatesServerAgentOnline: "更新代理在线",
   settingsUpdatesServerAgentOffline: "未检测到宿主更新代理",
+
+  // Sidebar Footer Connect Apps
+  connectAppsBtn: "连接应用",
 } as const;
 
 export type AppMessageKey = keyof typeof ZH_CN;
