@@ -130,6 +130,11 @@ fn is_public_route(path: &str) -> bool {
         // + `x-botseat-machine-id` + `x-botseat-connection-id`) inside their handlers.
         return true;
     }
+    if path.starts_with("/api/voice/sessions/") && path.ends_with("/stream") {
+        // Realtime voice WebSocket upgrade authenticates atomically via single-use
+        // `botseat-voice.v1` + `ticket.<opaque>` in `Sec-WebSocket-Protocol` + Origin check.
+        return true;
+    }
     matches!(
         path,
         "/health"

@@ -14,7 +14,7 @@
 FROM rust:1.93-alpine AS builder
 WORKDIR /src
 
-RUN apk add --no-cache musl-dev gcc pkgconfig
+RUN apk add --no-cache musl-dev gcc pkgconfig opus-dev
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -41,6 +41,7 @@ RUN apk add --no-cache \
         tzdata \
         libstdc++ \
         libgcc \
+        opus \
         ffmpeg \
         poppler-utils \
         postgresql17 \

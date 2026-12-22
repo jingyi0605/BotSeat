@@ -10,6 +10,7 @@
 pub mod box_clock;
 pub mod browser;
 pub mod display_settings;
+pub mod infer_stream;
 pub mod init;
 pub mod installs;
 pub mod lifecycle;

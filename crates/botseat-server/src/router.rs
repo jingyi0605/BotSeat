@@ -245,6 +245,8 @@ pub fn build_api_router(state: AppState) -> Router {
     let router = crate::enterprise::mount_enterprise_routes(router);
     // Plugin lifecycle, MCP, OAuth 2.1, Device Link, External Drafts, Bitwarden & Platform Leverage (`Spec 010`)
     let router = crate::plugins::mount_plugin_routes(router);
+    // Realtime voice sessions, multi-engine settings & dual-brain screen control (`Spec 009`)
+    let router = crate::voice::mount_voice_routes(router);
     // Outcome delivery, decision inbox, human work, reviews, recovery & Materials Space (`Spec 006`)
     let router = outcome::mount_outcome_routes(router);
     let mut router = library::mount_library_routes(router)

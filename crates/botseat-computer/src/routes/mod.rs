@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use botseat_core::CoreError;
+use botseat_core::enums::SpaceType;
 use botseat_core::execution_env::RuntimeEngineKind;
 use botseat_core::network_policy::ComputerNetworkPolicy;
 use botseat_core::sandbox::{
@@ -42,6 +43,10 @@ use crate::browser::{
     BrowserToolRequest,
 };
 use crate::display_settings::DisplaySettingsCache;
+use crate::infer_stream::{
+    HttpStreamInferBackend, HttpStreamInferConfig, StreamInferBackend,
+    apply_voice_digest_isolation, post_infer_stream,
+};
 use crate::lifecycle::{ControlGateError, EnvironmentLifecycleManager, verify_bearer_token_ct};
 use crate::network::{
     BrowserNetworkState, NetworkPolicyReconciler, NetworkProbeRunner, apply_nftables_plan_linux,
@@ -49,7 +54,7 @@ use crate::network::{
 use crate::paths::{resolve_confined_path, validate_safe_segment};
 use crate::runtime::{
     AcpRuntimeAdapter, AcpToolBridge, AgentRuntimeAdapter, ComputerTurnRequest, PtyShellManager,
-    RuntimeRegistry,
+    RuntimeRegistry, SendToUserSpeech,
 };
 use crate::screen::frame_stream::{capture_x11_jpeg, capture_x11_png, format_mjpeg_part};
 use crate::screen::{
@@ -94,6 +99,8 @@ pub struct ComputerAppState {
     pub user_forms: Arc<Mutex<HashMap<String, Value>>>,
     pub mcp_connections: Arc<Mutex<HashMap<String, Value>>>,
     pub injected_wipe_failure: Arc<Mutex<Option<String>>>,
+    pub space_type: SpaceType,
+    pub infer_stream_backend: Arc<dyn StreamInferBackend>,
 }
 
 impl ComputerAppState {
@@ -145,10 +152,31 @@ impl ComputerAppState {
             user_forms: Arc::new(Mutex::new(HashMap::new())),
             mcp_connections: Arc::new(Mutex::new(HashMap::new())),
             injected_wipe_failure: Arc::new(Mutex::new(None)),
+            space_type: if std::env::var("BOTSEAT_SPACE_TYPE")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("enterprise"))
+            {
+                SpaceType::Enterprise
+            } else {
+                SpaceType::Personal
+            },
+            infer_stream_backend: Arc::new(HttpStreamInferBackend::new(
+                HttpStreamInferConfig::from_env(),
+            )),
             workspace_root,
             state_dir,
             lifecycle,
         })
+    }
+
+    pub fn with_space_type(mut self, space_type: SpaceType) -> Self {
+        self.space_type = space_type;
+        self
+    }
+
+    pub fn with_infer_stream_backend(mut self, backend: Arc<dyn StreamInferBackend>) -> Self {
+        self.infer_stream_backend = backend;
+        self
     }
 
     pub async fn cancel_active_runs(&self, bot_ids: Option<&[String]>) -> Vec<String> {
@@ -215,6 +243,7 @@ pub fn build_computer_router(state: ComputerAppState) -> Router {
                 .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         // Turns (ACP streaming only; `native` strictly lives in worker!) & background shells
+        .route("/v1/infer/stream", post(post_infer_stream))
         .route("/v1/turns", post(post_turn))
         .route("/v1/turns/{run_id}/cancel", post(post_turn_cancel))
         .route(
@@ -866,7 +895,7 @@ async fn post_excel_write(
 
 async fn post_turn(
     State(state): State<ComputerAppState>,
-    Json(req): Json<ComputerTurnRequest>,
+    Json(mut req): Json<ComputerTurnRequest>,
 ) -> Response {
     if let Some(tz) = req.time_zone.as_deref()
         && let Err(e) = state.box_clock.sync(tz)
@@ -887,6 +916,34 @@ async fn post_turn(
             .into_response();
     }
 
+    // Enforce `voice-digest-silent` tool stripping & zero-reply isolation (`P1-2`)
+    let candidate_tools = req.allowed_tools.clone().unwrap_or_default();
+    let digest_policy =
+        apply_voice_digest_isolation(req.request_source.as_deref(), &candidate_tools);
+    if digest_policy.is_silent_digest {
+        req.voice_speech = false;
+        req.allowed_tools = Some(digest_policy.allowed_tools);
+    }
+
+    let voice_stream_cfg = if req.voice_speech
+        && let (Some(session_id), Some(callback_url)) =
+            (req.voice_session_id.clone(), req.voice_callback_url.clone())
+    {
+        Some((
+            session_id,
+            req.voice_turn_id
+                .clone()
+                .unwrap_or_else(|| req.run_id.clone()),
+            req.run_id.clone(),
+            req.bot_id.clone(),
+            req.voice_channel_id.clone().unwrap_or_default(),
+            callback_url.trim_end_matches('/').to_owned(),
+            req.voice_callback_token.clone(),
+        ))
+    } else {
+        None
+    };
+
     let cancel_tok = CancellationToken::new();
     let run_id = req.run_id.clone();
     state
@@ -895,7 +952,7 @@ async fn post_turn(
         .await
         .insert(run_id.clone(), (req.bot_id.clone(), cancel_tok.clone()));
 
-    let rx = match state.acp_adapter.execute_turn_stream(req, cancel_tok).await {
+    let mut rx = match state.acp_adapter.execute_turn_stream(req, cancel_tok).await {
         Ok(rx) => rx,
         Err(e) => {
             state.active_runs.lock().await.remove(&run_id);
@@ -903,9 +960,94 @@ async fn post_turn(
         }
     };
 
+    // Optional group voice write-while-speaking tee (`P0-5`): chunks streaming assistant deltas
+    // via `SendToUserSpeech::for_group_room` and POSTs them to `/api/internal/voice/group-speech-chunk`.
+    let out_rx = if let Some((
+        session_id,
+        turn_id,
+        run_id_s,
+        bot_id_s,
+        channel_id,
+        callback_base,
+        callback_token,
+    )) = voice_stream_cfg
+    {
+        let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut speech = SendToUserSpeech::for_group_room(channel_id);
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+            let endpoint = format!("{callback_base}/api/internal/voice/group-speech-chunk");
+            let call_id = format!("stream-call:{run_id_s}");
+
+            while let Some(ev) = rx.recv().await {
+                let inner = ev.payload.get("payload").unwrap_or(&ev.payload);
+                if let Some(delta) = inner
+                    .get("delta")
+                    .or_else(|| inner.get("text"))
+                    .or_else(|| inner.get("content"))
+                    .or_else(|| ev.payload.get("delta"))
+                    .or_else(|| ev.payload.get("text"))
+                    .or_else(|| ev.payload.get("content"))
+                    .and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    let target = inner
+                        .get("target")
+                        .or_else(|| ev.payload.get("target"))
+                        .and_then(Value::as_str);
+                    let ev_chan = inner
+                        .get("channelId")
+                        .or_else(|| ev.payload.get("channelId"))
+                        .and_then(Value::as_str);
+                    if speech.matches_target(target, ev_chan) {
+                        let chunks = speech.push_delta(delta, |_| Ok(()));
+                        for chunk in chunks {
+                            let mut req_b = http.post(&endpoint).json(&json!({
+                                "sessionId": session_id,
+                                "turnId": turn_id,
+                                "runId": run_id_s,
+                                "callId": call_id,
+                                "speakerBotId": bot_id_s,
+                                "chunk": chunk,
+                            }));
+                            if let Some(tok) = callback_token.as_deref() {
+                                req_b = req_b.bearer_auth(tok);
+                            }
+                            let _ = req_b.send().await;
+                        }
+                    }
+                }
+                if fwd_tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+            if let Some(last) = speech.finish(|_| Ok(())) {
+                let mut req_b = http.post(&endpoint).json(&json!({
+                    "sessionId": session_id,
+                    "turnId": turn_id,
+                    "runId": run_id_s,
+                    "callId": call_id,
+                    "speakerBotId": bot_id_s,
+                    "chunk": last,
+                }));
+                if let Some(tok) = callback_token.as_deref() {
+                    req_b = req_b.bearer_auth(tok);
+                }
+                let _ = req_b.send().await;
+            }
+        });
+        fwd_rx
+    } else {
+        rx
+    };
+
     // True streaming NDJSON body (`P1-5`): emit each event immediately as the ACP child produces it.
     let active_runs = Arc::clone(&state.active_runs);
-    let stream = ReceiverStream::new(rx)
+    let stream = ReceiverStream::new(out_rx)
         .map(|ev| {
             let mut line = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
             line.push('\n');

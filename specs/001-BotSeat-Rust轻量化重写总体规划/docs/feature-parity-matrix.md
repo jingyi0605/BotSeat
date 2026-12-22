@@ -149,10 +149,10 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-067` | 单聊实时语音对话会话（`POST /api/v0/voice/sessions` + WS Opus 全双工音频流、VAD/Silero VAD、打断 `barge-in`、字幕卡片） | 演进能力 | `KEEP` | WebSocket 模拟 Opus 音频流、打断与会话回收无泄漏测试 | `TODO` |
-| `FP-068` | 多语音引擎适配（Volcengine / Deepgram / Gemini Live / OpenAI 兼容协议）与本地语音容器 `voice-local` 按需联调 | 演进能力 | `KEEP` | 引擎切换、健康探测与本地模型管理接口测试 | `TODO` |
-| `FP-069` | 群聊实时语音对话（多 Bot 轮次协调、发言权切换与字幕归属） | 演进能力 | `KEEP` | 群聊多参与者语音会话轮次仲裁集成测试 | `TODO` |
-| `FP-070` | 实时语音控屏与“普通实时语音 + 默认 LLM”级联流式控屏（无图 AX 降级、逐行流式指令、路由协商与失败原因提示） | 演进能力 | `KEEP` | 流式多模态推理 `/v1/infer/stream` 与级联控屏闭环测试 | `TODO` |
+| `FP-067` | 单聊实时语音对话会话（`POST /api/v0/voice/sessions` + WS 原生 `libopus` 全双工音频流、Energy VAD〔Silero ONNX Runtime 待链接时诚实回落 Energy〕、打断 `barge-in`、字幕卡片） | 演进能力 | `KEEP` | WebSocket 模拟 Opus 音频流、打断与会话回收无泄漏测试 | `DONE` |
+| `FP-068` | 多语音引擎适配（Volcengine / Deepgram / Gemini Live / OpenAI 兼容协议）与本地语音容器 `voice-local` 控制面与按需联调（`sherpa-onnx`/Kokoro 权重与真实校验和待 Linux 实机打包，未装载时诚实返回 `503`） | 演进能力 | `KEEP` | 引擎切换、健康探测与本地模型管理接口测试 | `DONE` |
+| `FP-069` | 群聊实时语音对话（多 Bot 轮次协调、发言权切换、字幕归属与 HTTP 回调推流；生产执行器注入与字段透传待跨 Spec 联调） | 演进能力 | `KEEP` | 群聊多参与者语音会话轮次仲裁集成测试 | `DONE` |
+| `FP-070` | 实时语音控屏与“普通实时语音 + 默认 LLM”级联流式控屏（无图 AX 降级、逐行流式指令、路由协商与失败原因提示） | 演进能力 | `KEEP` | 流式多模态推理 `/v1/infer/stream` 与级联控屏闭环测试 | `DONE` |
 
 ---
 

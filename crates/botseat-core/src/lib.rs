@@ -29,6 +29,7 @@ pub mod space_env;
 pub mod subagent;
 pub mod task_overview;
 pub mod transcription;
+pub mod voice;
 pub mod web_tools;
 
 pub use enums::*;

@@ -27,6 +27,7 @@ pub mod spec007;
 pub mod state;
 pub mod stop;
 pub mod version;
+pub mod voice;
 
 pub use botseat_core;
 pub use botseat_db;

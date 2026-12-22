@@ -27,6 +27,7 @@ use crate::screen_vnc::ScreenVncProxy;
 use crate::spec005::Spec005State;
 use crate::spec007::acp_admission::AcpAdmissionService;
 use crate::version::UpdateOrchestrationState;
+use crate::voice::VoiceService;
 
 /// Cloneable shared server state passed to all Axum routes and middleware.
 #[derive(Clone)]
@@ -54,6 +55,7 @@ pub struct AppState {
     pub vnc_proxy: Arc<ScreenVncProxy>,
     pub acp_admission: Arc<AcpAdmissionService>,
     pub host_bridge: Arc<HostBridgeState>,
+    pub voice: Arc<VoiceService>,
     pub shutdown: CancellationToken,
 }
 
@@ -84,6 +86,12 @@ impl AppState {
             Arc::clone(&config),
             Arc::clone(&model_gateway.hub_client),
         ));
+        let voice = Arc::new(VoiceService::new(
+            pool.clone(),
+            Arc::clone(&config),
+            Arc::clone(&model_gateway.hub_client),
+        ));
+        voice.spawn_expiry_sweeper(shutdown.clone());
         Self {
             pool,
             config,
@@ -108,8 +116,14 @@ impl AppState {
             vnc_proxy,
             acp_admission: Arc::new(AcpAdmissionService::new()),
             host_bridge: Arc::new(HostBridgeState::new()),
+            voice,
             shutdown,
         }
+    }
+
+    pub fn with_voice_service(mut self, voice: Arc<VoiceService>) -> Self {
+        self.voice = voice;
+        self
     }
 
     pub fn with_vnc_proxy(mut self, proxy: Arc<ScreenVncProxy>) -> Self {

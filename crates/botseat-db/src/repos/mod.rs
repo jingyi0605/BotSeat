@@ -26,6 +26,7 @@ pub mod spec011_collab;
 pub mod spec011_handover;
 pub mod spec011_plugins;
 pub mod system_settings_models;
+pub mod voice;
 
 pub use automation::AutomationRepo;
 pub use bot::BotRepo;
@@ -74,3 +75,4 @@ pub use system_settings_models::{
     WEB_PROVIDER_ADVISORY_LOCK_KEY2, WebProviderCheckRecord, WebProviderSecretMutation,
     WebRuntimeDispatchPlan,
 };
+pub use voice::{VoiceRepo, decrypt_voice_secret, encrypt_voice_secret};

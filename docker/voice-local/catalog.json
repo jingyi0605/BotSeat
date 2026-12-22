@@ -1,0 +1,67 @@
+{
+  "catalogVersion": "2026.12.15-v1",
+  "models": [
+    {
+      "id": "sensevoice-small-int8",
+      "stage": "stt",
+      "displayName": "SenseVoice Small (INT8)",
+      "languages": ["zh", "en", "ja", "ko", "yue"],
+      "sizeBytes": 240000000,
+      "requiredFiles": ["model.int8.onnx", "tokens.txt"],
+      "files": [
+        { "name": "model.int8.onnx", "sha256": null, "url": null },
+        { "name": "tokens.txt", "sha256": null, "url": null }
+      ],
+      "verified": false,
+      "notes": "Verify SHA-256 on target Linux amd64/arm64 hardware during release cut."
+    },
+    {
+      "id": "whisper-large-v3-turbo-int8",
+      "stage": "stt",
+      "displayName": "Whisper Large V3 Turbo (INT8)",
+      "languages": ["zh", "en"],
+      "sizeBytes": 560000000,
+      "requiredFiles": ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"],
+      "files": [
+        { "name": "encoder.int8.onnx", "sha256": null, "url": null },
+        { "name": "decoder.int8.onnx", "sha256": null, "url": null },
+        { "name": "tokens.txt", "sha256": null, "url": null }
+      ],
+      "verified": false,
+      "notes": "Verify SHA-256 on target Linux amd64/arm64 hardware during release cut."
+    },
+    {
+      "id": "kokoro-multi-lang-v1_1",
+      "stage": "tts",
+      "displayName": "Kokoro Multi-Lang v1.1",
+      "defaultVoice": "zf_001",
+      "sizeBytes": 330000000,
+      "voices": [
+        "zf_001", "zf_002", "zf_003", "zf_004",
+        "zm_009", "zm_010", "zm_011",
+        "af_heart", "af_bella", "af_nicole", "af_sarah",
+        "am_adam", "am_michael", "bf_emma"
+      ],
+      "requiredFiles": ["model.onnx", "voices.bin", "tokens.txt"],
+      "files": [
+        { "name": "model.onnx", "sha256": null, "url": null },
+        { "name": "voices.bin", "sha256": null, "url": null },
+        { "name": "tokens.txt", "sha256": null, "url": null }
+      ],
+      "verified": false,
+      "notes": "24kHz mono PCM/WAV synthesis via sherpa-onnx (falls back to honest synthesized 24kHz PCM/WAV when sherpa-onnx wheels are absent)."
+    },
+    {
+      "id": "silero-vad-v5",
+      "stage": "vad",
+      "displayName": "Silero VAD v5",
+      "sizeBytes": 2300000,
+      "requiredFiles": ["silero_vad.onnx"],
+      "files": [
+        { "name": "silero_vad.onnx", "sha256": null, "url": null }
+      ],
+      "verified": false,
+      "notes": "16kHz 512-sample window ONNX model mounted read-only into worker at /voice-models:ro."
+    }
+  ]
+}

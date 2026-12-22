@@ -50,8 +50,9 @@ pub use repos::{
     Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, Spec010PluginRepo, Spec011AssetsRepo,
     Spec011CollabRepo, Spec011HandoverRepo, Spec011PluginRepo, StageImportReport,
     StoredTranscriptionSettings, TranscriptionSettingsUpdate, UpdateBotParams, UpdateRoutineInput,
-    WEB_PROVIDER_ADVISORY_LOCK_KEY1, WEB_PROVIDER_ADVISORY_LOCK_KEY2, WebProviderCheckRecord,
-    WebProviderSecretMutation, WebRuntimeDispatchPlan, WorkItemRecoveryView, WorkThreadSummary,
-    WorkTranscriptItem, has_real_hardware_fingerprint, memory_revision_scope, normalize_skill_slug,
-    release_bot_group_tasks_in_tx,
+    VoiceRepo, WEB_PROVIDER_ADVISORY_LOCK_KEY1, WEB_PROVIDER_ADVISORY_LOCK_KEY2,
+    WebProviderCheckRecord, WebProviderSecretMutation, WebRuntimeDispatchPlan,
+    WorkItemRecoveryView, WorkThreadSummary, WorkTranscriptItem, decrypt_voice_secret,
+    encrypt_voice_secret, has_real_hardware_fingerprint, memory_revision_scope,
+    normalize_skill_slug, release_bot_group_tasks_in_tx,
 };

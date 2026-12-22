@@ -10,7 +10,7 @@ use botseat_core::execution_env::{AcpEnterprisePolicy, RuntimeEngineKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerTurnRequest {
     pub run_id: String,
@@ -44,6 +44,24 @@ pub struct ComputerTurnRequest {
     pub time_zone: Option<String>,
     #[serde(default)]
     pub ownership_epoch: i32,
+    /// Optional voice-room streaming speech configuration (`FP-069`, `P0-5`).
+    #[serde(default)]
+    pub voice_speech: bool,
+    #[serde(default)]
+    pub voice_session_id: Option<String>,
+    #[serde(default)]
+    pub voice_turn_id: Option<String>,
+    #[serde(default)]
+    pub voice_channel_id: Option<String>,
+    #[serde(default)]
+    pub voice_callback_url: Option<String>,
+    #[serde(default)]
+    pub voice_callback_token: Option<String>,
+    /// Optional request source (e.g. `"voice-digest-silent"`, `P1-2`) and candidate tool whitelist.
+    #[serde(default)]
+    pub request_source: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

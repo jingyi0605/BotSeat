@@ -12,6 +12,7 @@ use botseat_core::event_topics;
 use botseat_core::group::BotLeaseScope;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{JobRecord, NewEvent};
+use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_db::{DbError, EventLogRepo, RuntimeRepo, Spec005BotRepo, Spec005GroupRepo};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -23,6 +24,10 @@ use crate::spec005::curation::run_curation_for_bot;
 use crate::spec005::executor::{
     BotRunExecutor, BotTurnRequest, SubagentTurnRequest, build_running_run, spawn_lease_heartbeat,
 };
+use crate::voice::{
+    GroupVoiceSettlementNotifier, VoiceReplyReadyNotifier, build_group_voice_prompt_hint,
+    resolve_group_voice_round_context, settle_group_voice_delivery,
+};
 
 const FOREGROUND_LEASE_SECS: i64 = 60;
 const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -31,6 +36,8 @@ pub struct BotWakeQueueHandler {
     pool: PgPool,
     worker_id: String,
     executor: Option<Arc<dyn BotRunExecutor>>,
+    voice_settlement: Option<Arc<dyn GroupVoiceSettlementNotifier>>,
+    voice_reply_notifier: Option<Arc<dyn VoiceReplyReadyNotifier>>,
 }
 
 impl BotWakeQueueHandler {
@@ -39,7 +46,22 @@ impl BotWakeQueueHandler {
             pool,
             worker_id,
             executor,
+            voice_settlement: None,
+            voice_reply_notifier: None,
         }
+    }
+
+    pub fn with_voice_settlement_notifier(
+        mut self,
+        notifier: Arc<dyn GroupVoiceSettlementNotifier>,
+    ) -> Self {
+        self.voice_settlement = Some(notifier);
+        self
+    }
+
+    pub fn with_voice_reply_notifier(mut self, notifier: Arc<dyn VoiceReplyReadyNotifier>) -> Self {
+        self.voice_reply_notifier = Some(notifier);
+        self
     }
 
     fn require_executor(&self) -> Result<&Arc<dyn BotRunExecutor>, DbError> {
@@ -88,6 +110,7 @@ impl BotWakeQueueHandler {
         let runtime_repo = RuntimeRepo::new(self.pool.clone());
         let bot_repo = Spec005BotRepo::new(self.pool.clone());
         let group_repo = Spec005GroupRepo::new(self.pool.clone());
+        let voice_ctx = resolve_group_voice_round_context(&self.pool, round_id).await?;
         let mut completed = 0usize;
 
         for row in deliveries {
@@ -154,6 +177,20 @@ impl BotWakeQueueHandler {
                 hb_stop.clone(),
             );
 
+            let mut turn_payload = json!({
+                "kind": "channel_round",
+                "roundId": round_id,
+                "deliveryId": delivery_id,
+            });
+            if let Some(ref vctx) = voice_ctx
+                && let Some(obj) = turn_payload.as_object_mut()
+                && let Some(hint_map) = build_group_voice_prompt_hint(vctx, bot_id).as_object()
+            {
+                for (k, v) in hint_map {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+
             let exec_res = executor
                 .execute_bot_turn(BotTurnRequest {
                     run_id,
@@ -162,11 +199,7 @@ impl BotWakeQueueHandler {
                     origin: "group".to_owned(),
                     delivery_id: Some(delivery_id),
                     user_message_id: None,
-                    payload: json!({
-                        "kind": "channel_round",
-                        "roundId": round_id,
-                        "deliveryId": delivery_id,
-                    }),
+                    payload: turn_payload,
                 })
                 .await;
 
@@ -175,6 +208,7 @@ impl BotWakeQueueHandler {
 
             match exec_res {
                 Ok(outcome) => {
+                    let result_summary = outcome.result_summary.clone();
                     let _ = runtime_repo
                         .update_run_status(run_id, "completed", outcome.result_summary, None)
                         .await?;
@@ -182,6 +216,39 @@ impl BotWakeQueueHandler {
                     let _ = group_repo
                         .complete_delivery(delivery_id, ChannelDeliveryStatus::Completed, None)
                         .await?;
+                    if let Some(ref vctx) = voice_ctx {
+                        // Look up any SendToUser message published by this run
+                        let pub_row = sqlx::query(
+                            "SELECT id, client_id, content FROM channel_messages WHERE source_run_id = $1 ORDER BY created_at DESC LIMIT 1",
+                        )
+                        .bind(run_id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                        let (send_called, published_msg) = match pub_row {
+                            Some(r) => {
+                                let mid: Uuid = r.try_get("id")?;
+                                let cid: String = r
+                                    .try_get::<Option<String>, _>("client_id")?
+                                    .unwrap_or_else(|| format!("msg:{mid}"));
+                                let content: String = r.try_get("content")?;
+                                (true, Some((mid, cid, content)))
+                            }
+                            None => (false, None),
+                        };
+                        let fallback_text = extract_agent_reply_text(result_summary.as_ref());
+                        let _ = settle_group_voice_delivery(
+                            &self.pool,
+                            vctx,
+                            bot_id,
+                            run_id,
+                            true,
+                            send_called,
+                            published_msg,
+                            fallback_text,
+                            self.voice_settlement.as_ref(),
+                        )
+                        .await?;
+                    }
                     let _ = runtime_repo
                         .release_bot_lease(bot_id, &scope, lease.lease_token)
                         .await?;
@@ -218,11 +285,33 @@ impl BotWakeQueueHandler {
         user_message_id: Option<Uuid>,
         payload: Value,
     ) -> Result<Uuid, DbError> {
+        self.process_scoped_bot_turn(
+            bot_id,
+            channel_id,
+            user_message_id,
+            BotLeaseScope::Foreground.as_scope_key(),
+            "user",
+            payload,
+        )
+        .await
+    }
+
+    /// Process a bot turn under an explicit lease scope (`foreground`, `voice-digest:<id>`,
+    /// `voice-bg:<id>`). For foreground `user_turn`s with `voiceSessionId`, notifies Server
+    /// `/api/internal/voice/reply-ready` so active voice calls speak the reply automatically (`P0-3`).
+    pub async fn process_scoped_bot_turn(
+        &self,
+        bot_id: Uuid,
+        channel_id: Uuid,
+        user_message_id: Option<Uuid>,
+        scope: String,
+        origin: &str,
+        payload: Value,
+    ) -> Result<Uuid, DbError> {
         let executor = self.require_executor()?;
         let runtime_repo = RuntimeRepo::new(self.pool.clone());
         let bot_repo = Spec005BotRepo::new(self.pool.clone());
         let run_id = new_uuid_v7();
-        let scope = BotLeaseScope::Foreground.as_scope_key();
 
         let Some(lease) = runtime_repo
             .acquire_bot_lease(
@@ -236,7 +325,7 @@ impl BotWakeQueueHandler {
         else {
             return Err(DbError::Core(CoreError::unavailable(
                 "bot_foreground_busy",
-                format!("Bot {bot_id} foreground lease is currently held"),
+                format!("Bot {bot_id} lease scope '{scope}' is currently held"),
             )));
         };
 
@@ -250,7 +339,7 @@ impl BotWakeQueueHandler {
             run_id,
             bot_id,
             ownership_epoch,
-            "user",
+            origin,
             Some(channel_id),
             None,
             user_message_id,
@@ -273,12 +362,25 @@ impl BotWakeQueueHandler {
             hb_stop.clone(),
         );
 
+        let voice_session_id = payload
+            .get("voiceSessionId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let voice_turn_id = payload
+            .get("voiceTurnId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let is_silent_digest = payload
+            .get("requestSource")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == VOICE_DIGEST_SILENT_SOURCE);
+
         let exec_res = executor
             .execute_bot_turn(BotTurnRequest {
                 run_id,
                 bot_id,
                 channel_id,
-                origin: "user".to_owned(),
+                origin: origin.to_owned(),
                 delivery_id: None,
                 user_message_id,
                 payload,
@@ -290,12 +392,49 @@ impl BotWakeQueueHandler {
 
         match exec_res {
             Ok(outcome) => {
+                let result_summary = outcome.result_summary.clone();
                 let _ = runtime_repo
                     .update_run_status(run_id, "completed", outcome.result_summary, None)
                     .await?;
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await?;
+
+                // Single-chat voice auto-TTS callback (`P0-3`): NEVER fires for silent digest!
+                if !is_silent_digest
+                    && origin == "user"
+                    && let Some(notifier) = &self.voice_reply_notifier
+                {
+                    let pub_row = sqlx::query(
+                        "SELECT id, content FROM channel_messages WHERE source_run_id = $1 AND sender_kind = 'agent' ORDER BY created_at DESC LIMIT 1",
+                    )
+                    .bind(run_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    let (msg_id_opt, text_opt) = match pub_row {
+                        Some(r) => (
+                            Some(r.try_get::<Uuid, _>("id")?.to_string()),
+                            Some(r.try_get::<String, _>("content")?),
+                        ),
+                        None => (
+                            None,
+                            extract_agent_reply_text(result_summary.as_ref()).map(str::to_owned),
+                        ),
+                    };
+                    if let Some(reply_text) = text_opt.filter(|t| !t.trim().is_empty()) {
+                        let msg_id = msg_id_opt.unwrap_or_else(|| new_uuid_v7().to_string());
+                        notifier
+                            .on_reply_ready(
+                                voice_session_id,
+                                channel_id,
+                                bot_id,
+                                voice_turn_id.as_deref(),
+                                &msg_id,
+                                &reply_text,
+                            )
+                            .await;
+                    }
+                }
                 Ok(run_id)
             }
             Err(err) => {
@@ -482,6 +621,101 @@ impl JobHandler for BotWakeQueueHandler {
                         .await?;
                 }
             }
+            "voice_digest_silent" => {
+                // Silent voice memory digest (`P1-2`): enforce `apply_voice_digest_isolation`,
+                // strip `SendToUser` & host screen tools, and run under a dedicated background
+                // lease scope so it never blocks foreground conversation.
+                if let (Some(bid), Some(cid)) = (
+                    job.payload
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok()),
+                    job.payload
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok()),
+                ) {
+                    let candidate_tools: Vec<String> = job
+                        .payload
+                        .get("candidateTools")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            vec![
+                                "SendToUser".to_owned(),
+                                "host_screen".to_owned(),
+                                "enable_screen_control".to_owned(),
+                                "memory_write".to_owned(),
+                                "memory_search".to_owned(),
+                            ]
+                        });
+                    let policy = apply_voice_digest_isolation(
+                        Some(VOICE_DIGEST_SILENT_SOURCE),
+                        &candidate_tools,
+                    );
+                    let mut digest_payload = job.payload.clone();
+                    if let Some(obj) = digest_payload.as_object_mut() {
+                        obj.insert(
+                            "requestSource".to_owned(),
+                            json!(VOICE_DIGEST_SILENT_SOURCE),
+                        );
+                        obj.insert("isDeliveryOwed".to_owned(), json!(policy.is_delivery_owed));
+                        obj.insert("disableHostScreen".to_owned(), json!(true));
+                        obj.insert("allowedTools".to_owned(), json!(policy.allowed_tools));
+                    }
+                    let digest_scope = format!("voice-digest:{}", job.id);
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            None,
+                            digest_scope,
+                            "voice_digest_silent",
+                            digest_payload,
+                        )
+                        .await?;
+                }
+            }
+            "voice_background_task" => {
+                // Non-blocking background task delegated during live voice (`P1-2`):
+                // isolated lease scope + `disableHostScreen = true`.
+                if let (Some(bid), Some(cid)) = (
+                    job.payload
+                        .get("botId")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok()),
+                    job.payload
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok()),
+                ) {
+                    let mut bg_payload = job.payload.clone();
+                    if let Some(obj) = bg_payload.as_object_mut() {
+                        obj.insert("disableHostScreen".to_owned(), json!(true));
+                    }
+                    let task_id = job
+                        .payload
+                        .get("taskId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bg");
+                    let bg_scope = format!("voice-bg:{task_id}");
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            None,
+                            bg_scope,
+                            "voice_background",
+                            bg_payload,
+                        )
+                        .await?;
+                }
+            }
             "memory_curation" => {
                 if let Some(bid) = job
                     .payload
@@ -545,4 +779,20 @@ impl JobHandler for BotProvisionQueueHandler {
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// Extract assistant reply text from a `BotTurnOutcome.result_summary` JSON value (`P2`).
+fn extract_agent_reply_text(summary: Option<&Value>) -> Option<&str> {
+    let val = summary?;
+    if let Some(s) = val.as_str() {
+        return Some(s);
+    }
+    for key in ["lastAgentMessage", "text", "summary", "content", "message"] {
+        if let Some(s) = val.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            return Some(s);
+        }
+    }
+    None
 }

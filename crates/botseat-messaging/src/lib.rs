@@ -11,6 +11,7 @@ pub mod oauth_dpop;
 pub mod pi_bridge_client;
 pub mod pure_rust_gateway;
 pub mod stream;
+pub mod voice;
 pub mod web_tools;
 
 pub use account_pool::{

@@ -767,6 +767,7 @@ exit 1
         cwd: None,
         time_zone: None,
         ownership_epoch: 1,
+        ..Default::default()
     };
     assert_eq!(
         adapter.execute_turn(&bad_req).await.unwrap_err().code(),
@@ -791,6 +792,7 @@ exit 1
         cwd: None,
         time_zone: None,
         ownership_epoch: 2,
+        ..Default::default()
     };
     let events = adapter.execute_turn(&ok_req).await.unwrap();
     let msg_ev = events

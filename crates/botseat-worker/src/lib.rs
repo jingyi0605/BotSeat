@@ -14,6 +14,7 @@ pub mod sandbox;
 pub mod spec005;
 pub mod turn_worker;
 pub mod usage_projection;
+pub mod voice;
 
 pub use acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
 pub use agent_loop::{

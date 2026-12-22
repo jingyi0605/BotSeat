@@ -398,11 +398,30 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 hooks.bot_run_executor.clone(),
             );
             // Multiplex `JobQueueName::BotWake` across Spec 005 & Spec 007 without mutual overwrite
-            let spec005_wake = Arc::new(botseat_worker::spec005::relay::BotWakeQueueHandler::new(
-                pool.clone(),
-                worker_id.clone(),
-                hooks.bot_run_executor.clone(),
-            ));
+            let internal_server_url = std::env::var("BOTSEAT_INTERNAL_SERVER_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.port));
+            let group_voice_notifier = Arc::new(
+                botseat_worker::voice::HttpGroupVoiceSettlementNotifier::new(
+                    internal_server_url.clone(),
+                    config.control_token.clone(),
+                ),
+            );
+            let single_voice_notifier =
+                Arc::new(botseat_worker::voice::HttpVoiceReplyReadyNotifier::new(
+                    internal_server_url,
+                    config.control_token.clone(),
+                ));
+            let spec005_wake = Arc::new(
+                botseat_worker::spec005::relay::BotWakeQueueHandler::new(
+                    pool.clone(),
+                    worker_id.clone(),
+                    hooks.bot_run_executor.clone(),
+                )
+                .with_voice_settlement_notifier(group_voice_notifier)
+                .with_voice_reply_notifier(single_voice_notifier),
+            );
             let spec007_turn = Arc::new(AgentTurnJobHandler::new(
                 pool.clone(),
                 config.auth_secret.clone(),
