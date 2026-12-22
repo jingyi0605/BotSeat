@@ -418,6 +418,7 @@ dependencies = [
  "botseat-core",
  "botseat-db",
  "botseat-messaging",
+ "botseat-plugins",
  "botseat-server",
  "botseat-worker",
  "chrono",
@@ -499,7 +500,18 @@ dependencies = [
 name = "botseat-plugins"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "botseat-core",
+ "flate2",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -513,6 +525,7 @@ dependencies = [
  "botseat-core",
  "botseat-db",
  "botseat-messaging",
+ "botseat-plugins",
  "bytes",
  "chrono",
  "futures-util",
@@ -553,6 +566,7 @@ dependencies = [
  "botseat-core",
  "botseat-db",
  "botseat-messaging",
+ "botseat-plugins",
  "chrono",
  "flate2",
  "hex",

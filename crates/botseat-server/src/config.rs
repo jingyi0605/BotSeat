@@ -2,10 +2,15 @@
 
 use std::path::PathBuf;
 
+use botseat_core::enterprise::{
+    EXECUTION_ENVIRONMENT_CAPABILITIES, MANDATORY_ENTERPRISE_COLLAB_CAPABILITIES,
+    MANDATORY_ENTERPRISE_INSTANCE_CAPABILITIES, clamp_plugin_policy_ttl_ms,
+};
 use botseat_core::{
     AuthMode, CoreError, DbMode, ResolvedSpaceEnv, SandboxProviderKind, ServerKind,
     SpaceEnvResolver, SpacePolicyState, SpaceType,
 };
+use botseat_plugins::EnterprisePluginHubConfig;
 
 pub const DEFAULT_PI_BRIDGE_SOCKET: &str = "/run/botseat/pi-bridge.sock";
 pub const DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -37,6 +42,11 @@ pub struct ServerConfig {
     pub auth_secret: Vec<u8>,
     pub control_token: Option<String>,
     pub hub_public_key_pem: Option<String>,
+    pub instance_id: Option<String>,
+    pub enterprise_owner_user_id: Option<String>,
+    pub public_url: Option<String>,
+    pub enterprise_plugin_policy_ttl_ms: u64,
+    pub enterprise_sensitive_terms: Vec<String>,
     pub access_mode: AccessMode,
     pub trusted_origins: Vec<String>,
     pub computer_base_url: Option<String>,
@@ -83,7 +93,24 @@ impl ServerConfig {
         };
 
         let control_token = env_non_empty("BOTSEAT_CONTROL_TOKEN");
-        let hub_public_key_pem = env_non_empty("BOTSEAT_HUB_PUBLIC_KEY_PEM");
+        let hub_public_key_pem =
+            env_non_empty("BOTSEAT_HUB_PUBLIC_KEY_PEM").map(|s| s.replace("\\n", "\n"));
+        let instance_id = env_non_empty("BOTSEAT_INSTANCE_ID");
+        let enterprise_owner_user_id = env_non_empty("BOTSEAT_ENTERPRISE_OWNER_USER_ID");
+        let public_url = env_non_empty("BOTSEAT_PUBLIC_URL");
+        let enterprise_plugin_policy_ttl_ms = clamp_plugin_policy_ttl_ms(
+            env_non_empty("BOTSEAT_ENTERPRISE_PLUGIN_POLICY_TTL_MS")
+                .and_then(|s| s.trim().parse::<u64>().ok()),
+        );
+        let enterprise_sensitive_terms = env_non_empty("BOTSEAT_ENTERPRISE_SENSITIVE_TERMS")
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|t| t.chars().count() >= 2)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let access_mode = AccessMode::parse(env_non_empty("BOTSEAT_ACCESS_MODE").as_deref());
 
         let trusted_origins = env_non_empty("BOTSEAT_TRUSTED_ORIGINS")
@@ -128,6 +155,14 @@ impl ServerConfig {
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
             .unwrap_or(false);
 
+        let enterprise_policy_state = if space_env.space_type == SpaceType::Enterprise
+            && (space_env.hub_url.is_none() || space_env.enterprise_id.is_none())
+        {
+            SpacePolicyState::PausedUnverified
+        } else {
+            SpacePolicyState::Active
+        };
+
         Ok(Self {
             host,
             port,
@@ -135,6 +170,11 @@ impl ServerConfig {
             auth_secret,
             control_token,
             hub_public_key_pem,
+            instance_id,
+            enterprise_owner_user_id,
+            public_url,
+            enterprise_plugin_policy_ttl_ms,
+            enterprise_sensitive_terms,
             access_mode,
             trusted_origins,
             computer_base_url,
@@ -151,7 +191,7 @@ impl ServerConfig {
             maximum_client_version_exclusive: "2.0.0".to_owned(),
             recommended_client_version: env!("CARGO_PKG_VERSION").to_owned(),
             default_update_channel,
-            enterprise_policy_state: SpacePolicyState::Active,
+            enterprise_policy_state,
             extra_mandatory_client_capabilities: Vec::new(),
             cookie_secure,
         })
@@ -178,6 +218,11 @@ impl ServerConfig {
             auth_secret: b"test-auth-secret-32-bytes-minimum!!".to_vec(),
             control_token: Some("test-control-token-secret".to_owned()),
             hub_public_key_pem: None,
+            instance_id: None,
+            enterprise_owner_user_id: None,
+            public_url: None,
+            enterprise_plugin_policy_ttl_ms: clamp_plugin_policy_ttl_ms(None),
+            enterprise_sensitive_terms: Vec::new(),
             access_mode: AccessMode::Direct,
             trusted_origins: Vec::new(),
             computer_base_url: None,
@@ -229,13 +274,37 @@ impl ServerConfig {
 
     pub fn instance_capabilities(&self) -> Vec<String> {
         if self.is_enterprise() {
-            vec![
-                "enterprise_bot_handover_v1".to_owned(),
-                "multi_computer_routing_v1".to_owned(),
-                "enterprise_model_governance_v1".to_owned(),
-            ]
+            let mut caps: Vec<String> = MANDATORY_ENTERPRISE_INSTANCE_CAPABILITIES
+                .iter()
+                .chain(MANDATORY_ENTERPRISE_COLLAB_CAPABILITIES.iter())
+                .chain(EXECUTION_ENVIRONMENT_CAPABILITIES.iter())
+                .map(|s| (*s).to_owned())
+                .collect();
+            caps.sort();
+            caps.dedup();
+            caps
         } else {
             Vec::new()
+        }
+    }
+
+    pub fn effective_policy_state(&self) -> SpacePolicyState {
+        if self.is_enterprise()
+            && (self.space_env.hub_url.is_none() || self.space_env.enterprise_id.is_none())
+        {
+            SpacePolicyState::PausedUnverified
+        } else {
+            self.enterprise_policy_state
+        }
+    }
+
+    pub fn plugin_hub_config(&self) -> EnterprisePluginHubConfig {
+        EnterprisePluginHubConfig {
+            is_enterprise: self.is_enterprise(),
+            hub_url: self.space_env.hub_url.clone(),
+            enterprise_id: self.space_env.enterprise_id.clone(),
+            hub_instance_token: self.space_env.hub_instance_token.clone(),
+            policy_ttl_ms: self.enterprise_plugin_policy_ttl_ms,
         }
     }
 }

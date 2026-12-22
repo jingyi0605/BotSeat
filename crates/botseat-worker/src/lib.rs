@@ -5,6 +5,7 @@
 pub mod acp_projection;
 pub mod agent_loop;
 pub mod dispatch_router;
+pub mod enterprise;
 pub mod outcome;
 pub mod push;
 pub mod runtime;
@@ -22,6 +23,13 @@ pub use agent_loop::{
 pub use botseat_core;
 pub use botseat_db;
 pub use dispatch_router::DispatchRouter;
+pub use enterprise::{
+    DIRECTIVE_POLL_DEGRADE_THRESHOLD, EnterpriseSyncConfig,
+    apply_runtime_policy_updates_from_value, enforce_startup_ownership_reconciliation_fail_closed,
+    flush_enterprise_collab_outbox, poll_enterprise_policy_directives,
+    reconcile_enterprise_ownership_on_startup, retry_retired_agent_cleanups,
+    sync_builtin_plugin_catalog_best_effort,
+};
 pub use outcome::{
     DispatchPassReport, MAX_CONCURRENT_WORK_ITEMS_PER_BOT, OutcomePeriodicReport,
     OutcomeQueueHandler, OutcomeTurnContext, OutcomeTurnExecutor, TurnExecutionOutcome,

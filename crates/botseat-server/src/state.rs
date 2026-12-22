@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_messaging::PiBridgeLeaseProvider;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -14,6 +15,7 @@ use crate::auth::session::LiveSessionRegistry;
 use crate::bootstrap::BootstrapSingleFlight;
 use crate::computer_client::{ComputerClient, HttpComputerClient};
 use crate::config::ServerConfig;
+use crate::enterprise::EnterpriseState;
 use crate::events::EventWakeupHub;
 use crate::health::HealthProbeService;
 use crate::model_gateway::{ModelGatewayState, WorkerLlmGateway};
@@ -40,6 +42,8 @@ pub struct AppState {
     pub computer: Arc<dyn ComputerClient>,
     pub approval_ports: Arc<dyn PanelApprovalPorts>,
     pub model_gateway: ModelGatewayState,
+    pub enterprise: EnterpriseState,
+    pub enterprise_policy: Arc<EnterpriseRuntimePolicy>,
     pub llm_gateway: Option<Arc<dyn LlmGateway>>,
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     pub spec005: Arc<Spec005State>,
@@ -64,6 +68,11 @@ impl AppState {
         ));
         let assets = Arc::new(AssetStore::new(config.asset_root.clone()));
         let config = Arc::new(config);
+        let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
+            config.effective_policy_state(),
+            config.extra_mandatory_client_capabilities.clone(),
+            !config.is_enterprise(),
+        ));
         let model_gateway = ModelGatewayState::for_space(config.is_enterprise(), None);
         let default_llm_gateway: Arc<dyn LlmGateway> = Arc::new(WorkerLlmGateway::new(
             pool.clone(),
@@ -85,6 +94,8 @@ impl AppState {
             computer,
             approval_ports: Arc::new(DefaultPanelApprovalPorts),
             model_gateway,
+            enterprise: EnterpriseState::new(),
+            enterprise_policy,
             llm_gateway: Some(default_llm_gateway),
             sandbox_driver: None,
             spec005: Arc::new(Spec005State::new()),
@@ -130,6 +141,11 @@ impl AppState {
 
     pub fn with_sandbox_driver(mut self, driver: Arc<dyn SandboxDriver>) -> Self {
         self.sandbox_driver = Some(driver);
+        self
+    }
+
+    pub fn with_enterprise_policy(mut self, policy: Arc<EnterpriseRuntimePolicy>) -> Self {
+        self.enterprise_policy = policy;
         self
     }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_core::enums::JobQueueName;
 use botseat_core::event_topics;
 use botseat_core::models::{JobRecord, NewEvent};
@@ -99,6 +100,12 @@ pub struct WorkerConfig {
     pub hub_url: Option<String>,
     /// Enterprise Hub instance bearer token for `POST /api/v1/models/usage-reports`.
     pub hub_instance_token: Option<String>,
+    /// Enterprise ID for periodic collab outbox flush & directive polling (`None` in personal space).
+    pub enterprise_id: Option<String>,
+    /// Enterprise instance ID.
+    pub instance_id: Option<String>,
+    /// Bound enterprise owner user ID.
+    pub enterprise_owner_user_id: Option<String>,
     /// Interval for flushing unreported enterprise usage records to Hub.
     pub enterprise_usage_flush_interval: Duration,
 }
@@ -116,6 +123,15 @@ impl Default for WorkerConfig {
         let hub_instance_token = std::env::var("BOTSEAT_HUB_INSTANCE_TOKEN")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let enterprise_id = std::env::var("BOTSEAT_ENTERPRISE_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let instance_id = std::env::var("BOTSEAT_INSTANCE_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let enterprise_owner_user_id = std::env::var("BOTSEAT_ENTERPRISE_OWNER_USER_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         Self {
             worker_id: format!("worker-{}", botseat_core::new_uuid_v7()),
             bot_wake_concurrency: concurrency,
@@ -124,6 +140,9 @@ impl Default for WorkerConfig {
             event_retention_keep_latest: 100_000,
             hub_url,
             hub_instance_token,
+            enterprise_id,
+            instance_id,
+            enterprise_owner_user_id,
             enterprise_usage_flush_interval: Duration::from_secs(5),
         }
     }
@@ -182,6 +201,7 @@ pub struct WorkerRuntime {
     usage_projection: UsageProjectionService,
     handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)>,
     bot_run_executor: Option<Arc<dyn crate::spec005::BotRunExecutor>>,
+    enterprise_policy: Option<Arc<EnterpriseRuntimePolicy>>,
     on_event_committed: Option<WakeupCallback>,
 }
 
@@ -241,7 +261,22 @@ impl WorkerRuntime {
             usage_projection,
             handlers,
             bot_run_executor: None,
+            enterprise_policy: None,
             on_event_committed,
+        }
+    }
+
+    /// Attach shared `EnterpriseRuntimePolicy` so Fail-Closed startup reconciliation or
+    /// Hub disconnect (`paused_unverified`) blocks background job & routine execution (`P1-1`, `P1-6`).
+    pub fn set_enterprise_policy(&mut self, policy: Arc<EnterpriseRuntimePolicy>) {
+        self.enterprise_policy = Some(policy);
+    }
+
+    fn is_background_consumption_allowed(&self) -> bool {
+        let is_enterprise = self.config.hub_url.is_some() || self.config.enterprise_id.is_some();
+        match &self.enterprise_policy {
+            Some(policy) => policy.is_background_consumption_allowed(is_enterprise),
+            None => true,
         }
     }
 
@@ -536,7 +571,8 @@ impl WorkerRuntime {
             });
         }
 
-        // 6. Enterprise Hub usage report batch flush (active only when `hub_url` is configured)
+        // 6. Enterprise Hub usage report batch flush + collab outbox / retired cleanup / directives sync
+        // (active ONLY when `hub_url` is configured — strictly zero calls in personal space)
         if self.config.hub_url.is_some() {
             let runtime = Arc::clone(&self);
             let token = cancel.clone();
@@ -546,6 +582,19 @@ impl WorkerRuntime {
                     .run_periodic("enterprise-usage-flush", interval, token, |rt| async move {
                         rt.periodic_enterprise_usage_flush().await
                     })
+                    .await;
+            });
+
+            let runtime2 = Arc::clone(&self);
+            let token2 = cancel.clone();
+            tasks.spawn(async move {
+                runtime2
+                    .run_periodic(
+                        "enterprise-collab-and-retired-sync",
+                        Duration::from_secs(10),
+                        token2,
+                        |rt| async move { rt.periodic_enterprise_sync().await },
+                    )
                     .await;
             });
         }
@@ -568,6 +617,14 @@ impl WorkerRuntime {
         loop {
             if cancel.is_cancelled() {
                 break;
+            }
+
+            if !self.is_background_consumption_allowed() {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+                continue;
             }
 
             match self
@@ -641,6 +698,9 @@ impl WorkerRuntime {
     }
 
     async fn periodic_routine_pass(&self) -> Result<(), DbError> {
+        if !self.is_background_consumption_allowed() {
+            return Ok(());
+        }
         let _ = crate::spec005::routines::dispatch_due_routines(&self.pool).await?;
         Ok(())
     }
@@ -654,6 +714,9 @@ impl WorkerRuntime {
     }
 
     async fn periodic_memory_review(&self) -> Result<(), DbError> {
+        if !self.is_background_consumption_allowed() {
+            return Ok(());
+        }
         let _ = sqlx::query(
             "UPDATE memory_curations SET lease_owner_id = NULL, lease_expires_at = NULL WHERE lease_expires_at < now()",
         )
@@ -687,6 +750,76 @@ impl WorkerRuntime {
         )
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn periodic_enterprise_sync(&self) -> Result<(), DbError> {
+        let Some(hub_url) = self.config.hub_url.as_deref() else {
+            return Ok(());
+        };
+        if let Err(err) = crate::enterprise::retry_retired_agent_cleanups(&self.pool).await {
+            warn!(error = %err, "Failed retrying retired_agents cleanups");
+        }
+        let Some(enterprise_id) = self.config.enterprise_id.as_deref() else {
+            return Ok(());
+        };
+        let sync_cfg = crate::enterprise::EnterpriseSyncConfig {
+            enterprise_id: enterprise_id.to_owned(),
+            hub_url: hub_url.to_owned(),
+            hub_instance_token: self.config.hub_instance_token.clone(),
+            instance_id: self.config.instance_id.clone(),
+            owner_user_id: self.config.enterprise_owner_user_id.clone(),
+        };
+
+        // Self-heal startup ownership reconciliation if previously blocked Fail-Closed
+        if let Some(ref policy) = self.enterprise_policy
+            && !policy.is_ownership_reconciled()
+        {
+            match crate::enterprise::reconcile_enterprise_ownership_on_startup(
+                &self.pool, &sync_cfg,
+            )
+            .await
+            {
+                Ok(_) => {
+                    policy.mark_ownership_reconciled();
+                    info!(
+                        enterprise_id,
+                        "Enterprise ownership reconciliation recovered; resuming background consumption"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        enterprise_id,
+                        error = %err,
+                        "Enterprise ownership authority still unverified; keeping background consumption blocked"
+                    );
+                }
+            }
+        }
+
+        if let Err(err) =
+            crate::enterprise::flush_enterprise_collab_outbox(&self.pool, &sync_cfg, 50).await
+        {
+            warn!(
+                enterprise_id,
+                error = %err,
+                "Periodic enterprise collab outbox flush failed; will retry on next tick"
+            );
+        }
+
+        if let Err(err) = crate::enterprise::poll_enterprise_policy_directives(
+            &self.pool,
+            &sync_cfg,
+            self.enterprise_policy.as_deref(),
+        )
+        .await
+        {
+            warn!(
+                enterprise_id,
+                error = %err,
+                "Periodic enterprise policy directive poll failed"
+            );
+        }
         Ok(())
     }
 

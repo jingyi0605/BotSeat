@@ -103,7 +103,8 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/internal/execution-environments/host-machine-policy",
-            patch(execution_environment::internal_patch_host_machine_policy),
+            patch(execution_environment::internal_patch_host_machine_policy)
+                .post(execution_environment::internal_patch_host_machine_policy),
         )
         .route(
             "/api/internal/execution-environments/{id}/health-probe",

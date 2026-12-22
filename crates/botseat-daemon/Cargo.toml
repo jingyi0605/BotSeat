@@ -37,6 +37,10 @@ path = "../../tests/blackbox/spec008_enterprise_governance.rs"
 name = "outcome_and_library"
 path = "../../tests/blackbox/outcome_and_library.rs"
 
+[[test]]
+name = "spec011_enterprise_e2e"
+path = "../../tests/blackbox/spec011_enterprise_e2e.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -44,6 +48,7 @@ base64 = { workspace = true }
 botseat-core = { workspace = true }
 botseat-db = { workspace = true }
 botseat-messaging = { workspace = true }
+botseat-plugins = { workspace = true }
 botseat-server = { workspace = true }
 botseat-worker = { workspace = true }
 clap = { workspace = true }

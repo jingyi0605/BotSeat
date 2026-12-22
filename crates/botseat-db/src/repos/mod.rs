@@ -20,6 +20,10 @@ pub mod spec005_groups;
 pub mod spec005_memory;
 pub mod spec005_routines;
 pub mod spec005_skills;
+pub mod spec011_assets;
+pub mod spec011_collab;
+pub mod spec011_handover;
+pub mod spec011_plugins;
 pub mod system_settings_models;
 
 pub use automation::AutomationRepo;
@@ -51,6 +55,13 @@ pub use spec005_groups::{DelegationBatchResult, ReportWorkOutcome, Spec005GroupR
 pub use spec005_memory::{AddMemoryInput, Spec005MemoryRepo, memory_revision_scope};
 pub use spec005_routines::{CreateRoutineInput, Spec005RoutineRepo, UpdateRoutineInput};
 pub use spec005_skills::{Spec005SkillRepo, normalize_skill_slug};
+pub use spec011_assets::Spec011AssetsRepo;
+pub use spec011_collab::Spec011CollabRepo;
+pub use spec011_handover::{
+    FinalizeSourceCleanupReport, FreezeBotReport, HubAuthoritativeBotRecord,
+    OwnershipReconcileReport, RetiredAgentRecord, Spec011HandoverRepo, StageImportReport,
+};
+pub use spec011_plugins::Spec011PluginRepo;
 pub use system_settings_models::{
     InferenceSelectionSettings, ModelSettingsRepo, PublicTranscriptionSettings,
     PublicWebProviderState, PublicWebProvidersView, ResolvedWebRuntimeProvider,

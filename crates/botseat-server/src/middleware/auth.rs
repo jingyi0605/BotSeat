@@ -140,39 +140,69 @@ async fn authenticate_business_request(
 ) -> ApiResult<AuthContext> {
     let cfg = &state.config;
 
-    // Step A: Extract canonical `x-botseat-hub-*` Hub proxy headers
-    let hub_headers = extract_hub_proxy_headers(headers)?;
+    // Step A: Extract canonical `x-botseat-hub-*` Hub proxy headers (strictly ignored in personal mode)
+    let hub_headers = if cfg.is_enterprise() {
+        extract_hub_proxy_headers(headers)?
+    } else {
+        None
+    };
 
     // Step B: Enterprise mandatory client capabilities gate (`426 enterprise_capability_missing`)
+    let policy_snap = state.enterprise_policy.snapshot();
+    let effective_policy_state = policy_snap.policy_state;
     if cfg.is_enterprise() {
         let declared = extract_client_capabilities(headers);
         let space_ctx = SpaceContext::enterprise(
             cfg.space_env.enterprise_id.clone().unwrap_or_default(),
             "pending",
-            cfg.enterprise_policy_state,
+            effective_policy_state,
         );
         SpacePolicyGuard::check_enterprise_client_capabilities(
             &space_ctx,
             &declared,
-            &cfg.extra_mandatory_client_capabilities,
+            &policy_snap.extra_mandatory_client_capabilities,
         )?;
     }
 
-    // Step C: Hub proxy Ed25519 verification + Shadow Session when in enterprise mode
+    // Step C: Hub proxy Ed25519 verification + auxiliary header consistency + Shadow Session
     if let Some(h) = hub_headers {
-        if !cfg.is_enterprise() {
-            return Err(ApiError::unauthorized(
-                "unauthorized",
-                "Hub proxy authentication is only valid in enterprise mode",
-            ));
-        }
-        let pub_key = state.hub_key_cache.get_raw_ed25519_key(cfg).await?;
+        let pub_key = state
+            .hub_key_cache
+            .get_raw_ed25519_key(cfg, h.key_id.as_deref())
+            .await?;
         let hub_ctx = verify_hub_proxy_signature(
             &h,
             &pub_key,
             cfg.space_env.enterprise_id.as_deref(),
             Utc::now(),
         )?;
+
+        // Enforce consistency with optional canonical auxiliary identity headers
+        if let Some(aux_ent) = headers
+            .get("x-botseat-enterprise-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && aux_ent != hub_ctx.enterprise_id
+        {
+            return Err(ApiError::bad_request(
+                "hub_enterprise_header_mismatch",
+                "x-botseat-enterprise-id conflicts with signed Hub proxy context",
+            ));
+        }
+        if let Some(aux_member) = headers
+            .get("x-botseat-member-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && aux_member != hub_ctx.member_id
+        {
+            return Err(ApiError::bad_request(
+                "hub_member_header_mismatch",
+                "x-botseat-member-id conflicts with signed Hub proxy context",
+            ));
+        }
+
         state
             .shadow_sessions
             .ensure_hub_proxy_shadow_session(&state.pool, &hub_ctx)
@@ -192,7 +222,7 @@ async fn authenticate_business_request(
             explicit_bearer: false,
             enterprise_id: Some(hub_ctx.enterprise_id),
             space_type: SpaceType::Enterprise,
-            policy_state: cfg.enterprise_policy_state,
+            policy_state: effective_policy_state,
             actor_ownership_epoch: actor_epoch,
         });
     }
@@ -217,7 +247,7 @@ async fn authenticate_business_request(
                 explicit_bearer: tok.explicit_bearer,
                 enterprise_id: cfg.space_env.enterprise_id.clone(),
                 space_type: cfg.space_env.space_type,
-                policy_state: cfg.enterprise_policy_state,
+                policy_state: effective_policy_state,
                 actor_ownership_epoch: actor_epoch,
             });
         }
@@ -251,7 +281,7 @@ async fn authenticate_business_request(
             explicit_bearer,
             enterprise_id: None,
             space_type: SpaceType::Personal,
-            policy_state: cfg.enterprise_policy_state,
+            policy_state: effective_policy_state,
             actor_ownership_epoch: actor_epoch,
         });
     }

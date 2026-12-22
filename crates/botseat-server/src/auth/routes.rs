@@ -7,9 +7,6 @@ use axum::Json;
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use botseat_core::{
-    ENTERPRISE_EXIT_NOTICE_CAPABILITY, MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES, SpacePolicyState,
-};
 use botseat_db::IdentityRepo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,26 +55,18 @@ pub async fn auth_config(State(state): State<AppState>) -> Json<Value> {
     });
 
     if cfg.is_enterprise() {
-        let mut mandatory: Vec<String> = MANDATORY_ENTERPRISE_CLIENT_CAPABILITIES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        if matches!(
-            cfg.enterprise_policy_state,
-            SpacePolicyState::RestrictedExpired | SpacePolicyState::Exiting
-        ) {
-            mandatory.push(ENTERPRISE_EXIT_NOTICE_CAPABILITY.to_owned());
-        }
-        for cap in &cfg.extra_mandatory_client_capabilities {
-            if !mandatory.contains(cap) {
-                mandatory.push(cap.clone());
-            }
-        }
+        let snap = state.enterprise_policy.snapshot();
+        let mandatory = botseat_core::enterprise::compute_effective_mandatory_client_capabilities(
+            snap.policy_state,
+            &snap.extra_mandatory_client_capabilities,
+        );
         body["compatibility"] = json!({
             "mandatoryClientCapabilities": mandatory,
             "mandatoryInstanceCapabilities": cfg.instance_capabilities(),
-            "policyState": cfg.enterprise_policy_state.as_str(),
+            "policyState": snap.policy_state.as_str(),
         });
+        body["space"]["policyState"] = json!(snap.policy_state.as_str());
+        body["space"]["instanceId"] = json!(cfg.instance_id);
     }
 
     Json(body)

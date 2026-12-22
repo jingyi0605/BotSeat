@@ -23,6 +23,7 @@ botseat-core = { version = "0.1.0", path = "crates/botseat-core" }
 botseat-db = { version = "0.1.0", path = "crates/botseat-db" }
 botseat-computer = { version = "0.1.0", path = "crates/botseat-computer" }
 botseat-messaging = { version = "0.1.0", path = "crates/botseat-messaging" }
+botseat-plugins = { version = "0.1.0", path = "crates/botseat-plugins" }
 botseat-server = { version = "0.1.0", path = "crates/botseat-server" }
 botseat-worker = { version = "0.1.0", path = "crates/botseat-worker" }
 

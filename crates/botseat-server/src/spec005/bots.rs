@@ -6,6 +6,7 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
     IdentityWriteDecision, IdentityWriteInput, evaluate_identity_write, parse_and_validate_recipe,
     sanitize_recipe_for_enterprise,
@@ -16,7 +17,6 @@ use botseat_core::enums::{
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{Bot, EnqueueJob};
-use botseat_core::{OwnershipGuard, SpacePolicyGuard};
 use botseat_db::{
     AddMemoryInput, BotRepo, JobQueueRepo, Spec005BotRepo, Spec005ChatRepo, Spec005MemoryRepo,
     Spec005SkillRepo, UpdateBotParams,
@@ -30,21 +30,16 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
-/// Enforce single-owner exclusivity, ownership epoch, and active enterprise lifecycle.
+/// Enforce single-owner exclusivity, ownership epoch, and active enterprise lifecycle
+/// with sanitized `bot.ownership.denied` security audit logging.
 pub async fn load_owned_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> ApiResult<Bot> {
     let repo = Spec005BotRepo::new(state.pool.clone());
     let bot = repo
         .get_bot(bot_id)
         .await?
         .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
-    let actor_epoch = auth.actor_ownership_epoch.unwrap_or(bot.ownership_epoch);
-    OwnershipGuard::check_bot_owner(
-        &auth.user_id,
-        &bot.owner_user_id,
-        actor_epoch,
-        bot.ownership_epoch,
-        bot.enterprise_lifecycle,
-    )?;
+    crate::enterprise::enforce_bot_ownership_with_audit(&state.pool, auth, &bot, "bot_access")
+        .await?;
     Ok(bot)
 }
 
@@ -138,15 +133,23 @@ pub async fn create_bot(
         archived_at: None,
     };
 
-    let repo = Spec005BotRepo::new(state.pool.clone());
-    let (created, dm_channel_id) = repo.create_bot_with_dm(&bot).await?;
+    let (created, dm_channel_id, hub_registered) =
+        crate::enterprise::create_and_register_enterprise_bot(&state, &bot).await?;
+
     state.wakeup.notify();
+
+    let mut bot_json = serde_json::to_value(&created).unwrap_or_else(|_| json!({}));
+    botseat_core::model_governance::WorkspaceModelGuard::sanitize_bot_view_for_space(
+        &mut bot_json,
+        state.config.is_enterprise(),
+    );
 
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "bot": created,
+            "bot": bot_json,
             "dmChannelId": dm_channel_id,
+            "hubRegistered": hub_registered,
         })),
     )
         .into_response())

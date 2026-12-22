@@ -14,6 +14,7 @@ use axum::extract::Request;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use botseat_core::SandboxProviderKind;
+use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_core::enums::{ComputerLifecycleState, JobQueueName, SettingsNamespace};
 use botseat_db::{ComputersRepo, IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
 use botseat_server::{
@@ -22,9 +23,11 @@ use botseat_server::{
 };
 use botseat_worker::{
     AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BotWakeMultiplexHandler,
-    DockerComputerConfig, DockerComputerDriver, FcmClient, FcmConfig, LocalVmConfig, LocalVmDriver,
-    OutcomeQueueHandler, SandboxBillingWatchdog, SandboxDriverRegistry, SandboxExecutionDriver,
-    WorkerConfig, WorkerRuntime, build_driver_from_computer, spawn_outcome_scheduler,
+    DockerComputerConfig, DockerComputerDriver, EnterpriseSyncConfig, FcmClient, FcmConfig,
+    LocalVmConfig, LocalVmDriver, OutcomeQueueHandler, SandboxBillingWatchdog,
+    SandboxDriverRegistry, SandboxExecutionDriver, WorkerConfig, WorkerRuntime,
+    build_driver_from_computer, enforce_startup_ownership_reconciliation_fail_closed,
+    spawn_outcome_scheduler, sync_builtin_plugin_catalog_best_effort,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
@@ -293,6 +296,57 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         });
     }
 
+    // Shared runtime enterprise policy state (mutable via Hub directives / disconnect / startup reconcile)
+    let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
+        config.effective_policy_state(),
+        config.extra_mandatory_client_capabilities.clone(),
+        !config.is_enterprise(),
+    ));
+
+    // Spec 011 Enterprise startup protocol (`FP-080` Req 5.6, `FP-082` Req 7.2, `P1-1`):
+    // 1. Reconcile authoritative Bot ownership with Hub (bounded exponential backoff) BEFORE
+    //    opening background workers/triggers. On failure: Fail-Closed (`paused_unverified` +
+    //    `ownership_reconciled = false`) blocking all background queue & routine execution!
+    // 2. Asynchronously sync built-in plugin catalog metadata (non-blocking, best-effort).
+    // Strictly skipped (0 Hub calls) in personal mode.
+    if config.is_enterprise() {
+        if let (Some(hub_url), Some(enterprise_id)) = (
+            config.space_env.hub_url.clone(),
+            config.space_env.enterprise_id.clone(),
+        ) {
+            let sync_cfg = EnterpriseSyncConfig {
+                enterprise_id,
+                hub_url,
+                hub_instance_token: config.space_env.hub_instance_token.clone(),
+                instance_id: config.instance_id.clone(),
+                owner_user_id: config.enterprise_owner_user_id.clone(),
+            };
+            if let Err(err) = enforce_startup_ownership_reconciliation_fail_closed(
+                &pool,
+                &sync_cfg,
+                &enterprise_policy,
+                3,
+                Duration::from_millis(250),
+            )
+            .await
+            {
+                error!(
+                    error = %err,
+                    "Startup enterprise ownership reconciliation failed (Fail-Closed): policyState=paused_unverified and background worker consumption blocked until authority is verified"
+                );
+            }
+            let catalog_cfg = sync_cfg.clone();
+            tokio::spawn(async move {
+                sync_builtin_plugin_catalog_best_effort(&catalog_cfg).await;
+            });
+        } else {
+            enterprise_policy.mark_ownership_unverified();
+            error!(
+                "Enterprise mode missing hub_url or enterprise_id: entering Fail-Closed paused_unverified state and blocking background consumption"
+            );
+        }
+    }
+
     // Start worker sub-role, Spec 005/006/007 handlers, Outcome scheduler, and billing watchdog when role is `all` or `worker`
     let mut watchdog_task = None;
     let (worker_handle, outcome_scheduler_handle) =
@@ -316,6 +370,13 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 } else {
                     None
                 },
+                enterprise_id: if config.is_enterprise() {
+                    config.space_env.enterprise_id.clone()
+                } else {
+                    None
+                },
+                instance_id: config.instance_id.clone(),
+                enterprise_owner_user_id: config.enterprise_owner_user_id.clone(),
                 ..WorkerConfig::default()
             };
             let worker_id = worker_cfg.worker_id.clone();
@@ -327,6 +388,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 fcm,
                 Some(Arc::clone(&wakeup_cb)),
             );
+            runtime.set_enterprise_policy(Arc::clone(&enterprise_policy));
             // Register Spec 005 queue handlers (`BotProvision`, `Automation`, plus `BotRunExecutor`)
             botseat_worker::spec005::register_spec005_handlers(
                 &mut runtime,
@@ -400,7 +462,8 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             .map_err(|e| format!("Failed to bind HTTP server on {addr}: {e}"))?;
         info!(%addr, "HTTP/SSE server listening");
 
-        let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone());
+        let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone())
+            .with_enterprise_policy(Arc::clone(&enterprise_policy));
         if !pi_bridge.is_enterprise() {
             let lease_provider: Arc<dyn botseat_messaging::PiBridgeLeaseProvider> =
                 Arc::clone(&pi_bridge) as Arc<dyn botseat_messaging::PiBridgeLeaseProvider>;

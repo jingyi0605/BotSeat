@@ -6,6 +6,7 @@ pub mod auth;
 pub mod bootstrap;
 pub mod computer_client;
 pub mod config;
+pub mod enterprise;
 pub mod error;
 pub mod events;
 pub mod health;
@@ -40,6 +41,7 @@ pub use auth::credentials::{
 };
 pub use computer_client::{ComputerClient, HttpComputerClient, TurnCancelOutcome};
 pub use config::{AccessMode, ServerConfig};
+pub use enterprise::EnterpriseState;
 pub use error::{ApiError, ApiResult};
 pub use events::EventWakeupHub;
 pub use model_gateway::{ModelGatewayState, WorkerLlmGateway};

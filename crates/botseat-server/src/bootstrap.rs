@@ -345,13 +345,24 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         "runtime": health.runtime,
         "capabilities": {
             "instance": state.config.instance_capabilities(),
+            "mandatoryClient": if state.config.is_enterprise() {
+                let snap = state.enterprise_policy.snapshot();
+                botseat_core::enterprise::compute_effective_mandatory_client_capabilities(
+                    snap.policy_state,
+                    &snap.extra_mandatory_client_capabilities,
+                )
+            } else {
+                Vec::new()
+            },
             "modelSettingsHidden": state.config.is_enterprise(),
         },
         "spaceContext": {
             "spaceType": auth.space_type.as_str(),
+            "spaceKind": auth.space_type.as_str(),
             "serverKind": state.config.space_env.server_kind.as_str(),
             "enterpriseId": auth.enterprise_id,
             "enterpriseName": state.config.space_env.enterprise_name,
+            "instanceId": state.config.instance_id,
             "policyState": auth.policy_state.as_str(),
         },
     }))

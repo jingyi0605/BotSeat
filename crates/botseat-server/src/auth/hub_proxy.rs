@@ -13,6 +13,7 @@ use botseat_core::ids::sha256_hex;
 use botseat_core::models::{Session, User};
 use botseat_db::IdentityRepo;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -92,10 +93,18 @@ pub fn extract_hub_proxy_headers(headers: &HeaderMap) -> ApiResult<Option<HubPro
     }
 }
 
-/// Cache of Ed25519 Hub signing public keys (5-minute TTL).
+/// Cached Ed25519 Hub signing public keys (supports `keyId` rotation with 5-minute TTL).
+#[derive(Debug, Default)]
+struct CachedKeySet {
+    by_id: HashMap<String, Vec<u8>>,
+    default_key: Option<Vec<u8>>,
+    fetched_at: Option<Instant>,
+}
+
+/// Cache of Ed25519 Hub signing public keys (5-minute TTL + `keyId` rotation).
 #[derive(Default)]
 pub struct HubPublicKeyCache {
-    cached: Mutex<Option<(Vec<u8>, Instant)>>,
+    cached: Mutex<CachedKeySet>,
     http: reqwest::Client,
 }
 
@@ -106,12 +115,16 @@ impl HubPublicKeyCache {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            cached: Mutex::new(None),
+            cached: Mutex::new(CachedKeySet::default()),
             http,
         }
     }
 
-    pub async fn get_raw_ed25519_key(&self, config: &ServerConfig) -> ApiResult<Vec<u8>> {
+    pub async fn get_raw_ed25519_key(
+        &self,
+        config: &ServerConfig,
+        key_id: Option<&str>,
+    ) -> ApiResult<Vec<u8>> {
         if let Some(pem) = &config.hub_public_key_pem {
             return decode_ed25519_public_key_pem(pem).map_err(|msg| {
                 ApiError::unauthorized("unauthorized", format!("Invalid Hub public key: {msg}"))
@@ -120,16 +133,23 @@ impl HubPublicKeyCache {
 
         {
             let guard = self.cached.lock().await;
-            if let Some((key, fetched_at)) = guard.as_ref()
+            if let Some(fetched_at) = guard.fetched_at
                 && fetched_at.elapsed() < PUBLIC_KEY_CACHE_TTL
             {
-                return Ok(key.clone());
+                if let Some(kid) = key_id {
+                    if let Some(k) = guard.by_id.get(kid) {
+                        return Ok(k.clone());
+                    }
+                    // Fall through to refresh once on unknown key_id to support smooth key rotation
+                } else if let Some(k) = guard.default_key.as_ref() {
+                    return Ok(k.clone());
+                }
             }
         }
 
         let Some(hub_url) = config.space_env.hub_url.as_deref() else {
             return Err(ApiError::unauthorized(
-                "unauthorized",
+                "hub_public_key_unavailable",
                 "Hub signing public key is not configured",
             ));
         };
@@ -138,36 +158,84 @@ impl HubPublicKeyCache {
             "{}/api/v1/internal/signing-public-key",
             hub_url.trim_end_matches('/')
         );
-        let resp = self.http.get(&url).send().await.map_err(|_| {
+        let mut req = self.http.get(&url);
+        if let Some(tok) = config.space_env.hub_instance_token.as_deref() {
+            req = req.header("x-hub-internal-token", tok);
+        }
+        let resp = req.send().await.map_err(|_| {
             ApiError::unavailable(
-                "enterprise_hub_not_configured",
+                "hub_public_key_unavailable",
                 "Failed to fetch Hub signing public key",
             )
         })?;
         if !resp.status().is_success() {
             return Err(ApiError::unauthorized(
-                "unauthorized",
+                "hub_public_key_unavailable",
                 "Hub signing public key endpoint returned error",
             ));
         }
 
         let body = resp.text().await.unwrap_or_default();
-        let pem = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.get("publicKeyPem")
-                    .or_else(|| v.get("publicKey"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or(body);
+        let mut by_id = HashMap::new();
+        let mut default_key: Option<Vec<u8>> = None;
 
-        let raw_key = decode_ed25519_public_key_pem(&pem).map_err(|msg| {
-            ApiError::unauthorized("unauthorized", format!("Invalid Hub public key: {msg}"))
-        })?;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(arr) = val.get("keys").and_then(serde_json::Value::as_array) {
+                for item in arr {
+                    if let Some(pem) = item
+                        .get("publicKeyPem")
+                        .or_else(|| item.get("publicKey"))
+                        .and_then(serde_json::Value::as_str)
+                        && let Ok(raw) = decode_ed25519_public_key_pem(pem)
+                    {
+                        if let Some(kid) = item.get("keyId").and_then(serde_json::Value::as_str) {
+                            by_id.insert(kid.to_owned(), raw.clone());
+                        }
+                        if default_key.is_none() {
+                            default_key = Some(raw);
+                        }
+                    }
+                }
+            }
+            if let Some(pem) = val
+                .get("publicKeyPem")
+                .or_else(|| val.get("publicKey"))
+                .and_then(serde_json::Value::as_str)
+                && let Ok(raw) = decode_ed25519_public_key_pem(pem)
+            {
+                if let Some(kid) = val.get("keyId").and_then(serde_json::Value::as_str) {
+                    by_id.insert(kid.to_owned(), raw.clone());
+                }
+                if default_key.is_none() {
+                    default_key = Some(raw);
+                }
+            }
+        } else if let Ok(raw) = decode_ed25519_public_key_pem(&body) {
+            default_key = Some(raw);
+        }
+
+        let selected = match key_id {
+            Some(kid) => by_id.get(kid).cloned().or_else(|| {
+                if by_id.is_empty() {
+                    default_key.clone()
+                } else {
+                    None
+                }
+            }),
+            None => default_key.clone(),
+        };
+
+        let Some(raw_key) = selected else {
+            return Err(ApiError::unauthorized(
+                "hub_public_key_unavailable",
+                "Requested Hub signing keyId not found",
+            ));
+        };
 
         let mut guard = self.cached.lock().await;
-        *guard = Some((raw_key.clone(), Instant::now()));
+        guard.by_id = by_id;
+        guard.default_key = default_key;
+        guard.fetched_at = Some(Instant::now());
         Ok(raw_key)
     }
 }
@@ -332,8 +400,16 @@ impl ShadowSessionCache {
         };
         repo.upsert_user(&user).await?;
 
-        let token_hash =
-            sha256_hex(format!("hub_shadow:{}:{}", ctx.enterprise_id, ctx.session_id).as_bytes());
+        let mut rnd = [0u8; 24];
+        SystemRandom::new().fill(&mut rnd).map_err(|_| {
+            ApiError::custom(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_crypto_error",
+                "Failed generating CSPRNG shadow session token",
+                true,
+            )
+        })?;
+        let token_hash = sha256_hex(&rnd);
         let session = Session {
             id: ctx.session_id.clone(),
             user_id: ctx.member_id.clone(),

@@ -3,6 +3,7 @@
 pub mod bot;
 pub mod calendar;
 pub mod chat;
+pub mod enterprise;
 pub mod enums;
 pub mod error;
 pub mod event_topics;

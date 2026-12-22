@@ -664,7 +664,7 @@ pub async fn release_bot_group_tasks_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     bot_id: Uuid,
 ) -> Result<Vec<Uuid>, DbError> {
-    let channels: Vec<Uuid> = sqlx::query_scalar(
+    let mut channels: Vec<Uuid> = sqlx::query_scalar(
         r#"
         UPDATE group_tasks
         SET status = 'open',
@@ -673,12 +673,14 @@ pub async fn release_bot_group_tasks_in_tx(
             updated_at = now()
         WHERE assignee_bot_id = $1
           AND status IN ('open', 'in_progress', 'blocked')
-        RETURNING DISTINCT channel_id
+        RETURNING channel_id
         "#,
     )
     .bind(bot_id)
     .fetch_all(&mut **tx)
     .await?;
+    channels.sort();
+    channels.dedup();
     Ok(channels)
 }
 
