@@ -1,0 +1,455 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { CheckCircle2, Download, HardDrive, Play, ShieldAlert, Square } from "lucide-react";
+import {
+  Badge,
+  Banner,
+  Button,
+  Card,
+  Input,
+  PasswordInput,
+  SegmentedControl,
+} from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
+import {
+  formatDesktopError,
+  hostBridge,
+  type EnginePreflightSnapshot,
+  type HostBridge,
+  type LocalDeployProgressEvent,
+} from "../../lib/host-bridge";
+import type { Locale } from "../../lib/theme";
+import type { SandboxMode } from "../../lib/types";
+
+const SANDBOX_OPTIONS: SandboxMode[] = [
+  "docker",
+  "none",
+  "local-vm",
+  "e2b",
+  "daytona",
+  "boat",
+  "wuying",
+];
+
+const DEPLOY_STAGES: Array<{ id: string; labelKey: AppMessageKey }> = [
+  { id: "preflight", labelKey: "localDeployStagePreflight" },
+  { id: "engine", labelKey: "localDeployStageEngine" },
+  { id: "images", labelKey: "localDeployStageImages" },
+  { id: "config", labelKey: "localDeployStageConfig" },
+  { id: "database", labelKey: "localDeployStageDatabase" },
+  { id: "stack", labelKey: "localDeployStageStack" },
+  { id: "health", labelKey: "localDeployStageHealth" },
+  { id: "owner", labelKey: "localDeployStageOwner" },
+];
+
+export interface LocalDeployWizardProps {
+  locale: Locale;
+  bridge?: HostBridge;
+  onDeployedConnect?: (localUrl: string, credentials?: { username: string; password: string }) => void;
+  onClose?: () => void;
+}
+
+export function LocalDeployWizard({
+  locale,
+  bridge = hostBridge,
+  onDeployedConnect,
+  onClose,
+}: LocalDeployWizardProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+
+  const [preflight, setPreflight] = useState<EnginePreflightSnapshot | null>(null);
+  const [engine, setEngine] = useState<"auto" | "external" | "managed">("auto");
+  const [sandboxProvider, setSandboxProvider] = useState<SandboxMode>("docker");
+  const [apiPort, setApiPort] = useState("8787");
+  const [installDir, setInstallDir] = useState("");
+  const [ownerUsername, setOwnerUsername] = useState("owner");
+  const [ownerPassword, setOwnerPassword] = useState("");
+  const [downloadingCli, setDownloadingCli] = useState(false);
+  const [enablingWsl, setEnablingWsl] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [activeDeployId, setActiveDeployId] = useState<string | null>(null);
+  const [activeStage, setActiveStage] = useState<string | null>(null);
+  const [actionRequired, setActionRequired] = useState<string | null>(null);
+  const [progress, setProgress] = useState<LocalDeployProgressEvent[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [deployedInfo, setDeployedInfo] = useState<{
+    url: string;
+    username: string;
+  } | null>(null);
+
+  const loadPreflight = async () => {
+    const portNum = Number(apiPort) || 8787;
+    const snap = await bridge.localDeployEngines?.(portNum).catch(() => null);
+    if (snap) {
+      setPreflight(snap);
+      if (!installDir && snap.defaultInstallDir) {
+        setInstallDir(snap.defaultInstallDir);
+      }
+    }
+  };
+
+  useEffect(() => {
+    void loadPreflight();
+    const unsub = bridge.subscribeLocalDeployProgress?.((ev) => {
+      if (ev.deployId) setActiveDeployId(ev.deployId);
+      if (ev.stage) setActiveStage(ev.stage);
+      if (ev.kind === "action-required" || ev.action) {
+        setActionRequired(ev.action ?? ev.message);
+      }
+      if (ev.kind === "error" || ev.errorCode) {
+        setError(
+          [ev.errorCode, ev.errorField, ev.message].filter(Boolean).join(" · "),
+        );
+      }
+      setProgress((prev) => [...prev.slice(-80), ev]);
+    });
+
+    return () => {
+      unsub?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridge]);
+
+  const handleDownloadCli = async () => {
+    if (!bridge.localDeployEnsureCli) return;
+    setDownloadingCli(true);
+    setError(null);
+    try {
+      await bridge.localDeployEnsureCli();
+      await loadPreflight();
+    } catch (err) {
+      setError(formatDesktopError(err));
+    } finally {
+      setDownloadingCli(false);
+    }
+  };
+
+  const handleEnableWsl = async () => {
+    if (!bridge.localServerEnableWsl) return;
+    setEnablingWsl(true);
+    setError(null);
+    try {
+      const res = await bridge.localServerEnableWsl();
+      if (!res.ok) {
+        setError(res.stderr || res.stdout || t("error"));
+      } else {
+        setActionRequired(null);
+        await loadPreflight();
+      }
+    } catch (err) {
+      setError(formatDesktopError(err));
+    } finally {
+      setEnablingWsl(false);
+    }
+  };
+
+  const handleStart = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!bridge.localDeployStart) return;
+    setError(null);
+    setActionRequired(null);
+    setDeployedInfo(null);
+    setProgress([]);
+    setActiveStage("preflight");
+    setRunning(true);
+    const submittedUser = ownerUsername.trim();
+    const submittedPass = ownerPassword;
+    try {
+      const parsedPort = Number(apiPort) || 8787;
+      const outcome = await bridge.localDeployStart({
+        engine,
+        apiPort: parsedPort,
+        sandboxProvider,
+        ownerUsername: submittedUser,
+        ownerPassword: submittedPass,
+        installDir: installDir.trim() || undefined,
+      });
+      // Immediately clear owner password from React state after handoff
+      setOwnerPassword("");
+      if (outcome.ok) {
+        const url = `http://127.0.0.1:${parsedPort}`;
+        setActiveStage("owner");
+        setDeployedInfo({ url, username: submittedUser });
+        onDeployedConnect?.(url, { username: submittedUser, password: submittedPass });
+      } else {
+        setError(outcome.stderr || outcome.stdout || t("error"));
+      }
+    } catch (err) {
+      setOwnerPassword("");
+      setError(formatDesktopError(err));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    await bridge.localDeployCancel?.(activeDeployId ?? undefined).catch(() => {});
+  };
+
+  const currentStageIndex = activeStage
+    ? DEPLOY_STAGES.findIndex((s) => activeStage.toLowerCase().includes(s.id))
+    : -1;
+
+  return (
+    <Card className="bs-glass-overlay p-5 space-y-4" data-testid="local-deploy-wizard">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <span className="bs-card-icon" data-tone="accent">
+            <HardDrive strokeWidth={1.75} />
+          </span>
+          <div>
+            <h2 className="text-h2 text-[var(--text-primary)]">{t("localDeployTitle")}</h2>
+            <p className="text-caption text-[var(--text-secondary)] mt-0.5">
+              {t("localDeploySubtitle")}
+            </p>
+          </div>
+        </div>
+        {onClose && (
+          <Button variant="ghost" size="xs" onClick={onClose}>
+            {t("close")}
+          </Button>
+        )}
+      </div>
+
+      {/* Host Preflight Summary */}
+      {preflight && (
+        <div
+          data-testid="local-deploy-preflight"
+          className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-caption font-medium text-[var(--text-primary)]">
+              {t("localDeployPreflightTitle")}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge tone="neutral" size="sm">
+                {preflight.cpuCores} CPU
+              </Badge>
+              <Badge tone={preflight.defaultPortAvailable ? "success" : "warning"} size="sm" dot>
+                {preflight.defaultPortAvailable
+                  ? t("localDeployPortFree")
+                  : t("localDeployPortBusy")}
+              </Badge>
+            </div>
+          </div>
+
+          {preflight.hasPendingResume && (
+            <Banner tone="info">{t("localDeployResumeDetected")}</Banner>
+          )}
+        </div>
+      )}
+
+      {preflight && !preflight.cliAvailable && (
+        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{t("localDeployCliMissing")}</span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              loading={downloadingCli}
+              leftIcon={<Download strokeWidth={1.75} />}
+              onClick={() => void handleDownloadCli()}
+            >
+              {t("localDeployDownloadCliBtn")}
+            </Button>
+          </div>
+        </Banner>
+      )}
+
+      {actionRequired && (
+        <Banner tone="warning" icon={<ShieldAlert strokeWidth={1.75} />}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{actionRequired}</span>
+            {actionRequired.toLowerCase().includes("wsl") && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                loading={enablingWsl}
+                onClick={() => void handleEnableWsl()}
+              >
+                {t("localDeployEnableWslBtn")}
+              </Button>
+            )}
+          </div>
+        </Banner>
+      )}
+
+      {error && (
+        <Banner tone="danger" icon={<ShieldAlert strokeWidth={1.75} />}>
+          {error}
+        </Banner>
+      )}
+
+      {deployedInfo && (
+        <Banner tone="success" icon={<CheckCircle2 strokeWidth={1.75} />}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{t("localDeploySuccess")}</span>
+            {onDeployedConnect && (
+              <Button
+                variant="primary"
+                size="xs"
+                onClick={() => onDeployedConnect(deployedInfo.url)}
+              >
+                {t("localDeployConnectNowBtn")}
+              </Button>
+            )}
+          </div>
+        </Banner>
+      )}
+
+      {/* 8-Stage Progress Stepper */}
+      {(running || currentStageIndex >= 0) && (
+        <div
+          data-testid="local-deploy-stages"
+          className="grid grid-cols-4 sm:grid-cols-8 gap-1.5"
+        >
+          {DEPLOY_STAGES.map((st, idx) => {
+            const done = currentStageIndex > idx || Boolean(deployedInfo);
+            const current = !deployedInfo && currentStageIndex === idx;
+            return (
+              <div
+                key={st.id}
+                className={`rounded-[var(--radius-sm)] px-2 py-1.5 text-center text-micro border ${
+                  done
+                    ? "border-[var(--status-success-fg)] bg-[var(--status-success-bg)] text-[var(--status-success-fg)]"
+                    : current
+                      ? "border-[var(--accent)] bg-[var(--bg-surface-active)] text-[var(--text-primary)] font-medium"
+                      : "border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[var(--text-tertiary)]"
+                }`}
+              >
+                {t(st.labelKey)}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <form onSubmit={(e) => void handleStart(e)} className="space-y-3.5">
+        <div className="space-y-1.5">
+          <div className="text-caption font-medium text-[var(--text-secondary)]">
+            {t("localDeployEngineLabel")}
+          </div>
+          <SegmentedControl<"auto" | "external" | "managed">
+            ariaLabel={t("localDeployEngineLabel")}
+            size="xs"
+            value={engine}
+            onChange={setEngine}
+            options={[
+              { value: "auto", label: t("localDeployEngineAuto") },
+              { value: "external", label: t("localDeployEngineExternal") },
+              { value: "managed", label: t("localDeployEngineManaged") },
+            ]}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="text-caption font-medium text-[var(--text-secondary)]">
+            {t("localDeploySandboxLabel")}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {SANDBOX_OPTIONS.map((mode) => (
+              <Button
+                key={mode}
+                type="button"
+                size="xs"
+                variant={sandboxProvider === mode ? "primary" : "secondary"}
+                onClick={() => setSandboxProvider(mode)}
+              >
+                {mode === "none" ? t("settingsServerSandboxNone") : mode}
+              </Button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Input
+            label={t("localDeployPortLabel")}
+            type="number"
+            min={1024}
+            max={65535}
+            value={apiPort}
+            onChange={(e) => setApiPort(e.target.value)}
+            required
+          />
+          <Input
+            label={t("localDeployLocationLabel")}
+            value={installDir}
+            onChange={(e) => setInstallDir(e.target.value)}
+          />
+        </div>
+
+        {preflight && preflight.drives.length > 1 && (
+          <div className="flex flex-wrap gap-1.5">
+            {preflight.drives.map((drv) => (
+              <Button
+                key={drv.path}
+                type="button"
+                size="xs"
+                variant={installDir === drv.path ? "primary" : "secondary"}
+                onClick={() => setInstallDir(drv.path)}
+              >
+                {drv.label} ({drv.filesystem})
+              </Button>
+            ))}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Input
+            label={t("localDeployOwnerUserLabel")}
+            value={ownerUsername}
+            onChange={(e) => setOwnerUsername(e.target.value)}
+            autoComplete="username"
+            required
+          />
+          <PasswordInput
+            label={t("localDeployOwnerPassLabel")}
+            value={ownerPassword}
+            onChange={(e) => setOwnerPassword(e.target.value)}
+            autoComplete="new-password"
+            required
+          />
+        </div>
+
+        <div className="flex items-center gap-2 pt-1">
+          <Button
+            type="submit"
+            variant="primary"
+            size="md"
+            loading={running}
+            disabled={running || !ownerUsername.trim() || ownerPassword.length < 8}
+            leftIcon={<Play strokeWidth={1.75} />}
+          >
+            {running ? t("localDeployRunning") : t("localDeployStartBtn")}
+          </Button>
+          {running && (
+            <Button
+              type="button"
+              variant="danger"
+              size="md"
+              leftIcon={<Square strokeWidth={1.75} />}
+              onClick={() => void handleCancel()}
+            >
+              {t("localDeployCancelBtn")}
+            </Button>
+          )}
+        </div>
+      </form>
+
+      {progress.length > 0 && (
+        <div className="space-y-1.5 pt-2 border-t border-[var(--border-hairline)]">
+          <div className="flex items-center justify-between text-micro text-[var(--text-tertiary)]">
+            <span>{t("localDeployProgressTitle")}</span>
+            <Badge tone="neutral" size="sm">
+              {progress.length}
+            </Badge>
+          </div>
+          <pre className="max-h-[160px] overflow-auto rounded-[var(--radius-sm)] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-2.5 text-code text-[var(--text-secondary)] whitespace-pre-wrap">
+            {progress.map((p) => `[${p.stage ?? p.kind}] ${p.message}`).join("\n")}
+          </pre>
+        </div>
+      )}
+    </Card>
+  );
+}

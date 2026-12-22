@@ -255,6 +255,139 @@ export interface ScreenBotShortcutStatusView {
   displayLabel: string;
 }
 
+export interface DriveCandidate {
+  path: string;
+  label: string;
+  filesystem: string;
+  recommended: boolean;
+}
+
+export interface LocalDeployStatusView {
+  cliAvailable: boolean;
+  cliPath: string;
+  installed: boolean;
+  apiPort: number;
+  sandboxProvider: string;
+  engine: string;
+  installDir: string;
+  drives: DriveCandidate[];
+  busy: boolean;
+  expectedCoreServices: string[];
+  hasPendingResume?: boolean;
+}
+
+export interface EnginePreflightSnapshot {
+  cliAvailable: boolean;
+  cliPath: string;
+  cpuCores: number;
+  defaultPortAvailable: boolean;
+  defaultInstallDir: string;
+  drives: DriveCandidate[];
+  hasPendingResume: boolean;
+  externalEngine?: Record<string, unknown> | null;
+  managedEngine?: Record<string, unknown> | null;
+}
+
+export interface LocalDeployProgressEvent {
+  deployId?: string;
+  kind: string;
+  stage?: string | null;
+  message: string;
+  percent?: number | null;
+  errorCode?: string | null;
+  errorField?: string | null;
+  action?: string | null;
+  payload?: unknown;
+}
+
+export interface DesktopAutostartStatusView {
+  enabled: boolean;
+  minimizedToTray: boolean;
+  supported: boolean;
+}
+
+export interface BackgroundPrefsView {
+  stopServiceOnQuit: boolean;
+}
+
+export interface DesktopUpdateChangedEvent {
+  phase: string;
+  version?: string | null;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  failureKind?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface PluginOAuthCallbackEvent {
+  flowId: string;
+  connectionId: string;
+  scope: string;
+  status: string;
+  ok: boolean;
+  code?: string | null;
+  state?: string | null;
+  error?: string | null;
+  errorDescription?: string | null;
+}
+
+export interface CliCommandOutcome {
+  ok: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  json?: Record<string, unknown> | null;
+}
+
+export interface DetectedSystemProxyView {
+  enabled: boolean;
+  protocol: string;
+  host: string;
+  port: number;
+  noProxy: string;
+  source: string;
+}
+
+export interface DesktopUpdateStatusView {
+  currentVersion: string;
+  track: "stable" | "beta";
+  configured: boolean;
+  endpoint?: string | null;
+}
+
+export interface DesktopUpdateCheckView {
+  currentVersion: string;
+  track: "stable" | "beta";
+  available: boolean;
+  version?: string | null;
+  pubDate?: string | null;
+  notes?: string | null;
+  notesTruncated: boolean;
+  failureKind?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface DeepLinkRouteEvent {
+  route: "settings" | "chat" | "outcomes" | "oAuthCallback";
+  section?: string;
+  panel?: string | null;
+  channelId?: string | null;
+  messageId?: string | null;
+  outcomeId?: string | null;
+  flowId?: string | null;
+  code?: string | null;
+  state?: string | null;
+  error?: string | null;
+}
+
+export interface FaviconFetchView {
+  host: string;
+  mimeType: string;
+  cachePath: string;
+  fromCache: boolean;
+  byteSize: number;
+}
+
 /**
  * Formats any thrown JS Error or serialized Tauri `DesktopError` (`{ code, message }`)
  * cleanly for display, preventing `[object Object]`.
@@ -376,6 +509,128 @@ export interface HostBridge {
     }) => void;
     onNavigate?: (payload: { section: "chat" | "outcomes"; botId?: string }) => void;
   }): () => void;
+  // Phase 5 — Local Deploy, System Tray, OAuth, Updater & FP-100 Desktop Ecosystem
+  localDeployStatus?(): Promise<LocalDeployStatusView>;
+  localDeployEngines?(apiPort?: number): Promise<EnginePreflightSnapshot>;
+  localDeployEnsureCli?(version?: string): Promise<string>;
+  localDeployStart?(req: {
+    engine: string;
+    apiPort: number;
+    sandboxProvider: string;
+    ownerUsername: string;
+    ownerPassword: string;
+    installDir?: string;
+  }): Promise<CliCommandOutcome>;
+  localDeployCancel?(deployId?: string): Promise<boolean>;
+  localServerEnableWsl?(): Promise<CliCommandOutcome>;
+  subscribeLocalDeployProgress?(cb: (event: LocalDeployProgressEvent) => void): () => void;
+  localServerStatus?(serverUrl: string): Promise<CliCommandOutcome>;
+  localServerContainers?(serverUrl: string): Promise<CliCommandOutcome>;
+  localServerLifecycle?(
+    serverUrl: string,
+    action: "start" | "stop" | "restart",
+  ): Promise<CliCommandOutcome>;
+  localServerRestartService?(
+    serverUrl: string,
+    service: string,
+    isEnterprise: boolean,
+  ): Promise<CliCommandOutcome>;
+  localServerLogs?(
+    serverUrl: string,
+    service: string,
+    tail: number,
+    isEnterprise: boolean,
+  ): Promise<CliCommandOutcome>;
+  localServerResourcesGet?(serverUrl: string): Promise<CliCommandOutcome>;
+  localServerResourcesSet?(
+    serverUrl: string,
+    req: {
+      computerMemory?: string;
+      desktopMemory?: string;
+      computerCpu?: string;
+      workerConcurrency?: number;
+      engineMemory?: string;
+      engineCpu?: number;
+      applyWslconfig?: boolean;
+      restartWsl?: boolean;
+    },
+  ): Promise<CliCommandOutcome>;
+  localServerProxyGet?(serverUrl: string): Promise<CliCommandOutcome>;
+  localServerProxySet?(
+    serverUrl: string,
+    req: {
+      mode: "off" | "manual" | "system";
+      protocol: string;
+      host?: string;
+      port?: number;
+      username?: string;
+      password?: string;
+      clearPassword?: boolean;
+      noProxy?: string;
+      applyToContainers?: boolean;
+      applyToDockerDaemon?: boolean;
+    },
+  ): Promise<CliCommandOutcome>;
+  localServerProxyTest?(
+    serverUrl: string,
+    req: {
+      mode: "off" | "manual" | "system";
+      protocol: string;
+      host?: string;
+      port?: number;
+      username?: string;
+      password?: string;
+      clearPassword?: boolean;
+      noProxy?: string;
+      applyToContainers?: boolean;
+      applyToDockerDaemon?: boolean;
+    },
+  ): Promise<CliCommandOutcome>;
+  detectSystemProxy?(): Promise<DetectedSystemProxyView>;
+  localServerAutostartGet?(serverUrl: string): Promise<CliCommandOutcome>;
+  localServerAutostartSet?(serverUrl: string, enabled: boolean): Promise<CliCommandOutcome>;
+  desktopAutostartGet?(): Promise<DesktopAutostartStatusView>;
+  desktopAutostartSet?(
+    enabled: boolean,
+    minimizedToTray: boolean,
+  ): Promise<DesktopAutostartStatusView>;
+  backgroundPrefsGet?(): Promise<BackgroundPrefsView>;
+  backgroundPrefsSet?(stopServiceOnQuit: boolean): Promise<BackgroundPrefsView>;
+  localServerUninstall?(serverUrl: string, purge: boolean): Promise<CliCommandOutcome>;
+  localServerExportDiagnostics?(serverUrl: string): Promise<string>;
+  pluginOAuthStart?(
+    scope: string,
+    connectionId: string,
+    force?: boolean,
+    expectedState?: string,
+  ): Promise<{
+    flowId: string;
+    connectionId: string;
+    scope: string;
+    redirectUri: string;
+    state: string;
+    expiresInSecs: number;
+  }>;
+  pluginOAuthCancel?(flowId: string): Promise<boolean>;
+  subscribePluginOAuthResult?(cb: (event: PluginOAuthCallbackEvent) => void): () => void;
+  desktopUpdateStatus?(): Promise<DesktopUpdateStatusView & { downloadedVersion?: string | null }>;
+  desktopUpdateSetTrack?(track: "stable" | "beta"): Promise<"stable" | "beta">;
+  desktopUpdateCheck?(trackOverride?: "stable" | "beta"): Promise<DesktopUpdateCheckView>;
+  desktopUpdateDownload?(trackOverride?: "stable" | "beta"): Promise<string | null>;
+  desktopUpdateInstall?(trackOverride?: "stable" | "beta"): Promise<boolean>;
+  subscribeDesktopUpdateChanged?(cb: (event: DesktopUpdateChangedEvent) => void): () => void;
+  tailscaleStatus?(serverUrl: string): Promise<CliCommandOutcome>;
+  tailscaleEnable?(serverUrl: string, httpsPort?: number): Promise<CliCommandOutcome>;
+  tailscaleDisable?(serverUrl: string): Promise<CliCommandOutcome>;
+  fetchLinkFavicon?(url: string): Promise<FaviconFetchView>;
+  openAsset?(req: {
+    fileName: string;
+    bytesBase64: string;
+    mode: "default" | "open_with" | "reveal";
+  }): Promise<{ path: string; mode: string }>;
+  takePendingDeepLink?(): Promise<DeepLinkRouteEvent | null>;
+  subscribeDeepLink?(cb: (route: DeepLinkRouteEvent) => void): () => void;
+  subscribeTrayFirstHide?(cb: () => void): () => void;
 }
 
 export const hostBridge: HostBridge = {
@@ -860,6 +1115,365 @@ export const hostBridge: HostBridge = {
     return () => {
       disposed = true;
       for (const u of unsubs) u();
+    };
+  },
+
+  async localDeployStatus(): Promise<LocalDeployStatusView> {
+    if (isTauriDesktop()) {
+      return invoke<LocalDeployStatusView>("local_deploy_status");
+    }
+    return {
+      cliAvailable: false,
+      cliPath: "",
+      installed: false,
+      apiPort: 8787,
+      sandboxProvider: "docker",
+      engine: "auto",
+      installDir: "",
+      drives: [],
+      busy: false,
+      expectedCoreServices: ["worker", "computer"],
+    };
+  },
+
+  async localDeployEngines(apiPort?: number): Promise<EnginePreflightSnapshot> {
+    if (isTauriDesktop()) {
+      return invoke<EnginePreflightSnapshot>("local_deploy_engines", { apiPort });
+    }
+    return {
+      cliAvailable: false,
+      cliPath: "",
+      cpuCores: 4,
+      defaultPortAvailable: true,
+      defaultInstallDir: "~/.botseat",
+      drives: [],
+      hasPendingResume: false,
+      externalEngine: null,
+      managedEngine: null,
+    };
+  },
+
+  async localDeployEnsureCli(version?: string): Promise<string> {
+    if (!isTauriDesktop()) {
+      throw new Error("CLI verification download is only available in the desktop app");
+    }
+    return invoke<string>("local_deploy_ensure_cli", { version });
+  },
+
+  async localDeployStart(request): Promise<CliCommandOutcome> {
+    if (!isTauriDesktop()) {
+      throw new Error("Local deployment is only available in the BotSeat desktop app");
+    }
+    return invoke<CliCommandOutcome>("local_deploy_start", { request });
+  },
+
+  async localDeployCancel(deployId?: string): Promise<boolean> {
+    if (!isTauriDesktop()) return false;
+    return invoke<boolean>("local_deploy_cancel", { deployId });
+  },
+
+  async localServerEnableWsl(): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_enable_wsl");
+  },
+
+  subscribeLocalDeployProgress(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<LocalDeployProgressEvent>("local-deploy:progress", (ev) => {
+      if (!disposed) cb(ev.payload);
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  },
+
+  async localServerStatus(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_status", { serverUrl });
+  },
+
+  async localServerContainers(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_containers", { serverUrl });
+  },
+
+  async localServerLifecycle(
+    serverUrl: string,
+    action: "start" | "stop" | "restart",
+  ): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_lifecycle", { serverUrl, action });
+  },
+
+  async localServerRestartService(
+    serverUrl: string,
+    service: string,
+    isEnterprise: boolean,
+  ): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_restart_service", {
+      serverUrl,
+      service,
+      isEnterprise,
+    });
+  },
+
+  async localServerLogs(
+    serverUrl: string,
+    service: string,
+    tail: number,
+    isEnterprise: boolean,
+  ): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_logs", {
+      serverUrl,
+      service,
+      tail,
+      isEnterprise,
+    });
+  },
+
+  async localServerResourcesGet(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_resources_get", { serverUrl });
+  },
+
+  async localServerResourcesSet(serverUrl: string, request): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_resources_set", { serverUrl, request });
+  },
+
+  async localServerProxyGet(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_proxy_get", { serverUrl });
+  },
+
+  async localServerProxySet(serverUrl: string, request): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_proxy_set", { serverUrl, request });
+  },
+
+  async localServerProxyTest(serverUrl: string, request): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_proxy_test", { serverUrl, request });
+  },
+
+  async detectSystemProxy(): Promise<DetectedSystemProxyView> {
+    if (isTauriDesktop()) {
+      return invoke<DetectedSystemProxyView>("system_proxy_detect");
+    }
+    return {
+      enabled: false,
+      protocol: "http",
+      host: "",
+      port: 0,
+      noProxy: "127.0.0.1,localhost,::1",
+      source: "web",
+    };
+  },
+
+  async localServerAutostartGet(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_autostart_get", { serverUrl });
+  },
+
+  async localServerAutostartSet(serverUrl: string, enabled: boolean): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_autostart_set", { serverUrl, enabled });
+  },
+
+  async desktopAutostartGet(): Promise<DesktopAutostartStatusView> {
+    if (isTauriDesktop()) {
+      return invoke<DesktopAutostartStatusView>("desktop_autostart_get");
+    }
+    return { enabled: false, minimizedToTray: false, supported: false };
+  },
+
+  async desktopAutostartSet(
+    enabled: boolean,
+    minimizedToTray: boolean,
+  ): Promise<DesktopAutostartStatusView> {
+    if (isTauriDesktop()) {
+      return invoke<DesktopAutostartStatusView>("desktop_autostart_set", {
+        enabled,
+        minimizedToTray,
+      });
+    }
+    return { enabled: false, minimizedToTray: false, supported: false };
+  },
+
+  async backgroundPrefsGet(): Promise<BackgroundPrefsView> {
+    if (isTauriDesktop()) {
+      return invoke<BackgroundPrefsView>("background_prefs_get");
+    }
+    const p = await this.readPrefs();
+    return { stopServiceOnQuit: Boolean(p.stopServiceOnQuit) };
+  },
+
+  async backgroundPrefsSet(stopServiceOnQuit: boolean): Promise<BackgroundPrefsView> {
+    if (isTauriDesktop()) {
+      return invoke<BackgroundPrefsView>("background_prefs_set", { stopServiceOnQuit });
+    }
+    await this.writePrefs({ stopServiceOnQuit });
+    return { stopServiceOnQuit };
+  },
+
+  async localServerUninstall(serverUrl: string, purge: boolean): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_uninstall", { serverUrl, purge });
+  },
+
+  async localServerExportDiagnostics(serverUrl: string): Promise<string> {
+    return invoke<string>("local_server_export_diagnostics", { serverUrl });
+  },
+
+  async pluginOAuthStart(
+    scope: string,
+    connectionId: string,
+    force = false,
+    expectedState?: string,
+  ) {
+    return invoke<{
+      flowId: string;
+      connectionId: string;
+      scope: string;
+      redirectUri: string;
+      state: string;
+      expiresInSecs: number;
+    }>("plugin_oauth_start", { scope, connectionId, force, expectedState });
+  },
+
+  async pluginOAuthCancel(flowId: string): Promise<boolean> {
+    return invoke<boolean>("plugin_oauth_cancel", { flowId });
+  },
+
+  subscribePluginOAuthResult(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<PluginOAuthCallbackEvent>("plugin-oauth:result", (ev) => {
+      if (!disposed) cb(ev.payload);
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  },
+
+  async desktopUpdateStatus(): Promise<
+    DesktopUpdateStatusView & { downloadedVersion?: string | null }
+  > {
+    if (isTauriDesktop()) {
+      return invoke<DesktopUpdateStatusView & { downloadedVersion?: string | null }>(
+        "desktop_update_status",
+      );
+    }
+    return {
+      currentVersion: "0.1.0",
+      track: "stable",
+      configured: false,
+      endpoint: null,
+      downloadedVersion: null,
+    };
+  },
+
+  async desktopUpdateSetTrack(track: "stable" | "beta"): Promise<"stable" | "beta"> {
+    if (isTauriDesktop()) {
+      return invoke<"stable" | "beta">("desktop_update_set_track", { track });
+    }
+    await this.writePrefs({ updateTrack: track });
+    return track;
+  },
+
+  async desktopUpdateCheck(trackOverride?: "stable" | "beta"): Promise<DesktopUpdateCheckView> {
+    if (isTauriDesktop()) {
+      return invoke<DesktopUpdateCheckView>("desktop_update_check", { trackOverride });
+    }
+    return {
+      currentVersion: "0.1.0",
+      track: trackOverride ?? "stable",
+      available: false,
+      notesTruncated: false,
+      failureKind: "service-unavailable",
+      errorMessage: "Desktop updater is available only in the native Tauri application",
+    };
+  },
+
+  async desktopUpdateDownload(trackOverride?: "stable" | "beta"): Promise<string | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<string | null>("desktop_update_download", { trackOverride });
+  },
+
+  async desktopUpdateInstall(trackOverride?: "stable" | "beta"): Promise<boolean> {
+    if (!isTauriDesktop()) return false;
+    return invoke<boolean>("desktop_update_install", { trackOverride });
+  },
+
+  subscribeDesktopUpdateChanged(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<DesktopUpdateChangedEvent>("desktop-update:changed", (ev) => {
+      if (!disposed) cb(ev.payload);
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  },
+
+  async tailscaleStatus(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_tailscale_status", { serverUrl });
+  },
+
+  async tailscaleEnable(serverUrl: string, httpsPort?: number): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_tailscale_enable", { serverUrl, httpsPort });
+  },
+
+  async tailscaleDisable(serverUrl: string): Promise<CliCommandOutcome> {
+    return invoke<CliCommandOutcome>("local_server_tailscale_disable", { serverUrl });
+  },
+
+  async fetchLinkFavicon(url: string): Promise<FaviconFetchView> {
+    return invoke<FaviconFetchView>("link_favicon_fetch", { url });
+  },
+
+  async openAsset(request): Promise<{ path: string; mode: string }> {
+    return invoke<{ path: string; mode: string }>("open_asset", { request });
+  },
+
+  async takePendingDeepLink(): Promise<DeepLinkRouteEvent | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DeepLinkRouteEvent | null>("deep_link_take_pending");
+  },
+
+  subscribeDeepLink(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<DeepLinkRouteEvent>("deep-link:open", (ev) => {
+      if (!disposed) cb(ev.payload);
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  },
+
+  subscribeTrayFirstHide(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen("tray:first-hide-notice", () => {
+      if (!disposed) cb();
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
     };
   },
 };

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, ZoomIn, ZoomOut } from "lucide-react";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
 import { Button, MarkdownText } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 
 export interface RichMarkdownProps {
@@ -10,6 +12,86 @@ export interface RichMarkdownProps {
   appearance: AppearanceMode;
   compact?: boolean;
   className?: string;
+  bridge?: HostBridge;
+}
+
+const HTTP_URL_REGEX = /https?:\/\/[^\s<>()\]"']+/g;
+
+function extractUniquePublicUrls(content: string): string[] {
+  const matches = content.match(HTTP_URL_REGEX) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    try {
+      const parsed = new URL(cleaned);
+      const h = parsed.hostname.toLowerCase();
+      if (h === "localhost" || h === "127.0.0.1" || h.endsWith(".local")) continue;
+      if (!seen.has(parsed.href)) {
+        seen.add(parsed.href);
+        out.push(parsed.href);
+        if (out.length >= 3) break;
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+  return out;
+}
+
+function LinkFaviconChips({ urls, bridge }: { urls: string[]; bridge: HostBridge }) {
+  const [icons, setIcons] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!bridge.isDesktop || !bridge.fetchLinkFavicon || urls.length === 0) return;
+    let cancelled = false;
+    for (const u of urls) {
+      void bridge
+        .fetchLinkFavicon(u)
+        .then((res) => {
+          if (cancelled || !res.cachePath) return;
+          const src = convertFileSrc(res.cachePath);
+          setIcons((prev) => ({ ...prev, [u]: src }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, urls]);
+
+  if (!bridge.isDesktop || urls.length === 0) return null;
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-1" data-testid="link-favicon-chips">
+      {urls.map((u) => {
+        let host = u;
+        try {
+          host = new URL(u).hostname;
+        } catch {
+          // fallback
+        }
+        const iconSrc = icons[u];
+        return (
+          <a
+            key={u}
+            href={u}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] hover:bg-[var(--bg-surface-hover)] text-micro text-[var(--text-secondary)] max-w-[240px]"
+          >
+            {iconSrc ? (
+              <img src={iconSrc} alt="" className="w-3.5 h-3.5 rounded-[2px] shrink-0" />
+            ) : (
+              <Globe className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+            )}
+            <span className="truncate">{host}</span>
+            <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-60" strokeWidth={1.75} />
+          </a>
+        );
+      })}
+    </div>
+  );
 }
 
 type Segment =
@@ -355,10 +437,12 @@ export function RichMarkdown({
   appearance,
   compact = false,
   className,
+  bridge = hostBridge,
 }: RichMarkdownProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const isDark = useResolvedDark(appearance);
   const segments = useMemo(() => splitRichSegments(content), [content]);
+  const publicUrls = useMemo(() => extractUniquePublicUrls(content), [content]);
 
   const renderInlineMath = (tex: string, key: string) => (
     <LazyMath key={key} tex={tex} displayMode={false} />
@@ -367,14 +451,16 @@ export function RichMarkdown({
   const hasRichBlock = segments.some((seg) => seg.kind !== "markdown");
   if (!hasRichBlock) {
     return (
-      <MarkdownText
-        content={content}
-        compact={compact}
-        className={className}
-        copyLabel={t("copy")}
-        copiedLabel={t("copied")}
-        renderInlineMath={renderInlineMath}
-      />
+      <div className={className ? `space-y-1.5 ${className}` : "space-y-1.5"}>
+        <MarkdownText
+          content={content}
+          compact={compact}
+          copyLabel={t("copy")}
+          copiedLabel={t("copied")}
+          renderInlineMath={renderInlineMath}
+        />
+        <LinkFaviconChips urls={publicUrls} bridge={bridge} />
+      </div>
     );
   }
 
@@ -416,6 +502,7 @@ export function RichMarkdown({
           />
         );
       })}
+      <LinkFaviconChips urls={publicUrls} bridge={bridge} />
     </div>
   );
 }

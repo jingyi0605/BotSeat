@@ -22,6 +22,7 @@ import {
   Switch,
 } from "../components/ui";
 import { translate, type AppMessageKey } from "../i18n";
+import { LocalDeployWizard } from "../features/settings/LocalDeployWizard";
 import type { AppearanceMode, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
 
@@ -67,6 +68,7 @@ export function SignInFlow({
   const [wantEnterprise, setWantEnterprise] = useState(initialEnterprise);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [localDeployOpen, setLocalDeployOpen] = useState(false);
 
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -300,31 +302,54 @@ export function SignInFlow({
                 </form>
               </Card>
 
-              {/* Entry 2 & opt-in Entry 3: Local Deploy (Phase 5 placeholder) + Explicit Demo Preview */}
-              <div className={`grid grid-cols-1 ${demoModeAvailable ? "sm:grid-cols-2" : ""} gap-3`}>
-                <Card className="p-4 flex flex-col justify-between gap-3">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="bs-card-icon">
-                        <HardDrive strokeWidth={1.75} />
-                      </span>
-                      <Badge tone="neutral" size="sm">
-                        {t("entryLocalDeployTag")}
-                      </Badge>
+              {/* Entry 2 & opt-in Entry 3: One-Click Local Deploy (Phase 5) + Explicit Demo Preview */}
+              {localDeployOpen ? (
+                <LocalDeployWizard
+                  locale={locale}
+                  onClose={() => setLocalDeployOpen(false)}
+                  onDeployedConnect={(localUrl, creds) => {
+                    setLocalDeployOpen(false);
+                    setServerUrl(localUrl);
+                    setWantEnterprise(false);
+                    void probeServer(localUrl, false).then(() => {
+                      if (creds) {
+                        setUsername(creds.username);
+                        void signIn(creds.username, creds.password);
+                      }
+                    });
+                  }}
+                />
+              ) : (
+                <div className={`grid grid-cols-1 ${demoModeAvailable ? "sm:grid-cols-2" : ""} gap-3`}>
+                  <Card className="p-4 flex flex-col justify-between gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="bs-card-icon">
+                          <HardDrive strokeWidth={1.75} />
+                        </span>
+                        <Badge tone="neutral" size="sm">
+                          {t("entryLocalDeployTag")}
+                        </Badge>
+                      </div>
+                      <div className="text-h3 text-[var(--text-primary)] pt-1">
+                        {t("entryLocalDeploy")}
+                      </div>
+                      <p className="text-caption text-[var(--text-secondary)]">
+                        {t("entryLocalDeployDesc")}
+                      </p>
                     </div>
-                    <div className="text-h3 text-[var(--text-primary)] pt-1">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!desktopHost || isHostedWeb}
+                      className="w-full"
+                      onClick={() => setLocalDeployOpen(true)}
+                    >
                       {t("entryLocalDeploy")}
-                    </div>
-                    <p className="text-caption text-[var(--text-secondary)]">
-                      {t("entryLocalDeployDesc")}
-                    </p>
-                  </div>
-                  <Button variant="secondary" size="sm" disabled className="w-full">
-                    {t("entryLocalDeploy")}
-                  </Button>
-                </Card>
+                    </Button>
+                  </Card>
 
-                {demoModeAvailable && (
+                  {demoModeAvailable && (
                   <Card className="p-4 flex flex-col justify-between gap-3">
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
@@ -363,6 +388,7 @@ export function SignInFlow({
                   </Card>
                 )}
               </div>
+              )}
             </div>
           )}
         </div>

@@ -48,7 +48,7 @@ import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewMod
 import { RichMarkdown } from "../features/preview/RichMarkdown";
 import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
-import { SettingsView } from "../features/settings/SettingsView";
+import { SettingsView, type SettingsTabId } from "../features/settings/SettingsView";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginsView } from "../features/workspace/PluginsView";
 import { RoutinesView } from "../features/workspace/RoutinesView";
@@ -464,6 +464,9 @@ export function WorkspaceShell({
   const [stopBranchSignal, setStopBranchSignal] = useState(0);
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
+  const [deepLinkSettingsTab, setDeepLinkSettingsTab] = useState<SettingsTabId | null>(null);
+  const [deepLinkSettingsPanel, setDeepLinkSettingsPanel] = useState<string | null>(null);
+  const [trayNoticeOpen, setTrayNoticeOpen] = useState(false);
 
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -493,6 +496,55 @@ export function WorkspaceShell({
       cancelled = true;
     };
   }, [bridge, isHostedWeb]);
+
+  // Subscribe to desktop deep links (`botseat://app/v1/...`) — also drain cold-start pending deep link
+  useEffect(() => {
+    if (isHostedWeb) return;
+    const handleRoute = (route: {
+      route: string;
+      section?: string;
+      panel?: string | null;
+      channelId?: string | null;
+    }) => {
+      if (route.route === "settings") {
+        const sec = route.section ?? "general";
+        if (sec === "local-services" || sec === "remote-access" || sec === "server") {
+          setDeepLinkSettingsTab("server");
+        } else if (sec === "updates") {
+          setDeepLinkSettingsTab("updates");
+        } else if (sec === "shortcuts") {
+          setDeepLinkSettingsTab("keyboard");
+        } else if (sec === "notifications") {
+          setDeepLinkSettingsTab("notifications");
+        } else {
+          setDeepLinkSettingsTab("general");
+        }
+        setDeepLinkSettingsPanel(route.panel ?? null);
+        setActiveSection("settings");
+      } else if (route.route === "chat") {
+        if (route.channelId) selectChannel(route.channelId);
+        setActiveSection("chat");
+      } else if (route.route === "outcomes") {
+        setActiveSection("outcomes");
+      }
+    };
+
+    void bridge
+      .takePendingDeepLink?.()
+      .then((pending) => {
+        if (pending) handleRoute(pending);
+      })
+      .catch(() => {});
+
+    const unsubDeepLink = bridge.subscribeDeepLink?.(handleRoute);
+    const unsubTrayNotice = bridge.subscribeTrayFirstHide?.(() => {
+      setTrayNoticeOpen(true);
+    });
+    return () => {
+      unsubDeepLink?.();
+      unsubTrayNotice?.();
+    };
+  }, [bridge, isHostedWeb, selectChannel, setActiveSection]);
 
   // Dynamic in-app shortcuts bound to persisted `shortcuts.bindings`; suspended while recording
   useEffect(() => {
@@ -1078,6 +1130,22 @@ export function WorkspaceShell({
           </div>
         )}
 
+        {/* First-time Close-to-Tray Background Notice */}
+        {trayNoticeOpen && (
+          <div className="px-4 pt-3">
+            <Banner
+              tone="info"
+              action={
+                <Button variant="ghost" size="xs" onClick={() => setTrayNoticeOpen(false)}>
+                  {t("close")}
+                </Button>
+              }
+            >
+              {t("trayFirstHideNotice")}
+            </Banner>
+          </div>
+        )}
+
         {/* Section Body */}
         {activeSection === "settings" ? (
           <SettingsView
@@ -1094,6 +1162,8 @@ export function WorkspaceShell({
             serverUrl={session?.serverUrl ?? ""}
             enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
             policyState={snapshot?.spaceContext.policyState}
+            initialTab={deepLinkSettingsTab}
+            initialPanel={deepLinkSettingsPanel}
             onChangeLocale={onChangeLocale}
             onChangeAppearance={onChangeAppearance}
             onChangeAccent={onChangeAccent}
@@ -1141,6 +1211,8 @@ export function WorkspaceShell({
         ) : (
           <PluginsView
             api={api}
+            bridge={bridge}
+            authScope={session?.authScope ?? "personal"}
             locale={locale}
             isEnterprise={isEnterprise}
             enterprisePaused={enterprisePaused}

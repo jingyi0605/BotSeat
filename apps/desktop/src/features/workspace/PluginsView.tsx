@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Blocks, Lock, Plus, QrCode, Sliders, Upload } from "lucide-react";
+import { Blocks, ExternalLink, Lock, Plus, QrCode, Sliders, Upload } from "lucide-react";
 import {
   Badge,
+  Banner,
   Button,
   Card,
   Input,
@@ -12,6 +13,7 @@ import {
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { formatDesktopError, hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   PluginCenterSnapshot,
@@ -22,6 +24,8 @@ import type {
 
 export interface PluginsViewProps {
   api: WorkspaceApi | null;
+  bridge?: HostBridge;
+  authScope?: string;
   locale?: Locale;
   isEnterprise: boolean;
   enterprisePaused: boolean;
@@ -38,6 +42,8 @@ const SOURCE_KEYS: Record<PluginItem["source"], AppMessageKey> = {
 
 export function PluginsView({
   api,
+  bridge = hostBridge,
+  authScope = "personal",
   locale = "zh-CN",
   isEnterprise,
   enterprisePaused,
@@ -50,6 +56,52 @@ export function PluginsView({
   const [importOpen, setImportOpen] = useState(false);
   const [importName, setImportName] = useState("");
   const [importSpec, setImportSpec] = useState("");
+  const [activeOAuth, setActiveOAuth] = useState<{
+    pluginId: string;
+    flowId: string;
+    redirectUri: string;
+  } | null>(null);
+  const [oauthNotice, setOauthNotice] = useState<string | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!bridge.isDesktop) return;
+    const unsub = bridge.subscribePluginOAuthResult?.((ev) => {
+      setActiveOAuth((prev) => (prev && prev.flowId === ev.flowId ? null : prev));
+      if (ev.ok && ev.code) {
+        setOauthNotice(`${t("pluginsOAuthDone")} (${ev.connectionId})`);
+        setOauthError(null);
+      } else if (ev.error) {
+        setOauthError(ev.errorDescription || ev.error);
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridge, locale]);
+
+  const handleStartDesktopOAuth = async (pluginId: string) => {
+    if (!bridge.pluginOAuthStart) return;
+    setOauthError(null);
+    setOauthNotice(null);
+    try {
+      const started = await bridge.pluginOAuthStart(authScope, pluginId, true);
+      setActiveOAuth({
+        pluginId,
+        flowId: started.flowId,
+        redirectUri: started.redirectUri,
+      });
+    } catch (err) {
+      setOauthError(formatDesktopError(err));
+    }
+  };
+
+  const handleCancelDesktopOAuth = async () => {
+    if (!activeOAuth || !bridge.pluginOAuthCancel) return;
+    await bridge.pluginOAuthCancel(activeOAuth.flowId).catch(() => {});
+    setActiveOAuth(null);
+  };
 
   useEffect(() => {
     if (!api) return;
@@ -119,6 +171,21 @@ export function PluginsView({
           </div>
         </div>
 
+        {oauthError && <Banner tone="danger">{oauthError}</Banner>}
+        {oauthNotice && <Banner tone="success">{oauthNotice}</Banner>}
+        {activeOAuth && (
+          <Banner
+            tone="info"
+            action={
+              <Button variant="ghost" size="xs" onClick={() => void handleCancelDesktopOAuth()}>
+                {t("pluginsOAuthCancelBtn")}
+              </Button>
+            }
+          >
+            {t("pluginsOAuthPending")} ({activeOAuth.redirectUri})
+          </Banner>
+        )}
+
         {tab === "catalog" && data && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {data.plugins.map((plg) => (
@@ -165,17 +232,30 @@ export function PluginsView({
                       {t("pluginsEnterpriseReadonlyBadge")}
                     </Badge>
                   ) : (
-                    <Button
-                      variant={plg.installed ? "secondary" : "primary"}
-                      size="xs"
-                      disabled={enterprisePaused}
-                      onClick={() => {
-                        if (!api) return;
-                        void api.togglePluginInstall(plg.id, !plg.installed).then(setData);
-                      }}
-                    >
-                      {plg.installed ? t("pluginsDisableBtn") : t("pluginsInstallBtn")}
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      {bridge.isDesktop && plg.authKind === "oauth" && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          disabled={enterprisePaused}
+                          leftIcon={<ExternalLink strokeWidth={1.75} />}
+                          onClick={() => void handleStartDesktopOAuth(plg.id)}
+                        >
+                          {t("pluginsOAuthBtn")}
+                        </Button>
+                      )}
+                      <Button
+                        variant={plg.installed ? "secondary" : "primary"}
+                        size="xs"
+                        disabled={enterprisePaused}
+                        onClick={() => {
+                          if (!api) return;
+                          void api.togglePluginInstall(plg.id, !plg.installed).then(setData);
+                        }}
+                      >
+                        {plg.installed ? t("pluginsDisableBtn") : t("pluginsInstallBtn")}
+                      </Button>
+                    </div>
                   )}
                 </div>
               </Card>

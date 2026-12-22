@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Bell,
   Bot,
-  CheckCircle2,
   Cpu,
   Download,
   Droplets,
@@ -13,7 +12,6 @@ import {
   Monitor,
   Moon,
   Plus,
-  RefreshCw,
   Server,
   ShieldAlert,
   Sliders,
@@ -21,6 +19,10 @@ import {
   Sun,
   Zap,
 } from "lucide-react";
+import { LocalDeployWizard } from "./LocalDeployWizard";
+import { LocalServicesPanel } from "./LocalServicesPanel";
+import { RemoteAccessSection } from "./RemoteAccessSection";
+import { UpdatesSection } from "./UpdatesSection";
 import {
   Badge,
   Banner,
@@ -84,6 +86,8 @@ export interface SettingsViewProps {
   serverUrl: string;
   enterpriseName?: string | null;
   policyState?: string;
+  initialTab?: SettingsTabId | null;
+  initialPanel?: string | null;
   onChangeLocale: (locale: Locale) => void;
   onChangeAppearance: (appearance: AppearanceMode) => void;
   onChangeAccent: (accent: AccentColor) => void;
@@ -149,6 +153,8 @@ export function SettingsView({
   serverUrl,
   enterpriseName,
   policyState,
+  initialTab = null,
+  initialPanel = null,
   onChangeLocale,
   onChangeAppearance,
   onChangeAccent,
@@ -163,7 +169,7 @@ export function SettingsView({
     [isEnterprise, isHostedWeb],
   );
 
-  const [activeTab, setActiveTab] = useState<SettingsTabId>("general");
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab ?? "general");
   const [settings, setSettings] = useState<SettingsWorkspaceSnapshot | null>(null);
   const [pluginTools, setPluginTools] = useState<PluginCenterSnapshot | null>(null);
   const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView | null>(null);
@@ -172,7 +178,9 @@ export function SettingsView({
   const [shortcutError, setShortcutError] = useState<string | null>(null);
   const [botDockEnabled, setBotDockEnabled] = useState(false);
   const [notifyFeedback, setNotifyFeedback] = useState<string | null>(null);
-  const [updateCheckMessage, setUpdateCheckMessage] = useState<string | null>(null);
+  const [localDeployInSettingsOpen, setLocalDeployInSettingsOpen] = useState(
+    initialPanel === "deploy",
+  );
   const [addModelOpen, setAddModelOpen] = useState(false);
   const [newProviderName, setNewProviderName] = useState("");
   const [newProviderUrl, setNewProviderUrl] = useState("https://api.openai.com/v1");
@@ -180,6 +188,12 @@ export function SettingsView({
   const [loading, setLoading] = useState(false);
 
   const audioFormat = useMemo(() => detectPreferredAudioFormat(), []);
+
+  useEffect(() => {
+    if (initialTab && visibleTabs.includes(initialTab)) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, visibleTabs]);
 
   useEffect(() => {
     if (!visibleTabs.includes(activeTab)) {
@@ -973,65 +987,101 @@ export function SettingsView({
 
           {/* 7. SERVER */}
           {activeTab === "server" && settings && (
-            <Card className="p-5 space-y-4" data-testid="settings-server-panel">
-              <h2 className="text-h2 text-[var(--text-primary)]">{t("settingsServerTitle")}</h2>
-              {isEnterprise && (
-                <Banner tone="warning" heading={t("settingsServerEnterpriseHeading")}>
-                  {t("settingsServerEnterpriseNote")}
-                </Banner>
-              )}
-              <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-1">
-                <div className="text-micro text-[var(--text-tertiary)]">{t("serverUrlLabel")}</div>
-                <div className="font-mono text-body-sm text-[var(--text-primary)]">
-                  {serverUrl || "Same-Origin"}
-                </div>
-              </div>
-
-              {!isEnterprise && (
-                <div className="space-y-1.5">
-                  <div className="text-body-sm text-[var(--text-secondary)]">
-                    {t("settingsServerSandboxLabel")}
+            <div className="space-y-4">
+              <Card className="p-5 space-y-4" data-testid="settings-server-panel">
+                <h2 className="text-h2 text-[var(--text-primary)]">{t("settingsServerTitle")}</h2>
+                {isEnterprise && (
+                  <Banner tone="warning" heading={t("settingsServerEnterpriseHeading")}>
+                    {t("settingsServerEnterpriseNote")}
+                  </Banner>
+                )}
+                <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-1">
+                  <div className="text-micro text-[var(--text-tertiary)]">{t("serverUrlLabel")}</div>
+                  <div className="font-mono text-body-sm text-[var(--text-primary)]">
+                    {serverUrl || "Same-Origin"}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {SANDBOX_MODES.map((mode) => (
+                </div>
+
+                {!isEnterprise && (
+                  <div className="space-y-1.5">
+                    <div className="text-body-sm text-[var(--text-secondary)]">
+                      {t("settingsServerSandboxLabel")}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SANDBOX_MODES.map((mode) => (
+                        <Button
+                          key={mode}
+                          size="xs"
+                          variant={
+                            settings.serverRuntime.sandboxMode === mode ? "primary" : "secondary"
+                          }
+                          onClick={() => {
+                            if (!api) return;
+                            void api.updateServerRuntime({ sandboxMode: mode }).then(setSettings);
+                          }}
+                        >
+                          {mode === "none" ? t("settingsServerSandboxNone") : mode}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
+                  <span className="text-body-sm text-[var(--text-secondary)]">
+                    {t("settingsServerResolutionLabel")}
+                  </span>
+                  <SegmentedControl<"1280x800" | "1440x900" | "1920x1080">
+                    ariaLabel={t("settingsServerResolutionLabel")}
+                    size="xs"
+                    value={settings.serverRuntime.cloudDesktopResolution}
+                    onChange={(cloudDesktopResolution) => {
+                      if (!api || enterprisePaused) return;
+                      void api.updateServerRuntime({ cloudDesktopResolution }).then(setSettings);
+                    }}
+                    options={[
+                      { value: "1280x800", label: "1280×800" },
+                      { value: "1440x900", label: "1440×900" },
+                      { value: "1920x1080", label: "1920×1080" },
+                    ]}
+                  />
+                </div>
+              </Card>
+
+              {!isHostedWeb && !isEnterprise && (
+                <>
+                  {localDeployInSettingsOpen ? (
+                    <LocalDeployWizard
+                      locale={locale}
+                      bridge={bridge}
+                      onClose={() => setLocalDeployInSettingsOpen(false)}
+                    />
+                  ) : (
+                    <div className="flex justify-end">
                       <Button
-                        key={mode}
+                        variant="secondary"
                         size="xs"
-                        variant={
-                          settings.serverRuntime.sandboxMode === mode ? "primary" : "secondary"
-                        }
-                        onClick={() => {
-                          if (!api) return;
-                          void api.updateServerRuntime({ sandboxMode: mode }).then(setSettings);
-                        }}
+                        onClick={() => setLocalDeployInSettingsOpen(true)}
                       >
-                        {mode === "none" ? t("settingsServerSandboxNone") : mode}
+                        {t("settingsServerLocalDeployBtn")}
                       </Button>
-                    ))}
-                  </div>
-                </div>
+                    </div>
+                  )}
+                  <LocalServicesPanel
+                    serverUrl={serverUrl}
+                    isEnterprise={isEnterprise}
+                    locale={locale}
+                    initialPanel={initialPanel}
+                    bridge={bridge}
+                  />
+                  <RemoteAccessSection
+                    serverUrl={serverUrl}
+                    locale={locale}
+                    bridge={bridge}
+                  />
+                </>
               )}
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
-                <span className="text-body-sm text-[var(--text-secondary)]">
-                  {t("settingsServerResolutionLabel")}
-                </span>
-                <SegmentedControl<"1280x800" | "1440x900" | "1920x1080">
-                  ariaLabel={t("settingsServerResolutionLabel")}
-                  size="xs"
-                  value={settings.serverRuntime.cloudDesktopResolution}
-                  onChange={(cloudDesktopResolution) => {
-                    if (!api || enterprisePaused) return;
-                    void api.updateServerRuntime({ cloudDesktopResolution }).then(setSettings);
-                  }}
-                  options={[
-                    { value: "1280x800", label: "1280×800" },
-                    { value: "1440x900", label: "1440×900" },
-                    { value: "1920x1080", label: "1920×1080" },
-                  ]}
-                />
-              </div>
-            </Card>
+            </div>
           )}
 
           {/* 8. TOOLS & APPROVALS (LazyToolCatalog — read-only in Enterprise space) */}
@@ -1222,71 +1272,13 @@ export function SettingsView({
 
           {/* 11. UPDATES */}
           {activeTab === "updates" && settings && (
-            <Card className="p-5 space-y-4" data-testid="settings-updates-panel">
-              <h2 className="text-h2 text-[var(--text-primary)]">{t("settingsUpdatesTitle")}</h2>
-              <div className="space-y-3">
-                {!isHostedWeb && (
-                  <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="text-body-sm font-medium text-[var(--text-primary)]">
-                        {t("settingsUpdatesDesktopTitle")}
-                      </div>
-                      <div className="text-caption font-mono text-[var(--text-tertiary)]">
-                        {settings.serverRuntime.desktopVersion}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-caption text-[var(--text-secondary)]">
-                        {t("settingsUpdatesTrackLabel")}
-                      </span>
-                      <SegmentedControl<"stable" | "beta">
-                        ariaLabel={t("settingsUpdatesTrackLabel")}
-                        size="xs"
-                        value={settings.serverRuntime.updateTrack}
-                        onChange={(updateTrack) => {
-                          if (!api) return;
-                          void api.updateServerRuntime({ updateTrack }).then(setSettings);
-                        }}
-                        options={[
-                          { value: "stable", label: "Stable" },
-                          { value: "beta", label: "Beta" },
-                        ]}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-body-sm font-medium text-[var(--text-primary)]">
-                      {t("settingsUpdatesServerTitle")}
-                    </div>
-                    <div className="text-caption font-mono text-[var(--text-tertiary)]">
-                      {settings.serverRuntime.instanceVersion}
-                    </div>
-                  </div>
-                  {isEnterprise ? (
-                    <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
-                  ) : (
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      leftIcon={<RefreshCw strokeWidth={1.75} />}
-                      onClick={() => setUpdateCheckMessage(t("settingsUpdatesPendingChannel"))}
-                    >
-                      {t("settingsUpdatesCheckBtn")}
-                    </Button>
-                  )}
-                </div>
-
-                {updateCheckMessage && (
-                  <div className="flex items-center gap-2 text-caption text-[var(--text-secondary)]">
-                    <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                    <span>{updateCheckMessage}</span>
-                  </div>
-                )}
-              </div>
-            </Card>
+            <UpdatesSection
+              locale={locale}
+              isHostedWeb={isHostedWeb}
+              isEnterprise={isEnterprise}
+              serverInstanceVersion={settings.serverRuntime.instanceVersion}
+              bridge={bridge}
+            />
           )}
         </div>
       </div>

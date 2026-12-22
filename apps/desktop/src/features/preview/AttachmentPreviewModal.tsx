@@ -16,6 +16,7 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 import type { PreviewDocumentTarget } from "../../lib/types";
+import { AssetActions } from "./AssetActions";
 import { RichMarkdown } from "./RichMarkdown";
 
 const SHEET_PAGE_SIZE = 200;
@@ -570,6 +571,7 @@ export function AttachmentPreviewModal({
                   {t("previewDownloadBtn")}
                 </Button>
               )}
+              <AssetActions fileName={doc.name} bytes={resolvedBytes} locale={locale} />
             </div>
           </div>
 
