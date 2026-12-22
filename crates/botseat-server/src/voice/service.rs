@@ -17,10 +17,10 @@ use botseat_core::models::{EnqueueJob, VoiceSession, VoiceTurn};
 use botseat_core::voice::{
     CreateVoiceSessionRequest, LiveVoiceSeedContext, LiveVoiceSeedInput,
     MAX_GROUP_VOICE_PARTICIPANTS, VOICE_MAX_CONCURRENT_SESSIONS, VOICE_MAX_SESSION_MS,
-    VOICE_SUBPROTOCOL, VOICE_TICKET_PREFIX, VoiceAudioConfig, VoiceDataLocation, VoiceFeature,
-    VoiceParticipant, VoiceProviderKind, VoiceRouteSummary, VoiceSessionLimits,
-    VoiceSessionTicketView, build_live_voice_seed_context, resolve_effective_realtime_engine,
-    resolve_voice_responders, voice_turn_client_id,
+    VOICE_SUBPROTOCOL, VOICE_TICKET_PREFIX, VoiceAudioConfig, VoiceCapabilitiesView,
+    VoiceDataLocation, VoiceFeature, VoiceParticipant, VoiceProviderKind, VoiceRouteSummary,
+    VoiceSessionLimits, VoiceSessionTicketView, build_live_voice_seed_context,
+    resolve_effective_realtime_engine, resolve_voice_responders, voice_turn_client_id,
 };
 use botseat_db::{JobQueueRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo, VoiceRepo};
 use botseat_messaging::voice::{
@@ -37,6 +37,7 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
+use crate::host_bridge::HostBridgeState;
 use crate::model_gateway::hub_client::HubModelClient;
 use crate::screen_vnc::normalize_vnc_origin;
 use crate::voice::brain::{HttpStreamInferClient, RealtimeVoiceBrain, StreamInferClient};
@@ -54,6 +55,7 @@ use crate::voice::enterprise_gateway::{
     require_personal_voice_surface,
 };
 use crate::voice::gemini_live_session::{GeminiLiveConfig, GeminiLiveSession};
+use crate::voice::host_bridge_adapter::HostBridgeLiveScreenBridge;
 use crate::voice::live_screen::{DisconnectedScreenBridge, LiveScreenBridge, LiveVoiceScreen};
 use crate::voice::local_client::VoiceLocalClient;
 use crate::voice::settings::{EffectiveVoiceRuntimePlan, VoiceSettingsService};
@@ -113,6 +115,7 @@ pub struct VoiceService {
     pool: PgPool,
     config: Arc<ServerConfig>,
     hub_client: Arc<HubModelClient>,
+    host_bridge: Option<Arc<HostBridgeState>>,
     settings: Arc<VoiceSettingsService>,
     snapshots: Mutex<HashMap<Uuid, VoiceSessionSnapshot>>,
     tickets: Mutex<HashMap<String, PendingVoiceTicket>>,
@@ -133,6 +136,7 @@ impl VoiceService {
             pool,
             config,
             hub_client,
+            host_bridge: None,
             settings,
             snapshots: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
@@ -140,6 +144,17 @@ impl VoiceService {
             probe_cancel: Mutex::new(CancellationToken::new()),
             overrides: Mutex::new(VoiceRuntimeOverrides::default()),
         }
+    }
+
+    pub fn with_host_bridge(
+        pool: PgPool,
+        config: Arc<ServerConfig>,
+        hub_client: Arc<HubModelClient>,
+        host_bridge: Arc<HostBridgeState>,
+    ) -> Self {
+        let mut svc = Self::new(pool, config, hub_client);
+        svc.host_bridge = Some(host_bridge);
+        svc
     }
 
     pub fn with_local_client(
@@ -157,6 +172,7 @@ impl VoiceService {
             pool,
             config,
             hub_client,
+            host_bridge: None,
             settings,
             snapshots: Mutex::new(HashMap::new()),
             tickets: Mutex::new(HashMap::new()),
@@ -188,15 +204,29 @@ impl VoiceService {
     }
 
     pub async fn is_screen_bridge_connected(&self) -> bool {
+        self.is_screen_bridge_available(None, None).await
+    }
+
+    pub async fn is_screen_bridge_available(
+        &self,
+        owner_user_id: Option<&str>,
+        bot_id: Option<Uuid>,
+    ) -> bool {
         if self.config.is_enterprise() {
             return false;
         }
-        self.overrides
-            .lock()
-            .await
-            .screen_bridge
-            .as_ref()
-            .is_some_and(|b| b.is_connected())
+        if let Some(override_bridge) = self.overrides.lock().await.screen_bridge.clone() {
+            return override_bridge
+                .is_available_for_context(owner_user_id, bot_id)
+                .await;
+        }
+        if let Some(hb) = &self.host_bridge {
+            let adapter = HostBridgeLiveScreenBridge::new(self.pool.clone(), Arc::clone(hb), false);
+            return adapter
+                .is_available_for_context(owner_user_id, bot_id)
+                .await;
+        }
+        false
     }
 
     /// Spawn background 60-second sweeper reclaiming expired voice sessions & `voice-local` leases (`P1-3`).
@@ -273,18 +303,33 @@ impl VoiceService {
     // ------------------------------------------------------------------------
 
     pub async fn get_settings_view(&self) -> ApiResult<Value> {
+        self.get_settings_view_for_user(None).await
+    }
+
+    pub async fn get_settings_view_for_user(
+        &self,
+        owner_user_id: Option<&str>,
+    ) -> ApiResult<Value> {
         if self.config.is_enterprise() {
             return Ok(build_enterprise_voice_settings_view(&self.hub_client, &self.config).await);
         }
         let stream_ok = self.is_stream_infer_available().await;
-        let screen_ok = self.is_screen_bridge_connected().await;
+        let screen_ok = self.is_screen_bridge_available(owner_user_id, None).await;
         self.settings.get_public_view(stream_ok, screen_ok).await
     }
 
     pub async fn put_settings(&self, body: &Value) -> ApiResult<Value> {
+        self.put_settings_for_user(body, None).await
+    }
+
+    pub async fn put_settings_for_user(
+        &self,
+        body: &Value,
+        owner_user_id: Option<&str>,
+    ) -> ApiResult<Value> {
         require_personal_voice_surface(&self.config, "voice_settings")?;
         let stream_ok = self.is_stream_infer_available().await;
-        let screen_ok = self.is_screen_bridge_connected().await;
+        let screen_ok = self.is_screen_bridge_available(owner_user_id, None).await;
 
         self.settings
             .save_settings(
@@ -616,6 +661,7 @@ impl VoiceService {
             stt_stage,
             tts_stage,
             engine,
+            engine_supports_screen,
             uses_cloud_or_compat,
             provider_label,
             route_summary,
@@ -644,6 +690,7 @@ impl VoiceService {
                 bundle.stt,
                 bundle.tts,
                 "classic".to_owned(),
+                false,
                 true,
                 "hub_managed".to_owned(),
                 summary,
@@ -679,7 +726,7 @@ impl VoiceService {
             }
 
             let stream_ok = self.is_stream_infer_available().await;
-            let (engine_str, _screen_ok) = resolve_effective_realtime_engine(
+            let (engine_str, screen_ok) = resolve_effective_realtime_engine(
                 plan.realtime_mode,
                 false,
                 is_group,
@@ -769,6 +816,7 @@ impl VoiceService {
                 stt_stage,
                 tts_stage,
                 engine_str.to_owned(),
+                screen_ok,
                 uses_cloud_or_compat,
                 summary.stt_kind.as_str().to_owned(),
                 summary,
@@ -810,6 +858,23 @@ impl VoiceService {
             updated_at: now,
         };
         voice_repo.create_session(&session_row).await?;
+
+        let screen_control_ok =
+            if !self.config.is_enterprise() && !is_group && engine_supports_screen {
+                self.is_screen_bridge_available(Some(&auth.user_id), Some(req.bot_id))
+                    .await
+            } else {
+                false
+            };
+        let session_capabilities = VoiceCapabilitiesView {
+            realtime_voice: true,
+            screen_control: screen_control_ok,
+            managed_models: !self.config.is_enterprise(),
+            push_to_talk: true,
+            pause_output: true,
+            split_speech: true,
+            effective_engine: engine.clone(),
+        };
 
         let settings_epoch = self.settings.current_epoch();
         let snapshot = VoiceSessionSnapshot {
@@ -864,6 +929,7 @@ impl VoiceService {
             output: VoiceAudioConfig::default_output(),
             limits: VoiceSessionLimits::default(),
             route_summary: Some(route_summary),
+            capabilities: Some(session_capabilities),
             path: format!("/api/v0/voice/sessions/{session_id}/stream"),
             protocols: vec![
                 VOICE_SUBPROTOCOL.to_owned(),
@@ -955,6 +1021,23 @@ impl VoiceService {
             .get("routeSummary")
             .and_then(|v| serde_json::from_value::<VoiceRouteSummary>(v.clone()).ok());
 
+        let screen_control_ok = if !snap.is_enterprise && !snap.is_group && snap.engine != "classic"
+        {
+            self.is_screen_bridge_available(Some(&auth.user_id), Some(snap.bot_id))
+                .await
+        } else {
+            false
+        };
+        let reconnect_capabilities = VoiceCapabilitiesView {
+            realtime_voice: true,
+            screen_control: screen_control_ok,
+            managed_models: !snap.is_enterprise,
+            push_to_talk: true,
+            pause_output: true,
+            split_speech: true,
+            effective_engine: snap.engine.clone(),
+        };
+
         Ok(VoiceSessionTicketView {
             id: session_id,
             bot_id: snap.bot_id,
@@ -967,6 +1050,7 @@ impl VoiceService {
             output: VoiceAudioConfig::default_output(),
             limits: VoiceSessionLimits::default(),
             route_summary,
+            capabilities: Some(reconnect_capabilities),
             path: format!("/api/v0/voice/sessions/{session_id}/stream"),
             protocols: vec![
                 VOICE_SUBPROTOCOL.to_owned(),
@@ -1087,10 +1171,23 @@ impl VoiceService {
         let (live_wiring, seed_context) =
             if !snap.is_enterprise && !snap.is_group && snap.engine != "classic" {
                 let seed = self.build_seed_context(snap.bot_id, snap.channel_id).await;
-                let screen_bridge: Arc<dyn LiveScreenBridge> = overrides
-                    .screen_bridge
-                    .unwrap_or_else(|| Arc::new(DisconnectedScreenBridge));
-                let screen_bridge_connected = screen_bridge.is_connected();
+                let screen_bridge: Arc<dyn LiveScreenBridge> = match overrides.screen_bridge {
+                    Some(b) => b,
+                    None => match &self.host_bridge {
+                        Some(hb) => Arc::new(HostBridgeLiveScreenBridge::for_session(
+                            self.pool.clone(),
+                            Arc::clone(hb),
+                            snap.is_enterprise,
+                            snap.owner_user_id.clone(),
+                            snap.bot_id,
+                            session_id,
+                        )),
+                        None => Arc::new(DisconnectedScreenBridge),
+                    },
+                };
+                let screen_bridge_connected = screen_bridge
+                    .is_available_for_context(Some(&snap.owner_user_id), Some(snap.bot_id))
+                    .await;
                 let screen = Arc::new(LiveVoiceScreen::new(
                     session_id.to_string(),
                     snap.is_enterprise,

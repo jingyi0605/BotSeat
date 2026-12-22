@@ -4,6 +4,8 @@
 //! and `LiveVoiceDigestService` (idempotent cursor key, 3x retry, 32-entry bounded DLQ)
 //! (`Spec 009`, Task 4.4 & 4.5 / `FP-070` + Requirement 5).
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -452,16 +454,18 @@ async fn live_screen_emergency_stop_password_redaction_confirmation_bg_tasks_and
 async fn live_voice_periodic_digest_pg_turn_persistence_pg_bg_dispatcher_and_debounce() {
     use botseat_core::enums::VoiceSessionStatus;
     use botseat_core::models::VoiceSession;
-    use botseat_db::{PgPoolFactory, VoiceRepo, run_migrations};
+    use botseat_db::{VoiceRepo, run_migrations};
     use botseat_server::voice::coordinator::{
         PgBackgroundTaskDispatcher, PgLiveTurnPersistenceSink,
     };
     use chrono::Utc;
     use sqlx::Row;
 
-    let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must be set (run via bash scripts/test-db.sh)");
-    let pool = PgPoolFactory::connect_test(&url).await.unwrap();
+    assert!(
+        std::env::var("TEST_DATABASE_URL").is_ok(),
+        "TEST_DATABASE_URL must be set (run via bash scripts/test-db.sh)"
+    );
+    let pool = common::create_isolated_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
     let owner = format!("live-owner-{}", new_uuid_v7());
@@ -628,16 +632,25 @@ async fn live_voice_periodic_digest_pg_turn_persistence_pg_bg_dispatcher_and_deb
 
     // Verify `turn.completed` emitted with persisted assistantMessageIds (`P1-5`)
     let mut saw_turn_done = false;
-    while let Ok(item) = out_rx.try_recv() {
-        if let OutboundWsItem::Control(VoiceServerPayload::TurnCompleted {
-            turn_id: tid,
-            assistant_message_ids,
-            ..
-        }) = item
-            && tid == turn_id
-        {
-            assert!(!assistant_message_ids.is_empty());
-            saw_turn_done = true;
+    let turn_done_deadline = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(turn_done_deadline);
+    loop {
+        tokio::select! {
+            _ = &mut turn_done_deadline => break,
+            item = out_rx.recv() => {
+                let Some(item) = item else { break };
+                if let OutboundWsItem::Control(VoiceServerPayload::TurnCompleted {
+                    turn_id: tid,
+                    assistant_message_ids,
+                    ..
+                }) = item
+                    && tid == turn_id
+                {
+                    assert!(!assistant_message_ids.is_empty());
+                    saw_turn_done = true;
+                    break;
+                }
+            }
         }
     }
     assert!(saw_turn_done);

@@ -823,6 +823,8 @@ pub struct CreateHostGrantRequest {
     #[serde(default)]
     pub allow_file_transfer: bool,
     #[serde(default)]
+    pub allow_screen_control: bool,
+    #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
 }
 
@@ -876,7 +878,7 @@ pub async fn create_host_machine_grant(
             "scopeType must be 'task' or 'bot' with a non-empty scopeId",
         ));
     }
-    if req.allowed_capabilities.is_empty() {
+    if req.allowed_capabilities.is_empty() && !req.allow_screen_control {
         return Err(ApiError::bad_request(
             "invalid_grant_capabilities",
             "allowedCapabilities must not be empty",
@@ -914,6 +916,16 @@ pub async fn create_host_machine_grant(
         if !trimmed.is_empty() && !caps.iter().any(|existing| existing == trimmed) {
             caps.push(trimmed.to_owned());
         }
+    }
+    if req.allow_screen_control
+        && !caps.iter().any(|c| {
+            c == "*"
+                || c.eq_ignore_ascii_case("HostScreen")
+                || c.eq_ignore_ascii_case("screen_control")
+                || c.eq_ignore_ascii_case("allow_screen_control")
+        })
+    {
+        caps.push("HostScreen".to_owned());
     }
     if caps.is_empty() {
         return Err(ApiError::bad_request(

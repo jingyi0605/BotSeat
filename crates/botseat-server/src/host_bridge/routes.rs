@@ -574,6 +574,8 @@ pub struct ScreenHeartbeatInput {
     pub screen_recording: bool,
     #[serde(default)]
     pub accessibility: bool,
+    #[serde(default)]
+    pub routes_ready: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -605,6 +607,9 @@ pub async fn channel_heartbeat(
         && let Some(ref scr) = req.screen
         && !scr.enabled
     {
+        state
+            .host_bridge
+            .notify_screen_revoked(machine.machine_id, "screen_off");
         state
             .host_bridge
             .screen_stream
@@ -653,6 +658,9 @@ pub async fn channel_poll(
         && let Some(ref scr) = req.screen
         && !scr.enabled
     {
+        state
+            .host_bridge
+            .notify_screen_revoked(machine.machine_id, "screen_off");
         state
             .host_bridge
             .screen_stream
@@ -2157,6 +2165,7 @@ fn build_updated_capabilities(
             screen_recording: scr.screen_recording,
             accessibility: scr.accessibility,
         },
+        routes_ready: scr.routes_ready,
     });
     serde_json::to_value(&caps).ok()
 }

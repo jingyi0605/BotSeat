@@ -20,7 +20,7 @@ use botseat_db::{JobQueueRepo, Spec005ChatRepo, VoiceRepo};
 use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -397,6 +397,7 @@ pub struct LiveVoiceCoordinator {
     turn_persistence: Option<Arc<dyn LiveTurnPersistenceSink>>,
     out_tx: mpsc::UnboundedSender<OutboundWsItem>,
     online: Arc<AtomicBool>,
+    frame_pump_cancel: Arc<Mutex<Option<CancellationToken>>>,
     cancel: CancellationToken,
 }
 
@@ -422,6 +423,7 @@ impl LiveVoiceCoordinator {
             turn_persistence: None,
             out_tx,
             online: Arc::new(AtomicBool::new(true)),
+            frame_pump_cancel: Arc::new(Mutex::new(None)),
             cancel,
         }
     }
@@ -469,6 +471,112 @@ impl LiveVoiceCoordinator {
             });
         }
 
+        // 3-second frame stall watchdog -> transitions active screen control to `degraded` (`FP-070`)
+        {
+            let stall_screen = Arc::clone(&self.screen);
+            let stall_out = self.out_tx.clone();
+            let stall_cancel = self.cancel.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = stall_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            if stall_screen.check_frame_stall().await {
+                                let (_, _, mid) = stall_screen.current_state().await;
+                                let _ = stall_out.send(OutboundWsItem::Control(
+                                    VoiceServerPayload::ScreenControlState {
+                                        enabled: true,
+                                        state: ScreenControlStateKind::Degraded,
+                                        machine_id: mid,
+                                        reason_code: Some("screen_frame_stalled".to_owned()),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Real-time host machine / grant revocation watcher (`Spec 009` <-> `Spec 013`)
+        if let Some(mut rev_rx) = self.screen.subscribe_revocations() {
+            let rev_screen = Arc::clone(&self.screen);
+            let rev_brain = Arc::clone(&self.brain);
+            let rev_media = self.media.clone();
+            let rev_out = self.out_tx.clone();
+            let rev_pump = Arc::clone(&self.frame_pump_cancel);
+            let rev_cancel = self.cancel.clone();
+            let rev_sid = self.session_id;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rev_cancel.cancelled() => break,
+                        res = rev_rx.recv() => {
+                            match res {
+                                Ok((revoked_mid, reason)) => {
+                                    if let Some(mid_str) = rev_screen.handle_host_revoked(revoked_mid).await {
+                                        if let Some(prev) = rev_pump.lock().await.take() {
+                                            prev.cancel();
+                                        }
+                                        rev_brain.interrupt().await;
+                                        let _ = rev_media.stop_generation(AudioStopReason::Stop, None).await;
+                                        tracing::info!(
+                                            session_id = %rev_sid,
+                                            machine_id = %revoked_mid,
+                                            reason_code = %reason,
+                                            "Active voice screen control aborted due to host/grant revocation"
+                                        );
+                                        let _ = rev_out.send(OutboundWsItem::Control(
+                                            VoiceServerPayload::ScreenControlState {
+                                                enabled: false,
+                                                state: ScreenControlStateKind::Off,
+                                                machine_id: Some(mid_str),
+                                                reason_code: Some(reason),
+                                            },
+                                        ));
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                    // P2-5: Re-verify bound machine eligibility after lag so a
+                                    // missed revocation event can never leave screen control active!
+                                    if let Some((mid_str, reason)) =
+                                        rev_screen.verify_bound_machine_or_revoke().await
+                                    {
+                                        if let Some(prev) = rev_pump.lock().await.take() {
+                                            prev.cancel();
+                                        }
+                                        rev_brain.interrupt().await;
+                                        let _ = rev_media
+                                            .stop_generation(AudioStopReason::Stop, None)
+                                            .await;
+                                        tracing::warn!(
+                                            session_id = %rev_sid,
+                                            machine_id = %mid_str,
+                                            skipped,
+                                            reason_code = %reason,
+                                            "Active voice screen control aborted after lagged revocation re-check"
+                                        );
+                                        let _ = rev_out.send(OutboundWsItem::Control(
+                                            VoiceServerPayload::ScreenControlState {
+                                                enabled: false,
+                                                state: ScreenControlStateKind::Off,
+                                                machine_id: Some(mid_str),
+                                                reason_code: Some(reason),
+                                            },
+                                        ));
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         let session_id = self.session_id;
         let brain = Arc::clone(&self.brain);
         let screen = Arc::clone(&self.screen);
@@ -478,6 +586,7 @@ impl LiveVoiceCoordinator {
         let turn_persistence = self.turn_persistence.clone();
         let out_tx = self.out_tx.clone();
         let online = Arc::clone(&self.online);
+        let frame_pump_cancel = Arc::clone(&self.frame_pump_cancel);
         let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
@@ -492,22 +601,27 @@ impl LiveVoiceCoordinator {
             } {
                 match ev {
                     BrainEvent::UserPartial { turn_id, text } => {
-                        if screen.hear_emergency_stop(&text).await {
-                            brain.interrupt().await;
-                            let _ = media.stop_generation(AudioStopReason::Stop, None).await;
+                        if let Some(mid) = screen.mark_emergency_stop_if_matched(&text).await {
+                            // P2-3: Immediately notify client + stop local audio + interrupt brain
+                            // in parallel with dispatching host emergency stop!
+                            let _ = out_tx.send(OutboundWsItem::Control(
+                                VoiceServerPayload::ScreenControlState {
+                                    enabled: true,
+                                    state: ScreenControlStateKind::Stopped,
+                                    machine_id: mid.clone(),
+                                    reason_code: Some("user_stopped".to_owned()),
+                                },
+                            ));
+                            let _ = tokio::join!(
+                                brain.interrupt(),
+                                media.stop_generation(AudioStopReason::Stop, None),
+                                screen.dispatch_emergency_stop(mid.as_deref(), "user_stopped"),
+                            );
                             tracing::info!(
                                 session_id = %session_id,
                                 reason_code = "user_stopped",
                                 "Emergency stop triggered from partial transcript"
                             );
-                            let _ = out_tx.send(OutboundWsItem::Control(
-                                VoiceServerPayload::ScreenControlState {
-                                    enabled: true,
-                                    state: ScreenControlStateKind::Stopped,
-                                    machine_id: screen.current_state().await.2,
-                                    reason_code: Some("user_stopped".to_owned()),
-                                },
-                            ));
                         }
                         let _ = out_tx.send(OutboundWsItem::Control(
                             VoiceServerPayload::TranscriptPartial {
@@ -600,6 +714,8 @@ impl LiveVoiceCoordinator {
                             bg_dispatcher.as_ref(),
                             &out_tx,
                             &online,
+                            &frame_pump_cancel,
+                            &cancel,
                         )
                         .await;
                         let tool_dispatch_ms = t0.elapsed().as_millis() as u64;
@@ -672,26 +788,28 @@ impl LiveVoiceCoordinator {
 
     /// Model-free `<200ms` emergency stop hook called directly from `VoiceTurnController::on_partial`.
     pub async fn on_partial_transcript(&self, text: &str) -> bool {
-        if self.screen.hear_emergency_stop(text).await {
-            self.brain.interrupt().await;
-            let _ = self
-                .media
-                .stop_generation(AudioStopReason::Stop, None)
-                .await;
+        if let Some(mid) = self.screen.mark_emergency_stop_if_matched(text).await {
+            // P2-3: Emit `Stopped`, stop audio, and interrupt brain immediately in parallel with
+            // dispatching the host-side emergency stop so stop latency never waits on host RTT.
+            let _ = self.out_tx.send(OutboundWsItem::Control(
+                VoiceServerPayload::ScreenControlState {
+                    enabled: true,
+                    state: ScreenControlStateKind::Stopped,
+                    machine_id: mid.clone(),
+                    reason_code: Some("user_stopped".to_owned()),
+                },
+            ));
+            let _ = tokio::join!(
+                self.brain.interrupt(),
+                self.media.stop_generation(AudioStopReason::Stop, None),
+                self.screen
+                    .dispatch_emergency_stop(mid.as_deref(), "user_stopped"),
+            );
             tracing::info!(
                 session_id = %self.session_id,
                 reason_code = "user_stopped",
                 "Emergency stop triggered from partial STT hook"
             );
-            let (_, _, mid) = self.screen.current_state().await;
-            let _ = self.out_tx.send(OutboundWsItem::Control(
-                VoiceServerPayload::ScreenControlState {
-                    enabled: true,
-                    state: ScreenControlStateKind::Stopped,
-                    machine_id: mid,
-                    reason_code: Some("user_stopped".to_owned()),
-                },
-            ));
             return true;
         }
         false
@@ -709,7 +827,22 @@ impl LiveVoiceCoordinator {
     }
 
     pub async fn ingest_host_frame(&self, jpeg_bytes: &[u8]) {
-        if let Some((b64, ax)) = self.screen.ingest_host_frame(jpeg_bytes).await {
+        let (pushed, recovered) = self
+            .screen
+            .ingest_host_frame_with_recovery(jpeg_bytes)
+            .await;
+        if recovered {
+            let (_, _, mid) = self.screen.current_state().await;
+            let _ = self.out_tx.send(OutboundWsItem::Control(
+                VoiceServerPayload::ScreenControlState {
+                    enabled: true,
+                    state: ScreenControlStateKind::Active,
+                    machine_id: mid,
+                    reason_code: None,
+                },
+            ));
+        }
+        if let Some((b64, ax)) = pushed {
             self.brain.update_screen_frame(b64, ax).await;
         }
     }
@@ -724,14 +857,27 @@ impl LiveVoiceCoordinator {
             .screen
             .set_enabled(enabled, machine_id.clone(), instant_commands)
             .await;
-        if active && let Ok((_ver, summary)) = self.screen.refresh_controls().await {
-            self.brain.update_screen_frame(String::new(), summary).await;
+        let resolved_mid = self.screen.current_state().await.2.or(machine_id);
+        if active {
+            if let Ok((_ver, summary)) = self.screen.refresh_controls().await {
+                self.brain.update_screen_frame(String::new(), summary).await;
+            }
+            spawn_screen_frame_pump(
+                Arc::clone(&self.screen),
+                Arc::clone(&self.brain),
+                self.out_tx.clone(),
+                Arc::clone(&self.frame_pump_cancel),
+                self.cancel.clone(),
+            )
+            .await;
+        } else if let Some(prev) = self.frame_pump_cancel.lock().await.take() {
+            prev.cancel();
         }
         let _ = self.out_tx.send(OutboundWsItem::Control(
             VoiceServerPayload::ScreenControlState {
                 enabled: active,
                 state,
-                machine_id,
+                machine_id: resolved_mid,
                 reason_code,
             },
         ));
@@ -756,10 +902,78 @@ impl LiveVoiceCoordinator {
     pub async fn shutdown(&self) {
         self.online.store(false, Ordering::SeqCst);
         self.cancel.cancel();
+        if let Some(prev) = self.frame_pump_cancel.lock().await.take() {
+            prev.cancel();
+        }
         let _ = self.screen.set_enabled(false, None, None).await;
         self.brain.close().await;
         let _ = self.digest.flush().await;
     }
+}
+
+/// Start (or replace) the background task forwarding in-memory frames from Spec 013
+/// `ScreenFrameStreamService` into `LiveVoiceScreen::ingest_host_frame_with_recovery` and
+/// `RealtimeVoiceBrain::update_screen_frame` (1fps throttled, zero disk persistence).
+async fn spawn_screen_frame_pump(
+    screen: Arc<LiveVoiceScreen>,
+    brain: Arc<dyn RealtimeVoiceBrain>,
+    out_tx: mpsc::UnboundedSender<OutboundWsItem>,
+    pump_slot: Arc<Mutex<Option<CancellationToken>>>,
+    parent_cancel: CancellationToken,
+) {
+    if let Some(prev) = pump_slot.lock().await.take() {
+        prev.cancel();
+    }
+    let Some((machine_id, sub_id, mut rx)) = screen.subscribe_frames().await else {
+        return;
+    };
+    let pump_cancel = parent_cancel.child_token();
+    *pump_slot.lock().await = Some(pump_cancel.clone());
+
+    tokio::spawn(async move {
+        use base64::Engine as _;
+
+        loop {
+            let frame_opt = tokio::select! {
+                _ = pump_cancel.cancelled() => None,
+                item = rx.recv() => item,
+            };
+            let Some(frame) = frame_opt else { break };
+            // P2-8: Ignore non-JPEG frames and strictly reject invalid base64 payloads.
+            if !frame.mime_type.eq_ignore_ascii_case("image/jpeg") {
+                continue;
+            }
+            let Ok(raw_bytes) =
+                base64::engine::general_purpose::STANDARD.decode(frame.data.as_bytes())
+            else {
+                tracing::warn!(
+                    machine_id = %machine_id,
+                    seq = frame.seq,
+                    "Dropping host screen frame with invalid base64 payload"
+                );
+                continue;
+            };
+            if raw_bytes.is_empty() {
+                continue;
+            }
+            let (pushed, recovered) = screen.ingest_host_frame_with_recovery(&raw_bytes).await;
+            if recovered {
+                let (_, _, mid) = screen.current_state().await;
+                let _ = out_tx.send(OutboundWsItem::Control(
+                    VoiceServerPayload::ScreenControlState {
+                        enabled: true,
+                        state: ScreenControlStateKind::Active,
+                        machine_id: mid,
+                        reason_code: None,
+                    },
+                ));
+            }
+            if let Some((b64, ax)) = pushed {
+                brain.update_screen_frame(b64, ax).await;
+            }
+        }
+        screen.unsubscribe_frames(machine_id, sub_id).await;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,6 +988,8 @@ async fn handle_tool_call(
     bg_dispatcher: Option<&Arc<dyn BackgroundTaskDispatcher>>,
     out_tx: &mpsc::UnboundedSender<OutboundWsItem>,
     online: &Arc<AtomicBool>,
+    frame_pump_cancel: &Arc<Mutex<Option<CancellationToken>>>,
+    parent_cancel: &CancellationToken,
 ) -> BrainToolResponse {
     match tool {
         "enable_screen_control" => {
@@ -782,11 +998,25 @@ async fn handle_tool_call(
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let (enabled, state, reason) = screen.set_enabled(true, mid.clone(), None).await;
+            let resolved_mid = screen.current_state().await.2.or(mid);
+            if enabled {
+                if let Ok((_ver, summary)) = screen.refresh_controls().await {
+                    brain.update_screen_frame(String::new(), summary).await;
+                }
+                spawn_screen_frame_pump(
+                    Arc::clone(screen),
+                    Arc::clone(brain),
+                    out_tx.clone(),
+                    Arc::clone(frame_pump_cancel),
+                    parent_cancel.clone(),
+                )
+                .await;
+            }
             let _ = out_tx.send(OutboundWsItem::Control(
                 VoiceServerPayload::ScreenControlState {
                     enabled,
                     state,
-                    machine_id: mid,
+                    machine_id: resolved_mid,
                     reason_code: reason.clone(),
                 },
             ));

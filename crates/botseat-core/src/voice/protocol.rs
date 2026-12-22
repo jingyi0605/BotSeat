@@ -469,6 +469,8 @@ pub struct VoiceSessionTicketView {
     pub limits: VoiceSessionLimits,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route_summary: Option<VoiceRouteSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<VoiceCapabilitiesView>,
     pub path: String,
     pub protocols: Vec<String>,
 }

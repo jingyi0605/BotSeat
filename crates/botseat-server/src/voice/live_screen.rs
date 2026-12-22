@@ -17,7 +17,10 @@ use botseat_core::voice::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::host_bridge::HostScreenLatestFrame;
 
 pub const MAX_AX_CONTROLS: usize = 80;
 pub const MAX_SCREEN_SEQUENCE_STEPS: usize = 32;
@@ -114,12 +117,48 @@ pub trait LiveScreenBridge: Send + Sync {
         true
     }
 
+    /// Async context-aware availability check (used by `HostBridgeLiveScreenBridge` to check
+    /// online authorized desktop machines for the owner/bot in personal space).
+    async fn is_available_for_context(
+        &self,
+        _owner_user_id: Option<&str>,
+        _bot_id: Option<Uuid>,
+    ) -> bool {
+        self.is_connected()
+    }
+
+    /// Resolve the concrete target machine identifier when enabling screen control.
+    async fn resolve_machine_id(
+        &self,
+        requested_machine_id: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        Ok(requested_machine_id.map(str::to_owned))
+    }
+
     async fn set_voice_session(
         &self,
         machine_id: Option<&str>,
         session_id: &str,
         enabled: bool,
     ) -> ScreenActionOutcome;
+
+    /// Synchronize a voice-observed frame geometry (`POST /v1/screen/sync-frame`) to the host.
+    async fn sync_frame(
+        &self,
+        _machine_id: Option<&str>,
+        _session_id: &str,
+        _frame_seq: u64,
+        _display: &str,
+        _width: u32,
+        _height: u32,
+    ) -> ScreenActionOutcome {
+        ScreenActionOutcome {
+            ok: true,
+            status: "ok".to_owned(),
+            reason_code: None,
+            message: None,
+        }
+    }
 
     async fn fetch_ax_controls(
         &self,
@@ -130,6 +169,22 @@ pub trait LiveScreenBridge: Send + Sync {
     -> ScreenActionOutcome;
 
     async fn emergency_stop(&self, machine_id: Option<&str>, reason: &str);
+
+    /// Subscribe to real-time in-memory screen frames published by the target host machine.
+    async fn subscribe_frames(
+        &self,
+        _machine_id: Option<&str>,
+    ) -> Option<(Uuid, Uuid, mpsc::Receiver<HostScreenLatestFrame>)> {
+        None
+    }
+
+    /// Unsubscribe a previously registered internal frame subscriber.
+    async fn unsubscribe_frames(&self, _machine_id: Uuid, _sub_id: Uuid) {}
+
+    /// Subscribe to host machine / grant revocation notifications `(machine_id, reason)`.
+    fn subscribe_revocations(&self) -> Option<broadcast::Receiver<(Uuid, String)>> {
+        None
+    }
 }
 
 /// Default bridge when no host macOS screen bridge is connected.
@@ -282,9 +337,20 @@ impl LiveVoiceScreen {
             );
         }
 
+        let resolved_machine_id = match self.bridge.resolve_machine_id(machine_id.as_deref()).await
+        {
+            Ok(mid) => mid,
+            Err(reason) => {
+                let mut st = self.state.lock().await;
+                st.enabled = false;
+                st.state = ScreenControlStateKind::Off;
+                return (false, ScreenControlStateKind::Off, Some(reason));
+            }
+        };
+
         let outcome = self
             .bridge
-            .set_voice_session(machine_id.as_deref(), &self.session_id, true)
+            .set_voice_session(resolved_machine_id.as_deref(), &self.session_id, true)
             .await;
         let mut st = self.state.lock().await;
         if let Some(ic) = instant_commands {
@@ -293,7 +359,7 @@ impl LiveVoiceScreen {
         if outcome.ok {
             st.enabled = true;
             st.state = ScreenControlStateKind::Active;
-            st.machine_id = machine_id;
+            st.machine_id = resolved_machine_id;
             st.last_frame_received_at = Some(Instant::now());
             (true, ScreenControlStateKind::Active, None)
         } else {
@@ -305,6 +371,92 @@ impl LiveVoiceScreen {
                 outcome.reason_code.or(Some(outcome.status)),
             )
         }
+    }
+
+    /// Synchronize observed frame geometry with the host screen controller (`sync-frame`).
+    pub async fn sync_frame(
+        &self,
+        frame_seq: u64,
+        display: &str,
+        width: u32,
+        height: u32,
+    ) -> ScreenActionOutcome {
+        if self.is_enterprise {
+            return ScreenActionOutcome {
+                ok: false,
+                status: "screen_space_unsupported".to_owned(),
+                reason_code: Some("screen_space_unsupported".to_owned()),
+                message: Some("Host screen control is disabled in enterprise space".to_owned()),
+            };
+        }
+        let mid = self.state.lock().await.machine_id.clone();
+        self.bridge
+            .sync_frame(
+                mid.as_deref(),
+                &self.session_id,
+                frame_seq,
+                display,
+                width,
+                height,
+            )
+            .await
+    }
+
+    /// Subscribe to real-time in-memory frames for the currently bound host machine.
+    pub async fn subscribe_frames(
+        &self,
+    ) -> Option<(Uuid, Uuid, mpsc::Receiver<HostScreenLatestFrame>)> {
+        let mid = self.state.lock().await.machine_id.clone();
+        self.bridge.subscribe_frames(mid.as_deref()).await
+    }
+
+    /// Unsubscribe from real-time host frames.
+    pub async fn unsubscribe_frames(&self, machine_id: Uuid, sub_id: Uuid) {
+        self.bridge.unsubscribe_frames(machine_id, sub_id).await;
+    }
+
+    /// Subscribe to host revocation broadcasts from the underlying bridge.
+    pub fn subscribe_revocations(&self) -> Option<broadcast::Receiver<(Uuid, String)>> {
+        self.bridge.subscribe_revocations()
+    }
+
+    /// Immediately converge local screen state to `Off` when the bound host machine or grant is revoked.
+    /// Returns `Some(machine_id)` if this session was actively bound to `revoked_machine_id`.
+    pub async fn handle_host_revoked(&self, revoked_machine_id: Uuid) -> Option<String> {
+        let mut st = self.state.lock().await;
+        let matches_bound = st
+            .machine_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .is_some_and(|mid| mid == revoked_machine_id);
+        if !st.enabled || !matches_bound {
+            return None;
+        }
+        st.enabled = false;
+        st.state = ScreenControlStateKind::Off;
+        st.machine_id.clone()
+    }
+
+    /// Re-verify whether the currently bound host machine is still online and authorized
+    /// (called on revocation broadcast lag, `P2-5`). If no longer eligible, immediately
+    /// converges state to `Off` and returns `Some((machine_id, reason_code))`.
+    pub async fn verify_bound_machine_or_revoke(&self) -> Option<(String, String)> {
+        let bound_mid = {
+            let st = self.state.lock().await;
+            if !st.enabled {
+                return None;
+            }
+            st.machine_id.clone()?
+        };
+        if let Err(reason) = self.bridge.resolve_machine_id(Some(&bound_mid)).await {
+            let mut st = self.state.lock().await;
+            if st.enabled && st.machine_id.as_deref() == Some(bound_mid.as_str()) {
+                st.enabled = false;
+                st.state = ScreenControlStateKind::Off;
+                return Some((bound_mid, reason));
+            }
+        }
+        None
     }
 
     /// Refresh and sanitize AX controls, bumping `controlVersion` monotonically.
@@ -328,29 +480,41 @@ impl LiveVoiceScreen {
     /// Accept a raw JPEG frame from host stream, enforcing 1fps throttle and change-only dedup.
     /// Returns `Some((jpeg_base64, ax_summary))` when the frame should be pushed to the brain.
     pub async fn ingest_host_frame(&self, jpeg_bytes: &[u8]) -> Option<(String, String)> {
+        self.ingest_host_frame_with_recovery(jpeg_bytes).await.0
+    }
+
+    /// Same as `ingest_host_frame`, also returning `true` if the screen state recovered from
+    /// `Degraded` back to `Active`.
+    pub async fn ingest_host_frame_with_recovery(
+        &self,
+        jpeg_bytes: &[u8],
+    ) -> (Option<(String, String)>, bool) {
         let now = Instant::now();
         let digest = sha256_hex(jpeg_bytes);
         let mut st = self.state.lock().await;
         if !st.enabled {
-            return None;
+            return (None, false);
         }
         st.last_frame_received_at = Some(now);
-        if st.state == ScreenControlStateKind::Degraded {
+        let recovered = if st.state == ScreenControlStateKind::Degraded {
             st.state = ScreenControlStateKind::Active;
-        }
+            true
+        } else {
+            false
+        };
         if st.last_frame_hash.as_deref() == Some(&digest) {
-            return None;
+            return (None, recovered);
         }
         if let Some(prev) = st.last_frame_pushed_at
             && now.duration_since(prev) < Duration::from_millis(SCREEN_FRAME_MIN_INTERVAL_MS)
         {
-            return None;
+            return (None, recovered);
         }
         st.last_frame_hash = Some(digest);
         st.last_frame_pushed_at = Some(now);
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, jpeg_bytes);
         let ax = format_ax_summary(st.control_version, &st.controls);
-        Some((b64, ax))
+        (Some((b64, ax)), recovered)
     }
 
     /// Check if active screen frame stream has stalled > 3s -> mark `degraded`.
@@ -368,35 +532,45 @@ impl LiveVoiceScreen {
         false
     }
 
+    /// Synchronously match an emergency stop phrase with debounce and transition local screen
+    /// state to `Stopped`, returning `Some(machine_id)` WITHOUT waiting on host relay I/O (`P2-3`).
+    pub async fn mark_emergency_stop_if_matched(&self, text: &str) -> Option<Option<String>> {
+        if !match_emergency_stop_phrase(text) {
+            return None;
+        }
+        let is_punctuated = text.trim().ends_with(['。', '！', '!', '.', '？', '?']);
+        let mut st = self.state.lock().await;
+        if !st.enabled {
+            return None;
+        }
+        let is_acting = st.state == ScreenControlStateKind::Active;
+        let debounce_ms = self
+            .emergency_stop_debounce_override_ms
+            .unwrap_or_else(|| emergency_stop_debounce_ms(is_punctuated, is_acting));
+        if debounce_ms > 0
+            && let Some(last) = st.last_emergency_stop_at
+            && last.elapsed() < Duration::from_millis(debounce_ms)
+        {
+            return None;
+        }
+        st.last_emergency_stop_at = Some(Instant::now());
+        st.state = ScreenControlStateKind::Stopped;
+        Some(st.machine_id.clone())
+    }
+
+    /// Dispatch the host-side emergency stop signal over `LiveScreenBridge`.
+    pub async fn dispatch_emergency_stop(&self, machine_id: Option<&str>, reason: &str) {
+        self.bridge.emergency_stop(machine_id, reason).await;
+    }
+
     /// Model-free `<200ms` emergency stop check on streaming `partial` or `final` transcripts.
     /// Applies `emergency_stop_debounce_ms(is_punctuated, is_active)` so repeated partial frames
     /// do not spam the host bridge. Returns `true` if emergency stop was executed immediately.
     pub async fn hear_emergency_stop(&self, text: &str) -> bool {
-        if !match_emergency_stop_phrase(text) {
+        let Some(mid) = self.mark_emergency_stop_if_matched(text).await else {
             return false;
-        }
-        let is_punctuated = text.trim().ends_with(['。', '！', '!', '.', '？', '?']);
-        let mid = {
-            let mut st = self.state.lock().await;
-            if !st.enabled {
-                return false;
-            }
-            let is_acting = st.state == ScreenControlStateKind::Active;
-            let debounce_ms = self
-                .emergency_stop_debounce_override_ms
-                .unwrap_or_else(|| emergency_stop_debounce_ms(is_punctuated, is_acting));
-            if debounce_ms > 0
-                && let Some(last) = st.last_emergency_stop_at
-                && last.elapsed() < Duration::from_millis(debounce_ms)
-            {
-                return false;
-            }
-            st.last_emergency_stop_at = Some(Instant::now());
-            st.state = ScreenControlStateKind::Stopped;
-            st.machine_id.clone()
         };
-        self.bridge
-            .emergency_stop(mid.as_deref(), "user_stopped")
+        self.dispatch_emergency_stop(mid.as_deref(), "user_stopped")
             .await;
         true
     }

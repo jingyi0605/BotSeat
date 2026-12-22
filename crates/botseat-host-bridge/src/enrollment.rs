@@ -214,11 +214,15 @@ impl MachineEnrollmentClient {
             "label": label,
         });
         if let Some(s) = screen {
-            payload["screen"] = serde_json::json!({
+            let mut scr_obj = serde_json::json!({
                 "enabled": s.enabled,
                 "screenRecording": s.permissions.screen_recording,
                 "accessibility": s.permissions.accessibility,
             });
+            if let Some(rr) = s.routes_ready {
+                scr_obj["routesReady"] = serde_json::json!(rr);
+            }
+            payload["screen"] = scr_obj;
         }
 
         let resp = self
@@ -279,11 +283,15 @@ impl MachineEnrollmentClient {
         let url = format!("{}/api/v0/machines/channel/heartbeat", self.server_url);
         let mut payload = serde_json::json!({ "label": label });
         if let Some(s) = screen {
-            payload["screen"] = serde_json::json!({
+            let mut scr_obj = serde_json::json!({
                 "enabled": s.enabled,
                 "screenRecording": s.permissions.screen_recording,
                 "accessibility": s.permissions.accessibility,
             });
+            if let Some(rr) = s.routes_ready {
+                scr_obj["routesReady"] = serde_json::json!(rr);
+            }
+            payload["screen"] = scr_obj;
         }
         let resp = self
             .http

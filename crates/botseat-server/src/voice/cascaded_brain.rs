@@ -662,8 +662,12 @@ impl RealtimeVoiceBrain for CascadedVoiceBrain {
     async fn update_screen_frame(&self, jpeg_base64: String, ax_summary: String) {
         {
             let mut st = self.state.lock().await;
-            st.screen.jpeg_base64 = Some(jpeg_base64);
-            st.screen.ax_summary = ax_summary;
+            if !jpeg_base64.is_empty() {
+                st.screen.jpeg_base64 = Some(jpeg_base64);
+            }
+            if !ax_summary.is_empty() {
+                st.screen.ax_summary = ax_summary;
+            }
             st.screen.version = st.screen.version.saturating_add(1);
         }
         self.frame_notify.notify_waiters();

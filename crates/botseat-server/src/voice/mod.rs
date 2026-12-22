@@ -9,6 +9,7 @@ pub mod coordinator;
 pub mod digest;
 pub mod enterprise_gateway;
 pub mod gemini_live_session;
+pub mod host_bridge_adapter;
 pub mod live_screen;
 pub mod local_client;
 pub mod media_queue;

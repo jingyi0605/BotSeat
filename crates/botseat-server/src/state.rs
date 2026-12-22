@@ -93,10 +93,12 @@ impl AppState {
                 Arc::clone(&enterprise.plugin_policy),
                 config.plugin_hub_config(),
             ));
-        let voice = Arc::new(VoiceService::new(
+        let host_bridge = Arc::new(HostBridgeState::new());
+        let voice = Arc::new(VoiceService::with_host_bridge(
             pool.clone(),
             Arc::clone(&config),
             Arc::clone(&model_gateway.hub_client),
+            Arc::clone(&host_bridge),
         ));
         voice.spawn_expiry_sweeper(shutdown.clone());
         Self {
@@ -124,7 +126,7 @@ impl AppState {
             )),
             vnc_proxy,
             acp_admission: Arc::new(AcpAdmissionService::new()),
-            host_bridge: Arc::new(HostBridgeState::new()),
+            host_bridge,
             voice,
             shutdown,
         }

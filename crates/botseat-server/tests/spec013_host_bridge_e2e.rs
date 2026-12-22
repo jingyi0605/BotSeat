@@ -887,6 +887,7 @@ async fn fp090_screen_enterprise_403_personal_routing_stream_and_cswsh_pg17() {
                 screen_recording: true,
                 accessibility: true,
             },
+            routes_ready: None,
         }),
     )
     .await
@@ -930,6 +931,7 @@ async fn fp090_screen_enterprise_403_personal_routing_stream_and_cswsh_pg17() {
                 screen_recording: true,
                 accessibility: true,
             },
+            routes_ready: None,
         }),
     )
     .await

@@ -168,16 +168,22 @@ async fn get_voice_session_stream(
     Ok(resp)
 }
 
-async fn get_voice_settings(State(state): State<AppState>) -> ApiResult<Response> {
-    let view = state.voice.get_settings_view().await?;
+async fn get_voice_settings(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
+) -> ApiResult<Response> {
+    let owner_uid = auth.as_ref().map(|Extension(a)| a.user_id.as_str());
+    let view = state.voice.get_settings_view_for_user(owner_uid).await?;
     Ok(no_store_json(StatusCode::OK, view))
 }
 
 async fn put_voice_settings(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let view = state.voice.put_settings(&body).await?;
+    let owner_uid = auth.as_ref().map(|Extension(a)| a.user_id.as_str());
+    let view = state.voice.put_settings_for_user(&body, owner_uid).await?;
     Ok(no_store_json(StatusCode::OK, view))
 }
 

@@ -137,9 +137,20 @@ pub struct HostScreenCapability {
     pub enabled: bool,
     #[serde(default)]
     pub permissions: HostScreenPermissions,
+    /// Optional readiness marker indicating whether the host relay worker has mounted
+    /// `/v1/screen/*` (`voice-session`, `sync-frame`, `ax-list`). `None` defaults to `true`
+    /// for backward compatibility with existing desktop hosts; explicit `Some(false)` marks
+    /// voice screen control unavailable until native `/v1/screen/*` routes are mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes_ready: Option<bool>,
 }
 
 impl HostScreenCapability {
+    /// Returns `false` only when the host explicitly reports `routesReady: false`.
+    pub fn are_routes_ready(&self) -> bool {
+        self.routes_ready.unwrap_or(true)
+    }
+
     /// Compute canonical screen availability state (`ready` | `needs_permission` | `off`).
     pub fn effective_status(&self) -> &'static str {
         if !self.enabled {

@@ -55,6 +55,7 @@ struct PublisherChannel {
 struct StreamHubInner {
     publishers: HashMap<Uuid, PublisherChannel>,
     viewers: HashMap<Uuid, Vec<ViewerHandle>>,
+    internal_subscribers: HashMap<Uuid, Vec<(Uuid, mpsc::Sender<HostScreenLatestFrame>)>>,
 }
 
 /// Server-side in-memory screen frame stream relay (zero disk persistence).
@@ -111,8 +112,29 @@ impl ScreenFrameStreamService {
         self.inner.lock().await.publishers.len()
     }
 
+    /// Convenience method for publishing a single in-memory screen frame directly through the
+    /// same validation, latest-1-frame cache, viewer fan-out, and internal subscriber pipeline.
+    pub async fn publish_frame(&self, frame: HostScreenLatestFrame) -> Result<(), CoreError> {
+        let machine_id = frame.machine_id;
+        let msg = ScreenStreamMessage::Frame {
+            seq: frame.seq,
+            captured_at: frame.captured_at,
+            display: frame.display,
+            width: frame.width,
+            height: frame.height,
+            displays: Vec::new(),
+            mime_type: frame.mime_type,
+            data: frame.data,
+            byte_length: frame.byte_length,
+            changed_tiles: frame.changed_tiles,
+            total_tiles: frame.total_tiles,
+        };
+        self.publish_message(machine_id, msg).await
+    }
+
     /// Process a validated `ScreenStreamMessage` from a publisher, storing ONLY the latest 1 frame
-    /// in RAM and fanning out to viewers with `1 MB` per-viewer backpressure dropping.
+    /// in RAM and fanning out to viewers with `1 MB` per-viewer backpressure dropping as well as
+    /// in-process voice screen-control subscribers.
     pub async fn publish_message(
         &self,
         machine_id: Uuid,
@@ -123,35 +145,40 @@ impl ScreenFrameStreamService {
             .map_err(|e| CoreError::validation("invalid_screen_frame", e.to_string()))?;
         let msg_bytes = serialized.len();
 
+        let incoming_frame = match &msg {
+            ScreenStreamMessage::Frame {
+                seq,
+                captured_at,
+                display,
+                width,
+                height,
+                mime_type,
+                data,
+                byte_length,
+                changed_tiles,
+                total_tiles,
+                ..
+            } => Some(HostScreenLatestFrame {
+                machine_id,
+                seq: *seq,
+                captured_at: captured_at.clone(),
+                display: display.clone(),
+                width: *width,
+                height: *height,
+                mime_type: mime_type.clone(),
+                data: data.clone(),
+                byte_length: *byte_length,
+                changed_tiles: *changed_tiles,
+                total_tiles: *total_tiles,
+            }),
+            _ => None,
+        };
+
         let mut hub = self.inner.lock().await;
         if let Some(pub_ch) = hub.publishers.get_mut(&machine_id) {
             match &msg {
-                ScreenStreamMessage::Frame {
-                    seq,
-                    captured_at,
-                    display,
-                    width,
-                    height,
-                    mime_type,
-                    data,
-                    byte_length,
-                    changed_tiles,
-                    total_tiles,
-                    ..
-                } => {
-                    pub_ch.latest_frame = Some(HostScreenLatestFrame {
-                        machine_id,
-                        seq: *seq,
-                        captured_at: captured_at.clone(),
-                        display: display.clone(),
-                        width: *width,
-                        height: *height,
-                        mime_type: mime_type.clone(),
-                        data: data.clone(),
-                        byte_length: *byte_length,
-                        changed_tiles: *changed_tiles,
-                        total_tiles: *total_tiles,
-                    });
+                ScreenStreamMessage::Frame { .. } => {
+                    pub_ch.latest_frame = incoming_frame.clone();
                 }
                 ScreenStreamMessage::SessionEnd { .. } => {
                     pub_ch.latest_frame = None;
@@ -160,7 +187,19 @@ impl ScreenFrameStreamService {
             }
         }
 
+        if let Some(frame) = incoming_frame
+            && let Some(subs) = hub.internal_subscribers.get_mut(&machine_id)
+        {
+            subs.retain(|(_, tx)| !tx.is_closed());
+            for (_, tx) in subs.iter() {
+                let _ = tx.try_send(frame.clone());
+            }
+        }
+
         let is_session_end = matches!(msg, ScreenStreamMessage::SessionEnd { .. });
+        // NOTE (P1-3): Do NOT remove `internal_subscribers` on `SessionEnd`; active voice
+        // sessions own their internal subscriptions and unsubscribe cleanly on shutdown or
+        // revocation, allowing automatic recovery when the host restarts frame capture.
         if let Some(vlist) = hub.viewers.get_mut(&machine_id) {
             vlist.retain(|v| !v.tx.is_closed());
             for viewer in vlist.iter() {
@@ -176,6 +215,40 @@ impl ScreenFrameStreamService {
             }
         }
         Ok(())
+    }
+
+    /// Subscribe an in-process consumer (e.g. `LiveVoiceCoordinator`) to live in-memory frames
+    /// for `machine_id` without occupying publisher or viewer slots. Delivers the latest cached
+    /// frame immediately if one is present.
+    pub async fn subscribe_internal_frames(
+        &self,
+        machine_id: Uuid,
+    ) -> (Uuid, mpsc::Receiver<HostScreenLatestFrame>) {
+        let mut hub = self.inner.lock().await;
+        let latest = hub
+            .publishers
+            .get(&machine_id)
+            .and_then(|p| p.latest_frame.clone());
+
+        let sub_id = Uuid::now_v7();
+        let (tx, rx) = mpsc::channel::<HostScreenLatestFrame>(4);
+        if let Some(frame) = latest {
+            let _ = tx.try_send(frame);
+        }
+        let subs = hub.internal_subscribers.entry(machine_id).or_default();
+        subs.retain(|(_, s)| !s.is_closed());
+        subs.push((sub_id, tx));
+        (sub_id, rx)
+    }
+
+    pub async fn unsubscribe_internal_frames(&self, machine_id: Uuid, sub_id: Uuid) {
+        let mut hub = self.inner.lock().await;
+        if let Some(subs) = hub.internal_subscribers.get_mut(&machine_id) {
+            subs.retain(|(id, _)| *id != sub_id);
+            if subs.is_empty() {
+                hub.internal_subscribers.remove(&machine_id);
+            }
+        }
     }
 
     /// Subscribe a viewer to `machine_id`, enforcing max `5` viewers per machine WITHOUT occupying
@@ -272,6 +345,10 @@ impl ScreenFrameStreamService {
         .unwrap_or_default();
 
         let mut hub = self.inner.lock().await;
+        // NOTE (P1-3): Keep `internal_subscribers` registered across publisher teardown/restart
+        // so active voice sessions recover automatically when the host resumes frame streaming.
+        // Grant/machine revocations cancel the voice frame pump via `HostBridgeState::notify_screen_revoked`,
+        // which calls `unsubscribe_internal_frames`.
         if let Some(pub_ch) = hub.publishers.remove(&machine_id) {
             pub_ch.publisher_cancel.cancel();
         }
