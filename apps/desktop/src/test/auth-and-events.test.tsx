@@ -867,20 +867,23 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       </TooltipProvider>,
     );
 
-    // Offline startup keeps the token and displays the connecting/error state instead of welcome
-    await screen.findByTestId("workspace-connecting");
-    await screen.findByText(/Service unavailable \(503\)/);
+    // Offline startup keeps the token and stays in workspace with the top disconnect banner
+    // instead of jumping to a full-screen reconnecting page or welcome screen.
+    await screen.findByTestId("workspace-viewport");
+    await screen.findByText("与服务器的连接已断开");
+    expect(screen.queryByTestId("workspace-connecting")).not.toBeInTheDocument();
     expect(keyring.get(sessionScope)).toBe("offline-personal-token");
     expect(screen.queryByText("开始使用")).not.toBeInTheDocument();
 
-    // Server comes back online -> network online wakeup loads main workspace automatically
+    // Server comes back online -> network online wakeup loads workspace data automatically
     serverOnline = true;
     act(() => {
       window.dispatchEvent(new Event("online"));
     });
 
-    await screen.findByTestId("workspace-viewport");
-    expect(screen.getAllByText("RecoveredBot").length).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(screen.getAllByText("RecoveredBot").length).toBeGreaterThan(0);
+    });
   });
 
   it("fails closed when enterprise Hub is offline at startup and auto-loads workspace after Hub recovers", async () => {
@@ -1252,6 +1255,12 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
 
       await screen.findByTestId("workspace-viewport");
       await screen.findByText("与服务器的连接已断开");
+      expect(screen.getByText("正在自动重连")).toBeInTheDocument();
+      const bannerSlot = screen.getByTestId("workspace-banner-slot");
+      expect(bannerSlot).toHaveClass("bs-workspace-banner-slot");
+      expect(bannerSlot).toHaveAttribute("data-chat-floating", "true");
+      expect(bannerSlot).toHaveAttribute("data-desktop-host", "true");
+      expect(bannerSlot.querySelector('.bs-banner[data-variant="capsule"]')).not.toBeNull();
 
       // Nudge immediate reconnect once network recovers
       act(() => {
@@ -1265,6 +1274,185 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       expect(getChannelDetail.mock.calls.length).toBeGreaterThanOrEqual(2);
       streamHolder.close?.();
       view.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("keeps cached bots and chat messages visible with only the top warning banner when reloading offline after login", async () => {
+    const serverUrl = "http://127.0.0.1:8793";
+    const sessionScope = buildAuthScope({
+      spaceKind: "personal",
+      serverUrl,
+      userId: "session",
+    });
+    const keyring = new Map<string, string>([[sessionScope, "cached-offline-token"]]);
+    const bridge = createFakeBridge({
+      readLastProfile: () => ({
+        serverUrl,
+        connectToEnterprise: false,
+        spaceKind: "personal",
+        mode: "live",
+        authMode: "required",
+        user: { id: "u-cache", username: "jackson" },
+      }),
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async writeAuthToken(scope, token) {
+        keyring.set(scope, token);
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+
+    let serverOnline = true;
+    const bootstrap: ClientBootstrapSnapshot = {
+      cursor: "42",
+      workspace: { userId: "u-cache", username: "jackson", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-snow",
+          name: "雪兔",
+          status: "idle",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-snow",
+          name: "雪兔",
+          kind: "direct",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      latestMessages: [
+        {
+          id: "msg-cached-1",
+          sequence: "42",
+          channelId: "chan-snow",
+          senderKind: "bot",
+          senderBotId: "bot-snow",
+          status: "completed",
+          content: "你好，我是已缓存的历史消息",
+          createdAt: "2026-12-22T00:00:00Z",
+        },
+      ],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    };
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return { mode: "required" as const, serverKind: "personal" as const, space: { spaceKind: "personal" as const } };
+      }),
+      getClientBootstrap: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return bootstrap;
+      }),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      getChannelDetail: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return {
+          channelId: "chan-snow",
+          messages: [
+            {
+              id: "msg-cached-1",
+              sequence: "42",
+              channelId: "chan-snow",
+              senderKind: "bot" as const,
+              senderBotId: "bot-snow",
+              senderName: "雪兔",
+              status: "completed" as const,
+              content: "离线时仍可查看的完整对话内容",
+              createdAt: "2026-12-22T00:00:00Z",
+            },
+          ],
+        };
+      }),
+    } as unknown as WorkspaceApi;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error("stream offline");
+    }) as unknown as typeof fetch;
+
+    try {
+      const renderApp = () =>
+        render(
+          <TooltipProvider>
+            <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+              <WorkspaceProvider>
+                <AuthGate
+                  locale="zh-CN"
+                  appearance="dark"
+                  accent="black"
+                  glassDisabled={false}
+                  glassBackend="liquid-glass"
+                  desktopHost
+                  onChangeLocale={() => {}}
+                  onChangeAppearance={() => {}}
+                  onChangeAccent={() => {}}
+                  onToggleGlassDisabled={() => {}}
+                />
+              </WorkspaceProvider>
+            </AuthProvider>
+          </TooltipProvider>,
+        );
+
+      // 1) Initial online session populates workspace & message cache
+      const firstMount = renderApp();
+      await screen.findByTestId("workspace-viewport");
+      await screen.findByText("离线时仍可查看的完整对话内容");
+      firstMount.unmount();
+
+      // 2) Server goes offline (500) and app reloads: must stay in workspace with cached messages + top banner
+      serverOnline = false;
+      const offlineReload = renderApp();
+      await screen.findByTestId("workspace-viewport");
+      await screen.findByText("与服务器的连接已断开");
+      expect(screen.queryByTestId("workspace-connecting")).not.toBeInTheDocument();
+      expect(screen.getAllByText("雪兔").length).toBeGreaterThan(0);
+      expect(screen.getByText("离线时仍可查看的完整对话内容")).toBeInTheDocument();
+      offlineReload.unmount();
     } finally {
       globalThis.fetch = origFetch;
     }
