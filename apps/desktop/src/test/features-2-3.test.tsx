@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
-import { getVisibleSettingsTabs, SettingsView } from "../features/settings/SettingsView";
+import { getVisibleSettingsTabs, SettingsModal, SettingsView } from "../features/settings/SettingsView";
 import { APP_MESSAGES } from "../i18n";
 import { detectPreferredAudioFormat } from "../lib/audio-recorder";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
@@ -124,31 +124,38 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     const personalDesktop = getVisibleSettingsTabs({ isEnterprise: false, isHostedWeb: false });
     expect(personalDesktop).toContain("model");
     expect(personalDesktop).toContain("keyboard");
-    expect(personalDesktop).toContain("computer");
+    expect(personalDesktop).toContain("cloud-computers");
+    expect(personalDesktop).toContain("goals");
+    expect(personalDesktop).toContain("providers");
+    expect(personalDesktop).not.toContain("usage");
 
     const enterpriseDesktop = getVisibleSettingsTabs({ isEnterprise: true, isHostedWeb: false });
     expect(enterpriseDesktop).not.toContain("model");
+    expect(enterpriseDesktop).not.toContain("providers");
     expect(enterpriseDesktop).toContain("usage");
     expect(enterpriseDesktop).toContain("keyboard");
 
     const personalWeb = getVisibleSettingsTabs({ isEnterprise: false, isHostedWeb: true });
     expect(personalWeb).toContain("model");
     expect(personalWeb).not.toContain("keyboard");
-    expect(personalWeb).not.toContain("computer");
+    expect(personalWeb).toContain("cloud-computers");
 
     const enterpriseWeb = getVisibleSettingsTabs({ isEnterprise: true, isHostedWeb: true });
     expect(enterpriseWeb).not.toContain("model");
+    expect(enterpriseWeb).not.toContain("providers");
     expect(enterpriseWeb).not.toContain("keyboard");
-    expect(enterpriseWeb).not.toContain("computer");
+    expect(enterpriseWeb).toContain("usage");
   });
 
-  it("renders zero model settings in Enterprise space and allows provider management in Personal space", async () => {
+  it("renders floating SettingsModal with zero model settings in Enterprise, full migration & unimplemented badges in Personal", async () => {
     const entApi = new DemoWorkspaceApi("enterprise");
     const bridge = createTestBridge();
 
     const { unmount } = render(
       <TooltipProvider>
-        <SettingsView
+        <SettingsModal
+          open
+          onOpenChange={() => {}}
           api={entApi}
           bridge={bridge}
           locale="zh-CN"
@@ -169,12 +176,13 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       </TooltipProvider>,
     );
 
+    await screen.findByTestId("settings-floating-modal");
     await screen.findByTestId("enterprise-readonly-usage");
     expect(screen.queryByTestId("settings-tab-model")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-tab-providers")).not.toBeInTheDocument();
     expect(screen.queryByTestId("personal-model-editor")).not.toBeInTheDocument();
 
-    // Test 5s notification throttling via UI button
-    fireEvent.click(screen.getByTestId("settings-tab-notifications"));
+    // Test 5s notification throttling via General > Notifications test button
     const testBtn = await screen.findByRole("button", { name: /发送测试通知/ });
     fireEvent.click(testBtn);
     await screen.findByText(/系统通知已下发/);
@@ -187,7 +195,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(screen.queryByRole("radio", { name: "Allow" })).not.toBeInTheDocument();
     unmount();
 
-    // Personal Space renders Model tab & allows adding/testing custom providers
+    // Personal Space renders Model tab, Cloud Computers (with unimplemented local host badges), Goals, Providers
     const personalApi = new DemoWorkspaceApi("personal");
     render(
       <TooltipProvider>
@@ -215,6 +223,20 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     fireEvent.click(modelTab);
     await screen.findByTestId("personal-model-editor");
     expect(screen.getByText("OpenAI (Preset)")).toBeInTheDocument();
+
+    // Cloud computers tab shows migrated cloud cards + annotated unimplemented local computer rows
+    fireEvent.click(screen.getByTestId("settings-tab-cloud-computers"));
+    await screen.findByTestId("settings-computer-panel");
+    expect(screen.getAllByText("本地尚未实现").length).toBeGreaterThan(0);
+
+    // Goals tab mounts 26 policy fields + external calendar unimplemented annotation
+    fireEvent.click(screen.getByTestId("settings-tab-goals"));
+    await screen.findByTestId("settings-goals-panel");
+    expect(screen.getAllByText("本地尚未实现").length).toBeGreaterThan(0);
+
+    // Providers tab mounts Search & Fetch overview
+    fireEvent.click(screen.getByTestId("settings-tab-providers"));
+    await screen.findByTestId("settings-providers-panel");
   });
 
   it("blocks OS reserved shortcuts, Windows AltGr, ScreenBot conflicts, and duplicate bindings", () => {

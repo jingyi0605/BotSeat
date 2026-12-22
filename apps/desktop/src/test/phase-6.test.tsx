@@ -34,16 +34,17 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       isHostedWeb: true,
     });
     expect(hostedPersonalTabs).not.toContain("keyboard");
-    expect(hostedPersonalTabs).not.toContain("computer");
     expect(hostedPersonalTabs).toContain("model");
+    expect(hostedPersonalTabs).toContain("cloud-computers");
 
     const hostedEnterpriseTabs = getVisibleSettingsTabs({
       isEnterprise: true,
       isHostedWeb: true,
     });
     expect(hostedEnterpriseTabs).not.toContain("model");
+    expect(hostedEnterpriseTabs).not.toContain("providers");
     expect(hostedEnterpriseTabs).not.toContain("keyboard");
-    expect(hostedEnterpriseTabs).not.toContain("computer");
+    expect(hostedEnterpriseTabs).toContain("usage");
   });
 
   it("provides RFC 4122 v4 UUID polyfill when crypto.randomUUID is missing on plain LAN HTTP", () => {

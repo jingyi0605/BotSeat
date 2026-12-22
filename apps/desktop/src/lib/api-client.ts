@@ -2,14 +2,29 @@ import type {
   ActivityPanelOverview,
   ApiErrorPayload,
   AuthConfigResponse,
+  AutomationWebhookPublicUrlCheck,
+  AutomationWebhookPublicUrlView,
+  BrowserNetworkConfigView,
   CalendarFeedConfig,
+  CalendarFeedRecord,
+  CalendarSyncAccountRecord,
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
+  CloudComputerTelemetryItem,
+  ComputerNetworkPolicyRule,
+  ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
   ConnectInferenceProviderInput,
   CreateBotInput,
   CreateBotResult,
+  ExecutionEnvironmentTestResult,
+  ExecutionEnvironmentView,
+  FeatureSettingsView,
+  HostMachinePublicView,
+  ImageGenerationSettingsView,
+  ImageGenerationTestResult,
+  ImageModelRef,
   InferenceModelOption,
   InferenceProviderPreset,
   ProviderAuthSession,
@@ -20,19 +35,37 @@ import type {
   LiveVoiceSession,
   LoginResponse,
   ModelProviderItem,
+  NotificationPreferencesView,
+  OutcomeAutoAcceptRuleView,
   OutcomeDecision,
   OutcomeRecord,
+  PersonalTokenUsageDetailsView,
+  PersonalUsagePeriod,
   PluginCenterSnapshot,
+  PluginWebhookBaseUrlView,
   RoutineRecord,
   SearchHit,
   SearchResponse,
   ServerRuntimeConfig,
+  ServerUpdateView,
   SettingsWorkspaceSnapshot,
+  SystemActivityView,
+  SystemVersionView,
   ToolApprovalPolicy,
   ToolCatalogMode,
+  TranscriptionCheckResult,
+  TranscriptionSettingsView,
   UploadedAssetMeta,
+  UserTimeZoneView,
   VncTicketSession,
+  VoiceCheckResultView,
+  VoiceLocalModelItem,
+  VoiceSettingsFullView,
+  WebProvidersFullView,
+  WebToolKind,
+  WebToolStrategy,
   WireProductEvent,
+  WorkspaceTokenUsageView,
 } from "./types";
 
 export class BotSeatApiError extends Error {
@@ -181,6 +214,141 @@ export interface WorkspaceApi {
   selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection>;
   testInference(selection: { providerId: string; modelId: string }, signal?: AbortSignal): Promise<InferenceTestResult>;
   createBot(input: CreateBotInput): Promise<CreateBotResult>;
+
+  // Complete Settings Modal APIs (wired to real botseat-server routes)
+  getTimeZone?(): Promise<UserTimeZoneView>;
+  patchTimeZone?(patch: {
+    detectedTimeZone?: string;
+    overrideTimeZone?: string | null;
+  }): Promise<UserTimeZoneView>;
+  getNotificationPreferences?(): Promise<NotificationPreferencesView>;
+  patchNotificationPreferences?(patch: {
+    smartEnabled?: boolean;
+    botMessageLevel?: "every_message" | "final_only";
+  }): Promise<NotificationPreferencesView>;
+  getFeatureSettings?(): Promise<FeatureSettingsView>;
+  patchFeatureSettings?(patch: Record<string, unknown>): Promise<FeatureSettingsView>;
+  getWorkspaceTokenUsage?(window?: string): Promise<WorkspaceTokenUsageView>;
+  getPersonalTokenUsageDetails?(
+    period: PersonalUsagePeriod,
+    tzOffsetMinutes: number,
+  ): Promise<PersonalTokenUsageDetailsView>;
+  disconnectInferenceProvider?(providerId: string): Promise<void>;
+  removeCustomInferenceProvider?(providerId: string): Promise<void>;
+  getImageGenerationSettings?(): Promise<ImageGenerationSettingsView>;
+  putImageGenerationSettings?(input: {
+    model: ImageModelRef | null;
+    editModel: ImageModelRef | null;
+    maxCallsPerTurn: number | null;
+  }): Promise<ImageGenerationSettingsView>;
+  testImageGeneration?(input: {
+    providerId: string;
+    modelId: string;
+    mode: "generate" | "edit";
+  }): Promise<ImageGenerationTestResult>;
+  getTranscriptionSettings?(): Promise<TranscriptionSettingsView>;
+  putTranscriptionSettings?(input: {
+    enabled: boolean;
+    provider: string;
+    baseUrl?: string | null;
+    model: string;
+    language: string;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+  }): Promise<TranscriptionSettingsView>;
+  checkTranscription?(): Promise<TranscriptionCheckResult>;
+  getVoiceSettings?(): Promise<VoiceSettingsFullView>;
+  putVoiceSettings?(input: Record<string, unknown>): Promise<VoiceSettingsFullView>;
+  checkVoiceStage?(stage: "stt" | "tts"): Promise<VoiceCheckResultView>;
+  listVoiceLocalModels?(): Promise<{ models: VoiceLocalModelItem[] }>;
+  runVoiceLocalModelAction?(input: {
+    modelId: string;
+    action: "download" | "cancel" | "delete" | "load" | "unload";
+  }): Promise<{ models: VoiceLocalModelItem[] }>;
+  listExecutionEnvironments?(): Promise<{ computers: ExecutionEnvironmentView[] }>;
+  createExecutionEnvironment?(input: {
+    name: string;
+    endpointUrl: string;
+    controlToken?: string;
+    browserProfileMode: "shared" | "isolated";
+    isDefault?: boolean;
+    notes?: string;
+  }): Promise<ExecutionEnvironmentView>;
+  updateExecutionEnvironment?(
+    id: string,
+    patch: {
+      name?: string;
+      endpointUrl?: string;
+      controlToken?: string;
+      browserProfileMode?: "shared" | "isolated";
+      isDefault?: boolean;
+      notes?: string;
+    },
+  ): Promise<ExecutionEnvironmentView>;
+  deleteExecutionEnvironment?(id: string): Promise<void>;
+  testExecutionEnvironment?(id: string): Promise<ExecutionEnvironmentTestResult>;
+  getExecutionEnvironmentsTelemetry?(): Promise<{ items: CloudComputerTelemetryItem[] }>;
+  getBrowserNetworkSettings?(): Promise<BrowserNetworkConfigView>;
+  patchBrowserNetworkSettings?(patch: {
+    mode?: string;
+    sourceOrder?: string[];
+    expectedRevision?: number;
+    computerId?: string;
+  }): Promise<BrowserNetworkConfigView>;
+  retryBrowserNetwork?(): Promise<BrowserNetworkConfigView>;
+  getComputerNetworkPolicy?(computerId?: string): Promise<ComputerNetworkPolicyView>;
+  patchComputerNetworkPolicy?(patch: {
+    computerId?: string;
+    mode: string;
+    rules: ComputerNetworkPolicyRule[];
+    expectedRevision: number;
+  }): Promise<ComputerNetworkPolicyView>;
+  listOutcomeAutoAcceptRules?(): Promise<OutcomeAutoAcceptRuleView[]>;
+  createOutcomeAutoAcceptRule?(input: {
+    name: string;
+    routineId?: string | null;
+    botId?: string | null;
+    sourceKind?: string | null;
+  }): Promise<OutcomeAutoAcceptRuleView>;
+  updateOutcomeAutoAcceptRule?(
+    id: string,
+    patch: {
+      name?: string;
+      routineId?: string | null;
+      botId?: string | null;
+      sourceKind?: string | null;
+      enabled?: boolean;
+    },
+  ): Promise<OutcomeAutoAcceptRuleView>;
+  deleteOutcomeAutoAcceptRule?(id: string): Promise<void>;
+  listCalendarFeeds?(): Promise<CalendarFeedRecord[]>;
+  createCalendarFeed?(name: string): Promise<CalendarFeedRecord>;
+  deleteCalendarFeed?(id: string): Promise<void>;
+  listCalendarSyncAccounts?(): Promise<CalendarSyncAccountRecord[]>;
+  createCalendarSyncAccount?(label: string): Promise<CalendarSyncAccountRecord>;
+  deleteCalendarSyncAccount?(id: string): Promise<void>;
+  getSystemVersion?(): Promise<SystemVersionView>;
+  getSystemUpdate?(): Promise<ServerUpdateView>;
+  triggerSystemUpdate?(): Promise<ServerUpdateView>;
+  getUpdateChannel?(): Promise<{ channel: "stable" | "beta" }>;
+  putUpdateChannel?(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }>;
+  getSystemActivity?(): Promise<SystemActivityView>;
+  getAutomationWebhookPublicUrl?(): Promise<AutomationWebhookPublicUrlView>;
+  putAutomationWebhookPublicUrl?(publicUrl: string): Promise<AutomationWebhookPublicUrlView>;
+  checkAutomationWebhookPublicUrl?(publicUrl: string): Promise<AutomationWebhookPublicUrlCheck>;
+  getPluginWebhookBaseUrl?(): Promise<PluginWebhookBaseUrlView>;
+  putPluginWebhookBaseUrl?(baseUrl: string | null): Promise<PluginWebhookBaseUrlView>;
+  listMachines?(): Promise<HostMachinePublicView[]>;
+  patchMachine?(machineId: string, enabled: boolean): Promise<HostMachinePublicView>;
+  deleteMachine?(machineId: string): Promise<void>;
+  cleanupMachines?(mode: "offline" | "duplicates"): Promise<void>;
+  getWebProvidersConfig?(): Promise<WebProvidersFullView>;
+  patchWebProvidersConfig?(patch: {
+    search?: { strategy: WebToolStrategy; providers: string[]; selected?: string | null };
+    fetch?: { strategy: WebToolStrategy; providers: string[]; selected?: string | null };
+    keys?: Array<{ tool: WebToolKind; provider: string; apiKey: string | null }>;
+  }): Promise<WebProvidersFullView>;
+  checkWebProviderConfig?(tool: WebToolKind, provider: string): Promise<WebProvidersFullView>;
 }
 
 export class HttpWorkspaceApi implements WorkspaceApi {
@@ -1007,6 +1175,494 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<CreateBotResult>("/api/v0/bots", {
       method: "POST",
       body: JSON.stringify(input),
+    });
+  }
+
+  // ---- Complete Settings Modal APIs ----
+
+  async getTimeZone(): Promise<UserTimeZoneView> {
+    return this.request<UserTimeZoneView>("/api/v0/time-zone", { method: "GET" });
+  }
+
+  async patchTimeZone(patch: {
+    detectedTimeZone?: string;
+    overrideTimeZone?: string | null;
+  }): Promise<UserTimeZoneView> {
+    return this.request<UserTimeZoneView>("/api/v0/time-zone", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async getNotificationPreferences(): Promise<NotificationPreferencesView> {
+    return this.request<NotificationPreferencesView>("/api/v0/notification-preferences", {
+      method: "GET",
+    });
+  }
+
+  async patchNotificationPreferences(patch: {
+    smartEnabled?: boolean;
+    botMessageLevel?: "every_message" | "final_only";
+  }): Promise<NotificationPreferencesView> {
+    return this.request<NotificationPreferencesView>("/api/v0/notification-preferences", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async getFeatureSettings(): Promise<FeatureSettingsView> {
+    return this.request<FeatureSettingsView>("/api/v0/feature-settings", { method: "GET" });
+  }
+
+  async patchFeatureSettings(patch: Record<string, unknown>): Promise<FeatureSettingsView> {
+    return this.request<FeatureSettingsView>("/api/v0/feature-settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async getWorkspaceTokenUsage(window?: string): Promise<WorkspaceTokenUsageView> {
+    const query = window ? `?window=${encodeURIComponent(window)}` : "";
+    return this.request<WorkspaceTokenUsageView>(`/api/v0/workspace/token-usage${query}`, {
+      method: "GET",
+    });
+  }
+
+  async getPersonalTokenUsageDetails(
+    period: PersonalUsagePeriod,
+    tzOffsetMinutes: number,
+  ): Promise<PersonalTokenUsageDetailsView> {
+    const params = new URLSearchParams({
+      period,
+      tzOffsetMinutes: String(tzOffsetMinutes),
+    });
+    return this.request<PersonalTokenUsageDetailsView>(
+      `/api/v0/workspace/token-usage/details?${params.toString()}`,
+      { method: "GET" },
+    );
+  }
+
+  async disconnectInferenceProvider(providerId: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/inference-providers/${encodeURIComponent(providerId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async removeCustomInferenceProvider(providerId: string): Promise<void> {
+    await this.request<unknown>(
+      `/api/v0/inference-custom-providers/${encodeURIComponent(providerId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  async getImageGenerationSettings(): Promise<ImageGenerationSettingsView> {
+    return this.request<ImageGenerationSettingsView>("/api/v0/server-settings/image-generation", {
+      method: "GET",
+    });
+  }
+
+  async putImageGenerationSettings(input: {
+    model: ImageModelRef | null;
+    editModel: ImageModelRef | null;
+    maxCallsPerTurn: number | null;
+  }): Promise<ImageGenerationSettingsView> {
+    return this.request<ImageGenerationSettingsView>("/api/v0/server-settings/image-generation", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async testImageGeneration(input: {
+    providerId: string;
+    modelId: string;
+    mode: "generate" | "edit";
+  }): Promise<ImageGenerationTestResult> {
+    return this.request<ImageGenerationTestResult>(
+      "/api/v0/server-settings/image-generation/test",
+      { method: "POST", body: JSON.stringify(input) },
+    );
+  }
+
+  async getTranscriptionSettings(): Promise<TranscriptionSettingsView> {
+    return this.request<TranscriptionSettingsView>("/api/v0/server-settings/transcription", {
+      method: "GET",
+    });
+  }
+
+  async putTranscriptionSettings(input: {
+    enabled: boolean;
+    provider: string;
+    baseUrl?: string | null;
+    model: string;
+    language: string;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+  }): Promise<TranscriptionSettingsView> {
+    return this.request<TranscriptionSettingsView>("/api/v0/server-settings/transcription", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async checkTranscription(): Promise<TranscriptionCheckResult> {
+    return this.request<TranscriptionCheckResult>("/api/v0/server-settings/transcription/check", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  }
+
+  async getVoiceSettings(): Promise<VoiceSettingsFullView> {
+    return this.request<VoiceSettingsFullView>("/api/v0/server-settings/voice", { method: "GET" });
+  }
+
+  async putVoiceSettings(input: Record<string, unknown>): Promise<VoiceSettingsFullView> {
+    return this.request<VoiceSettingsFullView>("/api/v0/server-settings/voice", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async checkVoiceStage(stage: "stt" | "tts"): Promise<VoiceCheckResultView> {
+    return this.request<VoiceCheckResultView>("/api/v0/server-settings/voice/check", {
+      method: "POST",
+      body: JSON.stringify({ stage }),
+    });
+  }
+
+  async listVoiceLocalModels(): Promise<{ models: VoiceLocalModelItem[] }> {
+    return this.request<{ models: VoiceLocalModelItem[] }>("/api/v0/server-settings/voice/models", {
+      method: "GET",
+    });
+  }
+
+  async runVoiceLocalModelAction(input: {
+    modelId: string;
+    action: "download" | "cancel" | "delete" | "load" | "unload";
+  }): Promise<{ models: VoiceLocalModelItem[] }> {
+    return this.request<{ models: VoiceLocalModelItem[] }>(
+      "/api/v0/server-settings/voice/models/actions",
+      { method: "POST", body: JSON.stringify(input) },
+    );
+  }
+
+  async listExecutionEnvironments(): Promise<{ computers: ExecutionEnvironmentView[] }> {
+    const raw = await this.request<{
+      computers?: ExecutionEnvironmentView[];
+      items?: ExecutionEnvironmentView[];
+    }>("/api/v0/execution-environments", { method: "GET" });
+    return { computers: raw.computers ?? raw.items ?? [] };
+  }
+
+  async createExecutionEnvironment(input: {
+    name: string;
+    endpointUrl: string;
+    controlToken?: string;
+    browserProfileMode: "shared" | "isolated";
+    isDefault?: boolean;
+    notes?: string;
+  }): Promise<ExecutionEnvironmentView> {
+    return this.request<ExecutionEnvironmentView>("/api/v0/execution-environments", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async updateExecutionEnvironment(
+    id: string,
+    patch: {
+      name?: string;
+      endpointUrl?: string;
+      controlToken?: string;
+      browserProfileMode?: "shared" | "isolated";
+      isDefault?: boolean;
+      notes?: string;
+    },
+  ): Promise<ExecutionEnvironmentView> {
+    return this.request<ExecutionEnvironmentView>(
+      `/api/v0/execution-environments/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+  }
+
+  async deleteExecutionEnvironment(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/execution-environments/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async testExecutionEnvironment(id: string): Promise<ExecutionEnvironmentTestResult> {
+    return this.request<ExecutionEnvironmentTestResult>(
+      `/api/v0/execution-environments/${encodeURIComponent(id)}/test`,
+      { method: "POST" },
+    );
+  }
+
+  async getExecutionEnvironmentsTelemetry(): Promise<{ items: CloudComputerTelemetryItem[] }> {
+    const raw = await this.request<{ items?: CloudComputerTelemetryItem[] }>(
+      "/api/v0/execution-environments/telemetry",
+      { method: "GET" },
+    );
+    return { items: raw.items ?? [] };
+  }
+
+  async getBrowserNetworkSettings(): Promise<BrowserNetworkConfigView> {
+    return this.request<BrowserNetworkConfigView>("/api/v0/server-settings/browser-network", {
+      method: "GET",
+    });
+  }
+
+  async patchBrowserNetworkSettings(patch: {
+    mode?: string;
+    sourceOrder?: string[];
+    expectedRevision?: number;
+    computerId?: string;
+  }): Promise<BrowserNetworkConfigView> {
+    return this.request<BrowserNetworkConfigView>("/api/v0/server-settings/browser-network", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async retryBrowserNetwork(): Promise<BrowserNetworkConfigView> {
+    return this.request<BrowserNetworkConfigView>(
+      "/api/v0/server-settings/browser-network/retry",
+      { method: "POST" },
+    );
+  }
+
+  async getComputerNetworkPolicy(computerId?: string): Promise<ComputerNetworkPolicyView> {
+    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
+    return this.request<ComputerNetworkPolicyView>(
+      `/api/v0/server-settings/computer-network-policy${query}`,
+      { method: "GET" },
+    );
+  }
+
+  async patchComputerNetworkPolicy(patch: {
+    computerId?: string;
+    mode: string;
+    rules: ComputerNetworkPolicyRule[];
+    expectedRevision: number;
+  }): Promise<ComputerNetworkPolicyView> {
+    return this.request<ComputerNetworkPolicyView>(
+      "/api/v0/server-settings/computer-network-policy",
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+  }
+
+  async listOutcomeAutoAcceptRules(): Promise<OutcomeAutoAcceptRuleView[]> {
+    const raw = await this.request<{ rules?: OutcomeAutoAcceptRuleView[] }>(
+      "/api/v0/outcomes/auto-accept-rules",
+      { method: "GET" },
+    );
+    return raw.rules ?? [];
+  }
+
+  async createOutcomeAutoAcceptRule(input: {
+    name: string;
+    routineId?: string | null;
+    botId?: string | null;
+    sourceKind?: string | null;
+  }): Promise<OutcomeAutoAcceptRuleView> {
+    return this.request<OutcomeAutoAcceptRuleView>("/api/v0/outcomes/auto-accept-rules", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async updateOutcomeAutoAcceptRule(
+    id: string,
+    patch: {
+      name?: string;
+      routineId?: string | null;
+      botId?: string | null;
+      sourceKind?: string | null;
+      enabled?: boolean;
+    },
+  ): Promise<OutcomeAutoAcceptRuleView> {
+    return this.request<OutcomeAutoAcceptRuleView>(
+      `/api/v0/outcomes/auto-accept-rules/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+  }
+
+  async deleteOutcomeAutoAcceptRule(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/outcomes/auto-accept-rules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
+    const raw = await this.request<{ feeds?: CalendarFeedRecord[] }>("/api/v0/calendar/feeds", {
+      method: "GET",
+    });
+    return raw.feeds ?? [];
+  }
+
+  async createCalendarFeed(name: string): Promise<CalendarFeedRecord> {
+    return this.request<CalendarFeedRecord>("/api/v0/calendar/feeds", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  async deleteCalendarFeed(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/calendar/feeds/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async listCalendarSyncAccounts(): Promise<CalendarSyncAccountRecord[]> {
+    const raw = await this.request<{ accounts?: CalendarSyncAccountRecord[] }>(
+      "/api/v0/calendar/sync-accounts",
+      { method: "GET" },
+    );
+    return raw.accounts ?? [];
+  }
+
+  async createCalendarSyncAccount(label: string): Promise<CalendarSyncAccountRecord> {
+    return this.request<CalendarSyncAccountRecord>("/api/v0/calendar/sync-accounts", {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    });
+  }
+
+  async deleteCalendarSyncAccount(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/calendar/sync-accounts/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async getSystemVersion(): Promise<SystemVersionView> {
+    return this.request<SystemVersionView>("/api/v0/system/version", { method: "GET" });
+  }
+
+  async getSystemUpdate(): Promise<ServerUpdateView> {
+    return this.request<ServerUpdateView>("/api/v0/system/update", { method: "GET" });
+  }
+
+  async triggerSystemUpdate(): Promise<ServerUpdateView> {
+    return this.request<ServerUpdateView>("/api/v0/system/update", { method: "POST" });
+  }
+
+  async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {
+    const raw = await this.request<{ channel?: string; updateChannel?: string }>(
+      "/api/v0/system/update-channel",
+      { method: "GET" },
+    );
+    return { channel: (raw.channel ?? raw.updateChannel) === "beta" ? "beta" : "stable" };
+  }
+
+  async putUpdateChannel(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }> {
+    const raw = await this.request<{ channel?: string; updateChannel?: string }>(
+      "/api/v0/system/update-channel",
+      { method: "PUT", body: JSON.stringify({ channel }) },
+    );
+    return { channel: (raw.channel ?? raw.updateChannel) === "beta" ? "beta" : "stable" };
+  }
+
+  async getSystemActivity(): Promise<SystemActivityView> {
+    return this.request<SystemActivityView>("/api/v0/system/activity", { method: "GET" });
+  }
+
+  async getAutomationWebhookPublicUrl(): Promise<AutomationWebhookPublicUrlView> {
+    return this.request<AutomationWebhookPublicUrlView>(
+      "/api/v0/server-settings/automation-webhook-public-url",
+      { method: "GET" },
+    );
+  }
+
+  async putAutomationWebhookPublicUrl(publicUrl: string): Promise<AutomationWebhookPublicUrlView> {
+    return this.request<AutomationWebhookPublicUrlView>(
+      "/api/v0/server-settings/automation-webhook-public-url",
+      { method: "PUT", body: JSON.stringify({ publicUrl }) },
+    );
+  }
+
+  async checkAutomationWebhookPublicUrl(
+    publicUrl: string,
+  ): Promise<AutomationWebhookPublicUrlCheck> {
+    return this.request<AutomationWebhookPublicUrlCheck>(
+      "/api/v0/server-settings/automation-webhook-public-url/check",
+      { method: "POST", body: JSON.stringify({ publicUrl }) },
+    );
+  }
+
+  async getPluginWebhookBaseUrl(): Promise<PluginWebhookBaseUrlView> {
+    const raw = await this.request<{
+      baseUrl?: string | null;
+      pluginWebhookBaseUrl?: string | null;
+      warning?: boolean;
+    }>("/api/v0/server-settings/plugin-webhook-base-url", { method: "GET" });
+    return {
+      baseUrl: raw.baseUrl ?? raw.pluginWebhookBaseUrl ?? null,
+      warning: raw.warning,
+    };
+  }
+
+  async putPluginWebhookBaseUrl(baseUrl: string | null): Promise<PluginWebhookBaseUrlView> {
+    const raw = await this.request<{
+      baseUrl?: string | null;
+      pluginWebhookBaseUrl?: string | null;
+      warning?: boolean;
+    }>("/api/v0/server-settings/plugin-webhook-base-url", {
+      method: "PUT",
+      body: JSON.stringify({ pluginWebhookBaseUrl: baseUrl }),
+    });
+    return {
+      baseUrl: raw.baseUrl ?? raw.pluginWebhookBaseUrl ?? null,
+      warning: raw.warning,
+    };
+  }
+
+  async listMachines(): Promise<HostMachinePublicView[]> {
+    const raw = await this.request<{ machines?: HostMachinePublicView[] }>("/api/v0/machines", {
+      method: "GET",
+    });
+    return raw.machines ?? [];
+  }
+
+  async patchMachine(machineId: string, enabled: boolean): Promise<HostMachinePublicView> {
+    return this.request<HostMachinePublicView>(
+      `/api/v0/machines/${encodeURIComponent(machineId)}`,
+      { method: "PATCH", body: JSON.stringify({ enabled }) },
+    );
+  }
+
+  async deleteMachine(machineId: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/machines/${encodeURIComponent(machineId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async cleanupMachines(mode: "offline" | "duplicates"): Promise<void> {
+    await this.request<unknown>("/api/v0/machines/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    });
+  }
+
+  async getWebProvidersConfig(): Promise<WebProvidersFullView> {
+    return this.request<WebProvidersFullView>("/api/v0/server-settings/web-providers", {
+      method: "GET",
+    });
+  }
+
+  async patchWebProvidersConfig(patch: {
+    search?: { strategy: WebToolStrategy; providers: string[]; selected?: string | null };
+    fetch?: { strategy: WebToolStrategy; providers: string[]; selected?: string | null };
+    keys?: Array<{ tool: WebToolKind; provider: string; apiKey: string | null }>;
+  }): Promise<WebProvidersFullView> {
+    return this.request<WebProvidersFullView>("/api/v0/server-settings/web-providers", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async checkWebProviderConfig(tool: WebToolKind, provider: string): Promise<WebProvidersFullView> {
+    return this.request<WebProvidersFullView>("/api/v0/server-settings/web-providers/check", {
+      method: "POST",
+      body: JSON.stringify({ tool, provider }),
     });
   }
 }

@@ -1,0 +1,781 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Bell,
+  Check,
+  ChevronRight,
+  Copy,
+  Droplets,
+  Eye,
+  EyeOff,
+  LogOut,
+  Mic,
+  Monitor,
+  Moon,
+  Square,
+  Sun,
+} from "lucide-react";
+import { Badge, Button, SegmentedControl, Switch } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
+import type { WorkspaceApi } from "../../lib/api-client";
+import type { HostBridge } from "../../lib/host-bridge";
+import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../../lib/theme";
+import type {
+  BotMessageNotifyLevel,
+  FeatureSettingsView,
+  NotificationPreferencesView,
+  SettingsWorkspaceSnapshot,
+  UserTimeZoneView,
+} from "../../lib/types";
+import type { SettingsTabId } from "./settingsNavigation";
+import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
+
+const MIC_STORAGE_KEY = "botseat:preferred-microphone";
+
+const COMMON_TIMEZONES = [
+  "Asia/Shanghai",
+  "Asia/Tokyo",
+  "Asia/Singapore",
+  "Asia/Hong_Kong",
+  "Asia/Taipei",
+  "Asia/Seoul",
+  "America/New_York",
+  "America/Chicago",
+  "America/Denver",
+  "America/Los_Angeles",
+  "Europe/London",
+  "Europe/Paris",
+  "Europe/Berlin",
+  "Australia/Sydney",
+  "UTC",
+];
+
+function getSupportedTimeZones(): string[] {
+  try {
+    const intl = Intl as unknown as { supportedValuesOf?: (k: string) => string[] };
+    if (typeof intl.supportedValuesOf === "function") {
+      const list = intl.supportedValuesOf("timeZone");
+      if (list.length > 0) return list;
+    }
+  } catch {
+    // Fallback below
+  }
+  return COMMON_TIMEZONES;
+}
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "BS";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ""}${parts[1][0] ?? ""}`.toUpperCase();
+}
+
+export interface GeneralSectionProps {
+  api: WorkspaceApi | null;
+  bridge: HostBridge;
+  locale: Locale;
+  appearance: AppearanceMode;
+  accent: AccentColor;
+  glassDisabled: boolean;
+  glassBackend: GlassBackend;
+  isEnterprise: boolean;
+  isHostedWeb: boolean;
+  serverUrl: string;
+  accountName: string;
+  accountDetail: string;
+  enterpriseName?: string | null;
+  policyState?: string;
+  settings: SettingsWorkspaceSnapshot | null;
+  onSettingsChange: (next: SettingsWorkspaceSnapshot) => void;
+  onChangeLocale: (locale: Locale) => void;
+  onChangeAppearance: (appearance: AppearanceMode) => void;
+  onChangeAccent: (accent: AccentColor) => void;
+  onToggleGlassDisabled: (disabled: boolean) => void;
+  onNavigateTab: (tab: SettingsTabId) => void;
+  onSignOut?: () => void;
+}
+
+export function GeneralSection({
+  api,
+  bridge,
+  locale,
+  appearance,
+  accent,
+  glassDisabled,
+  glassBackend,
+  isEnterprise,
+  isHostedWeb,
+  serverUrl,
+  accountName,
+  accountDetail,
+  enterpriseName,
+  policyState,
+  settings,
+  onSettingsChange,
+  onChangeLocale,
+  onChangeAppearance,
+  onChangeAccent,
+  onToggleGlassDisabled,
+  onNavigateTab,
+  onSignOut,
+}: GeneralSectionProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+
+  const [endpointVisible, setEndpointVisible] = useState(false);
+  const [accountCopied, setAccountCopied] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
+  // Timezone
+  const [tz, setTz] = useState<UserTimeZoneView | null>(null);
+  const [tzQuery, setTzQuery] = useState("");
+  const [tzSaving, setTzSaving] = useState(false);
+  const allZones = useMemo(getSupportedTimeZones, []);
+  const filteredZones = useMemo(() => {
+    const q = tzQuery.trim().toLowerCase();
+    if (!q) return allZones.slice(0, 80);
+    return allZones.filter((z) => z.toLowerCase().includes(q)).slice(0, 80);
+  }, [allZones, tzQuery]);
+
+  // Notifications
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPreferencesView | null>(null);
+  const [notifSaving, setNotifSaving] = useState(false);
+  const [notifyFeedback, setNotifyFeedback] = useState<string | null>(null);
+  const [webPermission, setWebPermission] = useState<string>(() => {
+    if (typeof Notification === "undefined") return "unsupported";
+    return Notification.permission;
+  });
+
+  // Features
+  const [features, setFeatures] = useState<FeatureSettingsView | null>(null);
+  const [featureSaving, setFeatureSaving] = useState(false);
+  const [botDockEnabled, setBotDockEnabled] = useState(false);
+
+  // Microphone
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [micSelected, setMicSelected] = useState<string>(() => {
+    try {
+      return localStorage.getItem(MIC_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [micPermission, setMicPermission] = useState<"granted" | "denied" | "prompt" | "unknown">(
+    "unknown",
+  );
+  const micSupported =
+    typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.enumerateDevices);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      const [tzRes, notifRes, featRes, prefsRes] = await Promise.all([
+        api?.getTimeZone?.().catch(() => null) ?? Promise.resolve(null),
+        api?.getNotificationPreferences?.().catch(() => null) ?? Promise.resolve(null),
+        api?.getFeatureSettings?.().catch(() => null) ?? Promise.resolve(null),
+        bridge.readPrefs().catch(() => null),
+      ]);
+      if (!active) return;
+      if (tzRes) setTz(tzRes);
+      if (notifRes) setNotifPrefs(notifRes);
+      if (featRes) setFeatures(featRes);
+      if (prefsRes && typeof prefsRes.botdockEnabled === "boolean") {
+        setBotDockEnabled(prefsRes.botdockEnabled);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [api, bridge]);
+
+  useEffect(() => {
+    if (!micSupported) return;
+    let active = true;
+    const refreshDevices = () => {
+      void navigator.mediaDevices
+        .enumerateDevices()
+        .then((list) => {
+          if (active) setMicDevices(list.filter((d) => d.kind === "audioinput"));
+        })
+        .catch(() => {});
+    };
+    refreshDevices();
+    if (navigator.permissions?.query) {
+      void navigator.permissions
+        .query({ name: "microphone" as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          if (status.state === "granted" || status.state === "denied" || status.state === "prompt") {
+            setMicPermission(status.state);
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [micSupported]);
+
+  const handleCopyAccount = async () => {
+    try {
+      await navigator.clipboard?.writeText(accountName);
+      setAccountCopied(true);
+      window.setTimeout(() => setAccountCopied(false), 1500);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleTimeZoneChange = async (value: string) => {
+    if (!api?.patchTimeZone) return;
+    setTzSaving(true);
+    try {
+      const updated = await api.patchTimeZone({
+        overrideTimeZone: value === "auto" ? null : value,
+      });
+      setTz(updated);
+    } finally {
+      setTzSaving(false);
+    }
+  };
+
+  const handleNotifPrefUpdate = async (patch: {
+    smartEnabled?: boolean;
+    botMessageLevel?: BotMessageNotifyLevel;
+  }) => {
+    if (!api?.patchNotificationPreferences) return;
+    setNotifSaving(true);
+    try {
+      const next = await api.patchNotificationPreferences(patch);
+      setNotifPrefs(next);
+    } finally {
+      setNotifSaving(false);
+    }
+  };
+
+  const handleTestNotification = async () => {
+    const result = await bridge.showNotification({
+      channelId: "chan-settings-test",
+      title: t("appName"),
+      body: t("settingsNotificationsEnableDesc"),
+      forceWhenFocused: true,
+    });
+    if (result.shown) {
+      setNotifyFeedback(t("settingsNotifyDelivered"));
+    } else if (result.suppressedReason === "throttled_5s") {
+      setNotifyFeedback(t("settingsNotifyThrottled"));
+    } else if (result.suppressedReason === "permission_denied") {
+      setNotifyFeedback(t("settingsNotifyPermissionDenied"));
+    } else if (result.suppressedReason === "unsupported") {
+      setNotifyFeedback(t("settingsNotifyUnsupported"));
+    } else {
+      setNotifyFeedback(`${t("settingsNotifyFailedPrefix")} ${result.suppressedReason ?? "unknown"}`);
+    }
+  };
+
+  const handleToggleStreamReplies = async (checked: boolean) => {
+    if (!api?.patchFeatureSettings) return;
+    setFeatureSaving(true);
+    try {
+      const next = await api.patchFeatureSettings({ streamBotReplies: checked });
+      setFeatures(next);
+    } finally {
+      setFeatureSaving(false);
+    }
+  };
+
+  const handleToggleBotDock = (checked: boolean) => {
+    setBotDockEnabled(checked);
+    void bridge.writePrefs({ botdockEnabled: checked });
+    void bridge.setBotDockEnabled?.(checked).catch(() => {});
+  };
+
+  const handleRequestMic = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((tr) => tr.stop());
+      setMicPermission("granted");
+      const list = await navigator.mediaDevices.enumerateDevices();
+      setMicDevices(list.filter((d) => d.kind === "audioinput"));
+    } catch {
+      setMicPermission("denied");
+    }
+  };
+
+  const maskedUrl = serverUrl
+    ? `${serverUrl.slice(0, Math.min(12, serverUrl.length))}••••••`
+    : "Same-Origin";
+
+  const accentSwatches: Array<{ value: AccentColor; label: string; varName: string }> = [
+    { value: "black", label: "Black", varName: "var(--swatch-black)" },
+    { value: "blue", label: "Blue", varName: "var(--swatch-blue)" },
+    { value: "purple", label: "Purple", varName: "var(--swatch-purple)" },
+    { value: "green", label: "Green", varName: "var(--swatch-green)" },
+  ];
+
+  return (
+    <div data-testid="settings-general-panel">
+      {/* Account */}
+      <SectionLabel>{t("settingsSectionAccount")}</SectionLabel>
+      <SettingsGroup>
+        <div className="flex flex-wrap items-center gap-3.5 py-3.5">
+          <span className="grid size-11 shrink-0 place-items-center rounded-full bg-[var(--bg-surface-active)] text-[13px] font-semibold text-[var(--text-primary)] ring-1 ring-[var(--border-hairline)]">
+            {getInitials(accountName)}
+          </span>
+          <div className="min-w-[140px] flex-1 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate text-[13.5px] font-semibold text-[var(--text-primary)]">
+                {accountName}
+              </span>
+              <Badge tone={isEnterprise ? "enterprise" : "neutral"} size="sm">
+                {isEnterprise ? enterpriseName || t("enterpriseSpace") : t("personalSpace")}
+              </Badge>
+            </div>
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+              <span className="truncate">{accountDetail}</span>
+              <button
+                type="button"
+                onClick={() => void handleCopyAccount()}
+                title={accountCopied ? t("settingsCopiedBtn") : t("settingsAccountCopyName")}
+                className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {accountCopied ? (
+                  <Check className="size-3.5" strokeWidth={2} />
+                ) : (
+                  <Copy className="size-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-tertiary)]">
+              <span>{t("settingsAccountEndpointLabel")}:</span>
+              <span className="font-mono truncate max-w-[260px]">
+                {endpointVisible ? serverUrl || "Same-Origin" : maskedUrl}
+              </span>
+              <button
+                type="button"
+                aria-label={endpointVisible ? t("settingsHideBtn") : t("settingsRevealBtn")}
+                onClick={() => setEndpointVisible((v) => !v)}
+                className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {endpointVisible ? (
+                  <EyeOff className="size-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Eye className="size-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+            </div>
+          </div>
+          {onSignOut ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              disabled={signingOut}
+              leftIcon={<LogOut strokeWidth={1.75} />}
+              onClick={() => {
+                setSigningOut(true);
+                onSignOut();
+              }}
+            >
+              {signingOut ? t("settingsAccountSigningOut") : t("settingsAccountSignOut")}
+            </Button>
+          ) : null}
+        </div>
+      </SettingsGroup>
+
+      {/* Enterprise Read-Only Usage Quick Summary (preserves Spec 012 test contract) */}
+      {isEnterprise ? (
+        <SettingsGroup className="mt-3" testId="enterprise-readonly-usage">
+          <SettingsRow
+            title={t("settingsEnterpriseUsageTitle")}
+            description={t("settingsEnterpriseUsageDesc")}
+            control={
+              <div className="flex items-center gap-2">
+                <Badge tone="enterprise" size="sm">
+                  {policyState || "active"}
+                </Badge>
+                <Button variant="secondary" size="xs" onClick={() => onNavigateTab("usage")}>
+                  {t("settingsUsageViewDetailsBtn")}
+                </Button>
+              </div>
+            }
+          />
+        </SettingsGroup>
+      ) : null}
+
+      {/* Timezone */}
+      <SettingsGroup className="mt-3">
+        <SettingsRow
+          stackControl
+          title={t("settingsTimezoneTitle")}
+          description={t("settingsTimezoneDesc")}
+          control={
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                aria-label={t("settingsTimezoneSearchPlaceholder")}
+                placeholder={t("settingsTimezoneSearchPlaceholder")}
+                value={tzQuery}
+                onChange={(e) => setTzQuery(e.target.value)}
+                className="bs-settings-input w-[160px]"
+              />
+              <select
+                aria-label={t("settingsTimezoneTitle")}
+                disabled={tzSaving}
+                value={tz?.overrideTimeZone ?? "auto"}
+                onChange={(e) => void handleTimeZoneChange(e.target.value)}
+                className="bs-settings-select max-w-[220px]"
+              >
+                <option value="auto">
+                  {t("settingsTimezoneAuto")}
+                  {tz?.detectedTimeZone ? ` (${tz.detectedTimeZone})` : ""}
+                </option>
+                {filteredZones.map((zone) => (
+                  <option key={zone} value={zone}>
+                    {zone}
+                  </option>
+                ))}
+              </select>
+            </div>
+          }
+        />
+      </SettingsGroup>
+
+      {/* Notifications */}
+      <SectionLabel>{t("settingsSectionNotifications")}</SectionLabel>
+      <SettingsGroup testId="settings-notifications-panel">
+        {isHostedWeb ? (
+          <SettingsRow
+            title={t("settingsNotifBrowserTitle")}
+            control={
+              <div className="flex items-center gap-2">
+                <Badge
+                  tone={webPermission === "granted" ? "success" : "neutral"}
+                  size="sm"
+                  dot
+                >
+                  {webPermission === "granted"
+                    ? t("settingsNotifBrowserAllowed")
+                    : webPermission === "denied"
+                      ? t("settingsNotifBrowserBlocked")
+                      : t("settingsNotifBrowserPrompt")}
+                </Badge>
+                {webPermission === "default" && typeof Notification !== "undefined" ? (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() =>
+                      void Notification.requestPermission().then(setWebPermission)
+                    }
+                  >
+                    {t("settingsNotifBrowserEnable")}
+                  </Button>
+                ) : null}
+              </div>
+            }
+          />
+        ) : null}
+
+        <SettingsRow
+          title={t("settingsNotifBotLevelTitle")}
+          description={t("settingsNotifBotLevelDesc")}
+          control={
+            <select
+              aria-label={t("settingsNotifBotLevelTitle")}
+              disabled={notifSaving || !notifPrefs}
+              value={notifPrefs?.botMessageLevel ?? "every_message"}
+              onChange={(e) =>
+                void handleNotifPrefUpdate({
+                  botMessageLevel: e.target.value as BotMessageNotifyLevel,
+                })
+              }
+              className="bs-settings-select"
+            >
+              <option value="every_message">{t("settingsNotifBotLevelEvery")}</option>
+              <option value="final_only">{t("settingsNotifBotLevelFinal")}</option>
+            </select>
+          }
+        />
+
+        <SettingsRow
+          title={t("settingsNotifSmartPauseTitle")}
+          description={t("settingsNotifSmartPauseDesc")}
+          control={
+            <Switch
+              checked={notifPrefs?.smartEnabled ?? true}
+              disabled={notifSaving || !notifPrefs}
+              ariaLabel={t("settingsNotifSmartPauseTitle")}
+              onCheckedChange={(checked) => void handleNotifPrefUpdate({ smartEnabled: checked })}
+            />
+          }
+        />
+
+        {settings ? (
+          <>
+            <SettingsRow
+              title={t("settingsNotificationsEnableTitle")}
+              description={t("settingsNotificationsEnableDesc")}
+              control={
+                <Switch
+                  checked={settings.notifications.enabled}
+                  ariaLabel={t("settingsNotificationsEnableTitle")}
+                  onCheckedChange={(enabled) => {
+                    if (!api) return;
+                    void api.updateNotificationPrefs({ enabled }).then(onSettingsChange);
+                  }}
+                />
+              }
+            />
+            <SettingsRow
+              title={t("settingsNotificationsUnfocusedOnly")}
+              control={
+                <Switch
+                  checked={settings.notifications.onlyWhenUnfocused}
+                  ariaLabel={t("settingsNotificationsUnfocusedOnly")}
+                  onCheckedChange={(onlyWhenUnfocused) => {
+                    if (!api) return;
+                    void api.updateNotificationPrefs({ onlyWhenUnfocused }).then(onSettingsChange);
+                  }}
+                />
+              }
+            />
+          </>
+        ) : null}
+
+        <SettingsRow
+          title={t("settingsNotificationsTestBtn")}
+          description={notifyFeedback ?? undefined}
+          control={
+            <Button
+              variant="secondary"
+              size="xs"
+              leftIcon={<Bell strokeWidth={1.75} />}
+              onClick={() => void handleTestNotification()}
+            >
+              {t("settingsNotificationsTestBtn")}
+            </Button>
+          }
+        />
+      </SettingsGroup>
+
+      {/* Features */}
+      <SectionLabel>{t("settingsSectionFeatures")}</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          title={t("settingsFeatureGoalsTitle")}
+          description={t("settingsFeatureGoalsDesc")}
+          control={
+            <Button
+              variant="secondary"
+              size="xs"
+              rightIcon={<ChevronRight strokeWidth={1.75} />}
+              onClick={() => onNavigateTab("goals")}
+            >
+              {t("settingsOpenBtn")}
+            </Button>
+          }
+        />
+        <SettingsRow
+          title={t("settingsFeatureStreamTitle")}
+          description={t("settingsFeatureStreamDesc")}
+          control={
+            <Switch
+              checked={features?.streamBotReplies ?? true}
+              disabled={featureSaving || !features}
+              ariaLabel={t("settingsFeatureStreamTitle")}
+              onCheckedChange={(checked) => void handleToggleStreamReplies(checked)}
+            />
+          }
+        />
+        {!isHostedWeb ? (
+          <>
+            <SettingsRow
+              title={t("settingsBotDockToggle")}
+              description={t("settingsBotDockHint")}
+              control={
+                <Switch
+                  checked={botDockEnabled}
+                  ariaLabel={t("settingsBotDockToggle")}
+                  onCheckedChange={handleToggleBotDock}
+                />
+              }
+            />
+            <SettingsRow
+              title={t("settingsBotDockAccessibilityTitle")}
+              description={t("settingsBotDockAccessibilityDesc")}
+              unimplemented
+              unimplementedReasonKey="settingsUnimplementedHostHint"
+              locale={locale}
+              control={
+                <Button variant="secondary" size="xs" disabled>
+                  {t("settingsEnableBtn")}
+                </Button>
+              }
+            />
+          </>
+        ) : null}
+      </SettingsGroup>
+
+      {/* Appearance */}
+      <SectionLabel>{t("settingsSectionAppearance")}</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          title={t("languageLabel")}
+          control={
+            <SegmentedControl<Locale>
+              ariaLabel={t("languageLabel")}
+              size="xs"
+              value={locale}
+              onChange={onChangeLocale}
+              options={[
+                { value: "zh-CN", label: "ZH" },
+                { value: "en-US", label: "EN" },
+              ]}
+            />
+          }
+        />
+        <SettingsRow
+          anchor="theme"
+          title={t("appearanceLabel")}
+          control={
+            <SegmentedControl<AppearanceMode>
+              ariaLabel={t("appearanceLabel")}
+              size="xs"
+              value={appearance}
+              onChange={onChangeAppearance}
+              options={[
+                { value: "system", label: t("settingsThemeFollowSystem"), icon: <Monitor strokeWidth={1.75} /> },
+                { value: "light", label: t("appearanceLight"), icon: <Sun strokeWidth={1.75} /> },
+                { value: "dark", label: t("appearanceDark"), icon: <Moon strokeWidth={1.75} /> },
+              ]}
+            />
+          }
+        />
+        <SettingsRow
+          title={t("accentLabel")}
+          control={
+            <div className="flex items-center gap-1.5" role="radiogroup" aria-label={t("accentLabel")}>
+              {accentSwatches.map((sw) => {
+                const selected = accent === sw.value;
+                return (
+                  <button
+                    key={sw.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    aria-label={sw.label}
+                    onClick={() => onChangeAccent(sw.value)}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] border transition-colors cursor-pointer ${
+                      selected
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-control)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <span
+                      className="size-2.5 rounded-full"
+                      style={{ background: sw.varName }}
+                      aria-hidden="true"
+                    />
+                    <span>{sw.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          }
+        />
+        {!isHostedWeb ? (
+          <SettingsRow
+            title={`${t("glassLiquid")} (${glassBackend})`}
+            control={
+              <SegmentedControl<"liquid" | "solid">
+                ariaLabel={t("glassLiquid")}
+                size="xs"
+                value={glassDisabled ? "solid" : "liquid"}
+                onChange={(m) => onToggleGlassDisabled(m === "solid")}
+                options={[
+                  { value: "liquid", label: t("glassLiquid"), icon: <Droplets strokeWidth={1.75} /> },
+                  { value: "solid", label: t("glassSolid"), icon: <Square strokeWidth={1.75} /> },
+                ]}
+              />
+            }
+          />
+        ) : null}
+      </SettingsGroup>
+
+      {/* System & Microphone */}
+      <SectionLabel>{t("settingsSectionSystem")}</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          stackControl
+          anchor="microphone"
+          title={t("settingsMicTitle")}
+          description={!micSupported ? t("settingsMicUnsupported") : undefined}
+          control={
+            <select
+              aria-label={t("settingsMicTitle")}
+              disabled={!micSupported}
+              value={micSelected || "system-default"}
+              onChange={(e) => {
+                const next = e.target.value === "system-default" ? "" : e.target.value;
+                setMicSelected(next);
+                try {
+                  localStorage.setItem(MIC_STORAGE_KEY, next);
+                } catch {
+                  // ignore
+                }
+              }}
+              className="bs-settings-select max-w-[230px]"
+            >
+              <option value="system-default">{t("settingsMicSystemDefault")}</option>
+              {micDevices.map((d, idx) => (
+                <option key={d.deviceId || idx} value={d.deviceId}>
+                  {d.label || `${t("settingsMicTitle")} ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          }
+        />
+        <SettingsRow
+          title={t("settingsMicAccessTitle")}
+          control={
+            <div className="flex items-center gap-2">
+              <Badge
+                tone={micPermission === "granted" ? "success" : "neutral"}
+                size="sm"
+                dot
+              >
+                {micPermission === "granted"
+                  ? t("settingsMicAccessAllowed")
+                  : micPermission === "denied"
+                    ? t("settingsMicAccessBlocked")
+                    : t("settingsMicAccessPrompt")}
+              </Badge>
+              {micPermission !== "granted" && micSupported ? (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  leftIcon={<Mic strokeWidth={1.75} />}
+                  onClick={() => void handleRequestMic()}
+                >
+                  {t("settingsMicEnableBtn")}
+                </Button>
+              ) : null}
+            </div>
+          }
+        />
+        {!isHostedWeb ? (
+          <SettingsRow
+            title={t("settingsMicSystemSettingsBtn")}
+            unimplemented
+            unimplementedReasonKey="settingsUnimplementedHostHint"
+            locale={locale}
+            control={
+              <Button variant="secondary" size="xs" disabled>
+                {t("settingsMicSystemSettingsBtn")}
+              </Button>
+            }
+          />
+        ) : null}
+      </SettingsGroup>
+    </div>
+  );
+}

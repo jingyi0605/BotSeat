@@ -2,14 +2,29 @@ import type { WorkspaceApi } from "./api-client";
 import type {
   ActivityPanelOverview,
   AuthConfigResponse,
+  AutomationWebhookPublicUrlCheck,
+  AutomationWebhookPublicUrlView,
+  BrowserNetworkConfigView,
   CalendarFeedConfig,
+  CalendarFeedRecord,
+  CalendarSyncAccountRecord,
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
+  CloudComputerTelemetryItem,
+  ComputerNetworkPolicyRule,
+  ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
   ConnectInferenceProviderInput,
   CreateBotInput,
   CreateBotResult,
+  ExecutionEnvironmentTestResult,
+  ExecutionEnvironmentView,
+  FeatureSettingsView,
+  HostMachinePublicView,
+  ImageGenerationSettingsView,
+  ImageGenerationTestResult,
+  ImageModelRef,
   InferenceProviderPreset,
   InferenceSelection,
   InferenceSettingsView,
@@ -18,19 +33,37 @@ import type {
   LiveVoiceSession,
   LoginResponse,
   ModelProviderItem,
+  NotificationPreferencesView,
+  OutcomeAutoAcceptRuleView,
   OutcomeDecision,
   OutcomeRecord,
+  PersonalTokenUsageDetailsView,
+  PersonalUsagePeriod,
   PluginCenterSnapshot,
+  PluginWebhookBaseUrlView,
   RoutineRecord,
   SearchResponse,
   ServerRuntimeConfig,
+  ServerUpdateView,
   SettingsWorkspaceSnapshot,
   SpaceKind,
+  SystemActivityView,
+  SystemVersionView,
   ToolApprovalPolicy,
   ToolCatalogMode,
+  TranscriptionCheckResult,
+  TranscriptionSettingsView,
   UploadedAssetMeta,
+  UserTimeZoneView,
   VncTicketSession,
+  VoiceCheckResultView,
+  VoiceLocalModelItem,
+  VoiceSettingsFullView,
+  WebProvidersFullView,
+  WebToolKind,
+  WebToolStrategy,
   WireProductEvent,
+  WorkspaceTokenUsageView,
 } from "./types";
 
 /**
@@ -1468,5 +1501,868 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       },
       dmChannelId: null,
     };
+  }
+
+  // ---- Complete Settings Modal Demo Implementations ----
+
+  private demoTimeZone: UserTimeZoneView = {
+    detectedTimeZone: "Asia/Shanghai",
+    overrideTimeZone: null,
+    timeZone: "Asia/Shanghai",
+  };
+
+  private demoNotificationPrefs: NotificationPreferencesView = {
+    smartEnabled: true,
+    botMessageLevel: "every_message",
+    serverTime: Date.now(),
+  };
+
+  private demoFeatures: FeatureSettingsView = {
+    outcomesEnabled: true,
+    streamBotReplies: true,
+    plannerBotId: "bot-atlas",
+    reviewerBotId: null,
+    plannerModel: null,
+    reviewerModel: null,
+    utilityModel: null,
+    routineModel: null,
+    environmentNote: "",
+    taskPolicy: {},
+    updatedAt: new Date().toISOString(),
+  };
+
+  private demoImageGen: ImageGenerationSettingsView = {
+    enterpriseManaged: false,
+    model: { providerId: "openai", modelId: "gpt-image-1" },
+    editModel: null,
+    effectiveEditModel: { providerId: "openai", modelId: "gpt-image-1" },
+    maxCallsPerTurn: 4,
+    providers: [
+      { id: "openai", displayName: "OpenAI", apiFormat: "openai-completions" },
+      { id: "google", displayName: "Google Gemini", apiFormat: "google-generative-ai" },
+    ],
+  };
+
+  private demoTranscription: TranscriptionSettingsView = {
+    enterpriseManaged: false,
+    enabled: true,
+    configured: true,
+    provider: "openai",
+    baseUrl: "https://api.openai.com/v1",
+    model: "whisper-1",
+    language: "zh",
+    hasApiKey: true,
+    apiKeySuffix: "demo",
+  };
+
+  private demoVoiceSettings: VoiceSettingsFullView = {
+    workspaceScope: "personal",
+    enabled: true,
+    realtimeMode: "auto",
+    defaultProvider: "volcengine",
+    sttModel: "bigmodel",
+    ttsModel: "",
+    voice: "zh_female_vv_uranus_bigtts",
+    language: "zh-CN",
+    narrationModel: "",
+    providers: {
+      volcengine: { hasApiKey: true, baseUrl: "https://openspeech.bytedance.com" },
+      gemini: { hasApiKey: false },
+      deepgram: { hasApiKey: false, baseUrl: "https://api.deepgram.com" },
+    },
+    routing: {
+      transcribeNotes: false,
+      localOnly: false,
+      retention: "balanced",
+      stt: { kind: "volcengine", model: "bigmodel", language: "zh-CN" },
+      tts: {
+        kind: "volcengine",
+        model: "",
+        voice: "zh_female_vv_uranus_bigtts",
+        language: "zh-CN",
+        format: "pcm",
+      },
+    },
+    interaction: {
+      endSilenceMs: 700,
+      vad: "silero",
+      allowInterrupt: true,
+      recoverNoise: true,
+    },
+    capabilities: { managedModels: true, voiceTranscription: true },
+  };
+
+  private demoVoiceModels: VoiceLocalModelItem[] = [
+    {
+      id: "sensevoice-small-int8",
+      name: "SenseVoice Small (INT8)",
+      task: "stt",
+      sizeBytes: 240 * 1024 * 1024,
+      diskStatus: "not_downloaded",
+      memoryStatus: "unloaded",
+    },
+    {
+      id: "kokoro-multi-lang-v1_1",
+      name: "Kokoro Multi-Lang v1.1",
+      task: "tts",
+      sizeBytes: 340 * 1024 * 1024,
+      diskStatus: "not_downloaded",
+      memoryStatus: "unloaded",
+    },
+    {
+      id: "silero-vad-v5",
+      name: "Silero VAD v5",
+      task: "vad",
+      sizeBytes: 2 * 1024 * 1024,
+      diskStatus: "ready",
+      memoryStatus: "loaded",
+    },
+  ];
+
+  private demoEnvironments: ExecutionEnvironmentView[] = [
+    {
+      id: "env-default",
+      name: "BotSeat Cloud Box",
+      status: "ready",
+      lifecycleState: "ready",
+      endpointUrl: "http://127.0.0.1:8790",
+      browserProfileMode: "shared",
+      isDefault: true,
+      boundBotCount: 2,
+      notes: "Default Linux desktop container",
+      capabilities: { osName: "Ubuntu 24.04 LTS", arch: "x86_64", graphical: true },
+    },
+  ];
+
+  private demoBrowserNetwork: BrowserNetworkConfigView = {
+    mode: "direct",
+    sourceOrder: ["server"],
+    revision: 1,
+    byComputer: {},
+    runtime: { activeSource: "server" },
+  };
+
+  private demoNetworkPolicy: ComputerNetworkPolicyView = {
+    mode: "block_private",
+    rules: [{ host: "10.0.0.10", port: 8080, note: "Internal Git" }],
+    revision: 1,
+  };
+
+  private demoAutoAcceptRules: OutcomeAutoAcceptRuleView[] = [
+    {
+      id: "aar-1",
+      name: "Weekly Status Digest",
+      routineId: "11111111-1111-4111-8111-111111111111",
+      botId: null,
+      sourceKind: "routine",
+      enabled: true,
+      matchCount: 5,
+      lastMatchedAt: new Date().toISOString(),
+    },
+  ];
+
+  private demoCalFeeds: CalendarFeedRecord[] = [
+    {
+      id: "feed-1",
+      name: "BotSeat Outcomes",
+      url: "https://demo.botseat.local/calendar/feed/demo-token.ics",
+      createdAt: new Date().toISOString(),
+    },
+  ];
+
+  private demoCalAccounts: CalendarSyncAccountRecord[] = [];
+
+  private demoWebhookUrl: AutomationWebhookPublicUrlView = {
+    publicUrl: "https://hooks.demo.botseat.local",
+    valid: true,
+    source: "settings",
+  };
+
+  private demoPluginWebhookUrl: PluginWebhookBaseUrlView = {
+    baseUrl: "https://hooks.demo.botseat.local/botseat",
+    warning: false,
+  };
+
+  private demoMachines: HostMachinePublicView[] = [
+    {
+      machineId: "mach-local-1",
+      label: "MacBook Pro (Demo)",
+      deviceKind: "desktop",
+      transport: "relay",
+      enabled: true,
+      connected: true,
+      lastSeenAt: new Date().toISOString(),
+      messages: "off",
+    },
+  ];
+
+  private demoUpdateChannel: "stable" | "beta" = "stable";
+
+  private demoWebProvidersFull: WebProvidersFullView = {
+    enterpriseManaged: false,
+    search: { strategy: "failover", providers: ["tavily"], selected: "tavily", cursor: 0 },
+    fetch: { strategy: "failover", providers: ["builtin"], selected: "builtin", cursor: 0 },
+    searchProviders: [
+      {
+        id: "tavily",
+        secretSaved: true,
+        ready: true,
+        check: { status: "passed", message: "Returned 5 results", checkedAt: new Date().toISOString() },
+      },
+      { id: "brave", secretSaved: false, ready: false, check: null },
+      { id: "exa", secretSaved: false, ready: false, check: null },
+      { id: "serper", secretSaved: false, ready: false, check: null },
+    ],
+    fetchProviders: [
+      { id: "builtin", secretSaved: false, ready: true, check: null },
+      { id: "jina", secretSaved: false, ready: false, check: null },
+      { id: "firecrawl", secretSaved: false, ready: false, check: null },
+    ],
+  };
+
+  async getTimeZone(): Promise<UserTimeZoneView> {
+    return structuredClone(this.demoTimeZone);
+  }
+
+  async patchTimeZone(patch: {
+    detectedTimeZone?: string;
+    overrideTimeZone?: string | null;
+  }): Promise<UserTimeZoneView> {
+    if (patch.detectedTimeZone !== undefined) {
+      this.demoTimeZone.detectedTimeZone = patch.detectedTimeZone;
+    }
+    if (patch.overrideTimeZone !== undefined) {
+      this.demoTimeZone.overrideTimeZone = patch.overrideTimeZone;
+    }
+    this.demoTimeZone.timeZone =
+      this.demoTimeZone.overrideTimeZone ?? this.demoTimeZone.detectedTimeZone ?? "UTC";
+    return structuredClone(this.demoTimeZone);
+  }
+
+  async getNotificationPreferences(): Promise<NotificationPreferencesView> {
+    return structuredClone(this.demoNotificationPrefs);
+  }
+
+  async patchNotificationPreferences(patch: {
+    smartEnabled?: boolean;
+    botMessageLevel?: "every_message" | "final_only";
+  }): Promise<NotificationPreferencesView> {
+    this.demoNotificationPrefs = {
+      ...this.demoNotificationPrefs,
+      ...patch,
+      serverTime: Date.now(),
+    };
+    return structuredClone(this.demoNotificationPrefs);
+  }
+
+  async getFeatureSettings(): Promise<FeatureSettingsView> {
+    const cloned = structuredClone(this.demoFeatures);
+    if (this.spaceKind === "enterprise") {
+      delete cloned.plannerModel;
+      delete cloned.reviewerModel;
+      delete cloned.utilityModel;
+      delete cloned.routineModel;
+    }
+    return cloned;
+  }
+
+  async patchFeatureSettings(patch: Record<string, unknown>): Promise<FeatureSettingsView> {
+    if (
+      this.spaceKind === "enterprise" &&
+      ["plannerModel", "reviewerModel", "utilityModel", "routineModel"].some((k) => k in patch)
+    ) {
+      throw new Error("ENTERPRISE_MODEL_CONFIG_FORBIDDEN");
+    }
+    if (patch.taskPolicy && typeof patch.taskPolicy === "object") {
+      const nextPolicy = { ...this.demoFeatures.taskPolicy };
+      for (const [k, v] of Object.entries(patch.taskPolicy as Record<string, unknown>)) {
+        if (v === null) delete nextPolicy[k];
+        else nextPolicy[k] = v as FeatureSettingsView["taskPolicy"][string];
+      }
+      this.demoFeatures = {
+        ...this.demoFeatures,
+        ...(patch as Partial<FeatureSettingsView>),
+        taskPolicy: nextPolicy,
+        updatedAt: new Date().toISOString(),
+      };
+    } else {
+      this.demoFeatures = {
+        ...this.demoFeatures,
+        ...(patch as Partial<FeatureSettingsView>),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return this.getFeatureSettings();
+  }
+
+  async getWorkspaceTokenUsage(): Promise<WorkspaceTokenUsageView> {
+    if (this.spaceKind === "enterprise") {
+      return {
+        status: "ready",
+        windowLabel: "current_month",
+        totalTokens: 1_482_900,
+        inputTokens: 1_120_400,
+        outputTokens: 362_500,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return {
+      status: "ready",
+      windowLabel: "30d",
+      totalTokens: 842_300,
+      inputTokens: 640_100,
+      outputTokens: 202_200,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getPersonalTokenUsageDetails(
+    period: PersonalUsagePeriod,
+  ): Promise<PersonalTokenUsageDetailsView> {
+    this.assertPersonalModelSurface();
+    return {
+      status: "ready",
+      period,
+      summary: {
+        totalTokens: 842_300,
+        inputTokens: 640_100,
+        cachedInputTokens: 214_000,
+        outputTokens: 202_200,
+        reasoningTokens: 48_500,
+        invocationCount: 186,
+        unknownInvocationCount: 0,
+      },
+      byPeriod: [
+        { bucketKey: "Day 1", label: "D-6", totalTokens: 96_000, inputTokens: 74_000, outputTokens: 22_000, invocationCount: 24 },
+        { bucketKey: "Day 2", label: "D-5", totalTokens: 142_000, inputTokens: 108_000, outputTokens: 34_000, invocationCount: 31 },
+        { bucketKey: "Day 3", label: "D-4", totalTokens: 118_300, inputTokens: 89_100, outputTokens: 29_200, invocationCount: 27 },
+        { bucketKey: "Day 4", label: "D-3", totalTokens: 164_000, inputTokens: 124_000, outputTokens: 40_000, invocationCount: 38 },
+        { bucketKey: "Day 5", label: "D-2", totalTokens: 132_000, inputTokens: 100_000, outputTokens: 32_000, invocationCount: 29 },
+        { bucketKey: "Day 6", label: "D-1", totalTokens: 190_000, inputTokens: 145_000, outputTokens: 45_000, invocationCount: 37 },
+      ],
+      byModel: [
+        { providerId: "openai", providerName: "OpenAI", modelId: "gpt-5.2", modelName: "GPT-5.2", totalTokens: 540_000, inputTokens: 410_000, outputTokens: 130_000, invocationCount: 112 },
+        { providerId: "anthropic", providerName: "Anthropic", modelId: "claude-sonnet-4-6", modelName: "Claude Sonnet 4.6", totalTokens: 302_300, inputTokens: 230_100, outputTokens: 72_200, invocationCount: 74 },
+      ],
+      byBot: [
+        { botId: "bot-atlas", botName: "Atlas", totalTokens: 520_000, inputTokens: 396_000, outputTokens: 124_000, invocationCount: 118 },
+        { botId: "bot-ledger", botName: "Ledger", totalTokens: 322_300, inputTokens: 244_100, outputTokens: 78_200, invocationCount: 68 },
+      ],
+      byTaskType: [
+        { taskType: "chat", totalTokens: 480_000, inputTokens: 360_000, outputTokens: 120_000, invocationCount: 108 },
+        { taskType: "routine", totalTokens: 192_300, inputTokens: 150_100, outputTokens: 42_200, invocationCount: 44 },
+        { taskType: "cloud_computer", totalTokens: 170_000, inputTokens: 130_000, outputTokens: 40_000, invocationCount: 34 },
+      ],
+    };
+  }
+
+  async disconnectInferenceProvider(): Promise<void> {
+    this.assertPersonalModelSurface();
+  }
+
+  async removeCustomInferenceProvider(): Promise<void> {
+    this.assertPersonalModelSurface();
+  }
+
+  async getImageGenerationSettings(): Promise<ImageGenerationSettingsView> {
+    if (this.spaceKind === "enterprise") {
+      return {
+        enterpriseManaged: true,
+        model: null,
+        editModel: null,
+        effectiveEditModel: null,
+        maxCallsPerTurn: null,
+        providers: [],
+      };
+    }
+    return structuredClone(this.demoImageGen);
+  }
+
+  async putImageGenerationSettings(input: {
+    model: ImageModelRef | null;
+    editModel: ImageModelRef | null;
+    maxCallsPerTurn: number | null;
+  }): Promise<ImageGenerationSettingsView> {
+    this.assertPersonalModelSurface();
+    this.demoImageGen = {
+      ...this.demoImageGen,
+      model: input.model,
+      editModel: input.model ? input.editModel : null,
+      effectiveEditModel: input.model ? (input.editModel ?? input.model) : null,
+      maxCallsPerTurn: input.maxCallsPerTurn,
+    };
+    return structuredClone(this.demoImageGen);
+  }
+
+  async testImageGeneration(): Promise<ImageGenerationTestResult> {
+    this.assertPersonalModelSurface();
+    return { ok: true, durationMs: 640, message: "OK" };
+  }
+
+  async getTranscriptionSettings(): Promise<TranscriptionSettingsView> {
+    if (this.spaceKind === "enterprise") {
+      return {
+        enterpriseManaged: true,
+        enabled: true,
+        configured: true,
+        provider: "openai",
+        baseUrl: "",
+        model: "",
+        language: "",
+        hasApiKey: false,
+      };
+    }
+    return structuredClone(this.demoTranscription);
+  }
+
+  async putTranscriptionSettings(input: {
+    enabled: boolean;
+    provider: string;
+    baseUrl?: string | null;
+    model: string;
+    language: string;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+  }): Promise<TranscriptionSettingsView> {
+    this.assertPersonalModelSurface();
+    this.demoTranscription = {
+      ...this.demoTranscription,
+      enabled: input.enabled,
+      configured: input.enabled,
+      provider: input.provider as TranscriptionSettingsView["provider"],
+      baseUrl: input.baseUrl ?? this.demoTranscription.baseUrl,
+      model: input.model,
+      language: input.language,
+      hasApiKey: input.clearApiKey ? false : Boolean(input.apiKey || this.demoTranscription.hasApiKey),
+    };
+    return structuredClone(this.demoTranscription);
+  }
+
+  async checkTranscription(): Promise<TranscriptionCheckResult> {
+    return { level: "ok", detail: "Transcription endpoint reachable (demo)" };
+  }
+
+  async getVoiceSettings(): Promise<VoiceSettingsFullView> {
+    return structuredClone({
+      ...this.demoVoiceSettings,
+      workspaceScope: this.spaceKind,
+    });
+  }
+
+  async putVoiceSettings(input: Record<string, unknown>): Promise<VoiceSettingsFullView> {
+    this.demoVoiceSettings = {
+      ...this.demoVoiceSettings,
+      ...(input as Partial<VoiceSettingsFullView>),
+    };
+    return this.getVoiceSettings();
+  }
+
+  async checkVoiceStage(stage: "stt" | "tts"): Promise<VoiceCheckResultView> {
+    return { stage, ok: true, latencyMs: 145, message: "Connected (demo)" };
+  }
+
+  async listVoiceLocalModels(): Promise<{ models: VoiceLocalModelItem[] }> {
+    return { models: structuredClone(this.demoVoiceModels) };
+  }
+
+  async runVoiceLocalModelAction(input: {
+    modelId: string;
+    action: "download" | "cancel" | "delete" | "load" | "unload";
+  }): Promise<{ models: VoiceLocalModelItem[] }> {
+    this.demoVoiceModels = this.demoVoiceModels.map((m) => {
+      if (m.id !== input.modelId) return m;
+      if (input.action === "download") return { ...m, diskStatus: "ready" };
+      if (input.action === "delete") return { ...m, diskStatus: "not_downloaded", memoryStatus: "unloaded" };
+      if (input.action === "load") return { ...m, memoryStatus: "loaded" };
+      if (input.action === "unload") return { ...m, memoryStatus: "unloaded" };
+      return m;
+    });
+    return { models: structuredClone(this.demoVoiceModels) };
+  }
+
+  async listExecutionEnvironments(): Promise<{ computers: ExecutionEnvironmentView[] }> {
+    return { computers: structuredClone(this.demoEnvironments) };
+  }
+
+  async createExecutionEnvironment(input: {
+    name: string;
+    endpointUrl: string;
+    controlToken?: string;
+    browserProfileMode: "shared" | "isolated";
+    isDefault?: boolean;
+    notes?: string;
+  }): Promise<ExecutionEnvironmentView> {
+    const item: ExecutionEnvironmentView = {
+      id: `env-${Date.now().toString(36)}`,
+      name: input.name,
+      status: "ready",
+      lifecycleState: "ready",
+      endpointUrl: input.endpointUrl,
+      browserProfileMode: input.browserProfileMode,
+      isDefault: Boolean(input.isDefault),
+      boundBotCount: 0,
+      notes: input.notes ?? null,
+      capabilities: { osName: "Linux Desktop", arch: "x86_64", graphical: true },
+    };
+    if (item.isDefault) {
+      this.demoEnvironments = this.demoEnvironments.map((e) => ({ ...e, isDefault: false }));
+    }
+    this.demoEnvironments.push(item);
+    return structuredClone(item);
+  }
+
+  async updateExecutionEnvironment(
+    id: string,
+    patch: {
+      name?: string;
+      endpointUrl?: string;
+      controlToken?: string;
+      browserProfileMode?: "shared" | "isolated";
+      isDefault?: boolean;
+      notes?: string;
+    },
+  ): Promise<ExecutionEnvironmentView> {
+    if (patch.isDefault) {
+      this.demoEnvironments = this.demoEnvironments.map((e) => ({ ...e, isDefault: false }));
+    }
+    let updated: ExecutionEnvironmentView | null = null;
+    this.demoEnvironments = this.demoEnvironments.map((e) => {
+      if (e.id !== id) return e;
+      updated = { ...e, ...patch };
+      return updated;
+    });
+    if (!updated) throw new Error("Computer not found");
+    return structuredClone(updated);
+  }
+
+  async deleteExecutionEnvironment(id: string): Promise<void> {
+    this.demoEnvironments = this.demoEnvironments.filter((e) => e.id !== id);
+  }
+
+  async testExecutionEnvironment(): Promise<ExecutionEnvironmentTestResult> {
+    return { healthy: true, latencyMs: 42 };
+  }
+
+  async getExecutionEnvironmentsTelemetry(): Promise<{ items: CloudComputerTelemetryItem[] }> {
+    return {
+      items: this.demoEnvironments.map((e) => ({
+        computerId: e.id,
+        os: { name: "Ubuntu 24.04 LTS", family: "ubuntu", arch: "x86_64" },
+        resources: {
+          cpuPercent: 18,
+          memoryPercent: 44,
+          memoryUsedBytes: 1.8 * 1024 ** 3,
+          memoryTotalBytes: 4 * 1024 ** 3,
+          diskPercent: 31,
+          diskUsedBytes: 9.3 * 1024 ** 3,
+          diskTotalBytes: 30 * 1024 ** 3,
+        },
+      })),
+    };
+  }
+
+  async getBrowserNetworkSettings(): Promise<BrowserNetworkConfigView> {
+    return structuredClone(this.demoBrowserNetwork);
+  }
+
+  async patchBrowserNetworkSettings(patch: {
+    mode?: string;
+    sourceOrder?: string[];
+  }): Promise<BrowserNetworkConfigView> {
+    this.demoBrowserNetwork = {
+      ...this.demoBrowserNetwork,
+      ...(patch.mode ? { mode: patch.mode } : {}),
+      ...(patch.sourceOrder ? { sourceOrder: patch.sourceOrder } : {}),
+      revision: this.demoBrowserNetwork.revision + 1,
+    };
+    return structuredClone(this.demoBrowserNetwork);
+  }
+
+  async retryBrowserNetwork(): Promise<BrowserNetworkConfigView> {
+    return structuredClone(this.demoBrowserNetwork);
+  }
+
+  async getComputerNetworkPolicy(): Promise<ComputerNetworkPolicyView> {
+    return structuredClone(this.demoNetworkPolicy);
+  }
+
+  async patchComputerNetworkPolicy(patch: {
+    mode: string;
+    rules: ComputerNetworkPolicyRule[];
+  }): Promise<ComputerNetworkPolicyView> {
+    this.demoNetworkPolicy = {
+      mode: patch.mode,
+      rules: patch.rules,
+      revision: this.demoNetworkPolicy.revision + 1,
+    };
+    return structuredClone(this.demoNetworkPolicy);
+  }
+
+  async listOutcomeAutoAcceptRules(): Promise<OutcomeAutoAcceptRuleView[]> {
+    return structuredClone(this.demoAutoAcceptRules);
+  }
+
+  async createOutcomeAutoAcceptRule(input: {
+    name: string;
+    routineId?: string | null;
+    botId?: string | null;
+    sourceKind?: string | null;
+  }): Promise<OutcomeAutoAcceptRuleView> {
+    const rule: OutcomeAutoAcceptRuleView = {
+      id: `aar-${Date.now().toString(36)}`,
+      name: input.name,
+      routineId: input.routineId ?? null,
+      botId: input.botId ?? null,
+      sourceKind: input.sourceKind ?? null,
+      enabled: true,
+      matchCount: 0,
+      lastMatchedAt: null,
+    };
+    this.demoAutoAcceptRules.push(rule);
+    return structuredClone(rule);
+  }
+
+  async updateOutcomeAutoAcceptRule(
+    id: string,
+    patch: {
+      name?: string;
+      routineId?: string | null;
+      botId?: string | null;
+      sourceKind?: string | null;
+      enabled?: boolean;
+    },
+  ): Promise<OutcomeAutoAcceptRuleView> {
+    let found: OutcomeAutoAcceptRuleView | null = null;
+    this.demoAutoAcceptRules = this.demoAutoAcceptRules.map((r) => {
+      if (r.id !== id) return r;
+      found = { ...r, ...patch };
+      return found;
+    });
+    if (!found) throw new Error("Rule not found");
+    return structuredClone(found);
+  }
+
+  async deleteOutcomeAutoAcceptRule(id: string): Promise<void> {
+    this.demoAutoAcceptRules = this.demoAutoAcceptRules.filter((r) => r.id !== id);
+  }
+
+  async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
+    return structuredClone(this.demoCalFeeds);
+  }
+
+  async createCalendarFeed(name: string): Promise<CalendarFeedRecord> {
+    const rec: CalendarFeedRecord = {
+      id: `feed-${Date.now().toString(36)}`,
+      name,
+      url: `https://demo.botseat.local/calendar/feed/${Date.now().toString(36)}.ics`,
+      createdAt: new Date().toISOString(),
+    };
+    this.demoCalFeeds.push(rec);
+    return structuredClone(rec);
+  }
+
+  async deleteCalendarFeed(id: string): Promise<void> {
+    this.demoCalFeeds = this.demoCalFeeds.filter((f) => f.id !== id);
+  }
+
+  async listCalendarSyncAccounts(): Promise<CalendarSyncAccountRecord[]> {
+    return structuredClone(this.demoCalAccounts);
+  }
+
+  async createCalendarSyncAccount(label: string): Promise<CalendarSyncAccountRecord> {
+    const rec: CalendarSyncAccountRecord = {
+      id: `calacc-${Date.now().toString(36)}`,
+      label,
+      username: `cal_${Date.now().toString(36)}`,
+      caldavUrl: "https://demo.botseat.local/caldav/",
+      passwordOnce: "demo-pass-once",
+      createdAt: new Date().toISOString(),
+    };
+    this.demoCalAccounts.push(rec);
+    return structuredClone(rec);
+  }
+
+  async deleteCalendarSyncAccount(id: string): Promise<void> {
+    this.demoCalAccounts = this.demoCalAccounts.filter((a) => a.id !== id);
+  }
+
+  async getSystemVersion(): Promise<SystemVersionView> {
+    return {
+      releaseVersion: this.settingsWorkspace.serverRuntime.instanceVersion,
+      apiProtocolVersion: "v0",
+      minimumClientVersion: "0.1.0",
+      maximumClientVersionExclusive: "1.0.0",
+      recommendedClientVersion: "0.1.0",
+      updateChannel: this.demoUpdateChannel,
+      serverKind: this.spaceKind,
+      instanceCapabilities: ["sse", "voice", "outcomes"],
+    };
+  }
+
+  async getSystemUpdate(): Promise<ServerUpdateView> {
+    return {
+      currentVersion: this.settingsWorkspace.serverRuntime.instanceVersion,
+      agentAvailable: true,
+      updateChannel: this.demoUpdateChannel,
+      request: null,
+    };
+  }
+
+  async triggerSystemUpdate(): Promise<ServerUpdateView> {
+    return {
+      currentVersion: this.settingsWorkspace.serverRuntime.instanceVersion,
+      agentAvailable: true,
+      updateChannel: this.demoUpdateChannel,
+      request: {
+        requestId: `upd-${Date.now().toString(36)}`,
+        status: "queued",
+        phase: "pending",
+        message: "Update queued for host UpdateAgent",
+        targetChannel: this.demoUpdateChannel,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {
+    return { channel: this.demoUpdateChannel };
+  }
+
+  async putUpdateChannel(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }> {
+    this.demoUpdateChannel = channel;
+    return { channel };
+  }
+
+  async getSystemActivity(): Promise<SystemActivityView> {
+    return {
+      activeRuns: 1,
+      activeRounds: 0,
+      queuedJobs: 2,
+      busy: true,
+      generatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getAutomationWebhookPublicUrl(): Promise<AutomationWebhookPublicUrlView> {
+    return structuredClone(this.demoWebhookUrl);
+  }
+
+  async putAutomationWebhookPublicUrl(publicUrl: string): Promise<AutomationWebhookPublicUrlView> {
+    const trimmed = publicUrl.trim();
+    this.demoWebhookUrl = {
+      publicUrl: trimmed || null,
+      valid: Boolean(trimmed),
+      source: trimmed ? "settings" : null,
+    };
+    return structuredClone(this.demoWebhookUrl);
+  }
+
+  async checkAutomationWebhookPublicUrl(): Promise<AutomationWebhookPublicUrlCheck> {
+    return { ok: true, message: "Reachable (demo)" };
+  }
+
+  async getPluginWebhookBaseUrl(): Promise<PluginWebhookBaseUrlView> {
+    return structuredClone(this.demoPluginWebhookUrl);
+  }
+
+  async putPluginWebhookBaseUrl(baseUrl: string | null): Promise<PluginWebhookBaseUrlView> {
+    const trimmed = baseUrl?.trim() || null;
+    this.demoPluginWebhookUrl = {
+      baseUrl: trimmed,
+      warning: Boolean(trimmed && trimmed.startsWith("http://")),
+    };
+    return structuredClone(this.demoPluginWebhookUrl);
+  }
+
+  async listMachines(): Promise<HostMachinePublicView[]> {
+    return structuredClone(this.demoMachines);
+  }
+
+  async patchMachine(machineId: string, enabled: boolean): Promise<HostMachinePublicView> {
+    let found: HostMachinePublicView | null = null;
+    this.demoMachines = this.demoMachines.map((m) => {
+      if (m.machineId !== machineId) return m;
+      found = { ...m, enabled };
+      return found;
+    });
+    if (!found) throw new Error("Machine not found");
+    return structuredClone(found);
+  }
+
+  async deleteMachine(machineId: string): Promise<void> {
+    this.demoMachines = this.demoMachines.filter((m) => m.machineId !== machineId);
+  }
+
+  async cleanupMachines(mode: "offline" | "duplicates"): Promise<void> {
+    if (mode === "offline") {
+      this.demoMachines = this.demoMachines.filter((m) => m.connected);
+    }
+  }
+
+  async getWebProvidersConfig(): Promise<WebProvidersFullView> {
+    if (this.spaceKind === "enterprise") {
+      return {
+        enterpriseManaged: true,
+        search: { strategy: "failover", providers: [], selected: null },
+        fetch: { strategy: "failover", providers: [], selected: null },
+        searchProviders: [],
+        fetchProviders: [],
+      };
+    }
+    return structuredClone(this.demoWebProvidersFull);
+  }
+
+  async patchWebProvidersConfig(patch: {
+    search?: { strategy: WebToolStrategy; providers: string[]; selected?: string | null };
+    fetch?: { strategy: WebToolStrategy; providers: string[]; selected?: string | null };
+    keys?: Array<{ tool: WebToolKind; provider: string; apiKey: string | null }>;
+  }): Promise<WebProvidersFullView> {
+    this.assertPersonalModelSurface();
+    if (patch.search) {
+      this.demoWebProvidersFull.search = {
+        ...this.demoWebProvidersFull.search,
+        ...patch.search,
+        selected: patch.search.providers[0] ?? null,
+      };
+    }
+    if (patch.fetch) {
+      this.demoWebProvidersFull.fetch = {
+        ...this.demoWebProvidersFull.fetch,
+        ...patch.fetch,
+        selected: patch.fetch.providers[0] ?? null,
+      };
+    }
+    if (patch.keys) {
+      for (const k of patch.keys) {
+        const list =
+          k.tool === "search"
+            ? (this.demoWebProvidersFull.searchProviders ?? [])
+            : (this.demoWebProvidersFull.fetchProviders ?? []);
+        const existing = list.find((item) => item.id === k.provider);
+        if (existing) {
+          existing.secretSaved = Boolean(k.apiKey);
+          existing.ready = Boolean(k.apiKey);
+        } else {
+          list.push({ id: k.provider, secretSaved: Boolean(k.apiKey), ready: Boolean(k.apiKey), check: null });
+        }
+      }
+    }
+    return structuredClone(this.demoWebProvidersFull);
+  }
+
+  async checkWebProviderConfig(tool: WebToolKind, provider: string): Promise<WebProvidersFullView> {
+    this.assertPersonalModelSurface();
+    const list =
+      tool === "search"
+        ? (this.demoWebProvidersFull.searchProviders ?? [])
+        : (this.demoWebProvidersFull.fetchProviders ?? []);
+    const existing = list.find((item) => item.id === provider);
+    const check = { status: "passed" as const, message: "OK (demo)", checkedAt: new Date().toISOString() };
+    if (existing) {
+      existing.check = check;
+    } else {
+      list.push({ id: provider, secretSaved: false, ready: true, check });
+    }
+    return structuredClone(this.demoWebProvidersFull);
   }
 }

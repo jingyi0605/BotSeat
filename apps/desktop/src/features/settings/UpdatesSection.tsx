@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { CheckCircle2, Download, RefreshCw, ShieldAlert } from "lucide-react";
 import { Badge, Banner, Button, Card, MarkdownText, SegmentedControl } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import type { WorkspaceApi } from "../../lib/api-client";
 import {
   formatDesktopError,
   hostBridge,
@@ -11,8 +12,10 @@ import {
   type HostBridge,
 } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
+import type { ServerUpdateView } from "../../lib/types";
 
 export interface UpdatesSectionProps {
+  api?: WorkspaceApi | null;
   locale: Locale;
   isHostedWeb: boolean;
   isEnterprise: boolean;
@@ -31,6 +34,7 @@ const FAILURE_KEY_MAP: Record<string, AppMessageKey> = {
 };
 
 export function UpdatesSection({
+  api = null,
   locale,
   isHostedWeb,
   isEnterprise,
@@ -42,6 +46,8 @@ export function UpdatesSection({
   const [status, setStatus] = useState<
     (DesktopUpdateStatusView & { downloadedVersion?: string | null }) | null
   >(null);
+  const [serverUpdate, setServerUpdate] = useState<ServerUpdateView | null>(null);
+  const [serverUpdating, setServerUpdating] = useState(false);
   const [track, setTrack] = useState<"stable" | "beta">("stable");
   const [checking, setChecking] = useState(false);
   const [downloading, setDownloading] = useState(false);
@@ -78,13 +84,46 @@ export function UpdatesSection({
     };
   }, [bridge, isHostedWeb]);
 
+  useEffect(() => {
+    if (!api) return;
+    let active = true;
+    void Promise.all([
+      api.getSystemUpdate?.().catch(() => null) ?? Promise.resolve(null),
+      api.getUpdateChannel?.().catch(() => null) ?? Promise.resolve(null),
+    ]).then(([srvUpd, ch]) => {
+      if (!active) return;
+      if (srvUpd) setServerUpdate(srvUpd);
+      if (ch) setTrack(ch.channel);
+    });
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
   const handleTrackChange = async (next: "stable" | "beta") => {
     setTrack(next);
     setError(null);
     try {
-      await bridge.desktopUpdateSetTrack?.(next);
+      await Promise.all([
+        bridge.desktopUpdateSetTrack?.(next),
+        !isEnterprise ? api?.putUpdateChannel?.(next) : Promise.resolve(),
+      ]);
     } catch (err) {
       setError(formatDesktopError(err));
+    }
+  };
+
+  const handleTriggerServerUpdate = async () => {
+    if (!api?.triggerSystemUpdate || isEnterprise) return;
+    setServerUpdating(true);
+    setError(null);
+    try {
+      const next = await api.triggerSystemUpdate();
+      setServerUpdate(next);
+    } catch (err) {
+      setError(formatDesktopError(err));
+    } finally {
+      setServerUpdating(false);
     }
   };
 
@@ -271,18 +310,42 @@ export function UpdatesSection({
           </div>
         )}
 
-        <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] flex items-center justify-between gap-3">
-          <div>
-            <div className="text-body-sm font-medium text-[var(--text-primary)]">
-              {t("settingsUpdatesServerTitle")}
+        <div className="p-3.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <span className="text-body-sm font-medium text-[var(--text-primary)]">
+                {t("settingsUpdatesServerTitle")}
+              </span>
+              {serverUpdate ? (
+                <Badge
+                  tone={serverUpdate.agentAvailable ? "success" : "neutral"}
+                  size="sm"
+                  dot
+                >
+                  {serverUpdate.agentAvailable
+                    ? t("settingsUpdatesServerAgentOnline")
+                    : t("settingsUpdatesServerAgentOffline")}
+                </Badge>
+              ) : null}
             </div>
             <div className="text-caption font-mono text-[var(--text-tertiary)]">
-              {serverInstanceVersion}
+              {serverUpdate?.currentVersion || serverInstanceVersion}
+              {serverUpdate?.request ? ` · ${serverUpdate.request.status}` : ""}
             </div>
           </div>
-          {isEnterprise && (
+          {isEnterprise ? (
             <Badge tone="enterprise">{t("settingsUpdatesEnterpriseReadonly")}</Badge>
-          )}
+          ) : api?.triggerSystemUpdate ? (
+            <Button
+              variant="secondary"
+              size="xs"
+              loading={serverUpdating}
+              disabled={serverUpdate ? !serverUpdate.agentAvailable : false}
+              onClick={() => void handleTriggerServerUpdate()}
+            >
+              {t("settingsUpdatesServerTriggerBtn")}
+            </Button>
+          ) : null}
         </div>
       </div>
     </Card>

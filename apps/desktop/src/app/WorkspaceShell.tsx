@@ -59,7 +59,8 @@ import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewMod
 import { RichMarkdown } from "../features/preview/RichMarkdown";
 import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
-import { SettingsView, type SettingsTabId } from "../features/settings/SettingsView";
+import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
+import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginsView } from "../features/workspace/PluginsView";
 import { RoutinesView } from "../features/workspace/RoutinesView";
@@ -588,6 +589,7 @@ export function WorkspaceShell({
   const [stopBranchSignal, setStopBranchSignal] = useState(0);
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [deepLinkSettingsTab, setDeepLinkSettingsTab] = useState<SettingsTabId | null>(null);
   const [deepLinkSettingsPanel, setDeepLinkSettingsPanel] = useState<string | null>(null);
   const [trayNoticeOpen, setTrayNoticeOpen] = useState(false);
@@ -805,20 +807,9 @@ export function WorkspaceShell({
       channelId?: string | null;
     }) => {
       if (route.route === "settings") {
-        const sec = route.section ?? "general";
-        if (sec === "local-services" || sec === "remote-access" || sec === "server") {
-          setDeepLinkSettingsTab("server");
-        } else if (sec === "updates") {
-          setDeepLinkSettingsTab("updates");
-        } else if (sec === "shortcuts") {
-          setDeepLinkSettingsTab("keyboard");
-        } else if (sec === "notifications") {
-          setDeepLinkSettingsTab("notifications");
-        } else {
-          setDeepLinkSettingsTab("general");
-        }
+        setDeepLinkSettingsTab(resolveDeepLinkTab(route.section));
         setDeepLinkSettingsPanel(route.panel ?? null);
-        setActiveSection("settings");
+        setSettingsOpen(true);
       } else if (route.route === "chat") {
         if (route.channelId) selectChannel(route.channelId);
         setActiveSection("chat");
@@ -858,7 +849,7 @@ export function WorkspaceShell({
         setSidebarCollapsed((prev) => !prev);
       } else if (matchesShortcutBinding(event, b.openSettings)) {
         event.preventDefault();
-        setActiveSection("settings");
+        setSettingsOpen((prev) => !prev);
       } else if (matchesShortcutBinding(event, b.toggleInspector)) {
         event.preventDefault();
         setInspectorOpen(!inspectorOpen);
@@ -1419,8 +1410,11 @@ export function WorkspaceShell({
           <div className="pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-1">
             <button
               type="button"
+              data-testid="sidebar-settings-trigger"
               onClick={() => {
-                setActiveSection("settings");
+                setDeepLinkSettingsTab(null);
+                setDeepLinkSettingsPanel(null);
+                setSettingsOpen(true);
                 closeSidebarOnMobile();
               }}
               className="flex-1 min-w-0 px-2 py-1.5 rounded-[var(--radius-md)] hover:bg-[var(--bg-surface-hover)] flex items-center gap-2.5 text-left cursor-pointer transition-colors bs-touch-target"
@@ -1475,7 +1469,9 @@ export function WorkspaceShell({
                   <DropdownMenuItem
                     icon={<Settings strokeWidth={1.75} />}
                     onSelect={() => {
-                      setActiveSection("settings");
+                      setDeepLinkSettingsTab(null);
+                      setDeepLinkSettingsPanel(null);
+                      setSettingsOpen(true);
                       closeSidebarOnMobile();
                     }}
                   >
@@ -1753,31 +1749,7 @@ export function WorkspaceShell({
         )}
 
         {/* Section Body */}
-        {activeSection === "settings" ? (
-          <SettingsView
-            api={api}
-            bridge={bridge}
-            locale={locale}
-            appearance={appearance}
-            accent={accent}
-            glassDisabled={glassDisabled}
-            glassBackend={glassBackend}
-            isEnterprise={isEnterprise}
-            isHostedWeb={isHostedWeb}
-            enterprisePaused={enterprisePaused}
-            serverUrl={session?.serverUrl ?? ""}
-            enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
-            policyState={snapshot?.spaceContext.policyState}
-            initialTab={deepLinkSettingsTab}
-            initialPanel={deepLinkSettingsPanel}
-            onChangeLocale={onChangeLocale}
-            onChangeAppearance={onChangeAppearance}
-            onChangeAccent={onChangeAccent}
-            onToggleGlassDisabled={onToggleGlassDisabled}
-            onShortcutsChanged={setShortcuts}
-            onRecordingChange={setShortcutRecording}
-          />
-        ) : activeSection === "chat" ? (
+        {activeSection === "chat" || activeSection === "settings" ? (
           <ChatView
             api={api}
             bridge={bridge}
@@ -1856,6 +1828,54 @@ export function WorkspaceShell({
           </aside>
         </>
       )}
+
+      {/* Floating Settings Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) {
+            setDeepLinkSettingsTab(null);
+            setDeepLinkSettingsPanel(null);
+          }
+        }}
+        api={api}
+        bridge={bridge}
+        locale={locale}
+        appearance={appearance}
+        accent={accent}
+        glassDisabled={glassDisabled}
+        glassBackend={glassBackend}
+        isEnterprise={isEnterprise}
+        isHostedWeb={isHostedWeb}
+        enterprisePaused={enterprisePaused}
+        serverUrl={session?.serverUrl ?? ""}
+        enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
+        policyState={snapshot?.spaceContext.policyState}
+        accountName={accountDisplayName}
+        accountDetail={accountSubtitle}
+        bots={snapshot?.bots ?? []}
+        initialTab={deepLinkSettingsTab}
+        initialPanel={deepLinkSettingsPanel}
+        onChangeLocale={onChangeLocale}
+        onChangeAppearance={onChangeAppearance}
+        onChangeAccent={onChangeAccent}
+        onToggleGlassDisabled={onToggleGlassDisabled}
+        onShortcutsChanged={setShortcuts}
+        onRecordingChange={setShortcutRecording}
+        onSignOut={() => {
+          setSettingsOpen(false);
+          void signOut();
+        }}
+        onSwitchServer={
+          !isHostedWeb && session?.mode === "live"
+            ? () => {
+                setSettingsOpen(false);
+                switchServer();
+              }
+            : undefined
+        }
+      />
 
       {/* Full-Format Lazy-Loaded Document & Media Preview Modal */}
       <AttachmentPreviewModal

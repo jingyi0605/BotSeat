@@ -698,3 +698,406 @@ export interface CreateBotResult {
   bot: BotSummary;
   dmChannelId?: string | null;
 }
+
+// ============================================================================
+// Complete Floating Settings Modal DTOs (aligned with botseat-server routes)
+// ============================================================================
+
+export interface UserTimeZoneView {
+  detectedTimeZone: string | null;
+  overrideTimeZone: string | null;
+  timeZone: string;
+}
+
+export type BotMessageNotifyLevel = "every_message" | "final_only";
+
+export interface NotificationPreferencesView {
+  smartEnabled: boolean;
+  botMessageLevel: BotMessageNotifyLevel;
+  serverTime?: number;
+}
+
+export interface FeatureModelOverride {
+  providerId: string;
+  modelId: string;
+}
+
+export type TaskPolicyValue = number | boolean | string | null;
+
+export interface FeatureSettingsView {
+  outcomesEnabled: boolean;
+  streamBotReplies: boolean;
+  plannerBotId: string | null;
+  reviewerBotId: string | null;
+  plannerModel?: FeatureModelOverride | string | null;
+  reviewerModel?: FeatureModelOverride | string | null;
+  utilityModel?: FeatureModelOverride | string | null;
+  routineModel?: FeatureModelOverride | string | null;
+  environmentNote: string;
+  taskPolicy: Record<string, TaskPolicyValue>;
+  updatedAt?: string | null;
+}
+
+export type PersonalUsagePeriod = "today" | "7d" | "30d" | "current_month" | "all";
+export type UsageTaskType = "chat" | "routine" | "cloud_computer" | "other";
+
+export interface WorkspaceTokenUsageView {
+  status: "ready" | "unknown" | "updating" | "not_applicable";
+  windowLabel: string;
+  totalTokens?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  updatedAt?: string | null;
+}
+
+export interface PersonalTokenUsageDetailsView {
+  status: "ready" | "empty" | "partial" | "unknown";
+  period: PersonalUsagePeriod;
+  summary: {
+    totalTokens: number | null;
+    inputTokens: number | null;
+    cachedInputTokens?: number | null;
+    outputTokens: number | null;
+    reasoningTokens?: number | null;
+    invocationCount: number;
+    unknownInvocationCount: number;
+  };
+  byPeriod: Array<{
+    bucketKey: string;
+    label: string;
+    totalTokens: number | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    invocationCount: number;
+  }>;
+  byModel: Array<{
+    providerId: string | null;
+    providerName?: string | null;
+    modelId: string | null;
+    modelName?: string | null;
+    totalTokens: number | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    invocationCount: number;
+  }>;
+  byBot: Array<{
+    botId: string | null;
+    botName?: string | null;
+    system?: boolean;
+    deleted?: boolean;
+    totalTokens: number | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    invocationCount: number;
+  }>;
+  byTaskType: Array<{
+    taskType: UsageTaskType;
+    totalTokens: number | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    invocationCount: number;
+  }>;
+}
+
+export interface ImageModelRef {
+  providerId: string;
+  modelId: string;
+}
+
+export interface ImageGenerationSettingsView {
+  enterpriseManaged?: boolean;
+  model: ImageModelRef | null;
+  editModel: ImageModelRef | null;
+  effectiveEditModel?: ImageModelRef | null;
+  maxCallsPerTurn: number | null;
+  providers: Array<{
+    id: string;
+    displayName: string;
+    apiFormat: string;
+  }>;
+}
+
+export interface ImageGenerationTestResult {
+  ok: boolean;
+  durationMs?: number;
+  message?: string;
+}
+
+export type TranscriptionProviderKind = "openai" | "deepgram" | "openai-compatible";
+
+export interface TranscriptionSettingsView {
+  enterpriseManaged?: boolean;
+  enabled: boolean;
+  configured?: boolean;
+  provider: TranscriptionProviderKind;
+  baseUrl: string;
+  model: string;
+  language: string;
+  hasApiKey: boolean;
+  apiKeySuffix?: string | null;
+}
+
+export interface TranscriptionCheckResult {
+  level: "ok" | "warn" | "fail";
+  detail: string;
+}
+
+export type VoiceRouteKind = "volcengine" | "gemini" | "deepgram" | "managed" | "compatible";
+export type VoiceVadMode = "silero" | "energy";
+export type VoiceModelRetention = "balanced" | "keep_loaded" | "unload_fast";
+
+export interface VoiceSettingsFullView {
+  workspaceScope?: SpaceKind;
+  enabled: boolean;
+  realtimeMode?: "auto" | "live" | "cascaded" | "classic";
+  defaultProvider: "volcengine" | "deepgram";
+  sttModel: string;
+  ttsModel: string;
+  voice: string;
+  language: string;
+  narrationModel: string;
+  providers?: {
+    volcengine?: {
+      hasApiKey?: boolean;
+      baseUrl?: string;
+      sttUrl?: string;
+      ttsUrl?: string;
+      sttResourceId?: string;
+      ttsResourceId?: string;
+    };
+    gemini?: { hasApiKey?: boolean };
+    deepgram?: { hasApiKey?: boolean; baseUrl?: string };
+  };
+  routing?: {
+    transcribeNotes?: boolean;
+    localOnly?: boolean;
+    retention?: VoiceModelRetention;
+    stt: {
+      kind: VoiceRouteKind;
+      baseUrl?: string;
+      model?: string;
+      language?: string;
+      hasApiKey?: boolean;
+    };
+    tts: {
+      kind: VoiceRouteKind;
+      baseUrl?: string;
+      model?: string;
+      voice?: string;
+      language?: string;
+      format?: "pcm" | "mp3" | "wav" | "opus";
+      hasApiKey?: boolean;
+    };
+  };
+  interaction?: {
+    endSilenceMs: number;
+    vad: VoiceVadMode;
+    allowInterrupt: boolean;
+    recoverNoise: boolean;
+  };
+  capabilities?: {
+    managedModels?: boolean;
+    voiceTranscription?: boolean;
+  };
+}
+
+export interface VoiceCheckResultView {
+  stage: "stt" | "tts";
+  ok: boolean;
+  latencyMs: number;
+  code?: string;
+  message: string;
+}
+
+export interface VoiceLocalModelItem {
+  id: string;
+  name: string;
+  task: "stt" | "tts" | "vad";
+  sizeBytes?: number;
+  diskStatus: "not_downloaded" | "downloading" | "verifying" | "ready" | "error";
+  memoryStatus?: "unloaded" | "loading" | "loaded";
+  progressPercent?: number;
+  error?: string | null;
+}
+
+export interface ExecutionEnvironmentView {
+  id: string;
+  name: string;
+  status: string;
+  lifecycleState: string;
+  endpointUrl?: string | null;
+  browserProfileMode: "shared" | "isolated";
+  isDefault: boolean;
+  boundBotCount: number;
+  notes?: string | null;
+  capabilities?: Record<string, unknown>;
+}
+
+export interface CloudComputerTelemetryItem {
+  computerId: string;
+  os?: {
+    name?: string;
+    family?: string;
+    arch?: string;
+  } | null;
+  resources?: {
+    cpuPercent: number | null;
+    memoryPercent: number | null;
+    memoryUsedBytes?: number | null;
+    memoryTotalBytes?: number | null;
+    diskPercent: number | null;
+    diskUsedBytes?: number | null;
+    diskTotalBytes?: number | null;
+  } | null;
+}
+
+export interface ExecutionEnvironmentTestResult {
+  healthy: boolean;
+  latencyMs: number;
+  error?: string | null;
+}
+
+export interface BrowserNetworkConfigView {
+  deploymentId?: string | null;
+  mode: string;
+  sourceOrder: string[];
+  revision: number;
+  byComputer?: Record<string, string[]>;
+  runtime?: Record<string, unknown>;
+}
+
+export interface ComputerNetworkPolicyRule {
+  host: string;
+  port: number;
+  note?: string;
+}
+
+export interface ComputerNetworkPolicyView {
+  mode: "block_private" | "allow_private" | string;
+  rules: ComputerNetworkPolicyRule[];
+  revision: number;
+}
+
+export interface OutcomeAutoAcceptRuleView {
+  id: string;
+  name: string;
+  routineId?: string | null;
+  botId?: string | null;
+  sourceKind?: string | null;
+  enabled: boolean;
+  matchCount: number;
+  lastMatchedAt?: string | null;
+}
+
+export interface CalendarFeedRecord {
+  id: string;
+  name: string;
+  url: string;
+  createdAt: string;
+}
+
+export interface CalendarSyncAccountRecord {
+  id: string;
+  label: string;
+  username: string;
+  caldavUrl: string;
+  passwordOnce?: string | null;
+  createdAt: string;
+}
+
+export interface SystemVersionView {
+  releaseVersion: string;
+  apiProtocolVersion: string;
+  minimumClientVersion: string;
+  maximumClientVersionExclusive: string;
+  recommendedClientVersion: string;
+  updateChannel: "stable" | "beta" | string;
+  serverKind: SpaceKind | string;
+  instanceCapabilities: string[];
+}
+
+export interface ServerUpdateView {
+  currentVersion: string;
+  agentAvailable: boolean;
+  updateChannel: "stable" | "beta" | string;
+  request?: {
+    requestId: string;
+    status: string;
+    phase: string;
+    message?: string | null;
+    targetChannel: string;
+    updatedAt: string;
+  } | null;
+}
+
+export interface SystemActivityView {
+  activeRuns: number;
+  activeRounds: number;
+  queuedJobs: number;
+  busy: boolean;
+  generatedAt: string;
+  cpuPercent?: number | null;
+  memoryPercent?: number | null;
+  diskPercent?: number | null;
+}
+
+export interface AutomationWebhookPublicUrlView {
+  publicUrl: string | null;
+  valid: boolean;
+  source?: string | null;
+  error?: string | null;
+}
+
+export interface AutomationWebhookPublicUrlCheck {
+  ok: boolean;
+  message: string;
+}
+
+export interface PluginWebhookBaseUrlView {
+  baseUrl: string | null;
+  warning?: boolean;
+}
+
+export interface HostMachinePublicView {
+  machineId: string;
+  label: string;
+  deviceKind?: "desktop" | "mobile" | string;
+  transport?: string;
+  bridgeUrl?: string | null;
+  enabled: boolean;
+  connected: boolean;
+  lastSeenAt?: string | null;
+  messages?: string | null;
+}
+
+export type WebToolKind = "search" | "fetch";
+export type WebToolStrategy = "failover" | "round_robin";
+
+export interface WebProviderPublicStatus {
+  id: string;
+  secretSaved?: boolean;
+  ready?: boolean;
+  check?: {
+    status: "passed" | "failed";
+    message: string;
+    checkedAt: string;
+  } | null;
+}
+
+export interface WebProvidersFullView {
+  enterpriseManaged?: boolean;
+  search: {
+    strategy: WebToolStrategy;
+    providers: string[];
+    selected?: string | null;
+    cursor?: number;
+  };
+  fetch: {
+    strategy: WebToolStrategy;
+    providers: string[];
+    selected?: string | null;
+    cursor?: number;
+  };
+  searchProviders?: WebProviderPublicStatus[];
+  fetchProviders?: WebProviderPublicStatus[];
+}
