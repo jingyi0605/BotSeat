@@ -19,15 +19,22 @@
     "@radix-ui/react-tooltip": "^1.2.7",
     "@tauri-apps/api": "^2.5.0",
     "clsx": "^2.1.1",
+    "katex": "^0.19.1",
     "lucide-react": "^0.511.0",
+    "mammoth": "^1.13.1",
+    "mermaid": "^13.0.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "shiki": "^4.8.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",
     "@tauri-apps/cli": "^2.5.0",
     "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.0",
+    "@types/katex": "^0.16.8",
     "@types/react": "^19.1.5",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.0",

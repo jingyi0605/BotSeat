@@ -44,6 +44,8 @@ import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
 import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewModal";
+import { RichMarkdown } from "../features/preview/RichMarkdown";
 import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
 import { SettingsView } from "../features/settings/SettingsView";
@@ -57,7 +59,9 @@ import {
   type KeyboardShortcutsView,
 } from "../lib/shortcuts";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
+import type { PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
+import { DurableSendProvider } from "../stores/durable-send";
 import { useWorkspace, type WorkspaceNavSection } from "../stores/workspace";
 
 export interface WorkspaceShellProps {
@@ -132,6 +136,8 @@ export function WorkspaceShell({
   });
   const [shortcutRecording, setShortcutRecording] = useState(false);
   const [stopBranchSignal, setStopBranchSignal] = useState(0);
+  const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
+  const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
 
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -388,6 +394,7 @@ export function WorkspaceShell({
   );
 
   return (
+    <DurableSendProvider scope={session?.authScope ?? "default"} api={api} bridge={bridge}>
     <div
       className="h-screen w-screen flex overflow-hidden relative"
       style={{
@@ -770,6 +777,8 @@ export function WorkspaceShell({
         ) : activeSection === "chat" ? (
           <ChatView
             api={api}
+            bridge={bridge}
+            authScope={session?.authScope ?? "default"}
             channelId={selectedChannel?.id ?? null}
             channelTitle={selectedChannel?.name || selectedBot?.name || t("navChat")}
             bots={snapshot?.bots ?? []}
@@ -778,6 +787,16 @@ export function WorkspaceShell({
             isEnterprise={isEnterprise}
             refreshSeq={selectedChannel ? (channelEventSeq[selectedChannel.id] ?? 0) : 0}
             stopBranchSignal={stopBranchSignal}
+            queuedPrompt={queuedPrompt}
+            onPreviewAttachment={setPreviewDoc}
+            renderRichContent={(content, compact) => (
+              <RichMarkdown
+                content={content}
+                locale={locale}
+                appearance={appearance}
+                compact={compact}
+              />
+            )}
           />
         ) : activeSection === "outcomes" ? (
           <OutcomesView api={api} locale={locale} enterprisePaused={enterprisePaused} />
@@ -786,7 +805,12 @@ export function WorkspaceShell({
         ) : activeSection === "routines" ? (
           <RoutinesView api={api} locale={locale} enterprisePaused={enterprisePaused} />
         ) : activeSection === "library" ? (
-          <LibraryView api={api} locale={locale} enterprisePaused={enterprisePaused} />
+          <LibraryView
+            api={api}
+            locale={locale}
+            enterprisePaused={enterprisePaused}
+            onPreviewDocument={setPreviewDoc}
+          />
         ) : (
           <PluginsView
             api={api}
@@ -811,6 +835,22 @@ export function WorkspaceShell({
           </aside>
         </>
       )}
+
+      {/* Full-Format Lazy-Loaded Document & Media Preview Modal */}
+      <AttachmentPreviewModal
+        doc={previewDoc}
+        open={Boolean(previewDoc)}
+        onOpenChange={(open) => {
+          if (!open) setPreviewDoc(null);
+        }}
+        locale={locale}
+        appearance={appearance}
+        api={api}
+        onFollowUp={(doc, question) => {
+          setActiveSection("chat");
+          setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}` });
+        }}
+      />
 
       {/* Global Search Modal */}
       <Modal
@@ -870,5 +910,6 @@ export function WorkspaceShell({
         </form>
       </Modal>
     </div>
+    </DurableSendProvider>
   );
 }

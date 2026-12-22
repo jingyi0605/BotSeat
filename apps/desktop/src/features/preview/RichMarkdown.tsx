@@ -1,0 +1,421 @@
+import { useEffect, useMemo, useState } from "react";
+import { Check, Copy, ZoomIn, ZoomOut } from "lucide-react";
+import { Button, MarkdownText } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
+import type { AppearanceMode, Locale } from "../../lib/theme";
+
+export interface RichMarkdownProps {
+  content: string;
+  locale: Locale;
+  appearance: AppearanceMode;
+  compact?: boolean;
+  className?: string;
+}
+
+type Segment =
+  | { kind: "markdown"; text: string }
+  | { kind: "math"; tex: string }
+  | { kind: "mermaid"; chart: string }
+  | { kind: "code"; lang: string; code: string };
+
+// Serialize Mermaid `initialize` + `render` calls globally to avoid theme races
+let mermaidRenderChain: Promise<unknown> = Promise.resolve();
+
+function useResolvedDark(appearance: AppearanceMode): boolean {
+  const [systemDark, setSystemDark] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
+  });
+
+  useEffect(() => {
+    if (appearance !== "system") return;
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    setSystemDark(mq.matches);
+    const handler = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    mq.addEventListener?.("change", handler);
+    return () => mq.removeEventListener?.("change", handler);
+  }, [appearance]);
+
+  return appearance === "dark" || (appearance === "system" && systemDark);
+}
+
+/**
+ * Splits streaming Markdown into plain editorial segments plus specialized
+ * lazy-loaded rich blocks (`$$...$$` / `\[...\]` block KaTeX, ```mermaid
+ * diagrams, and fenced language code blocks for Shiki). Inline math (`$...$`
+ * and `\(...\)`) stays inside Markdown segments and is rendered via
+ * `MarkdownText`'s `renderInlineMath` slot so lists, bold, links, headings,
+ * and tables remain completely intact.
+ */
+function splitRichSegments(source: string): Segment[] {
+  const normalized = source.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const segments: Segment[] = [];
+  let plainBuf: string[] = [];
+
+  const flushPlain = () => {
+    if (plainBuf.length > 0) {
+      const joined = plainBuf.join("\n").trim();
+      if (joined) {
+        segments.push({ kind: "markdown", text: joined });
+      }
+      plainBuf = [];
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+
+    // Block math: $$ ... $$ or \[ ... \]
+    if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+      flushPlain();
+      const isBracket = trimmed.startsWith("\\[");
+      const openDelim = isBracket ? "\\[" : "$$";
+      const closeDelim = isBracket ? "\\]" : "$$";
+      if (trimmed.length > openDelim.length + closeDelim.length && trimmed.endsWith(closeDelim)) {
+        const inner = trimmed.slice(openDelim.length, trimmed.length - closeDelim.length).trim();
+        segments.push({ kind: "math", tex: inner });
+        i += 1;
+        continue;
+      }
+      const texLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith(closeDelim)) {
+        texLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      segments.push({ kind: "math", tex: texLines.join("\n").trim() });
+      continue;
+    }
+
+    // Fenced code or mermaid block
+    const fenceMatch = trimmed.match(/^(```|~~~)([\w.+-]*)\s*$/);
+    if (fenceMatch && fenceMatch[2]) {
+      flushPlain();
+      const fence = fenceMatch[1];
+      const lang = fenceMatch[2].toLowerCase();
+      const buf: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        buf.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+
+      if (lang === "mermaid") {
+        segments.push({ kind: "mermaid", chart: buf.join("\n") });
+      } else {
+        segments.push({ kind: "code", lang, code: buf.join("\n") });
+      }
+      continue;
+    }
+
+    plainBuf.push(lines[i]);
+    i += 1;
+  }
+
+  flushPlain();
+  return segments;
+}
+
+function LazyMath({ tex, displayMode }: { tex: string; displayMode: boolean }) {
+  const [renderedHtml, setRenderedHtml] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([import("katex"), import("katex/dist/katex.min.css")])
+      .then(([katexMod]) => {
+        if (cancelled) return;
+        const katex = katexMod.default;
+        const html = katex.renderToString(tex, {
+          displayMode,
+          throwOnError: false,
+          strict: false,
+        });
+        setRenderedHtml(html);
+      })
+      .catch(() => {
+        if (!cancelled) setRenderedHtml(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tex, displayMode]);
+
+  if (!displayMode) {
+    return (
+      <span data-testid="rich-katex-inline" className="inline-block align-baseline mx-0.5">
+        {renderedHtml ? (
+          <span dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+        ) : (
+          <code className="font-mono text-body-sm text-[var(--text-primary)]">{tex}</code>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <div
+      data-testid="rich-katex-block"
+      className="my-2 px-4 py-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] overflow-x-auto text-center"
+    >
+      {renderedHtml ? (
+        <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
+      ) : (
+        <code className="font-mono text-body-sm text-[var(--text-primary)]">{tex}</code>
+      )}
+    </div>
+  );
+}
+
+function LazyMermaidBlock({
+  chart,
+  isDark,
+  locale,
+}: {
+  chart: string;
+  isDark: boolean;
+  locale: Locale;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const [svg, setSvg] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      mermaidRenderChain = mermaidRenderChain
+        .then(async () => {
+          if (cancelled) return;
+          const mod = await import("mermaid");
+          if (cancelled) return;
+          const mermaid = mod.default;
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            theme: isDark ? "dark" : "default",
+          });
+          const id = `bs-mermaid-${Math.random().toString(36).slice(2, 9)}`;
+          try {
+            const out = await mermaid.render(id, chart);
+            if (!cancelled) setSvg(out.svg);
+          } catch {
+            if (!cancelled) setSvg(null);
+          } finally {
+            // Remove any stray temporary/error DOM nodes Mermaid appends to document.body
+            document.getElementById(`d${id}`)?.remove();
+            document.getElementById(id)?.remove();
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setSvg(null);
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [chart, isDark]);
+
+  return (
+    <div
+      data-testid="rich-mermaid-block"
+      className="my-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-canvas-elevated)] overflow-hidden"
+    >
+      <div className="px-3 py-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] flex items-center justify-between gap-2">
+        <span className="text-micro font-mono text-[var(--text-tertiary)]">
+          mermaid · {t("previewDiagramZoomLabel")} {Math.round(zoom * 100)}%
+        </span>
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="xs"
+            leftIcon={<ZoomOut strokeWidth={1.75} />}
+            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+          >
+            {t("previewZoomOut")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            leftIcon={<ZoomIn strokeWidth={1.75} />}
+            onClick={() => setZoom((z) => Math.min(2, Number((z + 0.25).toFixed(2))))}
+          >
+            {t("previewZoomIn")}
+          </Button>
+        </div>
+      </div>
+      <div className="p-4 overflow-auto">
+        {svg ? (
+          <div
+            style={{ width: `${Math.round(zoom * 100)}%`, minWidth: "100%" }}
+            className="[&_svg]:w-full [&_svg]:h-auto"
+            dangerouslySetInnerHTML={{ __html: svg }}
+          />
+        ) : (
+          <pre className="text-code font-mono text-[var(--text-secondary)] whitespace-pre-wrap">
+            {chart}
+          </pre>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LazyShikiCodeBlock({
+  lang,
+  code,
+  isDark,
+  locale,
+}: {
+  lang: string;
+  code: string;
+  isDark: boolean;
+  locale: Locale;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void import("shiki/bundle/web")
+      .then(async (shiki) => {
+        if (cancelled) return;
+        const theme = isDark ? "github-dark" : "github-light";
+        const supported = new Set(Object.keys(shiki.bundledLanguages));
+        const resolvedLang = supported.has(lang) ? lang : "text";
+        const html = await shiki.codeToHtml(code, {
+          lang: resolvedLang,
+          theme,
+        });
+        if (!cancelled) setHighlightedHtml(html);
+      })
+      .catch(() => {
+        if (!cancelled) setHighlightedHtml(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, code, isDark]);
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(code).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <div
+      data-testid="rich-shiki-block"
+      className="my-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] overflow-hidden"
+      style={{ background: "var(--code-block-bg)" }}
+    >
+      <div className="px-3 py-1.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 bg-[var(--bg-surface-subtle)]">
+        <span className="text-micro font-mono text-[var(--text-tertiary)]">{lang}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 text-micro text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+        >
+          {copied ? (
+            <Check className="w-3 h-3" strokeWidth={2} />
+          ) : (
+            <Copy className="w-3 h-3" strokeWidth={1.75} />
+          )}
+          {copied ? t("copied") : t("copy")}
+        </button>
+      </div>
+      {highlightedHtml ? (
+        <div
+          className="p-3 overflow-x-auto text-code [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0"
+          dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+        />
+      ) : (
+        <pre className="p-3 overflow-x-auto text-code text-[var(--text-primary)]">
+          <code>{code}</code>
+        </pre>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Full rich-media streaming Markdown renderer (Spec 012 Task 3.1).
+ * Fast-paths ordinary Markdown directly to lightweight `MarkdownText`,
+ * and dynamically imports KaTeX (inline + block), Mermaid, and Shiki strictly on demand.
+ */
+export function RichMarkdown({
+  content,
+  locale,
+  appearance,
+  compact = false,
+  className,
+}: RichMarkdownProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const isDark = useResolvedDark(appearance);
+  const segments = useMemo(() => splitRichSegments(content), [content]);
+
+  const renderInlineMath = (tex: string, key: string) => (
+    <LazyMath key={key} tex={tex} displayMode={false} />
+  );
+
+  const hasRichBlock = segments.some((seg) => seg.kind !== "markdown");
+  if (!hasRichBlock) {
+    return (
+      <MarkdownText
+        content={content}
+        compact={compact}
+        className={className}
+        copyLabel={t("copy")}
+        copiedLabel={t("copied")}
+        renderInlineMath={renderInlineMath}
+      />
+    );
+  }
+
+  return (
+    <div className={className ? `space-y-2 ${className}` : "space-y-2"}>
+      {segments.map((seg, idx) => {
+        if (seg.kind === "math") {
+          return <LazyMath key={`math-${idx}`} tex={seg.tex} displayMode />;
+        }
+        if (seg.kind === "mermaid") {
+          return (
+            <LazyMermaidBlock
+              key={`mermaid-${idx}`}
+              chart={seg.chart}
+              isDark={isDark}
+              locale={locale}
+            />
+          );
+        }
+        if (seg.kind === "code") {
+          return (
+            <LazyShikiCodeBlock
+              key={`code-${idx}`}
+              lang={seg.lang}
+              code={seg.code}
+              isDark={isDark}
+              locale={locale}
+            />
+          );
+        }
+        return (
+          <MarkdownText
+            key={`md-${idx}`}
+            content={seg.text}
+            compact={compact}
+            copyLabel={t("copy")}
+            copiedLabel={t("copied")}
+            renderInlineMath={renderInlineMath}
+          />
+        );
+      })}
+    </div>
+  );
+}

@@ -20,6 +20,7 @@ import type {
   SpaceKind,
   ToolApprovalPolicy,
   ToolCatalogMode,
+  UploadedAssetMeta,
   VncTicketSession,
   WireProductEvent,
 } from "./types";
@@ -43,6 +44,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private settingsWorkspace: SettingsWorkspaceSnapshot;
   private activeVnc: VncTicketSession | null = null;
   private activeVoice: LiveVoiceSession | null = null;
+  private uploadedAssets = new Map<string, { meta: UploadedAssetMeta; bytes: Uint8Array }>();
 
   constructor(spaceKind: SpaceKind = "enterprise") {
     this.spaceKind = spaceKind;
@@ -850,12 +852,32 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     channelId: string,
     content: string,
     replyToId?: string | null,
+    options?: {
+      clientId?: string;
+      attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
+    },
   ): Promise<ChatMessage> {
-    this.cursorSeq += 1;
     const snap = this.channels[channelId] ?? { channelId, messages: [] };
     this.channels[channelId] = snap;
 
+    // Server-side idempotency by `clientId` (matches Spec 005 `channels.rs`)
+    if (options?.clientId) {
+      const existing = snap.messages.find((m) => m.nonce === options.clientId);
+      if (existing) {
+        return structuredClone(existing);
+      }
+    }
+
+    this.cursorSeq += 1;
     const replyTarget = replyToId ? snap.messages.find((m) => m.id === replyToId) : undefined;
+    const attachments = (options?.attachments ?? []).map((a) => ({
+      id: a.sha256,
+      sha256: a.sha256,
+      name: a.fileName,
+      mimeType: a.mimeType,
+      byteSize: a.byteSize,
+    }));
+
     const msg: ChatMessage = {
       id: `msg-${this.cursorSeq}`,
       channelId,
@@ -863,7 +885,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       senderName: this.spaceKind === "enterprise" ? "周明远" : "Jackson",
       content,
       createdAt: new Date().toISOString(),
+      nonce: options?.clientId,
       readReceipt: true,
+      attachments: attachments.length > 0 ? attachments : undefined,
       replyTo: replyTarget
         ? {
             id: replyTarget.id,
@@ -874,6 +898,47 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
     snap.messages.push(msg);
     return structuredClone(msg);
+  }
+
+  async uploadAsset(
+    fileName: string,
+    mimeType: string,
+    bytes: Uint8Array,
+  ): Promise<UploadedAssetMeta> {
+    // Deterministic hex digest for demo asset deduplication
+    let hashVal = 2166136261;
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      hashVal ^= bytes[i];
+      hashVal = Math.imul(hashVal, 16777619);
+    }
+    const sha256 = `${(hashVal >>> 0).toString(16).padStart(8, "0")}${bytes.byteLength.toString(16).padStart(8, "0")}`.padEnd(
+      64,
+      "0",
+    );
+    const meta: UploadedAssetMeta = {
+      sha256,
+      fileName,
+      mimeType: mimeType || "application/octet-stream",
+      byteSize: bytes.byteLength,
+      refCount: 1,
+    };
+    this.uploadedAssets.set(sha256, { meta, bytes: new Uint8Array(bytes) });
+    return structuredClone(meta);
+  }
+
+  async downloadAsset(sha256OrUrl: string): Promise<Uint8Array> {
+    const stored = this.uploadedAssets.get(sha256OrUrl);
+    if (stored) {
+      return new Uint8Array(stored.bytes);
+    }
+    // Demo library fixtures live strictly inside DemoWorkspaceApi (never in production views)
+    const encoder = new TextEncoder();
+    if (sha256OrUrl === "lib-2") {
+      return encoder.encode(
+        "Workstream,Progress,Spent,Budget,Status\nData Migration,92%,186400,200000,OK\nAPI Integration,78%,124800,140000,OK\nUAT Acceptance,45%,58200,50000,Over +16.4%",
+      );
+    }
+    return encoder.encode(`Demo document payload (${sha256OrUrl})`);
   }
 
   async stopChannelBranch(channelId: string): Promise<void> {

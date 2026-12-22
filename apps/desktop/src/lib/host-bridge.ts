@@ -17,6 +17,7 @@ import {
 } from "./shortcuts";
 import type { AccentColor, AppearanceMode, Locale } from "./theme";
 import type {
+  DurableSendJournal,
   NotificationClickPayload,
   NotificationDispatchResult,
   NotificationRequestPayload,
@@ -28,8 +29,131 @@ const WEB_TOKEN_STORAGE_KEY = "botseat:web-auth-token";
 const WEB_PROFILE_STORAGE_KEY = "botseat:last-connection-profile";
 const WEB_PREFS_STORAGE_KEY = "botseat:desktop-prefs";
 const WEB_SHORTCUTS_STORAGE_KEY = "botseat:keyboard-shortcuts";
+const WEB_DURABLE_JOURNAL_PREFIX = "botseat:durable-send:";
+const WEB_STAGING_IDB_NAME = "botseat-durable-staging";
+const WEB_STAGING_STORE = "files";
 const webNotificationLastSent = new Map<string, number>();
 const webNotificationClickListeners = new Set<(payload: NotificationClickPayload) => void>();
+const webStagedFallback = new Map<string, Uint8Array>();
+
+function openWebStagingDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(WEB_STAGING_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(WEB_STAGING_STORE)) {
+          db.createObjectStore(WEB_STAGING_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function webStagingPut(key: string, bytes: Uint8Array): Promise<void> {
+  const db = await openWebStagingDb();
+  if (!db) {
+    webStagedFallback.set(key, new Uint8Array(bytes));
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(WEB_STAGING_STORE, "readwrite");
+    tx.objectStore(WEB_STAGING_STORE).put(new Uint8Array(bytes), key);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error("IndexedDB put failed"));
+    };
+  });
+}
+
+async function webStagingGet(key: string): Promise<Uint8Array | null> {
+  const db = await openWebStagingDb();
+  if (!db) {
+    const found = webStagedFallback.get(key);
+    return found ? new Uint8Array(found) : null;
+  }
+  return new Promise<Uint8Array | null>((resolve) => {
+    const tx = db.transaction(WEB_STAGING_STORE, "readonly");
+    const req = tx.objectStore(WEB_STAGING_STORE).get(key);
+    req.onsuccess = () => {
+      db.close();
+      const val = req.result;
+      resolve(val instanceof Uint8Array ? new Uint8Array(val) : null);
+    };
+    req.onerror = () => {
+      db.close();
+      resolve(null);
+    };
+  });
+}
+
+async function webStagingDelete(key: string): Promise<void> {
+  const db = await openWebStagingDb();
+  if (!db) {
+    webStagedFallback.delete(key);
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(WEB_STAGING_STORE, "readwrite");
+    tx.objectStore(WEB_STAGING_STORE).delete(key);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      resolve();
+    };
+  });
+}
+
+async function webStagingPrunePrefix(prefix: string, keepKeys: Set<string>): Promise<number> {
+  const db = await openWebStagingDb();
+  if (!db) {
+    let removed = 0;
+    for (const k of Array.from(webStagedFallback.keys())) {
+      if (k.startsWith(prefix) && !keepKeys.has(k)) {
+        webStagedFallback.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+  return new Promise<number>((resolve) => {
+    const tx = db.transaction(WEB_STAGING_STORE, "readwrite");
+    const store = tx.objectStore(WEB_STAGING_STORE);
+    const req = store.getAllKeys();
+    let removed = 0;
+    req.onsuccess = () => {
+      const keys = (req.result ?? []) as string[];
+      for (const k of keys) {
+        if (typeof k === "string" && k.startsWith(prefix) && !keepKeys.has(k)) {
+          store.delete(k);
+          removed += 1;
+        }
+      }
+    };
+    tx.oncomplete = () => {
+      db.close();
+      resolve(removed);
+    };
+    tx.onerror = () => {
+      db.close();
+      resolve(removed);
+    };
+  });
+}
 
 export interface HostPrefs {
   locale: Locale;
@@ -135,6 +259,16 @@ export interface HostBridge {
   setShortcutRecording(recording: boolean): Promise<KeyboardShortcutsView>;
   showNotification(payload: NotificationRequestPayload): Promise<NotificationDispatchResult>;
   subscribeNotificationClick(onClick: (payload: NotificationClickPayload) => void): () => void;
+  durableSendRead(scope: string): Promise<DurableSendJournal | null>;
+  durableSendWrite(scope: string, journal: DurableSendJournal): Promise<number>;
+  durableSendStageFile(
+    scope: string,
+    stagingId: string,
+    bytes: Uint8Array,
+  ): Promise<{ stagingId: string; byteSize: number; sha256?: string }>;
+  durableSendReadStaged(scope: string, stagingId: string): Promise<Uint8Array>;
+  durableSendDiscardStaged(scope: string, stagingId: string): Promise<void>;
+  durableSendPruneOrphans(scope: string, keepIds: string[]): Promise<number>;
 }
 
 export const hostBridge: HostBridge = {
@@ -383,5 +517,73 @@ export const hostBridge: HostBridge = {
     return () => {
       unlisten?.();
     };
+  },
+
+  async durableSendRead(scope: string): Promise<DurableSendJournal | null> {
+    if (isTauriDesktop()) {
+      return invoke<DurableSendJournal | null>("durable_send_read", { scope });
+    }
+    const raw = safeStorageGet(`${WEB_DURABLE_JOURNAL_PREFIX}${scope}`);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as DurableSendJournal;
+    } catch {
+      return null;
+    }
+  },
+
+  async durableSendWrite(scope: string, journal: DurableSendJournal): Promise<number> {
+    if (isTauriDesktop()) {
+      return invoke<number>("durable_send_write", { scope, journal });
+    }
+    safeStorageSet(`${WEB_DURABLE_JOURNAL_PREFIX}${scope}`, JSON.stringify(journal));
+    return Date.now();
+  },
+
+  async durableSendStageFile(
+    scope: string,
+    stagingId: string,
+    bytes: Uint8Array,
+  ): Promise<{ stagingId: string; byteSize: number; sha256?: string }> {
+    if (isTauriDesktop()) {
+      // Zero-JSON raw binary IPC via Tauri v2 `tauri::ipc::Request`
+      return invoke<{ stagingId: string; byteSize: number; sha256?: string }>(
+        "durable_send_stage_file",
+        bytes,
+        { headers: { "x-scope": encodeURIComponent(scope), "x-staging-id": stagingId } },
+      );
+    }
+    await webStagingPut(`${scope}::${stagingId}`, bytes);
+    return { stagingId, byteSize: bytes.byteLength };
+  },
+
+  async durableSendReadStaged(scope: string, stagingId: string): Promise<Uint8Array> {
+    if (isTauriDesktop()) {
+      // Zero-JSON raw binary IPC via Tauri v2 `tauri::ipc::Response`
+      const buf = await invoke<ArrayBuffer>("durable_send_read_staged", { scope, stagingId });
+      return new Uint8Array(buf);
+    }
+    const found = await webStagingGet(`${scope}::${stagingId}`);
+    if (!found) {
+      throw new Error(`Staged attachment not found: ${stagingId}`);
+    }
+    return found;
+  },
+
+  async durableSendDiscardStaged(scope: string, stagingId: string): Promise<void> {
+    if (isTauriDesktop()) {
+      await invoke<void>("durable_send_discard_staged", { scope, stagingId });
+      return;
+    }
+    await webStagingDelete(`${scope}::${stagingId}`);
+  },
+
+  async durableSendPruneOrphans(scope: string, keepIds: string[]): Promise<number> {
+    if (isTauriDesktop()) {
+      return invoke<number>("durable_send_prune_orphans", { scope, keepIds });
+    }
+    const prefix = `${scope}::`;
+    const keepKeys = new Set(keepIds.map((id) => `${prefix}${id}`));
+    return webStagingPrunePrefix(prefix, keepKeys);
   },
 };

@@ -8,6 +8,8 @@ export interface MarkdownTextProps {
   compact?: boolean;
   copyLabel?: string;
   copiedLabel?: string;
+  /** Optional lazy inline-math renderer (`$...$` / `\(...\)`) injected by `RichMarkdown`. */
+  renderInlineMath?: (tex: string, key: string) => ReactNode;
 }
 
 type CellAlign = "left" | "center" | "right";
@@ -218,15 +220,25 @@ function parseBlocks(source: string): Block[] {
   return blocks;
 }
 
+function isCurrencySnippet(tex: string): boolean {
+  // Reject currency ranges/text like `$100/月 and $200` or `$10 and $20`
+  return /^\d[\d,.]*(?:\/[^\s]+)?\s/.test(tex) || /^\d[\d,.]*$/.test(tex);
+}
+
 /**
  * Parses inline markdown tokens safely into React nodes (never raw HTML).
- * Supports: `code`, **bold**, __bold__, ~~strike~~, *italic*, [text](url).
+ * Supports: `code`, optional inline math (`$...$` / `\(...\)`), links, bold, strike, italic.
  */
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  renderInlineMath?: (tex: string, key: string) => ReactNode,
+): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Order matters: inline code first, then links, bold, strike, italic (*text* or _text_)
-  const tokenRe =
-    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([\s\S]+?)\*\*)|(__([\s\S]+?)__)|(~~([\s\S]+?)~~)|(\*([^*\n]+?)\*)|(_([^_\n]+?)_)/g;
+  // Order matters: inline code first, then inline math, links, bold, strike, italic (*text* or _text_)
+  const tokenRe = renderInlineMath
+    ? /(`[^`\n]+`)|(\\\((.+?)\\\))|((?<!\\)\$(?!\s|\$)([^$\n]+?)(?<!\s|\\)\$(?!\$))|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([\s\S]+?)\*\*)|(__([\s\S]+?)__)|(~~([\s\S]+?)~~)|(\*([^*\n]+?)\*)|(_([^_\n]+?)_)/g
+    : /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([\s\S]+?)\*\*)|(__([\s\S]+?)__)|(~~([\s\S]+?)~~)|(\*([^*\n]+?)\*)|(_([^_\n]+?)_)/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -251,48 +263,66 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
           {codeText}
         </code>,
       );
-    } else if (match[2]) {
-      // Link
-      const label = match[3];
-      const href = match[4];
-      if (SAFE_LINK_RE.test(href)) {
-        nodes.push(
-          <a
-            key={key}
-            href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-[var(--accent-text)] underline underline-offset-2 decoration-[var(--border-strong)] hover:decoration-current transition-colors"
-          >
-            {renderInline(label, `${key}-a`)}
-          </a>,
-        );
+    } else if (renderInlineMath && (match[2] || match[4])) {
+      const tex = (match[3] ?? match[5] ?? "").trim();
+      if (tex && !isCurrencySnippet(tex)) {
+        nodes.push(renderInlineMath(tex, key));
       } else {
-        nodes.push(label);
+        nodes.push(match[0]);
       }
-    } else if (match[5] || match[7]) {
-      // Bold (**text** or __text__)
-      const inner = match[6] ?? match[8] ?? "";
-      nodes.push(
-        <strong key={key} className="font-semibold text-[var(--text-primary)]">
-          {renderInline(inner, `${key}-b`)}
-        </strong>,
-      );
-    } else if (match[9]) {
-      // Strikethrough (~~text~~)
-      nodes.push(
-        <del key={key} className="line-through text-[var(--text-tertiary)]">
-          {renderInline(match[10], `${key}-s`)}
-        </del>,
-      );
-    } else if (match[11] || match[13]) {
-      // Italic (*text* or _text_)
-      const inner = match[12] ?? match[14] ?? "";
-      nodes.push(
-        <em key={key} className="italic">
-          {renderInline(inner, `${key}-i`)}
-        </em>,
-      );
+    } else {
+      const offset = renderInlineMath ? 4 : 0;
+      const linkMatch = match[2 + offset];
+      const linkLabel = match[3 + offset];
+      const linkHref = match[4 + offset];
+      const boldStar = match[5 + offset];
+      const boldStarInner = match[6 + offset];
+      const boldUnder = match[7 + offset];
+      const boldUnderInner = match[8 + offset];
+      const strikeMatch = match[9 + offset];
+      const strikeInner = match[10 + offset];
+      const italicStar = match[11 + offset];
+      const italicStarInner = match[12 + offset];
+      const italicUnder = match[13 + offset];
+      const italicUnderInner = match[14 + offset];
+
+      if (linkMatch) {
+        if (SAFE_LINK_RE.test(linkHref)) {
+          nodes.push(
+            <a
+              key={key}
+              href={linkHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[var(--accent-text)] underline underline-offset-2 decoration-[var(--border-strong)] hover:decoration-current transition-colors"
+            >
+              {renderInline(linkLabel, `${key}-a`, renderInlineMath)}
+            </a>,
+          );
+        } else {
+          nodes.push(linkLabel);
+        }
+      } else if (boldStar || boldUnder) {
+        const inner = boldStarInner ?? boldUnderInner ?? "";
+        nodes.push(
+          <strong key={key} className="font-semibold text-[var(--text-primary)]">
+            {renderInline(inner, `${key}-b`, renderInlineMath)}
+          </strong>,
+        );
+      } else if (strikeMatch) {
+        nodes.push(
+          <del key={key} className="line-through text-[var(--text-tertiary)]">
+            {renderInline(strikeInner, `${key}-s`, renderInlineMath)}
+          </del>,
+        );
+      } else if (italicStar || italicUnder) {
+        const inner = italicStarInner ?? italicUnderInner ?? "";
+        nodes.push(
+          <em key={key} className="italic">
+            {renderInline(inner, `${key}-i`, renderInlineMath)}
+          </em>,
+        );
+      }
     }
 
     lastIndex = tokenRe.lastIndex;
@@ -359,6 +389,7 @@ export function MarkdownText({
   compact = false,
   copyLabel = "Copy",
   copiedLabel = "Copied",
+  renderInlineMath,
 }: MarkdownTextProps) {
   const blocks = parseBlocks(content);
 
@@ -388,7 +419,7 @@ export function MarkdownText({
                   : "text-body-sm font-semibold pt-0.5";
           return (
             <div key={key} role="heading" aria-level={block.level} className={headingClass}>
-              {renderInline(block.text, key)}
+              {renderInline(block.text, key, renderInlineMath)}
             </div>
           );
         }
@@ -416,7 +447,7 @@ export function MarkdownText({
               className="pl-3.5 border-l-2 border-[var(--border-strong)] text-[var(--text-secondary)] space-y-1"
             >
               {block.lines.map((line, li) => (
-                <p key={`${key}-q-${li}`}>{renderInline(line, `${key}-q-${li}`)}</p>
+                <p key={`${key}-q-${li}`}>{renderInline(line, `${key}-q-${li}`, renderInlineMath)}</p>
               ))}
             </blockquote>
           );
@@ -443,7 +474,7 @@ export function MarkdownText({
                       {item.checked && <Check className="w-2.5 h-2.5" strokeWidth={2.5} />}
                     </span>
                   )}
-                  <span>{renderInline(item.text, `${key}-ul-${ii}`)}</span>
+                  <span>{renderInline(item.text, `${key}-ul-${ii}`, renderInlineMath)}</span>
                 </li>
               ))}
             </ul>
@@ -458,7 +489,7 @@ export function MarkdownText({
               className="space-y-1 pl-5 list-decimal marker:text-[var(--text-tertiary)] marker:tabular-nums"
             >
               {block.items.map((item, ii) => (
-                <li key={`${key}-oli-${ii}`}>{renderInline(item, `${key}-ol-${ii}`)}</li>
+                <li key={`${key}-oli-${ii}`}>{renderInline(item, `${key}-ol-${ii}`, renderInlineMath)}</li>
               ))}
             </ol>
           );
@@ -479,7 +510,7 @@ export function MarkdownText({
                         className="px-3 py-2 font-medium text-[var(--text-secondary)]"
                         style={{ textAlign: block.aligns[hi] ?? "left" }}
                       >
-                        {renderInline(header, `${key}-th-${hi}`)}
+                        {renderInline(header, `${key}-th-${hi}`, renderInlineMath)}
                       </th>
                     ))}
                   </tr>
@@ -493,7 +524,7 @@ export function MarkdownText({
                           className="px-3 py-2 text-[var(--text-primary)]"
                           style={{ textAlign: block.aligns[ci] ?? "left" }}
                         >
-                          {renderInline(row[ci] ?? "", `${key}-td-${ri}-${ci}`)}
+                          {renderInline(row[ci] ?? "", `${key}-td-${ri}-${ci}`, renderInlineMath)}
                         </td>
                       ))}
                     </tr>
@@ -509,7 +540,7 @@ export function MarkdownText({
             {block.lines.map((line, li) => (
               <Fragment key={`${key}-p-${li}`}>
                 {li > 0 && <br />}
-                {renderInline(line, `${key}-p-${li}`)}
+                {renderInline(line, `${key}-p-${li}`, renderInlineMath)}
               </Fragment>
             ))}
           </p>

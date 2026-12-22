@@ -20,6 +20,7 @@ import type {
   SettingsWorkspaceSnapshot,
   ToolApprovalPolicy,
   ToolCatalogMode,
+  UploadedAssetMeta,
   VncTicketSession,
   WireProductEvent,
 } from "./types";
@@ -59,7 +60,17 @@ export interface WorkspaceApi {
     channelId: string,
     content: string,
     replyToId?: string | null,
+    options?: {
+      clientId?: string;
+      attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
+    },
   ): Promise<ChatMessage>;
+  uploadAsset(
+    fileName: string,
+    mimeType: string,
+    bytes: Uint8Array,
+  ): Promise<UploadedAssetMeta>;
+  downloadAsset(sha256OrUrl: string): Promise<Uint8Array>;
   stopChannelBranch(channelId: string, branchId: string): Promise<void>;
   submitCardAction(
     channelId: string,
@@ -322,29 +333,188 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return Array.isArray(raw.events) ? raw.events : [];
   }
 
+  private normalizeChatMessage(raw: unknown, fallbackChannelId: string): ChatMessage {
+    const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const meta =
+      rec.metadata && typeof rec.metadata === "object"
+        ? (rec.metadata as Record<string, unknown>)
+        : null;
+    const rawAttachments = Array.isArray(rec.attachments)
+      ? rec.attachments
+      : Array.isArray(meta?.attachments)
+        ? meta.attachments
+        : [];
+    const attachments = rawAttachments
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map((a) => {
+        const sha256 =
+          typeof a.sha256 === "string"
+            ? a.sha256
+            : typeof a.assetSha256 === "string"
+              ? a.assetSha256
+              : undefined;
+        return {
+          id: String(a.id ?? sha256 ?? a.fileName ?? a.name ?? "att"),
+          sha256,
+          name: String(a.name ?? a.fileName ?? a.file_name ?? "attachment"),
+          mimeType: String(a.mimeType ?? a.mime_type ?? "application/octet-stream"),
+          byteSize: Number(a.byteSize ?? a.byte_size ?? 0),
+          url:
+            typeof a.url === "string"
+              ? a.url
+              : sha256
+                ? `${this.baseUrl}/api/v0/assets/${encodeURIComponent(sha256)}`
+                : undefined,
+        };
+      });
+
+    const senderKindRaw = String(rec.senderKind ?? rec.sender_kind ?? "bot");
+    const senderKind: ChatMessage["senderKind"] =
+      senderKindRaw === "user" || senderKindRaw === "system" ? senderKindRaw : "bot";
+
+    return {
+      ...(rec as unknown as ChatMessage),
+      id: String(rec.id ?? `msg-${Date.now()}`),
+      channelId: String(rec.channelId ?? rec.channel_id ?? fallbackChannelId),
+      senderKind,
+      senderName: String(
+        rec.senderName ?? rec.sender_name ?? rec.senderId ?? rec.sender_id ?? senderKind,
+      ),
+      content: String(rec.content ?? ""),
+      createdAt: String(rec.createdAt ?? rec.created_at ?? new Date().toISOString()),
+      nonce:
+        typeof rec.nonce === "string"
+          ? rec.nonce
+          : typeof rec.clientId === "string"
+            ? rec.clientId
+            : typeof rec.client_id === "string"
+              ? rec.client_id
+              : undefined,
+      attachments: attachments.length > 0 ? attachments : undefined,
+    };
+  }
+
   async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
-    return this.request<ChannelDetailSnapshot>(
+    const raw = await this.request<ChannelDetailSnapshot & { messages?: unknown[] }>(
       `/api/v0/channels/${encodeURIComponent(channelId)}/history`,
       { method: "GET" },
     );
+    return {
+      ...raw,
+      channelId: raw.channelId || channelId,
+      messages: Array.isArray(raw.messages)
+        ? raw.messages.map((m) => this.normalizeChatMessage(m, channelId))
+        : [],
+    };
   }
 
   async sendChannelMessage(
     channelId: string,
     content: string,
     replyToId?: string | null,
+    options?: {
+      clientId?: string;
+      attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
+    },
   ): Promise<ChatMessage> {
-    return this.request<ChatMessage>(
-      `/api/v0/channels/${encodeURIComponent(channelId)}/messages`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          content,
-          replyToMessageId: replyToId ?? undefined,
-          nonce: `msg-${Date.now()}`,
-        }),
-      },
-    );
+    const metadata: Record<string, unknown> = {};
+    if (replyToId) {
+      metadata.replyToMessageId = replyToId;
+    }
+    if (options?.attachments && options.attachments.length > 0) {
+      metadata.attachments = options.attachments;
+    }
+    const effectiveContent =
+      content.trim() ||
+      (options?.attachments?.length
+        ? options.attachments.map((a) => `[${a.fileName}]`).join(" ")
+        : "");
+
+    const raw = await this.request<
+      Record<string, unknown> | { message: Record<string, unknown>; duplicate?: boolean }
+    >(`/api/v0/channels/${encodeURIComponent(channelId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        content: effectiveContent,
+        clientId: options?.clientId ?? `msg-${Date.now()}`,
+        metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+      }),
+    });
+    const unwrapped =
+      raw && typeof raw === "object" && "message" in raw && raw.message ? raw.message : raw;
+    return this.normalizeChatMessage(unwrapped, channelId);
+  }
+
+  /**
+   * Streams raw binary bytes to `POST /api/v0/assets` with `Content-Type` and
+   * percent-encoded `x-file-name` header, matching `crates/botseat-server/src/assets/http.rs`.
+   */
+  async uploadAsset(
+    fileName: string,
+    mimeType: string,
+    bytes: Uint8Array,
+  ): Promise<UploadedAssetMeta> {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      "Content-Type": mimeType || "application/octet-stream",
+      "x-file-name": encodeURIComponent(fileName),
+    };
+    const token = this.getToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v0/assets`, {
+      method: "POST",
+      headers,
+      body: copy,
+    });
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+      throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });
+    }
+    if (!res.ok) {
+      throw new BotSeatApiError({
+        status: res.status,
+        code: `http_${res.status}`,
+        message: `Asset upload failed (${res.status})`,
+      });
+    }
+    const meta = (await res.json()) as UploadedAssetMeta;
+    return {
+      ...meta,
+      url: meta.url ?? `${this.baseUrl}/api/v0/assets/${encodeURIComponent(meta.sha256)}`,
+    };
+  }
+
+  async downloadAsset(sha256OrUrl: string): Promise<Uint8Array> {
+    const url =
+      sha256OrUrl.startsWith("http://") || sha256OrUrl.startsWith("https://")
+        ? sha256OrUrl
+        : sha256OrUrl.startsWith("/")
+          ? `${this.baseUrl}${sha256OrUrl}`
+          : `${this.baseUrl}/api/v0/assets/${encodeURIComponent(sha256OrUrl)}`;
+    const headers: Record<string, string> = {};
+    const token = this.getToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await this.fetchImpl(url, { method: "GET", headers });
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+      throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });
+    }
+    if (!res.ok) {
+      throw new BotSeatApiError({
+        status: res.status,
+        code: `http_${res.status}`,
+        message: `Asset download failed (${res.status})`,
+      });
+    }
+    return new Uint8Array(await res.arrayBuffer());
   }
 
   async stopChannelBranch(channelId: string, branchId: string): Promise<void> {

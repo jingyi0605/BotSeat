@@ -1,11 +1,16 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import {
+  AlertTriangle,
   ArrowUp,
   CheckCheck,
   ChevronDown,
   ChevronRight,
   CornerUpLeft,
+  Eye,
+  FileText,
   OctagonX,
+  Paperclip,
+  RefreshCw,
   Sparkles,
   Target,
   Users,
@@ -14,6 +19,7 @@ import {
 } from "lucide-react";
 import {
   Badge,
+  Banner,
   Button,
   Card,
   IconButton,
@@ -23,12 +29,27 @@ import {
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
+import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
-import type { BotSummary, ChannelDetailSnapshot, ChatMessage } from "../../lib/types";
+import type {
+  BotSummary,
+  ChannelDetailSnapshot,
+  ChatMessage,
+  DurableSendEntry,
+  PreviewDocumentTarget,
+} from "../../lib/types";
+import {
+  DurableSendScheduler,
+  useDurableSend,
+  type IncomingAttachmentFile,
+} from "../../stores/durable-send";
 import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
 
 export interface ChatViewProps {
   api: WorkspaceApi | null;
+  bridge?: HostBridge;
+  authScope?: string;
   channelId: string | null;
   channelTitle: string;
   bots: BotSummary[];
@@ -39,10 +60,18 @@ export interface ChatViewProps {
   refreshSeq?: number;
   /** Increments when the user triggers the `stopActiveBranch` shortcut. */
   stopBranchSignal?: number;
+  /** Optional lazy rich-media Markdown renderer slot injected by the shell (zero cross-feature coupling). */
+  renderRichContent?: (content: string, compact?: boolean) => ReactNode;
+  /** Optional preview opener injected by the shell. */
+  onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
+  /** Optional follow-up draft pushed from the preview modal. */
+  queuedPrompt?: { id: number; text: string } | null;
 }
 
 export function ChatView({
   api,
+  bridge = hostBridge,
+  authScope = "default",
   channelId,
   channelTitle,
   bots,
@@ -50,6 +79,9 @@ export function ChatView({
   enterprisePaused,
   refreshSeq = 0,
   stopBranchSignal = 0,
+  renderRichContent,
+  onPreviewAttachment,
+  queuedPrompt,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [detail, setDetail] = useState<ChannelDetailSnapshot | null>(null);
@@ -60,6 +92,69 @@ export function ChatView({
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [showMentionBar, setShowMentionBar] = useState(false);
+  const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const localSchedulerRef = useRef<DurableSendScheduler | null>(null);
+  const sharedDurableSend = useDurableSend();
+
+  const appendDeliveredMessage = (delivered: ChatMessage) => {
+    setDetail((prev) => {
+      if (!prev || prev.channelId !== delivered.channelId) return prev;
+      if (prev.messages.some((m) => m.id === delivered.id)) return prev;
+      return { ...prev, messages: [...prev.messages, delivered] };
+    });
+  };
+
+  // Subscribe to workspace-level singleton DurableSendProvider when available
+  useEffect(() => {
+    if (!sharedDurableSend) return;
+    return sharedDurableSend.subscribeDelivered(appendDeliveredMessage);
+  }, [sharedDurableSend]);
+
+  // Fallback local scheduler strictly for isolated unit-test mounts without DurableSendProvider
+  useEffect(() => {
+    if (sharedDurableSend) {
+      localSchedulerRef.current?.dispose();
+      localSchedulerRef.current = null;
+      return;
+    }
+    localSchedulerRef.current?.dispose();
+    localSchedulerRef.current = null;
+    setLocalQueuedEntries([]);
+
+    if (!api) return;
+    const scheduler = new DurableSendScheduler({
+      scope: authScope,
+      api,
+      bridge,
+      onQueueChange: (items) => setLocalQueuedEntries(items),
+      onDelivered: (delivered) => appendDeliveredMessage(delivered),
+    });
+    localSchedulerRef.current = scheduler;
+    void scheduler.restoreAndFlush();
+
+    const onOnline = () => {
+      void scheduler.flush(true);
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      scheduler.dispose();
+      localSchedulerRef.current = null;
+    };
+  }, [sharedDurableSend, api, authScope, bridge]);
+
+  const queuedEntries = sharedDurableSend ? sharedDurableSend.items : localQueuedEntries;
+
+  // Populate composer when preview drawer submits a follow-up question
+  useEffect(() => {
+    if (queuedPrompt?.text) {
+      setDraft(queuedPrompt.text);
+    }
+  }, [queuedPrompt]);
 
   // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel
   useEffect(() => {
@@ -95,7 +190,6 @@ export function ChatView({
     );
   };
 
-  // Honor keyboard shortcut `stopActiveBranch`
   useEffect(() => {
     if (stopBranchSignal > 0 && detail?.relay?.active) {
       void handleStopRelay();
@@ -103,20 +197,82 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stopBranchSignal]);
 
+  const handleFileSelection = async (event: ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (selected.length === 0) return;
+
+    const validation = validateAttachmentBatch(
+      pendingFiles.length,
+      selected.map((f) => ({ name: f.name, size: f.size, type: f.type })),
+    );
+    if (!validation.ok) {
+      const code = validation.errors[0]?.code;
+      setAttachError(
+        code === "TOO_MANY_ATTACHMENTS"
+          ? t("attachLimitTooMany")
+          : code === "VIDEO_TOO_LARGE"
+            ? t("attachLimitVideoTooLarge")
+            : t("attachLimitFileTooLarge"),
+      );
+      return;
+    }
+
+    setAttachError(null);
+    const loaded: IncomingAttachmentFile[] = [];
+    for (const file of selected) {
+      const buf = await file.arrayBuffer();
+      loaded.push({
+        name: file.name,
+        mimeType: file.type || "application/octet-stream",
+        bytes: new Uint8Array(buf),
+      });
+    }
+    setPendingFiles((prev) => [...prev, ...loaded]);
+  };
+
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
-    if (!api || !channelId || !draft.trim() || enterprisePaused || sending) return;
+    if (
+      !api ||
+      !channelId ||
+      (!draft.trim() && pendingFiles.length === 0) ||
+      enterprisePaused ||
+      sending
+    ) {
+      return;
+    }
     setSending(true);
+    setAttachError(null);
     try {
-      const created = await api.sendChannelMessage(channelId, draft.trim(), replyTo?.id ?? null);
-      setDetail((prev) =>
-        prev
-          ? { ...prev, messages: [...prev.messages, created] }
-          : { channelId, messages: [created] },
-      );
+      if (sharedDurableSend) {
+        await sharedDurableSend.enqueue({
+          channelId,
+          content: draft.trim(),
+          replyToId: replyTo?.id ?? null,
+          attachments: pendingFiles,
+        });
+      } else if (localSchedulerRef.current) {
+        await localSchedulerRef.current.enqueue({
+          channelId,
+          content: draft.trim(),
+          replyToId: replyTo?.id ?? null,
+          attachments: pendingFiles,
+        });
+      } else {
+        const created = await api.sendChannelMessage(channelId, draft.trim(), replyTo?.id ?? null);
+        setDetail((prev) =>
+          prev
+            ? { ...prev, messages: [...prev.messages, created] }
+            : { channelId, messages: [created] },
+        );
+      }
       setDraft("");
       setReplyTo(null);
+      setPendingFiles([]);
       setShowMentionBar(false);
+    } catch {
+      setAttachError(t("durableQueueEnqueueFailed"));
     } finally {
       setSending(false);
     }
@@ -133,6 +289,22 @@ export function ChatView({
     const next = await api.submitChannelSecret(channelId, messageId, payload);
     setDetail(next);
   };
+
+  const renderMarkdown = (content: string, compact = false) => {
+    if (renderRichContent) {
+      return renderRichContent(content, compact);
+    }
+    return (
+      <MarkdownText
+        content={content}
+        compact={compact}
+        copyLabel={t("copy")}
+        copiedLabel={t("copied")}
+      />
+    );
+  };
+
+  const channelPendingQueue = queuedEntries.filter((entry) => entry.channelId === channelId);
 
   if (loading && !detail) {
     return (
@@ -252,18 +424,40 @@ export function ChatView({
                       </div>
                     )}
                     <div
-                      className="max-w-[78%] px-4 py-2.5 text-body text-[var(--text-primary)] border border-[var(--border-hairline)]"
+                      className="max-w-[78%] px-4 py-2.5 text-body text-[var(--text-primary)] border border-[var(--border-hairline)] space-y-2"
                       style={{
                         background: "var(--chat-user-bg)",
                         borderRadius: "16px 16px 4px 16px",
                       }}
                     >
-                      <MarkdownText
-                        content={msg.content}
-                        compact
-                        copyLabel={t("copy")}
-                        copiedLabel={t("copied")}
-                      />
+                      {msg.content && renderMarkdown(msg.content, true)}
+                      {msg.attachments && msg.attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {msg.attachments.map((att) => (
+                            <button
+                              key={att.id}
+                              type="button"
+                              onClick={() =>
+                                onPreviewAttachment?.({
+                                  id: att.id,
+                                  assetSha256: att.sha256,
+                                  name: att.name,
+                                  mimeType: att.mimeType,
+                                  sizeLabel: formatByteSize(att.byteSize),
+                                  url: att.url,
+                                  bytes: att.bytes,
+                                  textContent: att.previewText,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas-elevated)] text-caption text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                            >
+                              <FileText className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                              <span className="truncate max-w-[180px]">{att.name}</span>
+                              <Eye className="w-3 h-3 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-1 text-micro text-[var(--text-tertiary)] tabular-nums">
                       <span>{msg.senderName}</span>
@@ -397,12 +591,8 @@ export function ChatView({
                     </div>
                   )}
 
-                  {/* Editorial frameless Bot response with lightweight Markdown */}
-                  <MarkdownText
-                    content={msg.content}
-                    copyLabel={t("copy")}
-                    copiedLabel={t("copied")}
-                  />
+                  {/* Editorial frameless Bot response (lazy rich Markdown) */}
+                  {renderMarkdown(msg.content, false)}
 
                   {/* Interactive Card Family */}
                   {msg.card && (
@@ -423,11 +613,80 @@ export function ChatView({
               <p className="text-body-sm text-[var(--text-secondary)]">{t("chatEmptyHint")}</p>
             </Card>
           )}
+
+          {/* Offline Durable Send Queue Pending / Retry Banner */}
+          {channelPendingQueue.length > 0 && (
+            <div className="space-y-2" data-testid="durable-send-queue-list">
+              {channelPendingQueue.map((entry) => (
+                <Card
+                  key={entry.nonce}
+                  accentStripe={entry.status === "permanent_error" ? "danger" : "warning"}
+                  className="p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-caption font-medium text-[var(--text-primary)]">
+                      {t("durableQueuePendingPrefix")}{" "}
+                      {entry.status === "uploading"
+                        ? t("durableQueueUploading")
+                        : entry.status === "sending"
+                          ? t("durableQueueSending")
+                          : entry.status === "permanent_error"
+                            ? t("durableQueuePermanentError")
+                            : t("durableQueueFailed")}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {entry.status !== "permanent_error" && (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          leftIcon={<RefreshCw strokeWidth={1.75} />}
+                          onClick={() =>
+                            void (
+                              sharedDurableSend?.retryNow(entry.nonce) ??
+                              localSchedulerRef.current?.retryNow(entry.nonce)
+                            )
+                          }
+                        >
+                          {t("durableQueueRetryBtn")}
+                        </Button>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() =>
+                          void (
+                            sharedDurableSend?.discard(entry.nonce) ??
+                            localSchedulerRef.current?.discard(entry.nonce)
+                          )
+                        }
+                      >
+                        {t("durableQueueDiscardBtn")}
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="text-body-sm text-[var(--text-secondary)] truncate">
+                    {entry.content}
+                    {entry.attachments.length > 0
+                      ? ` (${entry.attachments.map((a) => a.name).join(", ")})`
+                      : ""}
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Adaptive Floating CSS Frosted Glass Composer */}
-      <form onSubmit={(e) => void handleSend(e)} className="px-5 pb-4 pt-1">
+      <form onSubmit={(e) => void handleSend(e)} className="px-5 pb-4 pt-1 space-y-2">
+        {attachError && (
+          <div className="max-w-[760px] mx-auto">
+            <Banner tone="danger" icon={<AlertTriangle strokeWidth={1.75} />}>
+              {attachError}
+            </Banner>
+          </div>
+        )}
+
         <div className="max-w-[760px] mx-auto bs-glass-floating rounded-[var(--radius-composer)] px-3.5 py-2 space-y-2">
           {replyTo && (
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-secondary)]">
@@ -437,6 +696,31 @@ export function ChatView({
               <IconButton label={t("cancel")} size="sm" onClick={() => setReplyTo(null)}>
                 <X strokeWidth={1.75} />
               </IconButton>
+            </div>
+          )}
+
+          {pendingFiles.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 px-1">
+              {pendingFiles.map((file, idx) => (
+                <span
+                  key={`${file.name}-${idx}`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-primary)]"
+                >
+                  <FileText className="w-3 h-3 shrink-0" strokeWidth={1.75} />
+                  <span className="truncate max-w-[140px]">{file.name}</span>
+                  <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
+                    {formatByteSize(file.bytes.byteLength)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={t("cancel")}
+                    onClick={() => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+                    className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" strokeWidth={1.75} />
+                  </button>
+                </span>
+              ))}
             </div>
           )}
 
@@ -460,6 +744,21 @@ export function ChatView({
           )}
 
           <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => void handleFileSelection(e)}
+            />
+            <IconButton
+              label={t("attachBtnLabel")}
+              size="sm"
+              disabled={enterprisePaused}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Paperclip strokeWidth={1.75} />
+            </IconButton>
             <Button
               variant="ghost"
               size="xs"
@@ -486,7 +785,7 @@ export function ChatView({
               variant="primary"
               size="md"
               pill
-              disabled={enterprisePaused || sending || !draft.trim()}
+              disabled={enterprisePaused || sending || (!draft.trim() && pendingFiles.length === 0)}
             >
               <ArrowUp strokeWidth={2} />
             </IconButton>

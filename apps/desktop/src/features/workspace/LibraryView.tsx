@@ -1,18 +1,24 @@
 import { useEffect, useState } from "react";
-import { FileSpreadsheet, FileText, FolderOpen, Pin, RotateCcw, Trash2 } from "lucide-react";
+import { Eye, FileSpreadsheet, FileText, FolderOpen, Pin, RotateCcw, Trash2 } from "lucide-react";
 import { Badge, Button, Card, SearchInput, SegmentedControl, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
-import type { LibraryItem } from "../../lib/types";
+import type { LibraryItem, PreviewDocumentTarget } from "../../lib/types";
 
 export interface LibraryViewProps {
   api: WorkspaceApi | null;
   locale?: Locale;
   enterprisePaused: boolean;
+  onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
 }
 
-export function LibraryView({ api, locale = "zh-CN", enterprisePaused }: LibraryViewProps) {
+export function LibraryView({
+  api,
+  locale = "zh-CN",
+  enterprisePaused,
+  onPreviewDocument,
+}: LibraryViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -130,6 +136,32 @@ export function LibraryView({ api, locale = "zh-CN", enterprisePaused }: Library
                 </div>
 
                 <div className="flex items-center gap-1.5">
+                  {onPreviewDocument && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      leftIcon={<Eye strokeWidth={1.75} />}
+                      onClick={() =>
+                        onPreviewDocument({
+                          id: item.id,
+                          assetSha256: item.id,
+                          name: item.name,
+                          mimeType:
+                            item.kind === "pdf"
+                              ? "application/pdf"
+                              : item.kind === "spreadsheet"
+                                ? "text/csv"
+                                : item.kind === "doc"
+                                  ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                                  : "text/plain",
+                          sizeLabel: item.sizeLabel,
+                          sourceLabel: item.sourceLabel,
+                        })
+                      }
+                    >
+                      {t("previewOpenBtn")}
+                    </Button>
+                  )}
                   {!item.trashed ? (
                     <>
                       <Button

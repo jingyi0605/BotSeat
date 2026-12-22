@@ -80,6 +80,22 @@ function createFakeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       return { shown: true, suppressedReason: null };
     },
     subscribeNotificationClick: () => () => {},
+    async durableSendRead() {
+      return null;
+    },
+    async durableSendWrite() {
+      return 1;
+    },
+    async durableSendStageFile(_scope, stagingId, bytes) {
+      return { stagingId, byteSize: bytes.byteLength };
+    },
+    async durableSendReadStaged(_scope, _stagingId) {
+      return new Uint8Array();
+    },
+    async durableSendDiscardStaged(_scope, _stagingId) {},
+    async durableSendPruneOrphans(_scope, _keepIds) {
+      return 0;
+    },
     ...overrides,
   };
 }
@@ -226,6 +242,8 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       pollEvents: vi.fn(),
       getChannelDetail: vi.fn(),
       sendChannelMessage: vi.fn(),
+      uploadAsset: vi.fn(),
+      downloadAsset: vi.fn(),
       stopChannelBranch: vi.fn(),
       submitCardAction: vi.fn(),
       submitChannelSecret: vi.fn(),
@@ -372,6 +390,8 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       pollEvents: vi.fn(async () => []),
       getChannelDetail: vi.fn(async () => ({ channelId: "c1", messages: [] })),
       sendChannelMessage: vi.fn(),
+      uploadAsset: vi.fn(),
+      downloadAsset: vi.fn(),
       stopChannelBranch: vi.fn(),
       submitCardAction: vi.fn(),
       submitChannelSecret: vi.fn(),

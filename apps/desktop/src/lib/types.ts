@@ -246,8 +246,10 @@ export interface ChatMessage {
   senderName: string;
   content: string;
   createdAt: string;
+  nonce?: string;
   readReceipt?: boolean;
   replyTo?: { id: string; senderName: string; excerpt: string } | null;
+  attachments?: ChatAttachmentRef[];
   thinkingDurationSec?: number;
   thinkingSummary?: string;
   toolCalls?: ToolCallTrace[];
@@ -514,4 +516,68 @@ export interface NotificationClickPayload {
   channelId: string;
   messageId?: string;
   threadId?: string;
+}
+
+// ============================================================================
+// Spec 012 Phase 3 — Rich-Media Attachments & Durable Send Queue (FP-085)
+// ============================================================================
+
+export interface ChatAttachmentRef {
+  id: string;
+  sha256?: string;
+  name: string;
+  mimeType: string;
+  byteSize: number;
+  url?: string;
+  previewText?: string;
+  bytes?: Uint8Array;
+}
+
+export interface StagedAttachmentRef {
+  stagingId: string;
+  name: string;
+  mimeType: string;
+  byteSize: number;
+  sha256?: string;
+  uploadedAssetSha256?: string;
+}
+
+export interface DurableSendEntry {
+  nonce: string;
+  channelId: string;
+  content: string;
+  replyToId?: string | null;
+  attachments: StagedAttachmentRef[];
+  status: "queued" | "uploading" | "sending" | "failed" | "permanent_error";
+  retryCount: number;
+  nextAttemptAt: number;
+  createdAt: string;
+  lastError?: string | null;
+}
+
+export interface DurableSendJournal {
+  version: 1;
+  items: DurableSendEntry[];
+}
+
+/** Matches Spec 004 `POST /api/v0/assets` response contract (`assets/http.rs`). */
+export interface UploadedAssetMeta {
+  sha256: string;
+  byteSize: number;
+  mimeType: string;
+  fileName?: string | null;
+  refCount?: number;
+  url?: string;
+}
+
+export interface PreviewDocumentTarget {
+  id: string;
+  assetSha256?: string;
+  name: string;
+  mimeType: string;
+  sizeLabel?: string;
+  sourceLabel?: string;
+  url?: string;
+  bytes?: Uint8Array;
+  textContent?: string;
 }

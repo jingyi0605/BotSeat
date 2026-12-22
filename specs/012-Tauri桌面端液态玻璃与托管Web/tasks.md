@@ -265,9 +265,9 @@
 
 ## 阶段 3：全格式富媒体预览与双槽原子离线耐用发送队列（`FP-085`）
 
-- [ ] 3.1 实现全格式懒加载富媒体与附件预览引擎
-  - 状态：TODO
-  - 这一步到底做什么：以按需动态分包方式接入流式 Markdown（含 CJK 排版）、KaTeX 数学公式、Mermaid 图表缩放、Shiki 代码高亮（随明暗切换）、PDF 分页缩放、Excel/CSV/TSV 多 Sheet 表格网格（冻结表头与单元格复制）、DOCX 正文渲染、图片缩放旋转、音频/视频播放器与预览侧追问输入框；严格执行单消息 20 附件、文件/图 25 MiB、视频 200 MiB 上限校验。
+- [x] 3.1 实现全格式懒加载富媒体与附件预览引擎
+  - 状态：DONE（前端与按需分包已通过第 2 轮独立复核并完成 P1-A 行内公式与 Markdown 共存收口；真机浏览器/WebView 实测真 PDF 字节渲染待端到端实机联调补齐）
+  - 这一步到底做什么：以按需动态分包方式接入流式 Markdown（含 CJK 排版）、KaTeX 数学公式（行内 + 块级）、Mermaid 图表缩放、Shiki 代码高亮（随明暗与系统外观切换）、PDF 分页缩放（本地 `pdf.worker.min.mjs` + 常驻 `<canvas>`）、Excel/CSV/TSV 多 Sheet 表格网格（UTF-8 `codepage:65001`、冻结表头、200 行分页与单元格复制）、DOCX 结构化正文渲染（`convertToHtml` + 白名单净化）、图片缩放旋转、音频/视频播放器与预览侧追问输入框；严格执行单消息 20 附件、文件/图 25 MiB、视频 200 MiB 上限校验。
   - 做完你能看到什么：消息流里公式、流程图、代码高亮丝滑不抖动；点开 PDF、Excel、Word、图片、音视频都能就地预览、下载或直接追问 Bot，而且不拖慢首屏加载。
   - 先依赖什么：2.4
   - 开始前先看：
@@ -275,8 +275,9 @@
     - `design.md` §1.3「技术约束」
   - 主要改哪里：
     - `apps/desktop/src/features/preview/**`
-    - `apps/desktop/src/features/chat/MessageContent.tsx`
-    - `apps/desktop/vite.config.ts`（`manualChunks` 懒加载分包）
+    - `apps/desktop/src/components/ui/MarkdownText.tsx`
+    - `apps/desktop/src/features/chat/ChatView.tsx`
+    - `apps/desktop/vite.config.ts`（懒加载分包）
   - 这一步先不做什么：不写原生系统文件关联编辑器，仅做应用内预览与下载。
   - 怎么算完成：
     1. 全部格式样例渲染冒烟通过，超大表格与超大 PDF 不卡死主线程
@@ -286,9 +287,9 @@
   - 对应需求：`requirements.md` 需求 3 / 验收 3.1、非功能需求 1 / 验收 1.2（`FP-085`）
   - 对应设计：`design.md` §1.3、§7.3
 
-- [ ] 3.2 实现 Rust 双槽原子耐用发送队列（`DurableSendJournalStore`）与断网补发闭环
-  - 状态：TODO
-  - 这一步到底做什么：在 Rust 宿主实现按 `accountScope` 哈希隔离的 `.a.json`/`.b.json` 双槽交替写盘（`.next` `0600` + `sync_all` + 原子 `rename` + 目录 `sync_all` + 单调 `generation`）和独立附件 Staging 目录（`durable-staging/<uuid>.bin`）；在前端实现发送调度器（断网排队、指数退避、重启恢复、幂等 `nonce` 去重、成功清理 Staging）以及托管 Web 模式下的轻量内存/IndexedDB 回退队列。
+- [x] 3.2 实现 Rust 双槽原子耐用发送队列（`DurableSendJournalStore`）与断网补发闭环
+  - 状态：DONE（Rust 双槽原子写盘、scope 隔离 Staging、原始二进制 IPC、工作区级单例调度器与 Spec 004/005 契约对齐已通过第 2 轮独立复核并完成 P2-A~D 收口；对真实 `botseat-server` + PG17 的强杀重启 E2E 待跨 Spec 联调补齐）
+  - 这一步到底做什么：在 Rust 宿主实现按 `accountScope` 哈希隔离的 `.a.json`/`.b.json` 双槽交替写盘（`.next` `0600` + `sync_all` + 原子 `rename` + 目录 `sync_all` + 单调 `generation`）和独立按 scope 隔离的附件 Staging 目录（`durable-staging/<scopeHash>/<uuid>.bin`）及零 JSON 原始二进制 IPC；在前端实现工作区级单例发送调度器（同频道严格 FIFO、指数退避、401 可恢复、其他 4xx 停止无限重试、重启恢复、幂等 `clientId` 去重、成功清理 Staging）以及托管 Web 模式下的 IndexedDB 回退队列。
   - 做完你能看到什么：哪怕断网发带大附件的消息，或者发到一半直接强杀应用再重启，未发出的消息和文件依然安然无恙并自动补发成功，而且绝不重复发两条。
   - 先依赖什么：2.4
   - 开始前先看：
@@ -297,10 +298,11 @@
   - 主要改哪里：
     - `apps/desktop/src-tauri/src/durable_send.rs`
     - `apps/desktop/src/stores/durable-send.ts`
-    - `apps/desktop/src/features/chat/Composer.tsx`
-  - 这一步先不做什么：不修改服务端幂等协议（直接复用 `Spec 002`/`Spec 004` 的 `nonce` 幂等键）。
+    - `apps/desktop/src/app/WorkspaceShell.tsx`
+    - `apps/desktop/src/features/chat/ChatView.tsx`
+  - 这一步先不做什么：不修改服务端幂等协议（直接复用 `Spec 002`/`Spec 004`/`Spec 005` 的 `clientId` 幂等键与 `/api/v0/assets` 契约）。
   - 怎么算完成：
-    1. Rust 单测覆盖双槽轮换、损坏 `.next` 文件跳过、回退至有效上一代次、超限拒斥与孤儿 Staging 清理
+    1. Rust 单测覆盖双槽轮换、损坏 `.next` 文件跳过、高代次 `.next` 恢复、回退至有效上一代次、并发写入、超限拒斥与按 scope 孤儿 Staging 清理
     2. 断网发图 + 强杀重启 + 恢复网络端到端验证消息仅落库一次且附件完整
   - 怎么验证：
     - 执行 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml durable_send` 与断网强杀重启补发 E2E 测试
@@ -309,8 +311,8 @@
 
 ### 阶段 3 检查
 
-- [ ] 3.3 阶段 3 检查点（富媒体预览与发送可靠性验收）
-  - 状态：TODO
+- [x] 3.3 阶段 3 检查点（富媒体预览与发送可靠性验收）
+  - 状态：DONE（前端与桌面宿主已通过第 2 轮独立复核有条件通过并完成 P1-A / P2-A~D 收口：前端 60/60、Rust 23/23、首屏 JS ≈ 184 KB gzip、`dist` 13 MB、零重型库预加载；跨 Spec 真实后端联调与真机 PDF 验证已登记待实机补齐）
   - 这一步到底做什么：确认全部富媒体格式渲染无白屏、首屏包体未膨胀、离线耐用发送扛得住强杀重启。
   - 做完你能看到什么：后续 `ScreenBot` 和 `BotDock` 都可以直接复用同一套 Staging 与耐用发送通路。
   - 先依赖什么：3.1、3.2

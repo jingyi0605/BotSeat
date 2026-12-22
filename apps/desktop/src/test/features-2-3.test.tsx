@@ -100,6 +100,22 @@ function createTestBridge(): HostBridge {
       return { shown: true, suppressedReason: null };
     },
     subscribeNotificationClick: () => () => {},
+    async durableSendRead() {
+      return null;
+    },
+    async durableSendWrite() {
+      return 1;
+    },
+    async durableSendStageFile(_scope, stagingId, bytes) {
+      return { stagingId, byteSize: bytes.byteLength };
+    },
+    async durableSendReadStaged(_scope, _stagingId) {
+      return new Uint8Array();
+    },
+    async durableSendDiscardStaged(_scope, _stagingId) {},
+    async durableSendPruneOrphans(_scope, _keepIds) {
+      return 0;
+    },
   };
 }
 
