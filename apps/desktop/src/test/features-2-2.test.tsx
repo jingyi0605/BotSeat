@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MarkdownText, TooltipProvider } from "../components/ui";
 import { ChatView } from "../features/chat/ChatView";
 import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
@@ -44,16 +44,30 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     expect(screen.getByRole("table")).toBeInTheDocument();
     expect(screen.getByText("数据迁移")).toBeInTheDocument();
 
-    // 1. Approve external_draft card
+    // 1. Edit external_draft preview and approve once
+    fireEvent.click(screen.getByRole("button", { name: "修改内容" }));
+    const draftBox = screen.getByDisplayValue(/【W51 周报】/);
+    fireEvent.change(draftBox, { target: { value: "【W51 修订版】预算已核准，准备发送。" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+    await screen.findByText("【W51 修订版】预算已核准，准备发送。");
+
     fireEvent.click(screen.getByRole("button", { name: "仅本次允许" }));
     await screen.findByText("已本次允许");
 
-    // 2. Submit secret_input and verify plaintext is wiped and redacted receipt is shown
+    // 2. Submit secret_input: verify real `/secret` payload transmits secretName + value,
+    //    and plaintext is wiped immediately without appearing in DOM history
+    const secretSpy = vi.spyOn(api, "submitChannelSecret");
     const secretField = screen.getByPlaceholderText(/输入敏感令牌或密码/);
     fireEvent.change(secretField, { target: { value: "super-secret-erp-token-9981" } });
     fireEvent.click(screen.getByRole("button", { name: "安全提交" }));
 
-    await screen.findByText(/已加密直交执行引擎/);
+    await screen.findByText(/ERP_VENDOR_API_TOKEN/);
+    expect(secretSpy).toHaveBeenCalledWith("chan-atlas", "msg-101b", {
+      name: "ERP_VENDOR_API_TOKEN",
+      value: "super-secret-erp-token-9981",
+      botId: "bot-atlas",
+      protected: true,
+    });
     expect(screen.queryByText(/super-secret-erp-token-9981/)).not.toBeInTheDocument();
 
     // 3. Quote reply and send a new message
@@ -63,6 +77,45 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
 
     await screen.findByText("周三例会前把 UAT 预算追加说明补齐。");
+  });
+
+  it("refreshes active ChatView automatically when SSE increments refreshSeq (P1-4 regression)", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const bootstrap = await api.getClientBootstrap();
+    const detailSpy = vi.spyOn(api, "getChannelDetail");
+
+    const { rerender } = render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          channelId="chan-atlas"
+          channelTitle="项目管家 Atlas"
+          bots={bootstrap.bots}
+          enterprisePaused={false}
+          isEnterprise
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+
+    await screen.findByText(/即将通过 飞书项目群 发送外部消息/);
+    const initialCalls = detailSpy.mock.calls.length;
+
+    rerender(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          channelId="chan-atlas"
+          channelTitle="项目管家 Atlas"
+          bots={bootstrap.bots}
+          enterprisePaused={false}
+          isEnterprise
+          refreshSeq={1043}
+        />
+      </TooltipProvider>,
+    );
+
+    await waitFor(() => expect(detailSpy.mock.calls.length).toBeGreaterThan(initialCalls));
   });
 
   it("renders multi-Bot group relay, GroupGoal board, question/handoff/location/user_form cards and stops relay", async () => {

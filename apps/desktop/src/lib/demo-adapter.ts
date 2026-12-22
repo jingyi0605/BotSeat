@@ -7,15 +7,20 @@ import type {
   ChatMessage,
   ClientBootstrapSnapshot,
   LibraryItem,
+  LiveVoiceSession,
   LoginResponse,
+  ModelProviderItem,
   OutcomeDecision,
   OutcomeRecord,
   PluginCenterSnapshot,
   RoutineRecord,
   SearchResponse,
+  ServerRuntimeConfig,
+  SettingsWorkspaceSnapshot,
   SpaceKind,
   ToolApprovalPolicy,
   ToolCatalogMode,
+  VncTicketSession,
   WireProductEvent,
 } from "./types";
 
@@ -35,6 +40,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private calendar: CalendarFeedConfig;
   private library: LibraryItem[];
   private pluginCenter: PluginCenterSnapshot;
+  private settingsWorkspace: SettingsWorkspaceSnapshot;
+  private activeVnc: VncTicketSession | null = null;
+  private activeVoice: LiveVoiceSession | null = null;
 
   constructor(spaceKind: SpaceKind = "enterprise") {
     this.spaceKind = spaceKind;
@@ -117,6 +125,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
             card: {
               kind: "secret_input",
               cardId: "sec-erp-token",
+              secretName: "ERP_VENDOR_API_TOKEN",
+              botId: "bot-atlas",
+              protected: true,
               title: "安全凭据直交（不留明文）",
               hint: "密文仅直传给本次授权工具执行，绝不写入对话历史与日志。",
               fieldLabel: "供应商对账 API Token",
@@ -467,6 +478,111 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         { name: "mcp.github.list_prs", source: "MCP", access: "read", catalogMode: "auto", approval: "allow" },
       ],
     };
+
+    this.settingsWorkspace = {
+      // Enterprise spaces MUST NEVER expose or allow editing model providers
+      modelProviders: isEnterprise
+        ? []
+        : [
+            {
+              id: "mp-openai",
+              name: "OpenAI (Preset)",
+              presetKey: "openai",
+              baseUrl: "https://api.openai.com/v1",
+              defaultModel: "gpt-5.2",
+              thinkingLevel: "medium",
+              enabled: true,
+              lastTestedStatus: "ok",
+            },
+            {
+              id: "mp-anthropic",
+              name: "Anthropic Claude (Preset)",
+              presetKey: "anthropic",
+              baseUrl: "https://api.anthropic.com/v1",
+              defaultModel: "claude-opus-4-6",
+              thinkingLevel: "high",
+              enabled: true,
+              lastTestedStatus: "ok",
+            },
+            {
+              id: "mp-deepseek",
+              name: "DeepSeek (Preset)",
+              presetKey: "deepseek",
+              baseUrl: "https://api.deepseek.com/v1",
+              defaultModel: "deepseek-reasoner",
+              thinkingLevel: "medium",
+              enabled: false,
+              lastTestedStatus: null,
+            },
+          ],
+      tokenUsage: isEnterprise
+        ? {
+            status: "syncing",
+            periodLabel: "2026-12（本月只读）",
+            inputTokens: null,
+            outputTokens: null,
+            totalRequests: null,
+            quotaLabel: "星河科技 · 标准席位",
+          }
+        : {
+            status: "ready",
+            periodLabel: "2026-12（个人空间）",
+            inputTokens: 1_284_920,
+            outputTokens: 342_180,
+            totalRequests: 486,
+            quotaLabel: "自托管无限制",
+          },
+      voiceNotes: {
+        enabled: true,
+        autoTranscribe: true,
+        language: "zh-CN",
+        modelName: isEnterprise ? null : "whisper-large-v3-turbo",
+      },
+      serverRuntime: {
+        sandboxMode: isEnterprise ? "docker" : "none",
+        cloudDesktopResolution: "1440x900",
+        remoteAccessMode: isEnterprise ? "proxy" : "local",
+        instanceVersion: "v0.12.0-rust",
+        desktopVersion: "v0.1.0",
+        updateTrack: "stable",
+      },
+      webProviders: [
+        {
+          id: "wp-tavily",
+          name: "Tavily Search",
+          category: "search",
+          endpoint: "https://api.tavily.com",
+          enabled: true,
+          enterpriseLocked: isEnterprise,
+        },
+        {
+          id: "wp-jina",
+          name: "Jina Reader Fetch",
+          category: "fetch",
+          endpoint: "https://r.jina.ai",
+          enabled: true,
+          enterpriseLocked: isEnterprise,
+        },
+        {
+          id: "wp-playwright",
+          name: "Cloud Browser Fetch",
+          category: "browser",
+          endpoint: "internal://computer-browser",
+          enabled: true,
+          enterpriseLocked: isEnterprise,
+        },
+      ],
+      notifications: {
+        enabled: true,
+        throttleSeconds: 5,
+        soundEnabled: true,
+        onlyWhenUnfocused: true,
+      },
+      localComputer: {
+        deviceName: "Jackson-MacBook-Pro",
+        screenControlAuthorized: false,
+      },
+    };
   }
 
   async getAuthConfig(): Promise<AuthConfigResponse> {
@@ -779,13 +895,18 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     const msg = snap.messages.find((m) => m.id === messageId);
     if (msg?.card) {
       if (msg.card.kind === "external_draft") {
-        const decision = String(action.decision ?? "approved_once");
-        msg.card.status =
-          decision === "approved_always"
-            ? "approved_always"
-            : decision === "rejected"
-              ? "rejected"
-              : "approved_once";
+        if (typeof action.editedPreview === "string" && action.editedPreview.trim()) {
+          msg.card.preview = action.editedPreview.trim();
+        }
+        if (typeof action.decision === "string") {
+          const decision = action.decision;
+          msg.card.status =
+            decision === "approved_always"
+              ? "approved_always"
+              : decision === "rejected"
+                ? "rejected"
+                : "approved_once";
+        }
       } else if (msg.card.kind === "question") {
         if (action.dismiss) {
           msg.card.status = "dismissed";
@@ -802,6 +923,27 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       } else if (msg.card.kind === "computer_handoff") {
         msg.card.status = "resumed";
       }
+    }
+    return structuredClone(snap);
+  }
+
+  async submitChannelSecret(
+    channelId: string,
+    messageId: string,
+    payload: { name: string; value: string; botId?: string | null; protected?: boolean },
+  ): Promise<ChannelDetailSnapshot> {
+    if (!payload.name.trim() || !payload.value) {
+      throw new Error("Secret name and value are required");
+    }
+    const snap = this.channels[channelId];
+    if (!snap) {
+      return { channelId, messages: [] };
+    }
+    const msg = snap.messages.find((m) => m.id === messageId);
+    if (msg?.card && msg.card.kind === "secret_input") {
+      // Security invariant: accept value over direct /secret channel, discard plaintext immediately
+      msg.card.status = "submitted";
+      msg.card.redactedReceipt = `${payload.name} · encrypted & stored in vault (no plaintext in history)`;
     }
     return structuredClone(snap);
   }
@@ -1005,5 +1147,162 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   async updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot> {
     this.pluginCenter.lazyThreshold = Math.max(5, Math.min(100, Math.round(threshold)));
     return structuredClone(this.pluginCenter);
+  }
+
+  async getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot> {
+    return structuredClone(this.settingsWorkspace);
+  }
+
+  async saveModelProvider(provider: ModelProviderItem): Promise<SettingsWorkspaceSnapshot> {
+    if (this.spaceKind === "enterprise") {
+      throw new Error("ENTERPRISE_MODEL_CONFIG_FORBIDDEN");
+    }
+    const idx = this.settingsWorkspace.modelProviders.findIndex((p) => p.id === provider.id);
+    if (idx >= 0) {
+      this.settingsWorkspace.modelProviders[idx] = { ...provider };
+    } else {
+      this.settingsWorkspace.modelProviders.unshift({ ...provider });
+    }
+    return structuredClone(this.settingsWorkspace);
+  }
+
+  async testModelProvider(providerId: string): Promise<SettingsWorkspaceSnapshot> {
+    if (this.spaceKind === "enterprise") {
+      throw new Error("ENTERPRISE_MODEL_CONFIG_FORBIDDEN");
+    }
+    const target = this.settingsWorkspace.modelProviders.find((p) => p.id === providerId);
+    if (target) {
+      target.lastTestedStatus = "ok";
+    }
+    return structuredClone(this.settingsWorkspace);
+  }
+
+  async updateServerRuntime(
+    patch: Partial<ServerRuntimeConfig>,
+  ): Promise<SettingsWorkspaceSnapshot> {
+    this.settingsWorkspace.serverRuntime = {
+      ...this.settingsWorkspace.serverRuntime,
+      ...patch,
+    };
+    return structuredClone(this.settingsWorkspace);
+  }
+
+  async updateWebProvider(
+    providerId: string,
+    enabled: boolean,
+  ): Promise<SettingsWorkspaceSnapshot> {
+    const target = this.settingsWorkspace.webProviders.find((p) => p.id === providerId);
+    if (target && !target.enterpriseLocked) {
+      target.enabled = enabled;
+    }
+    return structuredClone(this.settingsWorkspace);
+  }
+
+  async updateNotificationPrefs(
+    patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
+  ): Promise<SettingsWorkspaceSnapshot> {
+    this.settingsWorkspace.notifications = {
+      ...this.settingsWorkspace.notifications,
+      ...patch,
+    };
+    return structuredClone(this.settingsWorkspace);
+  }
+
+  async issueVncTicket(botId: string): Promise<VncTicketSession> {
+    const ticketId = `vnc-tkt-${Date.now().toString(36)}`;
+    this.activeVnc = {
+      ticketId,
+      wsUrl: `wss://computer.demo.local/ws/vnc?ticket=${ticketId}`,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      botId,
+      botName: botId === "bot-ledger" ? "财务分析师 Ledger" : "项目管家 Atlas",
+      resolution: this.settingsWorkspace.serverRuntime.cloudDesktopResolution,
+      fps: 30,
+      latencyMs: 36,
+      state: "observing",
+      activeAppTitle: "Chromium · 星河 ERP W51 看板",
+      currentStepLabel: "4 / 5 · 等待你批准发送周报或人工接管网银对账",
+    };
+    return structuredClone(this.activeVnc);
+  }
+
+  async setVncControlMode(
+    ticketId: string,
+    mode: "observe" | "take_over" | "release",
+  ): Promise<VncTicketSession> {
+    if (!this.activeVnc || this.activeVnc.ticketId !== ticketId) {
+      await this.issueVncTicket("bot-atlas");
+    }
+    if (this.activeVnc) {
+      this.activeVnc.state = mode === "take_over" ? "controlling" : "observing";
+      this.activeVnc.currentStepLabel =
+        mode === "take_over"
+          ? "人工已接管键鼠输入 · Bot 自动操作已暂停"
+          : "只读观察中 · 已释放控制权交回 Bot 继续执行";
+    }
+    return structuredClone(this.activeVnc!);
+  }
+
+  async startLiveVoice(
+    channelId: string,
+    mode: "direct" | "group",
+    mimeType: string,
+  ): Promise<LiveVoiceSession> {
+    const sessionId = `voice-${Date.now().toString(36)}`;
+    const codec = mimeType.includes("mp4") ? "aac" : "opus";
+    this.activeVoice = {
+      sessionId,
+      channelId,
+      mode,
+      state: "live",
+      codec,
+      mimeType,
+      wsUrl: `wss://voice.demo.local/ws/live/${sessionId}`,
+      cascadeScreenHudActive: false,
+      activeSpeaker: mode === "group" ? "项目管家 Atlas" : "项目管家 Atlas",
+      transcripts: [
+        {
+          id: "tr-1",
+          speaker: "bot",
+          speakerName: "项目管家 Atlas",
+          text:
+            mode === "group"
+              ? "群聊实时语音已连通，Atlas、Ledger、Lex 已进入接力语音通道。"
+              : "实时 Opus 语音已连通，你可以随时开口或点击「打断 Bot」。",
+          timestamp: "15:08:02",
+        },
+      ],
+    };
+    return structuredClone(this.activeVoice);
+  }
+
+  async interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession> {
+    if (!this.activeVoice || this.activeVoice.sessionId !== sessionId) {
+      throw new Error("VOICE_SESSION_NOT_FOUND");
+    }
+    this.activeVoice.state = "interrupted";
+    this.activeVoice.transcripts.push({
+      id: `tr-${Date.now()}`,
+      speaker: "user",
+      speakerName: this.spaceKind === "enterprise" ? "周明远" : "Jackson",
+      text: "（已发起语音打断，Bot 播报已停止，正在倾听你的新指令）",
+      timestamp: "15:08:15",
+      interrupted: true,
+    });
+    return structuredClone(this.activeVoice);
+  }
+
+  async toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession> {
+    if (!this.activeVoice || this.activeVoice.sessionId !== sessionId) {
+      throw new Error("VOICE_SESSION_NOT_FOUND");
+    }
+    this.activeVoice.cascadeScreenHudActive = active;
+    return structuredClone(this.activeVoice);
+  }
+
+  async stopLiveVoice(sessionId: string): Promise<void> {
+    if (this.activeVoice?.sessionId === sessionId) {
+      this.activeVoice = null;
+    }
   }
 }

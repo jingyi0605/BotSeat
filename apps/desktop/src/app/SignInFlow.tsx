@@ -51,6 +51,7 @@ export function SignInFlow({
     errorMessage,
     busy,
     isHostedWeb,
+    demoModeAvailable,
     probeServer,
     signIn,
     enterDemoMode,
@@ -130,12 +131,12 @@ export function SignInFlow({
             ]}
           />
           <SegmentedControl<Locale>
-            ariaLabel="Language"
+            ariaLabel={t("languageLabel")}
             size="xs"
             value={locale}
             onChange={onChangeLocale}
             options={[
-              { value: "zh-CN", label: "中文" },
+              { value: "zh-CN", label: "ZH" },
               { value: "en-US", label: "EN" },
             ]}
           />
@@ -294,8 +295,8 @@ export function SignInFlow({
                 </form>
               </Card>
 
-              {/* Entry 2 & 3: Local Deploy (Phase 5 placeholder) + Isolated Demo Preview */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Entry 2 & opt-in Entry 3: Local Deploy (Phase 5 placeholder) + Explicit Demo Preview */}
+              <div className={`grid grid-cols-1 ${demoModeAvailable ? "sm:grid-cols-2" : ""} gap-3`}>
                 <Card className="p-4 flex flex-col justify-between gap-3">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
@@ -318,42 +319,44 @@ export function SignInFlow({
                   </Button>
                 </Card>
 
-                <Card className="p-4 flex flex-col justify-between gap-3">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="bs-card-icon" data-tone="info">
-                        <Sparkles strokeWidth={1.75} />
-                      </span>
-                      <Badge tone="info" size="sm">
-                        {t("demoBadge")}
-                      </Badge>
+                {demoModeAvailable && (
+                  <Card className="p-4 flex flex-col justify-between gap-3">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="bs-card-icon" data-tone="info">
+                          <Sparkles strokeWidth={1.75} />
+                        </span>
+                        <Badge tone="info" size="sm">
+                          {t("demoBadge")}
+                        </Badge>
+                      </div>
+                      <div className="text-h3 text-[var(--text-primary)] pt-1">
+                        {t("entryDemoMode")}
+                      </div>
+                      <p className="text-caption text-[var(--text-secondary)]">
+                        {t("entryDemoModeDesc")}
+                      </p>
                     </div>
-                    <div className="text-h3 text-[var(--text-primary)] pt-1">
-                      {t("entryDemoMode")}
+                    <div className="flex flex-col gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={busy}
+                        onClick={() => void enterDemoMode("enterprise")}
+                      >
+                        {t("demoEnterpriseBtn")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={busy}
+                        onClick={() => void enterDemoMode("personal")}
+                      >
+                        {t("demoPersonalBtn")}
+                      </Button>
                     </div>
-                    <p className="text-caption text-[var(--text-secondary)]">
-                      {t("entryDemoModeDesc")}
-                    </p>
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      loading={busy}
-                      onClick={() => void enterDemoMode("enterprise")}
-                    >
-                      {t("demoEnterpriseBtn")}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      disabled={busy}
-                      onClick={() => void enterDemoMode("personal")}
-                    >
-                      {t("demoPersonalBtn")}
-                    </Button>
-                  </div>
-                </Card>
+                  </Card>
+                )}
               </div>
             </div>
           )}

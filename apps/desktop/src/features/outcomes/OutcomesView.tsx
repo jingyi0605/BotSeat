@@ -12,24 +12,31 @@ import {
   UserCheck,
 } from "lucide-react";
 import { Badge, Button, Card, Input, Spinner, Switch } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
 import type { OutcomeRecord } from "../../lib/types";
 
 export interface OutcomesViewProps {
   api: WorkspaceApi | null;
+  locale?: Locale;
   enterprisePaused: boolean;
 }
 
-const STATUS_LABEL: Record<OutcomeRecord["status"], { text: string; tone: "neutral" | "info" | "warning" | "success" | "danger" }> = {
-  planning: { text: "规划中", tone: "neutral" },
-  contract_review: { text: "合同待批准", tone: "warning" },
-  executing: { text: "执行中", tone: "info" },
-  pending_acceptance: { text: "待终验", tone: "warning" },
-  accepted: { text: "已验收通过", tone: "success" },
-  rework: { text: "打回返工", tone: "danger" },
+const STATUS_META: Record<
+  OutcomeRecord["status"],
+  { key: AppMessageKey; tone: "neutral" | "info" | "warning" | "success" | "danger" }
+> = {
+  planning: { key: "outcomesStatusPlanning", tone: "neutral" },
+  contract_review: { key: "outcomesStatusContractReview", tone: "warning" },
+  executing: { key: "outcomesStatusExecuting", tone: "info" },
+  pending_acceptance: { key: "outcomesStatusPendingAcceptance", tone: "warning" },
+  accepted: { key: "outcomesStatusAccepted", tone: "success" },
+  rework: { key: "outcomesStatusRework", tone: "danger" },
 };
 
-export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
+export function OutcomesView({ api, locale = "zh-CN", enterprisePaused }: OutcomesViewProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [outcomes, setOutcomes] = useState<OutcomeRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -60,13 +67,14 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
   const selected = outcomes.find((o) => o.id === selectedId) ?? outcomes[0] ?? null;
 
   const replaceOutcome = (updated: OutcomeRecord) => {
-    setOutcomes((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    setOutcomes((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
   };
 
   const handleCreateIntake = async (e: FormEvent) => {
     e.preventDefault();
     if (!api || !newIntent.trim() || enterprisePaused) return;
-    const created = await api.createOutcomeIntake(newIntent.trim(), "项目管家 Atlas");
+    const owner = selected?.ownerBotName || "Atlas";
+    const created = await api.createOutcomeIntake(newIntent.trim(), owner);
     setOutcomes((prev) => [created, ...prev]);
     setSelectedId(created.id);
     setNewIntent("");
@@ -76,7 +84,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
         <Spinner size={16} />
-        <span>加载交付目标...</span>
+        <span>{t("outcomesLoading")}</span>
       </div>
     );
   }
@@ -91,7 +99,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
               value={newIntent}
               onChange={(e) => setNewIntent(e.target.value)}
               disabled={enterprisePaused}
-              placeholder="输入新交付目标意图（例如：下周五前输出 Q1 竞品定价与毛利对标报告）..."
+              placeholder={t("outcomesIntakePlaceholder")}
             />
             <Button
               type="submit"
@@ -100,7 +108,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
               disabled={enterprisePaused || !newIntent.trim()}
               leftIcon={<Plus strokeWidth={1.75} />}
             >
-              意图接单
+              {t("outcomesIntakeBtn")}
             </Button>
           </form>
         </Card>
@@ -109,7 +117,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
           {/* Left Outcome List */}
           <div className="space-y-2">
             {outcomes.map((item) => {
-              const st = STATUS_LABEL[item.status];
+              const st = STATUS_META[item.status];
               const isSelected = selected?.id === item.id;
               return (
                 <Card
@@ -124,12 +132,14 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                       {item.title}
                     </span>
                     <Badge tone={st.tone} size="sm" dot>
-                      {st.text}
+                      {t(st.key)}
                     </Badge>
                   </div>
                   <div className="flex items-center justify-between text-micro text-[var(--text-tertiary)] tabular-nums">
                     <span>{item.ownerBotName}</span>
-                    <span>截止 {item.dueDate}</span>
+                    <span>
+                      {t("outcomesDuePrefix")} {item.dueDate}
+                    </span>
                   </div>
                 </Card>
               );
@@ -151,15 +161,16 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                       {selected.contractSummary}
                     </p>
                   </div>
-                  <Badge tone={STATUS_LABEL[selected.status].tone} dot>
-                    {STATUS_LABEL[selected.status].text} · 合同 v{selected.contractVersion}
+                  <Badge tone={STATUS_META[selected.status].tone} dot>
+                    {t(STATUS_META[selected.status].key)} · {t("outcomesContractVersionPrefix")}
+                    {selected.contractVersion}
                   </Badge>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
                   <div className="flex items-center gap-2 text-body-sm">
                     <Calendar className="w-4 h-4 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-                    <span className="text-[var(--text-secondary)]">独立排期截止日：</span>
+                    <span className="text-[var(--text-secondary)]">{t("outcomesScheduleLabel")}</span>
                     <input
                       type="date"
                       value={selected.dueDate}
@@ -173,11 +184,13 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <span className="text-body-sm text-[var(--text-secondary)]">自动验收规则</span>
+                    <span className="text-body-sm text-[var(--text-secondary)]">
+                      {t("outcomesAutoAcceptLabel")}
+                    </span>
                     <Switch
                       checked={selected.autoAcceptEnabled}
                       disabled={enterprisePaused}
-                      ariaLabel="自动验收规则"
+                      ariaLabel={t("outcomesAutoAcceptLabel")}
                       onCheckedChange={(checked) => {
                         if (!api) return;
                         void api.toggleOutcomeAutoAccept(selected.id, checked).then(replaceOutcome);
@@ -191,7 +204,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
               <Card className="p-4 space-y-3" data-testid="outcome-contract-diff">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-h3 text-[var(--text-primary)]">
-                    合同修订对比（v{selected.contractVersion}）与规划线程
+                    {t("outcomesContractDiffTitle")} (v{selected.contractVersion})
                   </h3>
                   {selected.status === "contract_review" && (
                     <Button
@@ -204,7 +217,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                         void api.approveOutcomeContract(selected.id).then(replaceOutcome);
                       }}
                     >
-                      批准合同并启动执行
+                      {t("outcomesApproveContractBtn")}
                     </Button>
                   )}
                 </div>
@@ -233,7 +246,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
 
               {/* Work Items & Reality Human Action Cards */}
               <Card className="p-4 space-y-3">
-                <h3 className="text-h3 text-[var(--text-primary)]">工作项看板与现实人工动作卡</h3>
+                <h3 className="text-h3 text-[var(--text-primary)]">{t("outcomesWorkItemsTitle")}</h3>
                 <div className="space-y-2.5">
                   {selected.workItems.map((wi) => (
                     <div
@@ -273,7 +286,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                       {wi.kind === "human_action" && wi.status !== "done" && (
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                           <Input
-                            placeholder="填写现实动作回执（如：已签字归档编号 #2026-88）"
+                            placeholder={t("outcomesReceiptPlaceholder")}
                             value={receiptDraft}
                             onChange={(e) => setReceiptDraft(e.target.value)}
                             className="flex-1 min-w-[200px]"
@@ -294,7 +307,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                                 .then(replaceOutcome);
                             }}
                           >
-                            {wi.status === "paused" ? "恢复" : "暂停"}
+                            {wi.status === "paused" ? t("outcomesResumeBtn") : t("outcomesPauseBtn")}
                           </Button>
                           <Button
                             variant="primary"
@@ -307,19 +320,20 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                                   selected.id,
                                   wi.id,
                                   "complete",
-                                  receiptDraft.trim() || "人工已完成并回执",
+                                  receiptDraft.trim() || t("outcomesDefaultReceipt"),
                                 )
                                 .then(replaceOutcome);
                               setReceiptDraft("");
                             }}
                           >
-                            提交回执
+                            {t("outcomesSubmitReceiptBtn")}
                           </Button>
                         </div>
                       )}
                       {wi.receipt && (
                         <div className="text-caption text-[var(--status-success-fg)]">
-                          回执记录：{wi.receipt}
+                          {t("outcomesReceiptRecordPrefix")}
+                          {wi.receipt}
                         </div>
                       )}
                     </div>
@@ -330,9 +344,9 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
               {/* 5-Level Delivery Evidences & Final Acceptance / Rework */}
               <Card className="p-4 space-y-3" data-testid="outcome-evidences">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-h3 text-[var(--text-primary)]">5 级交付依据（L1–L5）与最终验收</h3>
+                  <h3 className="text-h3 text-[var(--text-primary)]">{t("outcomesEvidencesTitle")}</h3>
                   <Badge tone="info" size="sm">
-                    {selected.evidences.length} 项依据
+                    {selected.evidences.length} {t("outcomesEvidenceCountSuffix")}
                   </Badge>
                 </div>
 
@@ -353,7 +367,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                                 {ev.title}
                               </span>
                               <Badge tone="info" size="sm">
-                                L{ev.level} 依据
+                                L{ev.level} {t("outcomesEvidenceLevelSuffix")}
                               </Badge>
                               <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
                                 {ev.fileSize}
@@ -374,21 +388,21 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                             void api.preApproveEvidence(selected.id, ev.id).then(replaceOutcome);
                           }}
                         >
-                          {ev.preApproved ? "已预审采纳" : "预审采纳"}
+                          {ev.preApproved ? t("outcomesPreApprovedBtn") : t("outcomesPreApproveBtn")}
                         </Button>
                       </div>
                     ))}
                   </div>
                 ) : (
                   <p className="text-caption text-[var(--text-tertiary)]">
-                    执行完成后 Bot 将自动上传带 L1–L5 级别标注的交付依据。
+                    {t("outcomesEvidenceEmpty")}
                   </p>
                 )}
 
                 {selected.status !== "accepted" && (
                   <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
                     <Input
-                      placeholder="若需打回返工，请填写整改意见..."
+                      placeholder={t("outcomesReworkPlaceholder")}
                       value={reworkReason}
                       onChange={(e) => setReworkReason(e.target.value)}
                       className="flex-1 min-w-[200px]"
@@ -405,13 +419,13 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                             .decideOutcomeAcceptance(
                               selected.id,
                               "rework",
-                              reworkReason.trim() || "请补充交付依据后重新提交",
+                              reworkReason.trim() || t("outcomesDefaultReworkReason"),
                             )
                             .then(replaceOutcome);
                           setReworkReason("");
                         }}
                       >
-                        打回返工
+                        {t("outcomesReworkBtn")}
                       </Button>
                       <Button
                         variant="primary"
@@ -423,7 +437,7 @@ export function OutcomesView({ api, enterprisePaused }: OutcomesViewProps) {
                           void api.decideOutcomeAcceptance(selected.id, "accept").then(replaceOutcome);
                         }}
                       >
-                        通过最终验收
+                        {t("outcomesAcceptBtn")}
                       </Button>
                     </div>
                   </div>

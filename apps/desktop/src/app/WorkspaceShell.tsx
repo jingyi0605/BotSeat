@@ -2,14 +2,14 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   Activity,
   AlertTriangle,
+  AudioLines,
   Blocks,
   CalendarClock,
-  Droplets,
   FolderOpen,
   Inbox,
   LogOut,
   MessageSquare,
-  Moon,
+  Monitor,
   Palette,
   PanelLeft,
   PanelRight,
@@ -17,17 +17,15 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
-  Square,
-  Sun,
   Target,
   Wifi,
   WifiOff,
+  X,
 } from "lucide-react";
 import {
   Badge,
   Banner,
   Button,
-  Card,
   CountBadge,
   DropdownMenu,
   DropdownMenuContent,
@@ -46,9 +44,18 @@ import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
 import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
+import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
+import { SettingsView } from "../features/settings/SettingsView";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginsView } from "../features/workspace/PluginsView";
 import { RoutinesView } from "../features/workspace/RoutinesView";
+import {
+  DEFAULT_IN_APP_SHORTCUTS,
+  formatBindingForDisplay,
+  matchesShortcutBinding,
+  type KeyboardShortcutsView,
+} from "../lib/shortcuts";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
 import { useWorkspace, type WorkspaceNavSection } from "../stores/workspace";
@@ -88,7 +95,8 @@ export function WorkspaceShell({
   onToggleGlassDisabled,
   onOpenShowcase,
 }: WorkspaceShellProps) {
-  const { api, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb } = useAuth();
+  const { api, bridge, session, enterprisePaused, setEnterprisePaused, signOut, isHostedWeb } =
+    useAuth();
   const {
     snapshot,
     activity,
@@ -103,6 +111,8 @@ export function WorkspaceShell({
     searchOpen,
     searchHits,
     searching,
+    unreadByChannel,
+    channelEventSeq,
     setActiveSection,
     selectBot,
     selectChannel,
@@ -114,6 +124,14 @@ export function WorkspaceShell({
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [inspectorTab, setInspectorTab] = useState<"activity" | "vnc" | "voice">("activity");
+  const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView>({
+    bindings: { ...DEFAULT_IN_APP_SHORTCUTS },
+    screenbotShortcut: "DoubleCommand",
+    recording: false,
+  });
+  const [shortcutRecording, setShortcutRecording] = useState(false);
+  const [stopBranchSignal, setStopBranchSignal] = useState(0);
 
   const t = (key: AppMessageKey) => translate(locale, key);
 
@@ -127,17 +145,87 @@ export function WorkspaceShell({
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
 
-  // Global Cmd/Ctrl+K search shortcut
+  const totalUnreadChat = Object.values(unreadByChannel).reduce((sum, n) => sum + n, 0);
+
+  // Load persisted shortcuts from HostBridge on mount
+  useEffect(() => {
+    if (isHostedWeb) return;
+    let cancelled = false;
+    void bridge
+      .getShortcuts()
+      .then((loaded) => {
+        if (!cancelled) setShortcuts(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, isHostedWeb]);
+
+  // Dynamic in-app shortcuts bound to persisted `shortcuts.bindings`; suspended while recording
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      if (shortcutRecording || shortcuts.recording) return;
+
+      const b = shortcuts.bindings;
+      if (matchesShortcutBinding(event, b.globalSearch)) {
         event.preventDefault();
         setSearchOpen(true);
+      } else if (matchesShortcutBinding(event, b.toggleSidebar)) {
+        event.preventDefault();
+        setSidebarCollapsed((prev) => !prev);
+      } else if (matchesShortcutBinding(event, b.openSettings)) {
+        event.preventDefault();
+        setActiveSection("settings");
+      } else if (matchesShortcutBinding(event, b.toggleInspector)) {
+        event.preventDefault();
+        setInspectorOpen(!inspectorOpen);
+      } else if (matchesShortcutBinding(event, b.newChat)) {
+        event.preventDefault();
+        setActiveSection("chat");
+      } else if (matchesShortcutBinding(event, b.stopActiveBranch)) {
+        event.preventDefault();
+        setStopBranchSignal((n) => n + 1);
+      } else if (matchesShortcutBinding(event, b.dictation)) {
+        event.preventDefault();
+        setInspectorTab("voice");
+        setInspectorOpen(true);
+      } else if (
+        matchesShortcutBinding(event, b.prevBot) ||
+        matchesShortcutBinding(event, b.nextBot)
+      ) {
+        const botsList = snapshot?.bots ?? [];
+        if (botsList.length === 0) return;
+        event.preventDefault();
+        const curIdx = botsList.findIndex((item) => item.id === selectedBot?.id);
+        const delta = matchesShortcutBinding(event, b.prevBot) ? -1 : 1;
+        const nextIdx = (curIdx < 0 ? 0 : curIdx + delta + botsList.length) % botsList.length;
+        selectBot(botsList[nextIdx].id);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setSearchOpen]);
+  }, [
+    shortcuts,
+    shortcutRecording,
+    inspectorOpen,
+    snapshot?.bots,
+    selectedBot?.id,
+    selectBot,
+    setActiveSection,
+    setInspectorOpen,
+    setSearchOpen,
+  ]);
+
+  // Native desktop / Web notification click -> jump directly to target channel
+  useEffect(() => {
+    return bridge.subscribeNotificationClick((payload) => {
+      if (payload.channelId) {
+        selectChannel(payload.channelId);
+        setActiveSection("chat");
+      }
+    });
+  }, [bridge, selectChannel, setActiveSection]);
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -149,14 +237,22 @@ export function WorkspaceShell({
     label: string;
     icon: typeof MessageSquare;
     badgeCount?: number;
+    badgeTone?: "danger" | "warning";
   }> = [
-    { id: "chat", label: t("navChat"), icon: MessageSquare },
+    {
+      id: "chat",
+      label: t("navChat"),
+      icon: MessageSquare,
+      badgeCount: totalUnreadChat || undefined,
+      badgeTone: "danger",
+    },
     { id: "outcomes", label: t("navOutcomes"), icon: Target },
     {
       id: "inbox",
       label: t("navInbox"),
       icon: Inbox,
       badgeCount: activity?.needsMeCount || undefined,
+      badgeTone: "warning",
     },
     { id: "routines", label: t("navRoutines"), icon: CalendarClock },
     { id: "library", label: t("navLibrary"), icon: FolderOpen },
@@ -170,9 +266,130 @@ export function WorkspaceShell({
         ? "warning"
         : "success";
 
+  const searchShortcutHint = formatBindingForDisplay(shortcuts.bindings.globalSearch);
+
+  const inspectorBody = (
+    <>
+      <div className="h-12 px-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
+        <SegmentedControl<"activity" | "vnc" | "voice">
+          ariaLabel={t("activityPanelTitle")}
+          size="xs"
+          value={inspectorTab}
+          onChange={setInspectorTab}
+          options={[
+            {
+              value: "activity",
+              label: t("activityPanelTitle"),
+              icon: <Activity strokeWidth={1.75} />,
+            },
+            { value: "vnc", label: t("navVnc"), icon: <Monitor strokeWidth={1.75} /> },
+            { value: "voice", label: t("navLiveVoice"), icon: <AudioLines strokeWidth={1.75} /> },
+          ]}
+        />
+        <IconButton
+          label={t("close")}
+          size="sm"
+          className="lg:hidden"
+          onClick={() => setInspectorOpen(false)}
+        >
+          <X strokeWidth={1.75} />
+        </IconButton>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+        {inspectorTab === "vnc" ? (
+          selectedBot ? (
+            <VncTakeoverView
+              api={api}
+              botId={selectedBot.id}
+              botName={selectedBot.name}
+              locale={locale}
+              enterprisePaused={enterprisePaused}
+              compact
+            />
+          ) : (
+            <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
+              {t("emptyBots")}
+            </div>
+          )
+        ) : inspectorTab === "voice" ? (
+          selectedChannel ? (
+            <LiveVoicePanel
+              api={api}
+              channelId={selectedChannel.id}
+              locale={locale}
+              enterprisePaused={enterprisePaused}
+              compact
+            />
+          ) : (
+            <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
+              {t("emptyBots")}
+            </div>
+          )
+        ) : (
+          <>
+            <div className="flex items-center gap-1.5">
+              <Badge tone="success" size="sm">
+                {t("runningTasksLabel")} {activity?.runningCount ?? snapshot?.activeRuns.length ?? 0}
+              </Badge>
+              <Badge tone="warning" size="sm">
+                {t("needsMeLabel")} {activity?.needsMeCount ?? 0}
+              </Badge>
+            </div>
+
+            {activity && activity.items.length > 0 ? (
+              <div className="space-y-2">
+                {activity.items.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-caption font-medium text-[var(--text-primary)] truncate">
+                        {item.botName || t("appName")}
+                      </span>
+                      <Badge
+                        tone={item.status === "needs_approval" ? "warning" : "info"}
+                        size="sm"
+                        dot
+                      >
+                        {item.status}
+                      </Badge>
+                    </div>
+                    <p className="text-body-sm text-[var(--text-secondary)]">{item.title}</p>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
+                {t("noActiveTasks")}
+              </div>
+            )}
+
+            {recentEvents.length > 0 && (
+              <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
+                <div className="text-micro text-[var(--text-tertiary)] uppercase">
+                  {t("syncStreamLabel")}
+                </div>
+                {recentEvents.slice(0, 6).map((ev) => (
+                  <div
+                    key={`${ev.sequence}-${ev.topic}`}
+                    className="text-caption font-mono text-[var(--text-secondary)] truncate tabular-nums"
+                  >
+                    #{ev.sequence} {ev.topic}
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+
   return (
     <div
-      className="h-screen w-screen flex overflow-hidden"
+      className="h-screen w-screen flex overflow-hidden relative"
       style={{
         padding: "var(--frame-gap)",
         gap: "var(--frame-gap)",
@@ -200,9 +417,9 @@ export function WorkspaceShell({
                   </Badge>
                 )}
               </div>
-              <Tooltip content="Collapse sidebar">
+              <Tooltip content={t("collapseSidebar")}>
                 <IconButton
-                  label="Collapse sidebar"
+                  label={t("collapseSidebar")}
                   size="sm"
                   onClick={() => setSidebarCollapsed(true)}
                 >
@@ -211,7 +428,7 @@ export function WorkspaceShell({
               </Tooltip>
             </div>
 
-            {/* Search button triggering Cmd+K modal */}
+            {/* Search button triggering global search modal */}
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
@@ -220,13 +437,13 @@ export function WorkspaceShell({
               <SearchInput
                 readOnly
                 placeholder={t("searchPlaceholder")}
-                shortcutHint="⌘K"
+                shortcutHint={searchShortcutHint}
                 className="pointer-events-none"
               />
             </button>
 
             {/* Primary workspace nav */}
-            <nav className="mt-3 space-y-0.5 text-body-sm" aria-label="Primary navigation">
+            <nav className="mt-3 space-y-0.5 text-body-sm" aria-label={t("appName")}>
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeSection === item.id;
@@ -245,7 +462,9 @@ export function WorkspaceShell({
                       <Icon className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                       <span className="truncate">{item.label}</span>
                     </span>
-                    {item.badgeCount ? <CountBadge count={item.badgeCount} tone="warning" size="sm" /> : null}
+                    {item.badgeCount ? (
+                      <CountBadge count={item.badgeCount} tone={item.badgeTone ?? "warning"} size="sm" />
+                    ) : null}
                   </button>
                 );
               })}
@@ -314,6 +533,7 @@ export function WorkspaceShell({
                       .filter((c) => !c.hiddenFromSidebar)
                       .map((chan) => {
                         const active = activeSection === "chat" && selectedChannel?.id === chan.id;
+                        const unread = unreadByChannel[chan.id] ?? 0;
                         return (
                           <button
                             key={chan.id}
@@ -326,11 +546,14 @@ export function WorkspaceShell({
                             }`}
                           >
                             <span className="truncate">{chan.name || chan.id}</span>
-                            {chan.kind === "group" && (
-                              <Badge tone="neutral" size="sm">
-                                Group
-                              </Badge>
-                            )}
+                            <span className="flex items-center gap-1 shrink-0">
+                              {unread > 0 && <CountBadge count={unread} tone="danger" size="sm" />}
+                              {chan.kind === "group" && (
+                                <Badge tone="neutral" size="sm">
+                                  {t("groupTag")}
+                                </Badge>
+                              )}
+                            </span>
                           </button>
                         );
                       })}
@@ -432,7 +655,11 @@ export function WorkspaceShell({
         >
           <div className="flex items-center gap-2.5 min-w-0">
             {sidebarCollapsed && (
-              <IconButton label="Expand sidebar" size="sm" onClick={() => setSidebarCollapsed(false)}>
+              <IconButton
+                label={t("expandSidebar")}
+                size="sm"
+                onClick={() => setSidebarCollapsed(false)}
+              >
                 <PanelLeft strokeWidth={1.75} />
               </IconButton>
             )}
@@ -454,6 +681,28 @@ export function WorkspaceShell({
             <Badge tone={streamTone} dot pulse={transport === "sse" && !enterprisePaused}>
               {t("syncStreamLabel")}: {enterprisePaused ? t("disconnected") : transport.toUpperCase()} · #{cursor}
             </Badge>
+            <Button
+              variant="secondary"
+              size="xs"
+              leftIcon={<Monitor strokeWidth={1.75} />}
+              onClick={() => {
+                setInspectorTab("vnc");
+                setInspectorOpen(true);
+              }}
+            >
+              {t("navVnc")}
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              leftIcon={<AudioLines strokeWidth={1.75} />}
+              onClick={() => {
+                setInspectorTab("voice");
+                setInspectorOpen(true);
+              }}
+            >
+              {t("navLiveVoice")}
+            </Button>
             <IconButton label={t("searchPlaceholder")} size="sm" onClick={() => setSearchOpen(true)}>
               <Search strokeWidth={1.75} />
             </IconButton>
@@ -497,202 +746,73 @@ export function WorkspaceShell({
 
         {/* Section Body */}
         {activeSection === "settings" ? (
-          <div className="flex-1 overflow-y-auto p-6">
-            <div className="max-w-[680px] mx-auto space-y-5">
-              <Card className="p-5 space-y-4">
-                <h2 className="text-h2 text-[var(--text-primary)]">{t("settingsGeneralTitle")}</h2>
-                <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-                  <span className="text-body-sm text-[var(--text-secondary)]">Appearance</span>
-                  <SegmentedControl<"light" | "dark">
-                    ariaLabel="Appearance"
-                    size="xs"
-                    value={appearance === "dark" ? "dark" : "light"}
-                    onChange={(val) => onChangeAppearance(val)}
-                    options={[
-                      { value: "light", label: t("appearanceLight"), icon: <Sun strokeWidth={1.75} /> },
-                      { value: "dark", label: t("appearanceDark"), icon: <Moon strokeWidth={1.75} /> },
-                    ]}
-                  />
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-                  <span className="text-body-sm text-[var(--text-secondary)]">Accent</span>
-                  <SegmentedControl<AccentColor>
-                    ariaLabel="Accent"
-                    size="xs"
-                    value={accent}
-                    onChange={onChangeAccent}
-                    options={[
-                      { value: "black", label: "Black" },
-                      { value: "blue", label: "Blue" },
-                      { value: "purple", label: "Purple" },
-                      { value: "green", label: "Green" },
-                    ]}
-                  />
-                </div>
-                {!isHostedWeb && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-                    <span className="text-body-sm text-[var(--text-secondary)]">
-                      {t("glassLiquid")} ({glassBackend})
-                    </span>
-                    <SegmentedControl<"liquid" | "solid">
-                      ariaLabel="Glass mode"
-                      size="xs"
-                      value={glassDisabled ? "solid" : "liquid"}
-                      onChange={(m) => onToggleGlassDisabled(m === "solid")}
-                      options={[
-                        { value: "liquid", label: t("glassLiquid"), icon: <Droplets strokeWidth={1.75} /> },
-                        { value: "solid", label: t("glassSolid"), icon: <Square strokeWidth={1.75} /> },
-                      ]}
-                    />
-                  </div>
-                )}
-                <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-                  <span className="text-body-sm text-[var(--text-secondary)]">Language</span>
-                  <SegmentedControl<Locale>
-                    ariaLabel="Language"
-                    size="xs"
-                    value={locale}
-                    onChange={onChangeLocale}
-                    options={[
-                      { value: "zh-CN", label: "中文" },
-                      { value: "en-US", label: "EN" },
-                    ]}
-                  />
-                </div>
-              </Card>
-
-              {/* Enterprise Space Model Isolation Guard:
-                  ZERO model provider configuration UI rendered in enterprise mode! */}
-              {isEnterprise ? (
-                <Card accentStripe="enterprise" className="p-5 space-y-3" data-testid="enterprise-readonly-usage">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-h2 text-[var(--text-primary)]">
-                      {t("settingsEnterpriseUsageTitle")}
-                    </h2>
-                    <Badge tone="enterprise">Read-Only</Badge>
-                  </div>
-                  <p className="text-caption text-[var(--text-secondary)]">
-                    {t("settingsEnterpriseUsageDesc")}
-                  </p>
-                  <div className="grid grid-cols-2 gap-3 pt-1">
-                    <div className="p-3 rounded-[var(--radius-md)] bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
-                      <div className="text-caption text-[var(--text-secondary)]">
-                        Token Usage ({t("usageStatusSyncing")})
-                      </div>
-                      <div className="mt-1 text-display text-[var(--text-tertiary)]">
-                        {t("usageUnknown")}
-                      </div>
-                    </div>
-                    <div className="p-3 rounded-[var(--radius-md)] bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)]">
-                      <div className="text-caption text-[var(--text-secondary)]">Policy State</div>
-                      <div className="mt-1 text-h2 text-[var(--text-primary)]">
-                        {snapshot?.spaceContext.policyState || "active"}
-                      </div>
-                    </div>
-                  </div>
-                </Card>
-              ) : (
-                <Card className="p-5 space-y-2" data-testid="personal-model-settings">
-                  <h2 className="text-h2 text-[var(--text-primary)]">
-                    {t("settingsModelPersonalTitle")}
-                  </h2>
-                  <p className="text-caption text-[var(--text-secondary)]">
-                    {t("settingsModelPersonalDesc")}
-                  </p>
-                </Card>
-              )}
-            </div>
-          </div>
+          <SettingsView
+            api={api}
+            bridge={bridge}
+            locale={locale}
+            appearance={appearance}
+            accent={accent}
+            glassDisabled={glassDisabled}
+            glassBackend={glassBackend}
+            isEnterprise={isEnterprise}
+            isHostedWeb={isHostedWeb}
+            enterprisePaused={enterprisePaused}
+            serverUrl={session?.serverUrl ?? ""}
+            enterpriseName={snapshot?.spaceContext.enterpriseName || session?.enterpriseName}
+            policyState={snapshot?.spaceContext.policyState}
+            onChangeLocale={onChangeLocale}
+            onChangeAppearance={onChangeAppearance}
+            onChangeAccent={onChangeAccent}
+            onToggleGlassDisabled={onToggleGlassDisabled}
+            onShortcutsChanged={setShortcuts}
+            onRecordingChange={setShortcutRecording}
+          />
         ) : activeSection === "chat" ? (
           <ChatView
             api={api}
             channelId={selectedChannel?.id ?? null}
             channelTitle={selectedChannel?.name || selectedBot?.name || t("navChat")}
             bots={snapshot?.bots ?? []}
+            locale={locale}
             enterprisePaused={enterprisePaused}
             isEnterprise={isEnterprise}
+            refreshSeq={selectedChannel ? (channelEventSeq[selectedChannel.id] ?? 0) : 0}
+            stopBranchSignal={stopBranchSignal}
           />
         ) : activeSection === "outcomes" ? (
-          <OutcomesView api={api} enterprisePaused={enterprisePaused} />
+          <OutcomesView api={api} locale={locale} enterprisePaused={enterprisePaused} />
         ) : activeSection === "inbox" ? (
-          <DecisionInboxView api={api} enterprisePaused={enterprisePaused} />
+          <DecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused} />
         ) : activeSection === "routines" ? (
-          <RoutinesView api={api} enterprisePaused={enterprisePaused} />
+          <RoutinesView api={api} locale={locale} enterprisePaused={enterprisePaused} />
         ) : activeSection === "library" ? (
-          <LibraryView api={api} enterprisePaused={enterprisePaused} />
+          <LibraryView api={api} locale={locale} enterprisePaused={enterprisePaused} />
         ) : (
-          <PluginsView api={api} isEnterprise={isEnterprise} enterprisePaused={enterprisePaused} />
+          <PluginsView
+            api={api}
+            locale={locale}
+            isEnterprise={isEnterprise}
+            enterprisePaused={enterprisePaused}
+          />
         )}
       </section>
 
-      {/* Right-side Live Activity & Event Stream Inspector */}
+      {/* Right-side Inspector: docked on >=1024px, floating overlay drawer on narrow/mobile viewports */}
       {inspectorOpen && (
-        <aside className="hidden xl:flex w-[320px] shrink-0 bs-canvas-card flex-col">
-          <div className="h-12 px-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-h3 text-[var(--text-primary)]">
-              <Activity className="w-4 h-4 text-[var(--text-secondary)]" strokeWidth={1.75} />
-              {t("activityPanelTitle")}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Badge tone="success" size="sm">
-                {t("runningTasksLabel")} {activity?.runningCount ?? snapshot?.activeRuns.length ?? 0}
-              </Badge>
-              <Badge tone="warning" size="sm">
-                {t("needsMeLabel")} {activity?.needsMeCount ?? 0}
-              </Badge>
-            </div>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
-            {activity && activity.items.length > 0 ? (
-              <div className="space-y-2">
-                {activity.items.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-caption font-medium text-[var(--text-primary)] truncate">
-                        {item.botName || t("appName")}
-                      </span>
-                      <Badge
-                        tone={item.status === "needs_approval" ? "warning" : "info"}
-                        size="sm"
-                        dot
-                      >
-                        {item.status}
-                      </Badge>
-                    </div>
-                    <p className="text-body-sm text-[var(--text-secondary)]">{item.title}</p>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
-                {t("noActiveTasks")}
-              </div>
-            )}
-
-            {recentEvents.length > 0 && (
-              <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
-                <div className="text-micro text-[var(--text-tertiary)] uppercase">
-                  {t("syncStreamLabel")}
-                </div>
-                {recentEvents.slice(0, 6).map((ev) => (
-                  <div
-                    key={`${ev.sequence}-${ev.topic}`}
-                    className="text-caption font-mono text-[var(--text-secondary)] truncate tabular-nums"
-                  >
-                    #{ev.sequence} {ev.topic}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </aside>
+        <>
+          <aside className="hidden lg:flex w-[360px] shrink-0 bs-canvas-card flex-col">
+            {inspectorBody}
+          </aside>
+          <aside
+            data-testid="inspector-mobile-drawer"
+            className="lg:hidden fixed inset-y-2 right-2 z-[var(--z-drawer)] w-[min(360px,calc(100vw-16px))] bs-canvas-card flex flex-col shadow-xl"
+          >
+            {inspectorBody}
+          </aside>
+        </>
       )}
 
-      {/* Global Cmd+K Search Modal */}
+      {/* Global Search Modal */}
       <Modal
         open={searchOpen}
         onOpenChange={setSearchOpen}

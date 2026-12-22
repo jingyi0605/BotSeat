@@ -7,23 +7,43 @@ import {
   KeyRound,
   MapPin,
   Monitor,
+  Pencil,
   ShieldAlert,
 } from "lucide-react";
-import { Badge, Button, Card, Input, PasswordInput } from "../../components/ui";
+import { Badge, Button, Card, Input, PasswordInput, Textarea } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
+import type { Locale } from "../../lib/theme";
 import type { ChatInteractiveCard } from "../../lib/types";
+
+export interface SecretSubmissionPayload {
+  name: string;
+  value: string;
+  botId?: string | null;
+  protected?: boolean;
+}
 
 export interface ChatCardRendererProps {
   card: ChatInteractiveCard;
+  locale?: Locale;
   disabled?: boolean;
   onAction: (action: Record<string, unknown>) => Promise<void>;
+  onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
 }
 
 /**
  * Renders all 6 BotSeat conversational interactive card types:
- * question, user_form, secret_input (plaintext never kept in history),
- * location_card, computer_handoff, and external_draft (risk-based approval).
+ * question, user_form, secret_input (transmits value over dedicated `/secret` endpoint,
+ * wipes plaintext immediately), location_card, computer_handoff, and external_draft
+ * (risk-based approval with inline draft editing).
  */
-export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardRendererProps) {
+export function ChatCardRenderer({
+  card,
+  locale = "zh-CN",
+  disabled = false,
+  onAction,
+  onSubmitSecret,
+}: ChatCardRendererProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [busy, setBusy] = useState(false);
   const [selectedOption, setSelectedOption] = useState<string>(
     card.kind === "question" ? card.options[0] ?? "" : "",
@@ -34,20 +54,50 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
       : {},
   );
   const [secretValue, setSecretValue] = useState("");
+  const [editingDraft, setEditingDraft] = useState(false);
+  const [draftPreview, setDraftPreview] = useState(
+    card.kind === "external_draft" ? card.preview : "",
+  );
 
   const runAction = async (payload: Record<string, unknown>) => {
     setBusy(true);
     try {
       await onAction(payload);
-      if (card.kind === "secret_input") {
-        setSecretValue(""); // Wipe plaintext from component state immediately
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSecretSubmit = async () => {
+    if (card.kind !== "secret_input" || !secretValue.trim()) return;
+    setBusy(true);
+    try {
+      const valueToSend = secretValue;
+      if (onSubmitSecret) {
+        await onSubmitSecret({
+          name: card.secretName,
+          value: valueToSend,
+          botId: card.botId ?? null,
+          protected: card.protected ?? true,
+        });
+      } else {
+        await onAction({
+          secretName: card.secretName,
+          secretSubmitted: true,
+        });
       }
+      // Security invariant: wipe plaintext from component state immediately after transfer
+      setSecretValue("");
     } finally {
       setBusy(false);
     }
   };
 
   if (card.kind === "external_draft") {
+    const titleText = t("cardDraftTitleSuffix")
+      ? `${t("cardDraftTitlePrefix")} ${card.channelLabel} ${t("cardDraftTitleSuffix")}`
+      : `${t("cardDraftTitlePrefix")} ${card.channelLabel}`;
+
     return (
       <Card accentStripe="warning" className="p-4 space-y-3" data-testid="card-external-draft">
         <div className="flex items-start justify-between gap-3">
@@ -56,11 +106,9 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
               <ShieldAlert strokeWidth={1.75} />
             </span>
             <div className="min-w-0">
-              <div className="text-h3 text-[var(--text-primary)]">
-                即将通过 {card.channelLabel} 发送外部消息
-              </div>
+              <div className="text-h3 text-[var(--text-primary)]">{titleText}</div>
               <div className="text-caption text-[var(--text-secondary)] font-mono">
-                {card.toolName} · 外部发送需你确认
+                {card.toolName} · {t("cardDraftSubtitle")}
               </div>
             </div>
           </div>
@@ -75,23 +123,57 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             dot
           >
             {card.status === "pending"
-              ? "待你审批"
+              ? t("cardDraftPending")
               : card.status === "approved_once"
-                ? "已本次允许"
+                ? t("cardDraftApprovedOnce")
                 : card.status === "approved_always"
-                  ? "已记住自动允许"
-                  : "已拒绝"}
+                  ? t("cardDraftApprovedAlways")
+                  : t("cardDraftRejected")}
           </Badge>
         </div>
 
         <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 text-body-sm space-y-1.5">
           <div className="flex gap-2">
-            <span className="text-[var(--text-tertiary)] shrink-0">收件对象</span>
+            <span className="text-[var(--text-tertiary)] shrink-0">{t("cardDraftRecipients")}</span>
             <span className="text-[var(--text-primary)] font-medium">{card.recipients}</span>
           </div>
           <div className="flex gap-2">
-            <span className="text-[var(--text-tertiary)] shrink-0">内容预览</span>
-            <span className="text-[var(--text-secondary)]">{card.preview}</span>
+            <span className="text-[var(--text-tertiary)] shrink-0">{t("cardDraftPreview")}</span>
+            {editingDraft ? (
+              <div className="flex-1 space-y-2">
+                <Textarea
+                  value={draftPreview}
+                  onChange={(e) => setDraftPreview(e.target.value)}
+                />
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={busy}
+                    disabled={disabled || !draftPreview.trim()}
+                    onClick={() => {
+                      void runAction({ editedPreview: draftPreview.trim() }).then(() =>
+                        setEditingDraft(false),
+                      );
+                    }}
+                  >
+                    {t("cardDraftSaveEditBtn")}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      setDraftPreview(card.preview);
+                      setEditingDraft(false);
+                    }}
+                  >
+                    {t("cancel")}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <span className="text-[var(--text-secondary)]">{card.preview}</span>
+            )}
           </div>
         </div>
 
@@ -104,29 +186,45 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
                 loading={busy}
                 disabled={disabled}
                 leftIcon={<Check strokeWidth={2} />}
-                onClick={() => void runAction({ decision: "approved_once" })}
+                onClick={() => void runAction({ decision: "approved_once", editedPreview: draftPreview })}
               >
-                仅本次允许
+                {t("cardDraftApproveOnceBtn")}
               </Button>
               <Button
                 variant="secondary"
                 size="sm"
                 disabled={busy || disabled}
-                onClick={() => void runAction({ decision: "approved_always" })}
+                onClick={() =>
+                  void runAction({ decision: "approved_always", editedPreview: draftPreview })
+                }
               >
-                以后自动允许此工具
+                {t("cardDraftApproveAlwaysBtn")}
               </Button>
+              {!editingDraft && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy || disabled}
+                  leftIcon={<Pencil strokeWidth={1.75} />}
+                  onClick={() => {
+                    setDraftPreview(card.preview);
+                    setEditingDraft(true);
+                  }}
+                >
+                  {t("cardDraftEditBtn")}
+                </Button>
+              )}
               <Button
                 variant="danger"
                 size="sm"
                 disabled={busy || disabled}
                 onClick={() => void runAction({ decision: "rejected" })}
               >
-                拒绝
+                {t("cardDraftRejectBtn")}
               </Button>
             </div>
             <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
-              已暂停 {card.pausedSteps} 个后续步骤
+              {t("cardDraftPausedPrefix")} {card.pausedSteps} {t("cardDraftPausedSuffix")}
             </span>
           </div>
         )}
@@ -145,7 +243,11 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             <div className="text-h3 text-[var(--text-primary)]">{card.prompt}</div>
           </div>
           <Badge tone={card.status === "pending" ? "info" : "success"} dot>
-            {card.status === "pending" ? "待回答" : card.status === "answered" ? "已回答" : "已忽略"}
+            {card.status === "pending"
+              ? t("cardQuestionPending")
+              : card.status === "answered"
+                ? t("cardQuestionAnswered")
+                : t("cardQuestionDismissed")}
           </Badge>
         </div>
 
@@ -175,7 +277,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
                 disabled={disabled || !selectedOption}
                 onClick={() => void runAction({ answer: selectedOption })}
               >
-                确认回答
+                {t("cardQuestionConfirmBtn")}
               </Button>
               <Button
                 variant="ghost"
@@ -183,13 +285,13 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
                 disabled={busy || disabled}
                 onClick={() => void runAction({ dismiss: true })}
               >
-                忽略
+                {t("cardQuestionDismissBtn")}
               </Button>
             </div>
           </>
         ) : (
           <div className="text-body-sm text-[var(--text-secondary)]">
-            {card.answer ? `你的选择：${card.answer}` : "已忽略该提问"}
+            {card.answer ? `${t("cardQuestionChoicePrefix")}${card.answer}` : t("cardQuestionDismissedText")}
           </div>
         )}
       </Card>
@@ -207,7 +309,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             <div className="text-h3 text-[var(--text-primary)]">{card.title}</div>
           </div>
           <Badge tone={card.status === "submitted" ? "success" : "neutral"} dot>
-            {card.status === "submitted" ? "已提交" : "待确认预填"}
+            {card.status === "submitted" ? t("cardFormSubmitted") : t("cardFormPending")}
           </Badge>
         </div>
 
@@ -233,7 +335,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             disabled={disabled}
             onClick={() => void runAction({ values: formValues })}
           >
-            提交表单
+            {t("cardFormSubmitBtn")}
           </Button>
         )}
       </Card>
@@ -254,7 +356,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             </div>
           </div>
           <Badge tone={card.status === "submitted" ? "success" : "danger"} dot>
-            {card.status === "submitted" ? "已加密直交" : "密文通道"}
+            {card.status === "submitted" ? t("cardSecretSubmitted") : t("cardSecretPending")}
           </Badge>
         </div>
 
@@ -262,7 +364,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
           <div className="flex flex-col sm:flex-row items-end gap-2">
             <PasswordInput
               label={card.fieldLabel}
-              placeholder="输入敏感令牌或密码（不落聊天记录）"
+              placeholder={t("cardSecretPlaceholder")}
               value={secretValue}
               disabled={disabled}
               onChange={(e) => setSecretValue(e.target.value)}
@@ -272,15 +374,15 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
               size="md"
               loading={busy}
               disabled={disabled || !secretValue.trim()}
-              onClick={() => void runAction({ secretSubmitted: true })}
+              onClick={() => void handleSecretSubmit()}
             >
-              安全提交
+              {t("cardSecretSubmitBtn")}
             </Button>
           </div>
         ) : (
           <div className="flex items-center gap-2 text-body-sm text-[var(--status-success-fg)]">
             <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span>{card.redactedReceipt || "凭据已安全直交（历史无明文）"}</span>
+            <span>{card.redactedReceipt || t("cardSecretDefaultReceipt")}</span>
           </div>
         )}
       </Card>
@@ -301,7 +403,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             </div>
           </div>
           <Badge tone={card.status === "resumed" ? "success" : "warning"} dot>
-            {card.status === "resumed" ? "已交回继续" : "等待人工登录"}
+            {card.status === "resumed" ? t("cardHandoffResumed") : t("cardHandoffWaiting")}
           </Badge>
         </div>
 
@@ -317,7 +419,7 @@ export function ChatCardRenderer({ card, disabled = false, onAction }: ChatCardR
             disabled={disabled}
             onClick={() => void runAction({ resumed: true })}
           >
-            我已完成登录，交回 Bot 继续
+            {t("cardHandoffResumeBtn")}
           </Button>
         )}
       </Card>

@@ -6,6 +6,8 @@ export interface MarkdownTextProps {
   content: string;
   className?: string;
   compact?: boolean;
+  copyLabel?: string;
+  copiedLabel?: string;
 }
 
 type CellAlign = "left" | "center" | "right";
@@ -32,8 +34,32 @@ function isTableSeparator(line: string): boolean {
 function splitTableRow(line: string): string[] {
   let trimmed = line.trim();
   if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
-  return trimmed.split("|").map((cell) => cell.trim());
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let current = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
 }
 
 function parseTableAligns(line: string): CellAlign[] {
@@ -62,13 +88,14 @@ function parseBlocks(source: string): Block[] {
       continue;
     }
 
-    // Fenced code block ```lang
-    const fenceMatch = trimmed.match(/^```([^\n]*)$/);
+    // Fenced code block ```lang or ~~~lang
+    const fenceMatch = trimmed.match(/^(```|~~~)([^\n]*)$/);
     if (fenceMatch) {
-      const lang = (fenceMatch[1] ?? "").trim();
+      const fence = fenceMatch[1];
+      const lang = (fenceMatch[2] ?? "").trim();
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
         codeLines.push(lines[i]);
         i += 1;
       }
@@ -169,6 +196,7 @@ function parseBlocks(source: string): Block[] {
         if (
           curTrimmed === "" ||
           curTrimmed.startsWith("```") ||
+          curTrimmed.startsWith("~~~") ||
           /^(#{1,4})\s+/.test(curTrimmed) ||
           /^([-*_])\1{2,}\s*$/.test(curTrimmed) ||
           curTrimmed.startsWith(">") ||
@@ -196,9 +224,9 @@ function parseBlocks(source: string): Block[] {
  */
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // Order matters: inline code first, then links, bold, strike, italic
+  // Order matters: inline code first, then links, bold, strike, italic (*text* or _text_)
   const tokenRe =
-    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([\s\S]+?)\*\*)|(__([\s\S]+?)__)|(~~([\s\S]+?)~~)|(\*([^*\n]+?)\*)/g;
+    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([\s\S]+?)\*\*)|(__([\s\S]+?)__)|(~~([\s\S]+?)~~)|(\*([^*\n]+?)\*)|(_([^_\n]+?)_)/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -257,11 +285,12 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
           {renderInline(match[10], `${key}-s`)}
         </del>,
       );
-    } else if (match[11]) {
-      // Italic (*text*)
+    } else if (match[11] || match[13]) {
+      // Italic (*text* or _text_)
+      const inner = match[12] ?? match[14] ?? "";
       nodes.push(
         <em key={key} className="italic">
-          {renderInline(match[12], `${key}-i`)}
+          {renderInline(inner, `${key}-i`)}
         </em>,
       );
     }
@@ -276,7 +305,17 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
   return nodes;
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  copyLabel,
+  copiedLabel,
+}: {
+  lang: string;
+  code: string;
+  copyLabel: string;
+  copiedLabel: string;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -300,7 +339,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           className="inline-flex items-center gap-1 text-micro text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
         >
           {copied ? <Check className="w-3 h-3" strokeWidth={2} /> : <Copy className="w-3 h-3" strokeWidth={1.75} />}
-          {copied ? "已复制" : "复制"}
+          {copied ? copiedLabel : copyLabel}
         </button>
       </div>
       <pre className="p-3 overflow-x-auto text-code text-[var(--text-primary)]">
@@ -314,7 +353,13 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
  * Lightweight, zero-dependency, XSS-safe Markdown renderer tailored to
  * BotSeat's Calm Spatial Liquid Glass editorial typography and semantic tokens.
  */
-export function MarkdownText({ content, className, compact = false }: MarkdownTextProps) {
+export function MarkdownText({
+  content,
+  className,
+  compact = false,
+  copyLabel = "Copy",
+  copiedLabel = "Copied",
+}: MarkdownTextProps) {
   const blocks = parseBlocks(content);
 
   if (blocks.length === 0) {
@@ -349,7 +394,15 @@ export function MarkdownText({ content, className, compact = false }: MarkdownTe
         }
 
         if (block.type === "code") {
-          return <CodeBlock key={key} lang={block.lang} code={block.code} />;
+          return (
+            <CodeBlock
+              key={key}
+              lang={block.lang}
+              code={block.code}
+              copyLabel={copyLabel}
+              copiedLabel={copiedLabel}
+            />
+          );
         }
 
         if (block.type === "hr") {

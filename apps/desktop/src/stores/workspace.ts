@@ -44,6 +44,8 @@ export interface WorkspaceContextValue {
   searchOpen: boolean;
   searchHits: SearchHit[];
   searching: boolean;
+  unreadByChannel: Record<string, number>;
+  channelEventSeq: Record<string, number>;
   setActiveSection: (section: WorkspaceNavSection) => void;
   selectBot: (botId: string) => void;
   selectChannel: (channelId: string) => void;
@@ -124,7 +126,7 @@ export function applyEventsToSnapshot(
 }
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const { session, api, handleUnauthorized, setEnterprisePaused } = useAuth();
+  const { session, api, bridge, handleUnauthorized, setEnterprisePaused } = useAuth();
 
   const [snapshot, setSnapshot] = useState<ClientBootstrapSnapshot | null>(null);
   const [activity, setActivity] = useState<ActivityPanelOverview | null>(null);
@@ -141,8 +143,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
+  const [channelEventSeq, setChannelEventSeq] = useState<Record<string, number>>({});
 
   const streamRef = useRef<EventStreamClient | null>(null);
+  const snapshotRef = useRef<ClientBootstrapSnapshot | null>(null);
+  const selectedChannelRef = useRef<string | null>(null);
+  const activeSectionRef = useRef<WorkspaceNavSection>("chat");
+  const notifyConfigRef = useRef<{ enabled: boolean; onlyWhenUnfocused: boolean }>({
+    enabled: true,
+    onlyWhenUnfocused: true,
+  });
+
+  snapshotRef.current = snapshot;
+  selectedChannelRef.current = selectedChannelId;
+  activeSectionRef.current = activeSection;
 
   const refreshSnapshot = useCallback(async (): Promise<string> => {
     if (!api || !session) {
@@ -151,13 +166,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setLoading(true);
     setLoadError(null);
     try {
-      const [snap, panel] = await Promise.all([
+      const [snap, panel, settingsSnap] = await Promise.all([
         api.getClientBootstrap(),
         api.getActivityPanel().catch(() => null),
+        api.getSettingsWorkspace().catch(() => null),
       ]);
       setSnapshot(snap);
       if (panel) {
         setActivity(panel);
+      }
+      if (settingsSnap?.notifications) {
+        notifyConfigRef.current = {
+          enabled: settingsSnap.notifications.enabled,
+          onlyWhenUnfocused: settingsSnap.notifications.onlyWhenUnfocused,
+        };
       }
       setCursor(snap.cursor);
       if (session.spaceKind === "enterprise") {
@@ -189,6 +211,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     setSelectedBotId(null);
     setSelectedChannelId(null);
     setSearchHits([]);
+    setUnreadByChannel({});
+    setChannelEventSeq({});
     setCursor("0");
     setTransport("disconnected");
 
@@ -218,6 +242,69 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
               setCursor(lastSeq);
             }
             setRecentEvents((prev) => [...events.slice().reverse(), ...prev].slice(0, 30));
+
+            // Track per-channel live refresh counters, unread counts, and trigger native notifications
+            const seqUpdates: Record<string, number> = {};
+            const unreadDelta: Record<string, number> = {};
+
+            for (const ev of events) {
+              if (ev.topic !== "channel.message.created") continue;
+              const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+              if (!channelId) continue;
+
+              const numericSeq = Number(ev.sequence) || Date.now();
+              seqUpdates[channelId] = numericSeq;
+
+              const senderKind = String(ev.payload.senderKind ?? "bot");
+              if (senderKind === "user") continue;
+
+              const isViewingChannel =
+                activeSectionRef.current === "chat" && selectedChannelRef.current === channelId;
+              const docFocused = typeof document !== "undefined" && document.hasFocus();
+
+              if (!isViewingChannel || !docFocused) {
+                unreadDelta[channelId] = (unreadDelta[channelId] ?? 0) + 1;
+              }
+
+              // Respect global notification toggle, channel mute flag, and bot notifyLevel
+              const snap = snapshotRef.current;
+              const chan = snap?.channels.find((c) => c.id === channelId);
+              const senderBotId =
+                typeof ev.payload.senderBotId === "string" ? ev.payload.senderBotId : null;
+              const bot = senderBotId ? snap?.bots.find((b) => b.id === senderBotId) : undefined;
+              const muted = Boolean(chan?.notificationsMuted) || bot?.notifyLevel === "mute";
+
+              if (notifyConfigRef.current.enabled && !muted) {
+                const title =
+                  bot?.name ||
+                  chan?.name ||
+                  (typeof ev.payload.senderName === "string" ? ev.payload.senderName : "BotSeat");
+                const body =
+                  typeof ev.payload.content === "string" && ev.payload.content.trim()
+                    ? ev.payload.content.trim().slice(0, 140)
+                    : "New message";
+                void bridge.showNotification({
+                  channelId,
+                  messageId: typeof ev.payload.id === "string" ? ev.payload.id : undefined,
+                  title,
+                  body,
+                  forceWhenFocused: !notifyConfigRef.current.onlyWhenUnfocused,
+                });
+              }
+            }
+
+            if (Object.keys(seqUpdates).length > 0) {
+              setChannelEventSeq((prev) => ({ ...prev, ...seqUpdates }));
+            }
+            if (Object.keys(unreadDelta).length > 0) {
+              setUnreadByChannel((prev) => {
+                const next = { ...prev };
+                for (const [cid, delta] of Object.entries(unreadDelta)) {
+                  next[cid] = (next[cid] ?? 0) + delta;
+                }
+                return next;
+              });
+            }
           },
           onSnapshotRequired: async () => {
             return refreshSnapshot();
@@ -255,6 +342,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       const matchingChan = snapshot?.channels.find((c) => c.id.includes(botId.replace(/^bot-/, "")));
       if (matchingChan) {
         setSelectedChannelId(matchingChan.id);
+        setUnreadByChannel((prev) => {
+          if (!prev[matchingChan.id]) return prev;
+          const next = { ...prev };
+          delete next[matchingChan.id];
+          return next;
+        });
       }
     },
     [snapshot?.channels],
@@ -263,6 +356,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const selectChannel = useCallback((channelId: string) => {
     setSelectedChannelId(channelId);
     setActiveSection("chat");
+    setUnreadByChannel((prev) => {
+      if (!prev[channelId]) return prev;
+      const next = { ...prev };
+      delete next[channelId];
+      return next;
+    });
   }, []);
 
   const runSearch = useCallback(
@@ -300,6 +399,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       searchOpen,
       searchHits,
       searching,
+      unreadByChannel,
+      channelEventSeq,
       setActiveSection,
       selectBot,
       selectChannel,
@@ -323,6 +424,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       searchOpen,
       searchHits,
       searching,
+      unreadByChannel,
+      channelEventSeq,
       selectBot,
       selectChannel,
       runSearch,

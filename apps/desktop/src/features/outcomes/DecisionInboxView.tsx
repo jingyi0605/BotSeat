@@ -1,15 +1,23 @@
 import { useEffect, useState } from "react";
 import { Check, Inbox, Undo2 } from "lucide-react";
 import { Badge, Button, Card, Input, SegmentedControl, Spinner } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
 import type { OutcomeDecision } from "../../lib/types";
 
 export interface DecisionInboxViewProps {
   api: WorkspaceApi | null;
+  locale?: Locale;
   enterprisePaused: boolean;
 }
 
-export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewProps) {
+export function DecisionInboxView({
+  api,
+  locale = "zh-CN",
+  enterprisePaused,
+}: DecisionInboxViewProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [decisions, setDecisions] = useState<OutcomeDecision[]>([]);
   const [filter, setFilter] = useState<"pending" | "all">("pending");
   const [loading, setLoading] = useState(false);
@@ -50,7 +58,7 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
         return { ...prev, [dec.id]: [opt] };
       }
       const next = current.includes(opt)
-        ? current.filter((x) => x !== opt)
+        ? current.filter((item) => item !== opt)
         : [...current, opt];
       return { ...prev, [dec.id]: next };
     });
@@ -64,7 +72,7 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
     return (
       <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
         <Spinner size={16} />
-        <span>加载决策收件箱...</span>
+        <span>{t("inboxLoading")}</span>
       </div>
     );
   }
@@ -75,7 +83,7 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Inbox className="w-4 h-4 text-[var(--status-warning-fg)]" strokeWidth={1.75} />
-            <h2 className="text-h1 text-[var(--text-primary)]">决策收件箱（Decision Inbox）</h2>
+            <h2 className="text-h1 text-[var(--text-primary)]">{t("inboxTitle")}</h2>
           </div>
           <SegmentedControl<"pending" | "all">
             ariaLabel="Decision filter"
@@ -85,16 +93,16 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
             options={[
               {
                 value: "pending",
-                label: `待裁决 (${decisions.filter((d) => d.status === "pending").length})`,
+                label: `${t("inboxPendingTab")} (${decisions.filter((d) => d.status === "pending").length})`,
               },
-              { value: "all", label: `全部 (${decisions.length})` },
+              { value: "all", label: `${t("inboxAllTab")} (${decisions.length})` },
             ]}
           />
         </div>
 
         {visible.length === 0 ? (
           <Card className="p-8 text-center text-body-sm text-[var(--text-secondary)]">
-            当前没有待裁决事项。
+            {t("inboxEmpty")}
           </Card>
         ) : (
           <div className="space-y-3">
@@ -103,15 +111,15 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
               return (
                 <Card
                   key={dec.id}
-                  accentStripe={dec.status === "pending" ? "warning" : "success"}
+                  accentStripe={dec.status === "pending" ? "warning" : undefined}
                   className="p-5 space-y-3.5"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-caption text-[var(--text-tertiary)]">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="text-micro text-[var(--text-tertiary)]">
                         {dec.outcomeTitle} · {dec.botName}
                       </div>
-                      <h3 className="mt-0.5 text-h2 text-[var(--text-primary)]">{dec.question}</h3>
+                      <h3 className="text-h3 text-[var(--text-primary)]">{dec.question}</h3>
                     </div>
                     <Badge
                       tone={
@@ -124,10 +132,10 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
                       dot
                     >
                       {dec.status === "pending"
-                        ? "待裁决"
+                        ? t("inboxStatusPending")
                         : dec.status === "resolved"
-                          ? "已裁决"
-                          : "已撤回"}
+                          ? t("inboxStatusResolved")
+                          : t("inboxStatusWithdrawn")}
                     </Badge>
                   </div>
 
@@ -155,7 +163,7 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
                   {dec.status === "pending" ? (
                     <div className="flex flex-wrap items-center gap-2">
                       <Input
-                        placeholder="可选：补充裁决备注..."
+                        placeholder={t("inboxNotePlaceholder")}
                         value={notes[dec.id] ?? ""}
                         onChange={(e) =>
                           setNotes((prev) => ({ ...prev, [dec.id]: e.target.value }))
@@ -174,7 +182,7 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
                             .then(replaceDecision);
                         }}
                       >
-                        提交裁决
+                        {t("inboxSubmitBtn")}
                       </Button>
                       <Button
                         variant="ghost"
@@ -186,14 +194,14 @@ export function DecisionInboxView({ api, enterprisePaused }: DecisionInboxViewPr
                           void api.withdrawDecision(dec.id).then(replaceDecision);
                         }}
                       >
-                        撤回
+                        {t("inboxWithdrawBtn")}
                       </Button>
                     </div>
                   ) : (
                     <div className="text-caption text-[var(--text-secondary)]">
                       {dec.selectedOptions?.length
-                        ? `裁决结果：${dec.selectedOptions.join("、")}${dec.note ? `（${dec.note}）` : ""}`
-                        : "该决策已撤回"}
+                        ? `${t("inboxResolvedPrefix")}${dec.selectedOptions.join(" / ")}${dec.note ? ` (${dec.note})` : ""}`
+                        : t("inboxWithdrawnText")}
                     </div>
                   )}
                 </Card>

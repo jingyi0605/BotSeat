@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   applyGlassCapabilitiesToDocument,
   getGlassCapabilities,
@@ -8,18 +9,34 @@ import {
   setNativeTheme,
   type GlassCapabilities,
 } from "./glass";
+import {
+  DEFAULT_IN_APP_SHORTCUTS,
+  detectShortcutPlatform,
+  validateShortcutClient,
+  type KeyboardShortcutsView,
+} from "./shortcuts";
 import type { AccentColor, AppearanceMode, Locale } from "./theme";
-import type { SavedConnectionProfile, SpaceKind } from "./types";
+import type {
+  NotificationClickPayload,
+  NotificationDispatchResult,
+  NotificationRequestPayload,
+  SavedConnectionProfile,
+  SpaceKind,
+} from "./types";
 
 const WEB_TOKEN_STORAGE_KEY = "botseat:web-auth-token";
 const WEB_PROFILE_STORAGE_KEY = "botseat:last-connection-profile";
 const WEB_PREFS_STORAGE_KEY = "botseat:desktop-prefs";
+const WEB_SHORTCUTS_STORAGE_KEY = "botseat:keyboard-shortcuts";
+const webNotificationLastSent = new Map<string, number>();
+const webNotificationClickListeners = new Set<(payload: NotificationClickPayload) => void>();
 
 export interface HostPrefs {
   locale: Locale;
   theme: AppearanceMode;
   accent: AccentColor;
   disableNativeGlass: boolean;
+  botdockEnabled?: boolean;
   stopServiceOnQuit?: boolean;
   trayCloseNotified?: boolean;
   updateTrack?: "stable" | "beta";
@@ -30,6 +47,7 @@ export const DEFAULT_HOST_PREFS: HostPrefs = {
   theme: "system",
   accent: "black",
   disableNativeGlass: false,
+  botdockEnabled: false,
   updateTrack: "stable",
 };
 
@@ -112,6 +130,11 @@ export interface HostBridge {
   setNativeTheme(theme: AppearanceMode): Promise<void>;
   applyGlassCapabilities(caps: GlassCapabilities): void;
   subscribeCrossTabSignOut(onSignOut: () => void): () => void;
+  getShortcuts(): Promise<KeyboardShortcutsView>;
+  setShortcut(action: string, binding: string | null): Promise<KeyboardShortcutsView>;
+  setShortcutRecording(recording: boolean): Promise<KeyboardShortcutsView>;
+  showNotification(payload: NotificationRequestPayload): Promise<NotificationDispatchResult>;
+  subscribeNotificationClick(onClick: (payload: NotificationClickPayload) => void): () => void;
 }
 
 export const hostBridge: HostBridge = {
@@ -212,5 +235,153 @@ export const hostBridge: HostBridge = {
     };
     window.addEventListener("storage", listener);
     return () => window.removeEventListener("storage", listener);
+  },
+
+  async getShortcuts(): Promise<KeyboardShortcutsView> {
+    const platform = detectShortcutPlatform();
+    const defaultScreenbot = platform === "macos" ? "DoubleCommand" : "Ctrl+Shift+2";
+    if (isTauriDesktop()) {
+      try {
+        return await invoke<KeyboardShortcutsView>("shortcuts_get");
+      } catch {
+        return {
+          bindings: { ...DEFAULT_IN_APP_SHORTCUTS },
+          screenbotShortcut: defaultScreenbot,
+          recording: false,
+        };
+      }
+    }
+    const raw = safeStorageGet(WEB_SHORTCUTS_STORAGE_KEY);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<KeyboardShortcutsView>;
+        return {
+          bindings: { ...DEFAULT_IN_APP_SHORTCUTS, ...(parsed.bindings ?? {}) },
+          screenbotShortcut: parsed.screenbotShortcut ?? defaultScreenbot,
+          recording: false,
+        };
+      } catch {
+        // fallback below
+      }
+    }
+    return {
+      bindings: { ...DEFAULT_IN_APP_SHORTCUTS },
+      screenbotShortcut: defaultScreenbot,
+      recording: false,
+    };
+  },
+
+  async setShortcut(action: string, binding: string | null): Promise<KeyboardShortcutsView> {
+    if (isTauriDesktop()) {
+      return invoke<KeyboardShortcutsView>("shortcuts_set", { action, binding });
+    }
+    const current = await this.getShortcuts();
+    const nextBindings = { ...current.bindings };
+    let nextScreenbot = current.screenbotShortcut;
+    if (binding && binding.trim()) {
+      const check = validateShortcutClient(
+        action,
+        binding,
+        current.bindings,
+        current.screenbotShortcut,
+      );
+      if (!check.ok || !check.normalized) {
+        throw new Error(check.message ?? "Invalid shortcut");
+      }
+      if (action === "screenbot") {
+        nextScreenbot = check.normalized;
+      } else {
+        nextBindings[action] = check.normalized;
+      }
+    } else if (action !== "screenbot") {
+      delete nextBindings[action];
+    }
+    const next: KeyboardShortcutsView = {
+      bindings: nextBindings,
+      screenbotShortcut: nextScreenbot,
+      recording: current.recording,
+    };
+    safeStorageSet(WEB_SHORTCUTS_STORAGE_KEY, JSON.stringify(next));
+    return next;
+  },
+
+  async setShortcutRecording(recording: boolean): Promise<KeyboardShortcutsView> {
+    if (isTauriDesktop()) {
+      return invoke<KeyboardShortcutsView>("shortcuts_set_recording", { recording });
+    }
+    const current = await this.getShortcuts();
+    return { ...current, recording };
+  },
+
+  async showNotification(payload: NotificationRequestPayload): Promise<NotificationDispatchResult> {
+    if (isTauriDesktop()) {
+      return invoke<NotificationDispatchResult>("notification_show", { payload });
+    }
+    const focused = typeof document !== "undefined" && document.hasFocus();
+    if (focused && !payload.forceWhenFocused) {
+      return { shown: false, suppressedReason: "window_focused" };
+    }
+    if (typeof Notification === "undefined") {
+      return { shown: false, suppressedReason: "unsupported" };
+    }
+    let permission = Notification.permission;
+    if (permission === "default" && typeof Notification.requestPermission === "function") {
+      try {
+        permission = await Notification.requestPermission();
+      } catch {
+        permission = "denied";
+      }
+    }
+    if (permission !== "granted") {
+      return { shown: false, suppressedReason: "permission_denied" };
+    }
+    const now = Date.now();
+    const prev = webNotificationLastSent.get(payload.channelId);
+    if (prev !== undefined && now - prev < 5000) {
+      return { shown: false, suppressedReason: "throttled_5s" };
+    }
+    webNotificationLastSent.set(payload.channelId, now);
+    try {
+      const notice = new Notification(payload.title, {
+        body: payload.body,
+        tag: payload.channelId,
+      });
+      notice.onclick = () => {
+        if (typeof window !== "undefined") {
+          window.focus();
+        }
+        for (const cb of webNotificationClickListeners) {
+          cb({
+            channelId: payload.channelId,
+            messageId: payload.messageId,
+            threadId: payload.threadId,
+          });
+        }
+      };
+      return { shown: true, suppressedReason: null };
+    } catch {
+      webNotificationLastSent.delete(payload.channelId);
+      return { shown: false, suppressedReason: "web_dispatch_failed" };
+    }
+  },
+
+  subscribeNotificationClick(onClick: (payload: NotificationClickPayload) => void): () => void {
+    if (!isTauriDesktop()) {
+      webNotificationClickListeners.add(onClick);
+      return () => {
+        webNotificationClickListeners.delete(onClick);
+      };
+    }
+    let unlisten: (() => void) | null = null;
+    void listen<NotificationClickPayload>("notification:click", (event) => {
+      if (event.payload?.channelId) {
+        onClick(event.payload);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
   },
 };

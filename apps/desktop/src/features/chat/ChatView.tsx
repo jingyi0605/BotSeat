@@ -21,17 +21,24 @@ import {
   Spinner,
   StatusDot,
 } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
 import type { BotSummary, ChannelDetailSnapshot, ChatMessage } from "../../lib/types";
-import { ChatCardRenderer } from "./ChatCards";
+import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
 
 export interface ChatViewProps {
   api: WorkspaceApi | null;
   channelId: string | null;
   channelTitle: string;
   bots: BotSummary[];
+  locale?: Locale;
   enterprisePaused: boolean;
   isEnterprise: boolean;
+  /** Increments whenever SSE/poll delivers a new event for this channel, triggering live refresh. */
+  refreshSeq?: number;
+  /** Increments when the user triggers the `stopActiveBranch` shortcut. */
+  stopBranchSignal?: number;
 }
 
 export function ChatView({
@@ -39,8 +46,12 @@ export function ChatView({
   channelId,
   channelTitle,
   bots,
+  locale = "zh-CN",
   enterprisePaused,
+  refreshSeq = 0,
+  stopBranchSignal = 0,
 }: ChatViewProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [detail, setDetail] = useState<ChannelDetailSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [draft, setDraft] = useState("");
@@ -50,20 +61,23 @@ export function ChatView({
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [showMentionBar, setShowMentionBar] = useState(false);
 
+  // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel
   useEffect(() => {
     if (!api || !channelId) {
       setDetail(null);
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    if (refreshSeq === 0) {
+      setLoading(true);
+    }
     void api
       .getChannelDetail(channelId)
       .then((snap) => {
         if (!cancelled) setDetail(snap);
       })
       .catch(() => {
-        if (!cancelled) setDetail({ channelId, messages: [] });
+        if (!cancelled && refreshSeq === 0) setDetail({ channelId, messages: [] });
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -71,13 +85,27 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [api, channelId]);
+  }, [api, channelId, refreshSeq]);
 
-  const handleSend = async (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!api || !channelId || !draft.trim() || enterprisePaused || sending) {
-      return;
+  const handleStopRelay = async () => {
+    if (!api || !channelId || !detail?.relay?.active) return;
+    await api.stopChannelBranch(channelId, detail.relay.branchId);
+    setDetail((prev) =>
+      prev?.relay ? { ...prev, relay: { ...prev.relay, active: false } } : prev,
+    );
+  };
+
+  // Honor keyboard shortcut `stopActiveBranch`
+  useEffect(() => {
+    if (stopBranchSignal > 0 && detail?.relay?.active) {
+      void handleStopRelay();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopBranchSignal]);
+
+  const handleSend = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!api || !channelId || !draft.trim() || enterprisePaused || sending) return;
     setSending(true);
     try {
       const created = await api.sendChannelMessage(channelId, draft.trim(), replyTo?.id ?? null);
@@ -94,17 +122,15 @@ export function ChatView({
     }
   };
 
-  const handleStopRelay = async () => {
-    if (!api || !channelId || !detail?.relay) return;
-    await api.stopChannelBranch(channelId, detail.relay.branchId);
-    setDetail((prev) =>
-      prev?.relay ? { ...prev, relay: { ...prev.relay, active: false } } : prev,
-    );
-  };
-
   const handleCardAction = async (messageId: string, action: Record<string, unknown>) => {
     if (!api || !channelId) return;
     const next = await api.submitCardAction(channelId, messageId, action);
+    setDetail(next);
+  };
+
+  const handleSubmitSecret = async (messageId: string, payload: SecretSubmissionPayload) => {
+    if (!api || !channelId) return;
+    const next = await api.submitChannelSecret(channelId, messageId, payload);
     setDetail(next);
   };
 
@@ -112,7 +138,7 @@ export function ChatView({
     return (
       <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
         <Spinner size={16} />
-        <span>加载会话上下文...</span>
+        <span>{t("chatLoading")}</span>
       </div>
     );
   }
@@ -130,8 +156,8 @@ export function ChatView({
                   <Users className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
                   <span>
                     {detail.relay.active
-                      ? `多 Bot 接力中 · 当前：${detail.relay.currentBotName}`
-                      : "多 Bot 接力已手动停止"}
+                      ? `${t("chatRelayActive")}${detail.relay.currentBotName}`
+                      : t("chatRelayStopped")}
                   </span>
                 </div>
                 <div className="text-micro text-[var(--text-tertiary)] truncate">
@@ -146,7 +172,7 @@ export function ChatView({
                 leftIcon={<OctagonX strokeWidth={1.75} />}
                 onClick={() => void handleStopRelay()}
               >
-                立即停止分支
+                {t("chatStopBranchBtn")}
               </Button>
             )}
           </div>
@@ -162,7 +188,10 @@ export function ChatView({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-h3 text-[var(--text-primary)]">
                   <Target className="w-4 h-4 text-[var(--status-info-fg)]" strokeWidth={1.75} />
-                  <span>统筹群目标 · {detail.groupGoal.title}</span>
+                  <span>
+                    {t("chatGroupGoalPrefix")}
+                    {detail.groupGoal.title}
+                  </span>
                 </div>
                 <Badge tone="info">{detail.groupGoal.progressPercent}%</Badge>
               </div>
@@ -193,12 +222,17 @@ export function ChatView({
                   </div>
                 ))}
               </div>
-              {detail.relay && detail.relay.subagents.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  <span className="text-micro text-[var(--text-tertiary)]">子代理：</span>
+              {detail.relay?.subagents && detail.relay.subagents.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
                   {detail.relay.subagents.map((sub) => (
-                    <Badge key={sub.id} size="sm" tone={sub.status === "running" ? "info" : "success"} dot>
-                      {sub.label}
+                    <Badge
+                      key={sub.id}
+                      size="sm"
+                      tone={sub.status === "done" ? "success" : "info"}
+                      dot
+                      pulse={sub.status === "running"}
+                    >
+                      Subagent · {sub.label}
                     </Badge>
                   ))}
                 </div>
@@ -206,6 +240,7 @@ export function ChatView({
             </Card>
           )}
 
+          {/* Conversation Messages */}
           {detail && detail.messages.length > 0 ? (
             detail.messages.map((msg) => {
               if (msg.senderKind === "user") {
@@ -213,7 +248,7 @@ export function ChatView({
                   <div key={msg.id} className="flex flex-col items-end gap-1">
                     {msg.replyTo && (
                       <div className="text-micro text-[var(--text-tertiary)] px-2">
-                        回复 {msg.replyTo.senderName}：{msg.replyTo.excerpt}
+                        {t("chatQuotePrefix")} {msg.replyTo.senderName}: {msg.replyTo.excerpt}
                       </div>
                     )}
                     <div
@@ -223,7 +258,12 @@ export function ChatView({
                         borderRadius: "16px 16px 4px 16px",
                       }}
                     >
-                      <MarkdownText content={msg.content} compact />
+                      <MarkdownText
+                        content={msg.content}
+                        compact
+                        copyLabel={t("copy")}
+                        copiedLabel={t("copied")}
+                      />
                     </div>
                     <div className="flex items-center gap-1 text-micro text-[var(--text-tertiary)] tabular-nums">
                       <span>{msg.senderName}</span>
@@ -246,16 +286,11 @@ export function ChatView({
                           color: "var(--avatar-fg)",
                         }}
                       >
-                        {msg.senderName.slice(0, 1)}
+                        {msg.senderName.slice(0, 1).toUpperCase()}
                       </span>
                       <span className="text-body-sm font-medium text-[var(--text-primary)]">
                         {msg.senderName}
                       </span>
-                      {msg.branchId && (
-                        <Badge tone="neutral" size="sm">
-                          {msg.branchId}
-                        </Badge>
-                      )}
                     </div>
                     <button
                       type="button"
@@ -263,11 +298,11 @@ export function ChatView({
                       className="inline-flex items-center gap-1 text-micro text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <CornerUpLeft className="w-3 h-3" strokeWidth={1.75} />
-                      引用
+                      {t("chatQuoteBtn")}
                     </button>
                   </div>
 
-                  {/* Collapsible Thought + Tool Call Timeline Pills */}
+                  {/* Collapsible Thinking & Tool Call Pills */}
                   {(msg.thinkingDurationSec || (msg.toolCalls && msg.toolCalls.length > 0)) && (
                     <div className="space-y-2">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -281,7 +316,7 @@ export function ChatView({
                           >
                             <Badge tone="neutral">
                               <Sparkles className="w-3 h-3" strokeWidth={1.75} />
-                              思考过程 · {msg.thinkingDurationSec}s
+                              {t("chatThinkingLabel")} · {msg.thinkingDurationSec}s
                             </Badge>
                           </button>
                         )}
@@ -345,8 +380,16 @@ export function ChatView({
                               className="p-3 text-code text-[var(--text-secondary)] space-y-1"
                               style={{ background: "var(--code-block-bg)" }}
                             >
-                              {tc.paramsPreview && <div>参数: {tc.paramsPreview}</div>}
-                              {tc.resultPreview && <div>返回: {tc.resultPreview}</div>}
+                              {tc.paramsPreview && (
+                                <div>
+                                  {t("chatToolParamsLabel")} {tc.paramsPreview}
+                                </div>
+                              )}
+                              {tc.resultPreview && (
+                                <div>
+                                  {t("chatToolResultLabel")} {tc.resultPreview}
+                                </div>
+                              )}
                             </div>
                           </div>
                         );
@@ -355,14 +398,20 @@ export function ChatView({
                   )}
 
                   {/* Editorial frameless Bot response with lightweight Markdown */}
-                  <MarkdownText content={msg.content} />
+                  <MarkdownText
+                    content={msg.content}
+                    copyLabel={t("copy")}
+                    copiedLabel={t("copied")}
+                  />
 
                   {/* Interactive Card Family */}
                   {msg.card && (
                     <ChatCardRenderer
                       card={msg.card}
+                      locale={locale}
                       disabled={enterprisePaused}
                       onAction={(action) => handleCardAction(msg.id, action)}
+                      onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
                     />
                   )}
                 </article>
@@ -371,9 +420,7 @@ export function ChatView({
           ) : (
             <Card className="p-6 text-center space-y-1.5">
               <div className="text-h2 text-[var(--text-primary)]">{channelTitle}</div>
-              <p className="text-body-sm text-[var(--text-secondary)]">
-                暂无历史消息，直接在下方输入指令或 @Bot 开始对话。
-              </p>
+              <p className="text-body-sm text-[var(--text-secondary)]">{t("chatEmptyHint")}</p>
             </Card>
           )}
         </div>
@@ -385,9 +432,9 @@ export function ChatView({
           {replyTo && (
             <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-secondary)]">
               <span className="truncate">
-                引用 {replyTo.senderName}：{replyTo.content}
+                {t("chatQuotePrefix")} {replyTo.senderName}: {replyTo.content}
               </span>
-              <IconButton label="Cancel reply" size="sm" onClick={() => setReplyTo(null)}>
+              <IconButton label={t("cancel")} size="sm" onClick={() => setReplyTo(null)}>
                 <X strokeWidth={1.75} />
               </IconButton>
             </div>
@@ -428,14 +475,14 @@ export function ChatView({
               disabled={enterprisePaused}
               placeholder={
                 enterprisePaused
-                  ? "企业 Hub 已断连，发送已安全暂停..."
-                  : `向 ${channelTitle} 发送消息...`
+                  ? t("composerEnterprisePausedPlaceholder")
+                  : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
               }
               className="flex-1 min-w-0 bg-transparent text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
             />
             <IconButton
               type="submit"
-              label="发送消息"
+              label={t("sendBtn")}
               variant="primary"
               size="md"
               pill

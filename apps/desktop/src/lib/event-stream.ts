@@ -119,6 +119,7 @@ export class EventStreamClient {
 
   private async runLoop(signal: AbortSignal): Promise<void> {
     let consecutiveSseFailures = 0;
+    let pollCyclesSinceFallback = 0;
     let backoffMs = 800;
 
     while (!this.stopped && !signal.aborted) {
@@ -126,10 +127,17 @@ export class EventStreamClient {
         if (consecutiveSseFailures < 2) {
           await this.consumeSseOnce(signal);
           consecutiveSseFailures = 0;
+          pollCyclesSinceFallback = 0;
           backoffMs = 800;
         } else {
           await this.consumePollOnce(signal);
           backoffMs = 800;
+          pollCyclesSinceFallback += 1;
+          // Periodically probe SSE recovery after 3 healthy long-poll cycles
+          if (pollCyclesSinceFallback >= 3) {
+            consecutiveSseFailures = 0;
+            pollCyclesSinceFallback = 0;
+          }
         }
       } catch (err) {
         if (this.stopped || signal.aborted) {

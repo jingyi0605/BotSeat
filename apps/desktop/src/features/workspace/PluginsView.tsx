@@ -10,25 +10,39 @@ import {
   Spinner,
   Textarea,
 } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
-import type { PluginCenterSnapshot, ToolApprovalPolicy, ToolCatalogMode } from "../../lib/types";
+import type { Locale } from "../../lib/theme";
+import type {
+  PluginCenterSnapshot,
+  PluginItem,
+  ToolApprovalPolicy,
+  ToolCatalogMode,
+} from "../../lib/types";
 
 export interface PluginsViewProps {
   api: WorkspaceApi | null;
+  locale?: Locale;
   isEnterprise: boolean;
   enterprisePaused: boolean;
 }
 
-const SOURCE_LABELS = {
-  marketplace: "官方市场",
-  mcp: "自定义 MCP",
-  pipedream: "Pipedream Connect",
-  composio: "Composio",
-  openapi: "OpenAPI 3.x",
-  enterprise_private: "企业私有受控",
-} as const;
+const SOURCE_KEYS: Record<PluginItem["source"], AppMessageKey> = {
+  marketplace: "pluginsSourceMarketplace",
+  mcp: "pluginsSourceMcp",
+  pipedream: "pluginsSourcePipedream",
+  composio: "pluginsSourceComposio",
+  openapi: "pluginsSourceOpenapi",
+  enterprise_private: "pluginsSourceEnterprisePrivate",
+};
 
-export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsViewProps) {
+export function PluginsView({
+  api,
+  locale = "zh-CN",
+  isEnterprise,
+  enterprisePaused,
+}: PluginsViewProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [data, setData] = useState<PluginCenterSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<"catalog" | "lazy_tools">("catalog");
@@ -56,32 +70,30 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
 
   const handleImportSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!api || !importName.trim()) return;
-    const updated = await api.importCustomConnector(importKind, importName, importSpec);
+    if (!api || !importName.trim() || enterprisePaused) return;
+    const updated = await api.importCustomConnector(importKind, importName.trim(), importSpec.trim());
     setData(updated);
-    setImportOpen(false);
     setImportName("");
     setImportSpec("");
+    setImportOpen(false);
   };
 
   if (loading && !data) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
         <Spinner size={16} />
-        <span>加载插件与工具目录...</span>
+        <span>{t("pluginsLoading")}</span>
       </div>
     );
   }
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-5">
-      <div className="max-w-[960px] mx-auto space-y-5">
+      <div className="max-w-[980px] mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Blocks className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
-            <h2 className="text-h1 text-[var(--text-primary)]">
-              插件中心（MCP / Pipedream / Composio / OpenAPI 3.x）
-            </h2>
+            <h2 className="text-h1 text-[var(--text-primary)]">{t("pluginsTitle")}</h2>
           </div>
 
           <div className="flex items-center gap-2">
@@ -91,8 +103,8 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
               value={tab}
               onChange={setTab}
               options={[
-                { value: "catalog", label: `连接器目录 (${data?.plugins.length ?? 0})` },
-                { value: "lazy_tools", label: `智能 LazyToolCatalog (${data?.tools.length ?? 0})` },
+                { value: "catalog", label: `${t("pluginsCatalogTab")} (${data?.plugins.length ?? 0})` },
+                { value: "lazy_tools", label: `${t("pluginsLazyTab")} (${data?.tools.length ?? 0})` },
               ]}
             />
             <Button
@@ -102,7 +114,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
               leftIcon={<Plus strokeWidth={1.75} />}
               onClick={() => setImportOpen(true)}
             >
-              导入 MCP / OpenAPI
+              {t("pluginsImportBtn")}
             </Button>
           </div>
         </div>
@@ -125,7 +137,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
                           tone={plg.source === "enterprise_private" ? "enterprise" : "neutral"}
                           size="sm"
                         >
-                          {SOURCE_LABELS[plg.source]}
+                          {t(SOURCE_KEYS[plg.source])}
                         </Badge>
                         <span className="text-micro text-[var(--text-tertiary)] font-mono">
                           v{plg.version}
@@ -133,7 +145,11 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
                       </div>
                     </div>
                     <Badge tone={plg.connected ? "success" : "neutral"} dot>
-                      {plg.connected ? "已连接" : plg.installed ? "已安装" : "未安装"}
+                      {plg.connected
+                        ? t("pluginsStatusConnected")
+                        : plg.installed
+                          ? t("pluginsStatusInstalled")
+                          : t("pluginsStatusUninstalled")}
                     </Badge>
                   </div>
                   <p className="text-caption text-[var(--text-secondary)]">{plg.description}</p>
@@ -142,11 +158,11 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
                   <span className="text-micro text-[var(--text-tertiary)] inline-flex items-center gap-1">
                     {plg.authKind === "qr" && <QrCode className="w-3.5 h-3.5" strokeWidth={1.75} />}
-                    鉴权：{plg.authKind.toUpperCase()}
+                    {t("pluginsAuthPrefix")} {plg.authKind.toUpperCase()}
                   </span>
                   {plg.enterpriseLocked ? (
                     <Badge tone="enterprise" size="sm">
-                      Hub 托管只读
+                      {t("pluginsEnterpriseReadonlyBadge")}
                     </Badge>
                   ) : (
                     <Button
@@ -158,7 +174,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
                         void api.togglePluginInstall(plg.id, !plg.installed).then(setData);
                       }}
                     >
-                      {plg.installed ? "停用" : "安装并连接"}
+                      {plg.installed ? t("pluginsDisableBtn") : t("pluginsInstallBtn")}
                     </Button>
                   )}
                 </div>
@@ -173,26 +189,28 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
               <div>
                 <div className="flex items-center gap-2 text-h2 text-[var(--text-primary)]">
                   <Sliders className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
-                  <span>智能 LazyToolCatalog 折叠阈值与写操作审批</span>
+                  <span>{t("pluginsLazyTitle")}</span>
                 </div>
                 <p className="mt-0.5 text-caption text-[var(--text-secondary)]">
-                  外部工具总数超过阈值时自动折叠为元工具，读工具默认 Allow 放行，写工具默认 Ask 审批；支持按工具粒度覆写 Auto / Pin / Lazy。
+                  {t("pluginsLazyDesc")}
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <span className="text-caption text-[var(--text-secondary)]">折叠阈值</span>
+                <span className="text-caption text-[var(--text-secondary)]">
+                  {t("pluginsLazyThresholdLabel")}
+                </span>
                 <input
                   type="number"
                   min={5}
                   max={100}
                   value={data.lazyThreshold}
-                  disabled={enterprisePaused}
+                  disabled={enterprisePaused || isEnterprise}
                   onChange={(e) => {
                     const num = Number(e.target.value);
                     if (!api || !Number.isFinite(num)) return;
                     void api.updateLazyThreshold(num).then(setData);
                   }}
-                  className="w-16 px-2 py-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-body-sm text-center tabular-nums"
+                  className="w-16 px-2 py-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-body-sm text-center tabular-nums disabled:opacity-60"
                 />
               </div>
             </div>
@@ -216,7 +234,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
                       size="xs"
                       value={tool.catalogMode}
                       onChange={(catalogMode) => {
-                        if (!api || enterprisePaused) return;
+                        if (!api || enterprisePaused || isEnterprise) return;
                         void api.updateLazyToolPolicy(tool.name, { catalogMode }).then(setData);
                       }}
                       options={[
@@ -231,7 +249,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
                       size="xs"
                       value={tool.approval}
                       onChange={(approval) => {
-                        if (!api || enterprisePaused) return;
+                        if (!api || enterprisePaused || isEnterprise) return;
                         void api.updateLazyToolPolicy(tool.name, { approval }).then(setData);
                       }}
                       options={[
@@ -247,7 +265,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
 
             {isEnterprise && (
               <p className="text-micro text-[var(--text-tertiary)]">
-                企业空间下，Hub 强制策略工具不可越权放行，高风险写操作受统一合规审计保护。
+                {t("pluginsEnterprisePolicyHint")}
               </p>
             )}
           </Card>
@@ -258,12 +276,12 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
       <Modal
         open={importOpen}
         onOpenChange={setImportOpen}
-        title="导入自定义连接器（MCP-JSON / OpenAPI 3.x / URL）"
+        title={t("pluginsImportModalTitle")}
         maxWidthClass="max-w-[560px]"
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setImportOpen(false)}>
-              取消
+              {t("cancel")}
             </Button>
             <Button
               variant="primary"
@@ -272,7 +290,7 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
               leftIcon={<Upload strokeWidth={1.75} />}
               onClick={() => void handleImportSubmit({ preventDefault() {} } as FormEvent)}
             >
-              解析并导入
+              {t("pluginsImportSubmitBtn")}
             </Button>
           </>
         }
@@ -284,20 +302,24 @@ export function PluginsView({ api, isEnterprise, enterprisePaused }: PluginsView
             value={importKind}
             onChange={setImportKind}
             options={[
-              { value: "openapi", label: "OpenAPI 3.x (JSON/YAML)" },
-              { value: "mcp", label: "自定义 MCP-JSON" },
-              { value: "url", label: "压缩包 / URL 导入" },
+              { value: "openapi", label: t("pluginsImportOpenapiLabel") },
+              { value: "mcp", label: t("pluginsImportMcpLabel") },
+              { value: "url", label: t("pluginsImportUrlLabel") },
             ]}
           />
           <Input
-            label="连接器名称"
-            placeholder="例如：内部 CRM OpenAPI 或 GitLab MCP"
+            label={t("pluginsImportNameLabel")}
+            placeholder={t("pluginsImportNamePlaceholder")}
             value={importName}
             onChange={(e) => setImportName(e.target.value)}
             required
           />
           <Textarea
-            label={importKind === "url" ? "插件包 URL" : "规格定义（JSON / YAML）"}
+            label={
+              importKind === "url"
+                ? t("pluginsImportUrlFieldLabel")
+                : t("pluginsImportSpecFieldLabel")
+            }
             placeholder={
               importKind === "openapi"
                 ? 'openapi: "3.1.0"\ninfo: { title: "CRM API" }'

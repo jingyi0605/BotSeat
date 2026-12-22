@@ -55,6 +55,31 @@ function createFakeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
     async setNativeTheme() {},
     applyGlassCapabilities() {},
     subscribeCrossTabSignOut: () => () => {},
+    async getShortcuts() {
+      return {
+        bindings: { globalSearch: "CmdOrCtrl+K" },
+        screenbotShortcut: "DoubleCommand",
+        recording: false,
+      };
+    },
+    async setShortcut() {
+      return {
+        bindings: { globalSearch: "CmdOrCtrl+K" },
+        screenbotShortcut: "DoubleCommand",
+        recording: false,
+      };
+    },
+    async setShortcutRecording(recording) {
+      return {
+        bindings: { globalSearch: "CmdOrCtrl+K" },
+        screenbotShortcut: "DoubleCommand",
+        recording,
+      };
+    },
+    async showNotification() {
+      return { shown: true, suppressedReason: null };
+    },
+    subscribeNotificationClick: () => () => {},
     ...overrides,
   };
 }
@@ -203,6 +228,7 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       sendChannelMessage: vi.fn(),
       stopChannelBranch: vi.fn(),
       submitCardAction: vi.fn(),
+      submitChannelSecret: vi.fn(),
       listOutcomes: vi.fn(),
       createOutcomeIntake: vi.fn(),
       approveOutcomeContract: vi.fn(),
@@ -224,6 +250,18 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       importCustomConnector: vi.fn(),
       updateLazyToolPolicy: vi.fn(),
       updateLazyThreshold: vi.fn(),
+      getSettingsWorkspace: vi.fn(),
+      saveModelProvider: vi.fn(),
+      testModelProvider: vi.fn(),
+      updateServerRuntime: vi.fn(),
+      updateWebProvider: vi.fn(),
+      updateNotificationPrefs: vi.fn(),
+      issueVncTicket: vi.fn(),
+      setVncControlMode: vi.fn(),
+      startLiveVoice: vi.fn(),
+      interruptLiveVoice: vi.fn(),
+      toggleLiveVoiceCascadeHud: vi.fn(),
+      stopLiveVoice: vi.fn(),
     };
 
     render(
@@ -287,5 +325,146 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     await screen.findByTestId("enterprise-readonly-usage");
     expect(screen.queryByTestId("personal-model-settings")).not.toBeInTheDocument();
     expect(screen.getByText("未知")).toBeInTheDocument();
+  });
+
+  it("clears both user and session Keyring token scopes on sign-out and 401 (P1-6 regression)", async () => {
+    const keyring = new Map<string, string>();
+    const bridge = createFakeBridge({
+      async readAuthToken(scope) {
+        return keyring.get(scope) ?? null;
+      },
+      async writeAuthToken(scope, token) {
+        keyring.set(scope, token);
+      },
+      async clearAuthToken(scope) {
+        keyring.delete(scope);
+      },
+    });
+
+    const holder: { trigger401: (() => void) | null } = { trigger401: null };
+    const mockApi: WorkspaceApi = {
+      getAuthConfig: vi.fn(async () => ({
+        mode: "required" as const,
+        serverKind: "personal" as const,
+        space: { spaceKind: "personal" as const },
+      })),
+      login: vi.fn(async (username: string) => ({
+        ok: true,
+        token: "live-secret-token-42",
+        user: { id: "user-uuid-999", username },
+      })),
+      signOut: vi.fn(async () => {}),
+      getClientBootstrap: vi.fn(async () => ({
+        cursor: "1",
+        workspace: { userId: "user-uuid-999", username: "alice", locationEnabled: false },
+        bots: [],
+        channels: [],
+        latestMessages: [],
+        activeRuns: [],
+        channelRounds: [],
+        subagents: [],
+        runtime: {},
+        capabilities: { instance: [], modelSettingsHidden: false },
+        spaceContext: { spaceType: "personal" as const, serverKind: "personal" as const, policyState: "active" },
+      })),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      search: vi.fn(async (query: string) => ({ query, hits: [] })),
+      pollEvents: vi.fn(async () => []),
+      getChannelDetail: vi.fn(async () => ({ channelId: "c1", messages: [] })),
+      sendChannelMessage: vi.fn(),
+      stopChannelBranch: vi.fn(),
+      submitCardAction: vi.fn(),
+      submitChannelSecret: vi.fn(),
+      listOutcomes: vi.fn(async () => []),
+      createOutcomeIntake: vi.fn(),
+      approveOutcomeContract: vi.fn(),
+      updateOutcomeDueDate: vi.fn(),
+      toggleOutcomeAutoAccept: vi.fn(),
+      updateHumanAction: vi.fn(),
+      preApproveEvidence: vi.fn(),
+      decideOutcomeAcceptance: vi.fn(),
+      listDecisions: vi.fn(async () => []),
+      resolveDecision: vi.fn(),
+      withdrawDecision: vi.fn(),
+      listRoutines: vi.fn(),
+      toggleRoutine: vi.fn(),
+      testRunRoutine: vi.fn(),
+      listLibrary: vi.fn(async () => []),
+      updateLibraryItem: vi.fn(),
+      getPluginCenter: vi.fn(),
+      togglePluginInstall: vi.fn(),
+      importCustomConnector: vi.fn(),
+      updateLazyToolPolicy: vi.fn(),
+      updateLazyThreshold: vi.fn(),
+      getSettingsWorkspace: vi.fn(async () => ({
+        modelProviders: [],
+        tokenUsage: { status: "ready" as const, periodLabel: "2026-12" },
+        voiceNotes: { enabled: true, autoTranscribe: true, language: "zh-CN" },
+        serverRuntime: {
+          sandboxMode: "none" as const,
+          cloudDesktopResolution: "1440x900" as const,
+          remoteAccessMode: "local" as const,
+          instanceVersion: "v0.12.0",
+          desktopVersion: "v0.1.0",
+          updateTrack: "stable" as const,
+        },
+        webProviders: [],
+        notifications: { enabled: true, throttleSeconds: 5, soundEnabled: true, onlyWhenUnfocused: true },
+        localComputer: { deviceName: "TestMac", screenControlAuthorized: false },
+      })),
+      saveModelProvider: vi.fn(),
+      testModelProvider: vi.fn(),
+      updateServerRuntime: vi.fn(),
+      updateWebProvider: vi.fn(),
+      updateNotificationPrefs: vi.fn(),
+      issueVncTicket: vi.fn(),
+      setVncControlMode: vi.fn(),
+      startLiveVoice: vi.fn(),
+      interruptLiveVoice: vi.fn(),
+      toggleLiveVoiceCascadeHud: vi.fn(),
+      stopLiveVoice: vi.fn(),
+    };
+
+    render(
+      <TooltipProvider>
+        <AuthProvider
+          bridge={bridge}
+          createHttpApi={(_url, _getToken, onUnauthorized) => {
+            holder.trigger401 = onUnauthorized;
+            return mockApi;
+          }}
+        >
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="liquid-glass"
+              desktopHost
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    await screen.findByText("连接到你的 BotSeat 工作区");
+    fireEvent.click(screen.getByRole("button", { name: "探测并继续" }));
+    await screen.findByLabelText("用户名");
+
+    fireEvent.change(screen.getByLabelText("用户名"), { target: { value: "alice" } });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "pass123" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录" }));
+
+    await waitFor(() => expect(keyring.size).toBe(1));
+
+    // Simulate server 401 (password rotated / token revoked)
+    holder.trigger401?.();
+
+    await waitFor(() => expect(keyring.size).toBe(0));
   });
 });

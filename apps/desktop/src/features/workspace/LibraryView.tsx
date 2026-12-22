@@ -1,15 +1,19 @@
 import { useEffect, useState } from "react";
 import { FileSpreadsheet, FileText, FolderOpen, Pin, RotateCcw, Trash2 } from "lucide-react";
 import { Badge, Button, Card, SearchInput, SegmentedControl, Spinner } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
 import type { LibraryItem } from "../../lib/types";
 
 export interface LibraryViewProps {
   api: WorkspaceApi | null;
+  locale?: Locale;
   enterprisePaused: boolean;
 }
 
-export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
+export function LibraryView({ api, locale = "zh-CN", enterprisePaused }: LibraryViewProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<"active" | "pinned" | "trash">("active");
@@ -50,7 +54,7 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
         <Spinner size={16} />
-        <span>加载资料空间...</span>
+        <span>{t("libraryLoading")}</span>
       </div>
     );
   }
@@ -61,7 +65,7 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <FolderOpen className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
-            <h2 className="text-h1 text-[var(--text-primary)]">资料空间（Library）</h2>
+            <h2 className="text-h1 text-[var(--text-primary)]">{t("libraryTitle")}</h2>
           </div>
           <SegmentedControl<"active" | "pinned" | "trash">
             ariaLabel="Library filter"
@@ -69,9 +73,18 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
             value={tab}
             onChange={setTab}
             options={[
-              { value: "active", label: `全部资料 (${items.filter((i) => !i.trashed).length})` },
-              { value: "pinned", label: `已置顶 (${items.filter((i) => !i.trashed && i.pinned).length})` },
-              { value: "trash", label: `回收站 (${items.filter((i) => i.trashed).length})` },
+              {
+                value: "active",
+                label: `${t("libraryAllTab")} (${items.filter((i) => !i.trashed).length})`,
+              },
+              {
+                value: "pinned",
+                label: `${t("libraryPinnedTab")} (${items.filter((i) => !i.trashed && i.pinned).length})`,
+              },
+              {
+                value: "trash",
+                label: `${t("libraryTrashTab")} (${items.filter((i) => i.trashed).length})`,
+              },
             ]}
           />
         </div>
@@ -79,13 +92,13 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
         <SearchInput
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="按文件名或来源频道/目标检索资料..."
+          placeholder={t("librarySearchPlaceholder")}
           shortcutHint=""
         />
 
         {filtered.length === 0 ? (
           <Card className="p-8 text-center text-body-sm text-[var(--text-secondary)]">
-            当前分类下暂无资料。
+            {t("libraryEmpty")}
           </Card>
         ) : (
           <div className="space-y-2">
@@ -106,7 +119,7 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
                       </span>
                       {item.pinned && !item.trashed && (
                         <Badge tone="accent" size="sm">
-                          置顶
+                          {t("libraryPinnedBadge")}
                         </Badge>
                       )}
                     </div>
@@ -120,22 +133,22 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
                   {!item.trashed ? (
                     <>
                       <Button
-                        variant={item.pinned ? "secondary" : "ghost"}
+                        variant="secondary"
                         size="xs"
                         disabled={enterprisePaused}
                         leftIcon={<Pin strokeWidth={1.75} />}
                         onClick={() => void updateItem(item.id, { pinned: !item.pinned })}
                       >
-                        {item.pinned ? "取消置顶" : "置顶"}
+                        {item.pinned ? t("libraryUnpinBtn") : t("libraryPinBtn")}
                       </Button>
                       <Button
                         variant="ghost"
                         size="xs"
                         disabled={enterprisePaused}
                         leftIcon={<Trash2 strokeWidth={1.75} />}
-                        onClick={() => void updateItem(item.id, { trashed: true })}
+                        onClick={() => void updateItem(item.id, { trashed: true, pinned: false })}
                       >
-                        移入回收站
+                        {t("libraryTrashBtn")}
                       </Button>
                     </>
                   ) : (
@@ -146,7 +159,7 @@ export function LibraryView({ api, enterprisePaused }: LibraryViewProps) {
                       leftIcon={<RotateCcw strokeWidth={1.75} />}
                       onClick={() => void updateItem(item.id, { trashed: false })}
                     >
-                      从回收站恢复
+                      {t("libraryRestoreBtn")}
                     </Button>
                   )}
                 </div>

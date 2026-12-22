@@ -7,15 +7,20 @@ import type {
   ChatMessage,
   ClientBootstrapSnapshot,
   LibraryItem,
+  LiveVoiceSession,
   LoginResponse,
+  ModelProviderItem,
   OutcomeDecision,
   OutcomeRecord,
   PluginCenterSnapshot,
   RoutineRecord,
   SearchHit,
   SearchResponse,
+  ServerRuntimeConfig,
+  SettingsWorkspaceSnapshot,
   ToolApprovalPolicy,
   ToolCatalogMode,
+  VncTicketSession,
   WireProductEvent,
 } from "./types";
 
@@ -60,6 +65,11 @@ export interface WorkspaceApi {
     channelId: string,
     messageId: string,
     action: Record<string, unknown>,
+  ): Promise<ChannelDetailSnapshot>;
+  submitChannelSecret(
+    channelId: string,
+    messageId: string,
+    payload: { name: string; value: string; botId?: string | null; protected?: boolean },
   ): Promise<ChannelDetailSnapshot>;
 
   // Spec 006 Outcomes & Decision Inbox endpoints
@@ -109,6 +119,29 @@ export interface WorkspaceApi {
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
   ): Promise<PluginCenterSnapshot>;
   updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot>;
+
+  // Spec 012 Task 2.3 — Settings, VNC One-Time Ticket & Live Voice Opus
+  getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot>;
+  saveModelProvider(provider: ModelProviderItem): Promise<SettingsWorkspaceSnapshot>;
+  testModelProvider(providerId: string): Promise<SettingsWorkspaceSnapshot>;
+  updateServerRuntime(patch: Partial<ServerRuntimeConfig>): Promise<SettingsWorkspaceSnapshot>;
+  updateWebProvider(providerId: string, enabled: boolean): Promise<SettingsWorkspaceSnapshot>;
+  updateNotificationPrefs(
+    patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
+  ): Promise<SettingsWorkspaceSnapshot>;
+  issueVncTicket(botId: string): Promise<VncTicketSession>;
+  setVncControlMode(
+    ticketId: string,
+    mode: "observe" | "take_over" | "release",
+  ): Promise<VncTicketSession>;
+  startLiveVoice(
+    channelId: string,
+    mode: "direct" | "group",
+    mimeType: string,
+  ): Promise<LiveVoiceSession>;
+  interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession>;
+  toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession>;
+  stopLiveVoice(sessionId: string): Promise<void>;
 }
 
 export class HttpWorkspaceApi implements WorkspaceApi {
@@ -333,6 +366,26 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.getChannelDetail(channelId);
   }
 
+  async submitChannelSecret(
+    channelId: string,
+    messageId: string,
+    payload: { name: string; value: string; botId?: string | null; protected?: boolean },
+  ): Promise<ChannelDetailSnapshot> {
+    await this.request<unknown>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/secret`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          name: payload.name,
+          value: payload.value,
+          botId: payload.botId ?? undefined,
+          protected: payload.protected ?? true,
+        }),
+      },
+    );
+    return this.getChannelDetail(channelId);
+  }
+
   async listOutcomes(): Promise<OutcomeRecord[]> {
     const raw = await this.request<{ outcomes?: OutcomeRecord[] }>("/api/v0/outcomes", {
       method: "GET",
@@ -512,5 +565,98 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       body: JSON.stringify({ threshold }),
     });
     return this.getPluginCenter();
+  }
+
+  async getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot> {
+    return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings", { method: "GET" });
+  }
+
+  async saveModelProvider(provider: ModelProviderItem): Promise<SettingsWorkspaceSnapshot> {
+    return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings/model-providers", {
+      method: "POST",
+      body: JSON.stringify(provider),
+    });
+  }
+
+  async testModelProvider(providerId: string): Promise<SettingsWorkspaceSnapshot> {
+    return this.request<SettingsWorkspaceSnapshot>(
+      `/api/v0/settings/model-providers/${encodeURIComponent(providerId)}/test`,
+      { method: "POST" },
+    );
+  }
+
+  async updateServerRuntime(
+    patch: Partial<ServerRuntimeConfig>,
+  ): Promise<SettingsWorkspaceSnapshot> {
+    return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings/server-runtime", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async updateWebProvider(
+    providerId: string,
+    enabled: boolean,
+  ): Promise<SettingsWorkspaceSnapshot> {
+    return this.request<SettingsWorkspaceSnapshot>(
+      `/api/v0/settings/web-providers/${encodeURIComponent(providerId)}`,
+      { method: "PATCH", body: JSON.stringify({ enabled }) },
+    );
+  }
+
+  async updateNotificationPrefs(
+    patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
+  ): Promise<SettingsWorkspaceSnapshot> {
+    return this.request<SettingsWorkspaceSnapshot>("/api/v0/settings/notifications", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async issueVncTicket(botId: string): Promise<VncTicketSession> {
+    return this.request<VncTicketSession>(`/api/v0/computer/${encodeURIComponent(botId)}/vnc-ticket`, {
+      method: "POST",
+    });
+  }
+
+  async setVncControlMode(
+    ticketId: string,
+    mode: "observe" | "take_over" | "release",
+  ): Promise<VncTicketSession> {
+    return this.request<VncTicketSession>(`/api/v0/computer/vnc/${encodeURIComponent(ticketId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ mode }),
+    });
+  }
+
+  async startLiveVoice(
+    channelId: string,
+    mode: "direct" | "group",
+    mimeType: string,
+  ): Promise<LiveVoiceSession> {
+    return this.request<LiveVoiceSession>("/api/v0/voice/live/start", {
+      method: "POST",
+      body: JSON.stringify({ channelId, mode, mimeType }),
+    });
+  }
+
+  async interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession> {
+    return this.request<LiveVoiceSession>(
+      `/api/v0/voice/live/${encodeURIComponent(sessionId)}/interrupt`,
+      { method: "POST" },
+    );
+  }
+
+  async toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession> {
+    return this.request<LiveVoiceSession>(
+      `/api/v0/voice/live/${encodeURIComponent(sessionId)}/cascade-hud`,
+      { method: "PATCH", body: JSON.stringify({ active }) },
+    );
+  }
+
+  async stopLiveVoice(sessionId: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/voice/live/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
   }
 }

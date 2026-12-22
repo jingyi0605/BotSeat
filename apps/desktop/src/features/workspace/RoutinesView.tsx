@@ -1,15 +1,19 @@
 import { useEffect, useState } from "react";
 import { Calendar, CalendarClock, Copy, Play } from "lucide-react";
 import { Badge, Button, Card, Spinner, Switch } from "../../components/ui";
+import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
 import type { CalendarFeedConfig, RoutineRecord } from "../../lib/types";
 
 export interface RoutinesViewProps {
   api: WorkspaceApi | null;
+  locale?: Locale;
   enterprisePaused: boolean;
 }
 
-export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
+export function RoutinesView({ api, locale = "zh-CN", enterprisePaused }: RoutinesViewProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
   const [routines, setRoutines] = useState<RoutineRecord[]>([]);
   const [calendar, setCalendar] = useState<CalendarFeedConfig | null>(null);
   const [loading, setLoading] = useState(false);
@@ -49,7 +53,7 @@ export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
         <Spinner size={16} />
-        <span>加载例行任务与日程...</span>
+        <span>{t("routinesLoading")}</span>
       </div>
     );
   }
@@ -59,7 +63,7 @@ export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
       <div className="max-w-[920px] mx-auto space-y-5">
         <div className="flex items-center gap-2">
           <CalendarClock className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
-          <h2 className="text-h1 text-[var(--text-primary)]">例行任务（Cron / Interval / Event）与日程</h2>
+          <h2 className="text-h1 text-[var(--text-primary)]">{t("routinesTitle")}</h2>
         </div>
 
         <div className="space-y-3">
@@ -80,7 +84,8 @@ export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
                     </code>
                   </div>
                   <div className="text-caption text-[var(--text-tertiary)] tabular-nums">
-                    负责 Bot：{rt.botName} · 最近运行：{rt.lastRunAt}
+                    {t("routinesOwnerPrefix")} {rt.botName} · {t("routinesLastRunPrefix")}{" "}
+                    {rt.lastRunAt}
                   </div>
                 </div>
 
@@ -95,12 +100,12 @@ export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
                       void api.testRunRoutine(rt.id).then(replaceRoutine);
                     }}
                   >
-                    立即试跑
+                    {t("routinesTestRunBtn")}
                   </Button>
                   <Switch
                     checked={rt.enabled}
                     disabled={enterprisePaused}
-                    ariaLabel={`启用 ${rt.name}`}
+                    ariaLabel={`${t("routinesEnableAriaPrefix")} ${rt.name}`}
                     onCheckedChange={(checked) => {
                       if (!api) return;
                       void api.toggleRoutine(rt.id, checked).then(replaceRoutine);
@@ -137,16 +142,16 @@ export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-h2 text-[var(--text-primary)]">
                 <Calendar className="w-4 h-4 text-[var(--status-info-fg)]" strokeWidth={1.75} />
-                <span>iCalendar / CalDAV 日历订阅</span>
+                <span>{t("routinesCalendarTitle")}</span>
               </div>
               <Badge tone={calendar.enabled ? "success" : "neutral"} dot>
-                最近同步 {calendar.lastSyncedAt}
+                {t("routinesLastSyncPrefix")} {calendar.lastSyncedAt}
               </Badge>
             </div>
             <div className="space-y-2 text-body-sm">
               {[
-                { key: "ical", label: "iCalendar 订阅流 (.ics)", url: calendar.icalUrl },
-                { key: "caldav", label: "CalDAV 双向同步地址", url: calendar.caldavUrl },
+                { key: "ical", label: t("routinesIcalLabel"), url: calendar.icalUrl },
+                { key: "caldav", label: t("routinesCaldavLabel"), url: calendar.caldavUrl },
               ].map((row) => (
                 <div
                   key={row.key}
@@ -164,7 +169,7 @@ export function RoutinesView({ api, enterprisePaused }: RoutinesViewProps) {
                     leftIcon={<Copy strokeWidth={1.75} />}
                     onClick={() => copyText(row.key, row.url)}
                   >
-                    {copiedKey === row.key ? "已复制" : "复制"}
+                    {copiedKey === row.key ? t("copied") : t("copy")}
                   </Button>
                 </div>
               ))}

@@ -10,7 +10,6 @@ import {
   type ReactNode,
 } from "react";
 import { BotSeatApiError, HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
-import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import {
   buildAuthScope,
   hostBridge,
@@ -18,6 +17,21 @@ import {
   resolveApiBaseUrl,
   type HostBridge,
 } from "../lib/host-bridge";
+
+/**
+ * Demo Mode is opt-in and strictly separated from the production bundle:
+ * enabled in local dev/test, via `VITE_ENABLE_DEMO=true`, or `?demo=1`.
+ */
+export function isDemoModeAvailable(): boolean {
+  if (import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO === "true") {
+    return true;
+  }
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("demo") === "1";
+  }
+  return false;
+}
 import type {
   AuthConfigResponse,
   ConnectionMode,
@@ -51,7 +65,9 @@ export interface AuthContextValue {
   busy: boolean;
   enterprisePaused: boolean;
   api: WorkspaceApi | null;
+  bridge: HostBridge;
   isHostedWeb: boolean;
+  demoModeAvailable: boolean;
   probeServer: (serverUrl: string, connectToEnterprise: boolean) => Promise<void>;
   signIn: (username: string, password: string) => Promise<void>;
   enterDemoMode: (spaceKind: SpaceKind) => Promise<void>;
@@ -79,17 +95,17 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [enterprisePaused, setEnterprisePaused] = useState(false);
+  const [demoApiInstance, setDemoApiInstance] = useState<WorkspaceApi | null>(null);
 
   const tokenRef = useRef<string | null>(null);
   const sessionRef = useRef<ActiveSession | null>(null);
   sessionRef.current = session;
   tokenRef.current = session?.token ?? null;
 
-  const makeApi = useCallback(
-    (baseUrl: string, mode: ConnectionMode, spaceKind: SpaceKind, onUnauthorized: () => void): WorkspaceApi => {
-      if (mode === "demo") {
-        return new DemoWorkspaceApi(spaceKind);
-      }
+  const demoModeAvailable = isDemoModeAvailable();
+
+  const makeLiveApi = useCallback(
+    (baseUrl: string, onUnauthorized: () => void): WorkspaceApi => {
       if (createHttpApi) {
         return createHttpApi(baseUrl, () => tokenRef.current, onUnauthorized);
       }
@@ -107,11 +123,23 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     tokenRef.current = null;
     setEnterprisePaused(false);
     setSession(null);
+    setDemoApiInstance(null);
     if (clearStoredToken && active && active.mode === "live") {
-      try {
-        await bridge.clearAuthToken(active.authScope);
-      } catch {
-        // Ignore keyring cleanup errors during forced sign-out
+      // Clear BOTH the user-partitioned scope and the server-level `"session"` scope
+      // so desktop Keyring never resurrects an expired/signed-out credential on next probe.
+      const sessionScope = buildAuthScope({
+        spaceKind: active.spaceKind,
+        serverUrl: active.serverUrl,
+        enterpriseId: active.enterpriseId,
+        userId: "session",
+      });
+      const scopesToClear = new Set([active.authScope, sessionScope]);
+      for (const scope of scopesToClear) {
+        try {
+          await bridge.clearAuthToken(scope);
+        } catch {
+          // Ignore keyring cleanup errors during forced sign-out
+        }
       }
     }
     if (bridge.isHostedWeb) {
@@ -128,19 +156,17 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   }, [clearSessionInMemory]);
 
   const api = useMemo<WorkspaceApi | null>(() => {
+    if (session?.mode === "demo") {
+      return demoApiInstance;
+    }
     if (session) {
-      return makeApi(session.serverUrl, session.mode, session.spaceKind, handleUnauthorized);
+      return makeLiveApi(session.serverUrl, handleUnauthorized);
     }
     if (probedServerUrl) {
-      return makeApi(
-        probedServerUrl,
-        "live",
-        probedConfig?.space.spaceKind ?? (connectToEnterprise ? "enterprise" : "personal"),
-        handleUnauthorized,
-      );
+      return makeLiveApi(probedServerUrl, handleUnauthorized);
     }
     return null;
-  }, [session, probedServerUrl, probedConfig, connectToEnterprise, makeApi, handleUnauthorized]);
+  }, [session, demoApiInstance, probedServerUrl, makeLiveApi, handleUnauthorized]);
 
   const activateAuthenticatedSession = useCallback(
     async (params: {
@@ -216,12 +242,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       setErrorMessage(null);
 
       try {
-        const probeApi = makeApi(
-          resolvedUrl,
-          "live",
-          wantEnterprise ? "enterprise" : "personal",
-          handleUnauthorized,
-        );
+        const probeApi = makeLiveApi(resolvedUrl, handleUnauthorized);
         const config = await probeApi.getAuthConfig();
 
         // Enforce explicit personal/enterprise separation on desktop welcome flow
@@ -295,7 +316,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         setBusy(false);
       }
     },
-    [activateAuthenticatedSession, bridge, handleUnauthorized, makeApi],
+    [activateAuthenticatedSession, bridge, handleUnauthorized, makeLiveApi],
   );
 
   const signIn = useCallback(
@@ -309,21 +330,16 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       setErrorMessage(null);
 
       try {
-        const loginApi = makeApi(
-          probedServerUrl,
-          "live",
-          probedConfig.space.spaceKind,
-          handleUnauthorized,
-        );
+        const loginApi = makeLiveApi(probedServerUrl, handleUnauthorized);
         const res = await loginApi.login(username, password);
-        const authScope = buildAuthScope({
+        const sessionScope = buildAuthScope({
           spaceKind: probedConfig.space.spaceKind,
           serverUrl: probedServerUrl,
           enterpriseId: probedConfig.space.enterpriseId,
           userId: "session",
         });
-        // Persist under session scope so next probe restores seamlessly
-        await bridge.writeAuthToken(authScope, res.token).catch(() => {});
+        // Persist under unified server session scope so probe and sign-out/401 operate on the exact same key
+        await bridge.writeAuthToken(sessionScope, res.token).catch(() => {});
         await activateAuthenticatedSession({
           mode: "live",
           serverUrl: probedServerUrl,
@@ -344,20 +360,26 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         setBusy(false);
       }
     },
-    [activateAuthenticatedSession, bridge, handleUnauthorized, makeApi, probedConfig, probedServerUrl],
+    [activateAuthenticatedSession, bridge, handleUnauthorized, makeLiveApi, probedConfig, probedServerUrl],
   );
 
   const enterDemoMode = useCallback(
     async (spaceKind: SpaceKind) => {
+      if (!demoModeAvailable) {
+        return;
+      }
       setBusy(true);
       setErrorCode(null);
       setErrorMessage(null);
       try {
+        // Dynamically chunk DemoWorkspaceApi out of the default production entry bundle
+        const { DemoWorkspaceApi } = await import("../lib/demo-adapter");
         const demoApi = new DemoWorkspaceApi(spaceKind);
         const config = await demoApi.getAuthConfig();
         const loginRes = await demoApi.login(spaceKind === "enterprise" ? "zhoumingyuan" : "jackson");
         const demoUrl =
           spaceKind === "enterprise" ? "https://hub.xinghe.demo" : "http://127.0.0.1:8787";
+        setDemoApiInstance(demoApi);
         await activateAuthenticatedSession({
           mode: "demo",
           serverUrl: demoUrl,
@@ -370,7 +392,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         setBusy(false);
       }
     },
-    [activateAuthenticatedSession],
+    [activateAuthenticatedSession, demoModeAvailable],
   );
 
   const signOut = useCallback(async () => {
@@ -442,7 +464,9 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       busy,
       enterprisePaused,
       api,
+      bridge,
       isHostedWeb: bridge.isHostedWeb,
+      demoModeAvailable,
       probeServer,
       signIn,
       enterDemoMode,
@@ -462,7 +486,8 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       busy,
       enterprisePaused,
       api,
-      bridge.isHostedWeb,
+      bridge,
+      demoModeAvailable,
       probeServer,
       signIn,
       enterDemoMode,

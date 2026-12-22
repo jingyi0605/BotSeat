@@ -202,6 +202,9 @@ export type ChatInteractiveCard =
   | {
       kind: "secret_input";
       cardId: string;
+      secretName: string;
+      botId?: string | null;
+      protected?: boolean;
       title: string;
       hint: string;
       fieldLabel: string;
@@ -386,4 +389,129 @@ export interface PluginCenterSnapshot {
   plugins: PluginItem[];
   lazyThreshold: number;
   tools: LazyToolEntry[];
+}
+
+// ============================================================================
+// Spec 012 Task 2.3 — Settings, VNC Takeover, Live Voice, Shortcuts & Notify
+// ============================================================================
+
+export type SandboxMode = "none" | "docker" | "local-vm" | "e2b" | "daytona" | "boat" | "wuying";
+
+export interface ModelProviderItem {
+  id: string;
+  name: string;
+  presetKey: string;
+  baseUrl: string;
+  defaultModel: string;
+  thinkingLevel: "off" | "low" | "medium" | "high";
+  enabled: boolean;
+  lastTestedStatus?: "ok" | "error" | null;
+}
+
+export interface TokenUsageSnapshot {
+  status: "ready" | "syncing" | "unavailable";
+  periodLabel: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalRequests?: number | null;
+  quotaLabel?: string | null;
+}
+
+export interface WebProviderItem {
+  id: string;
+  name: string;
+  category: "search" | "fetch" | "browser";
+  endpoint: string;
+  enabled: boolean;
+  enterpriseLocked?: boolean;
+}
+
+export interface ServerRuntimeConfig {
+  sandboxMode: SandboxMode;
+  cloudDesktopResolution: "1280x800" | "1440x900" | "1920x1080";
+  remoteAccessMode: "local" | "proxy" | "tailscale";
+  instanceVersion: string;
+  desktopVersion: string;
+  updateTrack: "stable" | "beta";
+}
+
+export interface SettingsWorkspaceSnapshot {
+  modelProviders: ModelProviderItem[];
+  tokenUsage: TokenUsageSnapshot;
+  voiceNotes: {
+    enabled: boolean;
+    autoTranscribe: boolean;
+    language: string;
+    modelName?: string | null;
+  };
+  serverRuntime: ServerRuntimeConfig;
+  webProviders: WebProviderItem[];
+  notifications: {
+    enabled: boolean;
+    throttleSeconds: number;
+    soundEnabled: boolean;
+    onlyWhenUnfocused: boolean;
+  };
+  localComputer: {
+    deviceName: string;
+    screenControlAuthorized: boolean;
+  };
+}
+
+export type VncControlState = "disconnected" | "observing" | "taking_over" | "controlling";
+
+export interface VncTicketSession {
+  ticketId: string;
+  wsUrl: string;
+  expiresAt: string;
+  botId: string;
+  botName: string;
+  resolution: string;
+  fps: number;
+  latencyMs: number;
+  state: VncControlState;
+  activeAppTitle: string;
+  currentStepLabel: string;
+}
+
+export interface LiveVoiceTranscriptLine {
+  id: string;
+  speaker: "user" | "bot";
+  speakerName: string;
+  text: string;
+  timestamp: string;
+  interrupted?: boolean;
+}
+
+export interface LiveVoiceSession {
+  sessionId: string;
+  channelId: string;
+  mode: "direct" | "group";
+  state: "idle" | "connecting" | "live" | "muted" | "interrupted";
+  codec: "opus" | "aac";
+  mimeType: string;
+  wsUrl: string;
+  cascadeScreenHudActive: boolean;
+  activeSpeaker?: string | null;
+  transcripts: LiveVoiceTranscriptLine[];
+}
+
+export interface NotificationRequestPayload {
+  channelId: string;
+  messageId?: string;
+  threadId?: string;
+  title: string;
+  body: string;
+  forceWhenFocused?: boolean;
+}
+
+export interface NotificationDispatchResult {
+  shown: boolean;
+  suppressedReason?: string | null;
+}
+
+export interface NotificationClickPayload {
+  channelId: string;
+  messageId?: string;
+  threadId?: string;
 }
