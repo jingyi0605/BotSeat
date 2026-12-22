@@ -538,7 +538,7 @@
   - 对应设计：`design.md` §2.3.6、§3.2.7、§3.3.7、§6.6、`docs/ipc-and-ui-contracts.md` §6.1
 
 - [ ] 6.2 实现托管 Web 免地址登录、非安全 HTTP 兼容与移动浏览器 `100dvh`/安全区响应式适配
-  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `--z-backdrop`/`--bg-scrim` 遮罩、移动端抽屉自动收起、`bs-touch-target`、`AttachmentPreviewModal` 全屏安全区、`--app-vh` 单次扣减防双重挤压与真实组件渲染单测；iOS Safari / Android Chrome 真机走查待实机补齐）
+  - 状态：IN_PROGRESS（已完成 2 轮独立复核并闭环 `--z-backdrop`/`--bg-scrim` 遮罩、移动端抽屉自动收起、`bs-touch-target`、`AttachmentPreviewModal` 全屏安全区、`--app-vh` 单次扣减防双重挤压，以及真实 `botseat-daemon` + PG17 + Chromium `1366×860` / `375×812` 11/11 全链路实测与移动端右侧抽屉/顶部栏重叠修复；物理 iOS Safari / Android Chrome 真机走查待实机补齐）
   - 这一步到底做什么：在前端落地统一 `isHostedWebMode()` 判定（锁定 `API_BASE = window.location.origin`，跳过服务器地址/本地部署页直达账号密码登录并识别个人/企业空间，隐藏桌面专属设置项与版本误报）；实现 `localStorage` 令牌持久化与跨标签页 `storage` 同步登出；补齐非安全 HTTP 上下文 `crypto.randomUUID` polyfill 与麦克风安全上下文降级提示；完成移动浏览器 `<meta viewport>`（`viewport-fit=cover, interactive-widget=resizes-content`）、`100dvh` + `visualViewport` 软键盘防遮挡、`env(safe-area-inset-*)` 灵动岛/手势条适配、窄屏抽屉式侧边栏与 `>= 44×44px` 触控热区。
   - 做完你能看到什么：电脑浏览器和手机浏览器（iOS Safari / Android Chrome）打开服务器地址都免填地址直接输账号密码登录，局域网 HTTP 也能正常登录聊天不报错，手机端弹起输入法时输入框稳稳贴在键盘上方不被挡住。
   - 先依赖什么：6.1
@@ -585,7 +585,7 @@
 ### 最终检查
 
 - [ ] 6.4 最终检查点（`Spec 012` 全量验收，覆盖 `FP-083` ～ `FP-089`、`FP-100`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（已完成 `docs/acceptance-checklist.md` 与 `docs/acceptance-result.md` 归档，并记录全部自动化门禁与真实 `botseat-daemon` + PG17 + Chromium 11/11 实测证据；待物理 macOS 26/27、Windows 11、iOS/Android 真机走查及首次带正式签名/公证密钥 CI 首跑补齐后勾选结项）
   - 这一步到底做什么：对照 `requirements.md`、`design.md` §7.4 验证映射表和 `FP-083` ～ `FP-089`、`FP-100` 逐项核对实测证据，把真机视觉、macOS 26/27 零崩溃、预算数据与自动化测试结果写入验收记录。
   - 做完你能看到什么：一份证据完备的 `acceptance-result.md`，证明轻量化 Tauri 液态玻璃桌面端与托管 Web 端已达到正式交付标准。
   - 先依赖什么：6.3
