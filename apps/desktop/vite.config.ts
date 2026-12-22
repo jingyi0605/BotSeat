@@ -7,6 +7,9 @@ export default defineConfig({
   base: "./",
   server: {
     host: "0.0.0.0",
+    proxy: process.env.VITE_DEV_API_PROXY
+      ? { "/api": { target: process.env.VITE_DEV_API_PROXY, ws: true } }
+      : undefined,
   },
   plugins: [react(), tailwindcss()],
   esbuild: {

@@ -58,7 +58,12 @@ export function SignInFlow({
     resetToWelcome,
   } = useAuth();
 
-  const [serverUrl, setServerUrl] = useState(probedServerUrl || "http://127.0.0.1:8787");
+  const [serverUrl, setServerUrl] = useState(
+    probedServerUrl ||
+      (import.meta.env.DEV && import.meta.env.VITE_DEV_API_PROXY
+        ? window.location.origin
+        : "http://127.0.0.1:8787"),
+  );
   const [wantEnterprise, setWantEnterprise] = useState(initialEnterprise);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
