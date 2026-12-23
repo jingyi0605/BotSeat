@@ -364,7 +364,16 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
 
       // Clicking "Connect apps" expands the pill and navigates to Plugins
       const connectAppsBtn = screen.getByTestId("sidebar-connect-apps");
+      const sidebarFooter = connectAppsBtn.closest(".bs-sidebar-footer")!;
       expect(connectAppsBtn.getAttribute("data-expanded")).toBeNull();
+      expect(sidebarFooter.getAttribute("data-connect-expanded")).toBeNull();
+      // Hover expands the pill and hides account text in lockstep
+      fireEvent.pointerEnter(connectAppsBtn, { pointerType: "mouse" });
+      expect(connectAppsBtn.getAttribute("data-expanded")).toBe("true");
+      expect(sidebarFooter.getAttribute("data-connect-expanded")).toBe("true");
+      fireEvent.pointerLeave(connectAppsBtn, { pointerType: "mouse" });
+      expect(connectAppsBtn.getAttribute("data-expanded")).toBeNull();
+      expect(sidebarFooter.getAttribute("data-connect-expanded")).toBeNull();
       fireEvent.click(connectAppsBtn);
       expect(connectAppsBtn.getAttribute("data-expanded")).toBe("true");
 

@@ -587,6 +587,21 @@ export function WorkspaceShell({
   });
   const sidebarPresence = usePresence(!sidebarCollapsed, 340);
   const inspectorPresence = usePresence(inspectorOpen, 340);
+  // Single source of truth for the footer "Connect apps" pill: drives both the
+  // pill expansion and hiding the account text, so the two never desync.
+  const [connectHover, setConnectHover] = useState(false);
+  const [connectFocus, setConnectFocus] = useState(false);
+  const connectExpanded = activeSection === "plugins" || connectHover || connectFocus;
+  useEffect(() => {
+    if (sidebarPresence.shown) return;
+    setConnectHover(false);
+    setConnectFocus(false);
+  }, [sidebarPresence.shown]);
+  useEffect(() => {
+    const reset = () => setConnectHover(false);
+    window.addEventListener("blur", reset);
+    return () => window.removeEventListener("blur", reset);
+  }, []);
   const [searchQuery, setSearchQuery] = useState("");
   const [inspectorTab, setInspectorTab] = useState<"activity" | "vnc" | "voice">("activity");
   const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView>({
@@ -1539,7 +1554,10 @@ export function WorkspaceShell({
           </div>
 
           {/* Floating Bottom Account Bar & Spring-Expanding "Connect apps" Pill */}
-          <div className="bs-sidebar-footer">
+          <div
+            className="bs-sidebar-footer"
+            data-connect-expanded={connectExpanded ? "true" : undefined}
+          >
             <div className="bs-sidebar-footer-bar">
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -1664,9 +1682,17 @@ export function WorkspaceShell({
             <button
               type="button"
               data-testid="sidebar-connect-apps"
-              data-expanded={activeSection === "plugins" ? "true" : undefined}
+              data-expanded={connectExpanded ? "true" : undefined}
               aria-label={t("connectAppsBtn")}
               aria-pressed={activeSection === "plugins"}
+              onPointerEnter={(e) => {
+                if (e.pointerType !== "touch") setConnectHover(true);
+              }}
+              onPointerLeave={() => setConnectHover(false)}
+              onFocus={(e) => {
+                setConnectFocus(e.currentTarget.matches(":focus-visible"));
+              }}
+              onBlur={() => setConnectFocus(false)}
               onClick={() => {
                 setActiveSection("plugins");
                 closeSidebarOnMobile();
