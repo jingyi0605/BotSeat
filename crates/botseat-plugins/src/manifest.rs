@@ -378,6 +378,9 @@ pub struct PluginManifest {
     pub icon_data_url: Option<String>,
     #[serde(default)]
     pub personal_mode_only: bool,
+    /// Plugin author / publisher shown in the plugin detail page (built-ins use `BotSeat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     #[serde(default)]
     pub connections: Vec<PluginConnectorDef>,
     #[serde(default)]
@@ -389,6 +392,9 @@ pub struct PluginManifest {
     #[serde(default)]
     pub runtime_assets: Vec<RuntimeAssetPin>,
 }
+
+/// Author recorded on every built-in plugin manifest.
+pub const BUILTIN_PLUGIN_AUTHOR: &str = "BotSeat";
 
 /// Extracted and verified in-memory representation of a plugin package.
 #[derive(Debug, Clone)]

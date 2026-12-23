@@ -250,6 +250,7 @@ fn plugin_card(
         "source": plugin_source_for_key(&m.key),
         "description": m.description,
         "personalModeOnly": m.personal_mode_only,
+        "author": m.author,
         "enterpriseLocked": enterprise_locked,
         "installed": installed,
         "logoUrl": m.icon_data_url,
@@ -1314,6 +1315,7 @@ pub async fn import_custom_mcp(
             components: vec![ComponentKind::Mcp],
             icon_data_url: None,
             personal_mode_only: false,
+            author: None,
             connections: vec![PluginConnectorDef {
                 id: "custom".to_owned(),
                 transport: match srv.transport {
@@ -1507,4 +1509,16 @@ async fn collect_existing_global_envs(
         }
     }
     Ok(envs)
+}
+
+#[cfg(test)]
+mod author_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_plugin_cards_expose_botseat_author() {
+        let email = find_builtin_manifest("email").expect("built-in email plugin");
+        let card = plugin_card(&email, false, &[], false);
+        assert_eq!(card["author"], "BotSeat");
+    }
 }

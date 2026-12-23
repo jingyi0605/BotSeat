@@ -7,12 +7,12 @@ use botseat_core::CoreError;
 use serde_json::json;
 
 use crate::manifest::{
-    ComponentKind, ConnectorAuth, ConnectorDeviceLinkDef, ConnectorDraftsDef, ConnectorEventsDef,
-    ConnectorMessagingDef, ConnectorMessagingInboundDef, ConnectorMessagingOutboundDef,
-    ConnectorNotificationsDef, ConnectorSetupDef, ConnectorStorageDef, ConnectorTransport,
-    ConnectorWorkTrackingDef, PluginConnectorDef, PluginEventSourceKind, PluginFieldDef,
-    PluginLocalizedText, PluginManifest, PluginSkillDef, PluginToolDef, RuntimeAssetPin, ToolRisk,
-    apply_locale_overlay, validate_manifest,
+    BUILTIN_PLUGIN_AUTHOR, ComponentKind, ConnectorAuth, ConnectorDeviceLinkDef,
+    ConnectorDraftsDef, ConnectorEventsDef, ConnectorMessagingDef, ConnectorMessagingInboundDef,
+    ConnectorMessagingOutboundDef, ConnectorNotificationsDef, ConnectorSetupDef,
+    ConnectorStorageDef, ConnectorTransport, ConnectorWorkTrackingDef, PluginConnectorDef,
+    PluginEventSourceKind, PluginFieldDef, PluginLocalizedText, PluginManifest, PluginSkillDef,
+    PluginToolDef, RuntimeAssetPin, ToolRisk, apply_locale_overlay, validate_manifest,
 };
 use botseat_core::storage::{StorageCapabilities, StorageProviderKind};
 
@@ -166,6 +166,7 @@ fn notify_manifest(
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: key.to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -240,6 +241,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "wechat".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -313,6 +315,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "feishu-bot".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -410,6 +413,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "dingtalk-bot".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -504,6 +508,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Skills],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: Vec::new(),
         skills: vec![PluginSkillDef {
             slug: "dingtalk-workspace".to_owned(),
@@ -541,6 +546,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "email".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -651,6 +657,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp, ComponentKind::Skills],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "bitwarden".to_owned(),
             transport: ConnectorTransport::Builtin,
@@ -710,6 +717,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp, ComponentKind::Skills],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "notion".to_owned(),
             transport: ConnectorTransport::Http,
@@ -772,6 +780,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "github".to_owned(),
             transport: ConnectorTransport::Http,
@@ -829,6 +838,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "webdav-nas".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -941,6 +951,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "google-drive".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1014,6 +1025,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "onedrive".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1087,6 +1099,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "synology-nas".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1162,6 +1175,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "fnos-nas".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1238,6 +1252,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "smb-nas".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1316,6 +1331,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "nfs-nas".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1392,6 +1408,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "baidu-netdisk".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1465,6 +1482,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "aliyun-drive".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1538,6 +1556,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "dropbox".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1611,6 +1630,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "box-drive".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1684,6 +1704,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "alist-drive".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1760,6 +1781,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "nextcloud-nas".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1835,6 +1857,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "s3-storage".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1912,6 +1935,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "siyuan".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -1979,6 +2003,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "home-assistant".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -2061,6 +2086,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "dsh-web".to_owned(),
             transport: ConnectorTransport::Http,
@@ -2162,6 +2188,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "codex-host".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -2227,6 +2254,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "amap".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -2282,6 +2310,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "openstreetmap".to_owned(),
             transport: ConnectorTransport::Stdio,
@@ -2493,6 +2522,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: true,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: vec![PluginConnectorDef {
             id: "t3-code".to_owned(),
             transport: ConnectorTransport::Stdio,

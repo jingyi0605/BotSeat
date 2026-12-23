@@ -341,6 +341,7 @@ pub async fn import_openapi_connector(
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: None,
         connections: vec![PluginConnectorDef {
             id: "openapi".to_owned(),
             transport: ConnectorTransport::Http,
@@ -966,6 +967,7 @@ pub async fn connect_pipedream_app(
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: None,
         connections: vec![PluginConnectorDef {
             id: "pipedream".to_owned(),
             transport: ConnectorTransport::Http,
@@ -1128,6 +1130,7 @@ pub async fn connect_composio_app(
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: None,
         connections: vec![PluginConnectorDef {
             id: "composio".to_owned(),
             transport: ConnectorTransport::Http,

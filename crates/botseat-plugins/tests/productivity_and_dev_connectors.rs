@@ -23,6 +23,20 @@ async fn spawn_mock_server(app: Router) -> String {
 }
 
 #[test]
+fn every_builtin_plugin_is_authored_by_botseat() {
+    let catalog = botseat_plugins::connectors::builtin_plugin_catalog();
+    assert!(!catalog.is_empty());
+    for manifest in catalog {
+        assert_eq!(
+            manifest.author.as_deref(),
+            Some("BotSeat"),
+            "built-in plugin '{}' must declare author BotSeat",
+            manifest.key
+        );
+    }
+}
+
+#[test]
 fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
     let count = validate_builtin_catalog().expect("entire built-in catalog must pass validation");
     assert_eq!(count, 40);

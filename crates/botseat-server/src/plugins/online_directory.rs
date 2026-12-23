@@ -1030,6 +1030,7 @@ pub async fn install_online_directory_app(
                 components: vec![ComponentKind::Mcp],
                 icon_data_url: app.icon_url.clone(),
                 personal_mode_only: false,
+                author: None,
                 connections: vec![PluginConnectorDef {
                     id: "remote".to_owned(),
                     transport: ConnectorTransport::Http,
@@ -1216,6 +1217,7 @@ pub async fn install_online_directory_app(
                 components: vec![ComponentKind::Mcp],
                 icon_data_url: app.icon_url.clone(),
                 personal_mode_only: true,
+                author: None,
                 connections: vec![PluginConnectorDef {
                     id: "local".to_owned(),
                     transport: ConnectorTransport::Stdio,

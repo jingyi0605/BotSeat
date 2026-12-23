@@ -42,6 +42,7 @@ fn sample_manifest() -> PluginManifest {
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
         personal_mode_only: false,
+        author: None,
         connections: vec![PluginConnectorDef {
             id: "main".to_owned(),
             transport: ConnectorTransport::Http,
