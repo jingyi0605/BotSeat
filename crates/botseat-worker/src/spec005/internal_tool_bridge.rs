@@ -61,15 +61,19 @@ pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<Too
             return Vec::new();
         }
         let forbidden = parent_only_tools_for(stype);
-        return vec![
+        let mut sub_tools = vec![
             tool_recall_memory(),
             tool_todo_write(),
             tool_list_agents(),
             tool_list_sections(),
-        ]
-        .into_iter()
-        .filter(|t| !forbidden.contains(&t.name.as_str()))
-        .collect();
+        ];
+        if ctx.channel_id.is_some() {
+            sub_tools.push(tool_read_channel_attachment());
+        }
+        return sub_tools
+            .into_iter()
+            .filter(|t| !forbidden.contains(&t.name.as_str()))
+            .collect();
     }
 
     let is_bg = ctx.is_background_automation();
@@ -110,6 +114,7 @@ pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<Too
     tools.push(tool_send_to_agent());
 
     if ctx.channel_id.is_some() {
+        tools.push(tool_read_channel_attachment());
         tools.push(tool_request_user_form());
         tools.push(tool_react_to_message());
     }
@@ -555,6 +560,35 @@ fn tool_update_avatar() -> ToolDescriptor {
                 }
             },
             "required": ["action"]
+        }),
+    )
+}
+
+fn tool_read_channel_attachment() -> ToolDescriptor {
+    desc(
+        "ReadChannelAttachment",
+        "internal:chat",
+        "Read the actual content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PDF text, and image preview).",
+        json!({
+            "type": "object",
+            "properties": {
+                "assetSha256": {
+                    "type": "string",
+                    "description": "64-character lowercase SHA-256 digest shown in [Attached files: ... (assetSha256: ...)]"
+                },
+                "offsetChars": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional character offset for paginated reading of large documents"
+                },
+                "maxChars": {
+                    "type": "integer",
+                    "minimum": 256,
+                    "maximum": 65536,
+                    "description": "Maximum characters to return per call (default 32768)"
+                }
+            },
+            "required": ["assetSha256"]
         }),
     )
 }

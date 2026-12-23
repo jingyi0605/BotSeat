@@ -2647,9 +2647,486 @@ pub async fn post_internal_tool_call(
             })))
         }
 
+        "ReadChannelAttachment" => {
+            let sha = req
+                .arguments
+                .get("assetSha256")
+                .or_else(|| req.arguments.get("sha256"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_asset_sha256",
+                        "ReadChannelAttachment requires a valid 64-character hex assetSha256",
+                    )
+                })?;
+
+            // Scope guard: asset MUST belong to a message attachment in the current channel
+            // OR to a library entry owned by this bot's owner and bound to this bot (or shared).
+            let mut authorized = false;
+            if let Some(cid) = effective_channel_id {
+                let in_channel: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1 FROM channel_messages m,
+                             LATERAL jsonb_array_elements(
+                                 CASE WHEN jsonb_typeof(m.metadata->'attachments') = 'array'
+                                      THEN m.metadata->'attachments'
+                                      ELSE '[]'::jsonb END
+                             ) AS att
+                        WHERE m.channel_id = $1
+                          AND (
+                              LOWER(COALESCE(att->>'sha256', '')) = $2
+                              OR LOWER(COALESCE(att->>'assetRef', '')) = 'asset:' || $2
+                          )
+                    )
+                    "#,
+                )
+                .bind(cid)
+                .bind(&sha)
+                .fetch_one(&state.pool)
+                .await?;
+                if in_channel {
+                    authorized = true;
+                }
+            }
+            if !authorized {
+                let in_library: bool = sqlx::query_scalar(
+                    r#"
+                    SELECT EXISTS(
+                        SELECT 1 FROM library_entries
+                        WHERE owner_id = $1
+                          AND (
+                              bot_id = $2
+                              OR (bot_id IS NULL AND source_kind <> 'chat_attachment')
+                          )
+                          AND LOWER(COALESCE(asset_sha256, '')) = $3
+                          AND trashed_at IS NULL
+                    )
+                    "#,
+                )
+                .bind(&bot.owner_user_id)
+                .bind(bot.id)
+                .bind(&sha)
+                .fetch_one(&state.pool)
+                .await?;
+                if in_library {
+                    authorized = true;
+                }
+            }
+            if !authorized {
+                return Err(ApiError::forbidden(
+                    "attachment_access_denied",
+                    "Asset is not attached to the current channel or this bot's library",
+                ));
+            }
+
+            let meta = state
+                .assets
+                .get_metadata(&state.pool, &sha)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found("asset_not_found", "Attachment asset not found")
+                })?;
+            let blob_path = state.assets.blob_path(&sha);
+            let raw_bytes = tokio::fs::read(&blob_path).await.map_err(|_| {
+                ApiError::not_found("asset_not_found", "Attachment file missing on disk")
+            })?;
+
+            let offset_chars = req
+                .arguments
+                .get("offsetChars")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            let max_chars = req
+                .arguments
+                .get("maxChars")
+                .and_then(Value::as_u64)
+                .unwrap_or(32_768)
+                .clamp(256, 65_536) as usize;
+
+            let result = extract_channel_attachment_content(
+                &sha,
+                meta.file_name.as_deref(),
+                &meta.mime_type,
+                meta.byte_size,
+                &raw_bytes,
+                offset_chars,
+                max_chars,
+            )?;
+            Ok(Json(json!({ "ok": true, "result": result })))
+        }
+
+        "StorageExecute" => {
+            let connection_id = req
+                .arguments
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_request", "StorageExecute requires connectionId")
+                })?;
+            let tool_name = req
+                .arguments
+                .get("toolName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_request", "StorageExecute requires toolName")
+                })?;
+            let call_id = req
+                .arguments
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("st-{}", Uuid::now_v7().simple()));
+            let inner_args = req
+                .arguments
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let is_research_ro = effective_is_subagent
+                && effective_subagent_type
+                    .as_deref()
+                    .is_some_and(|st| st.eq_ignore_ascii_case("research_readonly"));
+
+            let out = crate::plugins::storage_service::execute_bot_storage_tool(
+                &state,
+                crate::plugins::storage_service::BotStorageToolCall {
+                    auth_user_id: &bot.owner_user_id,
+                    space_type: state.config.space_env.space_type,
+                    enterprise_id: state.config.space_env.enterprise_id.clone(),
+                    connection_id,
+                    tool_name,
+                    arguments: &inner_args,
+                    call_id: &call_id,
+                    bot_id: Some(bot.id),
+                    run_id: req.run_id,
+                    claimed_research_readonly: is_research_ro,
+                    approval_already_consumed: false,
+                },
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": out })))
+        }
+
         other => Err(ApiError::not_found(
             "tool_not_found",
             format!("Unknown or unsupported internal tool '{other}'"),
         )),
     }
+}
+
+fn slice_chars_paginated(
+    text: &str,
+    offset_chars: usize,
+    max_chars: usize,
+) -> (String, usize, bool) {
+    let total_chars = text.chars().count();
+    let content: String = text.chars().skip(offset_chars).take(max_chars).collect();
+    let truncated = offset_chars.saturating_add(max_chars) < total_chars;
+    (content, total_chars, truncated)
+}
+
+fn extract_docx_text(raw_bytes: &[u8]) -> Option<String> {
+    let cursor = std::io::Cursor::new(raw_bytes);
+    let mut archive = zip::ZipArchive::new(cursor).ok()?;
+    let mut xml_file = archive.by_name("word/document.xml").ok()?;
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut xml_file, &mut xml).ok()?;
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut out = String::new();
+    let mut in_text = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(e)) => {
+                let local = e.local_name().as_ref().to_owned();
+                if local == "t" {
+                    in_text = true;
+                } else if local == "p" && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Ok(quick_xml::events::Event::Text(t)) if in_text => {
+                let raw = t.into_inner();
+                let unescaped = quick_xml::escape::unescape(&raw)
+                    .unwrap_or(std::borrow::Cow::Borrowed(raw.as_ref()));
+                out.push_str(&unescaped);
+            }
+            Ok(quick_xml::events::Event::End(e)) => {
+                let local = e.local_name().as_ref().to_owned();
+                if local == "t" {
+                    in_text = false;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Some(out.trim().to_owned())
+}
+
+fn extract_xlsx_text(raw_bytes: &[u8]) -> Option<String> {
+    use calamine::{Reader, Xlsx};
+    let cursor = std::io::Cursor::new(raw_bytes);
+    let mut wb: Xlsx<_> = calamine::open_workbook_from_rs(cursor).ok()?;
+    let names = wb.sheet_names().to_vec();
+    let mut out = String::new();
+    for sheet in names {
+        if let Ok(range) = wb.worksheet_range(&sheet) {
+            out.push_str(&format!("## Sheet: {sheet}\n"));
+            for row in range.rows().take(500) {
+                let cells: Vec<String> = row.iter().map(|c| c.to_string()).collect();
+                if cells.iter().any(|c| !c.trim().is_empty()) {
+                    out.push_str(&cells.join("\t"));
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    Some(out.trim().to_owned())
+}
+
+fn extract_pdf_text_from_chunk(chunk: &[u8], parts: &mut Vec<String>) {
+    let lossy = String::from_utf8_lossy(chunk);
+    let bytes = lossy.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut cur = String::new();
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let next = bytes[i + 1] as char;
+                    match next {
+                        'n' => cur.push('\n'),
+                        'r' => cur.push('\r'),
+                        't' => cur.push('\t'),
+                        other => cur.push(other),
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'(' {
+                    depth += 1;
+                    cur.push('(');
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        cur.push(')');
+                    }
+                } else {
+                    cur.push(bytes[i] as char);
+                }
+                i += 1;
+            }
+            let trimmed = cur.trim();
+            if trimmed.len() >= 2
+                && trimmed
+                    .chars()
+                    .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+            {
+                parts.push(trimmed.to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn extract_pdf_text_best_effort(raw_bytes: &[u8]) -> String {
+    use std::io::Read;
+
+    const MAX_STREAMS: usize = 64;
+    const MAX_DECOMPRESSED_PER_STREAM: u64 = 2 * 1024 * 1024;
+
+    let mut parts: Vec<String> = Vec::new();
+    // 1. Decompress standard FlateDecode (`stream` ... `endstream`) content streams
+    let needle = b"stream";
+    let end_needle = b"endstream";
+    let mut pos = 0usize;
+    let mut decoded_streams = 0usize;
+    while pos + needle.len() < raw_bytes.len() && decoded_streams < MAX_STREAMS {
+        let Some(rel) = raw_bytes[pos..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            break;
+        };
+        let mut s_start = pos + rel + needle.len();
+        // Skip `endstream` false positives (preceded by "end")
+        if pos + rel >= 3 && &raw_bytes[pos + rel - 3..pos + rel] == b"end" {
+            pos = s_start;
+            continue;
+        }
+        if s_start < raw_bytes.len() && raw_bytes[s_start] == b'\r' {
+            s_start += 1;
+        }
+        if s_start < raw_bytes.len() && raw_bytes[s_start] == b'\n' {
+            s_start += 1;
+        } else {
+            pos = s_start;
+            continue;
+        }
+        let Some(end_rel) = raw_bytes[s_start..]
+            .windows(end_needle.len())
+            .position(|w| w == end_needle)
+        else {
+            break;
+        };
+        let stream_slice = &raw_bytes[s_start..s_start + end_rel];
+        let mut decoder =
+            flate2::read::ZlibDecoder::new(stream_slice).take(MAX_DECOMPRESSED_PER_STREAM);
+        let mut decompressed = Vec::new();
+        if decoder.read_to_end(&mut decompressed).is_ok() && !decompressed.is_empty() {
+            extract_pdf_text_from_chunk(&decompressed, &mut parts);
+            decoded_streams += 1;
+        }
+        pos = s_start + end_rel + end_needle.len();
+    }
+
+    // 2. Also scan uncompressed literal PDF text tokens when FlateDecode yielded nothing
+    if parts.is_empty() {
+        extract_pdf_text_from_chunk(raw_bytes, &mut parts);
+    }
+    parts.join("\n")
+}
+
+fn extract_channel_attachment_content(
+    sha256: &str,
+    file_name: Option<&str>,
+    mime_type: &str,
+    byte_size: i64,
+    raw_bytes: &[u8],
+    offset_chars: usize,
+    max_chars: usize,
+) -> ApiResult<Value> {
+    let lower_mime = mime_type.to_ascii_lowercase();
+    let lower_name = file_name.unwrap_or("").to_ascii_lowercase();
+
+    // 1. Image vision preview
+    if (lower_mime.starts_with("image/")
+        || lower_name.ends_with(".png")
+        || lower_name.ends_with(".jpg")
+        || lower_name.ends_with(".jpeg")
+        || lower_name.ends_with(".webp")
+        || lower_name.ends_with(".gif"))
+        && raw_bytes.len() <= 10 * 1024 * 1024
+        && let Ok(info) = inspect_image_for_vision(raw_bytes)
+    {
+        let mut res = json!({
+            "kind": "image",
+            "assetSha256": sha256,
+            "fileName": file_name,
+            "mimeType": info.mime_type,
+            "byteSize": byte_size,
+            "width": info.width,
+            "height": info.height,
+        });
+        if let Some(preview) = info.preview_image {
+            res["previewBase64"] = json!(preview.data_base64);
+            res["previewMimeType"] = json!(preview.mime_type);
+        }
+        return Ok(res);
+    }
+
+    // 2. DOCX
+    if (lower_name.ends_with(".docx")
+        || lower_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        && let Some(text) = extract_docx_text(raw_bytes)
+    {
+        let (content, total_chars, truncated) =
+            slice_chars_paginated(&text, offset_chars, max_chars);
+        return Ok(json!({
+            "kind": "text",
+            "assetSha256": sha256,
+            "fileName": file_name,
+            "mimeType": mime_type,
+            "byteSize": byte_size,
+            "content": content,
+            "totalChars": total_chars,
+            "truncated": truncated,
+        }));
+    }
+
+    // 3. XLSX
+    if (lower_name.ends_with(".xlsx") || lower_mime.contains("spreadsheetml"))
+        && let Some(text) = extract_xlsx_text(raw_bytes)
+    {
+        let (content, total_chars, truncated) =
+            slice_chars_paginated(&text, offset_chars, max_chars);
+        return Ok(json!({
+            "kind": "text",
+            "assetSha256": sha256,
+            "fileName": file_name,
+            "mimeType": mime_type,
+            "byteSize": byte_size,
+            "content": content,
+            "totalChars": total_chars,
+            "truncated": truncated,
+        }));
+    }
+
+    // 4. PDF
+    if lower_name.ends_with(".pdf") || lower_mime == "application/pdf" {
+        let extracted = extract_pdf_text_best_effort(raw_bytes);
+        if !extracted.trim().is_empty() {
+            let (content, total_chars, truncated) =
+                slice_chars_paginated(&extracted, offset_chars, max_chars);
+            return Ok(json!({
+                "kind": "text",
+                "assetSha256": sha256,
+                "fileName": file_name,
+                "mimeType": mime_type,
+                "byteSize": byte_size,
+                "content": content,
+                "totalChars": total_chars,
+                "truncated": truncated,
+            }));
+        }
+        return Ok(json!({
+            "kind": "binary",
+            "assetSha256": sha256,
+            "fileName": file_name,
+            "mimeType": mime_type,
+            "byteSize": byte_size,
+            "note": "PDF contains no directly extractable uncompressed text stream (may be scanned or compressed).",
+        }));
+    }
+
+    // 5. Plain UTF-8 text / code / markdown / JSON / CSV
+    if let Ok(text) = std::str::from_utf8(raw_bytes) {
+        let (content, total_chars, truncated) =
+            slice_chars_paginated(text, offset_chars, max_chars);
+        return Ok(json!({
+            "kind": "text",
+            "assetSha256": sha256,
+            "fileName": file_name,
+            "mimeType": mime_type,
+            "byteSize": byte_size,
+            "content": content,
+            "totalChars": total_chars,
+            "truncated": truncated,
+        }));
+    }
+
+    // 6. Other binary formats
+    Ok(json!({
+        "kind": "binary",
+        "assetSha256": sha256,
+        "fileName": file_name,
+        "mimeType": mime_type,
+        "byteSize": byte_size,
+        "note": "Binary attachment cannot be decoded directly as UTF-8 text.",
+    }))
 }

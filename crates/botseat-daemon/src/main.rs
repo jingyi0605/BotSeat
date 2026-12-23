@@ -372,6 +372,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     let daemon_outcome_executor: Arc<dyn botseat_worker::OutcomeTurnExecutor> = Arc::new(
         DaemonOutcomeTurnExecutor::new(pool.clone(), Arc::clone(&model_runtime))
             .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
+            .with_internal_server(internal_server_url.clone(), config.control_token.clone())
             .with_wakeup(Arc::clone(&wakeup_cb_shared)),
     );
 

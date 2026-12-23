@@ -314,14 +314,22 @@ impl DaemonBotRunExecutor {
         }
     }
 
-    fn build_plugin_bridge(&self, owner_user_id: &str) -> Arc<DbPluginToolBridge> {
+    fn build_plugin_bridge(
+        &self,
+        owner_user_id: &str,
+        bot_id: Option<Uuid>,
+        research_readonly: bool,
+    ) -> Arc<DbPluginToolBridge> {
         let mut bridge = DbPluginToolBridge::new(
             self.pool.clone(),
             self.model_runtime.auth_secret().to_vec(),
             owner_user_id.to_owned(),
             self.model_runtime.space_type(),
             self.model_runtime.enterprise_id().map(str::to_owned),
-        );
+        )
+        .with_bot_id(bot_id)
+        .with_research_readonly(research_readonly)
+        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone());
         if let Some(hook) = &self.plugin_policy_hook {
             bridge = bridge.with_policy_hook(Arc::clone(hook));
         }
@@ -1206,7 +1214,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             internal_descriptors,
         });
 
-        let plugin_bridge = self.build_plugin_bridge(&bot.owner_user_id);
+        let plugin_bridge = self.build_plugin_bridge(&bot.owner_user_id, Some(bot.id), false);
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge)
@@ -1399,7 +1407,19 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .with_custom_tool_handler(subagent_handler);
         let mut plugin_tool_names = Vec::new();
         if !is_zero_tool {
-            let plugin_bridge = self.build_plugin_bridge(&parent_bot.owner_user_id);
+            let is_research_ro = req
+                .subagent_type
+                .trim()
+                .eq_ignore_ascii_case("research_readonly")
+                || req
+                    .subagent_type
+                    .trim()
+                    .eq_ignore_ascii_case("research-readonly");
+            let plugin_bridge = self.build_plugin_bridge(
+                &parent_bot.owner_user_id,
+                Some(req.parent_bot_id),
+                is_research_ro,
+            );
             if let Ok(ptools) = crate::plugins::PluginToolBridge::visible_plugin_tools(
                 plugin_bridge.as_ref(),
                 &req.prompt,
@@ -1579,7 +1599,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         };
 
         let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
-        let plugin_bridge = self.build_plugin_bridge(&owner_user_id);
+        let plugin_bridge = self.build_plugin_bridge(&owner_user_id, resolved_bot_id, false);
         let sent_flag = Arc::new(AtomicBool::new(false));
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())

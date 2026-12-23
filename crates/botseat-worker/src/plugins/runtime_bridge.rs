@@ -6,7 +6,7 @@
 //! 3. `PluginToolBridge` / `DbPluginToolBridge`: injects Bot-visible plugin tools (strictly filtered
 //!    through `filter_bot_visible_tools` + `LazyToolCatalog` + `ToolPermissionGate`) into `NativeAgentLoop`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,17 +17,25 @@ use botseat_core::enums::{
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{ApprovalRequest, PluginConnection, PluginInvocation};
+use botseat_core::storage::{
+    STORAGE_TOOL_DELETE, STORAGE_TOOL_LIST, STORAGE_TOOL_MKDIR, STORAGE_TOOL_MOVE,
+    STORAGE_TOOL_READ, STORAGE_TOOL_SEARCH, STORAGE_TOOL_WRITE, StorageAccessDecision,
+    StorageAccessRequest, StorageBotGrant, StorageCapabilities, StorageDenyReason,
+    StorageOperation, StoragePermission, StorageTargetRef, canonical_storage_tool_name,
+    evaluate_storage_bot_access, is_storage_tool_name,
+};
 use botseat_core::{CoreError, DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook};
-use botseat_db::{IdentityRepo, Spec010PluginRepo};
+use botseat_db::{IdentityRepo, Spec005BotRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
 use botseat_plugins::connectors::find_builtin_manifest;
 use botseat_plugins::external_messaging::ExternalMessageEnvelope;
 use botseat_plugins::host_gate::{
-    DiscoveredMcpTool, ToolInvocationContext, filter_bot_visible_tools,
+    DiscoveredMcpTool, McpToolAnnotations, ToolInvocationContext, filter_bot_visible_tools,
 };
 use botseat_plugins::lazy_catalog::{CatalogToolEntry, LazyCatalogConfig, LazyToolCatalog};
 use botseat_plugins::manifest::{
-    PluginConnectorDef, PluginEventSourceKind, PluginManifest, sha256_hex_bytes,
+    ConnectorStorageDef, PluginConnectorDef, PluginEventSourceKind, PluginManifest, ToolRisk,
+    sha256_hex_bytes,
 };
 use botseat_plugins::mcp_client::{DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport};
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, OpenApiParsedSpec};
@@ -151,13 +159,18 @@ impl OutboundTransport for LiveConnectorOutboundTransport {
             .map(|m| m.outbound.deliver_tool.clone())
             .unwrap_or_else(|| "send_message".to_owned());
 
+        let degraded_payload = botseat_core::chat::degrade_outbound_payload(payload);
+        let degraded_text = degraded_payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let args = json!({
             "chatId": external_chat_id,
             "receiveId": external_chat_id,
             "peerId": external_chat_id,
             "deliveryKey": delivery_key,
-            "text": payload.get("text").and_then(Value::as_str).unwrap_or(""),
-            "payload": payload,
+            "text": degraded_text,
+            "payload": degraded_payload,
         });
 
         match build_http_mcp_client_for_connection(&conn, &secrets) {
@@ -540,14 +553,19 @@ async fn resolve_or_create_owner_bot_dm(pool: &PgPool, bot_id: Uuid) -> Result<U
 /// PG17-backed `PluginToolBridge` strictly enforcing:
 /// 1. Owner-scoped `plugin_connections`
 /// 2. `filter_bot_visible_tools` (host-only tools NEVER exposed)
-/// 3. `LazyToolCatalog` folding (`catalog_search` / `catalog_load` / `catalog_execute`)
-/// 4. `ToolPermissionGate` (Read=`Allow`, Write=`Ask`, Enterprise policy hook)
+/// 3. Spec 017 default-deny per-(connection, bot) storage access filtering & `storage_*` synthesis
+/// 4. `LazyToolCatalog` folding (`catalog_search` / `catalog_load` / `catalog_execute`)
+/// 5. `ToolPermissionGate` (Read=`Allow`, Write=`Ask`, Enterprise policy hook)
 pub struct DbPluginToolBridge {
     pool: PgPool,
     auth_secret: Vec<u8>,
     owner_user_id: String,
     space_type: SpaceType,
     enterprise_id: Option<String>,
+    bot_id: Option<Uuid>,
+    research_readonly: bool,
+    internal_server_url: Option<String>,
+    control_token: Option<String>,
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
 }
 
@@ -565,8 +583,36 @@ impl DbPluginToolBridge {
             owner_user_id: owner_user_id.into(),
             space_type,
             enterprise_id,
+            bot_id: None,
+            research_readonly: false,
+            internal_server_url: None,
+            control_token: None,
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
         }
+    }
+
+    /// Bind the authoritative bot identity executing this turn (required for Spec 017 storage tools).
+    pub fn with_bot_id(mut self, bot_id: Option<Uuid>) -> Self {
+        self.bot_id = bot_id;
+        self
+    }
+
+    /// Mark whether this turn executes inside a `research_readonly` subagent context.
+    pub fn with_research_readonly(mut self, readonly: bool) -> Self {
+        self.research_readonly = readonly;
+        self
+    }
+
+    /// Configure the Server internal API base URL & control token so storage executions route through
+    /// `StorageExecutionService` without creating a `botseat-worker -> botseat-server` crate dependency.
+    pub fn with_internal_server(
+        mut self,
+        internal_server_url: Option<String>,
+        control_token: Option<String>,
+    ) -> Self {
+        self.internal_server_url = internal_server_url;
+        self.control_token = control_token;
+        self
     }
 
     /// Override the enterprise plugin policy hook (e.g. `HubEnterprisePluginPolicyHook`
@@ -574,6 +620,34 @@ impl DbPluginToolBridge {
     pub fn with_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
         self.policy_hook = hook;
         self
+    }
+
+    async fn resolve_storage_def(
+        repo: &Spec010PluginRepo,
+        plugin_key: &str,
+    ) -> Option<ConnectorStorageDef> {
+        if let Ok(Some(inst)) = repo.get_installation(plugin_key).await
+            && let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest)
+            && let Some(st) = manifest.connections.into_iter().find_map(|c| c.storage)
+        {
+            return Some(st);
+        }
+        find_builtin_manifest(plugin_key)
+            .and_then(|m| m.connections.into_iter().find_map(|c| c.storage))
+    }
+
+    fn effective_conn_owner(&self, conn: &PluginConnection) -> Option<String> {
+        match conn
+            .config
+            .get("ownerUserId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(owner) => Some(owner.to_owned()),
+            None if self.space_type == SpaceType::Personal => Some(self.owner_user_id.clone()),
+            None => None,
+        }
     }
 
     async fn load_catalog_and_gate(
@@ -626,13 +700,48 @@ impl DbPluginToolBridge {
             })
             .collect();
 
-        // Count ready connections per `plugin_key` to disambiguate multi-account connections (`R-4`)
-        let mut counts_by_plugin: BTreeMap<String, usize> = BTreeMap::new();
-        for conn in &ready_owner_conns {
-            *counts_by_plugin.entry(conn.plugin_key.clone()).or_insert(0) += 1;
-        }
+        // Load per-bot storage grants once when an authoritative bot_id is bound.
+        let grants_by_conn: HashMap<Uuid, StorageBotGrant> = if let Some(bid) = self.bot_id {
+            repo.list_storage_bot_grants_for_bot(bid)
+                .await
+                .map_err(|e| e.to_core_error())?
+                .into_iter()
+                .filter(|g| !g.is_empty() && g.owner_user_id == self.owner_user_id)
+                .map(|g| (g.connection_id, g))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        // Partition into non-storage vs authorized storage connections so multi-account
+        // disambiguation uses ONLY the authorized connection set for storage plugins (I11).
+        let mut non_storage_conns: Vec<PluginConnection> = Vec::new();
+        let mut authorized_storage_conns: Vec<(
+            PluginConnection,
+            ConnectorStorageDef,
+            StorageBotGrant,
+        )> = Vec::new();
 
         for conn in ready_owner_conns {
+            if let Some(st_def) = Self::resolve_storage_def(&repo, &conn.plugin_key).await {
+                let conn_owner = self.effective_conn_owner(&conn);
+                if let Some(grant) = grants_by_conn.get(&conn.id)
+                    && conn_owner.as_deref() == Some(grant.owner_user_id.as_str())
+                {
+                    authorized_storage_conns.push((conn, st_def, grant.clone()));
+                }
+                // Unauthorized storage connections are strictly hidden (default deny)
+            } else {
+                non_storage_conns.push(conn);
+            }
+        }
+
+        // Count ready connections per `plugin_key` for non-storage plugins
+        let mut counts_by_plugin: BTreeMap<String, usize> = BTreeMap::new();
+        for conn in &non_storage_conns {
+            *counts_by_plugin.entry(conn.plugin_key.clone()).or_insert(0) += 1;
+        }
+        for conn in non_storage_conns {
             let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
             let raw_tools: Vec<DiscoveredMcpTool> = conn
                 .config
@@ -655,6 +764,42 @@ impl DbPluginToolBridge {
                         .unwrap_or_else(|| format!("Plugin tool {}", tool.name));
                     tool.description = Some(format!("[{}] {base_desc}", conn.account_label));
                 }
+                catalog.register_tool(CatalogToolEntry {
+                    tool_id,
+                    group: conn.plugin_key.clone(),
+                    connection_id: conn.id.to_string(),
+                    plugin_key: conn.plugin_key.clone(),
+                    descriptor: tool,
+                });
+            }
+        }
+
+        // Synthesize standardized `storage_*` tools ONLY for authorized storage connections
+        let mut auth_storage_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (conn, _, _) in &authorized_storage_conns {
+            *auth_storage_counts
+                .entry(conn.plugin_key.clone())
+                .or_insert(0) += 1;
+        }
+        for (conn, st_def, grant) in authorized_storage_conns {
+            let caps = st_def.effective_capabilities();
+            let multi_account = auth_storage_counts
+                .get(&conn.plugin_key)
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let synth_tools = synthesize_storage_bot_tools(
+                &conn.account_label,
+                &grant,
+                &caps,
+                self.research_readonly,
+            );
+            for tool in synth_tools {
+                let tool_id = if multi_account {
+                    format!("{}@{}:{}", conn.plugin_key, conn.id, tool.name)
+                } else {
+                    format!("{}:{}", conn.plugin_key, tool.name)
+                };
                 catalog.register_tool(CatalogToolEntry {
                     tool_id,
                     group: conn.plugin_key.clone(),
@@ -712,6 +857,23 @@ impl DbPluginToolBridge {
         let mut forwarded_args = args.clone();
         if let Some(obj) = forwarded_args.as_object_mut() {
             obj.remove("_connectionId");
+        }
+
+        // Spec 017: Storage plugins & legacy `webdav_*` tools use the authorized-only connection set
+        // and forward to `botseat-server` `StorageExecute` (zero worker->server crate dependency).
+        let is_storage_plugin = Self::resolve_storage_def(&repo, plugin_key).await.is_some();
+        if is_storage_plugin || is_storage_tool_name(tool_name) {
+            return self
+                .execute_storage_tool_for_bot(
+                    &repo,
+                    call_id,
+                    plugin_key,
+                    explicit_conn_id,
+                    tool_name,
+                    &forwarded_args,
+                    cfg,
+                )
+                .await;
         }
 
         let conns: Vec<PluginConnection> = repo
@@ -791,6 +953,11 @@ impl DbPluginToolBridge {
 
         let (_, gate) = self.load_catalog_and_gate().await?;
         let tool_id = format!("{plugin_key}:{tool_name}");
+        let ctx = if self.research_readonly {
+            ToolInvocationContext::ResearchReadOnly
+        } else {
+            ToolInvocationContext::BotAgent
+        };
         let decision = gate.evaluate(
             self.policy_hook.as_ref(),
             self.space_type,
@@ -801,7 +968,7 @@ impl DbPluginToolBridge {
             &raw_tools,
             &tool_id,
             tool_ref,
-            ToolInvocationContext::BotAgent,
+            ctx,
         )?;
 
         let bot_uuid = Uuid::parse_str(&cfg.bot_id).ok();
@@ -1041,8 +1208,10 @@ impl DbPluginToolBridge {
             let res = exec.execute(tool_name, &forwarded_args).await?;
             Ok(json!({ "status": res.status, "body": res.body }).to_string())
         } else if let Some(client) = build_http_mcp_client_for_connection(&conn, &secrets)? {
+            let safe_args =
+                botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
             let res = client
-                .call_tool(tool_name, forwarded_args.clone())
+                .call_tool(tool_name, safe_args)
                 .await
                 .map_err(|e| e.to_core_error())?;
             Ok(res.content.to_string())
@@ -1087,6 +1256,400 @@ impl DbPluginToolBridge {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_storage_tool_for_bot(
+        &self,
+        repo: &Spec010PluginRepo,
+        call_id: &str,
+        plugin_key: &str,
+        explicit_conn_id: Option<Uuid>,
+        tool_name: &str,
+        forwarded_args: &Value,
+        cfg: &AgentTurnConfig,
+    ) -> Result<String, CoreError> {
+        let bot_id = self
+            .bot_id
+            .or_else(|| Uuid::parse_str(&cfg.bot_id).ok())
+            .ok_or_else(|| {
+                CoreError::forbidden(
+                    "storage_access_denied",
+                    "Storage tool invocation requires an authoritative botId",
+                )
+                .with_details(json!({"reasonCode": StorageDenyReason::MissingBotContext.as_str()}))
+            })?;
+
+        let grants_by_conn: HashMap<Uuid, StorageBotGrant> = repo
+            .list_storage_bot_grants_for_bot(bot_id)
+            .await
+            .map_err(|e| e.to_core_error())?
+            .into_iter()
+            .filter(|g| !g.is_empty() && g.owner_user_id == self.owner_user_id)
+            .map(|g| (g.connection_id, g))
+            .collect();
+
+        let ready_authorized: Vec<PluginConnection> = repo
+            .list_connections(Some(plugin_key))
+            .await
+            .map_err(|e| e.to_core_error())?
+            .into_iter()
+            .filter(|c| {
+                c.status == PluginConnectionStatus::Ready
+                    && grants_by_conn.contains_key(&c.id)
+                    && self.effective_conn_owner(c).as_deref() == Some(self.owner_user_id.as_str())
+            })
+            .collect();
+
+        let conn = if let Some(target_id) = explicit_conn_id {
+            ready_authorized
+                .into_iter()
+                .find(|c| c.id == target_id)
+                .ok_or_else(|| {
+                    CoreError::forbidden(
+                        "storage_access_denied",
+                        "Bot is not authorized to access the specified storage connection (default deny)",
+                    )
+                    .with_details(json!({"reasonCode": StorageDenyReason::BotNotGranted.as_str()}))
+                })?
+        } else if ready_authorized.len() == 1 {
+            ready_authorized.into_iter().next().unwrap()
+        } else if ready_authorized.is_empty() {
+            return Err(CoreError::forbidden(
+                "storage_access_denied",
+                "Bot is not authorized to access this storage connection (default deny)",
+            )
+            .with_details(json!({"reasonCode": StorageDenyReason::BotNotGranted.as_str()})));
+        } else {
+            let candidates: Vec<Value> = ready_authorized
+                .iter()
+                .map(|c| {
+                    json!({
+                        "connectionId": c.id,
+                        "accountLabel": c.account_label,
+                        "qualifiedToolId": format!("{}@{}:{}", c.plugin_key, c.id, tool_name),
+                    })
+                })
+                .collect();
+            return Err(CoreError::conflict(
+                "ambiguous_plugin_connection",
+                format!(
+                    "Multiple authorized storage connections exist for plugin '{plugin_key}'; specify '_connectionId' or use '<pluginKey>@<connectionId>:{tool_name}'"
+                ),
+            )
+            .with_details(json!({
+                "pluginKey": plugin_key,
+                "candidates": candidates,
+            })));
+        };
+
+        // Forward to Server's unified `StorageExecutionService` via `/api/internal/tools/call` when configured.
+        if let Some(ref base_url) = self.internal_server_url
+            && !base_url.trim().is_empty()
+        {
+            let client = crate::spec005::internal_tool_bridge::InternalToolsHttpClient::new(
+                base_url.clone(),
+                self.control_token.clone(),
+            );
+            let auth_run = botseat_db::RuntimeRepo::new(self.pool.clone())
+                .get_authoritative_run_context(cfg.run_id)
+                .await
+                .ok()
+                .flatten();
+            let ctx = match auth_run {
+                Some(run) => crate::spec005::internal_tool_bridge::InternalToolTurnContext {
+                    bot_id,
+                    is_primary_bot: false,
+                    run_id: Some(cfg.run_id),
+                    channel_id: run.channel_id,
+                    channel_kind: None,
+                    group_mode: None,
+                    is_group_coordinator: false,
+                    run_origin: run.origin,
+                    is_subagent: run.is_subagent || self.research_readonly,
+                    subagent_type: if self.research_readonly {
+                        Some("research_readonly".to_owned())
+                    } else {
+                        run.subagent_type
+                    },
+                    is_silent_digest: false,
+                    user_message_id: None,
+                },
+                None => crate::spec005::internal_tool_bridge::InternalToolTurnContext {
+                    bot_id,
+                    is_primary_bot: false,
+                    run_id: None,
+                    channel_id: None,
+                    channel_kind: None,
+                    group_mode: None,
+                    is_group_coordinator: false,
+                    run_origin: if self.research_readonly {
+                        "subagent".to_owned()
+                    } else {
+                        "channel".to_owned()
+                    },
+                    is_subagent: self.research_readonly,
+                    subagent_type: if self.research_readonly {
+                        Some("research_readonly".to_owned())
+                    } else {
+                        None
+                    },
+                    is_silent_digest: false,
+                    user_message_id: None,
+                },
+            };
+            let out = client
+                .call_tool(
+                    &ctx,
+                    "StorageExecute",
+                    &json!({
+                        "connectionId": conn.id,
+                        "toolName": tool_name,
+                        "callId": call_id,
+                        "arguments": forwarded_args,
+                    }),
+                )
+                .await?;
+            return Ok(out.to_string());
+        }
+
+        // Local guard fallback (for isolated worker PG tests without an HTTP server mounted):
+        // still enforces the exact same pure `evaluate_storage_bot_access` policy.
+        let grant = grants_by_conn.get(&conn.id);
+        let canonical = canonical_storage_tool_name(tool_name).ok_or_else(|| {
+            CoreError::forbidden("storage_access_denied", "Unsupported storage tool")
+                .with_details(json!({"reasonCode": StorageDenyReason::PermissionDenied.as_str()}))
+        })?;
+        let bot = Spec005BotRepo::new(self.pool.clone())
+            .get_bot(bot_id)
+            .await
+            .map_err(|e| e.to_core_error())?
+            .ok_or_else(|| CoreError::not_found("bot_not_found", "Bot not found"))?;
+        let conn_owner = self.effective_conn_owner(&conn);
+        let op = match canonical {
+            STORAGE_TOOL_LIST => StorageOperation::List,
+            STORAGE_TOOL_SEARCH => StorageOperation::Search,
+            STORAGE_TOOL_READ => StorageOperation::Read,
+            STORAGE_TOOL_WRITE => StorageOperation::Write {
+                overwrite: forwarded_args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+            STORAGE_TOOL_MKDIR => StorageOperation::Mkdir,
+            STORAGE_TOOL_MOVE => StorageOperation::Move,
+            STORAGE_TOOL_DELETE => StorageOperation::Delete,
+            _ => StorageOperation::List,
+        };
+        let target = StorageTargetRef {
+            root_id: forwarded_args
+                .get("rootId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            item_id: forwarded_args
+                .get("itemId")
+                .or_else(|| forwarded_args.get("parentId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            path: forwarded_args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            ancestor_folder_ids: Vec::new(),
+            read_only_root: false,
+        };
+        let caps = Self::resolve_storage_def(repo, &conn.plugin_key)
+            .await
+            .map(|d| d.effective_capabilities())
+            .unwrap_or_default();
+        match evaluate_storage_bot_access(
+            grant,
+            &StorageAccessRequest {
+                connection_owner_user_id: conn_owner.as_deref(),
+                bot_owner_user_id: &bot.owner_user_id,
+                operation: op,
+                target: &target,
+                secondary_target: None,
+                is_research_readonly: self.research_readonly,
+                scoped_directory_grant_supported: caps.scoped_directory_grant,
+            },
+        ) {
+            StorageAccessDecision::Deny {
+                reason_code,
+                message,
+            } => Err(CoreError::forbidden("storage_access_denied", message)
+                .with_details(json!({"reasonCode": reason_code.as_str()}))),
+            StorageAccessDecision::RequireApproval => Err(CoreError::forbidden(
+                "plugin_tool_approval_required",
+                "Storage write/delete operation requires owner approval",
+            )),
+            StorageAccessDecision::Allow => Err(CoreError::unavailable(
+                "storage_internal_server_unconfigured",
+                "Worker storage execution requires internal_server_url to reach StorageExecutionService",
+            )),
+        }
+    }
+}
+
+fn synthesize_storage_bot_tools(
+    account_label: &str,
+    grant: &StorageBotGrant,
+    caps: &StorageCapabilities,
+    research_readonly: bool,
+) -> Vec<DiscoveredMcpTool> {
+    let scope_note = if grant.allowed_scopes.is_empty() {
+        String::new()
+    } else {
+        let labels: Vec<String> = grant
+            .allowed_scopes
+            .iter()
+            .map(|s| {
+                s.label
+                    .clone()
+                    .or_else(|| s.path.clone())
+                    .unwrap_or_else(|| s.root_id.clone())
+            })
+            .collect();
+        format!(" Allowed scopes: [{}].", labels.join(", "))
+    };
+    let mut tools = Vec::new();
+    let make = |name: &str, desc: String, risk: ToolRisk, schema: Value| DiscoveredMcpTool {
+        name: name.to_owned(),
+        description: Some(format!("[{account_label}] {desc}{scope_note}")),
+        input_schema: schema,
+        risk: Some(risk),
+        annotations: Some(McpToolAnnotations {
+            read_only_hint: Some(risk == ToolRisk::Read),
+            destructive_hint: Some(risk == ToolRisk::Destructive),
+            ..Default::default()
+        }),
+        meta: None,
+    };
+
+    if grant.has(StoragePermission::List) {
+        tools.push(make(
+            STORAGE_TOOL_LIST,
+            "List directory entries on this authorized storage connection.".to_owned(),
+            ToolRisk::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "rootId": { "type": "string" },
+                    "parentId": { "type": "string" },
+                    "path": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }),
+        ));
+        if caps.search {
+            tools.push(make(
+                STORAGE_TOOL_SEARCH,
+                "Search files and folders on this authorized storage connection.".to_owned(),
+                ToolRisk::Read,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "rootId": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    },
+                    "required": ["query"]
+                }),
+            ));
+        }
+    }
+
+    if grant.has(StoragePermission::Read) {
+        tools.push(make(
+            STORAGE_TOOL_READ,
+            "Read a file from this authorized storage connection (text inline or streamed to asset store).".to_owned(),
+            ToolRisk::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "rootId": { "type": "string" },
+                    "itemId": { "type": "string" },
+                    "path": { "type": "string" },
+                    "exportMimeType": { "type": "string" },
+                    "maxTextBytes": { "type": "integer", "minimum": 256, "maximum": 65536 }
+                },
+                "required": ["itemId"]
+            }),
+        ));
+    }
+
+    if !research_readonly && grant.has(StoragePermission::Write) && caps.writable {
+        tools.push(make(
+            STORAGE_TOOL_WRITE,
+            "Write or upload a file to this authorized storage connection.".to_owned(),
+            ToolRisk::Write,
+            json!({
+                "type": "object",
+                "properties": {
+                    "rootId": { "type": "string" },
+                    "parentId": { "type": "string" },
+                    "fileName": { "type": "string" },
+                    "content": { "type": "string" },
+                    "assetSha256": { "type": "string" },
+                    "mimeType": { "type": "string" },
+                    "overwrite": { "type": "boolean" }
+                },
+                "required": ["parentId", "fileName"]
+            }),
+        ));
+        tools.push(make(
+            STORAGE_TOOL_MKDIR,
+            "Create a directory on this authorized storage connection.".to_owned(),
+            ToolRisk::Write,
+            json!({
+                "type": "object",
+                "properties": {
+                    "rootId": { "type": "string" },
+                    "parentId": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["parentId", "name"]
+            }),
+        ));
+    }
+
+    if !research_readonly && grant.has(StoragePermission::Delete) && caps.supports_move {
+        tools.push(make(
+            STORAGE_TOOL_MOVE,
+            "Move or rename a file or directory on this authorized storage connection.".to_owned(),
+            ToolRisk::Destructive,
+            json!({
+                "type": "object",
+                "properties": {
+                    "rootId": { "type": "string" },
+                    "itemId": { "type": "string" },
+                    "targetRootId": { "type": "string" },
+                    "targetParentId": { "type": "string" },
+                    "newName": { "type": "string" }
+                },
+                "required": ["itemId", "targetParentId"]
+            }),
+        ));
+    }
+
+    if !research_readonly && grant.has(StoragePermission::Delete) && caps.supports_delete {
+        tools.push(make(
+            STORAGE_TOOL_DELETE,
+            "Delete a file or directory on this authorized storage connection.".to_owned(),
+            ToolRisk::Destructive,
+            json!({
+                "type": "object",
+                "properties": {
+                    "rootId": { "type": "string" },
+                    "itemId": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["itemId"]
+            }),
+        ));
+    }
+
+    tools
 }
 
 #[async_trait]

@@ -68,7 +68,7 @@ async fn isolated_pg_pool() -> PgPool {
     let mut u = Url::parse(&base_url).unwrap();
     u.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(u.as_str()).await.unwrap();
-    assert_eq!(run_migrations(&pool).await.unwrap().table_count, 83);
+    assert_eq!(run_migrations(&pool).await.unwrap().table_count, 84);
     pool
 }
 
@@ -1226,4 +1226,136 @@ async fn bot_plugin_bridge_disambiguates_multi_account_connections_r4() {
         .unwrap()
         .unwrap();
     assert!(res_b.contains("from-acct-b"));
+}
+
+#[tokio::test]
+async fn spec017_worker_bridge_storage_default_deny_and_grant_discovery() {
+    let pool = isolated_pg_pool().await;
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let now = Utc::now();
+
+    let conn_a = new_uuid_v7();
+    let conn_b = new_uuid_v7();
+    for (cid, label) in [(conn_a, "NAS A"), (conn_b, "NAS B")] {
+        repo.insert_connection(&PluginConnection {
+            id: cid,
+            plugin_key: "webdav-nas".into(),
+            account_label: label.into(),
+            status: PluginConnectionStatus::Ready,
+            config: json!({
+                "ownerUserId": &owner_id,
+                "values": { "WEBDAV_BASE_URL": "http://127.0.0.1:9999" }
+            }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    }
+
+    // 1. Default deny: anonymous bridge (no bot_id) & ungranted bot see ZERO storage tools
+    let anon_bridge = DbPluginToolBridge::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        owner_id.clone(),
+        SpaceType::Personal,
+        None,
+    );
+    assert!(
+        anon_bridge
+            .visible_plugin_tools("")
+            .await
+            .unwrap()
+            .into_iter()
+            .all(|t| !t.name.starts_with("webdav-nas")),
+        "anonymous bridge must not see storage tools"
+    );
+
+    let bot_bridge = DbPluginToolBridge::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        owner_id.clone(),
+        SpaceType::Personal,
+        None,
+    )
+    .with_bot_id(Some(bot_id));
+    assert!(
+        bot_bridge
+            .visible_plugin_tools("")
+            .await
+            .unwrap()
+            .into_iter()
+            .all(|t| !t.name.starts_with("webdav-nas")),
+        "ungranted bot must not see storage tools"
+    );
+
+    // Direct execution is also rejected locally with storage_access_denied
+    let cfg = AgentTurnConfig {
+        bot_id: bot_id.to_string(),
+        ..AgentTurnConfig::default()
+    };
+    let err = bot_bridge
+        .execute_plugin_tool("c-deny", "webdav-nas:storage_list", &json!({}), &cfg)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "storage_access_denied");
+
+    // 2. Grant bot read+write on conn_a ONLY (conn_b stays ungranted!)
+    repo.upsert_storage_bot_grant(&botseat_core::storage::StorageBotGrant {
+        connection_id: conn_a,
+        bot_id,
+        owner_user_id: owner_id.clone(),
+        permissions: vec![
+            botseat_core::storage::StoragePermission::Read,
+            botseat_core::storage::StoragePermission::Write,
+        ],
+        allowed_scopes: vec![],
+        require_write_approval: true,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let visible = bot_bridge.visible_plugin_tools("").await.unwrap();
+    let names: Vec<&str> = visible.iter().map(|t| t.name.as_str()).collect();
+    // Only conn_a is authorized, so single-account unqualified names are exposed (not ambiguous!)
+    assert!(
+        names.contains(&"webdav-nas:storage_list"),
+        "names={names:?}"
+    );
+    assert!(
+        names.contains(&"webdav-nas:storage_read"),
+        "names={names:?}"
+    );
+    assert!(
+        names.contains(&"webdav-nas:storage_write"),
+        "names={names:?}"
+    );
+    assert!(
+        names.contains(&"webdav-nas:storage_mkdir"),
+        "names={names:?}"
+    );
+    assert!(
+        !names.contains(&"webdav-nas:storage_delete"),
+        "delete was not granted: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains(&conn_b.to_string())),
+        "ungranted conn_b must not appear: {names:?}"
+    );
+
+    // 3. `research_readonly` suppresses write/mkdir/move/delete even when granted!
+    let ro_bridge = bot_bridge.with_research_readonly(true);
+    let ro_visible = ro_bridge.visible_plugin_tools("").await.unwrap();
+    let ro_names: Vec<&str> = ro_visible.iter().map(|t| t.name.as_str()).collect();
+    assert!(ro_names.contains(&"webdav-nas:storage_read"));
+    assert!(!ro_names.contains(&"webdav-nas:storage_write"));
+    assert!(!ro_names.contains(&"webdav-nas:storage_mkdir"));
 }

@@ -518,11 +518,61 @@ pub async fn post_channel_message(
     Path(channel_id): Path<Uuid>,
     Json(req): Json<PostMessageRequest>,
 ) -> ApiResult<Response> {
-    if req.content.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "invalid_request",
-            "Message content must not be empty",
-        ));
+    let has_text = !req.content.trim().is_empty();
+    let attachment_shas: Vec<String> = req
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("attachments"))
+        .and_then(Value::as_array)
+        .map(|atts| {
+            atts.iter()
+                .filter_map(|att| {
+                    att.get("sha256")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            att.get("assetRef")
+                                .and_then(Value::as_str)
+                                .and_then(|r| r.strip_prefix("asset:"))
+                        })
+                        .map(|s| s.trim().to_ascii_lowercase())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !has_text {
+        let raw_atts_len = req
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("attachments"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if raw_atts_len == 0 || attachment_shas.len() != raw_atts_len {
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "Message content or valid attachments must be provided",
+            ));
+        }
+        for sha in &attachment_shas {
+            if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(ApiError::bad_request(
+                    "invalid_asset_hash",
+                    "Attachment sha256 must be a valid 64-character hex digest",
+                ));
+            }
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM assets WHERE sha256 = $1)")
+                    .bind(sha)
+                    .fetch_one(&state.pool)
+                    .await?;
+            if !exists {
+                return Err(ApiError::bad_request(
+                    "asset_not_found",
+                    format!("Referenced attachment asset '{sha}' does not exist"),
+                ));
+            }
+        }
     }
 
     let chat_repo = Spec005ChatRepo::new(state.pool.clone());

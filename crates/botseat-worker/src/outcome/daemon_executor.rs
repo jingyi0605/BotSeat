@@ -49,6 +49,8 @@ pub struct DaemonOutcomeTurnExecutor {
     pool: PgPool,
     model_runtime: Arc<RoutedModelRuntime>,
     plugin_policy_hook: Option<Arc<dyn EnterprisePluginPolicyHook>>,
+    internal_server_url: Option<String>,
+    control_token: Option<String>,
     wakeup: Option<WakeupCallback>,
 }
 
@@ -58,12 +60,24 @@ impl DaemonOutcomeTurnExecutor {
             pool,
             model_runtime,
             plugin_policy_hook: None,
+            internal_server_url: None,
+            control_token: None,
             wakeup: None,
         }
     }
 
     pub fn with_plugin_policy_hook(mut self, hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
         self.plugin_policy_hook = Some(hook);
+        self
+    }
+
+    pub fn with_internal_server(
+        mut self,
+        internal_server_url: String,
+        control_token: Option<String>,
+    ) -> Self {
+        self.internal_server_url = Some(internal_server_url);
+        self.control_token = control_token;
         self
     }
 
@@ -78,14 +92,20 @@ impl DaemonOutcomeTurnExecutor {
         }
     }
 
-    fn build_plugin_bridge(&self, owner_user_id: &str) -> Arc<DbPluginToolBridge> {
+    fn build_plugin_bridge(
+        &self,
+        owner_user_id: &str,
+        bot_id: Option<Uuid>,
+    ) -> Arc<DbPluginToolBridge> {
         let mut bridge = DbPluginToolBridge::new(
             self.pool.clone(),
             self.model_runtime.auth_secret().to_vec(),
             owner_user_id.to_owned(),
             self.model_runtime.space_type(),
             self.model_runtime.enterprise_id().map(str::to_owned),
-        );
+        )
+        .with_bot_id(bot_id)
+        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone());
         if let Some(hook) = &self.plugin_policy_hook {
             bridge = bridge.with_policy_hook(Arc::clone(hook));
         }
@@ -1877,7 +1897,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
         });
 
         let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
-        let plugin_bridge = self.build_plugin_bridge(&owner_user_id);
+        let plugin_bridge = self.build_plugin_bridge(&owner_user_id, bot_id);
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_plugin_tool_bridge(plugin_bridge)
             .with_custom_tool_handler(wi_handler);

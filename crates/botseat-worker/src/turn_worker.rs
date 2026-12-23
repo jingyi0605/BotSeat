@@ -678,13 +678,16 @@ impl JobHandler for AgentTurnJobHandler {
         } else {
             botseat_core::enums::SpaceType::Personal
         };
+        let parsed_bot_id = Uuid::parse_str(&bot_id).ok();
         let mut plugin_bridge_inner = DbPluginToolBridge::new(
             self.pool.clone(),
             self.auth_secret.clone(),
             owner_user_id.clone(),
             space_type,
             payload.enterprise_id.clone(),
-        );
+        )
+        .with_bot_id(parsed_bot_id)
+        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone());
         if let Some(hook) = &self.plugin_policy_hook {
             plugin_bridge_inner = plugin_bridge_inner.with_policy_hook(Arc::clone(hook));
         }
