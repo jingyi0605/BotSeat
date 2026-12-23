@@ -122,6 +122,7 @@ string_enum! {
         Sidebar => "sidebar",
         SidebarLayout => "sidebar_layout",
         ToolCatalog => "tool_catalog",
+        OnlineDirectoryStats => "online_directory_stats",
     }
 }
 

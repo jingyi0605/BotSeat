@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, to_bytes};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{Method, Request, StatusCode, header};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use botseat_core::enums::{
     BotStatus, EnterpriseLifecycle, PasswordAlgo, PluginConnectionStatus, PluginInvocationStatus,
@@ -1039,6 +1039,11 @@ async fn online_directory_normalizes_public_registry_and_installs_guided_remote_
     // Local mock of the official MCP Registry + target remote MCP endpoint
     let mock_remote_url_holder = Arc::new(tokio::sync::OnceCell::<String>::new());
     let holder_for_reg = Arc::clone(&mock_remote_url_holder);
+    let holder_for_ms = Arc::clone(&mock_remote_url_holder);
+    let ms_pages = Arc::new(tokio::sync::Mutex::new(Vec::<u64>::new()));
+    let ms_pages_clone = Arc::clone(&ms_pages);
+    let reg_hits = Arc::new(AtomicUsize::new(0));
+    let reg_hits_clone = Arc::clone(&reg_hits);
 
     let mock_base = spawn_mock(
         Router::new()
@@ -1046,7 +1051,9 @@ async fn online_directory_normalizes_public_registry_and_installs_guided_remote_
                 "/v0.1/servers",
                 get(move || {
                     let h = Arc::clone(&holder_for_reg);
+                    let hits = Arc::clone(&reg_hits_clone);
                     async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
                         let base = h.get().cloned().unwrap_or_default();
                         Json(json!({
                             "servers": [
@@ -1153,6 +1160,101 @@ async fn online_directory_normalizes_public_registry_and_installs_guided_remote_
                         }
                     }
                 }),
+            )
+            // ModelScope (魔搭) mock: PUT list + GET detail
+            .route(
+                "/ms/servers",
+                put(move |Json(body): Json<Value>| {
+                    let pages = Arc::clone(&ms_pages_clone);
+                    async move {
+                        let search = body["search"].as_str().unwrap_or("").to_owned();
+                        pages
+                            .lock()
+                            .await
+                            .push(body["page_number"].as_u64().unwrap_or(1));
+                        let siyuan = json!({
+                            "id": "ZHiZhi01/SiYuanMCPServer",
+                            "name": "思源笔记MCP",
+                            "chinese_name": "思源笔记MCP",
+                            "description": "为思源笔记提供的 MCP 服务器",
+                            "locales": {
+                                "zh": { "name": "思源笔记MCP", "description": "为思源笔记提供的 MCP 服务器" },
+                                "en": { "name": "SiYuan MCP", "description": "MCP server for SiYuan notes" }
+                            }
+                        });
+                        let notion = json!({
+                            "id": "@mock/notion-ms",
+                            "name": "Notion 助手",
+                            "chinese_name": "Notion 助手",
+                            "description": "魔搭上的 Notion 服务",
+                            "locales": {
+                                "zh": { "name": "Notion 助手", "description": "魔搭上的 Notion 服务" },
+                                "en": { "name": "Notion Helper", "description": "Notion on ModelScope" }
+                            }
+                        });
+                        let (list, total) = if search.contains("思源") {
+                            (vec![siyuan], 1)
+                        } else if search.to_lowercase().contains("notion") {
+                            (vec![notion], 1)
+                        } else {
+                            (vec![siyuan, notion], 30)
+                        };
+                        Json(json!({
+                            "success": true,
+                            "data": { "mcp_server_list": list, "total_count": total }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/ms/servers/{*id}",
+                get(move |Path(id): Path<String>| {
+                    let holder = Arc::clone(&holder_for_ms);
+                    async move {
+                        let base = holder.get().cloned().unwrap_or_default();
+                        let data = match id.as_str() {
+                            "ZHiZhi01/SiYuanMCPServer" => json!({
+                                "id": id,
+                                "name": "思源笔记MCP",
+                                "chinese_name": "思源笔记MCP",
+                                "description": "为思源笔记提供的 MCP 服务器",
+                                "server_config": [{
+                                    "mcpServers": { "siyuan-mcp": {
+                                        "command": "npx",
+                                        "args": ["-y", "siyuan-mcp@latest"],
+                                        "env": {
+                                            "SIYUAN_HOST": "127.0.0.1",
+                                            "SIYUAN_PORT": "6806",
+                                            "SIYUAN_TOKEN": "your-api-token-here"
+                                        }
+                                    }}
+                                }],
+                                "env_schema": {
+                                    "properties": {
+                                        "SIYUAN_HOST": { "description": "思源内核地址" },
+                                        "SIYUAN_PORT": { "description": "思源内核端口" },
+                                        "SIYUAN_TOKEN": { "description": "思源设置里的 API 令牌" }
+                                    },
+                                    "required": ["SIYUAN_HOST", "SIYUAN_PORT", "SIYUAN_TOKEN"]
+                                }
+                            }),
+                            "@mock/notion-ms" => json!({
+                                "id": id,
+                                "name": "Notion 助手",
+                                "chinese_name": "Notion 助手",
+                                "description": "魔搭上的 Notion 服务",
+                                "server_config": [{
+                                    "mcpServers": { "notion": {
+                                        "url": format!("{base}/key-mcp"),
+                                        "headers": { "Authorization": "Bearer your-token" }
+                                    }}
+                                }]
+                            }),
+                            _ => json!({}),
+                        };
+                        Json(json!({ "success": true, "data": data }))
+                    }
+                }),
             ),
     )
     .await;
@@ -1163,6 +1265,10 @@ async fn online_directory_normalizes_public_registry_and_installs_guided_remote_
         std::env::set_var(
             "BOTSEAT_ONLINE_REGISTRY_URL",
             format!("{mock_base}/v0.1/servers"),
+        );
+        std::env::set_var(
+            "BOTSEAT_MODELSCOPE_API_URL",
+            format!("{mock_base}/ms/servers"),
         );
     }
 
@@ -1176,8 +1282,16 @@ async fn online_directory_normalizes_public_registry_and_installs_guided_remote_
     .await;
     assert_eq!(st_dir, StatusCode::OK);
     assert_eq!(dir["hasMore"], true);
-    let items = dir["items"].as_array().unwrap();
+    let all_items = dir["items"].as_array().unwrap();
+    let items: Vec<Value> = all_items
+        .iter()
+        .filter(|i| i["source"] == "mcp_registry")
+        .cloned()
+        .collect();
     assert_eq!(items.len(), 3);
+    // Registry cards come first, then ModelScope, then the offline Pipedream / Composio snapshot.
+    assert_eq!(all_items[0]["source"], "mcp_registry");
+    assert_eq!(dir["failedSources"], json!([]));
     assert_eq!(items[0]["installKind"], "remote_free");
     assert_eq!(items[0]["titleZh"], "CaseFetch 法律检索");
     assert_eq!(items[0]["descriptionZh"], "免密钥检索公开判例与法律条文");
@@ -1252,8 +1366,542 @@ async fn online_directory_normalizes_public_registry_and_installs_guided_remote_
         .unwrap();
     assert_eq!(notion_after["installed"], true);
 
+    // 4. ModelScope list cards are merged for English keywords and flagged `needsDetail`
+    let ms_card = all_items
+        .iter()
+        .find(|i| i["source"] == "modelscope")
+        .expect("ModelScope card for q=notion");
+    assert_eq!(ms_card["id"], "modelscope:@mock/notion-ms");
+    assert_eq!(ms_card["titleZh"], "Notion 助手");
+    assert_eq!(ms_card["needsDetail"], true);
+    assert_eq!(
+        dir["sources"],
+        json!(["mcp_registry", "modelscope", "pipedream", "composio"])
+    );
+
+    // 5. Pipedream / Composio are searchable from the offline snapshot with zero credentials
+    let pd_card = all_items
+        .iter()
+        .find(|i| i["source"] == "pipedream" && i["appSlug"] == "notion")
+        .expect("Pipedream snapshot card");
+    assert_eq!(pd_card["installKind"], "pipedream_oauth");
+    assert_eq!(pd_card["title"], "Notion");
+    let comp_card = all_items
+        .iter()
+        .find(|i| i["source"] == "composio" && i["appSlug"] == "notion")
+        .expect("Composio snapshot card");
+    assert_eq!(comp_card["installKind"], "composio_oauth");
+
+    // 6. Chinese keywords skip the English-only registry and snapshot, and reach ModelScope
+    let (st_cn, cn) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=%E6%80%9D%E6%BA%90",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_cn, StatusCode::OK);
+    assert_eq!(cn["sources"], json!(["modelscope"]));
+    let cn_items = cn["items"].as_array().unwrap();
+    assert_eq!(cn_items.len(), 1);
+    assert_eq!(cn_items[0]["id"], "modelscope:ZHiZhi01/SiYuanMCPServer");
+    assert_eq!(cn_items[0]["titleZh"], "思源笔记MCP");
+    assert_eq!(cn["hasMore"], false);
+
+    // 7. Composite cursor pages the registry and ModelScope independently
+    let (st_browse, browse) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_browse, StatusCode::OK);
+    assert_eq!(browse["hasMore"], true);
+    let cursor = browse["nextCursor"].as_str().unwrap().to_owned();
+    let (st_next, next_page) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugins/online-directory?cursor={cursor}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_next, StatusCode::OK);
+    assert_eq!(
+        ms_pages.lock().await.last().copied(),
+        Some(2),
+        "second page must request ModelScope page 2"
+    );
+    assert!(
+        next_page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["source"] != "pipedream" && i["source"] != "composio"),
+        "snapshot apps are first-page only"
+    );
+
+    // 8. Detail lookup resolves a ModelScope card into a guided install recipe
+    let (st_detail, detail) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory/app?id=modelscope%3AZHiZhi01%2FSiYuanMCPServer",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_detail, StatusCode::OK);
+    let siyuan = detail["app"].clone();
+    assert_eq!(siyuan["installKind"], "local_package");
+    assert_eq!(siyuan["needsDetail"], false);
+    assert_eq!(siyuan["packageCommand"], "npx");
+    let host_field = siyuan["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "env:SIYUAN_HOST")
+        .unwrap();
+    assert_eq!(host_field["defaultValue"], "127.0.0.1");
+    assert_eq!(host_field["description"], "思源内核地址");
+    let (st_bad_detail, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory/app?id=mcp-registry%3Aai.x%2Fy",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_detail, StatusCode::BAD_REQUEST);
+
+    // 9. Local package: confirmation and the secret token are required; plain defaults fill the rest
+    let (st_noconfirm, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({ "app": siyuan, "values": { "env:SIYUAN_TOKEN": "tok" }, "skipProbe": true })),
+    )
+    .await;
+    assert_eq!(st_noconfirm, StatusCode::BAD_REQUEST);
+    let (st_notoken, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(
+            json!({ "app": siyuan, "values": {}, "confirmLocalPackage": true, "skipProbe": true }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_notoken,
+        StatusCode::BAD_REQUEST,
+        "a placeholder token must never satisfy a required secret"
+    );
+    let (st_local, local) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({
+            "app": siyuan,
+            "values": { "env:SIYUAN_TOKEN": "tok" },
+            "confirmLocalPackage": true,
+            "skipProbe": true
+        })),
+    )
+    .await;
+    assert_eq!(st_local, StatusCode::CREATED);
+    let env_keys = local["connection"]["config"]["env_keys"]
+        .as_array()
+        .unwrap();
+    for key in ["SIYUAN_HOST", "SIYUAN_PORT", "SIYUAN_TOKEN"] {
+        assert!(
+            env_keys.iter().any(|k| k == key),
+            "{key} missing in {env_keys:?}"
+        );
+    }
+
+    // 10. ModelScope remote app installs through the same Bearer template + real probe
+    let (st_ms_detail, ms_detail) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory/app?id=modelscope%3A%40mock%2Fnotion-ms",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_ms_detail, StatusCode::OK);
+    let ms_remote = ms_detail["app"].clone();
+    assert_eq!(ms_remote["installKind"], "remote_key");
+    assert_eq!(ms_remote["fields"][0]["valueTemplate"], "Bearer {token}");
+    let (st_ms_inst, ms_inst) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({ "app": ms_remote, "values": { "header:Authorization": "sk-ms-456" } })),
+    )
+    .await;
+    assert_eq!(st_ms_inst, StatusCode::CREATED);
+    assert_eq!(ms_inst["connection"]["status"], "ready");
+    assert!(
+        seen_auth
+            .lock()
+            .await
+            .iter()
+            .any(|h| h == "Bearer sk-ms-456")
+    );
+    let (_, dir3) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=notion",
+        &cookie,
+        None,
+    )
+    .await;
+    let ms_after = dir3["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "modelscope:@mock/notion-ms")
+        .unwrap();
+    assert_eq!(ms_after["installed"], true);
+
+    // 11. A snapshot app can be discovered without credentials but cannot be installed until
+    // the platform credentials exist.
+    let (st_pd_inst, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({ "app": pd_card, "values": {} })),
+    )
+    .await;
+    assert!(
+        st_pd_inst.is_client_error(),
+        "installing without Pipedream credentials must fail, got {st_pd_inst}"
+    );
+
+    // 11b. Installing one Composio app (`composio.notion`) only marks that app installed;
+    // other Composio apps (`composio.slack`) remain installable independently.
+    let (st_comp_cfg, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/plugins/managed-catalog/config",
+        &cookie,
+        Some(json!({
+            "composio": {
+                "mode": "personal_mcp",
+                "apiKey": "comp-live-test-key",
+                "mcpUrl": format!("{mock_base}/key-mcp"),
+                "apiBaseUrl": format!("{mock_base}/comp-api-empty"),
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_comp_cfg, StatusCode::OK);
+
+    let (st_comp_notion, comp_notion_inst) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({ "app": comp_card, "values": {} })),
+    )
+    .await;
+    assert_eq!(st_comp_notion, StatusCode::CREATED, "{comp_notion_inst}");
+    assert_eq!(
+        comp_notion_inst["connection"]["plugin_key"],
+        "composio.notion"
+    );
+
+    let (_, dir_notion_after) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=notion",
+        &cookie,
+        None,
+    )
+    .await;
+    let comp_notion_after = dir_notion_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source"] == "composio" && i["appSlug"] == "notion")
+        .expect("Composio Notion card after install");
+    assert_eq!(comp_notion_after["installed"], true);
+
+    let (_, dir_slack_after) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=slack",
+        &cookie,
+        None,
+    )
+    .await;
+    let comp_slack_after = dir_slack_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["source"] == "composio" && i["appSlug"] == "slack")
+        .expect("Composio Slack card after installing Notion");
+    assert_eq!(
+        comp_slack_after["installed"], false,
+        "installing Composio Notion must not mark Composio Slack installed"
+    );
+
+    // 12. Cached per-source counts: MCP Registry is fixed at 100,000+ (never crawled during
+    // stats refresh; queried on demand when searching), ModelScope reports 30, and
+    // Pipedream/Composio come from the embedded snapshot.
+    let reg_hits_before_stats = reg_hits.load(Ordering::SeqCst);
+    let stats_path = "/api/v0/plugins/online-directory/stats";
+    let mut stats = Value::Null;
+    for _ in 0..100 {
+        let (st, body) = send_json(&app, Method::GET, stats_path, &cookie, None).await;
+        assert_eq!(st, StatusCode::OK);
+        stats = body;
+        if stats["refreshing"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(stats["refreshing"], false, "recount must finish: {stats}");
+    assert_eq!(
+        reg_hits.load(Ordering::SeqCst),
+        reg_hits_before_stats,
+        "stats refresh must never crawl MCP Registry"
+    );
+    let counts: std::collections::BTreeMap<String, u64> = stats["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["source"].as_str().unwrap().to_owned(),
+                e["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(counts["mcp_registry"], 100_000);
+    assert_eq!(counts["modelscope"], 30);
+    assert!(counts["pipedream"] > 2000, "{counts:?}");
+    assert!(counts["composio"] > 1500, "{counts:?}");
+    assert_eq!(
+        stats["total"].as_u64().unwrap(),
+        counts.values().sum::<u64>()
+    );
+    assert_eq!(stats["capped"], true);
+    let sources_arr = stats["sources"].as_array().unwrap();
+    assert_eq!(sources_arr[0]["source"], "mcp_registry");
+    assert_eq!(sources_arr[0]["capped"], true);
+    assert!(sources_arr[1..].iter().all(|s| s["capped"] == false));
+    let updated_at = stats["updatedAt"]
+        .as_str()
+        .expect("full refresh stamps updatedAt")
+        .to_owned();
+
+    // Persisted for restarts, and a second request neither recounts nor changes the stamp.
+    let persisted = IdentityRepo::new(app.pool.clone())
+        .get_setting(botseat_core::enums::SettingsNamespace::OnlineDirectoryStats)
+        .await
+        .unwrap()
+        .expect("stats persisted in system_settings");
+    assert_eq!(persisted.value["counts"]["modelscope"], 30);
+    assert_eq!(persisted.value["updatedAt"], stats["updatedAt"]);
+    let hits_before = reg_hits.load(Ordering::SeqCst);
+    let (_, again) = send_json(&app, Method::GET, stats_path, &cookie, None).await;
+    assert_eq!(again["refreshing"], false);
+    assert_eq!(again["updatedAt"], updated_at);
+    assert_eq!(
+        reg_hits.load(Ordering::SeqCst),
+        hits_before,
+        "served from cache"
+    );
+
     unsafe {
         std::env::remove_var("BOTSEAT_ONLINE_REGISTRY_URL");
+        std::env::remove_var("BOTSEAT_MODELSCOPE_API_URL");
+    }
+}
+
+/// Real-network acceptance (`bash scripts/test-db.sh -p botseat-server --test spec010_plugins_server_pg
+/// -- --ignored live_online_directory`): talks to the real MCP Registry and ModelScope, no mocks.
+#[tokio::test]
+#[ignore = "hits the real MCP Registry and ModelScope APIs"]
+async fn live_online_directory_chinese_search_detail_and_install_e2e() {
+    let app = TestApp::new_personal().await;
+    let (_owner_id, cookie, _bot_id) = setup_owner_session_and_bot(&app).await;
+
+    // Chinese keyword: only ModelScope can answer, and it must find the real 思源 apps.
+    let (st, cn) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=%E6%80%9D%E6%BA%90",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cn}");
+    assert_eq!(cn["sources"], json!(["modelscope"]));
+    let cn_items = cn["items"].as_array().unwrap();
+    assert!(
+        cn_items
+            .iter()
+            .any(|i| i["titleZh"].as_str().is_some_and(|t| t.contains("思源"))),
+        "expected a 思源 app, got {cn_items:?}"
+    );
+
+    // English keyword: registry + ModelScope + offline Pipedream / Composio snapshot.
+    let (st, en) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=notion",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{en}");
+    let sources = en["sources"].as_array().unwrap();
+    for expected in ["mcp_registry", "modelscope", "pipedream", "composio"] {
+        assert!(
+            sources.iter().any(|s| s == expected),
+            "{expected} missing in {sources:?}"
+        );
+    }
+    assert_eq!(en["failedSources"], json!([]));
+    let en_items = en["items"].as_array().unwrap();
+    assert!(
+        en_items
+            .iter()
+            .any(|i| i["source"] == "pipedream" && i["appSlug"] == "notion")
+    );
+    assert!(
+        en_items
+            .iter()
+            .any(|i| i["source"] == "composio" && i["appSlug"] == "notion")
+    );
+
+    // Browsing pages through the composite cursor without repeating the first page.
+    let (_, first) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory",
+        &cookie,
+        None,
+    )
+    .await;
+    let cursor = first["nextCursor"]
+        .as_str()
+        .expect("browse has a next page")
+        .to_owned();
+    let (st, second) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugins/online-directory?cursor={cursor}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{second}");
+    let first_ids: Vec<&Value> = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["id"])
+        .collect();
+    assert!(
+        second["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| !first_ids.contains(&&i["id"])),
+        "second page must not repeat the first"
+    );
+
+    // Real detail -> guided recipe -> install (probe skipped: it would run npx).
+    let (st, detail) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory/app?id=modelscope%3A%40amap%2Famap-maps",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    let amap = detail["app"].clone();
+    assert_eq!(amap["installKind"], "local_package");
+    assert_eq!(amap["packageCommand"], "npx");
+    let key_field = amap["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "env:AMAP_MAPS_API_KEY")
+        .expect("AMAP key field");
+    assert_eq!(key_field["required"], true);
+    assert_eq!(key_field["secret"], true);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({ "app": amap, "values": {}, "confirmLocalPackage": true, "skipProbe": true })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "the real key field must be required"
+    );
+    let (st, inst) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({
+            "app": amap,
+            "values": { "env:AMAP_MAPS_API_KEY": "live-test-key" },
+            "confirmLocalPackage": true,
+            "skipProbe": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{inst}");
+    assert_eq!(
+        inst["connection"]["config"]["onlineDirectoryId"],
+        "modelscope:@amap/amap-maps"
+    );
+
+    // Real per-source counts: MCP Registry is fixed at 100,000+, ModelScope fetches live total.
+    let stats_path = "/api/v0/plugins/online-directory/stats";
+    let started = std::time::Instant::now();
+    let mut stats = Value::Null;
+    while started.elapsed() < std::time::Duration::from_secs(60) {
+        let (st, body) = send_json(&app, Method::GET, stats_path, &cookie, None).await;
+        assert_eq!(st, StatusCode::OK);
+        stats = body;
+        if stats["refreshing"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    eprintln!("live stats after {:?}: {stats}", started.elapsed());
+    assert_eq!(stats["refreshing"], false, "{stats}");
+    assert_eq!(stats["capped"], true, "{stats}");
+    assert!(
+        stats["updatedAt"].is_string(),
+        "every source counted: {stats}"
+    );
+    let sources = stats["sources"].as_array().unwrap();
+    assert_eq!(sources[0]["source"], "mcp_registry");
+    assert_eq!(sources[0]["count"], 100_000);
+    assert_eq!(sources[0]["capped"], true);
+    for source in sources {
+        assert!(source["count"].as_u64().unwrap() > 1000, "{source}");
     }
 }
 

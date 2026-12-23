@@ -775,8 +775,10 @@ pub async fn list_composio_apps(
             "Composio credentials are not configured yet (save in UI or set COMPOSIO_API_KEY)",
         )
     })?;
+    let fingerprint = sha256_hex_bytes(format!("{}|{}", cfg.api_base_url, cfg.api_key).as_bytes());
     let comp = ComposioConnector::new(cfg)?;
-    let mut apps = comp.list_managed_apps().await?;
+    let mut apps =
+        crate::plugins::online_directory::cached_composio_apps(&comp, &fingerprint).await?;
     if let Some(q) = query
         .q
         .as_deref()
@@ -1046,6 +1048,8 @@ pub async fn connect_pipedream_app(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectComposioRequest {
+    pub app_slug: Option<String>,
+    pub app_name: Option<String>,
     pub mode: Option<String>, // "personal_mcp" | "managed_catalog"
     pub api_key: Option<String>,
     pub mcp_url: Option<String>,
@@ -1058,9 +1062,31 @@ pub async fn connect_composio_app(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<ConnectComposioRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let app_slug = req
+        .app_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let plugin_key = match &app_slug {
+        Some(slug) => format!("composio.{slug}"),
+        None => "composio".to_owned(),
+    };
+    let display_name = match (
+        &app_slug,
+        req.app_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(_), Some(name)) => format!("Composio: {name}"),
+        (Some(slug), None) => format!("Composio: {slug}"),
+        (None, _) => "Composio".to_owned(),
+    };
+
     state.plugins.check_policy(
         &auth,
-        Some("composio"),
+        Some(&plugin_key),
         PluginPolicyAction::ManageManagedCatalog,
     )?;
 
@@ -1117,15 +1143,21 @@ pub async fn connect_composio_app(
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let manifest = PluginManifest {
         schema_version: 1,
-        key: "composio".to_owned(),
+        key: plugin_key.clone(),
         version: "1.0.0".to_owned(),
         name: PluginLocalizedText {
-            en: "Composio".to_owned(),
-            zh_cn: Some("Composio".to_owned()),
+            en: display_name.clone(),
+            zh_cn: Some(display_name.clone()),
         },
-        description: PluginLocalizedText {
-            en: "Composio managed connector catalog (Personal MCP & Managed API)".to_owned(),
-            zh_cn: Some("Composio 托管连接器目录（支持个人 MCP 与部署级目录）".to_owned()),
+        description: match &app_slug {
+            Some(slug) => PluginLocalizedText {
+                en: format!("Composio integration for '{slug}'"),
+                zh_cn: Some(format!("Composio 托管应用集成（{slug}）")),
+            },
+            None => PluginLocalizedText {
+                en: "Composio managed connector catalog (Personal MCP & Managed API)".to_owned(),
+                zh_cn: Some("Composio 托管连接器目录（支持个人 MCP 与部署级目录）".to_owned()),
+            },
         },
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
@@ -1156,31 +1188,36 @@ pub async fn connect_composio_app(
     };
     repo.upsert_installation(&PluginInstallation {
         id: new_uuid_v7(),
-        plugin_key: "composio".to_owned(),
+        plugin_key: plugin_key.clone(),
         version: "1.0.0".to_owned(),
         source_id: None,
         status: PluginInstallationStatus::Installed,
         manifest: serde_json::to_value(&manifest).unwrap_or_else(|_| json!({})),
-        install_path: "composio/composio".to_owned(),
-        sha256: sha256_hex_bytes(b"composio"),
+        install_path: format!("composio/{plugin_key}"),
+        sha256: sha256_hex_bytes(plugin_key.as_bytes()),
         created_at: now,
         updated_at: now,
     })
     .await?;
 
+    let mut conn_config = json!({
+        "ownerUserId": auth.user_id,
+        "managedProvider": "composio",
+        "mode": mode_str,
+        "mcpUrl": cfg.mcp_url,
+        "apiBaseUrl": cfg.api_base_url,
+        "tool_snapshot": visible,
+    });
+    if let (Some(slug), Some(obj)) = (&app_slug, conn_config.as_object_mut()) {
+        obj.insert("appSlug".to_owned(), json!(slug));
+    }
+
     let conn = PluginConnection {
         id: conn_id,
-        plugin_key: "composio".to_owned(),
-        account_label: "Composio".to_owned(),
+        plugin_key,
+        account_label: display_name,
         status: PluginConnectionStatus::Ready,
-        config: json!({
-            "ownerUserId": auth.user_id,
-            "managedProvider": "composio",
-            "mode": mode_str,
-            "mcpUrl": cfg.mcp_url,
-            "apiBaseUrl": cfg.api_base_url,
-            "tool_snapshot": visible,
-        }),
+        config: conn_config,
         secrets_enc: None,
         device_link_state: None,
         poll_lease_owner: None,

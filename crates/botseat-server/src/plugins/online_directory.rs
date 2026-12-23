@@ -1,11 +1,15 @@
-//! App-first Online Plugin Directory (`GET /api/plugins/online-directory` &
-//! `POST /api/plugins/online-directory/install`).
+//! App-first Online Plugin Directory (`GET /api/plugins/online-directory`,
+//! `GET /api/plugins/online-directory/app` & `POST /api/plugins/online-directory/install`).
 //!
-//! Fetches public apps from the official open MCP Registry
-//! (`https://registry.modelcontextprotocol.io/v0.1/servers?version=latest`) with zero credentials
-//! required, normalizes each entry into a user-friendly app card with exact guided setup fields
-//! (`remote_free`, `remote_key`, `local_package`), and seamlessly merges Pipedream / Composio
-//! catalog apps whenever platform credentials are configured via `.env` or UI.
+//! Sources, all searchable without any credentials:
+//! * the official open MCP Registry (`https://registry.modelcontextprotocol.io/v0.1/servers`) for
+//!   English keywords — normalized into guided app cards (`remote_free`, `remote_key`,
+//!   `local_package`);
+//! * ModelScope (魔搭) MCP marketplace (`online_modelscope`) for Chinese keywords and Chinese
+//!   descriptions; its install recipe is resolved lazily through the detail endpoint;
+//! * an offline Pipedream / Composio snapshot (`managed_snapshot`) so thousands of SaaS apps are
+//!   discoverable before the user owns any account. Platform credentials are only requested when
+//!   the user adds such an app; configured credentials switch to the live vendor catalog.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
@@ -14,6 +18,8 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use botseat_core::PluginPolicyAction;
 use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus, SpaceType};
 use botseat_core::ids::new_uuid_v7;
@@ -34,6 +40,8 @@ use serde_json::{Value, json};
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
+use crate::plugins::managed_snapshot::{self, Vendor};
+use crate::plugins::online_modelscope;
 use crate::plugins::webhooks_and_catalog::{
     ConnectComposioRequest, ConnectPipedreamRequest, connect_composio_app, connect_pipedream_app,
     resolve_effective_composio_config, resolve_effective_pipedream_config,
@@ -61,13 +69,16 @@ pub struct OnlineDirectoryField {
     pub required: bool,
     #[serde(default)]
     pub secret: bool,
+    /// Plain (non-secret) value the form is prefilled with, e.g. `127.0.0.1`.
+    #[serde(default)]
+    pub default_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OnlineDirectoryApp {
     pub id: String,
-    /// `"mcp_registry"` | `"pipedream"` | `"composio"`
+    /// `"mcp_registry"` | `"modelscope"` | `"pipedream"` | `"composio"`
     pub source: String,
     pub title: String,
     #[serde(default)]
@@ -82,7 +93,8 @@ pub struct OnlineDirectoryApp {
     pub website_url: Option<String>,
     #[serde(default)]
     pub repository_url: Option<String>,
-    /// `"remote_free"` | `"remote_key"` | `"local_package"` | `"pipedream_oauth"` | `"composio_oauth"`
+    /// `"remote_free"` | `"remote_key"` | `"local_package"` | `"pipedream_oauth"` |
+    /// `"composio_oauth"` | `"unsupported"` (no recipe BotSeat can run)
     pub install_kind: String,
     #[serde(default)]
     pub endpoint_url: Option<String>,
@@ -96,6 +108,9 @@ pub struct OnlineDirectoryApp {
     pub fields: Vec<OnlineDirectoryField>,
     #[serde(default)]
     pub installed: bool,
+    /// List card only: the install recipe must be fetched from the detail endpoint first.
+    #[serde(default)]
+    pub needs_detail: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +138,41 @@ pub struct OnlineDirectoryQuery {
     pub q: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+}
+
+/// Composite paging state across sources, serialized as URL-safe base64 JSON.
+/// `r`: next MCP Registry cursor (absent = registry exhausted or not queried);
+/// `m`: next 1-based ModelScope page (absent = ModelScope exhausted).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectoryCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    m: Option<u32>,
+}
+
+impl DirectoryCursor {
+    fn encode(&self) -> Option<String> {
+        if self.r.is_none() && self.m.is_none() {
+            return None;
+        }
+        serde_json::to_vec(self)
+            .ok()
+            .map(|raw| URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// Opaque cursors that are not ours are treated as a bare MCP Registry cursor so older
+    /// clients that stored one keep working.
+    fn decode(raw: &str) -> Self {
+        URL_SAFE_NO_PAD
+            .decode(raw)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .unwrap_or_else(|| Self {
+                r: Some(raw.to_owned()),
+                m: None,
+            })
+    }
 }
 
 /// `GET /api/plugins/online-directory?q=&cursor=&limit=`
@@ -153,64 +203,239 @@ pub async fn get_online_directory(
         .map(|i| i.plugin_key)
         .collect();
 
-    let (mut items, next_cursor) =
-        fetch_mcp_registry_page(q_trimmed.as_deref(), cursor.as_deref(), limit).await?;
-    let mut sources = vec!["mcp_registry"];
+    // The MCP Registry only indexes English metadata, so Chinese keywords go to ModelScope alone.
+    let cjk_query = q_trimmed.as_deref().is_some_and(contains_cjk);
+    let first_page = cursor.is_none();
+    let (reg_cursor, ms_page) = match cursor.as_deref() {
+        None => (None, Some(1)),
+        Some(raw) => {
+            let c = DirectoryCursor::decode(raw);
+            (c.r, c.m)
+        }
+    };
+    let want_registry = !cjk_query && (first_page || reg_cursor.is_some());
+    let ms_page_size = if cjk_query {
+        limit
+    } else {
+        (limit / 2).clamp(6, 24)
+    };
 
-    // Best-effort merge of Pipedream / Composio apps on first page when credentials exist
-    if cursor.is_none() {
-        if let Ok((Some(pd_cfg), _)) =
-            resolve_effective_pipedream_config(&state, &auth.user_id).await
-            && let Ok(pd) = PipedreamConnector::new(pd_cfg)
-            && let Ok(apps) = pd.list_apps(q_trimmed.as_deref()).await
-        {
-            sources.push("pipedream");
-            for app in apps.into_iter().take(16) {
-                let slug = app.name_slug.clone();
-                let desc = app
-                    .description
-                    .unwrap_or_else(|| format!("Connect {slug} via Pipedream"));
-                let desc_zh = if contains_cjk(&desc) {
-                    Some(desc.clone())
-                } else {
-                    known_app_zh_description(&slug)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            Some(format!(
-                                "通过 Pipedream 接入 {} 的常用工具与操作。",
-                                app.name
-                            ))
-                        })
-                };
-                items.push(OnlineDirectoryApp {
-                    id: format!("pipedream:{slug}"),
-                    source: "pipedream".to_owned(),
-                    title: app.name,
-                    title_zh: None,
-                    description: desc,
-                    description_zh: desc_zh,
-                    version: "1.0.0".to_owned(),
-                    icon_url: None,
-                    website_url: Some(format!("https://pipedream.com/apps/{slug}")),
-                    repository_url: None,
-                    install_kind: "pipedream_oauth".to_owned(),
-                    endpoint_url: None,
-                    package_command: None,
-                    package_args: Vec::new(),
-                    app_slug: Some(slug.clone()),
-                    fields: Vec::new(),
-                    installed: installed_keys.contains(&format!("pipedream.{slug}")),
-                });
+    let q_ref = q_trimmed.as_deref();
+    let (reg_res, ms_res) = tokio::join!(
+        async {
+            if want_registry {
+                Some(fetch_mcp_registry_page(q_ref, reg_cursor.as_deref(), limit).await)
+            } else {
+                None
+            }
+        },
+        async {
+            match ms_page {
+                Some(page) => Some(online_modelscope::fetch_list(q_ref, page, ms_page_size).await),
+                None => None,
             }
         }
+    );
 
-        if let Ok((Some(comp_cfg), _)) =
-            resolve_effective_composio_config(&state, &auth.user_id).await
-            && let Ok(comp) = ComposioConnector::new(comp_cfg)
-            && let Ok(mut apps) = comp.list_managed_apps().await
+    let mut items: Vec<OnlineDirectoryApp> = Vec::new();
+    let mut sources: Vec<&'static str> = Vec::new();
+    let mut failed_sources: Vec<&'static str> = Vec::new();
+    let mut first_error: Option<ApiError> = None;
+    let mut next = DirectoryCursor::default();
+
+    match reg_res {
+        Some(Ok((page_items, next_cursor))) => {
+            items.extend(page_items);
+            next.r = next_cursor;
+            sources.push("mcp_registry");
+        }
+        Some(Err(err)) => {
+            failed_sources.push("mcp_registry");
+            first_error.get_or_insert(err);
+        }
+        None => {}
+    }
+    match (ms_res, ms_page) {
+        (Some(Ok(page)), Some(current)) => {
+            items.extend(page.items);
+            next.m = page.has_more.then_some(current + 1);
+            sources.push("modelscope");
+        }
+        (Some(Err(err)), _) => {
+            failed_sources.push("modelscope");
+            first_error.get_or_insert(err);
+        }
+        _ => {}
+    }
+    if first_page {
+        items.extend(
+            managed_apps(
+                &state,
+                &auth.user_id,
+                q_trimmed.as_deref(),
+                cjk_query,
+                &installed_keys,
+                &mut sources,
+            )
+            .await,
+        );
+    }
+
+    // Only fail the request when nothing could be loaded at all; partial results (including the
+    // zero-network offline Pipedream/Composio snapshot) are still useful.
+    if sources.is_empty()
+        && let Some(err) = first_error
+    {
+        return Err(err);
+    }
+
+    for item in &mut items {
+        if matches!(item.source.as_str(), "mcp_registry" | "modelscope") {
+            let pkey = online_mcp_plugin_key(&item.id, &item.title);
+            item.installed = installed_keys.contains(&pkey);
+        }
+    }
+
+    let next_cursor = next.encode();
+    Ok(Json(json!({
+        "items": items,
+        "nextCursor": next_cursor,
+        "hasMore": next_cursor.is_some(),
+        "sources": sources,
+        "failedSources": failed_sources,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OnlineDirectoryAppQuery {
+    pub id: String,
+}
+
+/// `GET /api/plugins/online-directory/app?id=modelscope:<id>` — resolve a list card into a fully
+/// guided app (install kind, endpoint / package command and form fields).
+pub async fn get_online_directory_app(
+    State(state): State<AppState>,
+    Query(query): Query<OnlineDirectoryAppQuery>,
+) -> ApiResult<Json<Value>> {
+    let id = query.id.trim();
+    let raw_id = id.strip_prefix("modelscope:").ok_or_else(|| {
+        ApiError::bad_request(
+            "unsupported_online_app",
+            "Only ModelScope list cards need a detail lookup",
+        )
+    })?;
+    let mut app = online_modelscope::fetch_detail(raw_id).await?;
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let pkey = online_mcp_plugin_key(&app.id, &app.title);
+    app.installed = repo
+        .list_installations()
+        .await?
+        .iter()
+        .any(|i| i.plugin_key == pkey);
+    Ok(Json(json!({ "app": app })))
+}
+
+fn managed_app_card(
+    vendor: Vendor,
+    slug: String,
+    name: String,
+    description: Option<String>,
+    icon_url: Option<String>,
+    installed: bool,
+) -> OnlineDirectoryApp {
+    let (id_prefix, source, kind, label, website) = match vendor {
+        Vendor::Pipedream => (
+            "pipedream",
+            "pipedream",
+            "pipedream_oauth",
+            "Pipedream",
+            format!("https://pipedream.com/apps/{}", slug.replace('_', "-")),
+        ),
+        Vendor::Composio => (
+            "composio",
+            "composio",
+            "composio_oauth",
+            "Composio",
+            "https://app.composio.dev".to_owned(),
+        ),
+    };
+    let desc =
+        description.unwrap_or_else(|| format!("Connect {name} through your {label} account"));
+    let desc_zh = if contains_cjk(&desc) {
+        Some(desc.clone())
+    } else {
+        known_app_zh_description(&slug)
+            .map(str::to_owned)
+            .or_else(|| Some(format!("通过 {label} 账号接入 {name} 的常用工具与操作。")))
+    };
+    OnlineDirectoryApp {
+        id: format!("{id_prefix}:{slug}"),
+        source: source.to_owned(),
+        title: name,
+        title_zh: None,
+        description: desc,
+        description_zh: desc_zh,
+        version: "1.0.0".to_owned(),
+        icon_url,
+        website_url: Some(website),
+        repository_url: None,
+        install_kind: kind.to_owned(),
+        endpoint_url: None,
+        package_command: None,
+        package_args: Vec::new(),
+        app_slug: Some(slug),
+        fields: Vec::new(),
+        installed,
+        needs_detail: false,
+    }
+}
+
+const MANAGED_SNAPSHOT_LIMIT: usize = 6;
+
+/// Pipedream / Composio apps for the first page. With platform credentials configured the live
+/// vendor catalog is used (richer text); otherwise a text query falls back to the offline
+/// snapshot, so users can discover these apps before creating any account.
+async fn managed_apps(
+    state: &AppState,
+    user_id: &str,
+    q: Option<&str>,
+    cjk_query: bool,
+    installed_keys: &BTreeSet<String>,
+    sources: &mut Vec<&'static str>,
+) -> Vec<OnlineDirectoryApp> {
+    let mut out = Vec::new();
+    let mut pipedream_live = false;
+    let mut composio_live = false;
+
+    if let Ok((Some(pd_cfg), _)) = resolve_effective_pipedream_config(state, user_id).await
+        && let Ok(pd) = PipedreamConnector::new(pd_cfg)
+        && let Ok(apps) = pd.list_apps(q).await
+    {
+        pipedream_live = true;
+        sources.push("pipedream");
+        for app in apps.into_iter().take(16) {
+            let slug = app.name_slug.clone();
+            let installed = installed_keys.contains(&format!("pipedream.{slug}"));
+            out.push(managed_app_card(
+                Vendor::Pipedream,
+                slug,
+                app.name,
+                app.description,
+                None,
+                installed,
+            ));
+        }
+    }
+
+    if let Ok((Some(comp_cfg), _)) = resolve_effective_composio_config(state, user_id).await {
+        let fingerprint =
+            sha256_hex_bytes(format!("{}|{}", comp_cfg.api_base_url, comp_cfg.api_key).as_bytes());
+        if let Ok(comp) = ComposioConnector::new(comp_cfg)
+            && let Ok(mut apps) = cached_composio_apps(&comp, &fingerprint).await
         {
+            composio_live = true;
             sources.push("composio");
-            if let Some(ref q) = q_trimmed {
+            if let Some(q) = q {
                 let ql = q.to_ascii_lowercase();
                 apps.retain(|a| {
                     a.key.to_ascii_lowercase().contains(&ql)
@@ -223,59 +448,78 @@ pub async fn get_online_directory(
                 });
             }
             for app in apps.into_iter().take(12) {
-                let key = app.key.clone();
-                let desc = app
-                    .description
-                    .unwrap_or_else(|| format!("Connect {key} via Composio"));
-                let desc_zh = if contains_cjk(&desc) {
-                    Some(desc.clone())
-                } else {
-                    known_app_zh_description(&key)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            Some(format!(
-                                "通过 Composio 接入 {} 的常用工具与操作。",
-                                app.name
-                            ))
-                        })
-                };
-                items.push(OnlineDirectoryApp {
-                    id: format!("composio:{key}"),
-                    source: "composio".to_owned(),
-                    title: app.name,
-                    title_zh: None,
-                    description: desc,
-                    description_zh: desc_zh,
-                    version: "1.0.0".to_owned(),
-                    icon_url: None,
-                    website_url: Some("https://app.composio.dev".to_owned()),
-                    repository_url: None,
-                    install_kind: "composio_oauth".to_owned(),
-                    endpoint_url: None,
-                    package_command: None,
-                    package_args: Vec::new(),
-                    app_slug: Some(key),
-                    fields: Vec::new(),
-                    installed: installed_keys.contains("composio"),
-                });
+                let installed =
+                    installed_keys.contains(&format!("composio.{}", app.key.to_ascii_lowercase()));
+                out.push(managed_app_card(
+                    Vendor::Composio,
+                    app.key,
+                    app.name,
+                    app.description,
+                    app.icon_url,
+                    installed,
+                ));
             }
         }
     }
 
-    // Mark installed status for MCP Registry items
-    for item in &mut items {
-        if item.source == "mcp_registry" {
-            let pkey = online_mcp_plugin_key(&item.id, &item.title);
-            item.installed = installed_keys.contains(&pkey);
+    if let Some(q) = q.filter(|_| !cjk_query) {
+        for (vendor, live, source) in [
+            (Vendor::Pipedream, pipedream_live, "pipedream"),
+            (Vendor::Composio, composio_live, "composio"),
+        ] {
+            if live {
+                continue;
+            }
+            let hits = managed_snapshot::search(vendor, q, MANAGED_SNAPSHOT_LIMIT);
+            if hits.is_empty() {
+                continue;
+            }
+            sources.push(source);
+            for (slug, name) in hits {
+                let installed =
+                    match vendor {
+                        Vendor::Pipedream => installed_keys
+                            .contains(&format!("pipedream.{}", slug.to_ascii_lowercase())),
+                        Vendor::Composio => installed_keys
+                            .contains(&format!("composio.{}", slug.to_ascii_lowercase())),
+                    };
+                out.push(managed_app_card(vendor, slug, name, None, None, installed));
+            }
         }
     }
+    out
+}
 
-    Ok(Json(json!({
-        "items": items,
-        "nextCursor": next_cursor,
-        "hasMore": next_cursor.is_some(),
-        "sources": sources,
-    })))
+const COMPOSIO_CATALOG_TTL: Duration = Duration::from_secs(600);
+
+type ComposioCatalogCache = Mutex<
+    Option<(
+        String,
+        Instant,
+        Vec<botseat_plugins::managed_catalog::ComposioAppInfo>,
+    )>,
+>;
+
+/// Composio's v3 toolkit list is paged (up to 20 requests); cache it per credential so each
+/// search does not re-download the catalog.
+pub(crate) async fn cached_composio_apps(
+    comp: &ComposioConnector,
+    fingerprint: &str,
+) -> Result<Vec<botseat_plugins::managed_catalog::ComposioAppInfo>, botseat_core::CoreError> {
+    static CACHE: OnceLock<ComposioCatalogCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((fp, at, apps)) = guard.as_ref()
+        && fp == fingerprint
+        && at.elapsed() < COMPOSIO_CATALOG_TTL
+    {
+        return Ok(apps.clone());
+    }
+    let apps = comp.list_managed_apps().await?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((fingerprint.to_owned(), Instant::now(), apps.clone()));
+    }
+    Ok(apps)
 }
 
 async fn fetch_mcp_registry_page(
@@ -364,11 +608,14 @@ async fn fetch_mcp_registry_page(
     if let Some(q_short) = q
         && upstream_search.is_none()
     {
-        let ql = q_short.to_ascii_lowercase();
+        let ql = q_short.to_lowercase();
+        let hit = |text: &str| text.to_lowercase().contains(&ql);
         items.retain(|a| {
-            a.title.to_ascii_lowercase().contains(&ql)
-                || a.description.to_ascii_lowercase().contains(&ql)
-                || a.id.to_ascii_lowercase().contains(&ql)
+            hit(&a.title)
+                || hit(&a.description)
+                || hit(&a.id)
+                || a.title_zh.as_deref().is_some_and(hit)
+                || a.description_zh.as_deref().is_some_and(hit)
         });
     }
 
@@ -483,6 +730,7 @@ fn normalize_registry_entry(entry: &Value) -> Option<OnlineDirectoryApp> {
                 app_slug: None,
                 fields,
                 installed: false,
+                needs_detail: false,
             });
         }
     }
@@ -531,6 +779,7 @@ fn normalize_registry_entry(entry: &Value) -> Option<OnlineDirectoryApp> {
                 app_slug: None,
                 fields,
                 installed: false,
+                needs_detail: false,
             });
         }
     }
@@ -598,6 +847,7 @@ fn extract_remote_header_fields(remote: &Value) -> Vec<OnlineDirectoryField> {
             value_template: if has_placeholder { template } else { None },
             required: is_required || has_placeholder,
             secret: is_secret,
+            default_value: None,
         });
     }
     out
@@ -647,12 +897,13 @@ fn extract_package_env_fields(pkg: &Value) -> Vec<OnlineDirectoryField> {
             value_template: None,
             required: is_required,
             secret: is_secret,
+            default_value: None,
         });
     }
     out
 }
 
-fn contains_cjk(text: &str) -> bool {
+pub(crate) fn contains_cjk(text: &str) -> bool {
     text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
@@ -756,7 +1007,7 @@ fn extract_zh_field(entry: &Value, srv: &Value, field: &str) -> Option<String> {
 
 /// Curated Chinese summaries strictly for exact well-known official apps when upstream only
 /// provides English (never applied blindly to arbitrary third-party servers).
-fn known_app_zh_description(raw_key: &str) -> Option<&'static str> {
+pub(crate) fn known_app_zh_description(raw_key: &str) -> Option<&'static str> {
     let norm: String = raw_key
         .trim()
         .to_ascii_lowercase()
@@ -819,6 +1070,27 @@ fn extract_placeholder_key(template: &str) -> Option<String> {
     }
 }
 
+/// The user's value for a guided field, falling back to the field's prefilled plain default.
+/// Secret fields never fall back, so a placeholder can never be saved as a credential.
+fn resolve_field_value(
+    values: &BTreeMap<String, String>,
+    field: &OnlineDirectoryField,
+) -> Option<String> {
+    values
+        .get(&field.key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            field
+                .default_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !field.secret)
+                .map(str::to_owned)
+        })
+}
+
 fn apply_value_template(template: Option<&str>, user_value: &str) -> String {
     let Some(tpl) = template else {
         return user_value.to_owned();
@@ -842,7 +1114,7 @@ fn apply_value_template(template: Option<&str>, user_value: &str) -> String {
     user_value.to_owned()
 }
 
-fn prettify_registry_name(raw_name: &str) -> String {
+pub(crate) fn prettify_registry_name(raw_name: &str) -> String {
     let tail = raw_name.rsplit('/').next().unwrap_or(raw_name);
     tail.split(['-', '_'])
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("mcp"))
@@ -857,7 +1129,7 @@ fn prettify_registry_name(raw_name: &str) -> String {
         .join(" ")
 }
 
-fn prettify_field_label(raw: &str) -> String {
+pub(crate) fn prettify_field_label(raw: &str) -> String {
     raw.split(['_', '-'])
         .filter(|s| !s.is_empty())
         .map(|w| {
@@ -944,10 +1216,19 @@ pub async fn install_online_directory_app(
         .await;
     }
     if app.install_kind == "composio_oauth" {
+        let slug = app
+            .app_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| app.title.trim().to_ascii_lowercase());
         return connect_composio_app(
             State(state),
             Extension(auth),
             Json(ConnectComposioRequest {
+                app_slug: (!slug.is_empty()).then_some(slug),
+                app_name: (!app.title.trim().is_empty()).then_some(app.title),
                 mode: None,
                 api_key: None,
                 mcp_url: None,
@@ -963,14 +1244,11 @@ pub async fn install_online_directory_app(
 
     // Validate required guided fields
     for f in &app.fields {
-        if f.required {
-            let val = req.values.get(&f.key).map(|s| s.trim()).unwrap_or_default();
-            if val.is_empty() {
-                return Err(ApiError::bad_request(
-                    "missing_required_field",
-                    format!("Required field '{}' is missing", f.label),
-                ));
-            }
+        if f.required && resolve_field_value(&req.values, f).is_none() {
+            return Err(ApiError::bad_request(
+                "missing_required_field",
+                format!("Required field '{}' is missing", f.label),
+            ));
         }
     }
 
@@ -998,16 +1276,11 @@ pub async fn install_online_directory_app(
                 if f.target != "header" {
                     continue;
                 }
-                let Some(val) = req
-                    .values
-                    .get(&f.key)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(val) = resolve_field_value(&req.values, f) else {
                     continue;
                 };
                 let hname = f.header_name.as_deref().unwrap_or(&f.key).to_owned();
-                let rendered = apply_value_template(f.value_template.as_deref(), val);
+                let rendered = apply_value_template(f.value_template.as_deref(), &val);
                 headers.insert(hname, rendered);
             }
 
@@ -1187,14 +1460,9 @@ pub async fn install_online_directory_app(
                 if f.target != "env" {
                     continue;
                 }
-                if let Some(val) = req
-                    .values
-                    .get(&f.key)
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(val) = resolve_field_value(&req.values, f) {
                     let ename = f.header_name.as_deref().unwrap_or(&f.key).to_owned();
-                    env.insert(ename, val.to_owned());
+                    env.insert(ename, val);
                 }
             }
 

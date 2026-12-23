@@ -4,8 +4,11 @@
 pub mod connections;
 pub mod drafts_and_bitwarden;
 pub mod lifecycle;
+pub mod managed_snapshot;
 pub mod oauth_and_device;
 pub mod online_directory;
+pub mod online_modelscope;
+pub mod online_stats;
 pub mod storage_routes;
 pub mod storage_service;
 pub mod webhooks_and_catalog;
@@ -864,6 +867,14 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugins/online-directory",
             get(online_directory::get_online_directory),
+        )
+        .route(
+            "/api/plugins/online-directory/app",
+            get(online_directory::get_online_directory_app),
+        )
+        .route(
+            "/api/plugins/online-directory/stats",
+            get(online_stats::get_online_directory_stats),
         )
         .route(
             "/api/plugins/online-directory/install",
