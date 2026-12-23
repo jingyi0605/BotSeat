@@ -9,6 +9,7 @@ import "./styles/activity-log.css";
 import "./styles/mobile.css";
 import "./styles/entry.css";
 import { App } from "./app/App";
+import { installFileDropNavigationGuard } from "./lib/file-drop";
 import { installScrollbarHoverObserver } from "./lib/scrollbar-hover";
 import { installWindowActivityObserver } from "./lib/theme";
 import { installCryptoRandomUuidPolyfill } from "./lib/uuid-polyfill";
@@ -23,6 +24,7 @@ installCryptoRandomUuidPolyfill();
 installWindowActivityObserver();
 installMobileViewportObserver();
 installScrollbarHoverObserver();
+installFileDropNavigationGuard();
 
 createRoot(rootElement).render(
   <StrictMode>

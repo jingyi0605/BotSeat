@@ -29,7 +29,8 @@
         },
         "hiddenTitle": true,
         "decorations": true,
-        "visible": true
+        "visible": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

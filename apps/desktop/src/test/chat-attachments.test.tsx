@@ -9,11 +9,29 @@ import {
   planImageRows,
 } from "../features/chat/attachment-visuals";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
+import {
+  fileDragContainsFiles,
+  filesFromClipboard,
+  installFileDropNavigationGuard,
+  pastedFileName,
+} from "../lib/file-drop";
 import type { ChatMessage, PreviewDocumentTarget } from "../lib/types";
 
 const originalCreateObjectURL = URL.createObjectURL;
 const originalRevokeObjectURL = URL.revokeObjectURL;
 let objectUrlSeq = 0;
+
+// jsdom lacks Blob#arrayBuffer; WebKit/WebView2 provide it natively.
+if (typeof Blob.prototype.arrayBuffer !== "function") {
+  Blob.prototype.arrayBuffer = function arrayBuffer(this: Blob) {
+    return new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(this);
+    });
+  };
+}
 
 beforeEach(() => {
   objectUrlSeq = 0;
@@ -28,6 +46,19 @@ afterEach(() => {
   URL.revokeObjectURL = originalRevokeObjectURL;
   vi.restoreAllMocks();
 });
+
+function clipboardWith(files: File[]) {
+  return {
+    files,
+    items: files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
+    types: ["Files"],
+    getData: () => "",
+  };
+}
+
+function dragWith(files: File[]) {
+  return { files, types: ["Files"], dropEffect: "none" as DataTransfer["dropEffect"] };
+}
 
 async function openChat(
   api: DemoWorkspaceApi,
@@ -52,6 +83,43 @@ async function openChat(
   return (await screen.findByPlaceholderText(/Atlas/)) as HTMLTextAreaElement;
 }
 
+describe("file-drop helpers", () => {
+  it("reads pasted files from `files`, falling back to clipboard items", () => {
+    const shot = new File(["png"], "shot.png", { type: "image/png" });
+    expect(filesFromClipboard({ files: [shot] as unknown as FileList, items: [] as unknown as DataTransferItemList })).toEqual([shot]);
+    const viaItems = filesFromClipboard({
+      files: [] as unknown as FileList,
+      items: [
+        { kind: "string", getAsFile: () => null },
+        { kind: "file", getAsFile: () => shot },
+      ] as unknown as DataTransferItemList,
+    });
+    expect(viaItems).toEqual([shot]);
+    expect(filesFromClipboard(null)).toEqual([]);
+  });
+
+  it("names unnamed clipboard images and only treats OS file drags as file drops", () => {
+    const unnamed = new File(["x"], "", { type: "image/png" });
+    expect(pastedFileName(unnamed, new Date(2026, 11, 23, 9, 5, 7))).toBe("pasted-20261223-090507.png");
+    expect(pastedFileName(new File(["x"], "report.pdf"))).toBe("report.pdf");
+    expect(fileDragContainsFiles({ types: ["Files"] } as unknown as DataTransfer)).toBe(true);
+    expect(fileDragContainsFiles({ types: ["text/plain"] } as unknown as DataTransfer)).toBe(false);
+  });
+
+  it("refuses stray file drops so the WebView never navigates to the dropped file", () => {
+    const dispose = installFileDropNavigationGuard(window);
+    const drop = new Event("drop", { cancelable: true }) as DragEvent;
+    Object.defineProperty(drop, "dataTransfer", { value: { types: ["Files"] } });
+    window.dispatchEvent(drop);
+    expect(drop.defaultPrevented).toBe(true);
+    const textDrop = new Event("drop", { cancelable: true }) as DragEvent;
+    Object.defineProperty(textDrop, "dataTransfer", { value: { types: ["text/plain"] } });
+    window.dispatchEvent(textDrop);
+    expect(textDrop.defaultPrevented).toBe(false);
+    dispose();
+  });
+});
+
 describe("attachment visuals", () => {
   it("picks OutcomeGo's glyph variants by extension, then MIME type", () => {
     expect(fileGlyphVariant("Q4.pdf")).toBe("pdf");
@@ -75,6 +143,69 @@ describe("attachment visuals", () => {
       expect(row.height).toBeGreaterThanOrEqual(64);
       expect(row.widths.reduce((a, b) => a + b, 0) + (row.widths.length - 1) * 6).toBeLessThanOrEqual(480);
     }
+  });
+});
+
+describe("chat composer attachments", () => {
+  it("pastes images and files into the composer as thumbnails and glyph cards", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const previews: PreviewDocumentTarget[] = [];
+    const input = await openChat(api, { onPreviewAttachment: (doc) => previews.push(doc) });
+
+    const shot = new File([new Uint8Array([137, 80, 78, 71])], "", { type: "image/png" });
+    const pdf = new File(["%PDF-1.7"], "Q4 report.pdf", { type: "application/pdf" });
+    const paste = fireEvent.paste(input, { clipboardData: clipboardWith([shot, pdf]) });
+    expect(paste).toBe(false);
+
+    const tray = within(await screen.findByTestId("composer-attachment-tray"));
+    const thumb = await tray.findByRole("img");
+    expect(thumb).toHaveAttribute("src", expect.stringMatching(/^blob:test\//));
+    expect(thumb.getAttribute("alt")).toMatch(/^pasted-\d{8}-\d{6}\.png$/);
+    const card = tray.getByText("Q4 report.pdf").closest("[data-composer-file]") as HTMLElement;
+    expect(card.querySelector('.bs-file-glyph[data-variant="pdf"]')).not.toBeNull();
+    expect(within(card).getByText("8B")).toBeVisible();
+    expect(input).toHaveAttribute("placeholder", "Add a message, or hit send.");
+
+    fireEvent.click(tray.getByRole("button", { name: /^Open pasted-/ }));
+    expect(previews).toHaveLength(1);
+    expect(previews[0]).toMatchObject({ mimeType: "image/png" });
+    expect(previews[0].bytes).toEqual(new Uint8Array([137, 80, 78, 71]));
+
+    fireEvent.click(tray.getByRole("button", { name: "Remove Q4 report.pdf" }));
+    expect(tray.queryByText("Q4 report.pdf")).toBeNull();
+    expect(tray.getAllByRole("img")).toHaveLength(1);
+  });
+
+  it("leaves plain text pastes to the textarea", async () => {
+    const input = await openChat(new DemoWorkspaceApi("personal"));
+    const paste = fireEvent.paste(input, {
+      clipboardData: { files: [], items: [], types: ["text/plain"], getData: () => "hello" },
+    });
+    expect(paste).toBe(true);
+    expect(screen.queryByTestId("composer-attachment-tray")).toBeNull();
+  });
+
+  it("shows the drop overlay over the conversation and adds dropped files", async () => {
+    const input = await openChat(new DemoWorkspaceApi("personal"));
+    const root = input.closest("[data-chat-drop-target]") as HTMLElement;
+    const sheet = new File(["a,b\n1,2"], "budget.csv", { type: "text/csv" });
+
+    fireEvent.dragEnter(root, { dataTransfer: dragWith([sheet]) });
+    expect(await screen.findByText("Drop files to add to chat")).toBeVisible();
+    fireEvent.drop(root, { dataTransfer: dragWith([sheet]) });
+    expect(screen.queryByText("Drop files to add to chat")).toBeNull();
+
+    const tray = within(await screen.findByTestId("composer-attachment-tray"));
+    const card = tray.getByText("budget.csv").closest("[data-composer-file]") as HTMLElement;
+    expect(card.querySelector('.bs-file-glyph[data-variant="spreadsheet"]')).not.toBeNull();
+  });
+
+  it("rejects pastes beyond the per-message attachment limit", async () => {
+    const input = await openChat(new DemoWorkspaceApi("personal"));
+    const files = Array.from({ length: 21 }, (_, i) => new File(["x"], `f${i}.txt`, { type: "text/plain" }));
+    fireEvent.paste(input, { clipboardData: clipboardWith(files) });
+    expect(await screen.findByText(/at most 20 attachments/)).toBeVisible();
+    expect(screen.queryByTestId("composer-attachment-tray")).toBeNull();
   });
 });
 

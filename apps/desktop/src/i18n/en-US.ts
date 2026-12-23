@@ -492,6 +492,8 @@ export const EN_US: Record<AppMessageKey, string> = {
   attachLimitVideoTooLarge: "Each video must be 200 MiB or smaller.",
   attachOpenFile: "Open {name}",
   attachRemoveFile: "Remove {name}",
+  attachReadFailed: "\"{name}\" couldn't be attached. Try again.",
+  chatDropFilesHint: "Drop files to add to chat",
   composerAttachmentPlaceholder: "Add a message, or hit send.",
   durableQueuePendingPrefix: "Durable offline queue pending:",
   durableQueueUploading: "Uploading attachments...",

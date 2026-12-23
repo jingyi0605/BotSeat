@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -55,6 +56,7 @@ import { translate, type AppMessageKey } from "../../i18n";
 import { useReplyPreview } from "./useReplyPreview";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
+import { fileDragContainsFiles, filesFromClipboard, pastedFileName } from "../../lib/file-drop";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import {
   readCachedChannelDetail,
@@ -325,6 +327,10 @@ export function ChatView({
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>([]);
+  const pendingFilesRef = useRef<IncomingAttachmentFile[]>(pendingFiles);
+  pendingFilesRef.current = pendingFiles;
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const chatRootRef = useRef<HTMLDivElement | null>(null);
   const [storageConnections, setStorageConnections] = useState<ComposerStorageConnection[]>([]);
   const [activeStoragePicker, setActiveStoragePicker] =
     useState<ComposerStorageConnection | null>(null);
@@ -1102,13 +1108,11 @@ export function ChatView({
     remove: (name) => formatMessage(t("attachRemoveFile"), { name }),
   };
 
-  const handleFileSelection = async (event: ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(event.target.files ?? []);
-    event.target.value = "";
+  /** Shared entry for the file picker, clipboard pastes and drops onto the chat. */
+  const addFiles = async (selected: File[]) => {
     if (selected.length === 0) return;
-
     const validation = validateAttachmentBatch(
-      pendingFiles.length,
+      pendingFilesRef.current.length,
       selected.map((f) => ({ name: f.name, size: f.size, type: f.type })),
     );
     if (!validation.ok) {
@@ -1126,14 +1130,37 @@ export function ChatView({
     setAttachError(null);
     const loaded: IncomingAttachmentFile[] = [];
     for (const file of selected) {
-      const buf = await file.arrayBuffer();
-      loaded.push({
-        name: file.name,
-        mimeType: file.type || "application/octet-stream",
-        bytes: new Uint8Array(buf),
-      });
+      const name = pastedFileName(file);
+      try {
+        const buf = await file.arrayBuffer();
+        loaded.push({
+          name,
+          mimeType: file.type || "application/octet-stream",
+          bytes: new Uint8Array(buf),
+        });
+      } catch {
+        // Folders and unreadable entries cannot be attached; keep the readable ones.
+        setAttachError(formatMessage(t("attachReadFailed"), { name }));
+      }
     }
-    setPendingFiles((prev) => [...prev, ...loaded]);
+    if (loaded.length > 0) {
+      setPendingFiles((prev) => [...prev, ...loaded]);
+      composerInputRef.current?.focus({ preventScroll: true });
+    }
+  };
+
+  const handleFileSelection = (event: ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    void addFiles(selected);
+  };
+
+  const handleComposerPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = filesFromClipboard(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    if (enterprisePaused) return;
+    void addFiles(files);
   };
 
   const previewPendingFile = (file: IncomingAttachmentFile, index: number) => {
@@ -1146,6 +1173,55 @@ export function ChatView({
       bytes: file.bytes,
     });
   };
+
+  // Files dragged anywhere over the conversation land in the composer, as in OutcomeGo.
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  const dropBlocked = enterprisePaused || !channelId || !api;
+  useEffect(() => {
+    const target = chatRootRef.current;
+    if (!target) return;
+    let dragDepth = 0;
+    const reset = () => {
+      dragDepth = 0;
+      setDraggingFiles(false);
+    };
+    const onDragEnter = (event: DragEvent) => {
+      if (dropBlocked || !fileDragContainsFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      dragDepth += 1;
+      setDraggingFiles(true);
+    };
+    const onDragOver = (event: DragEvent) => {
+      if (dropBlocked || !fileDragContainsFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (!fileDragContainsFiles(event.dataTransfer)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) reset();
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!fileDragContainsFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      reset();
+      if (dropBlocked) return;
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      if (files.length > 0) void addFilesRef.current(files);
+    };
+    target.addEventListener("dragenter", onDragEnter);
+    target.addEventListener("dragover", onDragOver);
+    target.addEventListener("dragleave", onDragLeave);
+    target.addEventListener("drop", onDrop);
+    return () => {
+      target.removeEventListener("dragenter", onDragEnter);
+      target.removeEventListener("dragover", onDragOver);
+      target.removeEventListener("dragleave", onDragLeave);
+      target.removeEventListener("drop", onDrop);
+      reset();
+    };
+  }, [dropBlocked]);
 
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
@@ -1436,7 +1512,17 @@ export function ChatView({
   const exchangeSelfName = exchangeSelf?.name ?? channelTitle;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col relative">
+    <div
+      ref={chatRootRef}
+      className="flex-1 min-h-0 flex flex-col relative"
+      data-chat-drop-target=""
+      data-drag-over={draggingFiles ? "true" : undefined}
+    >
+      {draggingFiles && (
+        <div aria-hidden="true" className="bs-chat-drop-overlay" data-chat-drop-overlay="">
+          <div className="bs-chat-drop-overlay-label">{t("chatDropFilesHint")}</div>
+        </div>
+      )}
       {/* Multi-Bot Relay & Branch Stop Bar */}
       {activeDetail?.relay && (
         <div className="px-5 pt-3">
@@ -1926,7 +2012,7 @@ export function ChatView({
               type="file"
               multiple
               className="hidden"
-              onChange={(e) => void handleFileSelection(e)}
+              onChange={handleFileSelection}
             />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -1994,6 +2080,7 @@ export function ChatView({
                 syncMentionAtCaret(el.value, el.selectionStart);
               }}
               onKeyDown={handleComposerKeyDown}
+              onPaste={handleComposerPaste}
               onBlur={() => {
                 window.setTimeout(() => setMentionQuery(null), 120);
               }}

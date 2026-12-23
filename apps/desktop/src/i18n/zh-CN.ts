@@ -479,6 +479,8 @@ export const ZH_CN = {
   attachLimitVideoTooLarge: "单个视频大小不得超过 200 MiB。",
   attachOpenFile: "打开 {name}",
   attachRemoveFile: "移除 {name}",
+  attachReadFailed: "“{name}”无法添加，请重试。",
+  chatDropFilesHint: "拖放文件以添加到对话",
   composerAttachmentPlaceholder: "添加消息，或直接发送。",
   durableQueuePendingPrefix: "离线耐用队列待补发：",
   durableQueueUploading: "上传附件中...",
