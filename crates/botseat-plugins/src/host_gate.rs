@@ -137,6 +137,34 @@ pub fn validate_host_tool_roles_unique(conn: &PluginConnectorDef) -> Result<(), 
         register("deviceLink.cancelTool", &dl.cancel_tool)?;
         register("deviceLink.removeTool", &dl.remove_tool)?;
     }
+    if let Some(st) = &conn.storage {
+        register("storage.listEntriesTool", &st.list_entries_tool)?;
+        register("storage.fetchFileTool", &st.fetch_file_tool)?;
+        if let Some(t) = &st.list_roots_tool {
+            register("storage.listRootsTool", t)?;
+        }
+        if let Some(t) = &st.search_tool {
+            register("storage.searchTool", t)?;
+        }
+        if let Some(t) = &st.thumbnail_tool {
+            register("storage.thumbnailTool", t)?;
+        }
+        if let Some(t) = &st.resolve_ancestors_tool {
+            register("storage.resolveAncestorsTool", t)?;
+        }
+        if let Some(t) = &st.upload_file_tool {
+            register("storage.uploadFileTool", t)?;
+        }
+        if let Some(t) = &st.mkdir_tool {
+            register("storage.mkdirTool", t)?;
+        }
+        if let Some(t) = &st.move_tool {
+            register("storage.moveTool", t)?;
+        }
+        if let Some(t) = &st.delete_tool {
+            register("storage.deleteTool", t)?;
+        }
+    }
 
     Ok(())
 }
@@ -172,6 +200,25 @@ pub fn collect_host_tools(
             ] {
                 set.device_link_tools.insert(t.clone());
                 set.all_host_tools.insert(t.clone());
+            }
+        }
+        if let Some(st) = &c.storage {
+            set.all_host_tools.insert(st.list_entries_tool.clone());
+            set.all_host_tools.insert(st.fetch_file_tool.clone());
+            for opt in [
+                &st.list_roots_tool,
+                &st.search_tool,
+                &st.thumbnail_tool,
+                &st.resolve_ancestors_tool,
+                &st.upload_file_tool,
+                &st.mkdir_tool,
+                &st.move_tool,
+                &st.delete_tool,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                set.all_host_tools.insert(opt.clone());
             }
         }
         for declared in &c.tools {

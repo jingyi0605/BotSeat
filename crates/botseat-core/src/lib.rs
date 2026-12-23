@@ -26,6 +26,7 @@ pub mod routine;
 pub mod sandbox;
 pub mod space;
 pub mod space_env;
+pub mod storage;
 pub mod subagent;
 pub mod task_overview;
 pub mod transcription;

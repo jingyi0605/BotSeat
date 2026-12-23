@@ -281,7 +281,8 @@ pub async fn dispatch_builtin_connector_tool(
                 .ok_or_else(|| missing_cfg(plugin_key, "WEBDAV_BASE_URL"))?;
             let user = get_cfg(values, secrets, "WEBDAV_USERNAME").unwrap_or_default();
             let pass = get_cfg(values, secrets, "WEBDAV_PASSWORD").unwrap_or_default();
-            let client = WebDavClient::new(&base, user, pass)?;
+            let root = get_cfg(values, secrets, "WEBDAV_ROOT_PATH");
+            let client = WebDavClient::new_with_root(&base, user, pass, root.as_deref())?;
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             match tool_name {
                 "webdav_list" => Ok(json!({ "xml": client.propfind(path).await? })),
@@ -298,6 +299,25 @@ pub async fn dispatch_builtin_connector_tool(
                         .to_vec();
                     client.put_file(path, data).await?;
                     Ok(json!({ "uploaded": true, "path": path }))
+                }
+                "webdav_mkdir" => {
+                    client.mkcol(path).await?;
+                    Ok(json!({ "created": true, "path": path }))
+                }
+                "webdav_move" => {
+                    let dst = args
+                        .get("destination")
+                        .or_else(|| args.get("destinationPath"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            CoreError::validation("invalid_args", "destination required")
+                        })?;
+                    let overwrite = args
+                        .get("overwrite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    client.move_item(path, dst, overwrite).await?;
+                    Ok(json!({ "moved": true, "from": path, "to": dst }))
                 }
                 "webdav_delete" => {
                     client.delete_item(path).await?;
@@ -472,7 +492,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_capture_server(response_body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    async fn spawn_capture_server(
+        response_body: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let captured = Arc::new(Mutex::new(Vec::<String>::new()));
         let state = Arc::clone(&captured);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -522,20 +544,57 @@ mod tests {
         assert!(!wx_reqs.contains("```datatable"));
         assert!(!wx_reqs.contains("```html-preview"));
 
-        // 2. Notification deliver_notification (shared notify_shared degrades before length cap)
-        let (bark_url, bark_captured) = spawn_capture_server(r#"{"code":200,"message":"ok"}"#).await;
+        // 2. Feishu deliver_message
+        let (fs_url, fs_captured) =
+            spawn_capture_server(r#"{"code":0,"data":{"message_id":"om_1"}}"#).await;
         let _ = dispatch_builtin_connector_tool(
-            "bark-notify",
-            "deliver_notification",
-            &json!({ "title": "Report", "body": rich }),
-            &json!({ "BARK_SERVER_URL": bark_url }),
-            &json!({ "BARK_DEVICE_KEY": "dev-key-1" }),
+            "feishu-bot",
+            "deliver_message",
+            &json!({ "peerId": "ou_1", "text": rich }),
+            &json!({ "FEISHU_API_BASE": fs_url, "FEISHU_APP_ID": "cli_1" }),
+            &json!({ "FEISHU_APP_SECRET": "sec-1" }),
         )
         .await
-        .expect("bark deliver_notification should succeed");
-        let bark_reqs = bark_captured.lock().unwrap().join("\n");
-        assert!(bark_reqs.contains("Mac Studio：192 GB"), "got: {bark_reqs}");
-        assert!(!bark_reqs.contains("```chart"));
-        assert!(!bark_reqs.contains("```html-preview"));
+        .expect("feishu deliver_message should succeed");
+        let fs_reqs = fs_captured.lock().unwrap().join("\n");
+        assert!(fs_reqs.contains("Mac Studio：192 GB"), "got: {fs_reqs}");
+        assert!(!fs_reqs.contains("```chart"));
+
+        // 3. DingTalk deliver_message
+        let (dt_url, dt_captured) = spawn_capture_server(r#"{"processQueryKey":"dt_1"}"#).await;
+        let _ = dispatch_builtin_connector_tool(
+            "dingtalk-bot",
+            "deliver_message",
+            &json!({ "peerId": "conv_1", "text": rich }),
+            &json!({ "DINGTALK_API_BASE": dt_url, "DINGTALK_CLIENT_ID": "dt_app" }),
+            &json!({ "DINGTALK_CLIENT_SECRET": "sec-2" }),
+        )
+        .await
+        .expect("dingtalk deliver_message should succeed");
+        let dt_reqs = dt_captured.lock().unwrap().join("\n");
+        assert!(dt_reqs.contains("Mac Studio：192 GB"), "got: {dt_reqs}");
+        assert!(!dt_reqs.contains("```chart"));
+
+        // 4. Notification deliver_notification: prove degrade runs BEFORE 600-char DingTalk truncation
+        // Raw JSON chart has >700 chars of whitespace padding before the actual value; if truncated
+        // first, the closing fence and data would be destroyed instead of rendering clean plain text.
+        let padded_chart = format!(
+            "```chart\n{{{}\"type\":\"hbar\",\"title\":\"内存\",\"unit\":\"GB\",\"data\":[{{\"label\":\"Mac Studio\",\"value\":192}}]}}\n```",
+            " ".repeat(700)
+        );
+        let (ding_notify_url, ding_notify_captured) =
+            spawn_capture_server(r#"{"errcode":0,"errmsg":"ok"}"#).await;
+        let _ = dispatch_builtin_connector_tool(
+            "dingtalk-notify",
+            "deliver_notification",
+            &json!({ "title": "Report", "body": padded_chart }),
+            &json!({}),
+            &json!({ "DINGTALK_WEBHOOK_URL": ding_notify_url, "DINGTALK_WEBHOOK_SECRET": "sec-dt-1" }),
+        )
+        .await
+        .expect("dingtalk-notify deliver_notification should succeed");
+        let dn_reqs = ding_notify_captured.lock().unwrap().join("\n");
+        assert!(dn_reqs.contains("Mac Studio：192 GB"), "got: {dn_reqs}");
+        assert!(!dn_reqs.contains("```chart"));
     }
 }

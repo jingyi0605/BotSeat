@@ -25,7 +25,7 @@ async fn spawn_mock_server(app: Router) -> String {
 #[test]
 fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
     let count = validate_builtin_catalog().expect("entire built-in catalog must pass validation");
-    assert_eq!(count, 27);
+    assert_eq!(count, 40);
 
     // Verify CodexHost exposes exactly 18 Bot-visible tools and hides all 5 `_host_*` tools
     let codex = find_builtin_manifest("codex-host").unwrap();
@@ -137,7 +137,7 @@ async fn webdav_siyuan_ha_codexhost_amap_and_osm_mock_e2e() {
     let dav = WebDavClient::new(&format!("{base}/dav"), "user", "secret-pass").unwrap();
     assert_eq!(
         dav.get_file("../etc/passwd").await.unwrap_err().code(),
-        "unsafe_package_path"
+        "storage_path_invalid"
     );
     assert_eq!(
         dav.get_file("docs/hello.txt").await.unwrap(),

@@ -214,6 +214,13 @@ pub fn validate_host_bridge_path(method: &str, path: &str) -> Result<(), CoreErr
             | "/v1/shell"
             | "/v1/await-shell"
             | "/v1/file-transfer"
+            | "/v1/storage/roots"
+            | "/v1/storage/list"
+            | "/v1/storage/read"
+            | "/v1/storage/write"
+            | "/v1/storage/mkdir"
+            | "/v1/storage/move"
+            | "/v1/storage/delete"
             | "/v1/screen/voice-session"
             | "/v1/screen/sync-frame"
             | "/v1/screen/ax-list",

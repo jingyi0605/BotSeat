@@ -82,6 +82,7 @@ fn sample_manifest() -> PluginManifest {
             messaging: None,
             device_link: None,
             work_tracking: None,
+            storage: None,
         }],
         skills: Vec::new(),
         setup_fields: Vec::new(),
@@ -378,6 +379,7 @@ fn host_gate_blocks_all_host_tools_and_enforces_research_readonly() {
             max_qr_refreshes: Some(3),
         }),
         work_tracking: None,
+        storage: None,
     };
 
     let discovered = vec![
@@ -545,6 +547,7 @@ proptest! {
             messaging: None,
             device_link: None,
             work_tracking: None,
+            storage: None,
         };
 
         let host_set = collect_host_tools(Some(&conn), &discovered);
@@ -561,4 +564,87 @@ proptest! {
             ).is_err());
         }
     }
+}
+
+#[test]
+fn storage_manifest_validation_and_host_gate_isolation() {
+    use botseat_core::storage::{StorageCapabilities, StorageProviderKind};
+    use botseat_plugins::manifest::ConnectorStorageDef;
+
+    let mut m = sample_manifest();
+    m.connections[0].storage = Some(ConnectorStorageDef {
+        provider_kind: StorageProviderKind::Custom,
+        list_roots_tool: Some("_host_st_roots".to_owned()),
+        list_entries_tool: "_host_st_list".to_owned(),
+        fetch_file_tool: "_host_st_fetch".to_owned(),
+        search_tool: Some("_host_st_search".to_owned()),
+        thumbnail_tool: Some("_host_st_thumb".to_owned()),
+        resolve_ancestors_tool: Some("_host_st_ancestors".to_owned()),
+        upload_file_tool: Some("_host_st_upload".to_owned()),
+        mkdir_tool: None,
+        move_tool: None,
+        delete_tool: None,
+        capabilities: StorageCapabilities::default(),
+    });
+    assert!(validate_manifest(&m, &BTreeSet::new()).is_ok());
+
+    // Host gate isolates all storage host tools from bots
+    let discovered = vec![
+        DiscoveredMcpTool {
+            name: "_host_st_list".to_owned(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            risk: Some(ToolRisk::Read),
+            annotations: None,
+            meta: None,
+        },
+        DiscoveredMcpTool {
+            name: "_host_st_fetch".to_owned(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            risk: Some(ToolRisk::Read),
+            annotations: None,
+            meta: None,
+        },
+        DiscoveredMcpTool {
+            name: "search_items".to_owned(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            risk: Some(ToolRisk::Read),
+            annotations: None,
+            meta: None,
+        },
+    ];
+    let visible = filter_bot_visible_tools(Some(&m.connections[0]), &discovered);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].name, "search_items");
+
+    // Duplicate role with events.pollTool fails validation
+    m.connections[0].storage.as_mut().unwrap().list_entries_tool = "_host_poll_events".to_owned();
+    assert!(validate_manifest(&m, &BTreeSet::new()).is_err());
+
+    // More than one storage connector in a single manifest fails validation
+    let mut m2 = sample_manifest();
+    let st = ConnectorStorageDef {
+        provider_kind: StorageProviderKind::Webdav,
+        list_roots_tool: None,
+        list_entries_tool: "_host_a_list".to_owned(),
+        fetch_file_tool: "_host_a_fetch".to_owned(),
+        search_tool: None,
+        thumbnail_tool: None,
+        resolve_ancestors_tool: None,
+        upload_file_tool: None,
+        mkdir_tool: None,
+        move_tool: None,
+        delete_tool: None,
+        capabilities: StorageCapabilities::default(),
+    };
+    m2.connections[0].storage = Some(st.clone());
+    let mut c2 = m2.connections[0].clone();
+    c2.id = "second".to_owned();
+    c2.setup = None;
+    c2.events = None;
+    c2.storage = Some(st);
+    m2.connections.push(c2);
+    assert!(validate_manifest(&m2, &BTreeSet::new()).is_err());
 }

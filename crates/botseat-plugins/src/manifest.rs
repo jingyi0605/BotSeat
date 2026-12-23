@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use botseat_core::CoreError;
+use botseat_core::storage::{StorageCapabilities, StorageProviderKind};
 use regex::Regex;
 use schemars::JsonSchema;
 use semver::Version;
@@ -210,6 +211,61 @@ pub struct ConnectorWorkTrackingDef {
     pub agent_icons_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorStorageDef {
+    pub provider_kind: StorageProviderKind,
+    #[serde(default)]
+    pub list_roots_tool: Option<String>,
+    pub list_entries_tool: String,
+    pub fetch_file_tool: String,
+    #[serde(default)]
+    pub search_tool: Option<String>,
+    #[serde(default)]
+    pub thumbnail_tool: Option<String>,
+    #[serde(default)]
+    pub resolve_ancestors_tool: Option<String>,
+    #[serde(default)]
+    pub upload_file_tool: Option<String>,
+    #[serde(default)]
+    pub mkdir_tool: Option<String>,
+    #[serde(default)]
+    pub move_tool: Option<String>,
+    #[serde(default)]
+    pub delete_tool: Option<String>,
+    #[serde(default)]
+    pub capabilities: StorageCapabilities,
+}
+
+impl ConnectorStorageDef {
+    /// Derive effective capabilities by merging explicit flags with declared optional host tools.
+    pub fn effective_capabilities(&self) -> StorageCapabilities {
+        let mut caps = self.capabilities.clone();
+        if self.list_roots_tool.is_some() {
+            caps.multi_root = true;
+        }
+        if self.search_tool.is_some() {
+            caps.search = true;
+        }
+        if self.thumbnail_tool.is_some() {
+            caps.thumbnails = true;
+        }
+        if self.upload_file_tool.is_some() || self.mkdir_tool.is_some() {
+            caps.writable = true;
+        }
+        if self.move_tool.is_some() {
+            caps.supports_move = true;
+        }
+        if self.delete_tool.is_some() {
+            caps.supports_delete = true;
+        }
+        if self.resolve_ancestors_tool.is_some() {
+            caps.scoped_directory_grant = true;
+        }
+        caps
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectorSetupDef {
@@ -249,6 +305,8 @@ pub struct PluginConnectorDef {
     pub device_link: Option<ConnectorDeviceLinkDef>,
     #[serde(default)]
     pub work_tracking: Option<ConnectorWorkTrackingDef>,
+    #[serde(default)]
+    pub storage: Option<ConnectorStorageDef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -474,12 +532,22 @@ pub fn validate_manifest(
 
     // Validate each connector
     let mut conn_ids = BTreeSet::new();
+    let mut storage_connector_count = 0usize;
     for conn in &manifest.connections {
         if conn.id.trim().is_empty() || !conn_ids.insert(conn.id.clone()) {
             return Err(CoreError::validation(
                 "invalid_manifest",
                 format!("Duplicate or empty connector id '{}'", conn.id),
             ));
+        }
+        if conn.storage.is_some() {
+            storage_connector_count += 1;
+            if storage_connector_count > 1 {
+                return Err(CoreError::validation(
+                    "invalid_manifest",
+                    "A plugin manifest may declare at most one storage connector",
+                ));
+            }
         }
 
         validate_connector(conn, existing_global_envs, &mut declared_envs)?;

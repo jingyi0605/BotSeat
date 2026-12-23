@@ -18,6 +18,7 @@ pub mod notifications;
 pub mod openapi;
 pub mod permission_gate;
 pub mod redactor;
+pub mod storage;
 pub mod url_guard;
 pub mod work_tracking;
 

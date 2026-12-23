@@ -144,3 +144,52 @@ pub struct HostMachineObserveItem {
     pub allow_file_transfer: bool,
     pub allow_browser_egress: bool,
 }
+
+/// Request sent to Host Bridge `/v1/storage/list` to browse a confined local/NFS/SMB mount root
+/// (`Spec 017` Task 6.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStorageMountListRequest {
+    pub mount_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(default = "default_mount_limit")]
+    pub limit: u32,
+}
+
+fn default_mount_limit() -> u32 {
+    200
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStorageMountReadRequest {
+    pub mount_root: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStorageMountWriteRequest {
+    pub mount_root: String,
+    pub relative_path: String,
+    pub content_base64: String,
+    #[serde(default = "default_true_flag")]
+    pub overwrite: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HostStorageMountEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+}
