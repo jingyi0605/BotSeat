@@ -1,6 +1,6 @@
 import * as React from "react";
 import * as MenuPrimitive from "@radix-ui/react-dropdown-menu";
-import { Check } from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
 
 /**
@@ -12,6 +12,7 @@ export const DropdownMenu = MenuPrimitive.Root;
 export const DropdownMenuTrigger = MenuPrimitive.Trigger;
 export const DropdownMenuGroup = MenuPrimitive.Group;
 export const DropdownMenuRadioGroup = MenuPrimitive.RadioGroup;
+export const DropdownMenuSub = MenuPrimitive.Sub;
 
 export interface DropdownMenuContentProps
   extends React.ComponentPropsWithoutRef<typeof MenuPrimitive.Content> {
@@ -135,4 +136,33 @@ export const DropdownMenuSeparator = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof MenuPrimitive.Separator>
 >(function DropdownMenuSeparator({ className, ...props }, ref) {
   return <MenuPrimitive.Separator ref={ref} className={cn("bs-menu-separator", className)} {...props} />;
+});
+
+export const DropdownMenuSubTrigger = React.forwardRef<
+  HTMLDivElement,
+  React.ComponentPropsWithoutRef<typeof MenuPrimitive.SubTrigger>
+>(function DropdownMenuSubTrigger({ className, children, ...props }, ref) {
+  return (
+    <MenuPrimitive.SubTrigger ref={ref} className={cn("bs-menu-item", className)} {...props}>
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+      <ChevronRight className="ml-auto size-3.5 opacity-60 shrink-0" aria-hidden="true" />
+    </MenuPrimitive.SubTrigger>
+  );
+});
+
+export const DropdownMenuSubContent = React.forwardRef<
+  HTMLDivElement,
+  React.ComponentPropsWithoutRef<typeof MenuPrimitive.SubContent>
+>(function DropdownMenuSubContent({ className, sideOffset = 6, collisionPadding = 8, ...props }, ref) {
+  return (
+    <MenuPrimitive.Portal>
+      <MenuPrimitive.SubContent
+        ref={ref}
+        sideOffset={sideOffset}
+        collisionPadding={collisionPadding}
+        className={cn("bs-menu bs-glass-overlay", className)}
+        {...props}
+      />
+    </MenuPrimitive.Portal>
+  );
 });

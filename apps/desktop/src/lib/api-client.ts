@@ -561,7 +561,7 @@ export interface WorkspaceApi {
   listBotRoutines?(botId: string): Promise<BotRoutine[]>;
   toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord>;
   testRunRoutine(routineId: string): Promise<RoutineRecord>;
-  listLibrary(): Promise<LibraryItem[]>;
+  listLibrary(botId?: string): Promise<LibraryItem[]>;
   listLibraryEntries?(params?: LibraryListParams): Promise<LibraryListResponse>;
   listLibraryRecent?(limit?: number): Promise<LibraryRecentResponse>;
   updateLibraryPreferences?(hiddenBotIds: string[]): Promise<LibraryPreferencesView>;
@@ -1738,17 +1738,21 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async listLibrary(): Promise<LibraryItem[]> {
+  async listLibrary(botId?: string): Promise<LibraryItem[]> {
+    const botParam = botId ? `&botId=${encodeURIComponent(botId)}` : "";
     const [activeRes, archivedRes, trashRes] = await Promise.all([
-      this.request<{ items?: ServerLibraryEntryRaw[] }>("/api/v0/library/entries?scope=all&limit=100", {
-        method: "GET",
-      }),
-      this.request<{ items?: ServerLibraryEntryRaw[] }>("/api/v0/library/entries?scope=archived&limit=100", {
-        method: "GET",
-      }),
-      this.request<{ items?: ServerLibraryEntryRaw[] }>("/api/v0/library/entries?scope=trash&limit=100", {
-        method: "GET",
-      }),
+      this.request<{ items?: ServerLibraryEntryRaw[] }>(
+        `/api/v0/library/entries?scope=all&limit=100${botParam}`,
+        { method: "GET" },
+      ),
+      this.request<{ items?: ServerLibraryEntryRaw[] }>(
+        `/api/v0/library/entries?scope=archived&limit=100${botParam}`,
+        { method: "GET" },
+      ),
+      this.request<{ items?: ServerLibraryEntryRaw[] }>(
+        `/api/v0/library/entries?scope=trash&limit=100${botParam}`,
+        { method: "GET" },
+      ),
     ]);
     const merged = [
       ...(activeRes.items ?? []),
@@ -1958,7 +1962,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async searchLibraryOutcomes(query?: string, limit = 20): Promise<LibraryOutcomeSearchItem[]> {
     const sp = new URLSearchParams({ limit: String(limit) });
-    if (query && query.trim()) sp.set("q", query.trim());
+    if (query && query.trim()) sp.set("query", query.trim());
     const raw = await this.request<{
       items?: Array<{ id?: string; title?: string; kind?: string; status?: string }>;
     }>(`/api/v0/outcomes?${sp.toString()}`, { method: "GET" });

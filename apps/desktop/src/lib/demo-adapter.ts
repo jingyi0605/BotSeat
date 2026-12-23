@@ -2090,8 +2090,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async listLibrary(): Promise<LibraryItem[]> {
-    return structuredClone(this.library);
+  async listLibrary(botId?: string): Promise<LibraryItem[]> {
+    const list = botId ? this.library.filter((it) => it.botId === botId) : this.library;
+    return structuredClone(list);
   }
 
   async listLibraryEntries(params: LibraryListParams = {}): Promise<LibraryListResponse> {
@@ -2446,12 +2447,28 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       archivePurgeAt: null,
     };
     this.library.unshift(forwardedEntry);
+    const nowIso = new Date().toISOString();
+    const sourceMeta = this.libraryEntryMeta.get(source.id);
+    this.libraryEntryMeta.set(forwardedEntry.id, {
+      kind: "file",
+      sourceKind: "forwarded_archive",
+      origin: "user",
+      byteSize: sourceMeta?.byteSize ?? 64_000,
+      mimeType: sourceMeta?.mimeType ?? source.mimeType ?? "application/octet-stream",
+      tags: [],
+      linkedOutcomes: [],
+      lastOpenedAt: null,
+      createdAt: nowIso,
+      updatedAtIso: nowIso,
+      channelId: dmKey,
+    });
     return {
       ok: true,
       channelId: dmKey,
       messageId: msgId,
       targetBotId,
       entry: structuredClone(forwardedEntry),
+      entryView: this.toDemoLibraryEntryView(forwardedEntry),
     };
   }
 

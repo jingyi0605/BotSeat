@@ -54,10 +54,19 @@ export {
   DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
+  DropdownMenuSub,
+  DropdownMenuSubTrigger,
+  DropdownMenuSubContent,
   type DropdownMenuContentProps,
   type DropdownMenuItemProps,
   type DropdownMenuCheckboxItemProps,
 } from "./DropdownMenu";
+export {
+  FileGlyph,
+  fileGlyphVariant,
+  formatAttachmentSize,
+  type FileGlyphVariant,
+} from "./FileGlyph";
 export {
   ContextMenuPopover,
   type ContextMenuItemSpec,
