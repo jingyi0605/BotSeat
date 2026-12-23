@@ -1,6 +1,8 @@
 import { BotAvatar } from "../../components/brand/BotAvatar";
 import {
   Fragment,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -28,8 +30,8 @@ import {
   Settings2,
   Share2,
   Sparkles,
-  Upload,
   Target,
+  Upload,
   Users,
   X,
 } from "lucide-react";
@@ -47,10 +49,12 @@ import {
   DropdownMenuTrigger,
   IconButton,
   MarkdownText,
+  Spinner,
   StatusDot,
   type ContextMenuItemSpec,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import { useReplyPreview } from "./useReplyPreview";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
@@ -77,7 +81,11 @@ import {
 } from "../../stores/durable-send";
 import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
 import { conversationTargets, useConversationStop } from "./ConversationStop";
-import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
+import type { SecretSubmissionPayload } from "./ChatCards";
+
+const LazyChatCardRenderer = lazy(() =>
+  import("./ChatCards").then((m) => ({ default: m.ChatCardRenderer })),
+);
 import {
   A2AActivityRow,
   A2AExchangeSheet,
@@ -205,7 +213,13 @@ export interface ChatViewProps {
   /** Increments when the user triggers the `stopActiveBranch` shortcut. */
   stopBranchSignal?: number;
   /** Optional lazy rich-media Markdown renderer slot injected by the shell (zero cross-feature coupling). */
-  renderRichContent?: (content: string, compact?: boolean) => ReactNode;
+  renderRichContent?: (
+    content: string,
+    compact?: boolean,
+    options?: { richBlocks?: boolean; streaming?: boolean },
+  ) => ReactNode;
+  /** Optional lazy structured presentation renderer slot injected by the shell. */
+  renderPresentation?: (presentation: NonNullable<ChatMessage["presentation"]>) => ReactNode;
   /** Optional preview opener injected by the shell. */
   onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
   /** Optional follow-up draft pushed from the preview modal. */
@@ -216,7 +230,7 @@ export interface ChatViewProps {
   onActivityRunsChange?: (channelId: string, runs: ChannelActivityRun[]) => void;
   /** Opens Plugin Center directly to the `category:storage` section. */
   onOpenStoragePlugins?: () => void;
-  /** Incremented when Plugin Center closes so the composer refreshes storage drives. */
+  /** Incremented when Plugin Center closes so connected storage drives refresh. */
   storageRefreshSeq?: number;
 }
 
@@ -244,6 +258,7 @@ export function ChatView({
   refreshSeq = 0,
   stopBranchSignal = 0,
   renderRichContent,
+  renderPresentation,
   onPreviewAttachment,
   queuedPrompt,
   onOpenActivity,
@@ -724,8 +739,24 @@ export function ChatView({
     stickToBottomRef.current = true;
   }, [channelId]);
 
+  const handleRefreshHistoryFromPreview = useCallback(() => {
+    setLocalRefreshSeq((n) => n + 1);
+  }, []);
+  const streamPreviews = useReplyPreview({
+    api,
+    channelId,
+    messages: transcriptMessages,
+    refreshSeq: refreshSeq + localRefreshSeq,
+    onRefreshHistory: handleRefreshHistoryFromPreview,
+  });
+  const streamingBotIds = useMemo(
+    () => new Set(streamPreviews.map((p) => p.botId).filter((id): id is string => Boolean(id))),
+    [streamPreviews],
+  );
+
   const lastMessage = activeDetail?.messages[activeDetail.messages.length - 1];
-  const streamContentKey = `${activeDetail?.channelId ?? ""}:${activeDetail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${queuedEntries.length}:${thinkingMounted}`;
+  const streamPreviewKey = streamPreviews.map((p) => `${p.runId}:${p.text.length}`).join("|");
+  const streamContentKey = `${activeDetail?.channelId ?? ""}:${activeDetail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${queuedEntries.length}:${thinkingMounted}:${streamPreviewKey}`;
   useLayoutEffect(() => {
     if (!forceScrollRef.current && !stickToBottomRef.current) return;
     forceScrollRef.current = false;
@@ -1167,9 +1198,31 @@ export function ChatView({
     }
   };
 
-  const handleCardAction = async (messageId: string, action: Record<string, unknown>) => {
+  const handleAnswerQuestion = async (messageId: string, value: string | string[]) => {
     if (!api || !channelId) return;
-    const next = await api.submitCardAction(channelId, messageId, action);
+    const next = await api.answerQuestion(channelId, messageId, value);
+    setLoadedDetail({ authScope, snapshot: next });
+  };
+
+  const handleDismissQuestion = async (messageId: string) => {
+    if (!api || !channelId) return;
+    const next = await api.dismissQuestion(channelId, messageId);
+    setLoadedDetail({ authScope, snapshot: next });
+  };
+
+  const handleSubmitUserForm = async (messageId: string, values: Record<string, unknown>) => {
+    if (!api || !channelId) return;
+    const next = await api.submitUserForm(channelId, messageId, values);
+    setLoadedDetail({ authScope, snapshot: next });
+  };
+
+  const handleActOnExternalDraft = async (
+    messageId: string,
+    action: "save" | "send" | "cancel" | "refresh" | "approval",
+    draft?: { from?: string; to: string[]; subject?: string; body: string },
+  ) => {
+    if (!api || !channelId) return;
+    const { detail: next } = await api.actOnExternalDraft(channelId, messageId, action, draft);
     setLoadedDetail({ authScope, snapshot: next });
   };
 
@@ -1179,9 +1232,19 @@ export function ChatView({
     setLoadedDetail({ authScope, snapshot: next });
   };
 
-  const renderMarkdown = (content: string, compact = false) => {
+  const handleRefreshChannel = async () => {
+    if (!api || !channelId) return;
+    const next = await api.getChannelDetail(channelId);
+    setLoadedDetail({ authScope, snapshot: next });
+  };
+
+  const renderMarkdown = (
+    content: string,
+    compact = false,
+    options?: { richBlocks?: boolean; streaming?: boolean },
+  ) => {
     if (renderRichContent) {
-      return renderRichContent(content, compact);
+      return renderRichContent(content, compact, options);
     }
     return (
       <MarkdownText
@@ -1263,7 +1326,15 @@ export function ChatView({
         }
         bubble={
           <>
-            {msg.content && renderMarkdown(msg.content, msg.senderKind === "user")}
+            {msg.senderKind === "bot" && msg.presentation && renderPresentation ? (
+              renderPresentation(msg.presentation)
+            ) : (
+              msg.content &&
+              renderMarkdown(msg.content, msg.senderKind === "user", {
+                richBlocks: msg.senderKind === "bot",
+                streaming: false,
+              })
+            )}
             {attachments}
           </>
         }
@@ -1295,14 +1366,24 @@ export function ChatView({
           <>
             {msg.card && (
               <div className="w-full pt-1.5" style={{ maxWidth: "min(100%, 640px)" }}>
-                <ChatCardRenderer
-                  card={msg.card}
-                  locale={locale}
-                  disabled={enterprisePaused || !options.interactive}
-                  onAction={(action) => handleCardAction(msg.id, action)}
-                  onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
-                  onActOnPluginWrite={handleActOnPluginWrite}
-                />
+                <Suspense fallback={null}>
+                  <LazyChatCardRenderer
+                    card={msg.card}
+                    locale={locale}
+                    disabled={enterprisePaused || !options.interactive}
+                    onAnswerQuestion={(value) => handleAnswerQuestion(msg.id, value)}
+                    onDismissQuestion={() => handleDismissQuestion(msg.id)}
+                    onSubmitUserForm={(values) => handleSubmitUserForm(msg.id, values)}
+                    onActOnExternalDraft={(action, draft) =>
+                      handleActOnExternalDraft(msg.id, action, draft)
+                    }
+                    onActOnPluginWrite={(action, approvalId) =>
+                      handleActOnPluginWrite(action, approvalId)
+                    }
+                    onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
+                    onRefreshCard={handleRefreshChannel}
+                  />
+                </Suspense>
               </div>
             )}
             {msg.senderKind === "user" && msg.readReceipt && (
@@ -1440,10 +1521,10 @@ export function ChatView({
             </Card>
           )}
 
-          {/* Conversation transcript (bubbles, A2A rows, thinking slot) */}
+          {/* Conversation transcript (bubbles, A2A rows, streaming previews, thinking slot) */}
           {isHistoryLoading ? (
             <ChatLoadingState label={t("chatLoading")} />
-          ) : timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 ? (
+          ) : timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 || streamPreviews.length > 0 ? (
             <div className="bs-transcript" data-testid="chat-transcript">
               {timeline.map((entry, index) => (
                 <Fragment key={entry.id}>
@@ -1554,7 +1635,36 @@ export function ChatView({
                   }
                 />
               ))}
-              {thinkingMounted && (
+              {streamPreviews.map((preview) => {
+                const previewBot = preview.botId
+                  ? botsById.get(preview.botId)
+                  : defaultBotId
+                    ? botsById.get(defaultBotId)
+                    : undefined;
+                return (
+                  <MessageBubbleRow
+                    key={`stream-${preview.runId}`}
+                    from="assistant"
+                    groupPosition="single"
+                    gutter={
+                      isGroupChat
+                        ? { bot: previewBot, name: previewBot?.name ?? channelTitle }
+                        : null
+                    }
+                    data-testid="chat-streaming-preview"
+                    data-run-id={preview.runId}
+                    data-streaming="true"
+                    className="bs-chat-bot-message"
+                    bubble={renderMarkdown(preview.text, false, {
+                      richBlocks: true,
+                      streaming: true,
+                    })}
+                  />
+                );
+              })}
+              {thinkingMounted &&
+                !(thinkingBot?.id && streamingBotIds.has(thinkingBot.id)) &&
+                !(streamPreviews.length > 0 && !isGroupChat) && (
                 <BotThinkingSlot
                   bot={thinkingBot}
                   phase={thinkingPhase}

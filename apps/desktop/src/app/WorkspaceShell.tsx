@@ -676,6 +676,7 @@ export function WorkspaceShell({
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [featureSettingsSeq, setFeatureSettingsSeq] = useState(0);
   const [deepLinkSettingsTab, setDeepLinkSettingsTab] = useState<SettingsTabId | null>(null);
   const [deepLinkSettingsPanel, setDeepLinkSettingsPanel] = useState<string | null>(null);
   const [trayNoticeOpen, setTrayNoticeOpen] = useState(false);
@@ -2102,7 +2103,9 @@ export function WorkspaceShell({
             refreshSeq={
               ((selectedChannelId ?? selectedChannel?.id)
                 ? (channelEventSeq[(selectedChannelId ?? selectedChannel?.id)!] ?? 0)
-                : 0) + reconnectSeq
+                : 0) +
+              reconnectSeq +
+              featureSettingsSeq
             }
             stopBranchSignal={stopBranchSignal}
             queuedPrompt={queuedPrompt}
@@ -2206,6 +2209,7 @@ export function WorkspaceShell({
           if (!open) {
             setDeepLinkSettingsTab(null);
             setDeepLinkSettingsPanel(null);
+            setFeatureSettingsSeq((n) => n + 1);
           }
         }}
         api={api}

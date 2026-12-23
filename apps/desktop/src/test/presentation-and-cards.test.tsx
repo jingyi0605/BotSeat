@@ -1,0 +1,315 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { ChatCardRenderer } from "../features/chat/ChatCards";
+import { PresentationView } from "../features/rich/PresentationView";
+import {
+  BotSeatApiError,
+  HttpWorkspaceApi,
+  mapMetadataToInteractiveCard,
+  mapMetadataToPresentation,
+} from "../lib/api-client";
+
+vi.mock("../features/rich/echartsRuntime", () => ({
+  createSvgChart: vi.fn((container: HTMLElement) => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    container.appendChild(svg);
+    return {
+      setOption: vi.fn(),
+      resize: vi.fn(),
+      dispose: vi.fn(),
+    };
+  }),
+}));
+
+describe("Spec 016 Task 5.2 — Presentation mapping and rendering", () => {
+  it("maps metadata.type=presentation only for bot messages and renders all block kinds", async () => {
+    const meta = {
+      type: "presentation",
+      presentation: {
+        version: 1,
+        title: "Weekly Digest",
+        places: [
+          {
+            id: "p1",
+            name: "Tokyo Tower",
+            latitude: 35.65858,
+            longitude: 139.74543,
+            notes: "Sunset deck",
+          },
+        ],
+        blocks: [
+          { type: "markdown", content: "Summary intro" },
+          {
+            type: "chart",
+            spec: {
+              type: "hbar",
+              unit: "GB",
+              data: [{ label: "Mac Studio", value: 192, highlight: true }],
+            },
+          },
+          {
+            type: "data_table",
+            spec: {
+              columns: [{ key: "k", label: "Work" }],
+              rows: [{ k: "Spec 016" }],
+            },
+          },
+          {
+            type: "stat_tiles",
+            items: [{ label: "SLA", value: 99.9, unit: "%" }],
+          },
+          { type: "place_map", title: "Route", placeIds: ["p1"] },
+          {
+            type: "ranked_media_list",
+            title: "Picks",
+            items: [{ title: "Spot A", rating: 4.9 }],
+          },
+        ],
+      },
+    };
+
+    // User messages MUST NOT map presentation
+    expect(mapMetadataToPresentation(meta, "user")).toBeUndefined();
+
+    const mapped = mapMetadataToPresentation(meta, "bot");
+    expect(mapped).toBeDefined();
+
+    render(<PresentationView presentation={mapped!} locale="zh-CN" />);
+    expect(screen.getByTestId("rich-presentation-view")).toBeInTheDocument();
+    expect(screen.getByText("Weekly Digest")).toBeInTheDocument();
+    expect(screen.getByText("Summary intro")).toBeInTheDocument();
+    expect(screen.getByTestId("rich-chart-block")).toBeInTheDocument();
+    expect(screen.getByTestId("rich-datatable-block")).toBeInTheDocument();
+    expect(screen.getByTestId("rich-stat-tiles")).toBeInTheDocument();
+    expect(screen.getByTestId("presentation-place-list")).toBeInTheDocument();
+    expect(screen.getByText("1. Tokyo Tower")).toBeInTheDocument();
+    expect(screen.getByTestId("presentation-ranked-list")).toBeInTheDocument();
+    expect(screen.getByText("1. Spot A")).toBeInTheDocument();
+  });
+});
+
+describe("Spec 016 Tasks 6.1 & 6.2 — Real server metadata mapping & typed card submission", () => {
+  it("maps exact server metadata shapes for question, user-form, secret, external-draft and ignores user/unknown", () => {
+    // 1. question (multiSelect + respondedValue)
+    const qMeta = {
+      type: "question",
+      widget: {
+        kind: "question",
+        prompt: "Choose targets",
+        options: ["macOS", "Windows"],
+        multiSelect: true,
+        respondedValue: ["macOS", "Windows"],
+        widgetDismissalReason: null,
+      },
+    };
+    expect(mapMetadataToInteractiveCard(qMeta, "m1", "user", null)).toBeUndefined();
+    const qCard = mapMetadataToInteractiveCard(qMeta, "m1", "bot", "bot-1");
+    expect(qCard).toEqual({
+      kind: "question",
+      cardId: "m1",
+      prompt: "Choose targets",
+      options: ["macOS", "Windows"],
+      multiSelect: true,
+      status: "answered",
+      answer: ["macOS", "Windows"],
+      dismissalReason: null,
+    });
+
+    // 2. user-form with pending_host_fill receipt
+    const formMeta = {
+      type: "user-form",
+      userForm: {
+        title: "Login Form",
+        instruction: "Fill account details",
+        fields: [
+          { id: "email", label: "Email", type: "email", required: true, secret: false },
+          { id: "pwd", label: "Password", type: "password", required: true, secret: true },
+        ],
+        submitAfterFill: true,
+      },
+      userFormReceipt: {
+        submitted: false,
+        fields: [{ fieldId: "email", status: "pending", diagnostic: "pending_host_fill" }],
+      },
+    };
+    const fCard = mapMetadataToInteractiveCard(formMeta, "m2", "bot", "bot-1");
+    expect(fCard?.kind).toBe("user_form");
+    if (fCard?.kind === "user_form") {
+      expect(fCard.status).toBe("pending_host_fill");
+      expect(fCard.fields[1]?.secret).toBe(true);
+    }
+
+    // 3. secret with redacted receipt
+    const secMeta = {
+      type: "secret",
+      secretRequest: { name: "OPENAI_KEY", prompt: "Enter key" },
+      secretReceipt: { name: "OPENAI_KEY", stored: true },
+    };
+    const sCard = mapMetadataToInteractiveCard(secMeta, "m3", "bot", "bot-1");
+    expect(sCard?.kind).toBe("secret_input");
+    if (sCard?.kind === "secret_input") {
+      expect(sCard.status).toBe("submitted");
+      expect(sCard.redactedReceipt).toContain("OPENAI_KEY");
+    }
+
+    // 4. external-draft with cardState=unknown
+    const draftMeta = {
+      type: "external-draft",
+      cardState: "unknown",
+      approvalId: "app-1",
+      connectionId: "conn-1",
+      draft: { from: "me@a.com", to: ["you@b.com"], subject: "Hello", body: "Draft body" },
+    };
+    const dCard = mapMetadataToInteractiveCard(draftMeta, "m4", "bot", "bot-1");
+    expect(dCard?.kind).toBe("external_draft");
+    if (dCard?.kind === "external_draft") {
+      expect(dCard.cardState).toBe("unknown");
+      expect(dCard.approvalId).toBe("app-1");
+      expect(dCard.draft?.to).toEqual(["you@b.com"]);
+    }
+
+    // 5. bot-template, coordination-*, unknown types stay text (undefined card)
+    expect(mapMetadataToInteractiveCard({ type: "bot-template" }, "m5", "bot", "b")).toBeUndefined();
+    expect(
+      mapMetadataToInteractiveCard({ type: "coordination-delegate" }, "m6", "bot", "b"),
+    ).toBeUndefined();
+    expect(mapMetadataToInteractiveCard({ type: "future-card" }, "m7", "bot", "b")).toBeUndefined();
+  });
+
+  it("sends exact typed HTTP requests matching server handlers for all 5 card endpoints", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+      return new Response(
+        JSON.stringify(url.includes("/history") ? { channelId: "ch1", messages: [] } : { ok: true, cardState: "sent" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const api = new HttpWorkspaceApi({
+      baseUrl: "http://127.0.0.1:8787",
+      getToken: () => "tok",
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    await api.answerQuestion("ch1", "m-q", ["Opt A", "Opt B"]);
+    await api.dismissQuestion("ch1", "m-q");
+    await api.submitUserForm("ch1", "m-f", { email: "a@b.com" });
+    await api.actOnExternalDraft("ch1", "m-d", "save", {
+      to: ["x@y.com"],
+      subject: "Subj",
+      body: "Body",
+    });
+    await api.submitChannelSecret("ch1", "m-s", {
+      name: "TOKEN_1",
+      value: "sec",
+      botId: "bot-1",
+      protected: true,
+    });
+
+    const posts = calls.filter((c) => c.method === "POST");
+    expect(posts[0]).toEqual({
+      url: "http://127.0.0.1:8787/api/v0/channel-messages/m-q/widget-response",
+      method: "POST",
+      body: JSON.stringify({ value: ["Opt A", "Opt B"] }),
+    });
+    expect(posts[1]).toEqual({
+      url: "http://127.0.0.1:8787/api/v0/channel-messages/m-q/widget-dismiss",
+      method: "POST",
+      body: undefined,
+    });
+    expect(posts[2]).toEqual({
+      url: "http://127.0.0.1:8787/api/v0/channel-messages/m-f/user-form",
+      method: "POST",
+      body: JSON.stringify({ values: { email: "a@b.com" } }),
+    });
+    expect(posts[3]).toEqual({
+      url: "http://127.0.0.1:8787/api/v0/channel-messages/m-d/external-draft",
+      method: "POST",
+      body: JSON.stringify({
+        action: "save",
+        draft: { to: ["x@y.com"], subject: "Subj", body: "Body" },
+      }),
+    });
+    expect(posts[4]).toEqual({
+      url: "http://127.0.0.1:8787/api/v0/channel-messages/m-s/secret",
+      method: "POST",
+      body: JSON.stringify({
+        name: "TOKEN_1",
+        value: "sec",
+        botId: "bot-1",
+        protected: true,
+      }),
+    });
+  });
+
+  it("renders user_form pending_host_fill honestly, syncs on 409 conflict, and enforces refresh-only on unknown draft", async () => {
+    // 1. user_form pending_host_fill
+    const { rerender } = render(
+      <ChatCardRenderer
+        locale="zh-CN"
+        card={{
+          kind: "user_form",
+          cardId: "f1",
+          title: "填写表单",
+          fields: [{ id: "u", key: "u", label: "账号", type: "text", required: true, value: "" }],
+          status: "pending_host_fill",
+        }}
+      />,
+    );
+    expect(screen.getByTestId("user-form-pending-host-fill")).toHaveTextContent(
+      "已提交，等待宿主填充",
+    );
+
+    // 2. user_form 409 conflict refreshes state instead of blind retry
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onSubmit409 = vi
+      .fn()
+      .mockRejectedValue(new BotSeatApiError({ status: 409, code: "conflict", message: "Already submitted" }));
+    rerender(
+      <ChatCardRenderer
+        locale="zh-CN"
+        card={{
+          kind: "user_form",
+          cardId: "f2",
+          title: "填写表单",
+          fields: [{ id: "u", key: "u", label: "账号", type: "text", required: true, value: "alice" }],
+          status: "pending",
+        }}
+        onSubmitUserForm={onSubmit409}
+        onRefreshCard={onRefresh}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "提交表单" }));
+    await waitFor(() => {
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+
+    // 3. external_draft in unknown state shows ONLY refresh button, zero approve/resend
+    const onDraftAct = vi.fn().mockResolvedValue(undefined);
+    rerender(
+      <ChatCardRenderer
+        locale="zh-CN"
+        card={{
+          kind: "external_draft",
+          cardId: "d1",
+          cardState: "unknown",
+          channelLabel: "Mail",
+          toolName: "external-draft",
+          recipients: "a@b.com",
+          preview: "Hi",
+          pausedSteps: 0,
+          status: "unknown",
+        }}
+        onActOnExternalDraft={onDraftAct}
+      />,
+    );
+    expect(screen.getByTestId("draft-refresh-only-bar")).toBeInTheDocument();
+    expect(screen.queryByTestId("draft-approve-send-btn")).toBeNull();
+    expect(screen.queryByText(/永久/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    expect(onDraftAct).toHaveBeenCalledWith("refresh");
+  });
+});

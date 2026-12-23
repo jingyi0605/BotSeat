@@ -812,12 +812,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const unreadDelta: Record<string, number> = {};
 
           for (const ev of events) {
-            if (ev.topic !== "channel.message.created") continue;
+            if (
+              ev.topic !== "channel.message.created" &&
+              ev.topic !== "channel.message.updated"
+            ) {
+              continue;
+            }
             const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
             if (!channelId) continue;
 
             const numericSeq = Number(ev.sequence) || Date.now();
             seqUpdates[channelId] = numericSeq;
+
+            // Card/message state updates refresh the open timeline without bumping unread or notifications.
+            if (ev.topic === "channel.message.updated") continue;
 
             const senderKind = String(ev.payload.senderKind ?? "bot");
             if (senderKind === "user") continue;

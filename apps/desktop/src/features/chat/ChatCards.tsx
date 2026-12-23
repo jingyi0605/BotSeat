@@ -1,19 +1,27 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  AlertCircle,
   Check,
   CheckCircle2,
+  Clock,
   FormInput,
   HelpCircle,
   KeyRound,
   MapPin,
   Monitor,
   Pencil,
+  RefreshCw,
   ShieldAlert,
 } from "lucide-react";
 import { Badge, Button, Card, Input, PasswordInput, Textarea } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import { translateRich } from "../../i18n/rich";
 import type { Locale } from "../../lib/theme";
-import type { ChatInteractiveCard } from "../../lib/types";
+import type {
+  ChatInteractiveCard,
+  ExternalDraftCardState,
+  ExternalDraftContent,
+} from "../../lib/types";
 
 export interface SecretSubmissionPayload {
   name: string;
@@ -26,85 +34,189 @@ export interface ChatCardRendererProps {
   card: ChatInteractiveCard;
   locale?: Locale;
   disabled?: boolean;
-  onAction: (action: Record<string, unknown>) => Promise<void>;
-  onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
+  onAnswerQuestion?: (value: string | string[]) => Promise<void>;
+  onDismissQuestion?: () => Promise<void>;
+  onSubmitUserForm?: (values: Record<string, unknown>) => Promise<void>;
+  onActOnExternalDraft?: (
+    action: "save" | "send" | "cancel" | "refresh" | "approval",
+    draft?: ExternalDraftContent,
+  ) => Promise<void>;
   onActOnPluginWrite?: (
     action: "approve_once" | "approve_always" | "deny",
     approvalId: string,
   ) => Promise<void>;
+  onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
+  onRefreshCard?: () => Promise<void>;
+}
+
+function getErrorStatus(err: unknown): number | null {
+  if (err && typeof err === "object" && "status" in err) {
+    const s = (err as { status?: unknown }).status;
+    if (typeof s === "number") return s;
+  }
+  return null;
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
 }
 
 /**
- * Renders all 6 BotSeat conversational interactive card types:
- * question, user_form, secret_input (transmits value over dedicated `/secret` endpoint,
- * wipes plaintext immediately), location_card, computer_handoff, and external_draft
- * (risk-based approval with inline draft editing).
+ * Renders BotSeat conversational interactive cards (Spec 016 Tasks 6.1 & 6.2):
+ * - `question`: single-select, multiSelect (`string[]`), free text, and dismiss
+ * - `user_form`: typed fields (`text`, `textarea`, `select`, `checkbox`, masked `secret`),
+ *   honest `pending_host_fill` receipt display, 409 conflict sync
+ * - `secret_input`: transmits via dedicated `/secret` endpoint and wipes plaintext immediately
+ * - `external_draft`: full draft editing (save-before-send), `cardState` state machine
+ *   (`sending`/`unknown` refresh-only, zero resend; `sent`/`dismissed` terminal; no `approved_always`)
  */
 export function ChatCardRenderer({
   card,
   locale = "zh-CN",
   disabled = false,
-  onAction,
-  onSubmitSecret,
+  onAnswerQuestion,
+  onDismissQuestion,
+  onSubmitUserForm,
+  onActOnExternalDraft,
   onActOnPluginWrite,
+  onSubmitSecret,
+  onRefreshCard,
 }: ChatCardRendererProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const tr = (key: Parameters<typeof translateRich>[1]) => translateRich(locale, key);
   const [busy, setBusy] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  // Question state (single, multi, or free-text)
   const [selectedOption, setSelectedOption] = useState<string>(
-    card.kind === "question" ? card.options[0] ?? "" : "",
+    card.kind === "question" ? (card.options[0] ?? "") : "",
   );
-  const [formValues, setFormValues] = useState<Record<string, string>>(() =>
+  const [selectedMulti, setSelectedMulti] = useState<string[]>([]);
+  const [freeTextAnswer, setFreeTextAnswer] = useState("");
+
+  // User form state
+  const [formValues, setFormValues] = useState<Record<string, string | boolean>>(() =>
     card.kind === "user_form"
-      ? Object.fromEntries(card.fields.map((f) => [f.key, f.value]))
+      ? Object.fromEntries(
+          card.fields.map((f) => [
+            f.id ?? f.key,
+            f.type === "checkbox" ? f.value === "true" : f.value,
+          ]),
+        )
       : {},
   );
-  const [secretValue, setSecretValue] = useState("");
-  const [editingDraft, setEditingDraft] = useState(false);
-  const [draftPreview, setDraftPreview] = useState(
-    card.kind === "external_draft" ? card.preview : "",
-  );
 
-  const runAction = async (payload: Record<string, unknown>) => {
-    setBusy(true);
-    try {
-      await onAction(payload);
-    } finally {
-      setBusy(false);
+  useEffect(() => {
+    if (card.kind === "user_form") {
+      setFormValues(
+        Object.fromEntries(
+          card.fields.map((f) => [
+            f.id ?? f.key,
+            f.type === "checkbox" ? f.value === "true" : f.value,
+          ]),
+        ),
+      );
     }
-  };
+    setErrorText(null);
+  }, [card.cardId]);
 
-  const handleSecretSubmit = async () => {
-    if (card.kind !== "secret_input" || !secretValue.trim()) return;
+  // Secret input state (plaintext wiped immediately on submit)
+  const [secretValue, setSecretValue] = useState("");
+
+  // External draft editing state
+  const [editingDraft, setEditingDraft] = useState(false);
+  const [draftTo, setDraftTo] = useState(
+    card.kind === "external_draft"
+      ? (card.draft?.to?.join(", ") ?? card.recipients)
+      : "",
+  );
+  const [draftSubject, setDraftSubject] = useState(
+    card.kind === "external_draft" ? (card.draft?.subject ?? "") : "",
+  );
+  const [draftBody, setDraftBody] = useState(
+    card.kind === "external_draft" ? (card.draft?.body ?? card.preview) : "",
+  );
+  const [draftDirty, setDraftDirty] = useState(false);
+
+  const runGuarded = async (fn: () => Promise<void>) => {
     setBusy(true);
+    setErrorText(null);
     try {
-      const valueToSend = secretValue;
-      if (onSubmitSecret) {
-        await onSubmitSecret({
-          name: card.secretName,
-          value: valueToSend,
-          botId: card.botId ?? null,
-          protected: card.protected ?? true,
-        });
-      } else {
-        await onAction({
-          secretName: card.secretName,
-          secretSubmitted: true,
-        });
-      }
-      // Security invariant: wipe plaintext from component state immediately after transfer
-      setSecretValue("");
+      await fn();
+    } catch (err) {
+      setErrorText(getErrorMessage(err, "Request failed"));
     } finally {
       setBusy(false);
     }
   };
 
   if (card.kind === "external_draft") {
+    const state: ExternalDraftCardState =
+      card.cardState ??
+      (card.status === "approved_once"
+        ? "sent"
+        : card.status === "rejected"
+          ? "dismissed"
+          : (card.status as ExternalDraftCardState));
+
     const titleText = t("cardDraftTitleSuffix")
       ? `${t("cardDraftTitlePrefix")} ${card.channelLabel} ${t("cardDraftTitleSuffix")}`
       : `${t("cardDraftTitlePrefix")} ${card.channelLabel}`;
 
+    const buildFullDraft = (): ExternalDraftContent => ({
+      from: card.draft?.from ?? "",
+      to: draftTo
+        .split(/[,;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      subject: draftSubject.trim(),
+      body: draftBody.trim(),
+    });
+
+    const handleSaveOnly = () =>
+      runGuarded(async () => {
+        await onActOnExternalDraft?.("save", buildFullDraft());
+        setDraftDirty(false);
+        setEditingDraft(false);
+      });
+
+    const handleApproveAndSend = () =>
+      runGuarded(async () => {
+        if (editingDraft || draftDirty) {
+          await onActOnExternalDraft?.("save", buildFullDraft());
+          setDraftDirty(false);
+          setEditingDraft(false);
+          await onActOnExternalDraft?.("send");
+          return;
+        }
+        await onActOnExternalDraft?.("approval");
+      });
+
+    const badgeTone =
+      state === "sent"
+        ? "success"
+        : state === "failed" || state === "dismissed"
+          ? "danger"
+          : state === "sending"
+            ? "info"
+            : "warning";
+
+    const badgeLabel =
+      state === "pending"
+        ? t("cardDraftPending")
+        : state === "sending"
+          ? tr("richDraftSending")
+          : state === "sent"
+            ? tr("richDraftSent")
+            : state === "failed"
+              ? tr("richDraftFailed")
+              : state === "unknown"
+                ? tr("richDraftUnknown")
+                : tr("richDraftDismissed");
+
     return (
-      <Card accentStripe="warning" className="p-4 space-y-3" data-testid="card-external-draft">
+      <Card accentStripe="warning" className="p-4 space-y-3" data-testid="card-external-draft" data-card-state={state}>
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
             <span className="bs-card-icon" data-tone="warning">
@@ -117,72 +229,99 @@ export function ChatCardRenderer({
               </div>
             </div>
           </div>
-          <Badge
-            tone={
-              card.status === "pending"
-                ? "warning"
-                : card.status === "rejected"
-                  ? "danger"
-                  : "success"
-            }
-            dot
-          >
-            {card.status === "pending"
-              ? t("cardDraftPending")
-              : card.status === "approved_once"
-                ? t("cardDraftApprovedOnce")
-                : card.status === "approved_always"
-                  ? t("cardDraftApprovedAlways")
-                  : t("cardDraftRejected")}
+          <Badge tone={badgeTone} dot>
+            {badgeLabel}
           </Badge>
         </div>
 
-        <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 text-body-sm space-y-1.5">
-          <div className="flex gap-2">
-            <span className="text-[var(--text-tertiary)] shrink-0">{t("cardDraftRecipients")}</span>
-            <span className="text-[var(--text-primary)] font-medium">{card.recipients}</span>
-          </div>
-          <div className="flex gap-2">
-            <span className="text-[var(--text-tertiary)] shrink-0">{t("cardDraftPreview")}</span>
-            {editingDraft ? (
-              <div className="flex-1 space-y-2">
-                <Textarea
-                  value={draftPreview}
-                  onChange={(e) => setDraftPreview(e.target.value)}
+        <div className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-3 text-body-sm space-y-2">
+          {editingDraft ? (
+            <div className="space-y-2">
+              <Input
+                label={tr("richDraftTo")}
+                value={draftTo}
+                disabled={disabled || busy}
+                onChange={(e) => {
+                  setDraftTo(e.target.value);
+                  setDraftDirty(true);
+                }}
+              />
+              {(card.draft?.subject !== undefined || draftSubject) && (
+                <Input
+                  label={tr("richDraftSubject")}
+                  value={draftSubject}
+                  disabled={disabled || busy}
+                  onChange={(e) => {
+                    setDraftSubject(e.target.value);
+                    setDraftDirty(true);
+                  }}
                 />
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    loading={busy}
-                    disabled={disabled || !draftPreview.trim()}
-                    onClick={() => {
-                      void runAction({ editedPreview: draftPreview.trim() }).then(() =>
-                        setEditingDraft(false),
-                      );
-                    }}
-                  >
-                    {t("cardDraftSaveEditBtn")}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      setDraftPreview(card.preview);
-                      setEditingDraft(false);
-                    }}
-                  >
-                    {t("cancel")}
-                  </Button>
-                </div>
+              )}
+              <Textarea
+                value={draftBody}
+                disabled={disabled || busy}
+                onChange={(e) => {
+                  setDraftBody(e.target.value);
+                  setDraftDirty(true);
+                }}
+              />
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="primary"
+                  size="xs"
+                  loading={busy}
+                  disabled={disabled || !draftBody.trim()}
+                  onClick={() => void handleSaveOnly()}
+                >
+                  {t("cardDraftSaveEditBtn")}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setDraftTo(card.draft?.to?.join(", ") ?? card.recipients);
+                    setDraftSubject(card.draft?.subject ?? "");
+                    setDraftBody(card.draft?.body ?? card.preview);
+                    setDraftDirty(false);
+                    setEditingDraft(false);
+                  }}
+                >
+                  {t("cancel")}
+                </Button>
               </div>
-            ) : (
-              <span className="text-[var(--text-secondary)]">{card.preview}</span>
-            )}
-          </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex gap-2">
+                <span className="text-[var(--text-tertiary)] shrink-0">{t("cardDraftRecipients")}</span>
+                <span className="text-[var(--text-primary)] font-medium">
+                  {card.draft?.to?.join(", ") || card.recipients}
+                </span>
+              </div>
+              {card.draft?.subject && (
+                <div className="flex gap-2">
+                  <span className="text-[var(--text-tertiary)] shrink-0">{tr("richDraftSubject")}</span>
+                  <span className="text-[var(--text-primary)]">{card.draft.subject}</span>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <span className="text-[var(--text-tertiary)] shrink-0">{t("cardDraftPreview")}</span>
+                <span className="text-[var(--text-secondary)] whitespace-pre-wrap">
+                  {card.draft?.body ?? card.preview}
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
-        {card.status === "pending" && (
+        {errorText && (
+          <div className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]" role="alert">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText}</span>
+          </div>
+        )}
+
+        {state === "pending" && (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -191,19 +330,10 @@ export function ChatCardRenderer({
                 loading={busy}
                 disabled={disabled}
                 leftIcon={<Check strokeWidth={2} />}
-                onClick={() => void runAction({ decision: "approved_once", editedPreview: draftPreview })}
+                onClick={() => void handleApproveAndSend()}
+                data-testid="draft-approve-send-btn"
               >
-                {t("cardDraftApproveOnceBtn")}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={busy || disabled}
-                onClick={() =>
-                  void runAction({ decision: "approved_always", editedPreview: draftPreview })
-                }
-              >
-                {t("cardDraftApproveAlwaysBtn")}
+                {tr("richDraftApproveAndSend")}
               </Button>
               {!editingDraft && (
                 <Button
@@ -212,7 +342,9 @@ export function ChatCardRenderer({
                   disabled={busy || disabled}
                   leftIcon={<Pencil strokeWidth={1.75} />}
                   onClick={() => {
-                    setDraftPreview(card.preview);
+                    setDraftTo(card.draft?.to?.join(", ") ?? card.recipients);
+                    setDraftSubject(card.draft?.subject ?? "");
+                    setDraftBody(card.draft?.body ?? card.preview);
                     setEditingDraft(true);
                   }}
                 >
@@ -223,14 +355,46 @@ export function ChatCardRenderer({
                 variant="danger"
                 size="sm"
                 disabled={busy || disabled}
-                onClick={() => void runAction({ decision: "rejected" })}
+                onClick={() => void runGuarded(async () => onActOnExternalDraft?.("cancel"))}
               >
-                {t("cardDraftRejectBtn")}
+                {tr("richDraftCancel")}
               </Button>
             </div>
-            <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
-              {t("cardDraftPausedPrefix")} {card.pausedSteps} {t("cardDraftPausedSuffix")}
-            </span>
+            {card.pausedSteps > 0 && (
+              <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
+                {t("cardDraftPausedPrefix")} {card.pausedSteps} {t("cardDraftPausedSuffix")}
+              </span>
+            )}
+          </div>
+        )}
+
+        {(state === "sending" || state === "unknown") && (
+          <div className="flex items-center gap-2" data-testid="draft-refresh-only-bar">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={busy}
+              disabled={disabled}
+              leftIcon={<RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />}
+              onClick={() => void runGuarded(async () => onActOnExternalDraft?.("refresh"))}
+            >
+              {tr("richDraftRefreshStatus")}
+            </Button>
+          </div>
+        )}
+
+        {state === "failed" && (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={busy}
+              disabled={disabled}
+              leftIcon={<RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} />}
+              onClick={() => void runGuarded(async () => onActOnExternalDraft?.("refresh"))}
+            >
+              {tr("richDraftRefreshStatus")}
+            </Button>
           </div>
         )}
       </Card>
@@ -238,6 +402,31 @@ export function ChatCardRenderer({
   }
 
   if (card.kind === "question") {
+    const isMulti = Boolean(card.multiSelect);
+    const hasOptions = card.options.length > 0;
+
+    const toggleMultiOption = (opt: string) => {
+      setSelectedMulti((prev) =>
+        prev.includes(opt) ? prev.filter((item) => item !== opt) : [...prev, opt],
+      );
+    };
+
+    const canSubmit = hasOptions
+      ? isMulti
+        ? selectedMulti.length > 0
+        : Boolean(selectedOption)
+      : freeTextAnswer.trim().length > 0;
+
+    const submitValue: string | string[] = hasOptions
+      ? isMulti
+        ? selectedMulti
+        : selectedOption
+      : freeTextAnswer.trim();
+
+    const formattedAnswer = Array.isArray(card.answer)
+      ? card.answer.join(", ")
+      : card.answer;
+
     return (
       <Card accentStripe="info" className="p-4 space-y-3" data-testid="card-question">
         <div className="flex items-start justify-between gap-2">
@@ -258,29 +447,50 @@ export function ChatCardRenderer({
 
         {card.status === "pending" ? (
           <>
-            <div className="flex flex-wrap gap-2">
-              {card.options.map((opt) => (
-                <button
-                  key={opt}
-                  type="button"
-                  onClick={() => setSelectedOption(opt)}
-                  className={`px-3 py-1.5 rounded-full text-body-sm border transition-colors cursor-pointer ${
-                    selectedOption === opt
-                      ? "bg-[var(--accent)] text-[var(--accent-fg)] border-transparent"
-                      : "bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
-                  }`}
-                >
-                  {opt}
-                </button>
-              ))}
-            </div>
+            {hasOptions ? (
+              <div className="flex flex-wrap gap-2">
+                {card.options.map((opt) => {
+                  const active = isMulti
+                    ? selectedMulti.includes(opt)
+                    : selectedOption === opt;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => (isMulti ? toggleMultiOption(opt) : setSelectedOption(opt))}
+                      className={`px-3 py-1.5 rounded-full text-body-sm border transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[var(--accent)] text-[var(--accent-fg)] border-transparent"
+                          : "bg-[var(--bg-surface-subtle)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)]"
+                      }`}
+                    >
+                      {opt}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <Input
+                value={freeTextAnswer}
+                placeholder={tr("richQuestionFreeTextPlaceholder")}
+                disabled={disabled || busy}
+                onChange={(e) => setFreeTextAnswer(e.target.value)}
+              />
+            )}
+            {errorText && (
+              <div className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]" role="alert">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{errorText}</span>
+              </div>
+            )}
             <div className="flex items-center gap-2">
               <Button
                 variant="primary"
                 size="sm"
                 loading={busy}
-                disabled={disabled || !selectedOption}
-                onClick={() => void runAction({ answer: selectedOption })}
+                disabled={disabled || !canSubmit}
+                onClick={() => void runGuarded(async () => onAnswerQuestion?.(submitValue))}
               >
                 {t("cardQuestionConfirmBtn")}
               </Button>
@@ -288,7 +498,7 @@ export function ChatCardRenderer({
                 variant="ghost"
                 size="sm"
                 disabled={busy || disabled}
-                onClick={() => void runAction({ dismiss: true })}
+                onClick={() => void runGuarded(async () => onDismissQuestion?.())}
               >
                 {t("cardQuestionDismissBtn")}
               </Button>
@@ -296,7 +506,9 @@ export function ChatCardRenderer({
           </>
         ) : (
           <div className="text-body-sm text-[var(--text-secondary)]">
-            {card.answer ? `${t("cardQuestionChoicePrefix")}${card.answer}` : t("cardQuestionDismissedText")}
+            {formattedAnswer
+              ? `${t("cardQuestionChoicePrefix")}${formattedAnswer}`
+              : t("cardQuestionDismissedText")}
           </div>
         )}
       </Card>
@@ -304,33 +516,215 @@ export function ChatCardRenderer({
   }
 
   if (card.kind === "user_form") {
+    const isLocked = card.status !== "pending";
+
+    const handleFormSubmit = async () => {
+      for (const field of card.fields) {
+        const fid = field.id ?? field.key;
+        const val = formValues[fid];
+        if (field.required) {
+          const empty =
+            val === undefined ||
+            val === null ||
+            (typeof val === "string" && val.trim().length === 0) ||
+            val === false;
+          if (empty) {
+            setErrorText(tr("richFormRequiredHint"));
+            return;
+          }
+        }
+      }
+
+      const payloadValues: Record<string, unknown> = {};
+      for (const field of card.fields) {
+        const fid = field.id ?? field.key;
+        const val = formValues[fid];
+        if (!field.required && typeof val === "string" && val.trim().length === 0) {
+          continue;
+        }
+        if (val !== undefined) {
+          payloadValues[fid] = val;
+        }
+      }
+
+      setBusy(true);
+      setErrorText(null);
+      try {
+        await onSubmitUserForm?.(payloadValues);
+        // Never echo secret field values after submit
+        setFormValues((prev) => {
+          const next = { ...prev };
+          for (const field of card.fields) {
+            if (field.secret) {
+              next[field.id ?? field.key] = "";
+            }
+          }
+          return next;
+        });
+      } catch (err) {
+        if (getErrorStatus(err) === 409) {
+          setErrorText(tr("richFormAlreadySubmitted"));
+          await onRefreshCard?.();
+        } else {
+          setErrorText(getErrorMessage(err, tr("richFormSubmitFailed")));
+        }
+      } finally {
+        setBusy(false);
+      }
+    };
+
     return (
-      <Card accentStripe="accent" className="p-4 space-y-3" data-testid="card-user-form">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
+      <Card accentStripe="accent" className="p-4 space-y-3" data-testid="card-user-form" data-form-status={card.status}>
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5">
             <span className="bs-card-icon" data-tone="accent">
               <FormInput strokeWidth={1.75} />
             </span>
-            <div className="text-h3 text-[var(--text-primary)]">{card.title}</div>
+            <div>
+              <div className="text-h3 text-[var(--text-primary)]">{card.title}</div>
+              {(card.instruction || card.reason) && (
+                <div className="text-caption text-[var(--text-secondary)]">
+                  {card.instruction || card.reason}
+                </div>
+              )}
+            </div>
           </div>
-          <Badge tone={card.status === "submitted" ? "success" : "neutral"} dot>
-            {card.status === "submitted" ? t("cardFormSubmitted") : t("cardFormPending")}
+          <Badge
+            tone={
+              card.status === "submitted"
+                ? "success"
+                : card.status === "pending_host_fill"
+                  ? "warning"
+                  : "neutral"
+            }
+            dot
+          >
+            {card.status === "submitted"
+              ? t("cardFormSubmitted")
+              : card.status === "pending_host_fill"
+                ? tr("richFormPendingHostFill")
+                : t("cardFormPending")}
           </Badge>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {card.fields.map((field) => (
-            <Input
-              key={field.key}
-              label={field.label}
-              value={formValues[field.key] ?? ""}
-              disabled={card.status === "submitted" || disabled}
-              onChange={(e) =>
-                setFormValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+        {card.status === "pending_host_fill" ? (
+          <div
+            className="flex items-center gap-2 text-body-sm text-[var(--status-warning-fg)]"
+            data-testid="user-form-pending-host-fill"
+          >
+            <Clock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+            <span>{tr("richFormPendingHostFill")}</span>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {card.fields.map((field) => {
+              const fid = field.id ?? field.key;
+              const fieldLabel = field.required ? `${field.label} *` : field.label;
+              const rawVal = formValues[fid];
+
+              if (field.secret || field.type === "password") {
+                return (
+                  <PasswordInput
+                    key={fid}
+                    label={fieldLabel}
+                    placeholder={field.placeholder}
+                    value={typeof rawVal === "string" ? rawVal : ""}
+                    disabled={isLocked || disabled || busy}
+                    onChange={(e) =>
+                      setFormValues((prev) => ({ ...prev, [fid]: e.target.value }))
+                    }
+                  />
+                );
               }
-            />
-          ))}
-        </div>
+              if (field.type === "textarea") {
+                return (
+                  <div key={fid} className="sm:col-span-2 space-y-1">
+                    <label className="text-caption font-medium text-[var(--text-secondary)]">
+                      {fieldLabel}
+                    </label>
+                    <Textarea
+                      value={typeof rawVal === "string" ? rawVal : ""}
+                      placeholder={field.placeholder}
+                      disabled={isLocked || disabled || busy}
+                      onChange={(e) =>
+                        setFormValues((prev) => ({ ...prev, [fid]: e.target.value }))
+                      }
+                    />
+                  </div>
+                );
+              }
+              if (field.type === "select" && field.options && field.options.length > 0) {
+                return (
+                  <div key={fid} className="space-y-1">
+                    <label className="text-caption font-medium text-[var(--text-secondary)] block">
+                      {fieldLabel}
+                    </label>
+                    <select
+                      className="w-full h-9 px-2.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-body-sm text-[var(--text-primary)]"
+                      value={typeof rawVal === "string" ? rawVal : ""}
+                      disabled={isLocked || disabled || busy}
+                      onChange={(e) =>
+                        setFormValues((prev) => ({ ...prev, [fid]: e.target.value }))
+                      }
+                    >
+                      <option value="">--</option>
+                      {field.options.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              }
+              if (field.type === "checkbox") {
+                return (
+                  <label
+                    key={fid}
+                    className="flex items-center gap-2 text-body-sm text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(rawVal)}
+                      disabled={isLocked || disabled || busy}
+                      onChange={(e) =>
+                        setFormValues((prev) => ({ ...prev, [fid]: e.target.checked }))
+                      }
+                    />
+                    <span>{fieldLabel}</span>
+                  </label>
+                );
+              }
+              return (
+                <Input
+                  key={fid}
+                  label={fieldLabel}
+                  type={
+                    field.type === "number" ||
+                    field.type === "email" ||
+                    field.type === "tel" ||
+                    field.type === "date"
+                      ? field.type
+                      : "text"
+                  }
+                  placeholder={field.placeholder}
+                  value={typeof rawVal === "string" ? rawVal : ""}
+                  disabled={isLocked || disabled || busy}
+                  onChange={(e) =>
+                    setFormValues((prev) => ({ ...prev, [fid]: e.target.value }))
+                  }
+                />
+              );
+            })}
+          </div>
+        )}
+
+        {errorText && (
+          <div className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]" role="alert">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText}</span>
+          </div>
+        )}
 
         {card.status === "pending" && (
           <Button
@@ -338,7 +732,7 @@ export function ChatCardRenderer({
             size="sm"
             loading={busy}
             disabled={disabled}
-            onClick={() => void runAction({ values: formValues })}
+            onClick={() => void handleFormSubmit()}
           >
             {t("cardFormSubmitBtn")}
           </Button>
@@ -348,6 +742,26 @@ export function ChatCardRenderer({
   }
 
   if (card.kind === "secret_input") {
+    const handleSecretSubmit = async () => {
+      if (!secretValue.trim()) return;
+      setBusy(true);
+      setErrorText(null);
+      try {
+        const valueToSend = secretValue;
+        await onSubmitSecret?.({
+          name: card.secretName,
+          value: valueToSend,
+          botId: card.botId ?? null,
+          protected: card.protected ?? true,
+        });
+        setSecretValue("");
+      } catch (err) {
+        setErrorText(getErrorMessage(err, "Secret submission failed"));
+      } finally {
+        setBusy(false);
+      }
+    };
+
     return (
       <Card accentStripe="danger" className="p-4 space-y-3" data-testid="card-secret-input">
         <div className="flex items-start justify-between gap-2">
@@ -365,13 +779,20 @@ export function ChatCardRenderer({
           </Badge>
         </div>
 
+        {errorText && (
+          <div className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]" role="alert">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText}</span>
+          </div>
+        )}
+
         {card.status === "pending" ? (
           <div className="flex flex-col sm:flex-row items-end gap-2">
             <PasswordInput
               label={card.fieldLabel}
               placeholder={t("cardSecretPlaceholder")}
               value={secretValue}
-              disabled={disabled}
+              disabled={disabled || busy}
               onChange={(e) => setSecretValue(e.target.value)}
             />
             <Button
@@ -416,16 +837,18 @@ export function ChatCardRenderer({
           {card.targetUrl}
         </div>
 
-        {card.status === "waiting_human" && (
-          <Button
-            variant="primary"
-            size="sm"
-            loading={busy}
-            disabled={disabled}
-            onClick={() => void runAction({ resumed: true })}
-          >
-            {t("cardHandoffResumeBtn")}
-          </Button>
+        {card.status !== "resumed" && (
+          <div className="flex items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busy}
+              disabled={disabled}
+              onClick={() => void runGuarded(async () => onAnswerQuestion?.("resumed"))}
+            >
+              {t("cardHandoffResumeBtn")}
+            </Button>
+          </div>
         )}
       </Card>
     );
@@ -450,12 +873,9 @@ export function ChatCardRenderer({
 
     const handleWriteDecision = async (action: "approve_once" | "approve_always" | "deny") => {
       if (!card.approvalId || !onActOnPluginWrite) return;
-      setBusy(true);
-      try {
-        await onActOnPluginWrite(action, card.approvalId);
-      } finally {
-        setBusy(false);
-      }
+      await runGuarded(async () => {
+        await onActOnPluginWrite(action, card.approvalId!);
+      });
     };
 
     return (
@@ -485,6 +905,16 @@ export function ChatCardRenderer({
           <pre className="px-3 py-2 rounded-[var(--radius-sm)] bg-[var(--code-block-bg)] font-mono text-caption text-[var(--text-secondary)] overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
             {card.argumentsPreview}
           </pre>
+        )}
+
+        {errorText && (
+          <div
+            role="alert"
+            className="flex items-center gap-1.5 text-caption text-[var(--status-danger-fg)]"
+          >
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span>{errorText}</span>
+          </div>
         )}
 
         {isPending && card.approvalId && (
@@ -524,7 +954,6 @@ export function ChatCardRenderer({
     );
   }
 
-  // Location / Map card
   return (
     <Card accentStripe="info" className="p-4 space-y-2.5" data-testid="card-location">
       <div className="flex items-start justify-between gap-2">
