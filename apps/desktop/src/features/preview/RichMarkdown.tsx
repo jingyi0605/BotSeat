@@ -1,10 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
 import { Button, MarkdownText } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { AppearanceMode, Locale } from "../../lib/theme";
+import { RichBlockSkeleton, type RichSkeletonKind } from "../rich/RichBlockSkeleton";
+
+const LazyChartBlock = lazy(() =>
+  import("../rich/ChartBlock").then((m) => ({ default: m.ChartBlock })),
+);
+const LazyDataTableBlock = lazy(() =>
+  import("../rich/DataTableBlock").then((m) => ({ default: m.DataTableBlock })),
+);
 
 export interface RichMarkdownProps {
   content: string;
@@ -13,6 +21,10 @@ export interface RichMarkdownProps {
   compact?: boolean;
   className?: string;
   bridge?: HostBridge;
+  /** Only assistant messages and streaming previews enable rich block rendering (default: false). */
+  richBlocks?: boolean;
+  /** True while rendering an active streaming preview bubble so unclosed rich fences show skeletons. */
+  streaming?: boolean;
 }
 
 const HTTP_URL_REGEX = /https?:\/\/[^\s<>()\]"']+/g;
@@ -94,11 +106,35 @@ function LinkFaviconChips({ urls, bridge }: { urls: string[]; bridge: HostBridge
   );
 }
 
-type Segment =
+export type RichSegment =
   | { kind: "markdown"; text: string }
   | { kind: "math"; tex: string }
-  | { kind: "mermaid"; chart: string }
-  | { kind: "code"; lang: string; code: string };
+  | { kind: "mermaid"; chart: string; closed: boolean }
+  | { kind: "code"; lang: string; code: string; closed: boolean }
+  | { kind: "rich"; richKind: RichSkeletonKind; code: string; closed: boolean };
+
+const RICH_LANGS: ReadonlySet<string> = new Set<RichSkeletonKind>([
+  "chart",
+  "datatable",
+  "html-preview",
+]);
+
+function parseOpeningFence(line: string): { char: string; len: number; info: string } | null {
+  const m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const fence = m[2]!;
+  const char = fence[0]!;
+  const info = (m[3] ?? "").trim();
+  if (char === "`" && info.includes("`")) return null;
+  return { char, len: fence.length, info };
+}
+
+function isClosingFence(line: string, char: string, minLen: number): boolean {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+  if (!m) return false;
+  const fence = m[1]!;
+  return fence[0] === char && fence.length >= minLen;
+}
 
 // Serialize Mermaid `initialize` + `render` calls globally to avoid theme races
 let mermaidRenderChain: Promise<unknown> = Promise.resolve();
@@ -124,16 +160,18 @@ function useResolvedDark(appearance: AppearanceMode): boolean {
 
 /**
  * Splits streaming Markdown into plain editorial segments plus specialized
- * lazy-loaded rich blocks (`$$...$$` / `\[...\]` block KaTeX, ```mermaid
- * diagrams, and fenced language code blocks for Shiki). Inline math (`$...$`
- * and `\(...\)`) stays inside Markdown segments and is rendered via
- * `MarkdownText`'s `renderInlineMath` slot so lists, bold, links, headings,
- * and tables remain completely intact.
+ * lazy-loaded rich blocks (`$$...$$` / `\[...\]` block KaTeX, ```mermaid,
+ * `chart`, `datatable`, `html-preview`, and fenced language code blocks for Shiki).
+ *
+ * Follows CommonMark fenced code block rules (backtick and tilde fences of any
+ * length >= 3; closing fence requires same character and length >= opening fence)
+ * and records `closed` explicitly so streaming previews can show skeletons for
+ * unclosed rich blocks while historical messages show source code.
  */
-function splitRichSegments(source: string): Segment[] {
+export function splitRichSegments(source: string): RichSegment[] {
   const normalized = source.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
-  const segments: Segment[] = [];
+  const segments: RichSegment[] = [];
   let plainBuf: string[] = [];
 
   const flushPlain = () => {
@@ -148,7 +186,8 @@ function splitRichSegments(source: string): Segment[] {
 
   let i = 0;
   while (i < lines.length) {
-    const trimmed = lines[i].trim();
+    const rawLine = lines[i]!;
+    const trimmed = rawLine.trim();
 
     // Block math: $$ ... $$ or \[ ... \]
     if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
@@ -164,8 +203,8 @@ function splitRichSegments(source: string): Segment[] {
       }
       const texLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith(closeDelim)) {
-        texLines.push(lines[i]);
+      while (i < lines.length && !lines[i]!.trim().startsWith(closeDelim)) {
+        texLines.push(lines[i]!);
         i += 1;
       }
       if (i < lines.length) i += 1;
@@ -173,29 +212,48 @@ function splitRichSegments(source: string): Segment[] {
       continue;
     }
 
-    // Fenced code or mermaid block
-    const fenceMatch = trimmed.match(/^(```|~~~)([\w.+-]*)\s*$/);
-    if (fenceMatch && fenceMatch[2]) {
-      flushPlain();
-      const fence = fenceMatch[1];
-      const lang = fenceMatch[2].toLowerCase();
+    // Fenced code, mermaid, or rich block (CommonMark rules)
+    const open = parseOpeningFence(rawLine);
+    if (open) {
+      const lang = (open.info.split(/\s+/)[0] ?? "").toLowerCase();
       const buf: string[] = [];
+      let closed = false;
       i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
-        buf.push(lines[i]);
+      while (i < lines.length) {
+        if (isClosingFence(lines[i]!, open.char, open.len)) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        buf.push(lines[i]!);
         i += 1;
       }
-      if (i < lines.length) i += 1;
 
-      if (lang === "mermaid") {
-        segments.push({ kind: "mermaid", chart: buf.join("\n") });
+      if (RICH_LANGS.has(lang)) {
+        flushPlain();
+        segments.push({
+          kind: "rich",
+          richKind: lang as RichSkeletonKind,
+          code: buf.join("\n"),
+          closed,
+        });
+      } else if (lang === "mermaid") {
+        flushPlain();
+        segments.push({ kind: "mermaid", chart: buf.join("\n"), closed });
+      } else if (lang) {
+        flushPlain();
+        segments.push({ kind: "code", lang, code: buf.join("\n"), closed });
       } else {
-        segments.push({ kind: "code", lang, code: buf.join("\n") });
+        // Plain untagged fenced code block stays in Markdown verbatim so inner example fences stay intact
+        plainBuf.push(rawLine, ...buf);
+        if (closed) {
+          plainBuf.push(open.char.repeat(open.len));
+        }
       }
       continue;
     }
 
-    plainBuf.push(lines[i]);
+    plainBuf.push(rawLine);
     i += 1;
   }
 
@@ -287,7 +345,6 @@ function LazyMermaidBlock({
           } catch {
             if (!cancelled) setSvg(null);
           } finally {
-            // Remove any stray temporary/error DOM nodes Mermaid appends to document.body
             document.getElementById(`d${id}`)?.remove();
             document.getElementById(id)?.remove();
           }
@@ -427,9 +484,9 @@ function LazyShikiCodeBlock({
 }
 
 /**
- * Full rich-media streaming Markdown renderer (Spec 012 Task 3.1).
+ * Full rich-media streaming Markdown renderer (Spec 012 Task 3.1 + Spec 016).
  * Fast-paths ordinary Markdown directly to lightweight `MarkdownText`,
- * and dynamically imports KaTeX (inline + block), Mermaid, and Shiki strictly on demand.
+ * and dynamically imports KaTeX, Mermaid, Shiki, and ECharts strictly on demand.
  */
 export function RichMarkdown({
   content,
@@ -438,18 +495,27 @@ export function RichMarkdown({
   compact = false,
   className,
   bridge = hostBridge,
+  richBlocks = false,
+  streaming = false,
 }: RichMarkdownProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const isDark = useResolvedDark(appearance);
   const segments = useMemo(() => splitRichSegments(content), [content]);
-  const publicUrls = useMemo(() => extractUniquePublicUrls(content), [content]);
+  // Exclude URLs inside rich/code blocks from external favicon scanning (Spec 016 §3.1).
+  const publicUrls = useMemo(() => {
+    const mdText = segments
+      .filter((s): s is Extract<RichSegment, { kind: "markdown" }> => s.kind === "markdown")
+      .map((s) => s.text)
+      .join("\n");
+    return extractUniquePublicUrls(mdText);
+  }, [segments]);
 
   const renderInlineMath = (tex: string, key: string) => (
     <LazyMath key={key} tex={tex} displayMode={false} />
   );
 
-  const hasRichBlock = segments.some((seg) => seg.kind !== "markdown");
-  if (!hasRichBlock) {
+  const hasRichSegment = segments.some((seg) => seg.kind !== "markdown");
+  if (!hasRichSegment) {
     return (
       <div className={className ? `space-y-1.5 ${className}` : "space-y-1.5"}>
         <MarkdownText
@@ -475,6 +541,69 @@ export function RichMarkdown({
             <LazyMermaidBlock
               key={`mermaid-${idx}`}
               chart={seg.chart}
+              isDark={isDark}
+              locale={locale}
+            />
+          );
+        }
+        if (seg.kind === "rich") {
+          if (!richBlocks) {
+            return (
+              <LazyShikiCodeBlock
+                key={`rich-src-${idx}`}
+                lang={seg.richKind === "html-preview" ? "html" : "json"}
+                code={seg.code}
+                isDark={isDark}
+                locale={locale}
+              />
+            );
+          }
+          if (!seg.closed) {
+            if (streaming) {
+              return (
+                <RichBlockSkeleton
+                  key={`rich-skel-${idx}`}
+                  kind={seg.richKind}
+                  locale={locale}
+                />
+              );
+            }
+            return (
+              <LazyShikiCodeBlock
+                key={`rich-unclosed-${idx}`}
+                lang={seg.richKind === "html-preview" ? "html" : "json"}
+                code={seg.code}
+                isDark={isDark}
+                locale={locale}
+              />
+            );
+          }
+          if (seg.richKind === "chart") {
+            return (
+              <Suspense
+                key={`chart-${idx}`}
+                fallback={<RichBlockSkeleton kind="chart" locale={locale} />}
+              >
+                <LazyChartBlock source={seg.code} locale={locale} />
+              </Suspense>
+            );
+          }
+          if (seg.richKind === "datatable") {
+            return (
+              <Suspense
+                key={`dt-${idx}`}
+                fallback={<RichBlockSkeleton kind="datatable" locale={locale} />}
+              >
+                <LazyDataTableBlock source={seg.code} locale={locale} />
+              </Suspense>
+            );
+          }
+          // html-preview renders source until Task 4.2 wires HtmlPreviewBlock.
+          return (
+            <LazyShikiCodeBlock
+              key={`html-src-${idx}`}
+              lang="html"
+              code={seg.code}
               isDark={isDark}
               locale={locale}
             />

@@ -75,8 +75,8 @@
 
 ## 阶段 2：真实回复链路（流式、来源、提示词）
 
-- [ ] 2.1 服务端广播器按机器人保存并带撤回原因
-  - 状态：TODO
+- [x] 2.1 服务端广播器按机器人保存并带撤回原因
+  - 状态：DONE（`reply_preview` 单元测试 2/2、`spec005_stage2_chat_and_cards` PG17 集成测试 4/4 通过，实测新增设置读取仍满足 `< 50ms` 延迟，覆盖多机器人独立快照、8,000 字符截断保持 `active`、撤回原因与 `streamBotReplies` 关闭后禁发仍可撤回）
   - 这一步到底做什么：`ReplyPreviewBroker` 改为按 `(频道, 机器人)` 保存快照；快照增加 `runId`、`reason`；`retract(channelId, botId, runId?, reason)` 并同步修改 `internal_tools.rs` 三处调用；`reply-preview` 响应新增 `previews`，顶层原字段保留；`PublishReplyPreview` 读取 `streamBotReplies`，关闭时不发布但允许撤回。
   - 做完你能看到什么：同一频道两个发布者的快照互不覆盖；撤回带原因；关闭开关后不再产生新快照。
   - 先依赖什么：无
@@ -94,8 +94,8 @@
   - 对应需求：`requirements.md` 需求 4.4、4.5、4.7
   - 对应设计：`design.md` §2.3.4、§3.3.2
 
-- [ ] 2.2 Worker 回合预览发布器与增量发布
-  - 状态：TODO
+- [x] 2.2 Worker 回合预览发布器与增量发布
+  - 状态：DONE（新增 `preview_publisher.rs` 并接入 `TurnModelContext`/`model_provider.rs`/`daemon_executor.rs`，`ModelTurnOutput` 增加 `finish_reason`；`preview_publisher` 单测 1/1 与 `spec005_worker_integration` PG17 3/3 通过，覆盖 ≥120ms 限频、不阻塞推理、`sent_flag` 门控与工具切换/流错撤回）
   - 这一步到底做什么：新增 `preview_publisher.rs`（合并最新快照、后台限频发送、不阻塞推理）；`daemon_executor.rs` 创建发布器并经 `TurnModelContext` 传给 `model_provider.rs`；`TextDelta` 更新发布器，工具调用时撤回并清空本段文本，模型出错时撤回；`ModelTurnOutput` 增加 `finish_reason`；已置位 `sent_flag` 的回合不再发布。
   - 做完你能看到什么：真实模型回复时，`reply-preview` 能看到随文本增长的快照；推理不因预览请求变慢。
   - 先依赖什么：2.1
@@ -114,8 +114,8 @@
   - 对应需求：`requirements.md` 需求 4.1、4.4、4.5
   - 对应设计：`design.md` §2.3.4
 
-- [ ] 2.3 最终交付撤回与取消清理
-  - 状态：TODO
+- [x] 2.3 最终交付撤回与取消清理
+  - 状态：DONE（`daemon_executor.rs` 落库成功/静默/失败撤回 + `relay.rs` 取消分支直接撤回；新增 `botseat-daemon` 黑盒测试 `spec016_streaming_preview_normal_stop_error_and_silent` PG17 全通，覆盖正常流式交付与 `source_run_id == runId`、用户停止、模型报错、静默回复四种收尾）
   - 这一步到底做什么：最终消息落库成功后由执行器撤回（`reason=delivered`）；静默或交付失败撤回；`relay.rs::execute_until_cancelled` 返回取消后直接撤回（`reason=stopped`）；长度截断按正常交付处理。
   - 做完你能看到什么：点击停止后预览立刻消失；正常完成后先有持久化消息、后有撤回。
   - 先依赖什么：2.2
@@ -134,8 +134,8 @@
   - 对应需求：`requirements.md` 需求 4.3、4.4
   - 对应设计：`design.md` §2.3.4
 
-- [ ] 2.4 前端订阅预览并显示临时气泡
-  - 状态：TODO
+- [x] 2.4 前端订阅预览并显示临时气泡
+  - 状态：DONE（新增 `useReplyPreview.ts` 与 `ChatView.tsx`/`WorkspaceShell.tsx`/`api-client.ts`/`demo-adapter.ts` 接入，映射 `sourceRunId`；`rich-streaming.test.tsx` 验证撤回先到/消息先到、旧快照丢弃、工具切换续写、同机器人无关消息不干扰与 `richBlocks=false` 隔离）
   - 这一步到底做什么：新增 `useReplyPreview`（长轮询、中止条件、开关读取）；归一化消息映射 `sourceRunId`；`ChatView` 末尾显示临时气泡并按回合 ID 去重与替换（含撤回先到、旧快照丢弃、同机器人其他消息不影响）；`RichMarkdown` 增加 `streaming`、`richBlocks` 参数，分段器按新围栏规则返回闭合状态并产出 `pending` 段。
   - 做完你能看到什么：回复边生成边显示，完成后无重复、无闪烁；关闭开关后只在完成时出现。
   - 先依赖什么：2.1
@@ -155,8 +155,8 @@
   - 对应需求：`requirements.md` 需求 4.1–4.7、3.7
   - 对应设计：`design.md` §2.3.4、§3.1、§6.6
 
-- [ ] 2.5 提示词指引与注入判断
-  - 状态：TODO
+- [x] 2.5 提示词指引与注入判断
+  - 状态：DONE（`internal_tool_bridge.rs` 新增 `render_rich_output_guidance` 并接入 `daemon_executor.rs`，正向限定前台 `BotDm`/`Group` 且排除语音/外部 IM/A2A/后台/静默/子代理，不依赖 `internal_client`；`rich_output_guidance` 单元测试通过）
   - 这一步到底做什么：新增 `render_rich_output_guidance`；按前台 `BotDm`/`Group` 正向判断，排除后台、静默、子代理、语音（`voiceSessionId`/`voiceSpeech`）、`ExternalDm`、`AgentDm`；不依赖 `internal_client`；格式按实现进度分阶段启用。
   - 做完你能看到什么：真实模型在数值对比和预算汇总场景主动输出 `chart`/`datatable`/`stat`。
   - 先依赖什么：1.3
@@ -179,7 +179,7 @@
 ## 阶段 3：对话内原生渲染
 
 - [x] 3.1 ECharts 图表块
-  - 状态：DONE（已安装 `echarts@6.1.0` 并配置 `echarts-vendor` 分包；新增 `--chart-neutral`、按需 SVG `echartsRuntime`、`echartsTheme` 与 `ChartBlock`；`rich-blocks.test.tsx` 5/5 通过含主题切换重绘、无标题摘要与 `<img onerror>` 防注入验证；基线与当前主包均 664.15 kB / gzip 187.67 kB，将在 3.3 接入 `RichMarkdown` 后复测 `echarts-vendor` 分包实际体积与主包增量）
+  - 状态：DONE（已安装 `echarts@6.1.0` 并配置 `echarts-vendor` 分包；新增 `--chart-neutral`、按需 SVG `echartsRuntime`、`echartsTheme` 与 `ChartBlock`；`rich-blocks.test.tsx` 6/6 通过含主题切换重绘、无标题摘要与 `<img onerror>` 防注入验证；实测构建：主包 `main` 从基线 664.15 kB / gzip 187.67 kB 增至 677.66 kB / gzip 192.21 kB，增量 +4.54 kB ≤ 10 kB；`echarts-vendor` 独立分包 600.92 kB / gzip 206.07 kB）
   - 这一步到底做什么：安装 `echarts@^6.1.0`；实现 `echartsRuntime`（按需注册、SVG 渲染、独立分包）、`echartsTheme`（令牌取色、新增 `--chart-neutral`，每次重新生成 option 并 `setOption(option, true)`）、`ChartBlock`（视口懒加载、主题切换重绘、尺寸自适应、错误边界、`richText` tooltip、无标题图表自动生成 `aria-label`）。
   - 做完你能看到什么：`chart` 代码块渲染为图表，`hbar` 效果与设计稿第二张图一致。
   - 先依赖什么：1.3
@@ -220,8 +220,8 @@
   - 对应需求：`requirements.md` 需求 2.1–2.6、非功能 2.2
   - 对应设计：`design.md` §3.1、§3.2.2
 
-- [ ] 3.3 分段器接入富块
-  - 状态：TODO
+- [x] 3.3 分段器接入富块
+  - 状态：DONE（`RichMarkdown.tsx` 实现 CommonMark 围栏扫描与闭合状态追踪，按需懒加载 `ChartBlock`/`DataTableBlock` 与 `RichBlockSkeleton`，外链图标扫描排除富代码块；`demo-adapter.ts` 增加图表/数据表演示回复；`rich-streaming.test.tsx` 6/6 通过，验证多块故障隔离、历史未闭合降级源码与流式骨架）
   - 这一步到底做什么：`splitRichSegments` 产出 `chart`/`datatable` 段（`html-preview` 暂以源码显示）；`RichBlockSkeleton`；外链图标扫描排除富块内部；演示模式加入图表与数据表回复。
   - 做完你能看到什么：流式生成时先骨架后图表/表格；刷新后一致。
   - 先依赖什么：2.4、3.1、3.2
