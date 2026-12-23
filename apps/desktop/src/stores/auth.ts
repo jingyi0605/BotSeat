@@ -457,15 +457,28 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     ],
   );
 
+  const readHostedSavedProfile = useCallback(
+    (origin: string): SavedConnectionProfile | null => {
+      const saved = bridge.readLastProfile();
+      if (!saved || saved.mode !== "live" || !saved.serverUrl) {
+        return null;
+      }
+      return normalizeServerOrigin(saved.serverUrl) === origin ? saved : null;
+    },
+    [bridge],
+  );
+
   /**
-   * Restores the last logged-in desktop space automatically on launch (or reconnect).
+   * Restores the last logged-in space automatically on launch (or reconnect).
+   * Used on Desktop and for same-origin Hosted Web sessions that have previously signed in.
    * - Online + valid credential (or disabled auth): enters `authenticated` directly.
    * - Personal space offline/5xx with saved credential: preserves offline tolerance, enters
-   *   `authenticated` so WorkspaceProvider retries bootstrap and opens the main page on recovery.
+   *   `authenticated` so WorkspaceProvider hydrates local cache, retries bootstrap, and
+   *   shows only the top disconnect banner until synced.
    * - Enterprise space offline/5xx with saved credential: fails closed into
    *   `enterprise_paused_offline` (never falls back to personal) and auto-retries until Hub recovers.
    * - Explicit 401/revocation: clears the stale token and opens `credentials` for that server.
-   * - Signed out (no saved token & auth required): lands cleanly on `welcome`.
+   * - Signed out (no saved token & auth required): lands on `welcome` (Desktop) or `credentials` (Hosted Web).
    */
   const restoreSavedProfile = useCallback(
     async (saved: SavedConnectionProfile, options?: { silentIfSignedOut?: boolean }) => {
@@ -478,7 +491,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
         const resolvedUrl = resolveServerUrl(saved.serverUrl);
         if (!resolvedUrl || (!resolvedUrl.startsWith("http://") && !resolvedUrl.startsWith("https://"))) {
           if (gen === authGenRef.current) {
-            setPhase("welcome");
+            setPhase(bridge.isHostedWeb ? "credentials" : "welcome");
           }
           return;
         }
@@ -502,17 +515,19 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
           const config = await probeApi.getAuthConfig();
           if (gen !== authGenRef.current) return;
 
-          if (expectedSpace === "enterprise" && config.space.spaceKind !== "enterprise") {
-            setErrorCode("space_mismatch_enterprise");
-            setErrorMessage(null);
-            setPhase("welcome");
-            return;
-          }
-          if (expectedSpace === "personal" && config.space.spaceKind === "enterprise") {
-            setErrorCode("space_mismatch_personal");
-            setErrorMessage(null);
-            setPhase("welcome");
-            return;
+          if (!bridge.isHostedWeb) {
+            if (expectedSpace === "enterprise" && config.space.spaceKind !== "enterprise") {
+              setErrorCode("space_mismatch_enterprise");
+              setErrorMessage(null);
+              setPhase("welcome");
+              return;
+            }
+            if (expectedSpace === "personal" && config.space.spaceKind === "enterprise") {
+              setErrorCode("space_mismatch_personal");
+              setErrorMessage(null);
+              setPhase("welcome");
+              return;
+            }
           }
 
           setProbedConfig(config);
@@ -538,21 +553,27 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             return;
           }
 
+          // On Hosted Web, if the same-origin server switched space kinds, never reuse a token from the old kind.
+          const spaceKindChangedOnSameOrigin =
+            bridge.isHostedWeb && config.space.spaceKind !== expectedSpace;
+
           // Re-check token with the authoritative enterpriseId returned by `/api/auth/config`
-          const stored = initialStored.token
-            ? initialStored
-            : await readStoredSessionToken({
-                spaceKind: config.space.spaceKind,
-                serverUrl: resolvedUrl,
-                enterpriseId: config.space.enterpriseId,
-                userId: saved.user?.id,
-              });
+          const stored = spaceKindChangedOnSameOrigin
+            ? { token: null, scope: "" }
+            : initialStored.token
+              ? initialStored
+              : await readStoredSessionToken({
+                  spaceKind: config.space.spaceKind,
+                  serverUrl: resolvedUrl,
+                  enterpriseId: config.space.enterpriseId,
+                  userId: saved.user?.id,
+                });
           if (gen !== authGenRef.current) return;
 
           if (!stored.token) {
             setErrorCode(null);
             setErrorMessage(null);
-            setPhase(options?.silentIfSignedOut ? "welcome" : "credentials");
+            setPhase(!bridge.isHostedWeb && options?.silentIfSignedOut ? "welcome" : "credentials");
             return;
           }
 
@@ -624,10 +645,21 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
             (expectedSpace === "personal" && saved.authMode === "disabled");
 
           if (!hasSavedCredentials) {
-            // Signed-out user: stay cleanly on welcome without showing an unexpected offline error
-            setErrorCode(null);
-            setErrorMessage(null);
-            setPhase("welcome");
+            if (bridge.isHostedWeb) {
+              if (err instanceof BotSeatApiError) {
+                setErrorCode(err.code);
+                setErrorMessage(err.message);
+              } else {
+                setErrorCode("network_unreachable");
+                setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
+              }
+              setPhase("credentials");
+            } else {
+              // Signed-out desktop user: stay cleanly on welcome without showing an unexpected offline error
+              setErrorCode(null);
+              setErrorMessage(null);
+              setPhase("welcome");
+            }
             return;
           }
 
@@ -657,7 +689,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
 
           setErrorCode(err instanceof BotSeatApiError ? err.code : "network_unreachable");
           setErrorMessage(err instanceof Error ? err.message : "Failed to connect");
-          setPhase("welcome");
+          setPhase(bridge.isHostedWeb ? "credentials" : "welcome");
         } finally {
           if (gen === authGenRef.current) {
             setBusy(false);
@@ -672,6 +704,7 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     },
     [
       activateAuthenticatedSession,
+      bridge.isHostedWeb,
       clearStoredScopes,
       makeLiveApi,
       readStoredSessionToken,
@@ -683,7 +716,12 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     if (bridge.isHostedWeb) {
       const origin = resolveApiBaseUrl("");
       if (origin && (origin.startsWith("http://") || origin.startsWith("https://"))) {
-        await probeServer(origin, false);
+        const saved = readHostedSavedProfile(origin);
+        if (saved) {
+          await restoreSavedProfile(saved, { silentIfSignedOut: false });
+        } else {
+          await probeServer(origin, false);
+        }
       }
       return;
     }
@@ -695,7 +733,14 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
     if (probedServerUrl) {
       await probeServer(probedServerUrl, connectToEnterprise);
     }
-  }, [bridge, connectToEnterprise, probeServer, probedServerUrl, restoreSavedProfile]);
+  }, [
+    bridge,
+    connectToEnterprise,
+    probeServer,
+    probedServerUrl,
+    readHostedSavedProfile,
+    restoreSavedProfile,
+  ]);
 
   const signIn = useCallback(
     async (username: string, password: string) => {
@@ -842,7 +887,12 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
       if (bridge.isHostedWeb) {
         const origin = resolveApiBaseUrl("");
         if (origin && (origin.startsWith("http://") || origin.startsWith("https://"))) {
-          await probeServer(origin, false);
+          const saved = readHostedSavedProfile(origin);
+          if (saved) {
+            await restoreSavedProfile(saved, { silentIfSignedOut: false });
+          } else {
+            await probeServer(origin, false);
+          }
           if (active && sessionRef.current === null) {
             setPhase((prev) => (prev === "checking" ? "credentials" : prev));
           }
