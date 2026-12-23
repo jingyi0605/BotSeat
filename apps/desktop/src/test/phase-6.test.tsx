@@ -223,7 +223,7 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       expect(sidebar.className).toContain("relative");
       expect(sidebar.className).not.toContain("pb-2.5");
       const sidebarNav = sidebar.querySelector("nav");
-      expect(sidebarNav?.className).toContain("pb-[calc(54px+env(safe-area-inset-bottom,0px))]");
+      expect(sidebarNav?.className).toContain("pb-[calc(57px+env(safe-area-inset-bottom,0px))]");
       expect(sidebar.querySelector(".bs-sidebar-footer")).not.toBeNull();
 
       // Sidebar action buttons mount real bs-touch-target class

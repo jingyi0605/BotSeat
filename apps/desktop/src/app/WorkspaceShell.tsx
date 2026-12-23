@@ -1355,7 +1355,7 @@ export function WorkspaceShell({
             {/* Unified scrollable roster (Pinned Grid + 1:1 Bot List) */}
             <nav
               aria-label={t("appName")}
-              className="flex-1 min-h-0 overflow-y-auto flex flex-col pr-0.5 pb-[calc(54px+env(safe-area-inset-bottom,0px))]"
+              className="flex-1 min-h-0 overflow-y-auto flex flex-col pr-0.5 pb-[calc(57px+env(safe-area-inset-bottom,0px))]"
             >
               {/* Pinned Bots Grid (OutcomeGo-style circular avatars with centered names) */}
               {pinnedRosterItems.length > 0 && (
@@ -1575,10 +1575,10 @@ export function WorkspaceShell({
                       </span>
                     </span>
                     <span className="bs-sidebar-account-meta">
-                      <span className="text-[12.5px] leading-[15px] font-medium text-[var(--text-primary)] truncate">
+                      <span className="text-[13.75px] leading-[16.5px] font-medium text-[var(--text-primary)] truncate">
                         {accountDisplayName}
                       </span>
-                      <span className="text-[10.5px] leading-[13px] text-[var(--text-tertiary)] truncate">
+                      <span className="text-[11.5px] leading-[14.5px] text-[var(--text-tertiary)] truncate">
                         {accountSubtitle}
                       </span>
                     </span>
@@ -1701,8 +1701,8 @@ export function WorkspaceShell({
             >
               <span className="bs-connect-glyph" aria-hidden="true">
                 <svg
-                  width="15"
-                  height="15"
+                  width="16.5"
+                  height="16.5"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -1726,7 +1726,7 @@ export function WorkspaceShell({
                       style={{ "--logo-index": index } as CSSProperties}
                     >
                       <span className="bs-connect-logo-face">
-                        <img alt="" draggable={false} height="14" src={logo} width="14" />
+                        <img alt="" draggable={false} height="15" src={logo} width="15" />
                       </span>
                     </span>
                   ))}

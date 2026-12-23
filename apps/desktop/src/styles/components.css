@@ -1724,18 +1724,18 @@
     z-index: 1;
     display: flex;
     align-items: center;
-    height: 30px;
+    height: 33px;
   }
 
   .bs-sidebar-account-btn {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     width: fit-content;
-    max-width: calc(100% - 38px);
-    height: 30px;
-    padding: 0 6px 0 0;
+    max-width: calc(100% - 42px);
+    height: 33px;
+    padding: 0 7px 0 0;
     border: 0;
     border-radius: var(--radius-pill);
     background: transparent;
@@ -1758,13 +1758,13 @@
     display: grid;
     flex-shrink: 0;
     place-items: center;
-    width: 30px;
-    height: 30px;
+    width: 33px;
+    height: 33px;
     border-radius: 9999px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface-active);
     color: var(--text-primary);
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     transition:
       background-color var(--duration-fast) var(--ease-standard),
@@ -1795,8 +1795,8 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
+    width: 33px;
+    height: 33px;
     padding: 0;
     overflow: hidden;
     border: 1px solid var(--border-subtle);
@@ -1804,7 +1804,7 @@
     background: var(--bg-control);
     color: var(--text-primary);
     font-family: inherit;
-    font-size: 12.5px;
+    font-size: 13.75px;
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
@@ -1819,7 +1819,7 @@
       transform 180ms ease-out;
   }
   .bs-connect-apps[data-expanded="true"] {
-    width: calc(100% - 38px);
+    width: calc(100% - 42px);
   }
   .bs-connect-apps:is(:hover, :focus-visible, [data-expanded="true"]) {
     background: var(--bg-control-hover);
@@ -1845,7 +1845,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 7px;
     opacity: 0;
     filter: blur(3px);
     transform: translateX(12px) scale(0.94);
@@ -1860,8 +1860,8 @@
     display: flex;
     align-items: center;
     flex-shrink: 0;
-    width: 38px;
-    height: 20px;
+    width: 42px;
+    height: 22px;
     padding: 2px;
     overflow: clip;
   }
@@ -1870,9 +1870,9 @@
     display: grid;
     flex-shrink: 0;
     place-items: center;
-    width: 16px;
-    height: 16px;
-    margin-left: -8px;
+    width: 17.5px;
+    height: 17.5px;
+    margin-left: -9px;
     padding: 1px;
     border-radius: 5px;
     background: var(--border-strong);
@@ -1886,8 +1886,8 @@
   }
 
   .bs-connect-logo-face {
-    width: 14px;
-    height: 14px;
+    width: 15.5px;
+    height: 15.5px;
     overflow: hidden;
     border: 1px solid var(--border-hairline);
     border-radius: 3.5px;
