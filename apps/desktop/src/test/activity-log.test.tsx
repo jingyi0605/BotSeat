@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { botRosterPreview, formatRosterTime } from "../app/WorkspaceShell";
 import { BotActivityLog, defaultOpId, opLabelKey } from "../features/activity/BotActivityLog";
@@ -113,20 +113,26 @@ describe("bot activity log", () => {
     expect(opLabelKey({ kind: "tool", toolName: "mcp:custom" })).toBeNull();
   });
 
-  it("lists runs and expands the focused one into its tool-call steps", async () => {
+  it("opens the focused run in a modal with its steps and the selected step's call", async () => {
     const api = new DemoWorkspaceApi("personal");
     render(
-      <BotActivityLog api={api} bot={bot} locale="zh-CN" focusRunId="demo-task-bot-atlas-1" />,
+      <BotActivityLog api={api} bot={bot} locale="zh-CN" focusRunId="demo-task-bot-atlas-1" focusSeq={1} />,
     );
-    expect(await screen.findByText("整理本周项目周报并同步到项目群")).toBeTruthy();
-    expect(await screen.findByText("读写记忆")).toBeTruthy();
-    expect(screen.getByText("RecallMemory")).toBeTruthy();
-    expect(screen.getByText("运行命令")).toBeTruthy();
-    // Last step opens by default and shows its input.
-    await waitFor(() => expect(screen.getByText(/W51 周报已生成/)).toBeTruthy());
+    const modal = within(await screen.findByTestId("activity-run-modal"));
+    expect(await modal.findByText("读写记忆")).toBeTruthy();
+    expect(modal.getByText("运行命令")).toBeTruthy();
+    // The last step is selected by default and shows its call.
+    await waitFor(() => expect(modal.getByText(/W51 周报已生成/)).toBeTruthy());
+    // Selecting another step swaps the right pane.
+    fireEvent.click(modal.getByText("读写记忆"));
+    expect(await modal.findByText("RecallMemory")).toBeTruthy();
+    expect(modal.queryByText(/W51 周报已生成/)).toBeNull();
 
     fireEvent.click(screen.getByText("每日 9:00 汇总预算消耗"));
     expect(await screen.findByText(/HTTP 403 Forbidden/)).toBeTruthy();
+    // Close, then open a failed run: its failing step is selected first.
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("activity-run-modal")).toBeNull());
   });
 
   it("makes the chat status row open the activity log", () => {

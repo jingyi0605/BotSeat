@@ -11,8 +11,7 @@ import {
   Clock3,
   Copy,
 } from "lucide-react";
-import { ChatBotAvatar } from "../chat/ChatTranscript";
-import { Badge } from "../../components/ui/Badge";
+import { Modal } from "../../components/ui/Dialog";
 import { Spinner } from "../../components/ui/Spinner";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -24,6 +23,16 @@ import type {
   ActivityLogTaskDetail,
   BotSummary,
 } from "../../lib/types";
+
+/** Last chat focus request already shown, shared across remounts of the log. */
+let handledFocusSeq = 0;
+let focusSeqCounter = 0;
+
+/** Monotonic id for a "show this run" request; lives beside `handledFocusSeq` so they never diverge. */
+export function nextActivityFocusSeq(): number {
+  focusSeqCounter += 1;
+  return focusSeqCounter;
+}
 
 const LIVE_POLL_MS = 1500;
 const IDLE_POLL_MS = 6000;
@@ -112,6 +121,9 @@ export function opLabelKey(
   if (tool === "UpdateAgent" || tool === "UpdateProfile")
     return "alogOpUpdateAgent";
   if (tool === "ListAgents") return "alogOpListAgents";
+  if (tool === "GetTokenUsage") return "alogOpTokenUsage";
+  if (tool === "DiscoverTools" || tool === "discover_tools")
+    return "alogOpDiscoverTools";
   if (tool === "CreateChannel") return "alogOpCreateChannel";
   if (/Memory|memory_/.test(tool)) return "alogOpMemory";
   if (/Todo/.test(tool)) return "alogOpTodo";
@@ -233,237 +245,305 @@ function CodeBlock({
   );
 }
 
-function OpRow({
-  op,
-  open,
-  onToggle,
-  nowMs,
+function opDuration(op: ActivityLogOp, nowMs: number): number | null {
+  if (isLive(op.status)) return secondsBetween(op.createdAt, nowMs);
+  return op.endedAt ? secondsBetween(op.createdAt, Date.parse(op.endedAt)) : null;
+}
+
+function opLabel(op: ActivityLogOp, t: Translate): string {
+  const key = opLabelKey(op);
+  return key ? t(key) : op.toolName || op.title || op.kind;
+}
+
+/** Code block with an OutcomeGo-style "collapse output" toggle. */
+function FoldBlock({
+  label,
+  hideLabel,
+  showLabel,
+  text,
+  truncated,
+  tone,
   t,
 }: {
-  op: ActivityLogOp;
-  open: boolean;
-  onToggle: () => void;
-  nowMs: number;
+  label: string;
+  hideLabel: string;
+  showLabel: string;
+  text: string;
+  truncated?: boolean;
+  tone?: "danger";
   t: Translate;
 }) {
-  const key = opLabelKey(op);
-  const label = key ? t(key) : op.toolName || op.title || op.kind;
-  const live = isLive(op.status);
-  const duration = live
-    ? secondsBetween(op.createdAt, nowMs)
-    : op.endedAt
-      ? secondsBetween(op.createdAt, Date.parse(op.endedAt))
-      : null;
-  const failed = op.status === "failed" || op.kind === "error";
-  const hasDetail = Boolean(op.input || op.command || op.output || op.detail);
-  const toolMeta = op.toolName && op.toolName !== label ? op.toolName : null;
-  const repeatMeta =
-    (op.repeatCount ?? 1) > 1
-      ? t("alogTimes", { count: op.repeatCount ?? 1 })
-      : null;
-
+  const [open, setOpen] = useState(true);
   return (
-    <li
-      className="bs-alog-op"
-      data-status={op.status}
-      data-open={open || undefined}
-    >
+    <div className="bs-alog-fold" data-open={open || undefined}>
       <button
         type="button"
-        className="bs-alog-op-row"
-        aria-expanded={hasDetail ? open : undefined}
-        disabled={!hasDetail}
-        onClick={onToggle}
+        className="bs-alog-fold-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
       >
-        <span className="bs-alog-op-rail" aria-hidden="true">
-          <StatusGlyph status={op.status} kind={op.kind} />
-        </span>
-        <span className="bs-alog-op-main">
-          <span
-            className={cn("bs-alog-op-label", live && "bs-activity-shimmer")}
-          >
-            {label}
-          </span>
-          {toolMeta && (
-            <span className="bs-alog-op-meta bs-alog-op-tool">{toolMeta}</span>
-          )}
-          {repeatMeta && <span className="bs-alog-op-meta">{repeatMeta}</span>}
-        </span>
-        {duration !== null && duration > 0 && (
-          <span className="bs-alog-op-time">{formatDuration(duration)}</span>
-        )}
-        {hasDetail && (
-          <ChevronRight className="bs-alog-chevron" strokeWidth={1.8} />
-        )}
+        <ChevronRight className="bs-alog-chevron" strokeWidth={1.8} />
+        {open ? hideLabel : showLabel}
+        <span className="sr-only">{label}</span>
       </button>
-      {open && hasDetail && (
-        <div className="bs-alog-op-detail">
-          {op.detail && !op.output && (
-            <p
-              className={cn(
-                "bs-alog-op-text",
-                failed && "bs-alog-op-text-danger",
-              )}
-            >
-              {op.detail}
-            </p>
-          )}
-          {op.input && (
-            <CodeBlock
-              label={t("alogInput")}
-              text={op.input}
-              truncated={op.inputTruncated}
-              t={t}
-            />
-          )}
-          {op.command && (
-            <CodeBlock
-              label={t("alogOpCommand")}
-              text={op.command}
-              truncated={op.commandTruncated}
-              t={t}
-            />
-          )}
-          {op.output && (
-            <CodeBlock
-              label={t("alogOutput")}
-              text={op.output}
-              truncated={op.outputTruncated}
-              t={t}
-            />
-          )}
-          {op.detail && op.output && failed && (
-            <CodeBlock
-              label={t("alogError")}
-              text={op.detail}
-              tone="danger"
-              t={t}
-            />
-          )}
-        </div>
+      {open && (
+        <CodeBlock label={label} text={text} truncated={truncated} tone={tone} t={t} />
       )}
-    </li>
+    </div>
   );
 }
 
-function TaskCard({
-  task,
-  detail,
-  expanded,
-  onToggle,
+function OpDetail({
+  op,
+  botName,
   nowMs,
   locale,
   t,
 }: {
-  task: ActivityLogTask;
-  detail: ActivityLogTaskDetail | undefined;
-  expanded: boolean;
-  onToggle: () => void;
+  op: ActivityLogOp;
+  botName: string;
   nowMs: number;
   locale: Locale;
   t: Translate;
 }) {
-  const live = isLive(task.status);
-  const [openOpId, setOpenOpId] = useState<string | null>(null);
-  const autoPicked = useRef(false);
-  const ops = detail?.ops ?? [];
-  const visibleOps = ops.filter((op) => op.kind !== "agent_message");
+  const failed = op.status === "failed" || op.kind === "error";
+  const duration = opDuration(op, nowMs);
+  const kindLabel = op.kind === "tool" ? t("alogKindTool") : null;
+  const label = opLabel(op, t);
+  return (
+    <div className="bs-alog-detail">
+      <h3 className="bs-alog-detail-title">{label}</h3>
+      <div className="bs-alog-detail-meta">
+        {[botName, clockTime(op.createdAt, locale), kindLabel, duration !== null ? formatDuration(duration) : null]
+          .filter(Boolean)
+          .join(" · ")}
+        <span className="bs-alog-detail-status" data-tone={failed ? "danger" : undefined}>
+          <StatusGlyph status={op.status} kind={op.kind} />
+          {t(statusKey(op.status))}
+        </span>
+      </div>
+      {op.toolName && (
+        <p className="bs-alog-detail-tool">
+          {t("alogToolName")} <code>{op.toolName}</code>
+        </p>
+      )}
+      {op.detail && (
+        <p className={cn("bs-alog-op-text", failed && "bs-alog-op-text-danger")}>{op.detail}</p>
+      )}
+      {op.kind === "reasoning" && !op.detail && !op.command && !op.output && (
+        <p className="bs-alog-op-text">
+          {(op.repeatCount ?? 1) > 1 ? `${t("alogTimes", { count: op.repeatCount ?? 1 })} · ` : ""}
+          {t("alogThinkingNote")}
+        </p>
+      )}
+      {op.input && (
+        <FoldBlock
+          label={t("alogInput")}
+          hideLabel={t("alogHideInput")}
+          showLabel={t("alogShowInput")}
+          text={op.input}
+          truncated={op.inputTruncated}
+          t={t}
+        />
+      )}
+      {op.command && (
+        <FoldBlock
+          label={t("alogOpCommand")}
+          hideLabel={t("alogHideInput")}
+          showLabel={t("alogShowInput")}
+          text={op.command}
+          truncated={op.commandTruncated}
+          t={t}
+        />
+      )}
+      {op.output && (
+        <FoldBlock
+          label={t("alogOutput")}
+          hideLabel={t("alogHideOutput")}
+          showLabel={t("alogShowOutput")}
+          text={op.output}
+          truncated={op.outputTruncated}
+          t={t}
+        />
+      )}
+    </div>
+  );
+}
 
-  // Open the step OutcomeGo would focus (failed > running > last) once its log first loads,
-  // and keep following the running step while the task is live.
+/** Modal with the run's ordered steps on the left and the selected step's call on the right. */
+function TaskModal({
+  task,
+  detail,
+  failed,
+  onRetry,
+  botName,
+  nowMs,
+  locale,
+  t,
+  onClose,
+}: {
+  task: ActivityLogTask;
+  detail: ActivityLogTaskDetail | undefined;
+  failed: boolean;
+  onRetry: () => void;
+  botName: string;
+  nowMs: number;
+  locale: Locale;
+  t: Translate;
+  onClose: () => void;
+}) {
+  const live = isLive(task.status);
+  const ops = (detail?.ops ?? []).filter((op) => op.kind !== "agent_message");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Start on the step worth looking at (failed > running > last). Later refreshes keep the
+  // user's selection unless that step disappeared (OutcomeGo behaviour).
   useEffect(() => {
-    if (!expanded || visibleOps.length === 0) return;
-    const running = visibleOps.find((op) => isLive(op.status));
-    if (!autoPicked.current || (live && running)) {
-      autoPicked.current = true;
-      setOpenOpId(defaultOpId(visibleOps));
-    }
+    if (ops.length === 0) return;
+    if (selectedId && ops.some((op) => op.id === selectedId)) return;
+    setSelectedId(defaultOpId(ops));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [expanded, detail]);
+  }, [detail]);
+
+  const stepsRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    stepsRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedId]);
+
+  // Arrow keys move between steps, like OutcomeGo's run dialog.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (ops.length === 0) return;
+      event.preventDefault();
+      const index = ops.findIndex((op) => op.id === selectedId);
+      const next = ops[Math.max(0, Math.min(ops.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)))];
+      if (next) setSelectedId(next.id);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [ops, selectedId]);
 
   const title =
-    task.title && task.title !== task.origin
-      ? task.title
-      : t(originKey(task.origin));
-  const elapsed = live
-    ? secondsBetween(task.startedAt, nowMs)
-    : secondsBetween(task.startedAt, Date.parse(task.updatedAt));
-  const toolSteps = visibleOps.filter((op) => op.kind !== "reasoning").length;
+    task.title && task.title !== task.origin ? task.title : t(originKey(task.origin));
+  const selected = ops.find((op) => op.id === selectedId) ?? null;
+  const meta = [botName, t(statusKey(task.status)), clockTime(task.startedAt, locale)]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-    <section
-      className="bs-alog-task"
-      data-status={task.status}
-      data-expanded={expanded || undefined}
+    <Modal
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title={title}
+      description={meta}
+      closeLabel={t("close")}
+      maxWidthClass="max-w-[860px]"
     >
-      <button
-        type="button"
-        className="bs-alog-task-head"
-        aria-expanded={expanded}
-        onClick={onToggle}
-      >
-        <StatusGlyph status={task.status} />
-        <span className="bs-alog-task-main">
-          <span className="bs-alog-task-title">{title}</span>
-          <span className="bs-alog-task-meta">
-            {[
-              task.status !== "completed" ? t(statusKey(task.status)) : null,
-              title !== t(originKey(task.origin))
-                ? t(originKey(task.origin))
-                : null,
-              clockTime(task.startedAt, locale),
-              detail ? t("alogSteps", { count: toolSteps }) : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        </span>
-        <span className="bs-alog-task-time">
-          {live
-            ? formatDuration(elapsed)
-            : elapsed > 0
-              ? formatDuration(elapsed)
-              : ""}
-        </span>
-        <ChevronRight className="bs-alog-chevron" strokeWidth={1.8} />
-      </button>
-      {expanded && (
-        <div className="bs-alog-task-body">
-          {task.detail && task.status === "failed" && (
-            <p className="bs-alog-op-text bs-alog-op-text-danger bs-alog-task-error">
-              {task.detail}
-            </p>
-          )}
-          {!detail ? (
+      <div className="bs-alog-modal" data-testid="activity-run-modal">
+        <nav ref={stepsRef} className="bs-alog-steps" aria-label={title} role="listbox">
+          {!detail && failed ? (
+            <div className="bs-alog-empty">
+              <p>{t("alogLoadFailed")}</p>
+              <button type="button" className="bs-alog-retry" onClick={onRetry}>
+                {t("alogRetry")}
+              </button>
+            </div>
+          ) : !detail ? (
             <div className="bs-alog-loading">
               <Spinner size={14} />
             </div>
-          ) : visibleOps.length === 0 ? (
-            <p className="bs-alog-hint">
-              {live ? t("alogOpThinking") : t("alogNoSteps")}
-            </p>
+          ) : ops.length === 0 ? (
+            <p className="bs-alog-hint">{live ? t("alogOpThinking") : t("alogNoSteps")}</p>
           ) : (
-            <ol className="bs-alog-ops">
-              {visibleOps.map((op) => (
-                <OpRow
+            ops.map((op) => {
+              const label = opLabel(op, t);
+              const duration = opDuration(op, nowMs);
+              const kindLabel = op.kind === "tool" ? t("alogKindTool") : null;
+              const sub = [
+                kindLabel && kindLabel !== label ? kindLabel : null,
+                (op.repeatCount ?? 1) > 1 ? t("alogTimes", { count: op.repeatCount ?? 1 }) : null,
+                duration ? formatDuration(duration) : null,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <button
                   key={op.id}
-                  op={op}
-                  open={openOpId === op.id}
-                  onToggle={() =>
-                    setOpenOpId((cur) => (cur === op.id ? null : op.id))
-                  }
-                  nowMs={nowMs}
-                  t={t}
-                />
-              ))}
-            </ol>
+                  type="button"
+                  role="option"
+                  aria-selected={op.id === selectedId}
+                  className="bs-alog-step"
+                  data-selected={op.id === selectedId || undefined}
+                  data-status={op.status}
+                  title={label}
+                  onClick={() => setSelectedId(op.id)}
+                >
+                  <StatusGlyph status={op.status} kind={op.kind} />
+                  <span className="bs-alog-step-main">
+                    <span className="bs-alog-step-label">{label}</span>
+                    {sub && <span className="bs-alog-step-sub">{sub}</span>}
+                  </span>
+                  <span className="bs-alog-step-time">{clockTime(op.createdAt, locale)}</span>
+                </button>
+              );
+            })
           )}
-          {detail?.truncated && (
-            <p className="bs-alog-hint">{t("alogStepsTruncated")}</p>
+          {detail?.truncated && <p className="bs-alog-hint">{t("alogStepsTruncated")}</p>}
+        </nav>
+        <div className="bs-alog-pane">
+          {task.detail && task.status === "failed" && !selected && (
+            <p className="bs-alog-op-text bs-alog-op-text-danger">{task.detail}</p>
+          )}
+          {selected && (
+            <OpDetail op={selected} botName={botName} nowMs={nowMs} locale={locale} t={t} />
           )}
         </div>
-      )}
-    </section>
+      </div>
+    </Modal>
+  );
+}
+
+function TaskRow({
+  task,
+  nowMs,
+  locale,
+  t,
+  onOpen,
+}: {
+  task: ActivityLogTask;
+  nowMs: number;
+  locale: Locale;
+  t: Translate;
+  onOpen: () => void;
+}) {
+  const live = isLive(task.status);
+  const title =
+    task.title && task.title !== task.origin ? task.title : t(originKey(task.origin));
+  const elapsed = live
+    ? secondsBetween(task.startedAt, nowMs)
+    : secondsBetween(task.startedAt, Date.parse(task.updatedAt));
+  return (
+    <button type="button" className="bs-alog-task-head" data-status={task.status} onClick={onOpen}>
+      <StatusGlyph status={task.status} />
+      <span className="bs-alog-task-main">
+        <span className="bs-alog-task-title">{title}</span>
+        <span className="bs-alog-task-meta">
+          {[
+            task.status !== "completed" ? t(statusKey(task.status)) : null,
+            clockTime(task.startedAt, locale),
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </span>
+      </span>
+      <span className="bs-alog-task-time">{elapsed > 0 || live ? formatDuration(elapsed) : ""}</span>
+      <ChevronRight className="bs-alog-chevron" strokeWidth={1.8} />
+    </button>
   );
 }
 
@@ -475,6 +555,8 @@ export interface BotActivityLogProps {
   focusRunId?: string | null;
   /** Changes whenever the user asks to focus again, so re-clicking re-expands. */
   focusSeq?: number;
+  /** Called with the full run list after every successful poll. */
+  onTasksChange?: (tasks: ActivityLogTask[]) => void;
 }
 
 export function BotActivityLog({
@@ -483,6 +565,7 @@ export function BotActivityLog({
   locale,
   focusRunId,
   focusSeq = 0,
+  onTasksChange,
 }: BotActivityLogProps) {
   const t = useCallback<Translate>(
     (key, vars) => {
@@ -497,27 +580,32 @@ export function BotActivityLog({
   );
   const [tasks, setTasks] = useState<ActivityLogTask[] | null>(null);
   const [failed, setFailed] = useState(false);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [detailFailed, setDetailFailed] = useState<Record<string, boolean>>({});
+  const detailTicket = useRef<Record<string, number>>({});
+  const detailInFlight = useRef<Record<string, boolean>>({});
   const [details, setDetails] = useState<Record<string, ActivityLogTaskDetail>>(
     {},
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const initialised = useRef(false);
+  const onTasksChangeRef = useRef(onTasksChange);
+  onTasksChangeRef.current = onTasksChange;
 
   // Reset when switching bots.
   useEffect(() => {
     setTasks(null);
     setDetails({});
-    setExpanded(new Set());
+    setOpenId(null);
+    setDetailFailed({});
     setFailed(false);
-    initialised.current = false;
   }, [bot.id]);
 
   const loadTasks = useCallback(async () => {
     if (!api?.getBotActivityTasks) return;
     try {
-      const next = (await api.getBotActivityTasks(bot.id)).slice(0, MAX_TASKS);
-      setTasks(next);
+      const all = await api.getBotActivityTasks(bot.id);
+      onTasksChangeRef.current?.(all);
+      setTasks(all);
       setFailed(false);
     } catch {
       setFailed(true);
@@ -528,31 +616,36 @@ export function BotActivityLog({
   const loadDetail = useCallback(
     async (taskId: string) => {
       if (!api?.getActivityTaskDetail) return;
+      // One request per run at a time: overlapping polls on a slow server would otherwise
+      // all arrive "stale" and the modal would never show data.
+      if (detailInFlight.current[taskId]) return;
+      detailInFlight.current[taskId] = true;
+      const ticket = (detailTicket.current[taskId] = (detailTicket.current[taskId] ?? 0) + 1);
       try {
         const d = await api.getActivityTaskDetail(taskId);
+        if (detailTicket.current[taskId] !== ticket) return;
         setDetails((cur) => ({ ...cur, [taskId]: d }));
+        setDetailFailed((cur) => (cur[taskId] ? { ...cur, [taskId]: false } : cur));
       } catch {
-        /* keep the last loaded steps */
+        if (detailTicket.current[taskId] !== ticket) return;
+        // Keep the last loaded steps; only flag a failure when nothing was ever loaded.
+        setDetailFailed((cur) => ({ ...cur, [taskId]: true }));
+      } finally {
+        detailInFlight.current[taskId] = false;
       }
     },
     [api],
   );
 
-  // Choose the initially expanded task: the focused run, else the live one, else the newest.
+  // A run focused from chat opens its modal once per request (not again on remount).
   useEffect(() => {
-    if (!tasks || tasks.length === 0) return;
-    const focus =
-      focusRunId && tasks.some((task) => task.id === focusRunId)
-        ? focusRunId
-        : null;
-    if (initialised.current && !focus) return;
-    const pick =
-      focus ?? tasks.find((task) => isLive(task.status))?.id ?? tasks[0]!.id;
-    initialised.current = true;
-    setExpanded((cur) => (cur.has(pick) ? cur : new Set([...cur, pick])));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tasks, focusRunId, focusSeq]);
+    if (focusSeq > handledFocusSeq && focusRunId) {
+      handledFocusSeq = focusSeq;
+      setOpenId(focusRunId);
+    }
+  }, [focusRunId, focusSeq]);
 
+  const openTask = tasks?.find((task) => task.id === openId) ?? null;
   const anyLive = useMemo(
     () => (tasks ?? []).some((task) => isLive(task.status)),
     [tasks],
@@ -568,18 +661,16 @@ export function BotActivityLog({
     return () => window.clearInterval(timer);
   }, [loadTasks, anyLive, focusSeq]);
 
+  // Load (and, while the run is live, refresh) the open run's steps.
   useEffect(() => {
-    if (!tasks) return;
-    for (const id of expanded) {
-      const task = tasks.find((x) => x.id === id);
-      const have = details[id];
-      const stale =
-        !have ||
-        (task && (isLive(task.status) || have.task?.status !== task.status));
-      if (stale) void loadDetail(id);
+    if (!tasks || !openId) return;
+    const task = tasks.find((x) => x.id === openId);
+    const have = details[openId];
+    if (!have || (task && (isLive(task.status) || have.task?.status !== task.status))) {
+      void loadDetail(openId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tasks, expanded, loadDetail]);
+  }, [tasks, openId, loadDetail]);
 
   useEffect(() => {
     if (!anyLive) return;
@@ -587,29 +678,8 @@ export function BotActivityLog({
     return () => window.clearInterval(timer);
   }, [anyLive]);
 
-  const runningCount = (tasks ?? []).filter((task) =>
-    isLive(task.status),
-  ).length;
-
   return (
     <div className="bs-alog" data-testid="bot-activity-log">
-      <header className="bs-alog-header">
-        <ChatBotAvatar
-          bot={bot}
-          name={bot.name}
-          size={28}
-          thinking={runningCount > 0}
-        />
-        <span className="bs-alog-header-main">
-          <span className="bs-alog-header-name">{bot.name}</span>
-          <span className="bs-alog-header-sub">{t("alogTitle")}</span>
-        </span>
-        {runningCount > 0 && (
-          <Badge tone="success" size="sm" pulse>
-            {t("alogStatusRunning")} {runningCount}
-          </Badge>
-        )}
-      </header>
 
       {tasks === null ? (
         <div className="bs-alog-loading">
@@ -632,26 +702,31 @@ export function BotActivityLog({
         </div>
       ) : (
         <div className="bs-alog-tasks">
-          {tasks.map((task) => (
-            <TaskCard
+          {tasks.slice(0, MAX_TASKS).map((task) => (
+            <TaskRow
               key={task.id}
               task={task}
-              detail={details[task.id]}
-              expanded={expanded.has(task.id)}
-              onToggle={() =>
-                setExpanded((cur) => {
-                  const next = new Set(cur);
-                  if (next.has(task.id)) next.delete(task.id);
-                  else next.add(task.id);
-                  return next;
-                })
-              }
               nowMs={nowMs}
               locale={locale}
               t={t}
+              onOpen={() => setOpenId(task.id)}
             />
           ))}
         </div>
+      )}
+      {openTask && (
+        <TaskModal
+          key={openTask.id}
+          task={openTask}
+          detail={details[openTask.id]}
+          failed={Boolean(detailFailed[openTask.id]) && !details[openTask.id]}
+          onRetry={() => void loadDetail(openTask.id)}
+          botName={bot.name}
+          nowMs={nowMs}
+          locale={locale}
+          t={t}
+          onClose={() => setOpenId(null)}
+        />
       )}
     </div>
   );
