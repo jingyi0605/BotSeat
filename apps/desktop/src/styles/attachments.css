@@ -1,0 +1,263 @@
+/* ============================================================================
+ * Chat attachments: composer tray, message photo rows, file cards, drop overlay.
+ * Values replicate OutcomeGo's desktop composer and chat pane attachments.
+ * ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --attachment-card-bg: #ffffff;
+  --attachment-card-shadow:
+    0 0 0 0.5px rgba(28, 28, 28, 0.08), 0 1px 4px 0 rgba(28, 28, 28, 0.07),
+    0 6px 12px 0 rgba(28, 28, 28, 0.035);
+  --attachment-name: #1c1c1c;
+  --attachment-meta: #1c1c1cad;
+  --attachment-image-border: #1c1c1c1f;
+  --attachment-remove-bg: #1c1c1c;
+  --attachment-remove-fg: #fcfcfc;
+  --attachment-paper: #ffffff;
+  --attachment-paper-shadow: 0 0 0 0.5px #1c1c1c1f, 0 2px 6px 0 rgba(28, 28, 28, 0.06);
+  --attachment-ink: #1c1c1c2e;
+  --attachment-glyph: #1c1c1c85;
+  --attachment-tile-bg: rgb(28 28 28 / 6%);
+  --attachment-stripe-pdf: #fb2b3e;
+  --attachment-stripe-doc: #1680f3;
+  --attachment-stripe-ppt: #ee620d;
+  --attachment-stripe-sheet: #10ab61;
+}
+
+[data-theme="dark"] {
+  --attachment-card-bg: #1f1f1f;
+  --attachment-card-shadow: 0 0 0 0.5px #f5f5f51f;
+  --attachment-name: #f5f5f5;
+  --attachment-meta: #f5f5f5a8;
+  --attachment-image-border: #f5f5f51a;
+  --attachment-remove-bg: #f5f5f5;
+  --attachment-remove-fg: #121212;
+  --attachment-paper: #2c2c2c;
+  --attachment-paper-shadow: 0 0 0 0.5px #f5f5f529;
+  --attachment-ink: #f5f5f53d;
+  --attachment-glyph: #f5f5f580;
+  --attachment-tile-bg: rgb(245 245 245 / 6%);
+  --attachment-stripe-pdf: #fc2c3e;
+  --attachment-stripe-doc: #116dd2;
+  --attachment-stripe-ppt: #cd5309;
+  --attachment-stripe-sheet: #0e9f5a;
+}
+
+@layer components {
+  /* ----- File glyph (40pt paper icon) ------------------------------------- */
+  .bs-file-glyph {
+    position: relative;
+    display: grid;
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+    place-items: center;
+  }
+  .bs-file-glyph-paper {
+    position: relative;
+    display: flex;
+    width: 32px;
+    height: 40px;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 6px;
+    background: var(--attachment-paper);
+    box-shadow: var(--attachment-paper-shadow);
+  }
+  .bs-file-glyph-ink {
+    display: block;
+    border-radius: 2px;
+    background: var(--attachment-ink);
+  }
+  .bs-file-glyph-icon {
+    display: grid;
+    flex: 1 1 0%;
+    place-items: center;
+    color: var(--attachment-glyph);
+  }
+  .bs-file-glyph-stripe {
+    display: block;
+    width: 32px;
+    height: 12px;
+  }
+  .bs-file-glyph-stripe[data-variant="pdf"] {
+    background: var(--attachment-stripe-pdf);
+  }
+  .bs-file-glyph-stripe[data-variant="docx"],
+  .bs-file-glyph-stripe[data-variant="keynote"] {
+    background: var(--attachment-stripe-doc);
+  }
+  .bs-file-glyph-stripe[data-variant="ppt"] {
+    background: var(--attachment-stripe-ppt);
+  }
+  .bs-file-glyph-stripe[data-variant="spreadsheet"] {
+    background: var(--attachment-stripe-sheet);
+  }
+
+  /* ----- Shared text + remove button -------------------------------------- */
+  .bs-attachment-name {
+    overflow: hidden;
+    color: var(--attachment-name);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 20px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bs-attachment-meta {
+    overflow: hidden;
+    color: var(--attachment-meta);
+    font-size: 13px;
+    line-height: 18px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bs-attachment-remove {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    z-index: 1;
+    display: grid;
+    width: 20px;
+    height: 20px;
+    place-items: center;
+    border-radius: 999px;
+    background: var(--attachment-remove-bg);
+    color: var(--attachment-remove-fg);
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+  .bs-attachment-remove:focus-visible,
+  .bs-composer-image:hover .bs-attachment-remove,
+  .bs-composer-file:hover .bs-attachment-remove {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .bs-attachment-remove {
+      opacity: 1;
+    }
+  }
+
+  /* ----- Composer tray ---------------------------------------------------- */
+  .bs-composer-attachments {
+    display: flex;
+    max-width: 100%;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 6px 4px;
+    scrollbar-width: none;
+  }
+  .bs-composer-attachments::-webkit-scrollbar {
+    display: none;
+  }
+  .bs-composer-image {
+    position: relative;
+    width: 56px;
+    height: 56px;
+    flex-shrink: 0;
+    overflow: hidden;
+    border: 1px solid var(--attachment-image-border);
+    border-radius: 10px;
+    background: var(--attachment-tile-bg);
+  }
+  .bs-composer-image-open {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    cursor: zoom-in;
+  }
+  .bs-composer-image-open:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .bs-composer-file {
+    position: relative;
+    display: flex;
+    width: 351px;
+    max-width: calc(100% - 8px);
+    height: 56px;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 8px;
+    border-radius: 10px;
+    padding: 8px;
+    background: var(--attachment-card-bg);
+    box-shadow: var(--attachment-card-shadow);
+  }
+
+  /* ----- Message attachments --------------------------------------------- */
+  .bs-message-attachments {
+    display: flex;
+    max-width: 100%;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .bs-message-attachments[data-role="user"] {
+    align-items: flex-end;
+  }
+  .bs-message-attachments + .bs-message-bubble {
+    width: fit-content;
+    margin-top: 6px;
+  }
+  .bs-message-attachments[data-role="user"] + .bs-message-bubble {
+    margin-left: auto;
+  }
+  .bs-message-attachment-stack {
+    display: flex;
+    max-width: 100%;
+    flex-direction: column;
+    align-items: inherit;
+    gap: 6px;
+  }
+  .bs-message-image-row {
+    display: flex;
+    max-width: 100%;
+    gap: 6px;
+  }
+  .bs-message-image-tile {
+    position: relative;
+    flex-shrink: 0;
+    overflow: hidden;
+    border-radius: 12px;
+    background: var(--attachment-tile-bg);
+  }
+  .bs-message-image-tile button {
+    cursor: zoom-in;
+  }
+  .bs-message-image-tile button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .bs-message-file-card {
+    width: 354px;
+    max-width: 100%;
+    border-radius: 22px;
+    background: var(--attachment-card-bg);
+    box-shadow: var(--attachment-card-shadow);
+  }
+  .bs-message-file-card-body {
+    display: flex;
+    width: 100%;
+    min-width: 0;
+    align-items: center;
+    gap: 10px;
+    border-radius: 22px;
+    padding: 16px;
+    text-align: left;
+  }
+  button.bs-message-file-card-body {
+    cursor: pointer;
+  }
+  button.bs-message-file-card-body:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .bs-message-pending .bs-message-file-card {
+    opacity: 0.72;
+  }
+}

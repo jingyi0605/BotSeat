@@ -4,6 +4,7 @@ import "./styles/tokens.css";
 import "./styles/glass.css";
 import "./styles/components.css";
 import "./styles/chat-transcript.css";
+import "./styles/attachments.css";
 import "./styles/activity-log.css";
 import "./styles/mobile.css";
 import "./styles/entry.css";

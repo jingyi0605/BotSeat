@@ -398,7 +398,10 @@ export interface MessageBubbleRowProps extends Omit<HTMLAttributes<HTMLDivElemen
   groupPosition: MessageGroupPosition;
   /** Group chats pair the avatar with the sender name. Exchanges keep it on the last bubble. */
   gutter?: TranscriptSender | null;
-  bubble: ReactNode;
+  /** Text bubble; omitted when a message carries only attachments. */
+  bubble?: ReactNode;
+  /** Attachments stacked above the bubble, outside its background (photos, file cards). */
+  attachments?: ReactNode;
   /** Hover actions placed beside the bubble. */
   actions?: ReactNode;
   /** Persistent status indicator placed beside the bubble (e.g. in-flight spinner). */
@@ -418,6 +421,7 @@ export function MessageBubbleRow({
   groupPosition,
   gutter,
   bubble,
+  attachments,
   actions,
   status,
   header,
@@ -459,15 +463,23 @@ export function MessageBubbleRow({
           )}
           <div className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}>
             <div className="bs-message-with-actions" data-role={from} data-group-position={groupPosition}>
-              <div
-                data-testid={bubbleTestId}
-                className={cn("bs-message-bubble", bubbleClassName)}
-                data-role={from}
-                data-group-position={groupPosition}
-                {...bubbleProps}
-              >
-                {bubble}
-              </div>
+              {attachments && (
+                <div className="bs-message-attachments" data-role={from}>
+                  {attachments}
+                </div>
+              )}
+              {(bubble !== null && bubble !== undefined && bubble !== false && bubble !== "") ||
+              !attachments ? (
+                <div
+                  data-testid={bubbleTestId}
+                  className={cn("bs-message-bubble", bubbleClassName)}
+                  data-role={from}
+                  data-group-position={groupPosition}
+                  {...bubbleProps}
+                >
+                  {bubble}
+                </div>
+              ) : null}
               {status && (
                 <div className="bs-message-status" data-role={from}>
                   {status}

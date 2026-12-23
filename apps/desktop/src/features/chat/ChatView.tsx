@@ -20,8 +20,6 @@ import {
   ArrowUp,
   CheckCheck,
   Copy,
-  Eye,
-  FileText,
   HardDrive,
   OctagonX,
   Paperclip,
@@ -75,12 +73,17 @@ import type {
 } from "../../lib/types";
 import {
   DurableSendScheduler,
-  getIncomingAttachmentByteSize,
   useDurableSend,
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
 import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
 import { conversationTargets, useConversationStop } from "./ConversationStop";
+import {
+  ComposerAttachmentTray,
+  MessageAttachments,
+  PendingMessageAttachments,
+  type AttachmentLabels,
+} from "./ChatAttachments";
 import type { SecretSubmissionPayload } from "./ChatCards";
 
 const LazyChatCardRenderer = lazy(() =>
@@ -1094,6 +1097,11 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stopBranchSignal]);
 
+  const attachmentLabels: AttachmentLabels = {
+    open: (name) => formatMessage(t("attachOpenFile"), { name }),
+    remove: (name) => formatMessage(t("attachRemoveFile"), { name }),
+  };
+
   const handleFileSelection = async (event: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? []);
     event.target.value = "";
@@ -1126,6 +1134,17 @@ export function ChatView({
       });
     }
     setPendingFiles((prev) => [...prev, ...loaded]);
+  };
+
+  const previewPendingFile = (file: IncomingAttachmentFile, index: number) => {
+    if (file.kind === "preuploaded") return;
+    onPreviewAttachment?.({
+      id: `composer-${index}-${file.name}`,
+      name: file.name,
+      mimeType: file.mimeType,
+      sizeLabel: formatByteSize(file.bytes.byteLength),
+      bytes: file.bytes,
+    });
   };
 
   const handleSend = async (e: FormEvent) => {
@@ -1271,32 +1290,31 @@ export function ChatView({
     const senderDisplayName = resolveSenderDisplayName(msg);
     const attachments =
       msg.attachments && msg.attachments.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5 pt-1.5">
-          {msg.attachments.map((att) => (
-            <button
-              key={att.id}
-              type="button"
-              onClick={() =>
-                onPreviewAttachment?.({
-                  id: att.id,
-                  assetSha256: att.sha256,
-                  name: att.name,
-                  mimeType: att.mimeType,
-                  sizeLabel: formatByteSize(att.byteSize),
-                  url: att.url,
-                  bytes: att.bytes,
-                  textContent: att.previewText,
-                })
-              }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] bg-[var(--bg-canvas-elevated)] text-caption text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
-            >
-              <FileText className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-              <span className="truncate max-w-[180px]">{att.name}</span>
-              <Eye className="w-3 h-3 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-            </button>
-          ))}
-        </div>
+        <MessageAttachments
+          api={api}
+          attachments={msg.attachments}
+          labels={attachmentLabels}
+          onOpen={
+            onPreviewAttachment
+              ? (att) =>
+                  onPreviewAttachment({
+                    id: att.id,
+                    assetSha256: att.sha256,
+                    name: att.name,
+                    mimeType: att.mimeType,
+                    sizeLabel: formatByteSize(att.byteSize),
+                    url: att.url,
+                    bytes: att.bytes,
+                    textContent: att.previewText,
+                  })
+              : undefined
+          }
+        />
       ) : null;
+    const hasPresentation = Boolean(
+      msg.senderKind === "bot" && msg.presentation && renderPresentation,
+    );
+    const hasBubble = hasPresentation || Boolean(msg.content);
     return (
       <MessageBubbleRow
         key={msg.id}
@@ -1324,7 +1342,9 @@ export function ChatView({
             </div>
           ) : null
         }
+        attachments={attachments}
         bubble={
+          hasBubble ? (
           <>
             {msg.senderKind === "bot" && msg.presentation && renderPresentation ? (
               renderPresentation(msg.presentation)
@@ -1335,8 +1355,8 @@ export function ChatView({
                 streaming: false,
               })
             )}
-            {attachments}
           </>
+          ) : null
         }
         actions={
           options.interactive ? (
@@ -1600,24 +1620,12 @@ export function ChatView({
                   data-pending=""
                   aria-busy
                   className="bs-message-pending"
-                  bubble={
-                    <>
-                      {entry.content && renderMarkdown(entry.content, true)}
-                      {entry.attachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1.5">
-                          {entry.attachments.map((att) => (
-                            <span
-                              key={`${entry.nonce}-${att.name}`}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] bg-[var(--bg-canvas-elevated)] text-caption"
-                            >
-                              <FileText className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                              <span className="truncate max-w-[180px]">{att.name}</span>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </>
+                  attachments={
+                    entry.attachments.length > 0 ? (
+                      <PendingMessageAttachments attachments={entry.attachments} />
+                    ) : undefined
                   }
+                  bubble={entry.content ? renderMarkdown(entry.content, true) : null}
                   status={
                     <span
                       className="bs-delivery-sending"
@@ -1905,35 +1913,12 @@ export function ChatView({
             </div>
           )}
 
-          {pendingFiles.length > 0 && (
-            <div className="flex flex-wrap gap-1.5 px-1">
-              {pendingFiles.map((file, idx) => (
-                <span
-                  key={`${file.name}-${idx}`}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--border-hairline)] bg-transparent text-caption text-[var(--text-primary)]"
-                >
-                  <FileText className="w-3 h-3 shrink-0" strokeWidth={1.75} />
-                  <span className="truncate max-w-[140px]">{file.name}</span>
-                  {file.kind === "preuploaded" && file.sourceLabel && (
-                    <span className="text-micro text-[var(--text-tertiary)] truncate max-w-[80px]">
-                      · {file.sourceLabel}
-                    </span>
-                  )}
-                  <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
-                    {formatByteSize(getIncomingAttachmentByteSize(file))}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={t("cancel")}
-                    onClick={() => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
-                    className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <X className="w-3 h-3" strokeWidth={1.75} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
+          <ComposerAttachmentTray
+            files={pendingFiles}
+            labels={attachmentLabels}
+            onOpen={onPreviewAttachment ? previewPendingFile : undefined}
+            onRemove={(idx) => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
+          />
 
           <div className="flex items-end gap-2">
             <input
@@ -2016,7 +2001,9 @@ export function ChatView({
               placeholder={
                 enterprisePaused
                   ? t("composerEnterprisePausedPlaceholder")
-                  : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
+                  : pendingFiles.length > 0
+                    ? t("composerAttachmentPlaceholder")
+                    : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
               }
               className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
             />
