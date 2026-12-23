@@ -38,6 +38,7 @@ use crate::agent_loop::{
     AgentTurnMessage, ModelToolCall, ModelTurnInput, ModelTurnOutput, ModelTurnProvider,
     ToolDescriptor,
 };
+use crate::spec005::PreviewPublisher;
 use crate::usage_projection::{UsageProjectionService, UsageReportedEvent};
 
 /// Configuration for building a shared `RoutedModelRuntime` inside `botseat-daemon` / `botseat-worker`.
@@ -382,6 +383,7 @@ pub struct TurnModelContext {
     pub has_routine_origin: bool,
     pub model_override: Option<String>,
     pub voice_stream: Option<VoiceSpeechStreamContext>,
+    pub preview_publisher: Option<PreviewPublisher>,
 }
 
 struct RoutedModelTurnProvider {
@@ -491,9 +493,12 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
         };
 
         let mut assistant_text = String::new();
+        let mut preview_text = String::new();
+        let mut saw_tool_call = false;
         let mut tool_calls_order: Vec<String> = Vec::new();
         let mut tool_calls_map: HashMap<String, (Option<String>, String)> = HashMap::new();
         let mut usage_metrics: Option<UsageMetrics> = None;
+        let mut finish_reason: Option<String> = None;
 
         let mut speech_chunker = self.ctx.voice_stream.as_ref().map(|_| {
             (
@@ -506,6 +511,12 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
             match item {
                 Ok(InferenceStreamEvent::TextDelta { delta }) => {
                     assistant_text.push_str(&delta);
+                    if !saw_tool_call {
+                        preview_text.push_str(&delta);
+                        if let Some(publisher) = &self.ctx.preview_publisher {
+                            publisher.update(&preview_text);
+                        }
+                    }
                     if let (Some(vctx), Some((pass_filter, chunker))) =
                         (self.ctx.voice_stream.as_ref(), speech_chunker.as_mut())
                         && let Some(safe_delta) = pass_filter.push(&delta)
@@ -521,6 +532,13 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                     name,
                     arguments_delta,
                 }) => {
+                    if !saw_tool_call {
+                        saw_tool_call = true;
+                        preview_text.clear();
+                        if let Some(publisher) = &self.ctx.preview_publisher {
+                            publisher.retract_for_tool();
+                        }
+                    }
                     let key = if id.is_empty() {
                         tool_calls_order
                             .last()
@@ -540,10 +558,20 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                         entry.1.push_str(&arguments_delta);
                     }
                 }
-                Ok(InferenceStreamEvent::Done { usage, .. }) => {
+                Ok(InferenceStreamEvent::Done {
+                    usage,
+                    finish_reason: done_reason,
+                    ..
+                }) => {
                     usage_metrics = usage;
+                    if done_reason.is_some() {
+                        finish_reason = done_reason;
+                    }
                 }
                 Err(err) => {
+                    if let Some(publisher) = &self.ctx.preview_publisher {
+                        publisher.retract_async("error");
+                    }
                     // Honest partial/unknown usage accounting even when an upstream stream fails mid-turn (`P2-2`).
                     self.emit_turn_usage(
                         invocation_id,
@@ -614,6 +642,7 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
             tool_calls: parsed_calls,
             waiting_for_user_input: false,
             estimated_tokens_used: estimated_u32,
+            finish_reason,
         })
     }
 }

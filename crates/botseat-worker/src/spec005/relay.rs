@@ -269,6 +269,9 @@ impl BotWakeQueueHandler {
 
             match exec_res {
                 Ok(None) => {
+                    executor
+                        .retract_reply_preview(channel_id, bot_id, run_id, "group", "stopped")
+                        .await;
                     let _ = runtime_repo
                         .release_bot_lease(bot_id, &scope, lease.lease_token)
                         .await;
@@ -498,6 +501,9 @@ impl BotWakeQueueHandler {
 
         match exec_res {
             Ok(None) => {
+                executor
+                    .retract_reply_preview(channel_id, bot_id, run_id, origin, "stopped")
+                    .await;
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await;

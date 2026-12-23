@@ -219,6 +219,49 @@ pub fn render_platform_tool_guidance(
     lines.join("\n")
 }
 
+/// Concise rich-output formatting guidance injected into foreground `BotDm` and `Group` turns
+/// (excluding voice turns, external IM, agent-to-agent DMs, subagents, silent digests, and
+/// background automation). Does not depend on `internal_client`.
+pub fn render_rich_output_guidance(
+    ctx: &InternalToolTurnContext,
+    is_voice_turn: bool,
+    include_html_preview: bool,
+) -> String {
+    if !matches!(
+        ctx.channel_kind,
+        Some(ChannelKind::BotDm | ChannelKind::Group)
+    ) {
+        return String::new();
+    }
+    if ctx.is_background_automation() || ctx.is_silent_digest || ctx.is_subagent || is_voice_turn {
+        return String::new();
+    }
+
+    let mut sections = vec![
+        "<rich_output_guidance>".to_owned(),
+        "BotSeat renders rich visual blocks directly inside your Markdown reply. Proactively use them whenever presenting numeric comparisons, trends, proportions, KPI summaries, or structured status/budget tables—even if the user did not explicitly ask for a chart or table. Always include a concise text conclusion before or after the visual block.".to_owned(),
+        "1. Charts & KPI cards (```chart ... ```, valid JSON, recommended <= 30 items / <= 8 stat items; NEVER pass raw ECharts `option`):".to_owned(),
+        "- Types: `hbar` (horizontal comparison), `bar`, `line`, `area`, `pie`, `donut`, `scatter`, `radar`, `funnel`, `gauge`, `stat` (KPI cards).".to_owned(),
+        "- Horizontal comparison example (use `highlight: true` on key items):".to_owned(),
+        "```chart\n{\"type\":\"hbar\",\"title\":\"Memory Comparison\",\"unit\":\"GB\",\"data\":[{\"label\":\"Mac Studio\",\"value\":192,\"highlight\":true},{\"label\":\"Mac mini\",\"value\":64}]}\n```".to_owned(),
+        "- Multi-series (`bar`/`line`/`area`): `{\"type\":\"line\",\"categories\":[\"W1\",\"W2\"],\"series\":[{\"name\":\"Latency\",\"values\":[420,390],\"highlight\":true}]}` (each `values.length` must equal `categories.length`).".to_owned(),
+        "- KPI cards (`stat`): `{\"type\":\"stat\",\"title\":\"Key Metrics\",\"items\":[{\"label\":\"Completion\",\"value\":92,\"unit\":\"%\",\"delta\":\"+4%\",\"deltaTone\":\"positive\"}]}`.".to_owned(),
+        "2. Enhanced data tables (```datatable ... ```, valid JSON, unique `columns[].key`, recommended <= 12 columns / <= 50 rows):".to_owned(),
+        "- Cell types: `text`, `number`, `currency` (optional `currency`, default `CNY`), `percent`, `progress` (0-100 or `{value,tone}`), `ratio` (`[used,total]`), `badge` (string or `{text,tone}` where tone is `neutral|success|warning|danger|info`), `delta`.".to_owned(),
+        "- Example:".to_owned(),
+        "```datatable\n{\"title\":\"Weekly Summary\",\"columns\":[{\"key\":\"work\",\"label\":\"Workflow\"},{\"key\":\"prog\",\"label\":\"Progress\",\"type\":\"progress\"},{\"key\":\"budget\",\"label\":\"Used / Budget\",\"type\":\"ratio\",\"currency\":\"CNY\"},{\"key\":\"status\",\"label\":\"Status\",\"type\":\"badge\"}],\"rows\":[{\"work\":\"Release\",\"prog\":92,\"budget\":[12000,15000],\"status\":{\"text\":\"On track\",\"tone\":\"success\"}}]}\n```".to_owned(),
+    ];
+
+    if include_html_preview {
+        sections.push(
+            "3. Interactive HTML pages (```html-preview ... ```): use when custom layouts, interactive calculators/dashboards, or custom charts beyond built-in chart types are needed. Standard HTML/CSS/JS and HTTPS CDN libraries (e.g., Chart.js) are supported in an isolated preview frame.".to_owned(),
+        );
+    }
+
+    sections.push("</rich_output_guidance>".to_owned());
+    sections.join("\n")
+}
+
 /// HTTP client invoking `botseat-server`'s unified `POST /api/internal/tools/call` endpoint.
 #[derive(Clone)]
 pub struct InternalToolsHttpClient {
@@ -1270,5 +1313,52 @@ mod tests {
             .await
             .expect_err("DeleteAgent must be refused client-side");
         assert_eq!(err.code(), "bot_delete_tool_forbidden");
+    }
+
+    #[test]
+    fn rich_output_guidance_injects_only_in_foreground_dm_and_group_non_voice_turns() {
+        let dm = sample_dm_ctx();
+        let g = render_rich_output_guidance(&dm, false, false);
+        assert!(g.contains("```chart"));
+        assert!(g.contains("```datatable"));
+        assert!(!g.contains("html-preview"));
+
+        let g_with_html = render_rich_output_guidance(&dm, false, true);
+        assert!(g_with_html.contains("html-preview"));
+
+        // Group foreground allowed
+        let mut group = sample_dm_ctx();
+        group.channel_kind = Some(ChannelKind::Group);
+        assert!(!render_rich_output_guidance(&group, false, false).is_empty());
+
+        // Excluded: voice turn in DM or group
+        assert!(render_rich_output_guidance(&dm, true, false).is_empty());
+        assert!(render_rich_output_guidance(&group, true, false).is_empty());
+
+        // Excluded: external_dm, agent_dm, unknown channel
+        for kind in [
+            Some(ChannelKind::ExternalDm),
+            Some(ChannelKind::AgentDm),
+            None,
+        ] {
+            let mut c = sample_dm_ctx();
+            c.channel_kind = kind;
+            assert!(render_rich_output_guidance(&c, false, false).is_empty());
+        }
+
+        // Excluded: silent digest, subagent, background automation origins
+        let mut digest = sample_dm_ctx();
+        digest.is_silent_digest = true;
+        assert!(render_rich_output_guidance(&digest, false, false).is_empty());
+
+        let mut sub = sample_dm_ctx();
+        sub.is_subagent = true;
+        assert!(render_rich_output_guidance(&sub, false, false).is_empty());
+
+        for origin in ["routine", "curation", "automation", "voice_digest_silent"] {
+            let mut bg = sample_dm_ctx();
+            bg.run_origin = origin.to_owned();
+            assert!(render_rich_output_guidance(&bg, false, false).is_empty());
+        }
     }
 }

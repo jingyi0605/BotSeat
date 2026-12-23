@@ -90,6 +90,17 @@ pub trait BotRunExecutor: Send + Sync {
         &self,
         req: CurationTurnRequest,
     ) -> Result<BotTurnOutcome, DbError>;
+
+    /// Best-effort retraction of any active reply preview (used by `relay.rs` on cancellation).
+    async fn retract_reply_preview(
+        &self,
+        _channel_id: Uuid,
+        _bot_id: Uuid,
+        _run_id: Uuid,
+        _origin: &str,
+        _reason: &str,
+    ) {
+    }
 }
 
 /// Build a canonical running `Run` row ready for `RuntimeRepo::insert_run`.

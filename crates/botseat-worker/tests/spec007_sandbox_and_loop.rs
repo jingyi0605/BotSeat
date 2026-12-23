@@ -100,6 +100,7 @@ async fn worker_native_agent_loop_none_mode_hides_sandbox_tools_fences_untrusted
             ],
             waiting_for_user_input: false,
             estimated_tokens_used: 120,
+            finish_reason: None,
         },
         // Step 2: model acknowledges failure and finishes cleanly
         ModelTurnOutput {
@@ -107,6 +108,7 @@ async fn worker_native_agent_loop_none_mode_hides_sandbox_tools_fences_untrusted
             tool_calls: vec![],
             waiting_for_user_input: false,
             estimated_tokens_used: 60,
+            finish_reason: Some("stop".into()),
         },
     ]));
 
@@ -240,12 +242,14 @@ async fn worker_native_agent_loop_with_real_8790_docker_driver_and_agent_home_st
             ],
             waiting_for_user_input: false,
             estimated_tokens_used: 50,
+            finish_reason: None,
         },
         ModelTurnOutput {
             assistant_text: Some("Verified workspace file in sandbox.".into()),
             tool_calls: vec![],
             waiting_for_user_input: false,
             estimated_tokens_used: 30,
+            finish_reason: Some("stop".into()),
         },
     ]));
 

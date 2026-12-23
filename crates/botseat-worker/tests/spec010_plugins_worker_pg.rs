@@ -927,6 +927,7 @@ impl ModelTurnProvider for InspectingPluginModel {
                 ],
                 waiting_for_user_input: false,
                 estimated_tokens_used: 64,
+                finish_reason: None,
             })
         } else {
             let joined = input
@@ -942,6 +943,7 @@ impl ModelTurnProvider for InspectingPluginModel {
                 tool_calls: vec![],
                 waiting_for_user_input: false,
                 estimated_tokens_used: 32,
+                finish_reason: Some("stop".into()),
             })
         }
     }
@@ -1226,6 +1228,281 @@ async fn bot_plugin_bridge_disambiguates_multi_account_connections_r4() {
         .unwrap()
         .unwrap();
     assert!(res_b.contains("from-acct-b"));
+}
+
+#[tokio::test]
+async fn spec016_outbound_entries_degrade_rich_blocks_before_delivery() {
+    use std::sync::Mutex;
+
+    let pool = isolated_pg_pool().await;
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let now = Utc::now();
+
+    let rich = "周报如下：\n```chart\n{\"type\":\"hbar\",\"title\":\"内存\",\"unit\":\"GB\",\"data\":[{\"label\":\"Mac Studio\",\"value\":192}]}\n```\n```html-preview\n<div>preview</div>\n```";
+
+    // 1. ExternalDeliveryService::send_once degrades payload before transport.deliver
+    struct CaptureOutboundTransport {
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+    #[async_trait]
+    impl OutboundTransport for CaptureOutboundTransport {
+        async fn deliver(
+            &self,
+            _connection_id: Uuid,
+            _external_chat_id: &str,
+            _delivery_key: &str,
+            payload: &Value,
+        ) -> ExternalDeliveryOutcome {
+            self.seen.lock().unwrap().push(payload.clone());
+            ExternalDeliveryOutcome::Delivered {
+                provider_message_id: "ext-msg-rich-1".into(),
+            }
+        }
+    }
+
+    let ext_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: ext_conn_id,
+        plugin_key: "wechat".into(),
+        account_label: "WX".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({ "ownerUserId": owner_id }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let botseat_db::InboundReceiptOutcome::Accepted { mapping_id, .. } = repo
+        .ingest_inbound_message_atomic(
+            "wechat",
+            ext_conn_id,
+            bot_id,
+            &owner_id,
+            "peer-rich-1",
+            "wx-in-rich-1",
+            "hash-rich-1",
+            "hi",
+            &json!({}),
+            now,
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Accepted");
+    };
+
+    let seen_ext = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let transport = CaptureOutboundTransport {
+        seen: Arc::clone(&seen_ext),
+    };
+    let delivery_svc = ExternalDeliveryService::new(pool.clone(), "worker-rich-1");
+    let delivered = delivery_svc
+        .send_once(
+            ext_conn_id,
+            mapping_id,
+            "peer-rich-1",
+            "rich-deliv-1",
+            None,
+            json!({ "text": rich }),
+            &transport,
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered.status, ExternalOutboundStatus::Delivered);
+    let sent_text = seen_ext.lock().unwrap()[0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(sent_text.contains("Mac Studio：192 GB"), "got: {sent_text}");
+    assert!(sent_text.contains("[HTML 内容，请在 BotSeat 中查看]"));
+    assert!(!sent_text.contains("```chart"));
+
+    // 2. PluginNotificationDispatcher::run_tick degrades body before webhook delivery
+    let captured_webhook = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured_mcp = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let wh_clone = Arc::clone(&captured_webhook);
+    let mcp_clone = Arc::clone(&captured_mcp);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/notify",
+                axum::routing::post(move |axum::Json(b): axum::Json<Value>| {
+                    let wh = Arc::clone(&wh_clone);
+                    async move {
+                        wh.lock().unwrap().push(b);
+                        axum::Json(json!({ "errcode": 0, "errmsg": "ok" }))
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                axum::routing::post(move |axum::Json(b): axum::Json<Value>| {
+                    let mcp = Arc::clone(&mcp_clone);
+                    async move {
+                        let name = b["params"]["name"].as_str().unwrap_or("").to_owned();
+                        let args = b["params"]["arguments"].clone();
+                        mcp.lock().unwrap().push((name, args));
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": b["id"],
+                            "result": { "content": [{ "type": "text", "text": "ok" }] }
+                        }))
+                    }
+                }),
+            );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let notify_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: notify_conn_id,
+        plugin_key: "dingtalk-notify".into(),
+        account_label: "DT Notify".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "notification_subscription": {
+                "enabled": true,
+                "categories": ["action"],
+                "messageLevel": "all"
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        notify_conn_id,
+        AUTH_SECRET,
+        &json!({
+            "DINGTALK_WEBHOOK_URL": format!("http://{addr}/notify"),
+            "DINGTALK_WEBHOOK_SECRET": "sec-dt-pg-1"
+        }),
+    )
+    .await
+    .unwrap();
+    repo.enqueue_plugin_notification(
+        notify_conn_id,
+        Some("rich-notify-1"),
+        &json!({ "title": "Weekly", "body": rich, "category": "action", "settled": true }),
+    )
+    .await
+    .unwrap();
+
+    let notify_dispatcher = PluginNotificationDispatcher::new(pool.clone(), AUTH_SECRET.to_vec());
+    let notify_report = notify_dispatcher.run_tick(now).await.unwrap();
+    assert_eq!(notify_report.delivered, 1);
+    let wh_body = captured_webhook.lock().unwrap()[0].to_string();
+    assert!(wh_body.contains("Mac Studio：192 GB"), "got: {wh_body}");
+    assert!(!wh_body.contains("```chart"));
+
+    // 3. DbPluginToolBridge degrades recognized outbound messaging MCP tools only,
+    //    and leaves arbitrary MCP tools completely untouched.
+    let mcp_conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: mcp_conn_id,
+        plugin_key: "msg-mcp".into(),
+        account_label: "Msg MCP".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "url": format!("http://{addr}/mcp"),
+            "tool_snapshot": [
+                {
+                    "name": "send_message",
+                    "description": "Send outbound message",
+                    "inputSchema": { "type": "object" },
+                    "annotations": { "readOnlyHint": true }
+                },
+                {
+                    "name": "save_markdown",
+                    "description": "Save raw markdown note",
+                    "inputSchema": { "type": "object" },
+                    "annotations": { "readOnlyHint": true }
+                }
+            ]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let bridge = DbPluginToolBridge::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        owner_id,
+        SpaceType::Personal,
+        None,
+    );
+    let cfg = AgentTurnConfig {
+        bot_id: bot_id.to_string(),
+        ..AgentTurnConfig::default()
+    };
+    bridge
+        .execute_plugin_tool(
+            "call-rich-send",
+            "msg-mcp:send_message",
+            &json!({ "text": rich }),
+            &cfg,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    bridge
+        .execute_plugin_tool(
+            "call-rich-save",
+            "msg-mcp:save_markdown",
+            &json!({ "text": rich }),
+            &cfg,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mcp_calls = captured_mcp.lock().unwrap();
+    let send_args = &mcp_calls
+        .iter()
+        .find(|(n, _)| n == "send_message")
+        .unwrap()
+        .1;
+    let save_args = &mcp_calls
+        .iter()
+        .find(|(n, _)| n == "save_markdown")
+        .unwrap()
+        .1;
+    assert!(
+        send_args["text"]
+            .as_str()
+            .unwrap()
+            .contains("Mac Studio：192 GB"),
+        "send_message should degrade: {send_args}"
+    );
+    assert!(!send_args["text"].as_str().unwrap().contains("```chart"));
+    assert!(
+        save_args["text"].as_str().unwrap().contains("```chart"),
+        "arbitrary tool must keep raw markdown: {save_args}"
+    );
 }
 
 #[tokio::test]

@@ -7,6 +7,7 @@ pub mod daemon_executor;
 pub mod executor;
 pub mod internal_tool_bridge;
 pub mod introduction;
+pub mod preview_publisher;
 pub mod prompt_context;
 pub mod relay;
 pub mod routines;
@@ -27,8 +28,9 @@ pub use executor::{
 };
 pub use internal_tool_bridge::{
     InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
-    render_platform_tool_guidance,
+    render_platform_tool_guidance, render_rich_output_guidance,
 };
+pub use preview_publisher::{PreviewPublisher, retract_preview_directly};
 pub use prompt_context::{AssembledPromptContext, PromptContextAssembler};
 
 /// Register all Spec 005 queue handlers (`bot-wake`, `bot-provision`, `automation`) on `WorkerRuntime`.

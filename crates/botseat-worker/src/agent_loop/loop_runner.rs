@@ -73,16 +73,41 @@ impl DynamicToolCatalog {
                 ToolDescriptor {
                     name: "SendToUser".into(),
                     namespace: "core".into(),
-                    description: "Send a message directly to the user in the active channel".into(),
+                    description: "Send a text message or structured card (`presentation`, `question`, `secret`) directly to the user in the active channel".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["text", "presentation", "question", "secret"],
+                                "description": "Payload type (default: text). Use `presentation` (requires `presentation`), `question` (requires `prompt`, optional `options`/`multiSelect`), or `secret` (requires `name`, `prompt`)."
+                            },
                             "text": {
                                 "type": "string",
-                                "description": "Message text to deliver to the user"
+                                "description": "Message text to deliver when type is omitted or `text`"
+                            },
+                            "presentation": {
+                                "type": "object",
+                                "description": "Structured presentation v1 payload (`{ version: 1, title?, places?, blocks: [...] }`) when `type` is `presentation`"
+                            },
+                            "prompt": {
+                                "type": "string",
+                                "description": "Prompt text for `question` or `secret` cards"
+                            },
+                            "options": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional answer choices for `question` cards"
+                            },
+                            "multiSelect": {
+                                "type": "boolean",
+                                "description": "Whether multiple choices can be selected in a `question` card"
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "Secret credential identifier when `type` is `secret`"
                             }
-                        },
-                        "required": ["text"]
+                        }
                     }),
                     requires_sandbox: false,
                     untrusted_output: false,
@@ -475,6 +500,7 @@ pub struct ModelTurnOutput {
     pub tool_calls: Vec<ModelToolCall>,
     pub waiting_for_user_input: bool,
     pub estimated_tokens_used: u32,
+    pub finish_reason: Option<String>,
 }
 
 /// Pluggable worker-side model gateway (`Spec 008` `LlmGateway` in production, mocks in tests).

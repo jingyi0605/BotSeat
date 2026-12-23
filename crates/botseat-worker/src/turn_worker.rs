@@ -634,6 +634,7 @@ impl JobHandler for AgentTurnJobHandler {
                 has_routine_origin: false,
                 model_override: None,
                 voice_stream,
+                preview_publisher: None,
             })
         } else {
             // Honest retryable error until Spec 008 `LlmGateway` is mounted on the daemon.

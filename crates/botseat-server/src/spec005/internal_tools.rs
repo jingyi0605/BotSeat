@@ -1856,12 +1856,21 @@ pub async fn post_internal_tool_call(
                 .get("retract")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let reason = req.arguments.get("reason").and_then(Value::as_str);
             if retract {
-                let snap = state
-                    .spec005
-                    .reply_preview
-                    .retract(cid, Some(&format!("text:{assistant_id}")));
+                let snap =
+                    state
+                        .spec005
+                        .reply_preview
+                        .retract(cid, bot.id, Some(assistant_id), reason);
                 return Ok(Json(json!({ "ok": true, "preview": snap })));
+            }
+            if !crate::settings::features::is_stream_bot_replies_enabled(&state.pool).await {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "heldBack": true,
+                    "preview": Value::Null,
+                })));
             }
             let text = req
                 .arguments
@@ -2026,7 +2035,13 @@ pub async fn post_internal_tool_call(
                     // Apply silent-reply sanitization (`FP-030`)
                     match sanitize_silent_reply_text(raw_content) {
                         SilentReplyResult::Suppressed => {
-                            let _ = state.spec005.reply_preview.retract(cid, client_id);
+                            let run_key = req.run_id.map(|r| r.to_string());
+                            let _ = state.spec005.reply_preview.retract(
+                                cid,
+                                bot.id,
+                                run_key.as_deref().or(client_id),
+                                Some("silent"),
+                            );
                             Ok(Json(json!({
                                 "ok": true,
                                 "suppressed": true,
@@ -2055,7 +2070,13 @@ pub async fn post_internal_tool_call(
                                     Value::Object(meta),
                                 )
                                 .await?;
-                            let _ = state.spec005.reply_preview.retract(cid, client_id);
+                            let run_key = req.run_id.map(|r| r.to_string());
+                            let _ = state.spec005.reply_preview.retract(
+                                cid,
+                                bot.id,
+                                run_key.as_deref().or(client_id),
+                                Some("delivered"),
+                            );
                             state.wakeup.notify();
                             Ok(Json(json!({
                                 "ok": true,

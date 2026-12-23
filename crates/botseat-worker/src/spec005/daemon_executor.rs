@@ -53,8 +53,9 @@ use crate::spec005::executor::{
 };
 use crate::spec005::internal_tool_bridge::{
     InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
-    render_platform_tool_guidance,
+    render_platform_tool_guidance, render_rich_output_guidance,
 };
+use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
 use crate::spec005::prompt_context::PromptContextAssembler;
 use crate::turn_worker::SandboxBillingWatchdog;
 
@@ -482,6 +483,45 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                     "SendToUser is not bound to a delivery channel in this turn",
                 ));
             };
+
+            let structured_type = args
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|t| matches!(*t, "presentation" | "question" | "secret"));
+
+            if let Some(stype) = structured_type {
+                let Some(client) = &self.internal_client else {
+                    return Err(CoreError::unavailable(
+                        "internal_tools_unconfigured",
+                        format!(
+                            "Internal server URL is not configured to forward structured SendToUser ({stype})"
+                        ),
+                    ));
+                };
+                let mut forwarded = args.clone();
+                if let Some(obj) = forwarded.as_object_mut() {
+                    obj.entry("clientId".to_owned())
+                        .or_insert_with(|| json!(format!("send:{}:{call_id}", self.run_id)));
+                }
+                let raw_out = client
+                    .call_tool(&self.internal_ctx, "SendToUser", &forwarded)
+                    .await?;
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw_out) {
+                    let suppressed = parsed
+                        .get("suppressed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let has_delivered_message = parsed.get("message").is_some_and(|v| !v.is_null());
+                    if has_delivered_message && !suppressed {
+                        self.sent_flag.store(true, Ordering::SeqCst);
+                        if let Some(cb) = &self.wakeup {
+                            cb();
+                        }
+                    }
+                }
+                return Ok(Some(raw_out));
+            }
+
             let text = args
                 .get("text")
                 .or_else(|| args.get("message"))
@@ -1133,6 +1173,11 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 system_parts.push(guidance);
             }
         }
+        let is_voice_turn = voice_session_id.is_some() || voice_speech;
+        let rich_guidance = render_rich_output_guidance(&internal_ctx, is_voice_turn, true);
+        if !rich_guidance.is_empty() {
+            system_parts.push(rich_guidance);
+        }
         let ambient_text = ambient.render_combined_sections();
         if !ambient_text.is_empty() {
             system_parts.push(ambient_text);
@@ -1199,6 +1244,24 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         } else {
             extract_bot_model_override(&bot)
         };
+        let sent_flag = Arc::new(AtomicBool::new(false));
+        let a2a_reply_to = req
+            .payload
+            .get("a2aReplyToBotId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let preview_publisher = if !is_silent_digest && a2a_reply_to.is_none() {
+            internal_client.as_ref().map(|client| {
+                PreviewPublisher::spawn(
+                    client.clone(),
+                    internal_ctx.clone(),
+                    req.run_id,
+                    Arc::clone(&sent_flag),
+                )
+            })
+        } else {
+            None
+        };
         let model_provider = self.model_runtime.provider_for_turn(TurnModelContext {
             owner_user_id: bot.owner_user_id.clone(),
             bot_id: Some(req.bot_id),
@@ -1209,9 +1272,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             has_routine_origin: false,
             model_override,
             voice_stream: voice_stream.clone(),
+            preview_publisher: preview_publisher.clone(),
         });
 
-        let sent_flag = Arc::new(AtomicBool::new(false));
         let send_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
             channel_id: Some(req.channel_id),
@@ -1257,7 +1320,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             _ => None,
         };
 
-        let outcome = agent_loop
+        let outcome = match agent_loop
             .run_turn(
                 &cfg,
                 &user_prompt,
@@ -1266,7 +1329,15 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 CancellationToken::new(),
             )
             .await
-            .map_err(DbError::Core)?;
+        {
+            Ok(o) => o,
+            Err(err) => {
+                if let Some(ref publisher) = preview_publisher {
+                    publisher.retract_now("error").await;
+                }
+                return Err(DbError::Core(err));
+            }
+        };
 
         self.persist_computer_workspace_revision(
             computer_opt,
@@ -1283,11 +1354,6 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         // `BotWakeQueueHandler::process_channel_round` handles `stage_addressed_fallback` via
         // `result_summary.lastAgentMessage` so we avoid double-persisting).
         let defer_to_group_voice_fallback = req.origin == "group" && voice_speech;
-        let a2a_reply_to = req
-            .payload
-            .get("a2aReplyToBotId")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok());
         if let Some(peer_bot_id) = a2a_reply_to {
             // Agent-to-agent reply: deliver the final text back to the peer bot as an A2A message
             // so it is projected into both bots' home DMs like a `SendToAgent` call.
@@ -1310,7 +1376,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             && !defer_to_group_voice_fallback
         {
             let chat_repo = Spec005ChatRepo::new(self.pool.clone());
-            let _ = chat_repo
+            match chat_repo
                 .append_agent_message(
                     req.channel_id,
                     Some(req.bot_id),
@@ -1319,8 +1385,27 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     Some(&format!("run:{}", req.run_id)),
                     voice_meta.unwrap_or_else(|| json!({})),
                 )
-                .await?;
-            self.notify_wakeup();
+                .await
+            {
+                Ok(_) => {
+                    self.notify_wakeup();
+                    if let Some(ref publisher) = preview_publisher {
+                        publisher.retract_now("delivered").await;
+                    }
+                }
+                Err(err) => {
+                    if let Some(ref publisher) = preview_publisher {
+                        publisher.retract_now("error").await;
+                    }
+                    return Err(err);
+                }
+            }
+        } else if let Some(ref publisher) = preview_publisher {
+            if is_silent_digest || is_silent_pass {
+                publisher.retract_now("silent").await;
+            } else {
+                publisher.retract_now("delivered").await;
+            }
         }
 
         let summary = if is_silent_digest {
@@ -1373,6 +1458,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             has_routine_origin: false,
             model_override,
             voice_stream: None,
+            preview_publisher: None,
         });
 
         let stype = normalize_subagent_type(Some(&req.subagent_type));
@@ -1604,6 +1690,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             has_routine_origin: true,
             model_override,
             voice_stream: None,
+            preview_publisher: None,
         });
 
         let prompt = if let Some(ref ev) = req.event_payload {
@@ -1757,6 +1844,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             has_routine_origin: false,
             model_override,
             voice_stream: None,
+            preview_publisher: None,
         });
 
         let mutations = Arc::new(AtomicUsize::new(0));
@@ -1807,5 +1895,18 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             })),
             partial: hit_budget.load(Ordering::SeqCst),
         })
+    }
+
+    async fn retract_reply_preview(
+        &self,
+        channel_id: Uuid,
+        bot_id: Uuid,
+        run_id: Uuid,
+        origin: &str,
+        reason: &str,
+    ) {
+        if let Some(client) = self.internal_tools_client() {
+            retract_preview_directly(&client, channel_id, bot_id, run_id, origin, reason).await;
+        }
     }
 }

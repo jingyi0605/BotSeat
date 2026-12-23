@@ -1774,6 +1774,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             has_routine_origin: false,
             model_override: None,
             voice_stream: None,
+            preview_publisher: None,
         });
 
         let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
@@ -1881,6 +1882,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             has_routine_origin: false,
             model_override,
             voice_stream: None,
+            preview_publisher: None,
         });
 
         let collected_outputs = Arc::new(Mutex::new(Vec::<WorkItemOutputPayload>::new()));

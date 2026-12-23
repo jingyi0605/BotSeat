@@ -702,3 +702,229 @@ async fn stage2_user_forms_process_secrets_zero_plaintext_and_presentation_refer
             .contains("Sunset deck opens at 17:00")
     );
 }
+
+#[tokio::test]
+async fn stage2_reply_preview_per_bot_retract_reason_and_feature_toggle() {
+    let app = personal_app().await;
+    let bot_a_res = response_json(
+        app.send(json_req("POST", "/api/v0/bots", json!({ "name": "Bot A" })))
+            .await,
+    )
+    .await;
+    let bot_b_res = response_json(
+        app.send(json_req("POST", "/api/v0/bots", json!({ "name": "Bot B" })))
+            .await,
+    )
+    .await;
+    let bot_a = Uuid::parse_str(bot_a_res["bot"]["id"].as_str().unwrap()).unwrap();
+    let bot_b = Uuid::parse_str(bot_b_res["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // Create a shared group channel with both bots
+    let group_res = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/channels",
+            json!({ "name": "Preview Group", "memberBotIds": [bot_a, bot_b] }),
+        ))
+        .await,
+    )
+    .await;
+    let channel_id = Uuid::parse_str(group_res["channel"]["id"].as_str().unwrap()).unwrap();
+
+    // Both bots publish independently; neither overwrites the other
+    let t0 = Instant::now();
+    let pub_a = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "PublishReplyPreview",
+            "botId": bot_a,
+            "channelId": channel_id,
+            "arguments": { "assistantId": "run-a1", "text": "Draft from A" }
+        })))
+        .await,
+    )
+    .await;
+    assert!(
+        t0.elapsed().as_millis() < 50,
+        "PublishReplyPreview with feature setting read exceeded 50ms: {}ms",
+        t0.elapsed().as_millis()
+    );
+    assert_eq!(pub_a["heldBack"], false);
+    assert_eq!(pub_a["preview"]["runId"], "run-a1");
+
+    let long_b = "b".repeat(8_200);
+    let pub_b = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "PublishReplyPreview",
+            "botId": bot_b,
+            "channelId": channel_id,
+            "arguments": { "assistantId": "run-b1", "text": long_b }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(pub_b["heldBack"], false);
+    assert_eq!(pub_b["preview"]["active"], true);
+    assert_eq!(pub_b["preview"]["retracted"], false);
+    assert_eq!(
+        pub_b["preview"]["text"].as_str().unwrap().chars().count(),
+        8_000
+    );
+    assert_eq!(pub_b["preview"]["previews"].as_array().unwrap().len(), 2);
+
+    // Retract bot A with explicit reason; bot B remains active
+    let ret_a = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "PublishReplyPreview",
+            "botId": bot_a,
+            "channelId": channel_id,
+            "arguments": { "assistantId": "run-a1", "retract": true, "reason": "stopped" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(ret_a["preview"]["active"], false);
+    assert_eq!(ret_a["preview"]["retracted"], true);
+    assert_eq!(ret_a["preview"]["reason"], "stopped");
+    let previews = ret_a["preview"]["previews"].as_array().unwrap();
+    let b_entry = previews
+        .iter()
+        .find(|p| p["botId"].as_str() == Some(&bot_b.to_string()))
+        .unwrap();
+    assert_eq!(b_entry["active"], true);
+
+    // Disable streamBotReplies: new publishes are held back, while retract still succeeds
+    let patch_resp = app
+        .send(json_req(
+            "PATCH",
+            "/api/v0/feature-settings",
+            json!({ "streamBotReplies": false }),
+        ))
+        .await;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    let blocked = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "PublishReplyPreview",
+            "botId": bot_a,
+            "channelId": channel_id,
+            "arguments": { "assistantId": "run-a2", "text": "Should not publish" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(blocked["heldBack"], true);
+    assert!(blocked["preview"].is_null());
+
+    let ret_b = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "PublishReplyPreview",
+            "botId": bot_b,
+            "channelId": channel_id,
+            "arguments": { "assistantId": "run-b1", "retract": true, "reason": "delivered" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(ret_b["preview"]["retracted"], true);
+    assert_eq!(ret_b["preview"]["reason"], "delivered");
+}
+
+#[tokio::test]
+async fn stage2_presentation_chart_data_table_and_stat_tiles_blocks() {
+    let app = personal_app().await;
+    let bot_res = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "ChartBot" }),
+        ))
+        .await,
+    )
+    .await;
+    let bot_id = Uuid::parse_str(bot_res["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_id = Uuid::parse_str(bot_res["dmChannelId"].as_str().unwrap()).unwrap();
+
+    // Valid presentation with chart, data_table, and stat_tiles blocks
+    let ok_resp = app
+        .send(internal_tool_req(json!({
+            "toolName": "SendToUser",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {
+                "type": "presentation",
+                "clientId": "pres-spec016-1",
+                "presentation": {
+                    "version": 1,
+                    "title": "System Overview",
+                    "blocks": [
+                        {
+                            "type": "chart",
+                            "spec": {
+                                "type": "hbar",
+                                "title": "Memory",
+                                "unit": "GB",
+                                "data": [
+                                    { "label": "Mac Studio", "value": 192, "highlight": true },
+                                    { "label": "Mac mini", "value": 64 }
+                                ]
+                            }
+                        },
+                        {
+                            "type": "data_table",
+                            "spec": {
+                                "columns": [
+                                    { "key": "k", "label": "Workflow" },
+                                    { "key": "p", "label": "Progress", "type": "progress" }
+                                ],
+                                "rows": [{ "k": "Release", "p": 92 }]
+                            }
+                        },
+                        {
+                            "type": "stat_tiles",
+                            "items": [
+                                { "label": "SLA", "value": 99.9, "unit": "%" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })))
+        .await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json = response_json(ok_resp).await;
+    assert!(ok_json["message"]["id"].is_string());
+    let fb = ok_json["fallbackText"].as_str().unwrap();
+    assert!(fb.contains("Mac Studio：192 GB"));
+    assert!(fb.contains("| Workflow | Progress |"));
+    assert!(fb.contains("SLA：99.9%"));
+
+    // Invalid chart series length returns 400 presentation_invalid with details.field
+    let bad_resp = app
+        .send(internal_tool_req(json!({
+            "toolName": "SendToUser",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {
+                "type": "presentation",
+                "presentation": {
+                    "version": 1,
+                    "blocks": [{
+                        "type": "chart",
+                        "spec": {
+                            "type": "line",
+                            "categories": ["W1", "W2"],
+                            "series": [{ "name": "Latency", "values": [400] }]
+                        }
+                    }]
+                }
+            }
+        })))
+        .await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_json = response_json(bad_resp).await;
+    assert_eq!(bad_json["error"]["code"], "presentation_invalid");
+    assert_eq!(
+        bad_json["error"]["details"]["field"],
+        "blocks[0].spec.series[0].values"
+    );
+}

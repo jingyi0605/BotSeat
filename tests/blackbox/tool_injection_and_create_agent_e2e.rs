@@ -1023,6 +1023,606 @@ async fn conversation_stop_interrupts_native_turns_and_preserves_relay_choice() 
 }
 
 #[tokio::test]
+async fn spec016_streaming_preview_normal_stop_error_and_silent() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_pool, db_url) = isolated_db("stream16").await;
+    let tmp = TempDir::new().unwrap();
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let stop_rx = Arc::new(Mutex::new(Some(stop_rx)));
+
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let stop_rx = Arc::clone(&stop_rx);
+            move |Json(body): Json<Value>| {
+                let stop_rx = Arc::clone(&stop_rx);
+                async move {
+                    if system_prompt_text(&body).contains(GREETING_HINT_MARKER) {
+                        return sse_text_response(GREETING_REPLY).into_response();
+                    }
+                    let last_user = body["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().rev().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+
+                    if last_user.contains("CASE_ERROR") {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": { "message": "synthetic provider failure" } })),
+                        )
+                            .into_response();
+                    }
+
+                    if last_user.contains("CASE_SILENT") {
+                        return sse_text_response("(pass)").into_response();
+                    }
+
+                    let (mut writer, reader) = tokio::io::duplex(4096);
+                    let body_stream = Body::from_stream(tokio_util::io::ReaderStream::new(reader));
+
+                    if last_user.contains("CASE_NORMAL") {
+                        tokio::spawn(async move {
+                            let c1 = json!({
+                                "id": "s1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "Streaming part 1 " }, "finish_reason": Value::Null }]
+                            });
+                            let _ = writer.write_all(format!("data: {c1}\n\n").as_bytes()).await;
+                            let _ = writer.flush().await;
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            let c2 = json!({
+                                "id": "s1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{ "index": 0, "delta": { "content": "and part 2 complete." }, "finish_reason": Value::Null }]
+                            });
+                            let done = json!({
+                                "id": "s1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+                            });
+                            let _ = writer
+                                .write_all(format!("data: {c2}\n\ndata: {done}\n\ndata: [DONE]\n\n").as_bytes())
+                                .await;
+                            let _ = writer.shutdown().await;
+                        });
+                    } else if last_user.contains("CASE_STOP") {
+                        let rx_opt = stop_rx.lock().await.take();
+                        tokio::spawn(async move {
+                            let c1 = json!({
+                                "id": "s2",
+                                "object": "chat.completion.chunk",
+                                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "Working before stop..." }, "finish_reason": Value::Null }]
+                            });
+                            let _ = writer.write_all(format!("data: {c1}\n\n").as_bytes()).await;
+                            let _ = writer.flush().await;
+                            if let Some(rx) = rx_opt {
+                                let _ = rx.await;
+                            }
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        });
+                    }
+
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        body_stream,
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+
+    let llm = start_mock_http(mock).await;
+    let (child, client, base) = start_test_daemon(&db_url, &tmp, &llm).await;
+    let api = format!("{base}/api/v0");
+
+    let bot: Value = client
+        .post(format!("{api}/bots"))
+        .json(&json!({ "name": "StreamBot", "instructions": "Be concise." }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dm = bot["dmChannelId"].as_str().unwrap().to_owned();
+    assert!(
+        wait_for_agent_message(&client, &base, &dm, GREETING_REPLY)
+            .await
+            .is_some()
+    );
+
+    // 1. Normal streaming: live preview arrives, then retracts with reason="delivered" and matches sourceRunId
+    let _ = client
+        .post(format!("{api}/channels/{dm}/messages"))
+        .json(&json!({ "content": "CASE_NORMAL" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut rev: u64 = 0;
+    let mut observed_live_run_id: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{dm}/reply-preview?after={rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rev = snap["revision"].as_u64().unwrap_or(rev);
+        if snap["active"] == true
+            && snap["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Streaming part 1"))
+        {
+            observed_live_run_id = snap["runId"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let normal_run_id = observed_live_run_id.expect("expected live streaming preview delta");
+
+    // Wait for delivered retraction
+    let mut retracted_delivered = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{dm}/reply-preview?after={rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rev = snap["revision"].as_u64().unwrap_or(rev);
+        if snap["active"] == false && snap["retracted"] == true && snap["reason"] == "delivered" {
+            assert_eq!(snap["runId"].as_str(), Some(normal_run_id.as_str()));
+            retracted_delivered = true;
+            break;
+        }
+    }
+    assert!(retracted_delivered, "expected delivered retraction");
+
+    let hist: Value = client
+        .get(format!("{api}/channels/{dm}/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let final_msg = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("part 2 complete"))
+        })
+        .expect("persisted final message");
+    let persisted_run_id = final_msg["source_run_id"]
+        .as_str()
+        .or_else(|| final_msg["sourceRunId"].as_str());
+    assert_eq!(
+        persisted_run_id,
+        Some(normal_run_id.as_str()),
+        "persisted source_run_id must match streaming preview runId"
+    );
+
+    // 2. User stop: live preview appears, cancel run retracts preview with reason="stopped"
+    let _ = client
+        .post(format!("{api}/channels/{dm}/messages"))
+        .json(&json!({ "content": "CASE_STOP" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut stop_run_id: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{dm}/reply-preview?after={rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rev = snap["revision"].as_u64().unwrap_or(rev);
+        if snap["active"] == true
+            && snap["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Working before stop"))
+        {
+            stop_run_id = snap["runId"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let stop_run_id = stop_run_id.expect("expected live preview before stop");
+    let _ = client
+        .post(format!("{api}/runs/{stop_run_id}/cancel"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let _ = stop_tx.send(());
+
+    let mut retracted_stopped = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{dm}/reply-preview?after={rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rev = snap["revision"].as_u64().unwrap_or(rev);
+        if snap["active"] == false && snap["retracted"] == true && snap["reason"] == "stopped" {
+            retracted_stopped = true;
+            break;
+        }
+    }
+    assert!(
+        retracted_stopped,
+        "expected stopped retraction after cancel"
+    );
+
+    // 3. Error case: preview retracts with reason="error"
+    let _ = client
+        .post(format!("{api}/channels/{dm}/messages"))
+        .json(&json!({ "content": "CASE_ERROR" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut retracted_error = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{dm}/reply-preview?after={rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rev = snap["revision"].as_u64().unwrap_or(rev);
+        if snap["active"] == false && snap["retracted"] == true && snap["reason"] == "error" {
+            retracted_error = true;
+            break;
+        }
+    }
+    assert!(
+        retracted_error,
+        "expected error retraction on model failure"
+    );
+
+    // 4. Silent reply: ends retracted with reason="silent" and leaves no persisted "(pass)" message
+    let _ = client
+        .post(format!("{api}/channels/{dm}/messages"))
+        .json(&json!({ "content": "CASE_SILENT" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut retracted_silent = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{dm}/reply-preview?after={rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        rev = snap["revision"].as_u64().unwrap_or(rev);
+        if snap["active"] == false && snap["retracted"] == true && snap["reason"] == "silent" {
+            retracted_silent = true;
+            break;
+        }
+    }
+    assert!(retracted_silent, "expected silent retraction on (pass)");
+
+    // 5. Group chat stop (P0 regression): stopping a `group` origin turn retracts cleanly
+    //    without HTTP 403 `run_context_mismatch`.
+    let bot_id = bot["bot"]["id"].as_str().unwrap().to_owned();
+    let grp: Value = client
+        .post(format!("{api}/channels"))
+        .json(&json!({
+            "name": "Stream Stop Group",
+            "memberBotIds": [bot_id],
+            "wakePolicy": "all_turns"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grp_id = grp["channel"]["id"].as_str().unwrap().to_owned();
+    let _ = client
+        .post(format!("{api}/channels/{grp_id}/messages"))
+        .json(&json!({ "content": "CASE_STOP" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut grp_rev: u64 = 0;
+    let mut grp_run_id: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{grp_id}/reply-preview?after={grp_rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        grp_rev = snap["revision"].as_u64().unwrap_or(grp_rev);
+        if snap["active"] == true && snap["runId"].is_string() {
+            grp_run_id = snap["runId"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let grp_run_id = grp_run_id.expect("expected live group preview before stop");
+    let _ = client
+        .post(format!("{api}/runs/{grp_run_id}/cancel"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let mut grp_retracted_stopped = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap: Value = client
+            .get(format!(
+                "{api}/channels/{grp_id}/reply-preview?after={grp_rev}&timeout_ms=2000"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        grp_rev = snap["revision"].as_u64().unwrap_or(grp_rev);
+        if snap["active"] == false && snap["retracted"] == true && snap["reason"] == "stopped" {
+            grp_retracted_stopped = true;
+            break;
+        }
+    }
+    assert!(
+        grp_retracted_stopped,
+        "expected group chat stopped retraction without 403 run_context_mismatch"
+    );
+
+    shutdown_daemon(child).await;
+}
+
+#[tokio::test]
+async fn spec016_send_to_user_structured_presentation_question_secret_single_delivery() {
+    let (_pool, db_url) = isolated_db("pres16").await;
+    let tmp = TempDir::new().unwrap();
+    let step_counter = Arc::new(AtomicUsize::new(0));
+
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let step_counter = Arc::clone(&step_counter);
+            move |Json(body): Json<Value>| {
+                let step_counter = Arc::clone(&step_counter);
+                async move {
+                    if system_prompt_text(&body).contains(GREETING_HINT_MARKER) {
+                        return sse_text_response(GREETING_REPLY).into_response();
+                    }
+                    let last_user = body["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().rev().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let has_tool_result = body["messages"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
+
+                    if last_user.contains("SEND_PRESENTATION") && !has_tool_result {
+                        let _ = step_counter.fetch_add(1, Ordering::SeqCst);
+                        return sse_tool_calls_response(&[(
+                            "call_pres_1",
+                            "SendToUser",
+                            json!({
+                                "type": "presentation",
+                                "presentation": {
+                                    "version": 1,
+                                    "title": "Memory Report",
+                                    "blocks": [
+                                        {
+                                            "type": "chart",
+                                            "spec": {
+                                                "type": "hbar",
+                                                "unit": "GB",
+                                                "data": [
+                                                    { "label": "Mac Studio", "value": 192, "highlight": true },
+                                                    { "label": "Mac mini", "value": 64 }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "type": "stat_tiles",
+                                            "items": [{ "label": "Total", "value": 256, "unit": "GB" }]
+                                        }
+                                    ]
+                                }
+                            }),
+                        )])
+                        .into_response();
+                    }
+
+                    if last_user.contains("SEND_QUESTION") && !has_tool_result {
+                        return sse_tool_calls_response(&[(
+                            "call_q_1",
+                            "SendToUser",
+                            json!({
+                                "type": "question",
+                                "prompt": "Select deployment target",
+                                "options": ["Desktop", "Hosted Web"],
+                                "multiSelect": true
+                            }),
+                        )])
+                        .into_response();
+                    }
+
+                    if last_user.contains("SEND_SECRET") && !has_tool_result {
+                        return sse_tool_calls_response(&[(
+                            "call_sec_1",
+                            "SendToUser",
+                            json!({
+                                "type": "secret",
+                                "name": "API_TOKEN",
+                                "prompt": "Please enter API_TOKEN"
+                            }),
+                        )])
+                        .into_response();
+                    }
+
+                    // Model produces a closing text after SendToUser; because SendToUser already
+                    // delivered a structured message (`sent_flag = true`), this MUST NOT create a
+                    // duplicate message in channel history!
+                    sse_text_response("DUPLICATE_FINAL_SHOULD_NOT_BE_PERSISTED").into_response()
+                }
+            }
+        }),
+    );
+
+    let llm = start_mock_http(mock).await;
+    let (child, client, base) = start_test_daemon(&db_url, &tmp, &llm).await;
+    let api = format!("{base}/api/v0");
+
+    let bot: Value = client
+        .post(format!("{api}/bots"))
+        .json(&json!({ "name": "StructuredBot", "instructions": "Use structured cards." }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dm = bot["dmChannelId"].as_str().unwrap().to_owned();
+    assert!(
+        wait_for_agent_message(&client, &base, &dm, GREETING_REPLY)
+            .await
+            .is_some()
+    );
+
+    for (prompt, expected_type, expected_marker) in [
+        ("SEND_PRESENTATION", "presentation", "Mac Studio"),
+        ("SEND_QUESTION", "question", "Select deployment target"),
+        ("SEND_SECRET", "secret", "Please enter API_TOKEN"),
+    ] {
+        let _ = client
+            .post(format!("{api}/channels/{dm}/messages"))
+            .json(&json!({ "content": prompt }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut found = false;
+        while Instant::now() < deadline {
+            let hist: Value = client
+                .get(format!("{api}/channels/{dm}/history"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let msgs = hist["messages"].as_array().unwrap();
+            if msgs.iter().any(|m| {
+                m["metadata"]["type"].as_str() == Some(expected_type)
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains(expected_marker))
+            }) {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert!(
+            found,
+            "expected structured {expected_type} message containing '{expected_marker}'"
+        );
+    }
+
+    // Give worker a moment to finish closing step, then verify ZERO duplicate final messages persisted
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let final_hist: Value = client
+        .get(format!("{api}/channels/{dm}/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs = final_hist["messages"].as_array().unwrap();
+    assert!(
+        !msgs.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("DUPLICATE_FINAL_SHOULD_NOT_BE_PERSISTED"))
+        }),
+        "structured SendToUser delivery must suppress duplicate final text persistence"
+    );
+
+    shutdown_daemon(child).await;
+}
+
+#[tokio::test]
 async fn group_creation_runs_owner_announcement_then_each_member_intro_with_context() {
     let (_pool, db_url) = isolated_db("group_kickoff").await;
     let tmp = TempDir::new().unwrap();
@@ -1220,4 +1820,3 @@ async fn group_creation_runs_owner_announcement_then_each_member_intro_with_cont
 
     shutdown_daemon(child).await;
 }
-
