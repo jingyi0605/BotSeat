@@ -32,6 +32,7 @@ import type {
   ConfigureConnectionRequest,
   CreateBotInput,
   CreateBotResult,
+  ClearBotHistoryResult,
   DeleteBotResult,
   DshPairRequest,
   DshPairResult,
@@ -762,6 +763,7 @@ export interface WorkspaceApi {
   selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection>;
   testInference(selection: { providerId: string; modelId: string }, signal?: AbortSignal): Promise<InferenceTestResult>;
   createBot(input: CreateBotInput): Promise<CreateBotResult>;
+  clearBotHistory?(botId: string): Promise<ClearBotHistoryResult>;
   deleteBot?(botId: string, options?: { confirm?: boolean }): Promise<DeleteBotResult>;
 
   // Complete Settings Modal APIs (wired to real botseat-server routes)
@@ -2831,6 +2833,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  async clearBotHistory(botId: string): Promise<ClearBotHistoryResult> {
+    return this.request<ClearBotHistoryResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/clear-history`,
+      {
+        method: "POST",
+      },
+    );
   }
 
   async deleteBot(botId: string, options?: { confirm?: boolean }): Promise<DeleteBotResult> {

@@ -336,6 +336,22 @@ export class DurableSendScheduler {
     void this.flush(false);
   }
 
+  async discardChannel(channelId: string): Promise<void> {
+    const targets = this.items.filter((i) => i.channelId === channelId);
+    if (targets.length === 0) return;
+    this.items = this.items.filter((i) => i.channelId !== channelId);
+    await this.persist();
+    for (const target of targets) {
+      for (const att of target.attachments) {
+        if (isStagedAttachmentRef(att)) {
+          await this.bridge.durableSendDiscardStaged(this.scope, att.stagingId).catch(() => {});
+        }
+      }
+    }
+    this.emitChange();
+    void this.flush(false);
+  }
+
   async retryNow(nonce?: string): Promise<void> {
     this.items = this.items.map((item) =>
       !nonce || item.nonce === nonce
@@ -486,6 +502,7 @@ export interface DurableSendContextValue {
   enqueueStaged: (params: EnqueuePreStagedParams) => Promise<DurableSendEntry>;
   retryNow: (nonce?: string) => Promise<void>;
   discard: (nonce: string) => Promise<void>;
+  discardChannel: (channelId: string) => Promise<void>;
   subscribeDelivered: (listener: (msg: ChatMessage) => void) => () => void;
 }
 
@@ -495,6 +512,7 @@ export interface DurableSendProviderProps {
   scope: string;
   api: WorkspaceApi | null;
   bridge: HostBridge;
+  clearedChannelSeq?: Record<string, number>;
   children: ReactNode;
 }
 
@@ -503,10 +521,28 @@ export interface DurableSendProviderProps {
  * and `window.online` recovery continue running even when the user navigates
  * away from ChatView.
  */
-export function DurableSendProvider({ scope, api, bridge, children }: DurableSendProviderProps) {
+export function DurableSendProvider({
+  scope,
+  api,
+  bridge,
+  clearedChannelSeq,
+  children,
+}: DurableSendProviderProps) {
   const [items, setItems] = useState<DurableSendEntry[]>([]);
   const schedulerRef = useRef<DurableSendScheduler | null>(null);
   const deliveredListenersRef = useRef(new Set<(msg: ChatMessage) => void>());
+  const lastClearedSeqRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!clearedChannelSeq) return;
+    const prev = lastClearedSeqRef.current;
+    for (const [channelId, seq] of Object.entries(clearedChannelSeq)) {
+      if (seq > (prev[channelId] ?? 0)) {
+        prev[channelId] = seq;
+        void schedulerRef.current?.discardChannel(channelId);
+      }
+    }
+  }, [clearedChannelSeq]);
 
   useEffect(() => {
     schedulerRef.current?.dispose();
@@ -561,6 +597,9 @@ export function DurableSendProvider({ scope, api, bridge, children }: DurableSen
       },
       discard: async (nonce) => {
         await schedulerRef.current?.discard(nonce);
+      },
+      discardChannel: async (channelId) => {
+        await schedulerRef.current?.discardChannel(channelId);
       },
       subscribeDelivered: (listener) => {
         deliveredListenersRef.current.add(listener);

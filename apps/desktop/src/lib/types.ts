@@ -1647,6 +1647,15 @@ export interface DeleteBotResult {
   archivePurgeAt?: string | null;
 }
 
+export interface ClearBotHistoryResult {
+  ok: boolean;
+  botId: string;
+  channelId: string | null;
+  deletedMessages: number;
+  cancelledRuns: number;
+  resetContextSessions?: number;
+}
+
 // ============================================================================
 // Complete Floating Settings Modal DTOs (aligned with botseat-server routes)
 // ============================================================================

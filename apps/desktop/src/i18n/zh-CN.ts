@@ -75,6 +75,13 @@ export const ZH_CN = {
   createBotModalTitle: "新建机器人",
   createBotNamePlaceholder: "例如：代码助手、周报专员",
   createBotRolePlaceholder: "可选：一句话描述岗位职责",
+  clearBotHistoryMenu: "清理记录",
+  clearBotHistoryModalTitle: "清理对话记录",
+  clearBotHistoryModalDescPrefix: "确认清理与机器人「",
+  clearBotHistoryModalDescSuffix:
+    "」的全部对话记录？清理后将永久删除该机器人的聊天消息、重置对话上下文并停止当前正在执行的任务；机器人的长期记忆与资料库文件将被保留。",
+  clearBotHistoryConfirmBtn: "确认清理",
+  clearBotHistoryClearing: "正在清理...",
   deleteBotMenu: "删除机器人",
   deleteBotModalTitle: "删除机器人",
   deleteBotModalDescPrefix: "确认删除机器人「",

@@ -26,6 +26,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Eraser,
   FolderInput,
   FolderMinus,
   FolderOpen,
@@ -628,6 +629,7 @@ export function WorkspaceShell({
     searching,
     unreadByChannel,
     channelEventSeq,
+    clearedChannelSeq,
     setActiveSection,
     selectBot,
     selectChannel,
@@ -636,6 +638,7 @@ export function WorkspaceShell({
     runSearch,
     refreshSnapshot,
     reconcileChannelActiveRuns,
+    markChannelCleared,
     nudgeReconnect,
   } = useWorkspace();
 
@@ -708,6 +711,9 @@ export function WorkspaceShell({
   const [newBotTitle, setNewBotTitle] = useState("");
   const [creatingBot, setCreatingBot] = useState(false);
   const [createBotError, setCreateBotError] = useState<string | null>(null);
+  const [clearBotTarget, setClearBotTarget] = useState<BotSummary | null>(null);
+  const [clearingBot, setClearingBot] = useState(false);
+  const [clearBotError, setClearBotError] = useState<string | null>(null);
   const [deleteBotTarget, setDeleteBotTarget] = useState<BotSummary | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
   const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
@@ -1046,6 +1052,27 @@ export function WorkspaceShell({
     }
   };
 
+  const handleClearBotHistoryConfirm = async () => {
+    if (!clearBotTarget || !api?.clearBotHistory || clearingBot) return;
+    setClearingBot(true);
+    setClearBotError(null);
+    const targetBot = clearBotTarget;
+    try {
+      const res = await api.clearBotHistory(targetBot.id);
+      const clearedChannelId =
+        res.channelId ?? resolveBotDirectChannelId(targetBot, snapshot);
+      if (clearedChannelId) {
+        markChannelCleared(clearedChannelId);
+      }
+      await refreshSnapshot();
+      setClearBotTarget(null);
+    } catch (err) {
+      setClearBotError(err instanceof Error ? err.message : t("error"));
+    } finally {
+      setClearingBot(false);
+    }
+  };
+
   const handleDeleteBotConfirm = async () => {
     if (!deleteBotTarget || deleteBotTarget.isPrimary || !api?.deleteBot || deletingBot) return;
     setDeletingBot(true);
@@ -1250,7 +1277,12 @@ export function WorkspaceShell({
       bridge={bridge}
       channelEvents={channelEventSeq}
     >
-    <DurableSendProvider scope={session?.authScope ?? "default"} api={api} bridge={bridge}>
+    <DurableSendProvider
+      scope={session?.authScope ?? "default"}
+      api={api}
+      bridge={bridge}
+      clearedChannelSeq={clearedChannelSeq}
+    >
     <DesktopOverlayBridge locale={locale} appearance={appearance} />
     <div
       data-testid="workspace-viewport"
@@ -2257,8 +2289,7 @@ export function WorkspaceShell({
           {(() => {
             const targetItem = rosterItems.find((it) => it.id === contextMenu.itemId);
             if (!targetItem || targetItem.kind !== "bot" || !targetItem.bot) return null;
-            const botToDelete = targetItem.bot;
-            if (botToDelete.isPrimary) return null;
+            const botTarget = targetItem.bot;
             return (
               <>
                 <div role="separator" className="bs-menu-separator" />
@@ -2269,21 +2300,90 @@ export function WorkspaceShell({
                   disabled={enterprisePaused}
                   className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)] disabled:opacity-50 disabled:cursor-not-allowed"
                   onClick={() => {
-                    setDeleteBotError(null);
-                    setDeleteBotTarget(botToDelete);
+                    setClearBotError(null);
+                    setClearBotTarget(botTarget);
                     setContextMenu(null);
                   }}
                 >
                   <span className="bs-menu-item-icon">
-                    <Trash2 strokeWidth={1.75} />
+                    <Eraser strokeWidth={1.75} />
                   </span>
-                  <span>{t("deleteBotMenu")}</span>
+                  <span>{t("clearBotHistoryMenu")}</span>
                 </button>
+                {!botTarget.isPrimary && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-danger=""
+                    disabled={enterprisePaused}
+                    className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)] disabled:opacity-50 disabled:cursor-not-allowed"
+                    onClick={() => {
+                      setDeleteBotError(null);
+                      setDeleteBotTarget(botTarget);
+                      setContextMenu(null);
+                    }}
+                  >
+                    <span className="bs-menu-item-icon">
+                      <Trash2 strokeWidth={1.75} />
+                    </span>
+                    <span>{t("deleteBotMenu")}</span>
+                  </button>
+                )}
               </>
             );
           })()}
         </div>
       )}
+
+      {/* Clear Bot History Confirmation Modal */}
+      <Modal
+        open={Boolean(clearBotTarget)}
+        onOpenChange={(open) => {
+          if (!open && !clearingBot) {
+            setClearBotTarget(null);
+            setClearBotError(null);
+          }
+        }}
+        size="sm"
+        icon={<AlertTriangle strokeWidth={1.75} />}
+        title={t("clearBotHistoryModalTitle")}
+        description={
+          clearBotTarget
+            ? `${t("clearBotHistoryModalDescPrefix")}${clearBotTarget.name}${t("clearBotHistoryModalDescSuffix")}`
+            : undefined
+        }
+        closeLabel={t("close")}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={clearingBot}
+              onClick={() => {
+                setClearBotTarget(null);
+                setClearBotError(null);
+              }}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger-solid"
+              size="sm"
+              loading={clearingBot}
+              disabled={clearingBot || enterprisePaused}
+              onClick={() => void handleClearBotHistoryConfirm()}
+            >
+              {clearingBot ? t("clearBotHistoryClearing") : t("clearBotHistoryConfirmBtn")}
+            </Button>
+          </>
+        }
+      >
+        {clearBotError && (
+          <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
+            {clearBotError}
+          </p>
+        )}
+      </Modal>
 
       {/* Delete Bot Second-Confirmation Modal */}
       <Modal

@@ -986,6 +986,16 @@ export function ChatView({
       .then((snap) => {
         if (cancelled) return;
         setLoadedDetail({ authScope, snapshot: snap });
+        if (snap.messages.length === 0) {
+          setAwaitingReplyByChannel((prev) => {
+            if (!prev[channelId]) return prev;
+            const next = { ...prev };
+            delete next[channelId];
+            return next;
+          });
+          setReplyTo((prev) => (prev?.channelId === channelId ? null : prev));
+          setContextMenu((prev) => (prev?.message.channelId === channelId ? null : prev));
+        }
         if (authScope !== "default") {
           writeCachedChannelDetail(authScope, snap);
         }

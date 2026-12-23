@@ -28,6 +28,7 @@ import type {
   ConfigureConnectionRequest,
   CreateBotInput,
   CreateBotResult,
+  ClearBotHistoryResult,
   DeleteBotResult,
   DshPairRequest,
   DshPairResult,
@@ -185,6 +186,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private demoScreenGeneration = 0;
   private uploadedAssets = new Map<string, { meta: UploadedAssetMeta; bytes: Uint8Array }>();
   private deletedBotIds = new Set<string>();
+  private clearedRunChannels = new Set<string>();
   /** Simulated live runs per channel (thinking -> tool -> typing -> reply). */
   private demoRuns: Record<string, ChannelActivityRun[]> = {};
 
@@ -1292,19 +1294,21 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         const botKey = `bot-${c.id.replace(/^chan-/, "")}`;
         return !this.deletedBotIds.has(botKey);
       }),
-      latestMessages: Object.values(this.channels).map((ch) => {
-        const last = ch.messages[ch.messages.length - 1];
-        return {
-          id: last?.id ?? "m0",
-          sequence: String(this.cursorSeq),
-          channelId: ch.channelId,
-          senderKind: last?.senderKind ?? "bot",
-          senderBotId: last?.senderBotId ?? null,
-          status: "completed",
-          content: last?.content ?? "",
-          createdAt: last?.createdAt ?? now,
-        };
-      }),
+      latestMessages: Object.values(this.channels)
+        .filter((ch) => ch.messages.length > 0)
+        .map((ch) => {
+          const last = ch.messages[ch.messages.length - 1];
+          return {
+            id: last?.id ?? "m0",
+            sequence: String(this.cursorSeq),
+            channelId: ch.channelId,
+            senderKind: last?.senderKind ?? "bot",
+            senderBotId: last?.senderBotId ?? null,
+            status: "completed",
+            content: last?.content ?? "",
+            createdAt: last?.createdAt ?? now,
+          };
+        }),
       activeRuns: [
         {
           id: "run-w51",
@@ -1316,7 +1320,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           startedAt: now,
           createdAt: now,
         },
-      ].filter((r) => !this.deletedBotIds.has(r.botId)),
+      ].filter(
+        (r) => !this.deletedBotIds.has(r.botId) && !this.clearedRunChannels.has(r.channelId),
+      ),
       channelRounds: [],
       subagents: [],
       runtime: {
@@ -3529,6 +3535,42 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         updatedAt: new Date().toISOString(),
       },
       dmChannelId: null,
+    };
+  }
+
+  async clearBotHistory(botId: string): Promise<ClearBotHistoryResult> {
+    if (this.deletedBotIds.has(botId)) {
+      throw new BotSeatApiError({
+        code: "bot_not_found",
+        message: "Bot not found",
+        status: 404,
+      });
+    }
+    const dmKey = `chan-${botId.replace(/^bot-/, "")}`;
+    const existing = this.channels[dmKey];
+    const deletedMessages = existing?.messages.length ?? 0;
+    if (existing) {
+      this.channels[dmKey] = { channelId: dmKey, messages: [] };
+    }
+    let cancelledRuns = 0;
+    if (dmKey === "chan-atlas" && !this.clearedRunChannels.has(dmKey)) {
+      cancelledRuns += 1;
+    }
+    const channelRuns = this.demoRuns[dmKey] ?? [];
+    for (const r of channelRuns) {
+      if (r.status === "queued" || r.status === "running") {
+        cancelledRuns += 1;
+      }
+    }
+    this.demoRuns[dmKey] = [];
+    this.clearedRunChannels.add(dmKey);
+    return {
+      ok: true,
+      botId,
+      channelId: existing ? dmKey : null,
+      deletedMessages,
+      cancelledRuns,
+      resetContextSessions: existing ? 1 : 0,
     };
   }
 

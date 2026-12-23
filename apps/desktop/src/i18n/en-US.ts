@@ -77,6 +77,13 @@ export const EN_US: Record<AppMessageKey, string> = {
   createBotModalTitle: "Create New Bot",
   createBotNamePlaceholder: "e.g. Research Partner, Code Reviewer",
   createBotRolePlaceholder: "Optional: short role description",
+  clearBotHistoryMenu: "Clear History",
+  clearBotHistoryModalTitle: "Clear Conversation History",
+  clearBotHistoryModalDescPrefix: "Clear all conversation history with “",
+  clearBotHistoryModalDescSuffix:
+    "”? This permanently removes all chat messages, resets conversation context, and stops active work. Long-term memories and library files are preserved.",
+  clearBotHistoryConfirmBtn: "Confirm Clear",
+  clearBotHistoryClearing: "Clearing...",
   deleteBotMenu: "Delete Bot",
   deleteBotModalTitle: "Delete Bot",
   deleteBotModalDescPrefix: "Delete bot “",

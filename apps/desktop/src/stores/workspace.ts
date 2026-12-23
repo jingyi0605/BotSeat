@@ -22,6 +22,7 @@ import type {
 } from "../lib/types";
 import {
   readCachedWorkspaceSnapshot,
+  writeCachedChannelDetail,
   writeCachedWorkspaceSnapshot,
 } from "../lib/workspace-cache";
 import { useAuth } from "./auth";
@@ -55,6 +56,7 @@ export interface WorkspaceContextValue {
   searching: boolean;
   unreadByChannel: Record<string, number>;
   channelEventSeq: Record<string, number>;
+  clearedChannelSeq: Record<string, number>;
   setActiveSection: (section: WorkspaceNavSection) => void;
   selectBot: (botId: string) => void;
   selectChannel: (channelId: string) => void;
@@ -63,6 +65,7 @@ export interface WorkspaceContextValue {
   runSearch: (query: string) => Promise<void>;
   refreshSnapshot: () => Promise<string>;
   reconcileChannelActiveRuns: (channelId: string, runs: ChannelActivityRun[]) => void;
+  markChannelCleared: (channelId: string) => void;
   nudgeReconnect: () => void;
 }
 
@@ -129,6 +132,7 @@ const ROSTER_REFRESH_TOPICS = new Set<string>([
   "channel.created",
   "channel.created_by_agent",
   "channel.deleted",
+  "channel.cleared",
   "channel.renamed",
   "channel.profile.updated",
   "channel.avatar.updated",
@@ -410,6 +414,15 @@ export function applyEventsToSnapshot(
       if (channelId) {
         channels = channels.filter((c) => c.id !== channelId);
       }
+    } else if (ev.topic === "channel.cleared") {
+      const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+      if (channelId) {
+        latestMessages = latestMessages.filter((m) => m.channelId !== channelId);
+        activeRuns = activeRuns.filter((r) => r.channelId !== channelId);
+        channels = channels.map((c) =>
+          c.id === channelId ? { ...c, updatedAt: ev.createdAt } : c,
+        );
+      }
     } else if (ev.topic === "channel.renamed" || ev.topic === "channel.profile.updated") {
       const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
       if (channelId) {
@@ -506,6 +519,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [searching, setSearching] = useState(false);
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
   const [channelEventSeq, setChannelEventSeq] = useState<Record<string, number>>({});
+  const [clearedChannelSeq, setClearedChannelSeq] = useState<Record<string, number>>({});
 
   const streamRef = useRef<EventStreamClient | null>(null);
   const snapshotRef = useRef<ClientBootstrapSnapshot | null>(null);
@@ -672,6 +686,41 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [session?.authScope, session?.mode],
   );
 
+  const markChannelCleared = useCallback(
+    (channelId: string) => {
+      if (!channelId) return;
+      if (session?.authScope) {
+        writeCachedChannelDetail(session.authScope, { channelId, messages: [] });
+      }
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const next: ClientBootstrapSnapshot = {
+          ...prev,
+          latestMessages: prev.latestMessages.filter((m) => m.channelId !== channelId),
+          activeRuns: prev.activeRuns.filter((r) => r.channelId !== channelId),
+        };
+        if (session?.mode === "live") {
+          writeCachedWorkspaceSnapshot(session.authScope, next);
+        }
+        return next;
+      });
+      setUnreadByChannel((prev) => {
+        if (!prev[channelId]) return prev;
+        return { ...prev, [channelId]: 0 };
+      });
+      const nextSeq = Date.now();
+      setChannelEventSeq((prev) => ({
+        ...prev,
+        [channelId]: Math.max((prev[channelId] ?? 0) + 1, nextSeq),
+      }));
+      setClearedChannelSeq((prev) => ({
+        ...prev,
+        [channelId]: Math.max((prev[channelId] ?? 0) + 1, nextSeq),
+      }));
+    },
+    [session?.authScope, session?.mode],
+  );
+
   const nudgeReconnect = useCallback(() => {
     streamRef.current?.nudgeReconnect();
     void refreshSnapshot();
@@ -810,8 +859,19 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           // Track per-channel live refresh counters, unread counts, and trigger native notifications
           const seqUpdates: Record<string, number> = {};
           const unreadDelta: Record<string, number> = {};
+          const clearedChannelIds = new Set<string>();
 
           for (const ev of events) {
+            if (ev.topic === "channel.cleared") {
+              const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+              if (!channelId) continue;
+              const numericSeq = Number(ev.sequence) || Date.now();
+              seqUpdates[channelId] = numericSeq;
+              clearedChannelIds.add(channelId);
+              delete unreadDelta[channelId];
+              writeCachedChannelDetail(session.authScope, { channelId, messages: [] });
+              continue;
+            }
             if (
               ev.topic !== "channel.message.created" &&
               ev.topic !== "channel.message.updated"
@@ -870,9 +930,21 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           if (Object.keys(seqUpdates).length > 0) {
             setChannelEventSeq((prev) => ({ ...prev, ...seqUpdates }));
           }
-          if (Object.keys(unreadDelta).length > 0) {
+          if (clearedChannelIds.size > 0) {
+            setClearedChannelSeq((prev) => {
+              const next = { ...prev };
+              for (const cid of clearedChannelIds) {
+                next[cid] = Math.max((next[cid] ?? 0) + 1, seqUpdates[cid] ?? Date.now());
+              }
+              return next;
+            });
+          }
+          if (clearedChannelIds.size > 0 || Object.keys(unreadDelta).length > 0) {
             setUnreadByChannel((prev) => {
               const next = { ...prev };
+              for (const cid of clearedChannelIds) {
+                next[cid] = 0;
+              }
               for (const [cid, delta] of Object.entries(unreadDelta)) {
                 next[cid] = (next[cid] ?? 0) + delta;
               }
@@ -1021,6 +1093,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       searching,
       unreadByChannel,
       channelEventSeq,
+      clearedChannelSeq,
       setActiveSection,
       selectBot,
       selectChannel,
@@ -1029,6 +1102,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       runSearch,
       refreshSnapshot,
       reconcileChannelActiveRuns,
+      markChannelCleared,
       nudgeReconnect,
     }),
     [
@@ -1049,11 +1123,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       searching,
       unreadByChannel,
       channelEventSeq,
+      clearedChannelSeq,
       selectBot,
       selectChannel,
       runSearch,
       refreshSnapshot,
       reconcileChannelActiveRuns,
+      markChannelCleared,
       nudgeReconnect,
     ],
   );
