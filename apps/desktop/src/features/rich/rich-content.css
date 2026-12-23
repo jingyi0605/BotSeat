@@ -1,0 +1,323 @@
+/* Spec 016 — Rich Content Blocks (Chart, DataTable, StatTiles, Skeleton, HTML Preview) */
+
+.bs-rich-card {
+  margin: 10px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-card);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+}
+
+.bs-rich-header {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px 8px;
+}
+
+.bs-rich-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.bs-rich-subtitle {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Chart */
+.bs-chart-card {
+  padding: 12px 14px;
+}
+
+.bs-chart-canvas {
+  width: 100%;
+  min-height: 160px;
+}
+
+/* Stat Tiles */
+.bs-stat-section {
+  padding: 12px 14px;
+}
+
+.bs-stat-section .bs-rich-header {
+  padding: 0 0 10px;
+}
+
+.bs-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.bs-stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-subtle);
+}
+
+.bs-stat-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.3;
+}
+
+.bs-stat-value-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.bs-stat-value {
+  font-size: 20px;
+  font-weight: 650;
+  line-height: 1.2;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-stat-unit {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.bs-stat-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.bs-stat-delta {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-stat-delta[data-tone="positive"] {
+  color: var(--status-success-fg);
+}
+
+.bs-stat-delta[data-tone="negative"] {
+  color: var(--status-danger-fg);
+}
+
+.bs-stat-delta[data-tone="neutral"] {
+  color: var(--text-secondary);
+}
+
+.bs-stat-note {
+  color: var(--text-tertiary);
+}
+
+/* DataTable */
+.bs-dt-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.bs-dt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.bs-dt-table th {
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-surface-subtle);
+  border-top: 1px solid var(--border-hairline);
+  border-bottom: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+.bs-dt-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  vertical-align: middle;
+}
+
+.bs-dt-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.bs-dt-table th[data-align="left"],
+.bs-dt-table td[data-align="left"] {
+  text-align: left;
+}
+
+.bs-dt-table th[data-align="center"],
+.bs-dt-table td[data-align="center"] {
+  text-align: center;
+}
+
+.bs-dt-table th[data-align="right"],
+.bs-dt-table td[data-align="right"] {
+  text-align: right;
+}
+
+.bs-dt-num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bs-dt-empty {
+  color: var(--text-tertiary);
+}
+
+.bs-dt-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 110px;
+}
+
+.bs-dt-progress-track {
+  flex: 1;
+  height: 6px;
+  min-width: 64px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-hover);
+  overflow: hidden;
+}
+
+.bs-dt-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.bs-dt-progress-fill[data-tone="success"] {
+  background: var(--status-success-dot);
+}
+
+.bs-dt-progress-fill[data-tone="warning"] {
+  background: var(--status-warning-dot);
+}
+
+.bs-dt-progress-fill[data-tone="danger"] {
+  background: var(--status-danger-dot);
+}
+
+.bs-dt-progress-fill[data-tone="info"] {
+  background: var(--status-info-dot);
+}
+
+.bs-dt-progress-fill[data-tone="neutral"] {
+  background: var(--text-tertiary);
+}
+
+.bs-dt-progress-label {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  min-width: 34px;
+  text-align: right;
+}
+
+.bs-dt-ratio-over {
+  color: var(--status-danger-fg);
+  font-weight: 600;
+}
+
+.bs-dt-ratio-sep,
+.bs-dt-ratio-total {
+  color: var(--text-secondary);
+}
+
+.bs-dt-delta[data-tone="positive"] {
+  color: var(--status-success-fg);
+}
+
+.bs-dt-delta[data-tone="negative"] {
+  color: var(--status-danger-fg);
+}
+
+.bs-dt-delta[data-tone="neutral"] {
+  color: var(--text-secondary);
+}
+
+.bs-dt-footnote {
+  padding: 8px 14px 10px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Fallback */
+.bs-rich-fallback {
+  margin: 10px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--code-block-bg);
+  overflow: hidden;
+}
+
+.bs-rich-fallback-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--status-warning-fg);
+  background: var(--status-warning-bg);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.bs-rich-fallback-detail {
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+
+.bs-rich-fallback-code {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--bs-font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+  color: var(--text-primary);
+}
+
+/* Skeleton */
+.bs-rich-skeleton {
+  margin: 10px 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bs-rich-skeleton-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.bs-rich-skeleton-bar {
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-hover);
+  width: 72%;
+}
+
+.bs-rich-skeleton-bar.short {
+  width: 44%;
+}

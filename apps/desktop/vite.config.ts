@@ -45,6 +45,9 @@ export default defineConfig({
       },
       output: {
         manualChunks(id) {
+          if (id.includes("node_modules/echarts") || id.includes("node_modules/zrender")) {
+            return "echarts-vendor";
+          }
           if (id.includes("node_modules/@radix-ui")) return "radix-vendor";
           if (id.includes("node_modules/lucide-react")) return "icons";
           if (id.includes("node_modules/react")) return "react-vendor";

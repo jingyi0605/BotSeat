@@ -178,8 +178,8 @@
 
 ## 阶段 3：对话内原生渲染
 
-- [ ] 3.1 ECharts 图表块
-  - 状态：TODO
+- [x] 3.1 ECharts 图表块
+  - 状态：DONE（已安装 `echarts@6.1.0` 并配置 `echarts-vendor` 分包；新增 `--chart-neutral`、按需 SVG `echartsRuntime`、`echartsTheme` 与 `ChartBlock`；`rich-blocks.test.tsx` 5/5 通过含主题切换重绘、无标题摘要与 `<img onerror>` 防注入验证；基线与当前主包均 664.15 kB / gzip 187.67 kB，将在 3.3 接入 `RichMarkdown` 后复测 `echarts-vendor` 分包实际体积与主包增量）
   - 这一步到底做什么：安装 `echarts@^6.1.0`；实现 `echartsRuntime`（按需注册、SVG 渲染、独立分包）、`echartsTheme`（令牌取色、新增 `--chart-neutral`，每次重新生成 option 并 `setOption(option, true)`）、`ChartBlock`（视口懒加载、主题切换重绘、尺寸自适应、错误边界、`richText` tooltip、无标题图表自动生成 `aria-label`）。
   - 做完你能看到什么：`chart` 代码块渲染为图表，`hbar` 效果与设计稿第二张图一致。
   - 先依赖什么：1.3
@@ -200,8 +200,8 @@
   - 对应需求：`requirements.md` 需求 1.1–1.6、非功能 1.1–1.3、2.1、2.2
   - 对应设计：`design.md` §2.3.1、§3.1、§6.5
 
-- [ ] 3.2 数据表块与指标卡片
-  - 状态：TODO
+- [x] 3.2 数据表块与指标卡片
+  - 状态：DONE（实现 `DataTableBlock` 全部 8 种单元格与 `StatTiles`；`rich-blocks.test.tsx` 验证进度条、零总量/超预算 `ratio`、带文字 `badge`、横向滚动容器与非法降级全部通过）
   - 这一步到底做什么：实现 `DataTableBlock`（8 种单元格）与 `StatTiles`。
   - 做完你能看到什么：设计稿第一张图的表格可由 JSON 还原。
   - 先依赖什么：1.3
