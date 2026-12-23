@@ -287,6 +287,29 @@ export interface ChatMessage {
   toolCalls?: ToolCallTrace[];
   card?: ChatInteractiveCard;
   branchId?: string | null;
+  /** Raw server metadata (e.g. `toAgent` / `fromAgent` for agent-to-agent projections). */
+  metadata?: Record<string, unknown> | null;
+}
+
+/** Newest in-flight run item of an active run (tool names only, never arguments). */
+export interface ChannelActivityItem {
+  kind: string;
+  status?: string | null;
+  toolName?: string | null;
+  createdAt?: string | null;
+}
+
+/** Live bot run state for one channel (`GET /api/v0/channels/:id/activity`). */
+export interface ChannelActivityRun {
+  runId: string;
+  botId: string;
+  status: string;
+  channelId?: string | null;
+  createdAt: string;
+  startedAt?: string | null;
+  /** Whether the run already used a tool/command/file change (group "working" vs "reading"). */
+  committed?: boolean;
+  activity?: ChannelActivityItem | null;
 }
 
 export interface GroupRelayState {

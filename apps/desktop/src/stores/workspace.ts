@@ -454,6 +454,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
             const senderKind = String(ev.payload.senderKind ?? "bot");
             if (senderKind === "user") continue;
+            // Agent-to-agent exchanges refresh the DM timeline but never count as unread.
+            if (ev.payload.a2a === true) continue;
 
             const isViewingChannel =
               activeSectionRef.current === "chat" && selectedChannelRef.current === channelId;

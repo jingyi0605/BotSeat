@@ -8,6 +8,7 @@ import type {
   CalendarFeedConfig,
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
+  ChannelActivityRun,
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
@@ -87,6 +88,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private activeVnc: VncTicketSession | null = null;
   private activeVoice: LiveVoiceSession | null = null;
   private uploadedAssets = new Map<string, { meta: UploadedAssetMeta; bytes: Uint8Array }>();
+  /** Simulated live runs per channel (thinking -> tool -> typing -> reply). */
+  private demoRuns: Record<string, ChannelActivityRun[]> = {};
 
   constructor(spaceKind: SpaceKind = "enterprise") {
     this.spaceKind = spaceKind;
@@ -157,6 +160,36 @@ export class DemoWorkspaceApi implements WorkspaceApi {
               pausedSteps: 1,
               status: "pending",
             },
+          },
+          {
+            id: "msg-a2a-1",
+            channelId: "chan-atlas",
+            senderKind: "bot",
+            senderBotId: "bot-atlas",
+            senderName: "项目管家 Atlas",
+            content: "Ledger，麻烦核对一下 12 月供应商发票流水，确认 UAT 超支部分是否已开票。",
+            createdAt: "2026-12-22T06:30:10Z",
+            metadata: { toAgent: { id: "bot-ledger", name: "财务分析师 Ledger", kind: "agent" } },
+          },
+          {
+            id: "msg-a2a-2",
+            channelId: "chan-atlas",
+            senderKind: "bot",
+            senderBotId: "bot-ledger",
+            senderName: "财务分析师 Ledger",
+            content: "已核对：UAT 超支的 ¥8,200 中有 ¥6,000 已开票，剩余 ¥2,200 预计下周一到票。",
+            createdAt: "2026-12-22T06:30:40Z",
+            metadata: { fromAgent: { id: "bot-ledger", name: "财务分析师 Ledger" } },
+          },
+          {
+            id: "msg-a2a-3",
+            channelId: "chan-atlas",
+            senderKind: "bot",
+            senderBotId: "bot-atlas",
+            senderName: "项目管家 Atlas",
+            content: "收到，我会把未到票金额写进周报风险项。",
+            createdAt: "2026-12-22T06:30:55Z",
+            metadata: { toAgent: { id: "bot-ledger", name: "财务分析师 Ledger", kind: "agent" } },
           },
           {
             id: "msg-101b",
@@ -882,6 +915,43 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return [];
   }
 
+  async getChannelActivity(channelId: string): Promise<ChannelActivityRun[]> {
+    return structuredClone(this.demoRuns[channelId] ?? []);
+  }
+
+  /** Walk a fake run through OutcomeGo-style activity phases, then post the bot reply. */
+  private simulateBotTurn(channelId: string, prompt: string) {
+    const snap = this.channels[channelId];
+    const lastBot = [...(snap?.messages ?? [])]
+      .reverse()
+      .find((m) => m.senderKind === "bot" && m.senderBotId && !m.metadata);
+    const botId = lastBot?.senderBotId ?? "bot-atlas";
+    const botName = lastBot?.senderName ?? "项目管家 Atlas";
+    const runId = `run-demo-${this.cursorSeq}`;
+    const createdAt = new Date().toISOString();
+    const setRun = (activity: ChannelActivityRun["activity"], committed: boolean) => {
+      this.demoRuns[channelId] = [
+        { runId, botId, status: "running", channelId, createdAt, startedAt: createdAt, committed, activity },
+      ];
+    };
+    setRun(null, false);
+    window.setTimeout(() => setRun({ kind: "tool", status: "running", toolName: "WebSearch" }, true), 1400);
+    window.setTimeout(() => setRun({ kind: "tool", status: "running", toolName: "SendToUser" }, true), 3200);
+    window.setTimeout(() => {
+      this.demoRuns[channelId] = [];
+      this.cursorSeq += 1;
+      this.channels[channelId]?.messages.push({
+        id: `msg-${this.cursorSeq}`,
+        channelId,
+        senderKind: "bot",
+        senderBotId: botId,
+        senderName: botName,
+        content: `收到：「${prompt.slice(0, 40)}」，我已查阅相关资料，稍后给你完整结论。`,
+        createdAt: new Date().toISOString(),
+      });
+    }, 4600);
+  }
+
   async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
     const existing = this.channels[channelId];
     if (existing) {
@@ -939,6 +1009,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         : null,
     };
     snap.messages.push(msg);
+    if (typeof window !== "undefined" && !import.meta.env.VITEST) {
+      this.simulateBotTurn(channelId, content);
+    }
     return structuredClone(msg);
   }
 

@@ -8,6 +8,7 @@ import type {
   CalendarFeedConfig,
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
+  ChannelActivityRun,
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
@@ -104,6 +105,8 @@ export interface WorkspaceApi {
 
   // Spec 005 Chat & Multi-Bot Relay endpoints
   getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot>;
+  /** Live bot activity (thinking / tool captions) for a channel. */
+  getChannelActivity?(channelId: string): Promise<ChannelActivityRun[]>;
   sendChannelMessage(
     channelId: string,
     content: string,
@@ -622,6 +625,39 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         ? raw.messages.map((m) => this.normalizeChatMessage(m, channelId))
         : [],
     };
+  }
+
+  async getChannelActivity(channelId: string): Promise<ChannelActivityRun[]> {
+    const raw = await this.request<{ runs?: unknown[] }>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/activity`,
+      { method: "GET" },
+    );
+    if (!Array.isArray(raw?.runs)) return [];
+    return raw.runs
+      .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === "object")
+      .map((r) => {
+        const item =
+          r.activity && typeof r.activity === "object"
+            ? (r.activity as Record<string, unknown>)
+            : null;
+        return {
+          runId: String(r.runId ?? ""),
+          botId: String(r.botId ?? ""),
+          status: String(r.status ?? "running"),
+          channelId: typeof r.channelId === "string" ? r.channelId : null,
+          createdAt: String(r.createdAt ?? new Date().toISOString()),
+          startedAt: typeof r.startedAt === "string" ? r.startedAt : null,
+          committed: r.committed === true,
+          activity: item
+            ? {
+                kind: String(item.kind ?? "tool"),
+                status: typeof item.status === "string" ? item.status : null,
+                toolName: typeof item.toolName === "string" ? item.toolName : null,
+                createdAt: typeof item.createdAt === "string" ? item.createdAt : null,
+              }
+            : null,
+        };
+      });
   }
 
   async sendChannelMessage(
