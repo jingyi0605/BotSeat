@@ -360,7 +360,7 @@ export function BotAvatar({
         aria-hidden="true"
         width={size}
         height={size}
-        className={cn("bs-bot-avatar rounded-full object-cover", className)}
+        className={cn("bs-bot-avatar rounded-full object-cover object-top", className)}
         style={{ width: size, height: size }}
         data-avatar-source={avatarUrl?.trim() ? "custom-upload" : "custom-icon-url"}
         data-avatar-mode={mode ?? "still"}
