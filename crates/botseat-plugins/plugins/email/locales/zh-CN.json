@@ -1,0 +1,30 @@
+{
+  "setup": {
+    "fields": {
+      "EMAIL_ADDRESS": {
+        "label": "邮箱地址",
+        "description": "要接入的完整邮箱地址。"
+      },
+      "EMAIL_PASSWORD": {
+        "label": "授权码 / 应用专用密码",
+        "description": "多数邮箱服务商需要在邮箱设置中开启 IMAP/SMTP 后生成授权码，不能使用登录密码。"
+      },
+      "EMAIL_USERNAME": {
+        "label": "登录用户名",
+        "description": "填 auto 表示使用邮箱地址登录。"
+      },
+      "IMAP_SERVER": {
+        "label": "IMAP 服务器",
+        "description": "填 auto 按邮箱地址自动识别，或填写 host[:port] / imap://host:port。"
+      },
+      "SMTP_SERVER": {
+        "label": "SMTP 服务器",
+        "description": "填 auto 按邮箱地址自动识别，或填写 host[:port] / smtp://host:port。"
+      },
+      "OWNER_ADDRESSES": {
+        "label": "主人邮箱",
+        "description": "多个主人邮箱用英文逗号分隔；填 none 表示所有来信都视为外部邮件。"
+      }
+    }
+  }
+}

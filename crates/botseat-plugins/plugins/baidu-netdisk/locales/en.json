@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "fields": {
+      "BAIDU_CLIENT_ID": {
+        "description": "AppKey of your Baidu Netdisk open platform app."
+      },
+      "BAIDU_CLIENT_SECRET": {
+        "description": "SecretKey paired with the AppKey."
+      }
+    }
+  }
+}

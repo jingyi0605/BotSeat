@@ -1,0 +1,25 @@
+{
+  "setup": {
+    "fields": {
+      "EMAIL_ADDRESS": {
+        "placeholder": "name@example.com",
+        "description": "The full email address to connect."
+      },
+      "EMAIL_PASSWORD": {
+        "description": "Most providers require enabling IMAP/SMTP and generating an app password; the sign-in password usually does not work."
+      },
+      "EMAIL_USERNAME": {
+        "placeholder": "auto"
+      },
+      "IMAP_SERVER": {
+        "placeholder": "imap.example.com:993"
+      },
+      "SMTP_SERVER": {
+        "placeholder": "smtp.example.com:465"
+      },
+      "OWNER_ADDRESSES": {
+        "placeholder": "me@example.com, work@example.com"
+      }
+    }
+  }
+}

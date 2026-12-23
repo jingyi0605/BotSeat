@@ -5,6 +5,7 @@ pub mod bitwarden;
 pub mod catalog;
 pub mod comm;
 pub mod dispatcher;
+mod locales;
 pub mod notify_shared;
 pub mod productivity;
 

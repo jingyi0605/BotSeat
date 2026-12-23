@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "通过 OAuth 2.1 连接 Box。请先在 Box 开发者控制台创建应用。",
+    "fields": {
+      "BOX_CLIENT_ID": {
+        "label": "OAuth 客户端 ID",
+        "description": "Box 应用的 Client ID。"
+      },
+      "BOX_CLIENT_SECRET": {
+        "label": "OAuth 客户端密钥",
+        "description": "与客户端 ID 配套的密钥。"
+      }
+    }
+  }
+}

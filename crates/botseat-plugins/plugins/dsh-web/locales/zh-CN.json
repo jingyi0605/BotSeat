@@ -1,0 +1,23 @@
+{
+  "setup": {
+    "instructions": "可使用局域网一键配对，或手动填写 MCP 地址与 API 令牌。",
+    "fields": {
+      "MCP_URL": {
+        "label": "MCP 地址",
+        "description": "DSH-WEB 提供的 MCP 服务地址。"
+      },
+      "API_TOKEN": {
+        "label": "API 令牌",
+        "description": "访问 DSH-WEB 所需的令牌。"
+      },
+      "WEBHOOK_SECRET": {
+        "label": "Webhook 密钥（可选）",
+        "description": "用于校验 DSH-WEB 回调事件的签名。"
+      },
+      "EXCLUDED_WORKSPACES": {
+        "label": "排除的工作区（可选）",
+        "description": "不希望被跟踪的工作区，多个用英文逗号分隔。"
+      }
+    }
+  }
+}

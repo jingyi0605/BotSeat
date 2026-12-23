@@ -1,0 +1,17 @@
+{
+  "setup": {
+    "fields": {
+      "TELEGRAM_BOT_TOKEN": {
+        "description": "Token obtained from @BotFather after creating a bot."
+      },
+      "TELEGRAM_CHAT_ID": {
+        "placeholder": "123456789",
+        "description": "ID of the user, group or channel that receives notifications."
+      },
+      "TELEGRAM_PROXY_URL": {
+        "placeholder": "socks5://127.0.0.1:1080",
+        "description": "Set when a proxy is required; supports http(s)://, socks5:// and socks5h://."
+      }
+    }
+  }
+}

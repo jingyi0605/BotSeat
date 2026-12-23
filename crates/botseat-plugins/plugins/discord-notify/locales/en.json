@@ -1,0 +1,9 @@
+{
+  "setup": {
+    "fields": {
+      "DISCORD_WEBHOOK_URL": {
+        "description": "Create it under Edit Channel → Integrations → Webhooks."
+      }
+    }
+  }
+}

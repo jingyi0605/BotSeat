@@ -1,0 +1,13 @@
+{
+  "setup": {
+    "fields": {
+      "GOOGLE_CLIENT_ID": {
+        "placeholder": "xxxx.apps.googleusercontent.com",
+        "description": "Client ID of your own Google Cloud OAuth app."
+      },
+      "GOOGLE_CLIENT_SECRET": {
+        "description": "Client secret paired with the client ID."
+      }
+    }
+  }
+}

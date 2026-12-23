@@ -1,0 +1,17 @@
+{
+  "setup": {
+    "fields": {
+      "NEXTCLOUD_BASE_URL": {
+        "placeholder": "https://cloud.example.com",
+        "description": "URL of your Nextcloud or ownCloud instance."
+      },
+      "NEXTCLOUD_APP_PASSWORD": {
+        "description": "Generate it under Personal Settings → Security; do not use the sign-in password."
+      },
+      "NEXTCLOUD_ROOT_PATH": {
+        "placeholder": "/Documents",
+        "description": "Subdirectory to restrict access to; leave empty for the whole space."
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "使用前需明确同意高德开放平台 Web 服务条款。",
+    "fields": {
+      "acceptAmapTerms": {
+        "label": "同意高德 Web 服务条款",
+        "description": "填写 true 表示已阅读并同意高德开放平台 Web 服务条款。"
+      },
+      "AMAP_API_KEY": {
+        "label": "高德 Web 服务 Key",
+        "description": "在高德开放平台控制台创建的「Web 服务」类型 Key。"
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "setup": {
+    "fields": {
+      "WEBDAV_BASE_URL": {
+        "placeholder": "http://192.168.1.10:5005",
+        "description": "Full URL of the WebDAV service."
+      },
+      "WEBDAV_ROOT_PATH": {
+        "placeholder": "/docs",
+        "description": "Restrict browsing to this subdirectory; leave empty for the whole space."
+      }
+    }
+  }
+}

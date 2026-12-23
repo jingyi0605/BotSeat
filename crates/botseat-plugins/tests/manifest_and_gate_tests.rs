@@ -60,8 +60,11 @@ fn sample_manifest() -> PluginManifest {
                     environment: Some("ACME_DEMO_TOKEN".to_owned()),
                     format: None,
                     description: None,
+                    placeholder: None,
+                    i18n: Default::default(),
                 }],
                 instructions: None,
+                instructions_i18n: Default::default(),
             }),
             tools: vec![PluginToolDef {
                 name: "search_items".to_owned(),
@@ -647,4 +650,25 @@ fn storage_manifest_validation_and_host_gate_isolation() {
     c2.storage = Some(st);
     m2.connections.push(c2);
     assert!(validate_manifest(&m2, &BTreeSet::new()).is_err());
+}
+
+#[test]
+fn package_locale_files_are_merged_into_setup_fields() {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "plugin.json".to_owned(),
+        serde_json::to_vec(&sample_manifest()).unwrap(),
+    );
+    files.insert(
+        "locales/zh-CN.json".to_owned(),
+        r#"{"setup":{"instructions":"示例说明","fields":{"API_TOKEN":{"label":"接口令牌","description":"在控制台创建"}}}}"#
+            .as_bytes()
+            .to_vec(),
+    );
+    let pkg = validate_package_files(files, &BTreeSet::new()).unwrap();
+    let setup = pkg.manifest.connections[0].setup.as_ref().unwrap();
+    assert_eq!(setup.instructions_i18n["zh-CN"], "示例说明");
+    let zh = &setup.fields[0].i18n["zh-CN"];
+    assert_eq!(zh.label.as_deref(), Some("接口令牌"));
+    assert_eq!(zh.description.as_deref(), Some("在控制台创建"));
 }

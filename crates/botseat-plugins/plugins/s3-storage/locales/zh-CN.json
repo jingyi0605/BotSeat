@@ -1,0 +1,28 @@
+{
+  "setup": {
+    "instructions": "可连接任意 S3 兼容存储桶（AWS S3、阿里云 OSS、腾讯云 COS、Cloudflare R2、MinIO、Backblaze B2），使用 AWS Signature V4 签名。",
+    "fields": {
+      "S3_ENDPOINT": {
+        "label": "服务端点",
+        "description": "S3 兼容服务的 Endpoint URL。"
+      },
+      "S3_BUCKET": {
+        "label": "存储桶名称"
+      },
+      "S3_REGION": {
+        "label": "区域（默认 us-east-1）",
+        "description": "存储桶所在区域，留空使用 us-east-1。"
+      },
+      "S3_ACCESS_KEY_ID": {
+        "label": "Access Key ID"
+      },
+      "S3_SECRET_ACCESS_KEY": {
+        "label": "Secret Access Key"
+      },
+      "S3_PREFIX": {
+        "label": "键前缀（可选）",
+        "description": "限制只能访问该前缀下的对象。"
+      }
+    }
+  }
+}

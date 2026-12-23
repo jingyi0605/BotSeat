@@ -1,0 +1,26 @@
+{
+  "setup": {
+    "fields": {
+      "NFS_HOST": {
+        "placeholder": "192.168.1.10",
+        "description": "Hostname or IP of the NFS server."
+      },
+      "NFS_EXPORT": {
+        "placeholder": "/volume1/data",
+        "description": "Export directory on the NFS server, for example /volume1/data."
+      },
+      "NFS_PORT": {
+        "placeholder": "2049",
+        "description": "Defaults to 2049."
+      },
+      "NFS_MOUNT_PORT": {
+        "placeholder": "2049",
+        "description": "Defaults to 2049."
+      },
+      "NFS_MOUNT_ROOT": {
+        "placeholder": "/mnt/nfs",
+        "description": "Locally mounted NFS directory; recommended for NFSv4."
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "setup": {
+    "instructions": "注意：通知将通过第三方 PushPlus 服务转发。",
+    "fields": {
+      "PUSHPLUS_TOKEN": {
+        "label": "PushPlus 令牌",
+        "description": "在 PushPlus 官网个人中心获取的 token。"
+      }
+    }
+  }
+}

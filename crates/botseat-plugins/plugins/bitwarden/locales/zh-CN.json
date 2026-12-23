@@ -1,0 +1,27 @@
+{
+  "setup": {
+    "instructions": "「服务器地址」必须是纯 https:// 源地址，不能包含路径、查询参数或片段。",
+    "fields": {
+      "BW_SERVER_URL": {
+        "label": "服务器地址（HTTPS）",
+        "description": "Bitwarden 或 Vaultwarden 实例的 https:// 源地址。"
+      },
+      "BW_EMAIL": {
+        "label": "账号邮箱",
+        "description": "登录密码库使用的邮箱。"
+      },
+      "BW_CLIENT_ID": {
+        "label": "API Client ID",
+        "description": "在密码库网页端「账户设置 → 安全 → 密钥」中查看的 client_id。"
+      },
+      "BW_CLIENT_SECRET": {
+        "label": "API Client Secret",
+        "description": "与 Client ID 配套的 client_secret。"
+      },
+      "BW_MASTER_PASSWORD": {
+        "label": "主密码",
+        "description": "用于在本机解锁密码库，仅保存在加密存储中。"
+      }
+    }
+  }
+}

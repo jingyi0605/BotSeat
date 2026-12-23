@@ -1,0 +1,26 @@
+{
+  "setup": {
+    "fields": {
+      "SMB_HOST": {
+        "placeholder": "192.168.1.10",
+        "description": "Hostname or IP of the SMB server."
+      },
+      "SMB_PORT": {
+        "placeholder": "445",
+        "description": "Defaults to 445."
+      },
+      "SMB_SHARE": {
+        "placeholder": "share",
+        "description": "Name of the SMB share."
+      },
+      "SMB_DOMAIN": {
+        "placeholder": "WORKGROUP",
+        "description": "Leave empty when no domain is used."
+      },
+      "SMB_MOUNT_ROOT": {
+        "placeholder": "/mnt/smb",
+        "description": "Locally mounted SMB directory; used first when provided."
+      }
+    }
+  }
+}

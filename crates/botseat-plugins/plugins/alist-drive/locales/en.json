@@ -1,0 +1,23 @@
+{
+  "setup": {
+    "fields": {
+      "ALIST_BASE_URL": {
+        "placeholder": "http://192.168.1.10:5244",
+        "description": "URL of your AList or OpenList instance."
+      },
+      "ALIST_TOKEN": {
+        "description": "When a token is provided, username and password are not needed."
+      },
+      "ALIST_USERNAME": {
+        "description": "Use when not providing a token."
+      },
+      "ALIST_PASSWORD": {
+        "description": "Use when not providing a token."
+      },
+      "ALIST_ROOT_PATH": {
+        "placeholder": "/夸克网盘",
+        "description": "Subdirectory to restrict access to, for example /Quark."
+      }
+    }
+  }
+}

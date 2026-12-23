@@ -1,0 +1,9 @@
+{
+  "setup": {
+    "fields": {
+      "WECOM_WEBHOOK_URL": {
+        "description": "Webhook URL of the WeCom group robot."
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "使用 Microsoft OAuth 2.1 PKCE 连接 OneDrive。授权范围：Files.ReadWrite.All、offline_access。如需使用自己的 Azure 应用，请填写下方凭据；留空则使用默认应用。",
+    "fields": {
+      "ONEDRIVE_CLIENT_ID": {
+        "label": "OAuth 客户端 ID（可选）",
+        "description": "Azure 应用注册中的应用程序（客户端）ID。"
+      },
+      "ONEDRIVE_CLIENT_SECRET": {
+        "label": "OAuth 客户端密钥（可选）",
+        "description": "与客户端 ID 配套的密钥值。"
+      }
+    }
+  }
+}

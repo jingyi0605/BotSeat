@@ -1,0 +1,9 @@
+{
+  "setup": {
+    "fields": {
+      "PUSHPLUS_TOKEN": {
+        "description": "Token from your PushPlus account center."
+      }
+    }
+  }
+}

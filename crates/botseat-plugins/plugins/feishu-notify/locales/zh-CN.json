@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "请在飞书群机器人设置中开启「签名校验」，并复制 Webhook 地址与签名密钥。",
+    "fields": {
+      "FEISHU_WEBHOOK_URL": {
+        "label": "Webhook 地址",
+        "description": "飞书群机器人的 Webhook 地址。"
+      },
+      "FEISHU_WEBHOOK_SECRET": {
+        "label": "签名密钥",
+        "description": "群机器人开启签名校验后生成的密钥。"
+      }
+    }
+  }
+}

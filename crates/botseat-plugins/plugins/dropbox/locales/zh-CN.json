@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "通过 OAuth 2.1 PKCE 连接 Dropbox（token_access_type=offline）。请先在 Dropbox App Console 创建应用。",
+    "fields": {
+      "DROPBOX_CLIENT_ID": {
+        "label": "App Key（客户端 ID）",
+        "description": "Dropbox 应用的 App Key。"
+      },
+      "DROPBOX_CLIENT_SECRET": {
+        "label": "App Secret",
+        "description": "与 App Key 配套的 App Secret。"
+      }
+    }
+  }
+}

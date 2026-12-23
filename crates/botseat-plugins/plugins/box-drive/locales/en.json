@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "fields": {
+      "BOX_CLIENT_ID": {
+        "description": "Client ID of your Box app."
+      },
+      "BOX_CLIENT_SECRET": {
+        "description": "Client secret paired with the client ID."
+      }
+    }
+  }
+}

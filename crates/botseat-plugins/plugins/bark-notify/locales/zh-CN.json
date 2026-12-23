@@ -1,0 +1,26 @@
+{
+  "setup": {
+    "fields": {
+      "BARK_DEVICE_KEY": {
+        "label": "Bark 设备 Key",
+        "description": "Bark App 首页展示的设备 Key。"
+      },
+      "BARK_SERVER_URL": {
+        "label": "Bark 服务器地址（可选）",
+        "description": "留空使用 https://api.day.app，自建服务请填写自建地址。"
+      },
+      "BARK_GROUP": {
+        "label": "通知分组",
+        "description": "可选，Bark 通知分组名称（默认 BotSeat）。"
+      },
+      "BARK_SOUND": {
+        "label": "提示音",
+        "description": "可选，Bark 提示音名称，如 bell 或 minuet。"
+      },
+      "BARK_LEVEL": {
+        "label": "通知级别",
+        "description": "可选：active（默认）、timeSensitive（时效性）、passive（静默）或 critical（重要警告）。"
+      }
+    }
+  }
+}

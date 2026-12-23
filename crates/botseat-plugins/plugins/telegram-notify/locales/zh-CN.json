@@ -1,0 +1,18 @@
+{
+  "setup": {
+    "fields": {
+      "TELEGRAM_BOT_TOKEN": {
+        "label": "机器人令牌",
+        "description": "通过 @BotFather 创建机器人后获得的令牌。"
+      },
+      "TELEGRAM_CHAT_ID": {
+        "label": "会话 ID",
+        "description": "接收通知的用户、群组或频道 ID。"
+      },
+      "TELEGRAM_PROXY_URL": {
+        "label": "代理地址（可选）",
+        "description": "访问 Telegram 需要代理时填写，支持 http(s)://、socks5:// 与 socks5h://。"
+      }
+    }
+  }
+}

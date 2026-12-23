@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "fields": {
+      "DINGTALK_WEBHOOK_URL": {
+        "description": "Webhook URL of the DingTalk custom robot."
+      },
+      "DINGTALK_WEBHOOK_SECRET": {
+        "description": "Secret starting with SEC, shown after choosing the signing security setting."
+      }
+    }
+  }
+}

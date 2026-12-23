@@ -1,0 +1,26 @@
+{
+  "setup": {
+    "fields": {
+      "HA_BASE_URL": {
+        "label": "Home Assistant 地址",
+        "description": "Home Assistant 的访问地址。"
+      },
+      "HA_ACCESS_TOKEN": {
+        "label": "长期访问令牌",
+        "description": "在 Home Assistant「个人资料 → 安全」底部创建。"
+      },
+      "HA_ACCESS_PROFILE": {
+        "label": "访问级别",
+        "description": "权限档位：read_only（只读）、device_control（设备控制，默认）、admin（管理员）。"
+      },
+      "HA_ALLOWED_HIGH_RISK_DOMAINS": {
+        "label": "允许的高风险域",
+        "description": "可选，逗号分隔的域名（lock、alarm_control_panel、siren）。"
+      },
+      "HA_WATCH_RULES": {
+        "label": "实时监听规则",
+        "description": "可选，逗号分隔的「实体=状态」规则，用于 WebSocket 唤醒。"
+      }
+    }
+  }
+}

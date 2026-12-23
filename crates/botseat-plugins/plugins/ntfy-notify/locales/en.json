@@ -1,0 +1,17 @@
+{
+  "setup": {
+    "fields": {
+      "NTFY_SERVER_URL": {
+        "placeholder": "https://ntfy.sh",
+        "description": "Leave empty for https://ntfy.sh, or enter your self-hosted URL."
+      },
+      "NTFY_TOPIC": {
+        "placeholder": "botseat-alerts",
+        "description": "Name of the Ntfy topic that receives notifications."
+      },
+      "NTFY_ACCESS_TOKEN": {
+        "description": "Required for access-controlled topics."
+      }
+    }
+  }
+}

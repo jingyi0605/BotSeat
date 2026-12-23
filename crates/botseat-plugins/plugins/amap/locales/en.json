@@ -1,0 +1,13 @@
+{
+  "setup": {
+    "fields": {
+      "acceptAmapTerms": {
+        "placeholder": "true",
+        "description": "Enter true to confirm you have read and accepted the Amap Web Service terms."
+      },
+      "AMAP_API_KEY": {
+        "description": "A Web Service type key created in the Amap Open Platform console."
+      }
+    }
+  }
+}

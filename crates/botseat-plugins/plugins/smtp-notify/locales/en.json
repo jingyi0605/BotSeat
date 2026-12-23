@@ -1,0 +1,20 @@
+{
+  "setup": {
+    "fields": {
+      "SMTP_HOST": {
+        "placeholder": "https://mail-gateway.example.com",
+        "description": "http(s):// URL of the SMTP relay or gateway."
+      },
+      "SMTP_USERNAME": {
+        "description": "Username for the SMTP gateway."
+      },
+      "SMTP_PASSWORD": {
+        "description": "Password or app password for the SMTP gateway."
+      },
+      "SMTP_TO": {
+        "placeholder": "name@example.com",
+        "description": "Email address that receives notifications."
+      }
+    }
+  }
+}

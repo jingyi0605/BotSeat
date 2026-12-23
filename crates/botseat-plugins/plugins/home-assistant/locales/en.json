@@ -1,0 +1,22 @@
+{
+  "setup": {
+    "fields": {
+      "HA_BASE_URL": {
+        "placeholder": "http://homeassistant.local:8123",
+        "description": "URL of your Home Assistant instance."
+      },
+      "HA_ACCESS_TOKEN": {
+        "description": "Create it at the bottom of Profile → Security in Home Assistant."
+      },
+      "HA_ACCESS_PROFILE": {
+        "placeholder": "device_control"
+      },
+      "HA_ALLOWED_HIGH_RISK_DOMAINS": {
+        "placeholder": "lock,siren"
+      },
+      "HA_WATCH_RULES": {
+        "placeholder": "binary_sensor.front_door=on"
+      }
+    }
+  }
+}

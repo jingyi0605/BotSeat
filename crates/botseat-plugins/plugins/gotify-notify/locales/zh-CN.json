@@ -1,0 +1,14 @@
+{
+  "setup": {
+    "fields": {
+      "GOTIFY_SERVER_URL": {
+        "label": "Gotify 服务器地址",
+        "description": "自建 Gotify 服务的访问地址。"
+      },
+      "GOTIFY_APP_TOKEN": {
+        "label": "Gotify 应用令牌",
+        "description": "在 Gotify「Apps」页创建应用后获得的令牌。"
+      }
+    }
+  }
+}

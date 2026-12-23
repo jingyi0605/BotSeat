@@ -1,0 +1,21 @@
+{
+  "setup": {
+    "fields": {
+      "CODEXHOST_BASE_URL": {
+        "placeholder": "http://192.168.1.10:8765",
+        "description": "URL of the CodexHost service."
+      },
+      "CODEXHOST_CLIENT_TOKEN": {
+        "description": "Client token required to access CodexHost."
+      },
+      "TRACKED_PATH_PREFIXES": {
+        "placeholder": "/Users/me/code",
+        "description": "Only track sessions under these path prefixes; separate multiple entries with commas."
+      },
+      "EXCLUDED_WORKSPACES": {
+        "placeholder": "workspace-a,workspace-b",
+        "description": "Workspaces that must not be tracked; separate multiple entries with commas."
+      }
+    }
+  }
+}

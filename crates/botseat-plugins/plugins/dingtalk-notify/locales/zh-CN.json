@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "请在钉钉自定义机器人设置中选择「加签」方式，并复制 Webhook 地址与加签密钥。",
+    "fields": {
+      "DINGTALK_WEBHOOK_URL": {
+        "label": "Webhook 地址",
+        "description": "钉钉自定义机器人的 Webhook 地址。"
+      },
+      "DINGTALK_WEBHOOK_SECRET": {
+        "label": "加签密钥",
+        "description": "选择「加签」安全设置后以 SEC 开头的密钥。"
+      }
+    }
+  }
+}

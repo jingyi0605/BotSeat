@@ -110,6 +110,25 @@ pub struct PluginFieldDef {
     pub format: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Neutral input placeholder (usually an example value) shown inside the empty input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Per-locale overrides keyed by locale tag (for example `zh-CN`), sourced from the
+    /// plugin directory's `locales/<locale>.json`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub i18n: BTreeMap<String, PluginFieldText>,
+}
+
+/// Localized presentation text for one setup field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginFieldText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -273,6 +292,9 @@ pub struct ConnectorSetupDef {
     pub fields: Vec<PluginFieldDef>,
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Per-locale setup instructions keyed by locale tag (for example `zh-CN`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instructions_i18n: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -845,6 +867,81 @@ pub fn validate_url_no_embedded_secrets(url: &Url) -> Result<(), CoreError> {
 }
 
 /// Validate a file map package (e.g. directory import or unpacked ZIP) and verify all SHA-256 pins.
+/// Locale overlay stored in a plugin directory as `locales/<locale>.json`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginLocaleOverlay {
+    #[serde(default)]
+    setup: PluginLocaleSetup,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginLocaleSetup {
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    fields: BTreeMap<String, PluginFieldText>,
+}
+
+/// Locale tag whose overlay replaces the base (English) manifest text instead of being
+/// stored under `i18n`.
+pub const BASE_LOCALE: &str = "en";
+
+/// Merge one `locales/<locale>.json` overlay into the manifest's setup fields and instructions.
+///
+/// The base locale (`en`) rewrites the default text; every other locale is stored under the
+/// field's `i18n` map so the desktop client can pick it by UI locale.
+pub fn apply_locale_overlay(
+    manifest: &mut PluginManifest,
+    locale: &str,
+    overlay_json: &str,
+) -> Result<(), CoreError> {
+    let overlay: PluginLocaleOverlay = serde_json::from_str(overlay_json).map_err(|e| {
+        CoreError::validation(
+            "invalid_manifest",
+            format!(
+                "Invalid locale file for '{locale}' in plugin '{}': {e}",
+                manifest.key
+            ),
+        )
+    })?;
+    let is_base = locale == BASE_LOCALE;
+    for connector in &mut manifest.connections {
+        let Some(setup) = connector.setup.as_mut() else {
+            continue;
+        };
+        if let Some(text) = overlay.setup.instructions.as_ref() {
+            if is_base {
+                setup.instructions = Some(text.clone());
+            } else {
+                setup
+                    .instructions_i18n
+                    .insert(locale.to_owned(), text.clone());
+            }
+        }
+        for field in &mut setup.fields {
+            let Some(text) = overlay.setup.fields.get(&field.name) else {
+                continue;
+            };
+            if is_base {
+                if let Some(v) = &text.label {
+                    field.label = Some(v.clone());
+                }
+                if let Some(v) = &text.description {
+                    field.description = Some(v.clone());
+                }
+                if let Some(v) = &text.placeholder {
+                    field.placeholder = Some(v.clone());
+                }
+            } else {
+                field.i18n.insert(locale.to_owned(), text.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_package_files(
     files: BTreeMap<String, Vec<u8>>,
     existing_global_envs: &BTreeSet<String>,
@@ -878,7 +975,7 @@ pub fn validate_package_files(
     let manifest_bytes = normalized.get("plugin.json").ok_or_else(|| {
         CoreError::validation("invalid_manifest", "Plugin package is missing plugin.json")
     })?;
-    let manifest: PluginManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
+    let mut manifest: PluginManifest = serde_json::from_slice(manifest_bytes).map_err(|e| {
         CoreError::validation(
             "invalid_manifest",
             format!("Failed to parse plugin.json: {e}"),
@@ -886,6 +983,26 @@ pub fn validate_package_files(
     })?;
 
     validate_manifest(&manifest, existing_global_envs)?;
+
+    // Merge `locales/<locale>.json` overlays shipped inside the plugin directory.
+    for (path, bytes) in &normalized {
+        let Some(locale) = path
+            .strip_prefix("locales/")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if locale.is_empty() || locale.contains('/') {
+            continue;
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            CoreError::validation(
+                "invalid_manifest",
+                format!("Locale file '{path}' must be UTF-8"),
+            )
+        })?;
+        apply_locale_overlay(&mut manifest, locale, text)?;
+    }
 
     // Verify upstream per-file SHA-256 digests when declared
     if let Some(upstream) = &manifest.upstream {

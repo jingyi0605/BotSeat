@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "fields": {
+      "DROPBOX_CLIENT_ID": {
+        "description": "App Key of your Dropbox app."
+      },
+      "DROPBOX_CLIENT_SECRET": {
+        "description": "App Secret paired with the App Key."
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "setup": {
+    "instructions": "注意：通知将通过第三方 Server酱 服务转发。",
+    "fields": {
+      "SERVERCHAN_SENDKEY": {
+        "label": "Server酱 SendKey",
+        "description": "在 Server酱 官网「SendKey」页获取。"
+      }
+    }
+  }
+}

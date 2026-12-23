@@ -1,0 +1,18 @@
+{
+  "setup": {
+    "fields": {
+      "SIYUAN_BASE_URL": {
+        "label": "思源笔记地址",
+        "description": "思源笔记内核服务地址。"
+      },
+      "SIYUAN_API_TOKEN": {
+        "label": "API 令牌",
+        "description": "在思源「设置 → 关于」中查看。"
+      },
+      "SIYUAN_DEFAULT_NOTEBOOK": {
+        "label": "默认笔记本",
+        "description": "可选的备用笔记本 ID。"
+      }
+    }
+  }
+}

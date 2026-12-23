@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "通过 OAuth 2.1 连接阿里云盘。授权范围：user:base、file:all:read、file:all:write。请先在阿里云盘开放平台创建应用。",
+    "fields": {
+      "ALIYUN_DRIVE_CLIENT_ID": {
+        "label": "OAuth 客户端 ID",
+        "description": "阿里云盘开放平台应用的 Client ID。"
+      },
+      "ALIYUN_DRIVE_CLIENT_SECRET": {
+        "label": "OAuth 客户端密钥",
+        "description": "与客户端 ID 配套的密钥。"
+      }
+    }
+  }
+}

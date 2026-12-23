@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "fields": {
+      "ALIYUN_DRIVE_CLIENT_ID": {
+        "description": "Client ID of your Aliyun Drive open platform app."
+      },
+      "ALIYUN_DRIVE_CLIENT_SECRET": {
+        "description": "Client secret paired with the client ID."
+      }
+    }
+  }
+}

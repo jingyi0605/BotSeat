@@ -1,0 +1,10 @@
+{
+  "setup": {
+    "fields": {
+      "DISCORD_WEBHOOK_URL": {
+        "label": "Discord Webhook 地址",
+        "description": "在频道「编辑频道 → 集成 → Webhook」中创建。"
+      }
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "setup": {
+    "instructions": "请在「SMTP HTTP 网关地址」中填写 http(s):// 开头的 SMTP 中继 / 网关地址，暂不支持直接填写原始 SMTP 主机:端口。",
+    "fields": {
+      "SMTP_HOST": {
+        "label": "SMTP HTTP 网关地址",
+        "description": "SMTP 中继 / 网关的 http(s):// 地址。"
+      },
+      "SMTP_USERNAME": {
+        "label": "用户名",
+        "description": "登录 SMTP 网关的用户名。"
+      },
+      "SMTP_PASSWORD": {
+        "label": "密码",
+        "description": "登录 SMTP 网关的密码或授权码。"
+      },
+      "SMTP_TO": {
+        "label": "收件地址",
+        "description": "接收通知的邮箱地址。"
+      }
+    }
+  }
+}

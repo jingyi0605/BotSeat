@@ -1,0 +1,13 @@
+{
+  "setup": {
+    "fields": {
+      "GOTIFY_SERVER_URL": {
+        "placeholder": "https://gotify.example.com",
+        "description": "URL of your self-hosted Gotify server."
+      },
+      "GOTIFY_APP_TOKEN": {
+        "description": "Token obtained after creating an application on the Gotify Apps page."
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "通过 OAuth 2.1 连接百度网盘。授权范围：basic、netdisk。请在百度网盘开放平台创建应用后填写 AppKey 与 SecretKey。",
+    "fields": {
+      "BAIDU_CLIENT_ID": {
+        "label": "AppKey（客户端 ID）",
+        "description": "百度网盘开放平台应用的 AppKey。"
+      },
+      "BAIDU_CLIENT_SECRET": {
+        "label": "SecretKey（客户端密钥）",
+        "description": "与 AppKey 配套的 SecretKey。"
+      }
+    }
+  }
+}

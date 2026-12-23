@@ -1,0 +1,10 @@
+{
+  "setup": {
+    "fields": {
+      "GITHUB_TOKEN": {
+        "placeholder": "github_pat_…",
+        "description": "Create it under Settings → Developer settings → Personal access tokens."
+      }
+    }
+  }
+}

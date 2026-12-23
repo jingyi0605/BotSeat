@@ -1,0 +1,33 @@
+{
+  "setup": {
+    "instructions": "可通过 SMB2 直连（填写主机与共享名），或把「挂载的本地路径」指向系统 / Docker 已挂载的 SMB 目录，以受限且防符号链接逃逸的方式访问。",
+    "fields": {
+      "SMB_HOST": {
+        "label": "SMB 服务器地址",
+        "description": "SMB 服务器的主机名或 IP。"
+      },
+      "SMB_PORT": {
+        "label": "SMB 端口",
+        "description": "默认 445。"
+      },
+      "SMB_SHARE": {
+        "label": "共享名",
+        "description": "SMB 共享的名称。"
+      },
+      "SMB_USERNAME": {
+        "label": "用户名"
+      },
+      "SMB_PASSWORD": {
+        "label": "密码"
+      },
+      "SMB_DOMAIN": {
+        "label": "域 / 工作组",
+        "description": "没有域环境时可留空。"
+      },
+      "SMB_MOUNT_ROOT": {
+        "label": "已挂载的本地路径（可选）",
+        "description": "系统或 Docker 已挂载的 SMB 目录，填写后优先使用。"
+      }
+    }
+  }
+}

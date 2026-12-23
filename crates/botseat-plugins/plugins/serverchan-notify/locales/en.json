@@ -1,0 +1,10 @@
+{
+  "setup": {
+    "fields": {
+      "SERVERCHAN_SENDKEY": {
+        "placeholder": "SCT…",
+        "description": "Get it on the SendKey page of the ServerChan website."
+      }
+    }
+  }
+}

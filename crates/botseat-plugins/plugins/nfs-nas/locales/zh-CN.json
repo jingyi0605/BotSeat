@@ -1,0 +1,27 @@
+{
+  "setup": {
+    "instructions": "可直连 NFSv3 导出目录（填写主机与导出路径），或把「已挂载的本地路径」设为受限的系统 / Docker / 主机桥接挂载目录（支持 NFSv3/v4 与 Kerberos）。",
+    "fields": {
+      "NFS_HOST": {
+        "label": "NFS 服务器地址",
+        "description": "NFS 服务器的主机名或 IP。"
+      },
+      "NFS_EXPORT": {
+        "label": "导出路径",
+        "description": "NFS 服务器上的导出目录，例如 /volume1/data。"
+      },
+      "NFS_PORT": {
+        "label": "NFS 端口",
+        "description": "默认 2049。"
+      },
+      "NFS_MOUNT_PORT": {
+        "label": "Mountd 端口",
+        "description": "默认 2049。"
+      },
+      "NFS_MOUNT_ROOT": {
+        "label": "已挂载的本地路径（NFSv4 推荐）",
+        "description": "系统已挂载的 NFS 目录，NFSv4 建议使用此方式。"
+      }
+    }
+  }
+}

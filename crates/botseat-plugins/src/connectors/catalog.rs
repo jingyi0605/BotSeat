@@ -12,9 +12,11 @@ use crate::manifest::{
     ConnectorNotificationsDef, ConnectorSetupDef, ConnectorStorageDef, ConnectorTransport,
     ConnectorWorkTrackingDef, PluginConnectorDef, PluginEventSourceKind, PluginFieldDef,
     PluginLocalizedText, PluginManifest, PluginSkillDef, PluginToolDef, RuntimeAssetPin, ToolRisk,
-    validate_manifest,
+    apply_locale_overlay, validate_manifest,
 };
 use botseat_core::storage::{StorageCapabilities, StorageProviderKind};
+
+use super::locales::BUILTIN_LOCALE_FILES;
 
 pub const ALL_NOTIFICATION_PLUGIN_KEYS: &[&str] = &[
     "bark-notify",
@@ -99,6 +101,8 @@ fn field(name: &str, label: &str, required: bool, secret: bool) -> PluginFieldDe
         environment: None,
         format: infer_field_format(name),
         description: None,
+        placeholder: None,
+        i18n: Default::default(),
     }
 }
 
@@ -119,6 +123,8 @@ fn field_with_meta(
         environment: None,
         format: infer_field_format(name),
         description: description.map(str::to_owned),
+        placeholder: None,
+        i18n: Default::default(),
     }
 }
 
@@ -169,6 +175,7 @@ fn notify_manifest(
             args: vec![key.to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
                 fields,
                 instructions: instructions.map(str::to_owned),
             }),
@@ -198,9 +205,23 @@ fn notify_manifest(
     }
 }
 
-/// Build the complete list of built-in `PluginManifest` definitions (14 core families + `t3-code`).
+/// Build the complete list of built-in `PluginManifest` definitions (14 core families + `t3-code`),
+/// with the per-plugin `plugins/<key>/locales/*.json` overlays merged in.
 pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
-    let mut list = Vec::with_capacity(27);
+    let mut list = builtin_manifests_without_locales();
+    for manifest in &mut list {
+        for (key, locale, json) in BUILTIN_LOCALE_FILES {
+            if *key == manifest.key {
+                apply_locale_overlay(manifest, locale, json)
+                    .expect("built-in plugin locale file must be valid");
+            }
+        }
+    }
+    list
+}
+
+fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
+    let mut list = Vec::with_capacity(40);
 
     // 1. WeChat iLink (`wechat`)
     list.push(PluginManifest {
@@ -301,6 +322,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["feishu-bot".to_owned()],
             persistent_state: true,
             setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
                 fields: vec![
                     field("FEISHU_APP_ID", "App ID", true, false),
                     field("FEISHU_APP_SECRET", "App Secret", true, true),
@@ -397,6 +419,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["dingtalk-bot".to_owned()],
             persistent_state: true,
             setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
                 fields: vec![
                     field("DINGTALK_CLIENT_ID", "Client ID", true, false),
                     field("DINGTALK_CLIENT_SECRET", "Client Secret", true, true),
@@ -527,6 +550,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["email".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("EMAIL_ADDRESS", "Email Address", true, false),
                     field("EMAIL_PASSWORD", "App Password", true, true),
@@ -636,6 +660,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: Vec::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("BW_SERVER_URL", "Server Origin (HTTPS)", true, false),
                     field("BW_EMAIL", "Account Email", true, false),
@@ -756,6 +781,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: Vec::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
                 fields: vec![field("GITHUB_TOKEN", "Fine-Grained PAT", true, true)],
                 instructions: Some("Scope PAT only to required repositories.".to_owned()),
             }),
@@ -812,6 +838,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["webdav-nas".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("WEBDAV_BASE_URL", "WebDAV Base URL", true, false),
                     field("WEBDAV_USERNAME", "Username", true, false),
@@ -923,6 +950,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["google-drive".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("GOOGLE_CLIENT_ID", "OAuth Client ID", false, false),
                     field("GOOGLE_CLIENT_SECRET", "OAuth Client Secret", false, true),
@@ -995,6 +1023,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["onedrive".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("ONEDRIVE_CLIENT_ID", "OAuth Client ID", false, false),
                     field("ONEDRIVE_CLIENT_SECRET", "OAuth Client Secret", false, true),
@@ -1067,6 +1096,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["synology-nas".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("SYNOLOGY_BASE_URL", "DSM Base URL", true, false),
                     field("SYNOLOGY_USERNAME", "Username", true, false),
@@ -1141,6 +1171,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["fnos-nas".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("FNOS_BASE_URL", "fnOS WebDAV URL", true, false),
                     field("FNOS_USERNAME", "Username", true, false),
@@ -1216,6 +1247,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["smb-nas".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("SMB_HOST", "SMB Server Host / IP", false, false),
                     field("SMB_PORT", "SMB Port (Default 445)", false, false),
@@ -1293,6 +1325,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["nfs-nas".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("NFS_HOST", "NFS Server Host / IP", false, false),
                     field("NFS_EXPORT", "Export Path (e.g. /volume1/data)", false, false),
@@ -1368,6 +1401,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["baidu-netdisk".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("BAIDU_CLIENT_ID", "AppKey (Client ID)", false, false),
                     field("BAIDU_CLIENT_SECRET", "SecretKey (Client Secret)", false, true),
@@ -1440,6 +1474,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["aliyun-drive".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("ALIYUN_DRIVE_CLIENT_ID", "OAuth Client ID", false, false),
                     field("ALIYUN_DRIVE_CLIENT_SECRET", "OAuth Client Secret", false, true),
@@ -1512,6 +1547,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["dropbox".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("DROPBOX_CLIENT_ID", "App Key (Client ID)", false, false),
                     field("DROPBOX_CLIENT_SECRET", "App Secret", false, true),
@@ -1584,6 +1620,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["box-drive".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("BOX_CLIENT_ID", "OAuth Client ID", false, false),
                     field("BOX_CLIENT_SECRET", "OAuth Client Secret", false, true),
@@ -1656,6 +1693,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["alist-drive".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("ALIST_BASE_URL", "AList / OpenList URL", true, false),
                     field("ALIST_TOKEN", "API Token (optional if using username/password)", false, true),
@@ -1731,6 +1769,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["nextcloud-nas".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("NEXTCLOUD_BASE_URL", "Nextcloud URL", true, false),
                     field("NEXTCLOUD_USERNAME", "Username", true, false),
@@ -1805,6 +1844,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["s3-storage".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("S3_ENDPOINT", "Endpoint URL (e.g. https://s3.amazonaws.com or http://192.168.1.10:9000)", true, false),
                     field("S3_BUCKET", "Bucket Name", true, false),
@@ -1881,6 +1921,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["siyuan".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("SIYUAN_BASE_URL", "SiYuan URL", true, false),
                     field("SIYUAN_API_TOKEN", "API Token", true, true),
@@ -1947,6 +1988,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["home-assistant".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("HA_BASE_URL", "Home Assistant URL", true, false),
                     field("HA_ACCESS_TOKEN", "Long-Lived Access Token", true, true),
@@ -2028,6 +2070,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: Vec::new(),
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("MCP_URL", "MCP URL", true, false),
                     field("API_TOKEN", "API Token", true, true),
@@ -2128,6 +2171,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["codex-host".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("CODEXHOST_BASE_URL", "CodexHost Base URL", true, false),
                     field("CODEXHOST_CLIENT_TOKEN", "Client Token", true, true),
@@ -2192,6 +2236,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["amap".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
                 fields: vec![
                     field("acceptAmapTerms", "Accept Amap Terms", true, false),
                     field("AMAP_API_KEY", "Amap Web Service Key", true, true),
@@ -2457,6 +2502,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             args: vec!["t3-code".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
+ instructions_i18n: Default::default(),
                 fields: vec![
                     field("T3_CODE_BASE_URL", "T3 Code Endpoint URL", true, false),
                     field("T3_CODE_ACCESS_TOKEN", "T3 Code Access Token", true, true),
@@ -2708,5 +2754,71 @@ mod category_tests {
             .find(|f| f.name == "TELEGRAM_PROXY_URL")
             .unwrap();
         assert_eq!(tg_proxy.format, None);
+    }
+
+    #[test]
+    fn every_builtin_setup_field_has_zh_cn_translation_from_plugin_directory() {
+        for manifest in builtin_plugin_catalog() {
+            for connector in &manifest.connections {
+                let Some(setup) = connector.setup.as_ref() else {
+                    continue;
+                };
+                if setup.instructions.is_some() {
+                    assert!(
+                        setup.instructions_i18n.contains_key("zh-CN"),
+                        "{}: setup instructions lack zh-CN translation",
+                        manifest.key
+                    );
+                }
+                for field in &setup.fields {
+                    let zh = field.i18n.get("zh-CN").unwrap_or_else(|| {
+                        panic!("{}.{}: missing zh-CN translation", manifest.key, field.name)
+                    });
+                    assert!(
+                        zh.label.as_deref().is_some_and(|v| !v.trim().is_empty()),
+                        "{}.{}: zh-CN label is empty",
+                        manifest.key,
+                        field.name
+                    );
+                    if field.description.is_some() {
+                        assert!(
+                            zh.description.is_some(),
+                            "{}.{}: zh-CN description missing",
+                            manifest.key,
+                            field.name
+                        );
+                    }
+                    // Every translated label/description must contain Chinese characters
+                    // unless it is a pure product/term name.
+                    let has_cjk =
+                        |s: &str| s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                    if let Some(desc) = &zh.description {
+                        assert!(
+                            has_cjk(desc),
+                            "{}.{}: zh-CN description not Chinese",
+                            manifest.key,
+                            field.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn email_fields_are_localized_with_placeholders() {
+        let manifest = find_builtin_manifest("email").expect("email manifest");
+        let fields = &manifest.connections[0].setup.as_ref().unwrap().fields;
+        let address = fields.iter().find(|f| f.name == "EMAIL_ADDRESS").unwrap();
+        assert_eq!(address.i18n["zh-CN"].label.as_deref(), Some("邮箱地址"));
+        assert_eq!(address.placeholder.as_deref(), Some("name@example.com"));
+        let owner = fields.iter().find(|f| f.name == "OWNER_ADDRESSES").unwrap();
+        assert!(
+            owner.i18n["zh-CN"]
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("主人邮箱")
+        );
     }
 }

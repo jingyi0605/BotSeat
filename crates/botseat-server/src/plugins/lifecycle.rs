@@ -273,7 +273,16 @@ pub async fn get_plugin_management(
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
-    let installations = repo.list_installations().await?;
+    let mut installations = repo.list_installations().await?;
+    // Stored manifests predate plugin-directory locale files; always serve the current
+    // built-in manifest so setup fields carry their latest translations.
+    for inst in &mut installations {
+        if let Some(current) = find_builtin_manifest(&inst.plugin_key)
+            && let Ok(value) = serde_json::to_value(&current)
+        {
+            inst.manifest = value;
+        }
+    }
     let drafts = repo.list_drafts().await?;
     let sources = repo.list_sources().await?;
     let connections: Vec<PluginConnection> = repo

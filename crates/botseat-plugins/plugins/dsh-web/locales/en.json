@@ -1,0 +1,20 @@
+{
+  "setup": {
+    "fields": {
+      "MCP_URL": {
+        "placeholder": "http://192.168.1.10:3000/mcp",
+        "description": "MCP service URL exposed by DSH-WEB."
+      },
+      "API_TOKEN": {
+        "description": "Token required to access DSH-WEB."
+      },
+      "WEBHOOK_SECRET": {
+        "description": "Used to verify signatures of DSH-WEB callback events."
+      },
+      "EXCLUDED_WORKSPACES": {
+        "placeholder": "workspace-a,workspace-b",
+        "description": "Workspaces that must not be tracked; separate multiple entries with commas."
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "setup": {
+    "instructions": "请在钉钉开发者后台为应用开启 Stream 模式。",
+    "fields": {
+      "DINGTALK_CLIENT_ID": {
+        "label": "Client ID（AppKey）",
+        "description": "钉钉开发者后台应用凭证页中的 Client ID。"
+      },
+      "DINGTALK_CLIENT_SECRET": {
+        "label": "Client Secret（AppSecret）",
+        "description": "与 Client ID 配套的密钥。"
+      },
+      "DINGTALK_ROBOT_CODE": {
+        "label": "机器人 Robot Code",
+        "description": "机器人配置页中的 Robot Code，用于主动发送消息。"
+      }
+    }
+  }
+}

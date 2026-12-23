@@ -1,0 +1,13 @@
+{
+  "setup": {
+    "fields": {
+      "T3_CODE_BASE_URL": {
+        "placeholder": "http://127.0.0.1:3773",
+        "description": "URL of the T3 Code service."
+      },
+      "T3_CODE_ACCESS_TOKEN": {
+        "description": "Token required to access T3 Code."
+      }
+    }
+  }
+}

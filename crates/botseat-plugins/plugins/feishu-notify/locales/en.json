@@ -1,0 +1,12 @@
+{
+  "setup": {
+    "fields": {
+      "FEISHU_WEBHOOK_URL": {
+        "description": "Webhook URL of the Feishu group robot."
+      },
+      "FEISHU_WEBHOOK_SECRET": {
+        "description": "Signing secret generated after enabling signature verification on the group robot."
+      }
+    }
+  }
+}

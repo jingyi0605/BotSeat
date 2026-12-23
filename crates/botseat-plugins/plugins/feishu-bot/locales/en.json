@@ -1,0 +1,13 @@
+{
+  "setup": {
+    "fields": {
+      "FEISHU_APP_ID": {
+        "placeholder": "cli_xxxxxxxxxxxxxxxx",
+        "description": "App ID from the Credentials & Basic Info page of the Feishu Open Platform."
+      },
+      "FEISHU_APP_SECRET": {
+        "description": "App Secret paired with the App ID; stored encrypted on this device only."
+      }
+    }
+  }
+}

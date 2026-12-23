@@ -1,0 +1,21 @@
+{
+  "setup": {
+    "instructions": "支持符合 RFC 4918 的 WebDAV 服务，包括群晖 DSM（如 http://<局域网IP>:5005 或 https://<主机>:5006）、飞牛 fnOS（如 http://<局域网IP>:5005）、Nextcloud 与 Alist。可选的「根路径」用于把浏览范围限制在某个子目录。",
+    "fields": {
+      "WEBDAV_BASE_URL": {
+        "label": "WebDAV 地址",
+        "description": "WebDAV 服务的完整 URL。"
+      },
+      "WEBDAV_USERNAME": {
+        "label": "用户名"
+      },
+      "WEBDAV_PASSWORD": {
+        "label": "密码"
+      },
+      "WEBDAV_ROOT_PATH": {
+        "label": "根路径（可选）",
+        "description": "限制只能访问该子目录，留空表示整个空间。"
+      }
+    }
+  }
+}

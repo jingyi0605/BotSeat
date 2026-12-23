@@ -1,0 +1,21 @@
+{
+  "setup": {
+    "fields": {
+      "BARK_DEVICE_KEY": {
+        "description": "Device key shown on the Bark app home screen."
+      },
+      "BARK_SERVER_URL": {
+        "placeholder": "https://api.day.app"
+      },
+      "BARK_GROUP": {
+        "placeholder": "BotSeat"
+      },
+      "BARK_SOUND": {
+        "placeholder": "bell"
+      },
+      "BARK_LEVEL": {
+        "placeholder": "active"
+      }
+    }
+  }
+}

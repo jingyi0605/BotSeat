@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "请先在飞书开放平台创建自建应用，并开启长连接事件订阅。",
+    "fields": {
+      "FEISHU_APP_ID": {
+        "label": "应用 App ID",
+        "description": "飞书开放平台「凭证与基础信息」页中的 App ID。"
+      },
+      "FEISHU_APP_SECRET": {
+        "label": "应用 App Secret",
+        "description": "与 App ID 配套的 App Secret，仅保存在本机加密存储中。"
+      }
+    }
+  }
+}

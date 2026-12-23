@@ -1,0 +1,22 @@
+{
+  "setup": {
+    "instructions": "请填写 Nextcloud / ownCloud 实例地址（如 https://cloud.example.com），以及在「个人设置 → 安全」中生成的应用专用密码。",
+    "fields": {
+      "NEXTCLOUD_BASE_URL": {
+        "label": "Nextcloud 地址",
+        "description": "Nextcloud 或 ownCloud 的访问地址。"
+      },
+      "NEXTCLOUD_USERNAME": {
+        "label": "用户名"
+      },
+      "NEXTCLOUD_APP_PASSWORD": {
+        "label": "应用专用密码",
+        "description": "在「个人设置 → 安全」中生成，不要使用登录密码。"
+      },
+      "NEXTCLOUD_ROOT_PATH": {
+        "label": "根路径（可选）",
+        "description": "限制访问的子目录，留空表示整个空间。"
+      }
+    }
+  }
+}

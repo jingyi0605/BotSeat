@@ -1,0 +1,18 @@
+{
+  "setup": {
+    "fields": {
+      "NTFY_SERVER_URL": {
+        "label": "Ntfy 服务器地址（可选）",
+        "description": "留空使用 https://ntfy.sh，自建服务请填写自建地址。"
+      },
+      "NTFY_TOPIC": {
+        "label": "主题",
+        "description": "接收通知的 Ntfy 主题名称。"
+      },
+      "NTFY_ACCESS_TOKEN": {
+        "label": "访问令牌（可选）",
+        "description": "访问受保护主题时填写。"
+      }
+    }
+  }
+}

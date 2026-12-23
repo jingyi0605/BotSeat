@@ -1,0 +1,16 @@
+{
+  "setup": {
+    "fields": {
+      "SIYUAN_BASE_URL": {
+        "placeholder": "http://127.0.0.1:6806",
+        "description": "URL of the SiYuan kernel service."
+      },
+      "SIYUAN_API_TOKEN": {
+        "description": "Find it under Settings → About in SiYuan."
+      },
+      "SIYUAN_DEFAULT_NOTEBOOK": {
+        "placeholder": "20210808180117-czj9bvb"
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "setup": {
+    "fields": {
+      "S3_ENDPOINT": {
+        "placeholder": "https://s3.amazonaws.com",
+        "description": "Endpoint URL of the S3-compatible service, for example https://s3.amazonaws.com or http://192.168.1.10:9000."
+      },
+      "S3_BUCKET": {
+        "placeholder": "my-bucket"
+      },
+      "S3_REGION": {
+        "placeholder": "us-east-1",
+        "description": "Bucket region; defaults to us-east-1 when empty."
+      },
+      "S3_PREFIX": {
+        "placeholder": "backup/",
+        "description": "Limit access to objects under this prefix."
+      }
+    }
+  }
+}

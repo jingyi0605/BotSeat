@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "仅个人模式可用；企业空间需要 Hub 明确授权。",
+    "fields": {
+      "T3_CODE_BASE_URL": {
+        "label": "T3 Code 服务地址",
+        "description": "T3 Code 服务的访问地址。"
+      },
+      "T3_CODE_ACCESS_TOKEN": {
+        "label": "T3 Code 访问令牌",
+        "description": "访问 T3 Code 所需的令牌。"
+      }
+    }
+  }
+}

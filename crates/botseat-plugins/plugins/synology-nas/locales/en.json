@@ -1,0 +1,14 @@
+{
+  "setup": {
+    "fields": {
+      "SYNOLOGY_BASE_URL": {
+        "placeholder": "http://192.168.1.10:5000",
+        "description": "DSM URL including scheme and port."
+      },
+      "SYNOLOGY_OTP_CODE": {
+        "placeholder": "123456",
+        "description": "Enter the current one-time code when two-step verification is enabled."
+      }
+    }
+  }
+}

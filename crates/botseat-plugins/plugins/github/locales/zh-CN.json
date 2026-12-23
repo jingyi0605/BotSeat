@@ -1,0 +1,11 @@
+{
+  "setup": {
+    "instructions": "建议使用细粒度 PAT，并仅授予所需仓库的最小权限。",
+    "fields": {
+      "GITHUB_TOKEN": {
+        "label": "细粒度个人访问令牌（PAT）",
+        "description": "在 GitHub「Settings → Developer settings → Personal access tokens」中创建。"
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "setup": {
+    "fields": {
+      "BW_SERVER_URL": {
+        "placeholder": "https://vault.example.com",
+        "description": "https:// origin of the Bitwarden or Vaultwarden instance."
+      },
+      "BW_EMAIL": {
+        "placeholder": "name@example.com",
+        "description": "Email used to sign in to the vault."
+      },
+      "BW_CLIENT_ID": {
+        "placeholder": "user.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+        "description": "client_id shown under Account Settings → Security → Keys in the web vault."
+      },
+      "BW_CLIENT_SECRET": {
+        "description": "client_secret paired with the client ID."
+      },
+      "BW_MASTER_PASSWORD": {
+        "description": "Used to unlock the vault locally; stored in encrypted storage only."
+      }
+    }
+  }
+}

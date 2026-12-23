@@ -1,0 +1,21 @@
+{
+  "setup": {
+    "instructions": "请填写群晖 DSM 地址（如 http://192.168.1.10:5000 或 https://nas.example.com:5001）以及具有 FileStation 权限的账号。",
+    "fields": {
+      "SYNOLOGY_BASE_URL": {
+        "label": "DSM 地址",
+        "description": "群晖 DSM 的访问地址，需包含协议与端口。"
+      },
+      "SYNOLOGY_USERNAME": {
+        "label": "用户名"
+      },
+      "SYNOLOGY_PASSWORD": {
+        "label": "密码"
+      },
+      "SYNOLOGY_OTP_CODE": {
+        "label": "两步验证码（可选）",
+        "description": "账号启用两步验证时填写当前动态验证码。"
+      }
+    }
+  }
+}

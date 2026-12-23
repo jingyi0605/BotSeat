@@ -1,0 +1,22 @@
+{
+  "setup": {
+    "fields": {
+      "CODEXHOST_BASE_URL": {
+        "label": "CodexHost 地址",
+        "description": "CodexHost 服务的访问地址。"
+      },
+      "CODEXHOST_CLIENT_TOKEN": {
+        "label": "客户端令牌",
+        "description": "访问 CodexHost 所需的客户端令牌。"
+      },
+      "TRACKED_PATH_PREFIXES": {
+        "label": "跟踪的路径前缀（可选）",
+        "description": "只跟踪这些路径前缀下的会话，多个用英文逗号分隔。"
+      },
+      "EXCLUDED_WORKSPACES": {
+        "label": "排除的工作区（可选）",
+        "description": "不希望被跟踪的工作区，多个用英文逗号分隔。"
+      }
+    }
+  }
+}

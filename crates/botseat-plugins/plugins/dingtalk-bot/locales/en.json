@@ -1,0 +1,16 @@
+{
+  "setup": {
+    "fields": {
+      "DINGTALK_CLIENT_ID": {
+        "placeholder": "dingxxxxxxxxxxxxxxxx",
+        "description": "Client ID (AppKey) from the application credentials page of the DingTalk developer console."
+      },
+      "DINGTALK_CLIENT_SECRET": {
+        "description": "Client Secret paired with the Client ID."
+      },
+      "DINGTALK_ROBOT_CODE": {
+        "description": "Robot Code from the robot configuration page, used to send proactive messages."
+      }
+    }
+  }
+}
