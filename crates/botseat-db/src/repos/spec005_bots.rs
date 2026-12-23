@@ -1,5 +1,6 @@
 //! Spec 005 Bot lifecycle, ownership/epoch verification, avatar, todos, and retry repository (`FP-026`).
 
+use botseat_core::bot::{bot_avatar_url_from_preferences, default_robot_look};
 use botseat_core::enums::{BotStatus, BotTodoStatus, EnterpriseLifecycle, JobQueueName, SpaceType};
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
@@ -163,6 +164,7 @@ impl Spec005BotRepo {
         .execute(&mut *tx)
         .await?;
 
+        let avatar_url = bot_avatar_url_from_preferences(bot.id, &created.preferences);
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -171,6 +173,15 @@ impl Spec005BotRepo {
                 payload: json!({
                     "botId": bot.id,
                     "channelId": dm_channel_id,
+                    "name": created.name,
+                    "title": created.title,
+                    "description": created.description,
+                    "icon": created.icon,
+                    "color": created.color,
+                    "avatarUrl": avatar_url,
+                    "spaceType": created.space_type.as_str(),
+                    "enterpriseLifecycle": created.enterprise_lifecycle.as_str(),
+                    "notifyLevel": created.notify_level,
                     "status": created.status.as_str(),
                     "ownershipEpoch": created.ownership_epoch,
                 }),
@@ -255,6 +266,7 @@ impl Spec005BotRepo {
         .await?;
         let updated = row_to_bot(&row)?;
 
+        let avatar_url = bot_avatar_url_from_preferences(bot_id, &updated.preferences);
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -262,6 +274,13 @@ impl Spec005BotRepo {
                 entity_id: Some(bot_id.to_string()),
                 payload: json!({
                     "botId": bot_id,
+                    "name": updated.name,
+                    "title": updated.title,
+                    "description": updated.description,
+                    "icon": updated.icon,
+                    "color": updated.color,
+                    "avatarUrl": avatar_url,
+                    "notifyLevel": updated.notify_level,
                     "status": updated.status.as_str(),
                     "ownershipEpoch": updated.ownership_epoch,
                 }),
@@ -616,6 +635,50 @@ impl Spec005BotRepo {
             }));
         }
         Ok(out)
+    }
+
+    /// Idempotently lock deterministic `robot-v1-*` icons on any legacy active bots that have
+    /// `icon IS NULL` or blank `icon`, preventing future visual drift if those bots are renamed.
+    /// Never overwrites any bot that already has a stored `icon` or uploaded custom avatar.
+    pub async fn backfill_missing_bot_icons(&self) -> Result<usize, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, color
+            FROM bots
+            WHERE archived_at IS NULL
+              AND (icon IS NULL OR btrim(icon) = '')
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut updated = 0usize;
+        for row in rows {
+            let id: Uuid = row.try_get("id")?;
+            let name: String = row.try_get("name")?;
+            let existing_color: Option<String> = row.try_get("color")?;
+            let (default_icon, default_color) = default_robot_look(&name);
+            let final_color = existing_color
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or(default_color);
+            let res = sqlx::query(
+                r#"
+                UPDATE bots
+                SET icon = $2,
+                    color = $3,
+                    updated_at = now()
+                WHERE id = $1
+                  AND (icon IS NULL OR btrim(icon) = '')
+                "#,
+            )
+            .bind(id)
+            .bind(&default_icon)
+            .bind(&final_color)
+            .execute(&self.pool)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+        Ok(updated)
     }
 
     pub async fn find_primary_dm_channel(&self, bot_id: Uuid) -> Result<Option<Uuid>, DbError> {

@@ -8,8 +8,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
-    IdentityWriteDecision, IdentityWriteInput, evaluate_identity_write, parse_and_validate_recipe,
-    sanitize_recipe_for_enterprise,
+    IdentityWriteDecision, IdentityWriteInput, default_robot_look, evaluate_identity_write,
+    parse_and_validate_recipe, resolve_owner_bot_look, sanitize_recipe_for_enterprise,
 };
 use botseat_core::enums::{
     BotStatus, EnterpriseLifecycle, JobQueueName, MemoryScope, MemoryTier, MemoryVisibility,
@@ -101,17 +101,20 @@ pub async fn create_bot(
         .inference_config
         .or_else(|| req.model.map(|m| json!({ "model": m })));
 
+    let trimmed_name = req.name.trim();
+    let (resolved_icon, resolved_color) = resolve_owner_bot_look(trimmed_name, req.icon, req.color);
+
     let now = Utc::now();
     let bot = Bot {
         id: new_uuid_v7(),
         owner_user_id: auth.user_id.clone(),
-        name: req.name.trim().to_owned(),
+        name: trimmed_name.to_owned(),
         title: req.title,
         description: req.description,
         instructions: req.instructions.unwrap_or_default(),
         voice: req.voice,
-        icon: req.icon,
-        color: req.color,
+        icon: Some(resolved_icon),
+        color: Some(resolved_color),
         named_by: Some("owner".to_owned()),
         status: BotStatus::Active,
         onboarding_status: "ready".to_owned(),
@@ -254,6 +257,33 @@ pub async fn patch_bot(
         None
     };
 
+    // Preserve existing visual identity if a legacy bot without a stored `icon` is renamed
+    // without explicitly specifying a new icon.
+    let (effective_icon, effective_color) = if req.icon.is_none()
+        && existing
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        let (locked_icon, locked_color) = default_robot_look(&existing.name);
+        let eff_color = if req.color.is_some() {
+            req.color
+        } else if existing
+            .color
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            Some(Some(locked_color))
+        } else {
+            None
+        };
+        (Some(Some(locked_icon)), eff_color)
+    } else {
+        (req.icon, req.color)
+    };
+
     let repo = Spec005BotRepo::new(state.pool.clone());
     let updated = repo
         .update_bot(
@@ -264,8 +294,8 @@ pub async fn patch_bot(
                 description: req.description,
                 instructions: None, // already persisted via set_identity if provided
                 voice: req.voice,
-                icon: req.icon,
-                color: req.color,
+                icon: effective_icon,
+                color: effective_color,
                 environment_mode: req.environment_mode,
                 default_working_directory: req.default_working_directory,
                 inference_config,

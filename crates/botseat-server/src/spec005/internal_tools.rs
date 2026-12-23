@@ -9,6 +9,7 @@ use axum::extract::State;
 use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
     IdentityWriteDecision, IdentityWriteInput, evaluate_identity_write, parse_and_validate_recipe,
+    resolve_bot_look,
 };
 use botseat_core::chat::{
     SilentReplyResult, UserFormSpec, presentation_fallback_text, resolve_and_validate_presentation,
@@ -293,6 +294,8 @@ pub async fn post_internal_tool_call(
                 .map(str::to_owned);
 
 
+            let (resolved_icon, resolved_color) = resolve_bot_look(name, icon, color);
+
             let now = Utc::now();
             let new_bot = Bot {
                 id: new_uuid_v7(),
@@ -302,8 +305,8 @@ pub async fn post_internal_tool_call(
                 description,
                 instructions,
                 voice: None,
-                icon,
-                color,
+                icon: Some(resolved_icon),
+                color: Some(resolved_color),
                 named_by: Some("agent".to_owned()),
                 status: BotStatus::Active,
                 onboarding_status: "ready".to_owned(),

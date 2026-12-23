@@ -239,6 +239,14 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     let report = run_migrations(&pool)
         .await
         .map_err(|e| format!("PostgreSQL 17 migration failed: {e}"))?;
+    match botseat_db::Spec005BotRepo::new(pool.clone())
+        .backfill_missing_bot_icons()
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => info!(count = n, "Backfilled default robot icons for legacy bots"),
+        Err(err) => warn!(error = %err, "Failed backfilling default robot icons on startup"),
+    }
     info!(
         role = ?role,
         server_kind = config.space_env.server_kind.as_str(),

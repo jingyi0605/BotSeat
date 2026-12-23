@@ -132,7 +132,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         sqlx::query(
             r#"
             SELECT id, name, title, description, status, space_type, enterprise_lifecycle,
-                   ownership_epoch, icon, color, notify_level, updated_at
+                   ownership_epoch, icon, color, notify_level, preferences, updated_at
             FROM bots
             WHERE archived_at IS NULL
               AND owner_user_id = $1
@@ -147,7 +147,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         sqlx::query(
             r#"
             SELECT id, name, title, description, status, space_type, enterprise_lifecycle,
-                   ownership_epoch, icon, color, notify_level, updated_at
+                   ownership_epoch, icon, color, notify_level, preferences, updated_at
             FROM bots
             WHERE archived_at IS NULL
             ORDER BY created_at ASC
@@ -160,8 +160,11 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     let bots: Vec<Value> = bot_rows
         .iter()
         .map(|r| -> Result<Value, sqlx::Error> {
+            let bot_id = r.try_get::<Uuid, _>("id")?;
+            let prefs = r.try_get::<Value, _>("preferences")?;
+            let avatar_url = botseat_core::bot::bot_avatar_url_from_preferences(bot_id, &prefs);
             Ok(json!({
-                "id": r.try_get::<Uuid, _>("id")?,
+                "id": bot_id,
                 "name": r.try_get::<String, _>("name")?,
                 "title": r.try_get::<Option<String>, _>("title")?,
                 "description": r.try_get::<Option<String>, _>("description")?,
@@ -171,6 +174,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
                 "ownershipEpoch": r.try_get::<i32, _>("ownership_epoch")?,
                 "icon": r.try_get::<Option<String>, _>("icon")?,
                 "color": r.try_get::<Option<String>, _>("color")?,
+                "avatarUrl": avatar_url,
                 "notifyLevel": r.try_get::<String, _>("notify_level")?,
                 "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
             }))
