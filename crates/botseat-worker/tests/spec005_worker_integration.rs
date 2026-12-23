@@ -668,6 +668,12 @@ async fn worker_p0_executor_port_uninjected_vs_injected_orphan_reenqueue_and_pro
         |s| s.contains("<instructions_update>") && s.contains("Updated Chief persona")
     ));
     assert!(
+        ctx1.active_bots_block.contains("<active_bots_data>")
+            && ctx1.active_bots_block.contains("Active bot count: 2")
+            && ctx1.active_bots_block.contains("Chief")
+            && ctx1.active_bots_block.contains("Member")
+    );
+    assert!(
         ctx1.memory_data_block
             .contains("Owner prefers concise summaries")
     );
@@ -687,7 +693,15 @@ async fn worker_p0_executor_port_uninjected_vs_injected_orphan_reenqueue_and_pro
             .is_some_and(|s| s.contains("staging cluster B"))
     );
 
-    // Second assembly must NOT re-emit `<instructions_update>`
+    // Second assembly must NOT re-emit `<instructions_update>`, and after archiving Member
+    // `<active_bots_data>` must immediately exclude Member and report Active bot count: 1
+    let bot_repo = Spec005BotRepo::new(pool.clone());
+    let _ = bot_repo.archive_bot(worker_id).await.unwrap();
     let ctx2 = assembler.assemble(chief_id, Some(grp.id)).await.unwrap();
     assert!(ctx2.instructions_update.is_none());
+    assert!(
+        ctx2.active_bots_block.contains("Active bot count: 1")
+            && ctx2.active_bots_block.contains("Chief")
+            && !ctx2.active_bots_block.contains("Member")
+    );
 }

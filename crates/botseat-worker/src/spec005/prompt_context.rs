@@ -8,10 +8,13 @@
 
 use std::collections::HashMap;
 
+use botseat_core::bot::format_active_bots_prompt_data_block;
 use botseat_core::enums::{ChannelKind, GroupMode};
 use botseat_core::group::{GroupTaskSnapshotItem, render_group_task_board_snapshot};
 use botseat_core::memory::format_memory_prompt_data_block;
-use botseat_db::{DbError, Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo};
+use botseat_db::{
+    BotRepo, DbError, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo,
+};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,6 +25,7 @@ use crate::spec005::skills_catalog::load_and_format_skills_catalog;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssembledPromptContext {
     pub instructions_update: Option<String>,
+    pub active_bots_block: String,
     pub skills_catalog: String,
     pub memory_data_block: String,
     pub group_task_board: Option<String>,
@@ -37,6 +41,9 @@ impl AssembledPromptContext {
             && !upd.is_empty()
         {
             parts.push(upd);
+        }
+        if !self.active_bots_block.is_empty() {
+            parts.push(&self.active_bots_block);
         }
         if !self.skills_catalog.is_empty() {
             parts.push(&self.skills_catalog);
@@ -89,7 +96,20 @@ impl PromptContextAssembler {
             .await?
             .map(|content| format!("<instructions_update>\n{content}\n</instructions_update>"));
 
-        // 2. Deterministic skills catalog (shared + bot-private + plugin read-only)
+        // 2. Live active-bot roster snapshot for the calling bot's owner
+        let active_bots_block = if let Some(calling_bot) = Spec005BotRepo::new(self.pool.clone())
+            .get_bot(bot_id)
+            .await?
+        {
+            let active_bots = BotRepo::new(self.pool.clone())
+                .list_active_bots_by_owner(&calling_bot.owner_user_id)
+                .await?;
+            format_active_bots_prompt_data_block(&active_bots, bot_id)
+        } else {
+            String::new()
+        };
+
+        // 3. Deterministic skills catalog (shared + bot-private + plugin read-only)
         let (_, skills_catalog) = load_and_format_skills_catalog(&self.pool, bot_id).await?;
 
         // 3. Active agent memory facts wrapped as untrusted data
@@ -159,6 +179,7 @@ impl PromptContextAssembler {
 
         Ok(AssembledPromptContext {
             instructions_update,
+            active_bots_block,
             skills_catalog,
             memory_data_block,
             group_task_board,

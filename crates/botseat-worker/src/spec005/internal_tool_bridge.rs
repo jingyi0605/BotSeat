@@ -164,9 +164,9 @@ pub fn render_platform_tool_guidance(
     }
 
     let team_mgmt_line = if ctx.is_primary_bot {
-        "- Bot & team management (Primary Bot): as the owner's primary bot, you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool.".to_owned()
+        "- Bot & team management (Primary Bot): as the owner's primary bot, you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing active bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool. Because the owner may delete bots in the UI between turns, NEVER count or list bots from prior conversation history or memory — always use `<active_bots_data>`, `ListAgents`, or `CreateAgent`'s `activeBotCount`/`activeBots` response as the sole source of truth.".to_owned()
     } else {
-        "- Bot & team collaboration: use `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Only the owner's primary bot can create new bots, and deleting a bot is strictly a manual action by the owner in the UI.".to_owned()
+        "- Bot & team collaboration: use `ListAgents` to inspect existing active bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Only the owner's primary bot can create new bots, and deleting a bot is strictly a manual action by the owner in the UI. Because the owner may delete bots in the UI between turns, NEVER count or list bots from prior conversation history or memory — always use `<active_bots_data>` or `ListAgents` as the sole source of truth.".to_owned()
     };
 
     let mut lines = vec![
@@ -394,7 +394,7 @@ fn tool_list_agents() -> ToolDescriptor {
     desc(
         "ListAgents",
         "admin",
-        "List all active bots owned by the current user (including their IDs, names, titles, and descriptions)",
+        "List all currently active bots owned by the current user (returns authoritative activeCount and bots, excluding deleted, archived, or inactive bots)",
         json!({
             "type": "object",
             "properties": {}
