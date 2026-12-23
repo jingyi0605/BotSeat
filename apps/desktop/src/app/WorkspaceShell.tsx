@@ -1931,6 +1931,11 @@ export function WorkspaceShell({
             authScope={session?.authScope ?? "default"}
             channelId={selectedChannelId ?? selectedChannel?.id ?? null}
             channelTitle={selectedBot?.name || selectedChannel?.name || t("navChat")}
+            channelKind={
+              snapshot?.channels.find(
+                (c) => c.id === (selectedChannelId ?? selectedChannel?.id),
+              )?.kind ?? (selectedBot ? "bot_dm" : null)
+            }
             defaultBotId={selectedBot?.id ?? null}
             bots={snapshot?.bots ?? []}
             locale={locale}

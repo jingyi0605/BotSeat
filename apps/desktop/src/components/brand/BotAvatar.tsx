@@ -203,12 +203,16 @@ export interface BotAvatarProps {
   size?: number;
   className?: string;
   children?: ReactNode;
+  /** `thinking` animates the robot (ponder tilt + glancing eyes) while a run is active. */
+  mode?: "still" | "thinking";
 }
 
-export function BotAvatar({ icon, color, size = 40, className, children }: BotAvatarProps) {
+export function BotAvatar({ icon, color, size = 40, className, children, mode }: BotAvatarProps) {
   const parts = decodeRobot(icon);
   if (!parts) return children ?? null;
-  return <RobotArt {...parts} icon={icon} color={color} size={size} className={className} />;
+  return (
+    <RobotArt {...parts} icon={icon} color={color} size={size} className={className} mode={mode} />
+  );
 }
 
 type RobotArtProps = BotAvatarProps & NonNullable<ReturnType<typeof decodeRobot>>;
@@ -223,6 +227,7 @@ const RobotArt = memo(function RobotArt({
   eyes,
   smile,
   cheeks,
+  mode,
 }: RobotArtProps) {
   const id = useId();
   const [light, dark, lights] = robotPalette(color);
@@ -236,6 +241,7 @@ const RobotArt = memo(function RobotArt({
       height={size}
       viewBox="0 0 112 112"
       data-robot-icon={icon}
+      data-avatar-mode={mode ?? "still"}
       color={light}
       strokeLinecap="round"
       strokeLinejoin="round"

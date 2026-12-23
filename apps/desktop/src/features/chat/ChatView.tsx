@@ -1,5 +1,6 @@
-import { BotAvatar, botToneVar } from "../../components/brand/BotAvatar";
+import { BotAvatar } from "../../components/brand/BotAvatar";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -16,10 +17,7 @@ import {
   AlertTriangle,
   ArrowUp,
   CheckCheck,
-  ChevronDown,
-  ChevronRight,
   Copy,
-  CornerUpLeft,
   Eye,
   FileText,
   OctagonX,
@@ -30,7 +28,6 @@ import {
   Sparkles,
   Target,
   Users,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -56,6 +53,7 @@ import {
 import type { Locale } from "../../lib/theme";
 import type {
   BotSummary,
+  ChannelActivityRun,
   ChannelDetailSnapshot,
   ChatMessage,
   DurableSendEntry,
@@ -68,6 +66,27 @@ import {
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
 import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
+import {
+  A2AActivityRow,
+  A2AExchangeSheet,
+  BotThinkingSlot,
+  IdleGapTimestamp,
+  MessageBubbleRow,
+  useThinkingPresence,
+  type A2AExchangePhase,
+} from "./ChatTranscript";
+import {
+  appendThinkingIndicatorToGroup,
+  collapseA2ATimeline,
+  formatIdleGapTimestamp,
+  groupChatActivity,
+  isActiveRun,
+  messageGroupPosition,
+  a2aProjectionFor,
+  selectA2AExchangeMessages,
+  shouldShowIdleGapTimestamp,
+  thinkingActivityKey,
+} from "./transcript";
 
 interface ComposerMentionOption {
   id: string;
@@ -162,6 +181,8 @@ export interface ChatViewProps {
   locale?: Locale;
   enterprisePaused: boolean;
   isEnterprise: boolean;
+  /** Channel kind (`bot_dm`, `group`, ...); group chats show sender names, avatars and group activity. */
+  channelKind?: string | null;
   /** Increments whenever SSE/poll delivers a new event for this channel, triggering live refresh. */
   refreshSeq?: number;
   /** Increments when the user triggers the `stopActiveBranch` shortcut. */
@@ -174,6 +195,15 @@ export interface ChatViewProps {
   queuedPrompt?: { id: number; text: string } | null;
 }
 
+const EMPTY_MESSAGES: ChatMessage[] = [];
+
+function formatMessage(template: string, vars?: Record<string, string | number>): string {
+  if (!vars) return template;
+  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+    name in vars ? String(vars[name]) : match,
+  );
+}
+
 export function ChatView({
   api,
   bridge = hostBridge,
@@ -184,6 +214,7 @@ export function ChatView({
   bots,
   locale = "zh-CN",
   enterprisePaused,
+  channelKind = null,
   refreshSeq = 0,
   stopBranchSignal = 0,
   renderRichContent,
@@ -231,8 +262,12 @@ export function ChatView({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
-  const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [activityRuns, setActivityRuns] = useState<ChannelActivityRun[]>([]);
+  const [localRefreshSeq, setLocalRefreshSeq] = useState(0);
+  const pollActivityNowRef = useRef<(() => void) | null>(null);
+  const [exchange, setExchange] = useState<{ peerId: string; phase: A2AExchangePhase } | null>(
+    null,
+  );
   const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -453,6 +488,71 @@ export function ChatView({
     el.dataset.overflow = String(Number.isFinite(maxHeight) && next > maxHeight);
   }, [draft]);
 
+  // ---- Transcript projection (OutcomeGo-style timeline) ----
+  const isGroupChat = channelKind === "group";
+  const tv = useCallback(
+    (key: AppMessageKey, vars?: Record<string, string | number>) =>
+      formatMessage(translate(locale, key), vars),
+    [locale],
+  );
+  const transcriptMessages = detail?.messages ?? EMPTY_MESSAGES;
+  const mainMessages = useMemo(
+    () => transcriptMessages.filter((m) => !a2aProjectionFor(m)),
+    [transcriptMessages],
+  );
+  const mainIndexById = useMemo(
+    () => new Map(mainMessages.map((m, i) => [m.id, i])),
+    [mainMessages],
+  );
+  const timeline = useMemo(() => collapseA2ATimeline(transcriptMessages), [transcriptMessages]);
+  const groupActivity = useMemo(
+    () => (isGroupChat ? groupChatActivity(activityRuns, botsById, tv) : null),
+    [activityRuns, botsById, isGroupChat, tv],
+  );
+  const primaryRun =
+    activityRuns.find((run) => run.status === "running") ?? activityRuns[0] ?? undefined;
+  const wantsThinking = groupActivity
+    ? groupActivity.workers.length + groupActivity.readers.length > 0
+    : Boolean(primaryRun);
+  const thinkingPhase = useThinkingPresence(wantsThinking, isGroupChat ? 160 : 140);
+  const thinkingText = groupActivity
+    ? groupActivity.text
+    : tv(thinkingActivityKey(primaryRun));
+  const heldThinking = useRef<{ channelId: string | null; text: string; botId: string | null }>({
+    channelId,
+    text: thinkingText,
+    botId: null,
+  });
+  if (wantsThinking || heldThinking.current.channelId !== channelId) {
+    heldThinking.current = {
+      channelId,
+      text: thinkingText,
+      botId: primaryRun?.botId ?? defaultBotId ?? null,
+    };
+  }
+  const thinkingBot = heldThinking.current.botId
+    ? botsById.get(heldThinking.current.botId)
+    : undefined;
+  const thinkingMounted = thinkingPhase !== "hidden";
+
+  // Messages that arrive after the first render of a channel get the bubble entrance animation.
+  const seenMessagesRef = useRef<{ channelId: string | null; ids: Set<string> }>({
+    channelId: null,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (!detail || detail.channelId !== channelId) return;
+    const ids = new Set(detail.messages.map((m) => m.id));
+    // Optimistic bubbles already animated in; their delivered message must not pop in again.
+    for (const entry of queuedEntries) {
+      if (entry.channelId === channelId) ids.add(`nonce:${entry.nonce}`);
+    }
+    if (seenMessagesRef.current.channelId === channelId) {
+      for (const id of seenMessagesRef.current.ids) if (id.startsWith("nonce:")) ids.add(id);
+    }
+    seenMessagesRef.current = { channelId, ids };
+  }, [channelId, detail, queuedEntries]);
+
   // Stick-to-bottom scrolling: follow new content while the reader is at the bottom,
   // and always jump to the bottom after the user sends a message.
   const streamRef = useRef<HTMLDivElement | null>(null);
@@ -477,7 +577,7 @@ export function ChatView({
   }, [channelId]);
 
   const lastMessage = detail?.messages[detail.messages.length - 1];
-  const streamContentKey = `${detail?.channelId ?? ""}:${detail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${lastMessage?.toolCalls?.length ?? 0}:${queuedEntries.length}`;
+  const streamContentKey = `${detail?.channelId ?? ""}:${detail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${queuedEntries.length}:${thinkingMounted}`;
   useLayoutEffect(() => {
     if (!forceScrollRef.current && !stickToBottomRef.current) return;
     forceScrollRef.current = false;
@@ -645,7 +745,46 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [api, authScope, channelId, refreshSeq]);
+  }, [api, authScope, channelId, refreshSeq, localRefreshSeq]);
+
+  // Live bot activity (thinking / tool captions). When a run finishes, re-read the
+  // history so the reply replaces the thinking row even if its event is delayed.
+  useEffect(() => {
+    setActivityRuns([]);
+    setExchange(null);
+    if (!api?.getChannelActivity || !channelId) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let previousActive = 0;
+    const tick = async () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = undefined;
+      try {
+        const runs = await api.getChannelActivity!(channelId);
+        if (cancelled) return;
+        const active = runs.filter(isActiveRun);
+        setActivityRuns((prev) =>
+          JSON.stringify(prev) === JSON.stringify(active) ? prev : active,
+        );
+        if (active.length < previousActive) setLocalRefreshSeq((n) => n + 1);
+        previousActive = active.length;
+      } catch {
+        // Activity is best-effort; keep the last known state.
+      } finally {
+        if (!cancelled) {
+          const hidden = typeof document !== "undefined" && document.hidden;
+          timer = window.setTimeout(() => void tick(), hidden ? 5_000 : previousActive ? 800 : 1_500);
+        }
+      }
+    };
+    pollActivityNowRef.current = () => void tick();
+    void tick();
+    return () => {
+      cancelled = true;
+      pollActivityNowRef.current = null;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [api, channelId, refreshSeq]);
 
   const handleStopRelay = async () => {
     if (!api || !channelId || !detail?.relay?.active) return;
@@ -737,6 +876,8 @@ export function ChatView({
       setReplyTo(null);
       setPendingFiles([]);
       setMentionQuery(null);
+      // A new turn usually starts right away; show its thinking row without waiting a poll cycle.
+      window.setTimeout(() => pollActivityNowRef.current?.(), 250);
     } catch {
       setAttachError(t("durableQueueEnqueueFailed"));
     } finally {
@@ -770,7 +911,19 @@ export function ChatView({
     );
   };
 
-  const channelPendingQueue = queuedEntries.filter((entry) => entry.channelId === channelId);
+  const deliveredNonces = new Set(
+    transcriptMessages.map((m) => m.nonce).filter((n): n is string => Boolean(n)),
+  );
+  const channelQueue = queuedEntries.filter(
+    (entry) => entry.channelId === channelId && !deliveredNonces.has(entry.nonce),
+  );
+  // A normal in-flight send renders as an optimistic outgoing bubble; only failed or
+  // retrying entries surface the durable-queue recovery card.
+  const isInFlight = (entry: DurableSendEntry) =>
+    entry.retryCount === 0 &&
+    (entry.status === "queued" || entry.status === "uploading" || entry.status === "sending");
+  const inFlightQueue = channelQueue.filter(isInFlight);
+  const channelPendingQueue = channelQueue.filter((entry) => !isInFlight(entry));
 
   if (loading && !detail) {
     return (
@@ -780,6 +933,146 @@ export function ChatView({
       </div>
     );
   }
+
+  const renderMessageRow = (
+    msg: ChatMessage,
+    options: {
+      position: ReturnType<typeof messageGroupPosition>;
+      gutter: boolean;
+      interactive: boolean;
+      entering?: boolean;
+    },
+  ) => {
+    const isContextMenuOpen = options.interactive && contextMenu?.message.id === msg.id;
+    const from = msg.senderKind === "user" ? "user" : msg.senderKind === "system" ? "system" : "assistant";
+    const sender = resolveBotForMessage(msg);
+    const senderDisplayName = resolveSenderDisplayName(msg);
+    const attachments =
+      msg.attachments && msg.attachments.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5 pt-1.5">
+          {msg.attachments.map((att) => (
+            <button
+              key={att.id}
+              type="button"
+              onClick={() =>
+                onPreviewAttachment?.({
+                  id: att.id,
+                  assetSha256: att.sha256,
+                  name: att.name,
+                  mimeType: att.mimeType,
+                  sizeLabel: formatByteSize(att.byteSize),
+                  url: att.url,
+                  bytes: att.bytes,
+                  textContent: att.previewText,
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] bg-[var(--bg-canvas-elevated)] text-caption text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+              <span className="truncate max-w-[180px]">{att.name}</span>
+              <Eye className="w-3 h-3 text-[var(--text-tertiary)]" strokeWidth={1.75} />
+            </button>
+          ))}
+        </div>
+      ) : null;
+    return (
+      <MessageBubbleRow
+        key={msg.id}
+        from={from}
+        groupPosition={options.position}
+        gutter={
+          options.gutter && msg.senderKind === "bot"
+            ? { bot: sender, name: senderDisplayName }
+            : null
+        }
+        entering={options.entering}
+        data-testid={`chat-message-${msg.id}`}
+        data-sender-kind={msg.senderKind === "user" ? "user" : "bot"}
+        data-context-menu-open={isContextMenuOpen ? "true" : undefined}
+        className={msg.senderKind === "user" ? undefined : "bs-chat-bot-message"}
+        onContextMenu={
+          options.interactive ? (event) => handleOpenMessageContextMenu(event, msg) : undefined
+        }
+        header={
+          msg.replyTo ? (
+            <div className="bs-message-reply-preview" style={{ alignSelf: from === "user" ? "flex-end" : "flex-start" }}>
+              <Reply className="size-3 shrink-0" />
+              <span className="shrink-0 font-medium">{msg.replyTo.senderName}</span>
+              <span className="truncate">{msg.replyTo.excerpt}</span>
+            </div>
+          ) : null
+        }
+        bubble={
+          <>
+            {msg.content && renderMarkdown(msg.content, msg.senderKind === "user")}
+            {attachments}
+          </>
+        }
+        actions={
+          options.interactive ? (
+            <>
+              <button
+                type="button"
+                className="bs-message-action"
+                aria-label={t("chatQuoteBtn")}
+                title={t("chatReplyAction")}
+                onClick={() => handleReplyMessage(msg)}
+              >
+                <Reply strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                className="bs-message-action"
+                aria-label={t("copy")}
+                title={t("copy")}
+                onClick={() => void handleCopyMessage(msg)}
+              >
+                <Copy strokeWidth={1.75} />
+              </button>
+            </>
+          ) : null
+        }
+        footer={
+          <>
+            {msg.card && (
+              <div className="w-full pt-1.5" style={{ maxWidth: "min(100%, 640px)" }}>
+                <ChatCardRenderer
+                  card={msg.card}
+                  locale={locale}
+                  disabled={enterprisePaused || !options.interactive}
+                  onAction={(action) => handleCardAction(msg.id, action)}
+                  onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
+                />
+              </div>
+            )}
+            {msg.senderKind === "user" && msg.readReceipt && (
+              <div className="flex items-center gap-1 pr-2.5 text-micro text-[var(--text-tertiary)]">
+                <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </div>
+            )}
+          </>
+        }
+      />
+    );
+  };
+
+  const exchangeMessages = exchange
+    ? selectA2AExchangeMessages(transcriptMessages, exchange.peerId).map((m) => ({
+        ...m,
+        metadata: null,
+      }))
+    : [];
+  const exchangeSelf = defaultBotId ? botsById.get(defaultBotId) : undefined;
+  const exchangePeer = exchange ? botsById.get(exchange.peerId) : undefined;
+  const exchangePeerName =
+    exchangePeer?.name ??
+    (exchange
+      ? transcriptMessages
+          .map((m) => a2aProjectionFor(m))
+          .find((p) => p?.peerId === exchange.peerId)?.peerName
+      : null) ??
+    t("a2aAgentFallback");
+  const exchangeSelfName = exchangeSelf?.name ?? channelTitle;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col relative">
@@ -887,219 +1180,129 @@ export function ChatView({
             </Card>
           )}
 
-          {/* Conversation Messages */}
-          {detail && detail.messages.length > 0 ? (
-            detail.messages.map((msg) => {
-              const isContextMenuOpen = contextMenu?.message.id === msg.id;
-
-              if (msg.senderKind === "user") {
-                return (
-                  <div key={msg.id} className="flex flex-col items-end gap-1">
-                    {msg.replyTo && (
-                      <div className="text-micro text-[var(--text-tertiary)] px-2">
-                        {t("chatQuotePrefix")} {msg.replyTo.senderName}: {msg.replyTo.excerpt}
-                      </div>
-                    )}
-                    <div
-                      data-testid={`chat-message-${msg.id}`}
-                      data-sender-kind="user"
-                      data-context-menu-open={isContextMenuOpen ? "true" : undefined}
-                      onContextMenu={(event) => handleOpenMessageContextMenu(event, msg)}
-                      className="max-w-[78%] px-4 py-2.5 text-body text-[var(--text-primary)] border border-[var(--border-hairline)] space-y-2"
-                      style={{
-                        background: "var(--chat-user-bg)",
-                        borderRadius: "16px 16px 4px 16px",
+          {/* Conversation transcript (bubbles, A2A rows, thinking slot) */}
+          {timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 ? (
+            <div className="bs-transcript" data-testid="chat-transcript">
+              {timeline.map((entry, index) => (
+                <Fragment key={entry.id}>
+                  {shouldShowIdleGapTimestamp(timeline[index - 1]?.createdAt, entry.createdAt) && (
+                    <IdleGapTimestamp
+                      createdAt={entry.createdAt}
+                      first={index === 0}
+                      label={formatIdleGapTimestamp(entry.createdAt, locale, {
+                        today: t("timestampToday"),
+                        yesterday: t("timestampYesterday"),
+                      })}
+                    />
+                  )}
+                  {entry.type === "a2a" ? (
+                    <A2AActivityRow
+                      count={entry.messages.length}
+                      direction={entry.direction}
+                      peer={entry.peerId ? botsById.get(entry.peerId) : undefined}
+                      peerName={entry.peerName ?? t("a2aAnotherAgent")}
+                      onOpen={
+                        entry.peerId
+                          ? () => setExchange({ peerId: entry.peerId as string, phase: "entering" })
+                          : undefined
+                      }
+                      labels={{
+                        from: t("a2aMessageFrom"),
+                        messaged: t("a2aMessaged"),
+                        messagesWith: tv("a2aMessagesWith", { count: entry.messages.length }),
+                        open: tv("a2aOpenExchange", {
+                          name:
+                            (entry.peerId ? botsById.get(entry.peerId)?.name : undefined) ??
+                            entry.peerName ??
+                            t("a2aAnotherAgent"),
+                        }),
                       }}
-                    >
-                      {msg.content && renderMarkdown(msg.content, true)}
-                      {msg.attachments && msg.attachments.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {msg.attachments.map((att) => (
-                            <button
-                              key={att.id}
-                              type="button"
-                              onClick={() =>
-                                onPreviewAttachment?.({
-                                  id: att.id,
-                                  assetSha256: att.sha256,
-                                  name: att.name,
-                                  mimeType: att.mimeType,
-                                  sizeLabel: formatByteSize(att.byteSize),
-                                  url: att.url,
-                                  bytes: att.bytes,
-                                  textContent: att.previewText,
-                                })
-                              }
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-canvas-elevated)] text-caption text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] cursor-pointer"
+                    />
+                  ) : (
+                    renderMessageRow(entry.message, {
+                      position: appendThinkingIndicatorToGroup(
+                        messageGroupPosition(mainMessages, mainIndexById.get(entry.message.id) ?? -1),
+                        !isGroupChat &&
+                          thinkingMounted &&
+                          index === timeline.length - 1 &&
+                          entry.message.senderKind === "bot" &&
+                          (!entry.message.senderBotId ||
+                            !thinkingBot ||
+                            entry.message.senderBotId === thinkingBot.id),
+                      ),
+                      gutter: isGroupChat,
+                      interactive: true,
+                      entering:
+                        seenMessagesRef.current.channelId === channelId &&
+                        !seenMessagesRef.current.ids.has(entry.message.id) &&
+                        !(
+                          entry.message.nonce &&
+                          seenMessagesRef.current.ids.has(`nonce:${entry.message.nonce}`)
+                        ),
+                    })
+                  )}
+                </Fragment>
+              ))}
+              {inFlightQueue.map((entry, index) => (
+                <MessageBubbleRow
+                  key={`pending-${entry.nonce}`}
+                  from="user"
+                  groupPosition="single"
+                  entering
+                  data-testid={`chat-pending-${entry.nonce}`}
+                  data-pending=""
+                  aria-busy
+                  className="bs-message-pending"
+                  bubble={
+                    <>
+                      {entry.content && renderMarkdown(entry.content, true)}
+                      {entry.attachments.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1.5">
+                          {entry.attachments.map((att) => (
+                            <span
+                              key={`${entry.nonce}-${att.name}`}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[10px] bg-[var(--bg-canvas-elevated)] text-caption"
                             >
                               <FileText className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
                               <span className="truncate max-w-[180px]">{att.name}</span>
-                              <Eye className="w-3 h-3 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-                            </button>
+                            </span>
                           ))}
                         </div>
                       )}
-                    </div>
-                    {msg.readReceipt && (
-                      <div className="flex items-center gap-1 text-micro text-[var(--text-tertiary)] tabular-nums">
-                        <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-
-              const sender = resolveBotForMessage(msg);
-              const senderDisplayName = resolveSenderDisplayName(msg);
-              const showThought = Boolean(expandedThinking[msg.id]);
-
-              return (
-                <article
-                  key={msg.id}
-                  data-testid={`chat-message-${msg.id}`}
-                  data-sender-kind="bot"
-                  data-context-menu-open={isContextMenuOpen ? "true" : undefined}
-                  onContextMenu={(event) => handleOpenMessageContextMenu(event, msg)}
-                  className="bs-chat-bot-message space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <BotAvatar icon={sender?.icon} color={sender?.color} size={24}>
-                        <span
-                          className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[11px] font-semibold"
-                          style={{
-                            background: botToneVar(sender?.color),
-                            color: "var(--avatar-fg)",
-                          }}
-                        >
-                          {senderDisplayName.slice(0, 1).toUpperCase()}
-                        </span>
-                      </BotAvatar>
-                      <span className="text-body-sm font-medium text-[var(--text-primary)]">
-                        {senderDisplayName}
+                    </>
+                  }
+                  footer={
+                    index === inFlightQueue.length - 1 ? (
+                      <span
+                        className="bs-delivery-sending"
+                        role="status"
+                        aria-label={
+                          entry.status === "uploading"
+                            ? t("durableQueueUploading")
+                            : t("durableQueueSending")
+                        }
+                      >
+                        <span />
                       </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleReplyMessage(msg)}
-                      className="inline-flex items-center gap-1 text-micro text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      <CornerUpLeft className="w-3 h-3" strokeWidth={1.75} />
-                      {t("chatQuoteBtn")}
-                    </button>
-                  </div>
-
-                  {/* Collapsible Thinking & Tool Call Pills */}
-                  {(msg.thinkingDurationSec || (msg.toolCalls && msg.toolCalls.length > 0)) && (
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {msg.thinkingDurationSec && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedThinking((p) => ({ ...p, [msg.id]: !p[msg.id] }))
-                            }
-                            className="cursor-pointer"
-                          >
-                            <Badge tone="neutral">
-                              <Sparkles className="w-3 h-3" strokeWidth={1.75} />
-                              {t("chatThinkingLabel")} · {msg.thinkingDurationSec}s
-                            </Badge>
-                          </button>
-                        )}
-                        {msg.toolCalls?.map((tc) => {
-                          const isOpen =
-                            expandedTools[tc.id] ??
-                            (tc.status === "error" || tc.status === "waiting_approval");
-                          return (
-                            <button
-                              key={tc.id}
-                              type="button"
-                              onClick={() =>
-                                setExpandedTools((p) => ({ ...p, [tc.id]: !isOpen }))
-                              }
-                              className="cursor-pointer"
-                            >
-                              <Badge
-                                tone={
-                                  tc.status === "error"
-                                    ? "danger"
-                                    : tc.status === "waiting_approval"
-                                      ? "warning"
-                                      : "success"
-                                }
-                                dot
-                              >
-                                <Wrench className="w-3 h-3" strokeWidth={1.75} />
-                                {tc.summary} · {(tc.durationMs / 1000).toFixed(1)}s
-                                {isOpen ? (
-                                  <ChevronDown className="w-3 h-3" />
-                                ) : (
-                                  <ChevronRight className="w-3 h-3" />
-                                )}
-                              </Badge>
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {showThought && msg.thinkingSummary && (
-                        <div className="pl-3 border-l-2 border-[var(--border-strong)] text-body-sm text-[var(--text-secondary)]">
-                          {msg.thinkingSummary}
-                        </div>
-                      )}
-
-                      {msg.toolCalls?.map((tc) => {
-                        const isOpen =
-                          expandedTools[tc.id] ??
-                          (tc.status === "error" || tc.status === "waiting_approval");
-                        if (!isOpen) return null;
-                        return (
-                          <div
-                            key={`${tc.id}-detail`}
-                            className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] overflow-hidden"
-                            style={{ background: "var(--tool-card-bg)" }}
-                          >
-                            <div className="px-3 py-1.5 text-caption font-mono text-[var(--text-secondary)] border-b border-[var(--border-hairline)]">
-                              {tc.toolName}
-                            </div>
-                            <div
-                              className="p-3 text-code text-[var(--text-secondary)] space-y-1"
-                              style={{ background: "var(--code-block-bg)" }}
-                            >
-                              {tc.paramsPreview && (
-                                <div>
-                                  {t("chatToolParamsLabel")} {tc.paramsPreview}
-                                </div>
-                              )}
-                              {tc.resultPreview && (
-                                <div>
-                                  {t("chatToolResultLabel")} {tc.resultPreview}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Editorial frameless Bot response (lazy rich Markdown) */}
-                  {renderMarkdown(msg.content, false)}
-
-                  {/* Interactive Card Family */}
-                  {msg.card && (
-                    <ChatCardRenderer
-                      card={msg.card}
-                      locale={locale}
-                      disabled={enterprisePaused}
-                      onAction={(action) => handleCardAction(msg.id, action)}
-                      onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
-                    />
-                  )}
-                </article>
-              );
-            })
+                    ) : null
+                  }
+                />
+              ))}
+              {thinkingMounted && (
+                <BotThinkingSlot
+                  bot={thinkingBot}
+                  phase={thinkingPhase}
+                  text={heldThinking.current.text}
+                  group={isGroupChat}
+                  groupStart={
+                    isGroupChat && mainMessages.length > 0 && mainMessages.at(-1)?.senderKind !== "bot"
+                  }
+                  groupActivity={
+                    groupActivity ? { ...groupActivity, text: heldThinking.current.text } : undefined
+                  }
+                />
+              )}
+            </div>
           ) : (
             <Card className="p-6 text-center space-y-1.5">
               <div className="text-h2 text-[var(--text-primary)]">{channelTitle}</div>
@@ -1362,6 +1565,45 @@ export function ChatView({
           </div>
         </div>
       </form>
+
+      {exchange && exchangeMessages.length > 0 && (
+        <A2AExchangeSheet
+          phase={exchange.phase}
+          label={tv("a2aExchangeLabel", { name: `${exchangeSelfName} ↔ ${exchangePeerName}` })}
+          self={{ bot: exchangeSelf, name: exchangeSelfName }}
+          peer={{ bot: exchangePeer, name: exchangePeerName }}
+          viewOnlyLabel={t("a2aViewOnly")}
+          closeLabel={t("a2aCloseChat")}
+          onClose={() => setExchange((cur) => (cur ? { ...cur, phase: "exiting" } : cur))}
+          onAnimationEnd={() =>
+            setExchange((cur) =>
+              !cur ? cur : cur.phase === "exiting" ? null : cur.phase === "entering" ? { ...cur, phase: "open" } : cur,
+            )
+          }
+        >
+          <div className="max-w-[760px] mx-auto bs-transcript">
+            {exchangeMessages.map((msg, index) => (
+              <Fragment key={msg.id}>
+                {shouldShowIdleGapTimestamp(exchangeMessages[index - 1]?.createdAt, msg.createdAt) && (
+                  <IdleGapTimestamp
+                    createdAt={msg.createdAt}
+                    first={index === 0}
+                    label={formatIdleGapTimestamp(msg.createdAt, locale, {
+                      today: t("timestampToday"),
+                      yesterday: t("timestampYesterday"),
+                    })}
+                  />
+                )}
+                {renderMessageRow(msg, {
+                  position: messageGroupPosition(exchangeMessages, index),
+                  gutter: true,
+                  interactive: false,
+                })}
+              </Fragment>
+            ))}
+          </div>
+        </A2AExchangeSheet>
+      )}
 
       <ContextMenuPopover
         open={contextMenu !== null}

@@ -531,6 +531,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
           api={liveApi}
           channelId="chan-snow"
           channelTitle="雪兔"
+          channelKind="group"
           defaultBotId="bot-snow"
           bots={[
             {
