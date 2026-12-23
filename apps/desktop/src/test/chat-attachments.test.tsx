@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
 import { ChatView } from "../features/chat/ChatView";
+import { attachmentCaption } from "../features/chat/ChatAttachments";
 import {
   fileGlyphVariant,
   formatAttachmentSize,
@@ -18,6 +19,13 @@ import {
 import type { ChatMessage, PreviewDocumentTarget } from "../lib/types";
 
 const originalCreateObjectURL = URL.createObjectURL;
+it("hides only redundant file, image and video captions", () => {
+  const files = ["report.md", "图.png", "clip.mp4"].map(name => ({ name }));
+  for (const { name } of files) expect(attachmentCaption(name, files)).toBe("");
+  expect(attachmentCaption("report.md\r\n图.png\nclip.mp4", files)).toBe("");
+  expect(attachmentCaption("Read report.md", files)).toBe("Read report.md");
+  expect(attachmentCaption("report.md")).toBe("report.md");
+});
 const originalRevokeObjectURL = URL.revokeObjectURL;
 let objectUrlSeq = 0;
 
@@ -243,7 +251,7 @@ describe("sent message attachments", () => {
       channelId: "chan-attachments",
       senderKind: "user",
       senderName: "You",
-      content: "",
+      content: "brief.docx",
       createdAt: new Date().toISOString(),
       attachments: [
         { id: "a1", sha256: "a".repeat(64), name: "chart.png", mimeType: "image/png", byteSize: 4 },

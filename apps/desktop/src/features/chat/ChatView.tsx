@@ -86,6 +86,7 @@ import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
 import { conversationTargets, useConversationStop } from "./ConversationStop";
 import {
   ComposerAttachmentTray,
+  attachmentCaption,
   MessageAttachments,
   PendingMessageAttachments,
   type AttachmentLabels,
@@ -1512,7 +1513,8 @@ export function ChatView({
     const showDesktopJob = Boolean(
       options.interactive && msg.senderKind === "bot" && api && msg.metadata?.desktopJob != null,
     );
-    const hasBubble = hasPresentation || (!showDesktopJob && Boolean(msg.content));
+    const caption = attachmentCaption(msg.content, msg.attachments);
+    const hasBubble = hasPresentation || (!showDesktopJob && Boolean(caption));
     return (
       <MessageBubbleRow
         key={options.rowKey ?? msg.id}
@@ -1549,10 +1551,10 @@ export function ChatView({
             {msg.senderKind === "bot" && msg.presentation && renderPresentation ? (
               renderPresentation(msg.presentation)
             ) : options.streamed ? (
-              renderStreamContent(msg.content, false)
+              renderStreamContent(caption, false)
             ) : (
-              msg.content &&
-              renderMarkdown(msg.content, msg.senderKind === "user", {
+              caption &&
+              renderMarkdown(caption, msg.senderKind === "user", {
                 richBlocks: msg.senderKind === "bot",
                 streaming: false,
               })
@@ -1857,7 +1859,7 @@ export function ChatView({
                       <PendingMessageAttachments attachments={entry.attachments} />
                     ) : undefined
                   }
-                  bubble={entry.content ? renderMarkdown(entry.content, true) : null}
+                  bubble={attachmentCaption(entry.content, entry.attachments) ? renderMarkdown(entry.content, true) : null}
                   status={
                     <span
                       className="bs-delivery-sending"

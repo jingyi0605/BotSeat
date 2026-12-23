@@ -25,6 +25,16 @@ export interface AttachmentLabels {
 export const isImageAttachment = (name: string, mimeType: string) =>
   classifyAttachmentKind(name, mimeType) === "image";
 
+/** Older messages use the attachment name as their searchable fallback text. */
+export function attachmentCaption(text: string, files?: readonly { name: string }[]) {
+  if (!files?.length) return text;
+  const names = new Set(files.map(({ name }) => name.trim().normalize()));
+  const caption = text.trim().normalize();
+  if (names.has(caption)) return "";
+  const lines = caption.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return lines.every((line) => names.has(line)) ? "" : text;
+}
+
 /** Object URL for local bytes, revoked when the bytes change or the owner unmounts. */
 function useObjectUrl(bytes: Uint8Array | undefined, mimeType: string): string | null {
   const [url, setUrl] = useState<string | null>(null);
