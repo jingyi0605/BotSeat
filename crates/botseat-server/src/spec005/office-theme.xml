@@ -1,0 +1,28 @@
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="BotSeat">
+ <a:themeElements>
+  <a:clrScheme name="BotSeat">
+   <a:dk1><a:srgbClr val="143451"/></a:dk1>
+   <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+   <a:dk2><a:srgbClr val="284C60"/></a:dk2>
+   <a:lt2><a:srgbClr val="EEF3F6"/></a:lt2>
+   <a:accent1><a:srgbClr val="24598B"/></a:accent1>
+   <a:accent2><a:srgbClr val="179679"/></a:accent2>
+   <a:accent3><a:srgbClr val="9F5F23"/></a:accent3>
+   <a:accent4><a:srgbClr val="845CAA"/></a:accent4>
+   <a:accent5><a:srgbClr val="627B91"/></a:accent5>
+   <a:accent6><a:srgbClr val="CA5D64"/></a:accent6>
+   <a:hlink><a:srgbClr val="2360BA"/></a:hlink>
+   <a:folHlink><a:srgbClr val="613395"/></a:folHlink>
+  </a:clrScheme>
+  <a:fontScheme name="Office">
+   <a:majorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+   <a:minorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+  </a:fontScheme>
+  <a:fmtScheme name="Office">
+   <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+   <a:lnStyleLst><a:ln w="6350"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+   <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+   <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+  </a:fmtScheme>
+ </a:themeElements>
+</a:theme>

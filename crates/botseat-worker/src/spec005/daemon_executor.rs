@@ -487,10 +487,12 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 ));
             };
 
-            let structured_type = args
-                .get("type")
-                .and_then(Value::as_str)
-                .filter(|t| matches!(*t, "presentation" | "question" | "secret"));
+            let structured_type = args.get("type").and_then(Value::as_str).filter(|t| {
+                matches!(
+                    *t,
+                    "presentation" | "question" | "secret" | "file" | "desktop_job"
+                )
+            });
 
             if let Some(stype) = structured_type {
                 let Some(client) = &self.internal_client else {

@@ -755,7 +755,7 @@ fn tool_read_channel_attachment() -> ToolDescriptor {
     desc(
         "ReadChannelAttachment",
         "internal:chat",
-        "Read the actual content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PDF text, and image preview).",
+        "Read the actual content of a file attached to this conversation or indexed in this bot's library by its assetSha256 (supports text, code, CSV, Markdown, DOCX, XLSX, PPTX, PDF text, and image preview).",
         json!({
             "type": "object",
             "properties": {

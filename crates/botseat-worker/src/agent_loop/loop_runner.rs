@@ -98,18 +98,25 @@ impl DynamicToolCatalog {
                 ToolDescriptor {
                     name: "SendToUser".into(),
                     namespace: "core".into(),
-                    description: "Send a text message or structured card (`presentation`, `question`, `secret`) directly to the user in the active channel".into(),
+                    description: "Send a message, downloadable file, desktop job request or structured card directly to the active channel".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
                             "type": {
                                 "type": "string",
-                                "enum": ["text", "presentation", "question", "secret"],
-                                "description": "Payload type (default: text). Use `presentation` (requires `presentation`), `question` (requires `prompt`, optional `options`/`multiSelect`), or `secret` (requires `name`, `prompt`)."
+                                "enum": ["text", "file", "desktop_job", "presentation", "question", "secret"],
+                                "description": "Use file for direct attachments without sandbox; desktop_job only in a private chat for sandboxed local Python or LibreOffice. Default text. Use `presentation` (requires `presentation`), `question` (requires `prompt`, optional `options`/`multiSelect`), or `secret` (requires `name`, `prompt`)."
                             },
+                            "fileName": {"type":"string","description":"Output basename including extension for file or desktop_job."},
+                            "content": {"type":"string","description":"Full UTF-8 content for md, txt, json, csv, html, docx. For native Word formatting use #, ## or ### headings, - or 1. list items, and pipe tables with a |---|---| separator row."},
+                            "sheets": {"type":"array","description":"For xlsx: worksheets with name and rows of scalar values. First row is the header.","items":{"type":"object","properties":{"name":{"type":"string"},"rows":{"type":"array","items":{"type":"array","items":{}}}},"required":["name","rows"]}},
+                            "slides":{"type":"array","description":"For pptx: one title and newline-separated body per slide.","items":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"]}},
+                            "engine":{"type":"string","enum":["python","libreoffice"],"description":"For desktop_job. LibreOffice converts one input to pdf, png, docx, xlsx, pptx, odt, ods or odp."},
+                            "script":{"type":"string","description":"Only for Python. Read files by their input names in cwd. Write one file to the path in sys.argv[1]. No installation or unrelated actions."},
+                            "inputs":{"type":"array","description":"For desktop_job: files attached in this chat. Use their exact names and hashes.","items":{"type":"object","properties":{"fileName":{"type":"string"},"sha256":{"type":"string"}},"required":["fileName","sha256"]}},
                             "text": {
                                 "type": "string",
-                                "description": "Message text to deliver when type is omitted or `text`"
+                                "description": "Message body for text delivery, or an optional caption for a file."
                             },
                             "presentation": {
                                 "type": "object",

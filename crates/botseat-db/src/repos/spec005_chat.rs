@@ -1579,8 +1579,32 @@ impl Spec005ChatRepo {
         metadata: Value,
     ) -> Result<(ChannelMessage, bool), DbError> {
         let mut tx = self.pool.begin().await?;
-        check_source_run(&mut tx, source_run_id).await?;
-        lock_channel_in_tx(&mut tx, channel_id).await?;
+        let result = Self::append_agent_message_in_tx(
+            &mut tx,
+            channel_id,
+            sender_bot_id,
+            source_run_id,
+            content,
+            client_id,
+            metadata,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Let attachment delivery commit the message and its library entry together.
+    pub async fn append_agent_message_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        channel_id: Uuid,
+        sender_bot_id: Option<Uuid>,
+        source_run_id: Option<Uuid>,
+        content: &str,
+        client_id: Option<&str>,
+        metadata: Value,
+    ) -> Result<(ChannelMessage, bool), DbError> {
+        check_source_run(tx, source_run_id).await?;
+        lock_channel_in_tx(tx, channel_id).await?;
 
         let clean_cid = client_id.map(str::trim).filter(|s| !s.is_empty());
         if let Some(cid) = clean_cid
@@ -1596,10 +1620,9 @@ impl Spec005ChatRepo {
             )
             .bind(channel_id)
             .bind(cid)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?
         {
-            tx.commit().await?;
             return Ok((row_to_message(&existing)?, true));
         }
 
@@ -1625,7 +1648,7 @@ impl Spec005ChatRepo {
         .bind(clean_cid.map(|_| "agent"))
         .bind(content)
         .bind(&metadata)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let msg = row_to_message(&row)?;
 
@@ -1643,11 +1666,11 @@ impl Spec005ChatRepo {
         .bind(sender_bot_id)
         .bind(msg.sequence)
         .bind(json!({ "messageId": msg.id }))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
         EventLogRepo::append_in_tx(
-            &mut tx,
+            tx,
             &NewEvent {
                 topic: event_topics::CHANNEL_MESSAGE_CREATED.to_owned(),
                 entity_id: Some(channel_id.to_string()),
@@ -1663,7 +1686,6 @@ impl Spec005ChatRepo {
         )
         .await?;
 
-        tx.commit().await?;
         Ok((msg, false))
     }
 }

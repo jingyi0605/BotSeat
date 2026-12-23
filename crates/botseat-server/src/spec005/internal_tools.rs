@@ -1991,6 +1991,17 @@ pub async fn post_internal_tool_call(
             let client_id = req.arguments.get("clientId").and_then(Value::as_str);
 
             match msg_type {
+                "file" | "desktop_job" => {
+                    if effective_is_subagent
+                        || is_background_automation_origin(effective_origin.as_deref())
+                    {
+                        return Err(ApiError::forbidden(
+                            "foreground_required",
+                            "File delivery requires a foreground chat",
+                        ));
+                    }
+                    super::delivery::send(&state, &bot, &ch, req.run_id, &req.arguments).await
+                }
                 "secret" => {
                     let secret_name = req
                         .arguments
@@ -2955,7 +2966,30 @@ fn slice_chars_paginated(
 fn extract_docx_text(raw_bytes: &[u8]) -> Option<String> {
     let cursor = std::io::Cursor::new(raw_bytes);
     let mut archive = zip::ZipArchive::new(cursor).ok()?;
-    let mut xml_file = archive.by_name("word/document.xml").ok()?;
+    read_office_xml(&mut archive, "word/document.xml")
+}
+
+fn extract_pptx_text(raw_bytes: &[u8]) -> Option<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(raw_bytes)).ok()?;
+    let mut slides = Vec::new();
+    for index in 1..=256 {
+        let Some(text) = read_office_xml(&mut archive, &format!("ppt/slides/slide{index}.xml"))
+        else {
+            break;
+        };
+        slides.push(text);
+    }
+    (!slides.is_empty()).then(|| slides.join("\n\n"))
+}
+
+fn read_office_xml(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    path: &str,
+) -> Option<String> {
+    let mut xml_file = archive.by_name(path).ok()?;
+    if xml_file.size() > 32 * 1024 * 1024 {
+        return None;
+    }
     let mut xml = String::new();
     std::io::Read::read_to_string(&mut xml_file, &mut xml).ok()?;
     let mut reader = quick_xml::Reader::from_str(&xml);
@@ -3158,11 +3192,15 @@ fn extract_channel_attachment_content(
         return Ok(res);
     }
 
-    // 2. DOCX
-    if (lower_name.ends_with(".docx")
-        || lower_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-        && let Some(text) = extract_docx_text(raw_bytes)
-    {
+    // 2. Office documents
+    let text = if lower_name.ends_with(".pptx") || lower_mime.contains("presentationml") {
+        extract_pptx_text(raw_bytes)
+    } else if lower_name.ends_with(".docx") || lower_mime.contains("wordprocessingml") {
+        extract_docx_text(raw_bytes)
+    } else {
+        None
+    };
+    if let Some(text) = text {
         let (content, total_chars, truncated) =
             slice_chars_paginated(&text, offset_chars, max_chars);
         return Ok(json!({

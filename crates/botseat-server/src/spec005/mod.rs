@@ -5,6 +5,8 @@ pub mod bots;
 pub mod caldav;
 pub mod calendar;
 pub mod channels;
+mod delivery;
+mod documents;
 pub mod internal_tools;
 pub mod reply_preview;
 pub mod routines;
@@ -22,6 +24,7 @@ use crate::state::AppState;
 
 /// Clone-friendly sub-state owned by `AppState` for Spec 005 features.
 pub struct Spec005State {
+    desktop_runners: delivery::DesktopRunners,
     pub reply_preview: Arc<ReplyPreviewBroker>,
     pub caldav: Arc<CalDavState>,
     pub ics_rate_limiter: Arc<SlidingRateLimiter>,
@@ -36,6 +39,7 @@ impl Default for Spec005State {
 impl Spec005State {
     pub fn new() -> Self {
         Self {
+            desktop_runners: Default::default(),
             reply_preview: Arc::new(ReplyPreviewBroker::new()),
             caldav: Arc::new(CalDavState::new()),
             ics_rate_limiter: Arc::new(SlidingRateLimiter::new()),
@@ -47,6 +51,12 @@ impl Spec005State {
 /// normalized to `/api/*` by `ApiV0NormalizeLayer`, and overlapping Spec 004 routes are untouched).
 pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
     router
+        .route("/api/desktop-jobs/pending", get(delivery::pending_jobs))
+        .route("/api/desktop-jobs/runner", post(delivery::runner))
+        .route(
+            "/api/channel-messages/{mid}/desktop-job/{action}",
+            post(delivery::desktop_job).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         // 1.1 Bots, Templates, Identity, Memory, Snapshots, Curation & Skills (`FP-026`, `FP-027`, `FP-029`)
         .route("/api/bots", get(bots::list_bots).post(bots::create_bot))
         .route(

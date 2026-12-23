@@ -598,6 +598,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rust_xlsxwriter",
  "serde",
  "serde_json",
  "sha2",

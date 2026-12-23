@@ -82,7 +82,7 @@ impl AssetStore {
     /// full upload in memory. Aborts and removes the temp file immediately on oversize.
     pub async fn store_stream<S, E>(
         &self,
-        pool: &PgPool,
+        pool: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
         mut stream: S,
         mime_type: &str,
         original_name: Option<&str>,
@@ -320,7 +320,7 @@ impl AssetStore {
 
     async fn commit_staged_file(
         &self,
-        pool: &PgPool,
+        pool: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
         tmp_path: &Path,
         sha256: &str,
         total_bytes: u64,
