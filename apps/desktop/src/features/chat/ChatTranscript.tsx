@@ -13,6 +13,7 @@ import {
 import { ArrowLeftRight, ChevronRight, LockKeyhole, Users } from "lucide-react";
 import { BotAvatar, botToneVar, PrimaryBotCrownBadge } from "../../components/brand/BotAvatar";
 import { robotPalette } from "../../components/brand/robotLooks";
+import { Spinner } from "../../components/ui";
 import { cn } from "../../lib/cn";
 import type { BotSummary } from "../../lib/types";
 import {
@@ -590,6 +591,46 @@ export function A2AExchangeSheet({
         </div>
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Loading conversation history
+// ---------------------------------------------------------------------------
+
+/**
+ * Animated placeholder shown while a channel's message history is being fetched.
+ * Uses shimmering message-bubble skeletons paired with a hairline spinner status
+ * line so opening or switching bots never flashes the empty-conversation prompt.
+ */
+export function ChatLoadingState({ label }: { label: string }) {
+  return (
+    <section
+      className="bs-chat-loading"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      data-testid="chat-loading-state"
+    >
+      <div className="bs-chat-loading-bubbles" aria-hidden="true">
+        <div className="bs-chat-loading-row" data-role="assistant">
+          <div className="bs-chat-loading-bubble" style={{ width: "62%", height: 54 }} />
+        </div>
+        <div className="bs-chat-loading-row" data-role="user">
+          <div className="bs-chat-loading-bubble" style={{ width: "44%", height: 38 }} />
+        </div>
+        <div className="bs-chat-loading-row" data-role="assistant">
+          <div className="bs-chat-loading-bubble" style={{ width: "74%", height: 68 }} />
+        </div>
+        <div className="bs-chat-loading-row" data-role="user">
+          <div className="bs-chat-loading-bubble" style={{ width: "36%", height: 36 }} />
+        </div>
+      </div>
+      <div className="bs-chat-loading-status">
+        <Spinner size={14} />
+        <span>{label}</span>
+      </div>
+    </section>
   );
 }
 
