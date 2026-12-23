@@ -54,6 +54,8 @@ pub struct LibraryScopeCounts {
 #[serde(rename_all = "camelCase")]
 pub struct LibraryTagFacet {
     pub tag: String,
+    pub key: String,
+    pub kind: &'static str,
     pub count: i64,
 }
 
@@ -205,6 +207,7 @@ impl LibraryRepo {
                     mime_type = COALESCE($6, mime_type),
                     system_tags = $7,
                     outcome_links = $8,
+                    pinned = CASE WHEN $9::timestamptz IS NOT NULL THEN false ELSE pinned END,
                     trashed_at = $9,
                     trash_purge_at = CASE WHEN $9::timestamptz IS NULL THEN NULL ELSE COALESCE($10, trash_purge_at) END,
                     bot_id = COALESCE(bot_id, $11),
@@ -328,31 +331,61 @@ impl LibraryRepo {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", s.to_lowercase()));
+            .map(|s| {
+                let escaped = s
+                    .to_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            });
 
         let outcome_link_filters: Vec<String> =
             target_outcome_ids.iter().map(|id| id.to_string()).collect();
 
-        let (sort_expr, order_clause) = match query.sort.as_str() {
-            "created" => ("created_at", "pinned DESC, created_at DESC, id DESC"),
-            "opened" => (
-                "COALESCE(last_opened_at, updated_at)",
-                "pinned DESC, COALESCE(last_opened_at, updated_at) DESC, id DESC",
-            ),
-            _ => ("updated_at", "pinned DESC, updated_at DESC, id DESC"),
+        let sort_expr = match query.sort.as_str() {
+            "created" => "le.created_at",
+            "opened" => "COALESCE(le.last_opened_at, TIMESTAMPTZ '0001-01-01 00:00:00+00')",
+            _ => "le.updated_at",
+        };
+        let order_clause = if is_trash {
+            format!("{sort_expr} DESC, le.id DESC")
+        } else {
+            format!("le.pinned DESC, {sort_expr} DESC, le.id DESC")
         };
 
-        let cur_pinned = query.cursor.as_ref().map(|c| c.pinned);
+        let cur_pinned = if is_trash {
+            None
+        } else {
+            query.cursor.as_ref().map(|c| c.pinned)
+        };
         let cur_ts = query.cursor.as_ref().map(|c| c.ts);
         let cur_id = query.cursor.as_ref().map(|c| c.id);
+        let effective_hidden_bot_ids: Vec<Uuid> =
+            if query.bot_id.is_none() && query.outcome_id.is_none() {
+                query.hidden_bot_ids.clone()
+            } else {
+                Vec::new()
+            };
+
+        let cursor_clause = if is_trash {
+            format!(
+                "($10::timestamptz IS NULL OR {sort_expr} < $10 OR ({sort_expr} = $10 AND le.id < $11))"
+            )
+        } else {
+            format!(
+                "($9::boolean IS NULL OR (le.pinned < $9) OR (le.pinned = $9 AND {sort_expr} < $10) OR (le.pinned = $9 AND {sort_expr} = $10 AND le.id < $11))"
+            )
+        };
 
         let sql = format!(
             r#"
-            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
-                   asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
-                   archived_at, archive_purge_at, created_at, updated_at
+            SELECT le.id, le.owner_id, le.bot_id, le.kind, le.source_kind, le.origin, le.dedupe_key, le.title, le.search_snippet,
+                   le.asset_sha256, le.file_name, le.mime_type, le.pinned, le.last_opened_at,
+                   le.system_tags, le.custom_tags, le.outcome_links, le.trashed_at, le.trash_purge_at,
+                   le.archived_at, le.archive_purge_at, le.created_at, le.updated_at
             FROM library_entries le
+            LEFT JOIN bots b ON b.id = le.bot_id
             WHERE le.owner_id = $1
               AND (
                   ($2 = true AND le.trashed_at IS NOT NULL)
@@ -369,9 +402,21 @@ impl LibraryRepo {
               AND (cardinality($5::text[]) = 0 OR le.custom_tags @> $5)
               AND (
                   $6::text IS NULL
-                  OR LOWER(le.title) LIKE $6
-                  OR LOWER(COALESCE(le.file_name, '')) LIKE $6
-                  OR LOWER(COALESCE(le.search_snippet, '')) LIKE $6
+                  OR LOWER(le.title) LIKE $6 ESCAPE '\'
+                  OR LOWER(COALESCE(le.file_name, '')) LIKE $6 ESCAPE '\'
+                  OR LOWER(COALESCE(le.search_snippet, '')) LIKE $6 ESCAPE '\'
+                  OR LOWER(COALESCE(b.name, '')) LIKE $6 ESCAPE '\'
+                  OR EXISTS (
+                      SELECT 1
+                      FROM unnest(le.custom_tags) AS ct
+                      WHERE LOWER(ct) LIKE $6 ESCAPE '\'
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId' AND o.owner_id = $1
+                      WHERE LOWER(o.title) LIKE $6 ESCAPE '\'
+                  )
               )
               AND (
                   cardinality($7::text[]) = 0
@@ -392,11 +437,11 @@ impl LibraryRepo {
                   )
               )
               AND (
-                  $9::boolean IS NULL
-                  OR (le.pinned < $9)
-                  OR (le.pinned = $9 AND {sort_expr} < $10)
-                  OR (le.pinned = $9 AND {sort_expr} = $10 AND le.id < $11)
+                  cardinality($14::uuid[]) = 0
+                  OR le.bot_id IS NULL
+                  OR NOT (le.bot_id = ANY($14::uuid[]))
               )
+              AND {cursor_clause}
             ORDER BY {order_clause}
             LIMIT $12
             "#
@@ -416,6 +461,7 @@ impl LibraryRepo {
             .bind(cur_id)
             .bind(limit + 1)
             .bind(is_archived)
+            .bind(&effective_hidden_bot_ids)
             .fetch_all(&self.pool)
             .await?;
 
@@ -427,16 +473,17 @@ impl LibraryRepo {
                 Some(last) => {
                     let ts = match query.sort.as_str() {
                         "created" => last.created_at,
-                        "opened" => last.last_opened_at.unwrap_or(last.updated_at),
+                        "opened" => last.last_opened_at.unwrap_or_else(|| {
+                            DateTime::parse_from_rfc3339("0001-01-01T00:00:00Z")
+                                .expect("valid epoch")
+                                .with_timezone(&Utc)
+                        }),
                         _ => last.updated_at,
                     };
+                    let pinned = !is_trash && last.pinned;
                     let cur = LibraryCursor {
-                        pinned: last.pinned,
-                        pinned_at: if last.pinned {
-                            Some(last.updated_at)
-                        } else {
-                            None
-                        },
+                        pinned,
+                        pinned_at: if pinned { Some(last.updated_at) } else { None },
                         ts,
                         id: last.id,
                     };
@@ -452,17 +499,63 @@ impl LibraryRepo {
         let sc_row = sqlx::query(
             r#"
             SELECT
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL)::bigint AS all_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL AND kind = 'note')::bigint AS notes_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL AND kind = 'file' AND origin = 'user')::bigint AS user_sent_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL AND kind = 'file' AND origin = 'bot')::bigint AS bot_sent_cnt,
-                COUNT(*) FILTER (WHERE archived_at IS NOT NULL AND trashed_at IS NULL)::bigint AS archived_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NOT NULL)::bigint AS trash_cnt
-            FROM library_entries
-            WHERE owner_id = $1
+                COUNT(*) FILTER (WHERE le.trashed_at IS NULL AND le.archived_at IS NULL)::bigint AS all_cnt,
+                COUNT(*) FILTER (WHERE le.trashed_at IS NULL AND le.archived_at IS NULL AND le.kind = 'note')::bigint AS notes_cnt,
+                COUNT(*) FILTER (WHERE le.trashed_at IS NULL AND le.archived_at IS NULL AND le.kind = 'file' AND le.origin = 'user')::bigint AS user_sent_cnt,
+                COUNT(*) FILTER (WHERE le.trashed_at IS NULL AND le.archived_at IS NULL AND le.kind = 'file' AND le.origin = 'bot')::bigint AS bot_sent_cnt,
+                COUNT(*) FILTER (WHERE le.archived_at IS NOT NULL AND le.trashed_at IS NULL)::bigint AS archived_cnt,
+                COUNT(*) FILTER (WHERE le.trashed_at IS NOT NULL)::bigint AS trash_cnt
+            FROM library_entries le
+            LEFT JOIN bots b ON b.id = le.bot_id
+            WHERE le.owner_id = $1
+              AND (
+                  $2::text IS NULL
+                  OR LOWER(le.title) LIKE $2 ESCAPE '\'
+                  OR LOWER(COALESCE(le.file_name, '')) LIKE $2 ESCAPE '\'
+                  OR LOWER(COALESCE(le.search_snippet, '')) LIKE $2 ESCAPE '\'
+                  OR LOWER(COALESCE(b.name, '')) LIKE $2 ESCAPE '\'
+                  OR EXISTS (
+                      SELECT 1
+                      FROM unnest(le.custom_tags) AS ct
+                      WHERE LOWER(ct) LIKE $2 ESCAPE '\'
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId' AND o.owner_id = $1
+                      WHERE LOWER(o.title) LIKE $2 ESCAPE '\'
+                  )
+              )
+              AND (
+                  cardinality($3::text[]) = 0
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      WHERE lnk->>'outcomeId' = ANY($3)
+                  )
+              )
+              AND (
+                  $4::uuid IS NULL
+                  OR le.bot_id = $4
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId'
+                      WHERE o.lead_bot_id = $4
+                  )
+              )
+              AND (
+                  cardinality($5::uuid[]) = 0
+                  OR le.bot_id IS NULL
+                  OR NOT (le.bot_id = ANY($5::uuid[]))
+              )
             "#,
         )
         .bind(&query.owner_id)
+        .bind(&q_pattern)
+        .bind(&outcome_link_filters)
+        .bind(query.bot_id)
+        .bind(&effective_hidden_bot_ids)
         .fetch_one(&self.pool)
         .await?;
 
@@ -475,18 +568,66 @@ impl LibraryRepo {
             trash: sc_row.try_get("trash_cnt")?,
         };
 
-        // Tag facets over active (or archived/trashed) entries
+        // Tag facets over entries matching current scope, bot, hidden-bot, outcome, and search query
         let facet_rows = sqlx::query(
             r#"
             SELECT tag, COUNT(*)::bigint AS cnt
             FROM (
-                SELECT unnest(system_tags || custom_tags) AS tag
-                FROM library_entries
-                WHERE owner_id = $1
+                SELECT DISTINCT le.id, unnest(le.system_tags || le.custom_tags) AS tag
+                FROM library_entries le
+                LEFT JOIN bots b ON b.id = le.bot_id
+                WHERE le.owner_id = $1
                   AND (
-                      ($2 = true AND trashed_at IS NOT NULL)
-                      OR ($3 = true AND archived_at IS NOT NULL AND trashed_at IS NULL)
-                      OR ($2 = false AND $3 = false AND trashed_at IS NULL AND archived_at IS NULL)
+                      ($2 = true AND le.trashed_at IS NOT NULL)
+                      OR ($3 = true AND le.archived_at IS NOT NULL AND le.trashed_at IS NULL)
+                      OR ($2 = false AND $3 = false AND le.trashed_at IS NULL AND le.archived_at IS NULL)
+                  )
+                  AND (
+                      $4 = 'all' OR $4 = 'trash' OR $4 = 'archived'
+                      OR ($4 = 'notes' AND le.kind = 'note')
+                      OR ($4 = 'user_sent' AND le.kind = 'file' AND le.origin = 'user')
+                      OR ($4 = 'bot_sent' AND le.kind = 'file' AND le.origin = 'bot')
+                  )
+                  AND (
+                      $5::text IS NULL
+                      OR LOWER(le.title) LIKE $5 ESCAPE '\'
+                      OR LOWER(COALESCE(le.file_name, '')) LIKE $5 ESCAPE '\'
+                      OR LOWER(COALESCE(le.search_snippet, '')) LIKE $5 ESCAPE '\'
+                      OR LOWER(COALESCE(b.name, '')) LIKE $5 ESCAPE '\'
+                      OR EXISTS (
+                          SELECT 1
+                          FROM unnest(le.custom_tags) AS ct
+                          WHERE LOWER(ct) LIKE $5 ESCAPE '\'
+                      )
+                      OR EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements(le.outcome_links) AS lnk
+                          INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId' AND o.owner_id = $1
+                          WHERE LOWER(o.title) LIKE $5 ESCAPE '\'
+                      )
+                  )
+                  AND (
+                      cardinality($6::text[]) = 0
+                      OR EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements(le.outcome_links) AS lnk
+                          WHERE lnk->>'outcomeId' = ANY($6)
+                      )
+                  )
+                  AND (
+                      $7::uuid IS NULL
+                      OR le.bot_id = $7
+                      OR EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements(le.outcome_links) AS lnk
+                          INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId'
+                          WHERE o.lead_bot_id = $7
+                      )
+                  )
+                  AND (
+                      cardinality($8::uuid[]) = 0
+                      OR le.bot_id IS NULL
+                      OR NOT (le.bot_id = ANY($8::uuid[]))
                   )
             ) t
             GROUP BY tag
@@ -497,14 +638,27 @@ impl LibraryRepo {
         .bind(&query.owner_id)
         .bind(is_trash)
         .bind(is_archived)
+        .bind(&query.scope)
+        .bind(&q_pattern)
+        .bind(&outcome_link_filters)
+        .bind(query.bot_id)
+        .bind(&effective_hidden_bot_ids)
         .fetch_all(&self.pool)
         .await?;
 
         let facets: Vec<LibraryTagFacet> = facet_rows
             .iter()
             .map(|r| -> Result<LibraryTagFacet, DbError> {
+                let tag: String = r.try_get("tag")?;
+                let kind = if tag.starts_with("sys:") {
+                    "system"
+                } else {
+                    "custom"
+                };
                 Ok(LibraryTagFacet {
-                    tag: r.try_get("tag")?,
+                    key: tag.clone(),
+                    tag,
+                    kind,
                     count: r.try_get("cnt")?,
                 })
             })
@@ -523,6 +677,42 @@ impl LibraryRepo {
         owner_id: &str,
         limit: i64,
     ) -> Result<Vec<LibraryEntry>, DbError> {
+        self.list_recent_filtered(owner_id, limit, &[]).await
+    }
+
+    pub async fn count_recent_filtered(
+        &self,
+        owner_id: &str,
+        hidden_bot_ids: &[Uuid],
+    ) -> Result<i64, DbError> {
+        let total: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM library_entries
+            WHERE owner_id = $1
+              AND trashed_at IS NULL
+              AND archived_at IS NULL
+              AND last_opened_at IS NOT NULL
+              AND (
+                  cardinality($2::uuid[]) = 0
+                  OR bot_id IS NULL
+                  OR NOT (bot_id = ANY($2::uuid[]))
+              )
+            "#,
+        )
+        .bind(owner_id)
+        .bind(hidden_bot_ids)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total)
+    }
+
+    pub async fn list_recent_filtered(
+        &self,
+        owner_id: &str,
+        limit: i64,
+        hidden_bot_ids: &[Uuid],
+    ) -> Result<Vec<LibraryEntry>, DbError> {
         let clamped = limit.clamp(1, 50);
         let rows = sqlx::query(
             r#"
@@ -534,12 +724,19 @@ impl LibraryRepo {
             WHERE owner_id = $1
               AND trashed_at IS NULL
               AND archived_at IS NULL
-            ORDER BY COALESCE(last_opened_at, updated_at) DESC, id DESC
+              AND last_opened_at IS NOT NULL
+              AND (
+                  cardinality($3::uuid[]) = 0
+                  OR bot_id IS NULL
+                  OR NOT (bot_id = ANY($3::uuid[]))
+              )
+            ORDER BY last_opened_at DESC, id DESC
             LIMIT $2
             "#,
         )
         .bind(owner_id)
         .bind(clamped)
+        .bind(hidden_bot_ids)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_entry).collect()
