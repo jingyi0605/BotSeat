@@ -242,7 +242,7 @@
 ### 阶段检查
 
 - [ ] 3.4 图表与数据表真实链路检查
-  - 状态：TODO
+  - 状态：IN_PROGRESS（已在临时 PG17 + 真实 `botseat-daemon` + 托管 Web 实测通过内存对比 `hbar`、周报摘要 `datatable`、关键指标 `stat` 及流式骨架→刷新一致与 8 组主题矩阵，截图见 `docs/20261223-验收结果.md`；因不读取 `.env` 凭据/不连接开发库，待用户在已登录环境以真实商业大模型在无额外提示下补测确认）
   - 这一步到底做什么：在真实环境跑通“提问 → 模型主动输出 → 流式骨架 → 图表/表格 → 刷新一致”，并开启 `chart`、`datatable` 指引；需求 5.3 的真实模型主动输出在此验收。
   - 做完你能看到什么：设计稿第二张图的效果可真实复现。
   - 先依赖什么：2.5、3.3
@@ -283,8 +283,8 @@
   - 对应需求：`requirements.md` 需求 3.2、3.3、3.6
   - 对应设计：`design.md` §2.3.2、§3.3.1、§6.4
 
-- [ ] 4.2 前端 HTML 块、外链确认与放大预览
-  - 状态：TODO
+- [x] 4.2 前端 HTML 块、外链确认与放大预览
+  - 状态：DONE（新增 `HtmlPreviewBlock.tsx`、外链确认条、Tauri `open_external_url` 命令与单测、`AttachmentPreviewModal` `htmlSource` 预览壳模式、`saveHtmlToLibrary` 资料空间登记并开启 `html-preview` 指引；`html-preview.test.tsx` 3/3、`typecheck` 与 Tauri `validate_external_http_url` 1/1 全部通过）
   - 这一步到底做什么：实现 `HtmlPreviewBlock`（壳 iframe、消息协议、主题变量、工具栏：展开/放大预览/保存到资料空间/源码）；外链确认条；新增 Tauri 命令 `open_external_url`（仅 http/https、仅主窗口）与 `hostBridge.openExternalUrl`；`PreviewDocumentTarget` 新增 `htmlSource`，`AttachmentPreviewModal` 为其使用同一预览壳；保存按资料空间现有契约登记；分段器接入 `html-preview` 并开启对应指引。
   - 做完你能看到什么：Chart.js 看板在对话中可交互；可展开、放大、保存后重新打开、查看源码；页面请求打开链接时出现确认条。
   - 先依赖什么：3.3、4.1、2.5
@@ -309,8 +309,8 @@
 
 ## 阶段 5：结构化 presentation
 
-- [ ] 5.1 Worker `SendToUser` 转交与新块校验
-  - 状态：TODO
+- [x] 5.1 Worker `SendToUser` 转交与新块校验
+  - 状态：DONE（`presentation.rs` 新增 `Chart`/`DataTable`/`StatTiles` 块校验与降级，`loop_runner.rs` 扩展 `SendToUser` schema 去掉 `text` 必填，`daemon_executor.rs` 仅转交 `presentation`/`question`/`secret` 并补稳定 `clientId`、按交付消息置位 `sent_flag`；`botseat-core` `presentation` 2/2、`spec005_stage2_chat_and_cards` PG17 5/5、`botseat-daemon` 黑盒 `spec016_send_to_user_structured_presentation_question_secret_single_delivery` 全通）
   - 这一步到底做什么：`ChannelSendToUserHandler` 只对 `presentation`、`question`、`secret` 三种 `type` 转交内部工具接口，补稳定 `clientId`，仅在服务端返回已交付消息时置位 `sent_flag`；`SendToUser` 工具定义列出各类型属性并去掉 `text` 必填；`PresentationBlock` 新增 `Chart`/`DataTable`/`StatTiles`，扩展校验与降级。
   - 做完你能看到什么：真实模型调用无 `text` 的 presentation 后，历史中只出现一条结构化消息，最终回复不重复。
   - 先依赖什么：1.3
@@ -332,8 +332,8 @@
   - 对应需求：`requirements.md` 需求 6.1–6.4、6.6
   - 对应设计：`design.md` §2.3.6、§3.2.3、§3.3.3、§6.7
 
-- [ ] 5.2 前端渲染 presentation
-  - 状态：TODO
+- [x] 5.2 前端渲染 presentation
+  - 状态：DONE（新增 `PresentationView.tsx` 与 `mapMetadataToPresentation`，支持 `markdown`/`chart`/`data_table`/`stat_tiles`/`place_map` 与 `ranked_media_list` 卡片列表，`ChatView` 渲染成功时隐藏降级正文；`presentation-and-cards.test.tsx` 与 `typecheck` 通过）
   - 这一步到底做什么：`normalizeChatMessage` 映射 `metadata.presentation`；新增 `PresentationView`；`ChatView` 渲染成功时隐藏降级正文。
   - 做完你能看到什么：结构化图表、数据表、指标卡在真实环境显示，不重复显示降级文字。
   - 先依赖什么：3.3、5.1
@@ -354,8 +354,8 @@
 
 ## 阶段 6：交互卡片真实可用
 
-- [ ] 6.1 卡片映射与类型扩展
-  - 状态：TODO
+- [x] 6.1 卡片映射与类型扩展
+  - 状态：DONE（`api-client.ts` 实现 `mapMetadataToInteractiveCard` 严格按真实服务端字段映射 `question`/`user-form`/`secret`/`external-draft` 且仅对机器人消息生效，扩展 `ChatInteractiveCard` 类型；`presentation-and-cards.test.tsx` 映射单测全通）
   - 这一步到底做什么：`normalizeChatMessage` 按 §2.3.7 表格映射 `question`、`user-form`、`secret`、`external-draft`（仅机器人发送者）；扩展 `ChatInteractiveCard` 类型（表单字段 `id/type/required/secret/options`，草稿 `approvalId/cardState/draft`，提问 `multiSelect`）；未知类型保持文本。
   - 做完你能看到什么：真实环境中四类卡片显示正确，已回答/已提交状态刷新后保持。
   - 先依赖什么：无
@@ -373,8 +373,8 @@
   - 对应需求：`requirements.md` 需求 7.1、7.6
   - 对应设计：`design.md` §2.3.7
 
-- [ ] 6.2 卡片提交接口与界面
-  - 状态：TODO
+- [x] 6.2 卡片提交接口与界面
+  - 状态：DONE（删除通用 `submitCardAction`，新增 `answerQuestion`/`dismissQuestion`/`submitUserForm`/`actOnExternalDraft` 并核对 `submitChannelSecret`；`ChatCards.tsx` 支持单选/多选数组/自由文本、表单字段类型与脱敏及 `pending_host_fill` 真实文案和 409 刷新、外部草稿保存→发送及 `cardState` 状态机且去除“永久批准”；`presentation-and-cards.test.tsx` 与 `features-2-2` 卡片回归全通）
   - 这一步到底做什么：删除通用 `submitCardAction`，新增 `answerQuestion`（单选、多选数组、自由文本）、`dismissQuestion`、`submitUserForm`、`actOnExternalDraft`；沿用并核对 `submitChannelSecret`；表单按真实字段类型渲染并遮盖敏感字段，提交后如实显示“已提交，等待宿主填充”；外部草稿按保存→发送、`cardState` 状态机处理，`sending`/`unknown` 只提供刷新，去掉“永久批准”；提交后以返回或 `channel.message.updated` 事件更新；失败在卡片内显示，网络类错误可重试、已有回执或冲突时先刷新；`demo-adapter.ts` 同步。
   - 做完你能看到什么：真实环境中回答提问、填表、提交密钥、处理外部草稿都能完成，刷新后一致，不出现虚假成功。
   - 先依赖什么：6.1
@@ -400,8 +400,8 @@
 
 ## 阶段 7：外部连接器与通知降级
 
-- [ ] 7.1 出站文本统一降级
-  - 状态：TODO
+- [x] 7.1 出站文本统一降级
+  - 状态：DONE（全部 7 条出站链路均在投递与裁剪前调用 `render_plain_fallback`；`botseat-core rich_content` 7/7、`botseat-plugins dispatcher` 1/1 覆盖微信/飞书/钉钉及 600 字先降级再裁剪、`comm_connectors` 2/2、`push::dispatcher` 1/1、`spec010_plugins_worker_pg` 6/6、`spec010_plugins_server_pg` 3/3 全部通过）
   - 这一步到底做什么：在 `connectors/dispatcher.rs`（三个渠道发送与 `deliver_notification`）、`notify_shared.rs`（共享通知入口）、`external_messaging.rs::send_once`、`notification_dispatcher.rs`、`push/dispatcher.rs`，以及 `runtime_bridge.rs`、`server/plugins/connections.rs` 中已识别的消息发送工具，在发送或按平台裁剪长度之前调用 `render_plain_fallback`；presentation 降级复用同一组块级函数。
   - 做完你能看到什么：连接器、通知、推送收到的是“标签：数值”列表和 Markdown 表格，没有富围栏。
   - 先依赖什么：1.1、5.1
@@ -428,7 +428,7 @@
 ## 阶段 8：验收
 
 - [ ] 8.1 端到端验收与独立复核
-  - 状态：TODO
+  - 状态：IN_PROGRESS（全量 Rust 检查/PG17 套件、Spec 016 前端 24/24、Hosted Web + 真实 daemon 9 组 E2E、macOS `WKWebView` 原型与 2 轮独立 Agent 复核整改已全部通过签收，详见 `docs/20261223-验收结果.md`；保留真实商业模型主动输出与 Windows `WebView2` 打包实测两项待用户环境补测）
   - 这一步到底做什么：按 `design.md` §7.3 跑完全部端到端用例并记录；委派独立 Agent 复核，最多 2 轮复核与整改。
   - 做完你能看到什么：需求、设计、任务、验证证据逐项对应，`docs/20261223-验收结果.md`（实际日期以验收当日为准）有截图与结论。
   - 先依赖什么：3.4、4.2、5.2、6.2、7.1（4.2 若因 4.1 `BLOCKED` 而暂停，需在验收文档中如实记录，不得标记通过）
