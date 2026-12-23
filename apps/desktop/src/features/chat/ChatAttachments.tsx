@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
 import { cn } from "../../lib/cn";
@@ -312,6 +312,7 @@ function MessageImageTile({
             alt={attachment.name}
             className="size-full object-cover"
             decoding="async"
+            draggable={false}
             onError={() => onFailedRef.current()}
             onLoad={(event) => {
               const { naturalWidth, naturalHeight } = event.currentTarget;
@@ -359,19 +360,25 @@ function MessageFileCard({
 }
 
 /**
- * A sent message's attachments, stacked outside the text bubble as in OutcomeGo: photos share
- * one-height rows, every other file is a glyph card. Clicking either opens the preview.
+ * A sent message's attachments: photos share one-height rows, every other file is a glyph card.
+ * When `renderBubble` is supplied (the message also carries a text caption), loadable photos are
+ * placed inside the bubble right above the caption so image + text read as one combined message,
+ * while non-image files (and photos that fall back on load failure) remain file cards above it.
  */
 export function MessageAttachments({
   api,
   attachments,
   labels,
   onOpen,
+  role,
+  renderBubble,
 }: {
   api: WorkspaceApi | null | undefined;
   attachments: readonly ChatAttachmentRef[];
   labels: AttachmentLabels;
   onOpen?: (attachment: ChatAttachmentRef) => void;
+  role?: "user" | "assistant" | "system";
+  renderBubble?: (media: ReactNode | null) => ReactNode;
 }) {
   const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
   const [sizes, setSizes] = useState<Record<string, ImageSize>>({});
@@ -384,49 +391,65 @@ export function MessageAttachments({
       Boolean(attachment.bytes || ((attachment.sha256 || attachment.url) && api)),
   );
   const files = attachments.filter((attachment) => !images.includes(attachment));
+  // Combined bubbles add 4px padding on each side around the photo grid.
+  const availableWidth = Math.max(0, imageRowWidth(columnWidth) - (renderBubble ? 8 : 0));
   const rows = planImageRows(
     images.map((image) => sizes[imageCacheKey(image)]),
-    imageRowWidth(columnWidth),
+    availableWidth,
   );
+  const imageRows = rows.map((row) => (
+    <div className="bs-message-image-row" data-image-row="" key={`row-${row.start}`}>
+      {row.widths.map((width, offset) => {
+        const attachment = images[row.start + offset]!;
+        const key = imageCacheKey(attachment);
+        return (
+          <MessageImageTile
+            api={api}
+            attachment={attachment}
+            height={row.height}
+            key={`${key}-${row.start + offset}`}
+            label={labels.open(attachment.name)}
+            onFailed={() =>
+              setFailed((current) => (current.has(key) ? current : new Set(current).add(key)))
+            }
+            onLoaded={(size) =>
+              setSizes((current) =>
+                current[key]?.width === size?.width && current[key]?.height === size?.height
+                  ? current
+                  : { ...current, [key]: size },
+              )
+            }
+            onOpen={onOpen ? () => onOpen(attachment) : undefined}
+            width={width}
+          />
+        );
+      })}
+    </div>
+  ));
+  const fileCards = files.map((attachment, index) => (
+    <MessageFileCard
+      attachment={attachment}
+      key={`${attachment.id}-${index}`}
+      label={labels.open(attachment.name)}
+      onOpen={onOpen ? () => onOpen(attachment) : undefined}
+    />
+  ));
+  if (renderBubble) {
+    return (
+      <div className="bs-message-combined-group" data-role={role} ref={rowRef}>
+        {fileCards.length > 0 && (
+          <div className="bs-message-attachments" data-role={role}>
+            <div className="bs-message-attachment-stack">{fileCards}</div>
+          </div>
+        )}
+        {renderBubble(imageRows.length > 0 ? imageRows : null)}
+      </div>
+    );
+  }
   return (
     <div className="bs-message-attachment-stack" ref={rowRef}>
-      {rows.map((row) => (
-        <div className="bs-message-image-row" data-image-row="" key={`row-${row.start}`}>
-          {row.widths.map((width, offset) => {
-            const attachment = images[row.start + offset]!;
-            const key = imageCacheKey(attachment);
-            return (
-              <MessageImageTile
-                api={api}
-                attachment={attachment}
-                height={row.height}
-                key={`${key}-${row.start + offset}`}
-                label={labels.open(attachment.name)}
-                onFailed={() =>
-                  setFailed((current) => (current.has(key) ? current : new Set(current).add(key)))
-                }
-                onLoaded={(size) =>
-                  setSizes((current) =>
-                    current[key]?.width === size?.width && current[key]?.height === size?.height
-                      ? current
-                      : { ...current, [key]: size },
-                  )
-                }
-                onOpen={onOpen ? () => onOpen(attachment) : undefined}
-                width={width}
-              />
-            );
-          })}
-        </div>
-      ))}
-      {files.map((attachment, index) => (
-        <MessageFileCard
-          attachment={attachment}
-          key={`${attachment.id}-${index}`}
-          label={labels.open(attachment.name)}
-          onOpen={onOpen ? () => onOpen(attachment) : undefined}
-        />
-      ))}
+      {imageRows}
+      {fileCards}
     </div>
   );
 }

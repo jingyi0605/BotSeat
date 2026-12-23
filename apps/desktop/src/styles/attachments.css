@@ -191,6 +191,15 @@
   }
 
   /* ----- Message attachments --------------------------------------------- */
+  .bs-message-combined-group {
+    display: flex;
+    max-width: 100%;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .bs-message-combined-group[data-role="user"] {
+    align-items: flex-end;
+  }
   .bs-message-attachments {
     display: flex;
     max-width: 100%;
@@ -209,6 +218,51 @@
   .bs-message-attachments[data-role="user"] + .bs-message-bubble-anchor {
     margin-left: auto;
   }
+  .bs-message-bubble[data-has-media="true"] {
+    width: fit-content;
+    padding: 4px;
+  }
+  .bs-message-bubble[data-role="assistant"][data-has-media="true"] {
+    padding: 0;
+  }
+  .bs-message-bubble-media {
+    display: flex;
+    max-width: 100%;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .bs-message-bubble[data-role="user"][data-has-media="true"] .bs-message-bubble-media {
+    align-items: flex-end;
+  }
+  .bs-message-bubble[data-has-media="true"] .bs-message-image-row {
+    gap: 4px;
+  }
+  .bs-message-bubble[data-role="user"][data-has-media="true"] .bs-message-image-row {
+    justify-content: flex-end;
+  }
+  .bs-message-bubble[data-has-media="true"] .bs-message-image-tile {
+    border-radius: 14px;
+  }
+  .bs-message-bubble[data-has-media="true"] .bs-message-image-tile::after {
+    box-shadow: inset 0 0 0 0.5px var(--attachment-image-border);
+  }
+  .bs-message-bubble-caption {
+    padding: 6px 8px 4px;
+  }
+  .bs-message-bubble[data-role="user"][data-has-media="true"] .bs-message-bubble-caption {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+  }
+  .bs-message-bubble[data-role="assistant"][data-has-media="true"] .bs-message-bubble-caption {
+    padding: 8px 0 2px;
+  }
+  .bs-message-bubble-caption > :first-child {
+    margin-top: 0;
+  }
+  .bs-message-bubble-caption > :last-child {
+    margin-bottom: 0;
+  }
   .bs-message-attachment-stack {
     display: flex;
     max-width: 100%;
@@ -224,9 +278,23 @@
   .bs-message-image-tile {
     position: relative;
     flex-shrink: 0;
+    max-width: min(320px, 100%);
     overflow: hidden;
     border-radius: 12px;
     background: var(--attachment-tile-bg);
+  }
+  .bs-message-image-tile::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--attachment-image-border);
+    pointer-events: none;
+  }
+  .bs-message-image-tile img {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-user-drag: none;
   }
   .bs-message-image-tile button {
     cursor: zoom-in;

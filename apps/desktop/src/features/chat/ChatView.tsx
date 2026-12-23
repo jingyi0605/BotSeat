@@ -1512,67 +1512,58 @@ export function ChatView({
     const sender = resolveBotForMessage(msg);
     const senderDisplayName = resolveSenderDisplayName(msg);
     const quoted = resolveQuotedReply(msg);
-    const attachments =
-      msg.attachments && msg.attachments.length > 0 ? (
-        <MessageAttachments
-          api={api}
-          attachments={msg.attachments}
-          labels={attachmentLabels}
-          onOpen={
-            onPreviewAttachment
-              ? (att) => {
-                  const isImage = isImageAttachment(att.name, att.mimeType);
-                  if (!isImage) {
-                    onPreviewAttachment({
-                      onReply: options.interactive ? () => handleReplyMessage(msg) : undefined,
-                      id: att.id,
-                      assetSha256: att.sha256,
-                      name: att.name,
-                      mimeType: att.mimeType,
-                      sizeLabel: formatByteSize(att.byteSize),
-                      url: att.url,
-                      bytes: att.bytes,
-                      textContent: att.previewText,
-                    });
-                    return;
-                  }
-                  const toImageTarget = (
-                    sourceMsg: ChatMessage,
-                    file: NonNullable<ChatMessage["attachments"]>[number],
-                    fileIndex: number,
-                  ): PreviewDocumentTarget => ({
-                    id: `${sourceMsg.id}:${fileIndex}:${file.id}`,
-                    assetSha256: file.sha256,
-                    name: file.name,
-                    mimeType: file.mimeType,
-                    sizeLabel: formatByteSize(file.byteSize),
-                    url: file.url,
-                    bytes: file.bytes,
-                    textContent: file.previewText,
-                    onReply: options.interactive ? () => handleReplyMessage(sourceMsg) : undefined,
-                  });
-                  const attIndex = Math.max(0, msg.attachments?.indexOf(att) ?? 0);
-                  const activeTarget = toImageTarget(msg, att, attIndex);
-                  const sourceMessages = options.galleryMessages ?? [msg];
-                  const gallery = sourceMessages.flatMap((sourceMsg) =>
-                    (sourceMsg.attachments ?? []).flatMap((file, fileIndex) =>
-                      isImageAttachment(file.name, file.mimeType)
-                        ? [toImageTarget(sourceMsg, file, fileIndex)]
-                        : [],
-                    ),
-                  );
-                  if (!gallery.some((item) => item.id === activeTarget.id)) {
-                    gallery.push(activeTarget);
-                  }
-                  onPreviewAttachment({
-                    ...activeTarget,
-                    gallery: gallery.length > 1 ? gallery : undefined,
-                  });
-                }
-              : undefined
+    const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
+    const handleOpenAttachment = onPreviewAttachment
+      ? (att: NonNullable<ChatMessage["attachments"]>[number]) => {
+          const isImage = isImageAttachment(att.name, att.mimeType);
+          if (!isImage) {
+            onPreviewAttachment({
+              onReply: options.interactive ? () => handleReplyMessage(msg) : undefined,
+              id: att.id,
+              assetSha256: att.sha256,
+              name: att.name,
+              mimeType: att.mimeType,
+              sizeLabel: formatByteSize(att.byteSize),
+              url: att.url,
+              bytes: att.bytes,
+              textContent: att.previewText,
+            });
+            return;
           }
-        />
-      ) : null;
+          const toImageTarget = (
+            sourceMsg: ChatMessage,
+            file: NonNullable<ChatMessage["attachments"]>[number],
+            fileIndex: number,
+          ): PreviewDocumentTarget => ({
+            id: `${sourceMsg.id}:${fileIndex}:${file.id}`,
+            assetSha256: file.sha256,
+            name: file.name,
+            mimeType: file.mimeType,
+            sizeLabel: formatByteSize(file.byteSize),
+            url: file.url,
+            bytes: file.bytes,
+            textContent: file.previewText,
+            onReply: options.interactive ? () => handleReplyMessage(sourceMsg) : undefined,
+          });
+          const attIndex = Math.max(0, msg.attachments?.indexOf(att) ?? 0);
+          const activeTarget = toImageTarget(msg, att, attIndex);
+          const sourceMessages = options.galleryMessages ?? [msg];
+          const gallery = sourceMessages.flatMap((sourceMsg) =>
+            (sourceMsg.attachments ?? []).flatMap((file, fileIndex) =>
+              isImageAttachment(file.name, file.mimeType)
+                ? [toImageTarget(sourceMsg, file, fileIndex)]
+                : [],
+            ),
+          );
+          if (!gallery.some((item) => item.id === activeTarget.id)) {
+            gallery.push(activeTarget);
+          }
+          onPreviewAttachment({
+            ...activeTarget,
+            gallery: gallery.length > 1 ? gallery : undefined,
+          });
+        }
+      : undefined;
     const hasPresentation = Boolean(
       msg.senderKind === "bot" && msg.presentation && renderPresentation,
     );
@@ -1581,6 +1572,28 @@ export function ChatView({
     );
     const caption = attachmentCaption(msg.content, msg.attachments);
     const hasBubble = hasPresentation || (!showDesktopJob && Boolean(caption));
+    const attachments =
+      hasAttachments && !hasBubble ? (
+        <MessageAttachments
+          api={api}
+          attachments={msg.attachments!}
+          labels={attachmentLabels}
+          onOpen={handleOpenAttachment}
+        />
+      ) : null;
+    const renderAttachmentsWithBubble =
+      hasAttachments && hasBubble
+        ? (renderBubble: (media?: ReactNode) => ReactNode) => (
+            <MessageAttachments
+              api={api}
+              attachments={msg.attachments!}
+              labels={attachmentLabels}
+              onOpen={handleOpenAttachment}
+              role={from}
+              renderBubble={renderBubble}
+            />
+          )
+        : undefined;
     const hasDesktopJobFooter = Boolean(showDesktopJob && api && msg.metadata?.desktopJob != null);
     const hasCardFooter = Boolean(msg.card);
     const hasReadReceiptFooter = Boolean(msg.senderKind === "user" && msg.readReceipt);
@@ -1615,6 +1628,7 @@ export function ChatView({
           ) : null
         }
         attachments={attachments}
+        renderAttachmentsWithBubble={renderAttachmentsWithBubble}
         bubble={
           hasBubble ? (
           <>

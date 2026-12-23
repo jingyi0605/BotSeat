@@ -402,6 +402,8 @@ export interface MessageBubbleRowProps extends Omit<HTMLAttributes<HTMLDivElemen
   bubble?: ReactNode;
   /** Attachments stacked above the bubble, outside its background (photos, file cards). */
   attachments?: ReactNode;
+  /** Combines image attachments into the bubble while keeping non-image file cards above it. */
+  renderAttachmentsWithBubble?: (renderBubble: (media?: ReactNode) => ReactNode) => ReactNode;
   /** Hover actions placed beside the bubble. */
   actions?: ReactNode;
   /** Persistent status indicator placed beside the bubble (e.g. in-flight spinner). */
@@ -422,6 +424,7 @@ export function MessageBubbleRow({
   gutter,
   bubble,
   attachments,
+  renderAttachmentsWithBubble,
   actions,
   status,
   header,
@@ -441,10 +444,9 @@ export function MessageBubbleRow({
   const endsGroup = groupPosition === "single" || groupPosition === "last";
   const hasBubbleContent =
     (bubble !== null && bubble !== undefined && bubble !== false && bubble !== "") ||
-    (!attachments && !footer);
-  const hasBodyContent = Boolean(attachments || hasBubbleContent);
+    (!attachments && !renderAttachmentsWithBubble && !footer);
+  const hasBodyContent = Boolean(renderAttachmentsWithBubble || attachments || hasBubbleContent);
   const isAttachmentOnly = !hasBubbleContent && Boolean(attachments);
-  const anchorOnBubble = Boolean(attachments && hasBubbleContent);
   const statusEl = status ? (
     <div className="bs-message-status" data-role={from}>
       {status}
@@ -455,17 +457,37 @@ export function MessageBubbleRow({
       {actions}
     </div>
   ) : null;
-  const bubbleEl = hasBubbleContent ? (
-    <div
-      data-testid={bubbleTestId}
-      className={cn("bs-message-bubble", bubbleClassName)}
-      data-role={from}
-      data-group-position={groupPosition}
-      {...bubbleProps}
-    >
-      {bubble}
-    </div>
-  ) : null;
+  const renderBubbleEl = (media?: ReactNode) => {
+    const bubbleEl = (
+      <div
+        data-testid={bubbleTestId}
+        className={cn("bs-message-bubble", bubbleClassName)}
+        data-role={from}
+        data-group-position={groupPosition}
+        data-has-media={media ? "true" : undefined}
+        {...bubbleProps}
+      >
+        {media ? (
+          <>
+            <div className="bs-message-bubble-media" data-message-bubble-media="">
+              {media}
+            </div>
+            <div className="bs-message-bubble-caption">{bubble}</div>
+          </>
+        ) : (
+          bubble
+        )}
+      </div>
+    );
+    if (!renderAttachmentsWithBubble) return bubbleEl;
+    return (
+      <div className="bs-message-bubble-anchor">
+        {bubbleEl}
+        {statusEl}
+        {actionsEl}
+      </div>
+    );
+  };
   return (
     <div
       className={cn("bs-message-row group/message", className)}
@@ -493,20 +515,16 @@ export function MessageBubbleRow({
             )}
             <div className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}>
               <div className="bs-message-with-actions" data-role={from} data-group-position={groupPosition}>
-                {attachments && (
-                  <div className="bs-message-attachments" data-role={from}>
-                    {attachments}
-                  </div>
-                )}
-                {anchorOnBubble ? (
-                  <div className="bs-message-bubble-anchor">
-                    {bubbleEl}
-                    {statusEl}
-                    {actionsEl}
-                  </div>
+                {renderAttachmentsWithBubble ? (
+                  renderAttachmentsWithBubble(renderBubbleEl)
                 ) : (
                   <>
-                    {bubbleEl}
+                    {attachments && (
+                      <div className="bs-message-attachments" data-role={from}>
+                        {attachments}
+                      </div>
+                    )}
+                    {hasBubbleContent ? renderBubbleEl() : null}
                     {statusEl}
                     {actionsEl}
                   </>

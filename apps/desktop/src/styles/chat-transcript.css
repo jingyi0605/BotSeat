@@ -7,6 +7,8 @@
 [data-theme="light"] {
   --message-user: #1c1c1c;
   --message-user-foreground: #ffffff;
+  --message-user-selection-bg: #ffffff;
+  --message-user-selection-fg: #14161b;
   --message-assistant: rgb(28 28 28 / 6%);
   --message-assistant-foreground: #1c1c1c;
   --message-specular: rgb(255 255 255 / 16%);
@@ -27,6 +29,8 @@
 [data-theme="dark"] {
   --message-user: rgb(245 245 245 / 18%);
   --message-user-foreground: #f5f5f5;
+  --message-user-selection-bg: #f5f5f7;
+  --message-user-selection-fg: #111318;
   --message-assistant: rgb(245 245 245 / 4%);
   --message-assistant-foreground: #f5f5f5;
   --message-specular: rgb(255 255 255 / 3%);
@@ -117,6 +121,9 @@
     max-width: min(88%, 640px, calc(100% - 82px));
   }
   .bs-message-with-actions[data-role="user"] {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
     max-width: min(80%, 560px, calc(100% - 82px));
   }
 
@@ -144,6 +151,8 @@
     line-height: 22px;
     letter-spacing: 0;
     overflow-wrap: anywhere;
+    user-select: text;
+    -webkit-user-select: text;
     transition:
       background-color var(--duration-fast) var(--ease-standard),
       box-shadow var(--duration-fast) var(--ease-standard),
@@ -997,4 +1006,10 @@
 /* Unlayered so it outranks Tailwind text-colour utilities emitted by the Markdown renderer. */
 .bs-message-bubble[data-role="user"] *:not(code):not(pre):not(pre *) {
   color: inherit;
+}
+
+.bs-message-bubble[data-role="user"]::selection,
+.bs-message-bubble[data-role="user"] *::selection {
+  background-color: var(--message-user-selection-bg);
+  color: var(--message-user-selection-fg);
 }

@@ -12,6 +12,7 @@ import {
   formatAttachmentSize,
   planImageRow,
   planImageRows,
+  planSingleImage,
 } from "../features/chat/attachment-visuals";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import {
@@ -148,6 +149,18 @@ describe("attachment visuals", () => {
     expect(formatAttachmentSize(1.5 * 1024 * 1024)).toBe("1.5MB");
   });
 
+  it("caps single chat image thumbnails at OutcomeGo's 320x300 max bounds while preserving aspect ratio", () => {
+    expect(planSingleImage({ width: 1600, height: 900 }, 560)).toEqual({ width: 320, height: 180 });
+    expect(planSingleImage({ width: 2400, height: 600 }, 560)).toEqual({ width: 320, height: 80 });
+    expect(planSingleImage({ width: 400, height: 800 }, 560)).toEqual({ width: 150, height: 300 });
+    expect(planSingleImage({ width: 180, height: 120 }, 560)).toEqual({ width: 180, height: 120 });
+    expect(planSingleImage(undefined, 560)).toEqual({ width: 320, height: 180 });
+    expect(planSingleImage({ width: 1600, height: 900 }, 220)).toEqual({ width: 220, height: 124 });
+    expect(planImageRows([{ width: 2200, height: 800 }], 560)).toEqual([
+      { start: 0, height: 116, widths: [320] },
+    ]);
+  });
+
   it("keeps every photo reachable by wrapping rows instead of folding them away", () => {
     const sizes = Array.from({ length: 7 }, () => ({ width: 1600, height: 1200 }));
     expect(planImageRow(sizes, 480).foldedCount).toBeGreaterThan(0);
@@ -156,6 +169,7 @@ describe("attachment visuals", () => {
     for (const row of rows) {
       expect(row.height).toBeGreaterThanOrEqual(64);
       expect(row.widths.reduce((a, b) => a + b, 0) + (row.widths.length - 1) * 6).toBeLessThanOrEqual(480);
+      for (const w of row.widths) expect(w).toBeLessThanOrEqual(320);
     }
   });
 });
@@ -297,6 +311,36 @@ describe("sent message attachments", () => {
       fireEvent.click(card);
     });
     expect(previews[0]).toMatchObject({ name: "brief.docx", assetSha256: "b".repeat(64) });
+  });
+
+  it("combines sent images and user text inside one unified message bubble while keeping files separate", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const message: ChatMessage = {
+      id: "msg-image-with-caption",
+      channelId: "chan-attachments",
+      senderKind: "user",
+      senderName: "You",
+      content: "分析内容",
+      createdAt: new Date().toISOString(),
+      attachments: [
+        { id: "img-1", sha256: "d".repeat(64), name: "shot.png", mimeType: "image/png", byteSize: 4 },
+        { id: "doc-1", sha256: "e".repeat(64), name: "notes.docx", mimeType: "application/octet-stream", byteSize: 1024 },
+      ],
+    };
+    vi.spyOn(api, "getChannelDetail").mockResolvedValue({ channelId: "chan-attachments", messages: [message] });
+    vi.spyOn(api, "downloadAsset").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    await openChat(api);
+
+    const row = await screen.findByTestId("chat-message-msg-image-with-caption");
+    const tile = await within(row).findByRole("img", { name: "shot.png" });
+    const bubble = row.querySelector('.bs-message-bubble[data-has-media="true"]') as HTMLElement | null;
+    expect(bubble).not.toBeNull();
+    expect(bubble!.contains(tile)).toBe(true);
+    expect(within(bubble!).getByText("分析内容")).toBeVisible();
+
+    const fileCard = within(row).getByText("notes.docx").closest("[data-file-attachment-card]") as HTMLElement | null;
+    expect(fileCard).not.toBeNull();
+    expect(bubble!.contains(fileCard)).toBe(false);
   });
 
   it("falls back to a file card when a sent photo cannot be fetched", async () => {
@@ -470,5 +514,22 @@ describe("sent message attachments", () => {
     expect(css).toContain('[data-context-menu-open="true"] .bs-message-bubble[data-role="assistant"]');
     expect(css).toContain("background-color: var(--chat-bot-context-bg)");
     expect(css).toContain('.bs-message-row + .bs-message-row[data-group-start="true"]');
+  });
+
+  it("right-aligns user media/file bubbles and provides high-contrast text selection on user bubbles", () => {
+    const transcriptCss: string = readFileSync(resolve(__dirname, "../styles/chat-transcript.css"), "utf8");
+    const attachmentsCss: string = readFileSync(resolve(__dirname, "../styles/attachments.css"), "utf8");
+
+    const userActionsRule = /\.bs-message-with-actions\[data-role="user"\]\s*\{([^}]+)\}/.exec(transcriptCss)?.[1] ?? "";
+    expect(userActionsRule).toContain("align-items: flex-end");
+
+    expect(attachmentsCss).toContain('.bs-message-bubble[data-role="user"][data-has-media="true"] .bs-message-bubble-media');
+    expect(attachmentsCss).toContain('.bs-message-bubble[data-role="user"][data-has-media="true"] .bs-message-image-row');
+    expect(attachmentsCss).toContain('.bs-message-bubble[data-role="user"][data-has-media="true"] .bs-message-bubble-caption');
+
+    expect(transcriptCss).toContain("user-select: text");
+    expect(transcriptCss).toContain("--message-user-selection-bg");
+    expect(transcriptCss).toContain("--message-user-selection-fg");
+    expect(transcriptCss).toContain('.bs-message-bubble[data-role="user"] *::selection');
   });
 });
