@@ -56,7 +56,7 @@ impl Spec005BotRepo {
         let row = sqlx::query(
             r#"
             SELECT id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                   named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                   named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                    ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                    default_working_directory, inference_config, drafting_policy, template_recipe,
                    notify_level, preferences, created_at, updated_at, archived_at
@@ -85,24 +85,46 @@ impl Spec005BotRepo {
         .execute(&mut *tx)
         .await?;
 
+        // Serialize first-bot primary election per owner to prevent races under concurrent creation.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&bot.owner_user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let has_primary: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM bots
+                WHERE owner_user_id = $1
+                  AND is_primary = TRUE
+                  AND archived_at IS NULL
+            )
+            "#,
+        )
+        .bind(&bot.owner_user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let is_primary = !has_primary;
+
         let row = sqlx::query(
             r#"
             INSERT INTO bots (
                 id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                 ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                 default_working_directory, inference_config, drafting_policy, template_recipe,
                 notify_level, preferences, created_at, updated_at, archived_at
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9,
-                $10, $11, $12, $13, $14, $15,
-                $16, $17, $18, $19,
-                $20, $21, $22, $23,
-                $24, $25, $26, $27, $28
+                $10, $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20,
+                $21, $22, $23, $24,
+                $25, $26, $27, $28, $29
             )
             RETURNING id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                      named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                      named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                       ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                       default_working_directory, inference_config, drafting_policy, template_recipe,
                       notify_level, preferences, created_at, updated_at, archived_at
@@ -118,6 +140,7 @@ impl Spec005BotRepo {
         .bind(&bot.icon)
         .bind(&bot.color)
         .bind(&bot.named_by)
+        .bind(is_primary)
         .bind(bot.status.as_str())
         .bind(&bot.onboarding_status)
         .bind(bot.space_type.as_str())
@@ -191,6 +214,7 @@ impl Spec005BotRepo {
                     "icon": created.icon,
                     "color": created.color,
                     "avatarUrl": avatar_url,
+                    "isPrimary": created.is_primary,
                     "spaceType": created.space_type.as_str(),
                     "enterpriseLifecycle": created.enterprise_lifecycle.as_str(),
                     "notifyLevel": created.notify_level,
@@ -255,7 +279,7 @@ impl Spec005BotRepo {
                 updated_at = now()
             WHERE id = $1
             RETURNING id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                      named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                      named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                       ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                       default_working_directory, inference_config, drafting_policy, template_recipe,
                       notify_level, preferences, created_at, updated_at, archived_at
@@ -292,6 +316,7 @@ impl Spec005BotRepo {
                     "icon": updated.icon,
                     "color": updated.color,
                     "avatarUrl": avatar_url,
+                    "isPrimary": updated.is_primary,
                     "notifyLevel": updated.notify_level,
                     "status": updated.status.as_str(),
                     "ownershipEpoch": updated.ownership_epoch,
@@ -953,7 +978,7 @@ impl Spec005BotRepo {
         let row = sqlx::query(
             r#"
             SELECT id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                   named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                   named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                    ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                    default_working_directory, inference_config, drafting_policy, template_recipe,
                    notify_level, preferences, created_at, updated_at, archived_at
@@ -1010,6 +1035,7 @@ pub(crate) fn row_to_bot(row: &sqlx::postgres::PgRow) -> Result<Bot, DbError> {
         icon: row.try_get("icon")?,
         color: row.try_get("color")?,
         named_by: row.try_get("named_by")?,
+        is_primary: row.try_get("is_primary").unwrap_or(false),
         status,
         onboarding_status: row.try_get("onboarding_status")?,
         space_type,

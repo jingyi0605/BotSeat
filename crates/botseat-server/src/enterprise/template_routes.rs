@@ -460,6 +460,7 @@ pub async fn post_import_bot_template(
         icon: tpl.get("icon").and_then(Value::as_str).map(str::to_owned),
         color: tpl.get("color").and_then(Value::as_str).map(str::to_owned),
         named_by: Some("enterprise_template".to_owned()),
+        is_primary: false,
         status: BotStatus::Active,
         onboarding_status: "ready".to_owned(),
         space_type: botseat_core::enums::SpaceType::Enterprise,

@@ -763,6 +763,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.bot_id,
+            is_primary_bot: bot.is_primary,
             run_id: Some(req.run_id),
             channel_id: Some(req.channel_id),
             channel_kind,
@@ -1009,6 +1010,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.parent_bot_id,
+            is_primary_bot: false,
             run_id: Some(req.run_id),
             channel_id: req.parent_channel_id,
             channel_kind: None,
@@ -1169,10 +1171,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             None
         };
 
-        let (owner_user_id, bot_instructions, bot_model) = match resolved_bot {
+        let (owner_user_id, bot_instructions, bot_model, bot_is_primary) = match resolved_bot {
             Some(b) => {
                 let m = extract_bot_model_override(&b);
-                (b.owner_user_id, b.instructions, m)
+                (b.owner_user_id, b.instructions, m, b.is_primary)
             }
             None => {
                 // P2-5: Never fall back to `"local-owner"` in enterprise space; resolve real owner from DB.
@@ -1196,7 +1198,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .await?
                     .unwrap_or_else(|| "local-owner".to_owned())
                 };
-                (fallback_owner, String::new(), None)
+                (fallback_owner, String::new(), None, false)
             }
         };
 
@@ -1241,6 +1243,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .unwrap_or(false);
             let internal_ctx = InternalToolTurnContext {
                 bot_id: bid,
+                is_primary_bot: bot_is_primary,
                 run_id: if has_run_row { Some(req.run_id) } else { None },
                 channel_id: req.channel_id,
                 channel_kind: None,

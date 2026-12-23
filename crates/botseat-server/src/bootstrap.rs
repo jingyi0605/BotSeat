@@ -131,13 +131,13 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     let bot_rows = if state.config.is_enterprise() {
         sqlx::query(
             r#"
-            SELECT id, name, title, description, status, space_type, enterprise_lifecycle,
+            SELECT id, name, title, description, is_primary, status, space_type, enterprise_lifecycle,
                    ownership_epoch, icon, color, notify_level, preferences, updated_at
             FROM bots
             WHERE archived_at IS NULL
               AND owner_user_id = $1
               AND enterprise_lifecycle = 'active'
-            ORDER BY created_at ASC
+            ORDER BY is_primary DESC, created_at ASC, id ASC
             "#,
         )
         .bind(&auth.user_id)
@@ -146,11 +146,11 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     } else {
         sqlx::query(
             r#"
-            SELECT id, name, title, description, status, space_type, enterprise_lifecycle,
+            SELECT id, name, title, description, is_primary, status, space_type, enterprise_lifecycle,
                    ownership_epoch, icon, color, notify_level, preferences, updated_at
             FROM bots
             WHERE archived_at IS NULL
-            ORDER BY created_at ASC
+            ORDER BY is_primary DESC, created_at ASC, id ASC
             "#,
         )
         .fetch_all(&mut *tx)
@@ -168,6 +168,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
                 "name": r.try_get::<String, _>("name")?,
                 "title": r.try_get::<Option<String>, _>("title")?,
                 "description": r.try_get::<Option<String>, _>("description")?,
+                "isPrimary": r.try_get::<bool, _>("is_primary")?,
                 "status": r.try_get::<String, _>("status")?,
                 "spaceType": r.try_get::<String, _>("space_type")?,
                 "enterpriseLifecycle": r.try_get::<String, _>("enterprise_lifecycle")?,

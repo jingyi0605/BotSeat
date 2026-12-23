@@ -139,6 +139,7 @@ async fn seed_bot(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
         icon: None,
         color: None,
         named_by: None,
+        is_primary: false,
         status: BotStatus::Active,
         onboarding_status: "ready".to_owned(),
         space_type: SpaceType::Personal,

@@ -69,6 +69,7 @@ async fn seed_bot(app: &TestApp, owner_user_id: &str, name: &str) -> Uuid {
             icon: None,
             color: None,
             named_by: None,
+            is_primary: false,
             status: BotStatus::Active,
             onboarding_status: "completed".to_owned(),
             space_type: SpaceType::Personal,

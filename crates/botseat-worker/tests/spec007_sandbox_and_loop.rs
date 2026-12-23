@@ -585,6 +585,7 @@ async fn dispatch_router_and_acp_projection_pg17_integration() {
             icon: None,
             color: None,
             named_by: None,
+            is_primary: false,
             status: BotStatus::Active,
             onboarding_status: "completed".into(),
             space_type: SpaceType::Enterprise,

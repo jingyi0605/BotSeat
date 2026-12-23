@@ -622,6 +622,7 @@ async fn enterprise_enforces_403_redlines_8_field_whitelist_fail_closed_and_veri
             icon: None,
             color: None,
             named_by: None,
+            is_primary: false,
             status: BotStatus::Active,
             onboarding_status: "completed".to_owned(),
             space_type: SpaceType::Enterprise,

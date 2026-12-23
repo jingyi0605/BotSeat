@@ -329,6 +329,7 @@ async fn model_usage_idempotency_unknown_upgrade_and_four_dim_conservation() {
         icon: None,
         color: None,
         named_by: None,
+        is_primary: false,
         status: BotStatus::Active,
         onboarding_status: "completed".to_owned(),
         space_type: SpaceType::Personal,

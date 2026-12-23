@@ -16,6 +16,7 @@ use crate::agent_loop::ToolDescriptor;
 #[derive(Debug, Clone)]
 pub struct InternalToolTurnContext {
     pub bot_id: Uuid,
+    pub is_primary_bot: bool,
     pub run_id: Option<Uuid>,
     pub channel_id: Option<Uuid>,
     pub channel_kind: Option<ChannelKind>,
@@ -96,7 +97,9 @@ pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<Too
 
     // Foreground main bot tools (DM or Group)
     tools.push(tool_update_profile());
-    tools.push(tool_create_agent());
+    if ctx.is_primary_bot {
+        tools.push(tool_create_agent());
+    }
     tools.push(tool_update_agent());
     tools.push(tool_create_channel());
     tools.push(tool_update_channel());
@@ -160,10 +163,16 @@ pub fn render_platform_tool_guidance(
         return String::new();
     }
 
+    let team_mgmt_line = if ctx.is_primary_bot {
+        "- Bot & team management (Primary Bot): as the owner's primary bot, you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool.".to_owned()
+    } else {
+        "- Bot & team collaboration: use `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Only the owner's primary bot can create new bots, and deleting a bot is strictly a manual action by the owner in the UI.".to_owned()
+    };
+
     let mut lines = vec![
         "<platform_capabilities>".to_owned(),
         "You are running inside BotSeat with real backend tools available in this turn:".to_owned(),
-        "- Bot & team management: you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool.".to_owned(),
+        team_mgmt_line,
         "- Identity & memory: use `UpdateProfile` to update your own profile/identity (identity edits are permitted in foreground DM), `RecallMemory`/`UpdateMemory`/`RetireMemory`/`ListMemory` for persistent memory, `UpdateSkill` for skills, and `TodoWrite` for internal checklist items.".to_owned(),
         "- Collaboration & delegation: use `SendToAgent` to message another bot owned by the same user, and `Task`/`CheckSubagent`/`MessageSubagent`/`StopSubagent` to delegate parallel subtasks to subagents.".to_owned(),
         "- Tasks & interactive UI: use `CreateTodo`/`SuggestTodo`/`TrackOutcome`/`CloseOutcome` to track work, and `RequestUserForm` when structured user input is needed.".to_owned(),
@@ -1057,6 +1066,7 @@ mod tests {
     fn sample_dm_ctx() -> InternalToolTurnContext {
         InternalToolTurnContext {
             bot_id: Uuid::now_v7(),
+            is_primary_bot: true,
             run_id: Some(Uuid::now_v7()),
             channel_id: Some(Uuid::now_v7()),
             channel_kind: Some(ChannelKind::BotDm),
@@ -1083,6 +1093,12 @@ mod tests {
         assert!(!tools.iter().any(|t| t.name == "ListGroupTasks"));
         assert!(!tools.iter().any(|t| t.name == "DelegateGroupWork"));
 
+        // Non-primary bot MUST NOT receive CreateAgent
+        let mut secondary_ctx = sample_dm_ctx();
+        secondary_ctx.is_primary_bot = false;
+        let secondary_tools = build_internal_tool_descriptors(&secondary_ctx);
+        assert!(!secondary_tools.iter().any(|t| t.name == "CreateAgent"));
+        assert!(secondary_tools.iter().any(|t| t.name == "ListAgents"));
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub struct Bot {
     pub icon: Option<String>,
     pub color: Option<String>,
     pub named_by: Option<String>,
+    #[serde(default)]
+    pub is_primary: bool,
     pub status: BotStatus,
     pub onboarding_status: String,
     pub space_type: SpaceType,

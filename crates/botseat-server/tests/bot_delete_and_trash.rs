@@ -73,7 +73,46 @@ async fn upload_test_asset(app: &TestApp, file_name: &str, mime: &str, content: 
 async fn bot_delete_requires_confirmation_forbids_tool_calls_and_trashes_files_for_7_days() {
     let app = personal_app_no_auth().await;
 
-    // Create Bot A (target to delete) and Bot B (control bot that must stay untouched)
+    // First bot created for this owner is automatically the Primary Bot and CANNOT be deleted
+    let resp_primary = app
+        .send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Primary Bot" }),
+        ))
+        .await;
+    assert_eq!(resp_primary.status(), StatusCode::CREATED);
+    let body_primary = response_json(resp_primary).await;
+    assert_eq!(body_primary["bot"]["is_primary"], true);
+    let primary_bot = Uuid::parse_str(body_primary["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // Confirmed DELETE and archive on Primary Bot MUST be rejected (`403 primary_bot_cannot_be_deleted`)
+    let del_primary = app
+        .send(json_req(
+            "DELETE",
+            &format!("/api/v0/bots/{primary_bot}"),
+            json!({ "confirm": true }),
+        ))
+        .await;
+    assert_eq!(del_primary.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(del_primary).await["error"]["code"],
+        "primary_bot_cannot_be_deleted"
+    );
+
+    let archive_primary = app
+        .send(empty_req(
+            "POST",
+            &format!("/api/v0/bots/{primary_bot}/archive"),
+        ))
+        .await;
+    assert_eq!(archive_primary.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(archive_primary).await["error"]["code"],
+        "primary_bot_cannot_be_deleted"
+    );
+
+    // Create Bot A (secondary target to delete) and Bot B (secondary control bot)
     let resp_a = app
         .send(json_req(
             "POST",
@@ -83,6 +122,7 @@ async fn bot_delete_requires_confirmation_forbids_tool_calls_and_trashes_files_f
         .await;
     assert_eq!(resp_a.status(), StatusCode::CREATED);
     let body_a = response_json(resp_a).await;
+    assert_eq!(body_a["bot"]["is_primary"], false);
     let bot_a = Uuid::parse_str(body_a["bot"]["id"].as_str().unwrap()).unwrap();
     let dm_a = Uuid::parse_str(body_a["dmChannelId"].as_str().unwrap()).unwrap();
 
@@ -95,7 +135,22 @@ async fn bot_delete_requires_confirmation_forbids_tool_calls_and_trashes_files_f
         .await;
     assert_eq!(resp_b.status(), StatusCode::CREATED);
     let body_b = response_json(resp_b).await;
+    assert_eq!(body_b["bot"]["is_primary"], false);
     let bot_b = Uuid::parse_str(body_b["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // Non-primary bot CANNOT invoke `CreateAgent` (`403 primary_bot_required`)
+    let create_by_secondary = app
+        .send(internal_tool_req(json!({
+            "toolName": "CreateAgent",
+            "botId": bot_b,
+            "arguments": { "name": "Unauthorized Bot" }
+        })))
+        .await;
+    assert_eq!(create_by_secondary.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(create_by_secondary).await["error"]["code"],
+        "primary_bot_required"
+    );
 
     // Upload 4 distinct assets:
     // 1) Direct library upload bound to Bot A (and pinned; will be restored before 7d deadline)

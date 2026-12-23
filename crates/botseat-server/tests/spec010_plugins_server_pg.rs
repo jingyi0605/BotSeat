@@ -185,6 +185,7 @@ async fn setup_owner_session_and_bot(app: &TestApp) -> (String, String, Uuid) {
             icon: None,
             color: None,
             named_by: None,
+            is_primary: false,
             status: BotStatus::Active,
             onboarding_status: "completed".to_owned(),
             space_type: SpaceType::Personal,

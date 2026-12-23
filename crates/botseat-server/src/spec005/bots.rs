@@ -116,6 +116,7 @@ pub async fn create_bot(
         icon: Some(resolved_icon),
         color: Some(resolved_color),
         named_by: Some("owner".to_owned()),
+        is_primary: false,
         status: BotStatus::Active,
         onboarding_status: "ready".to_owned(),
         space_type: auth.space_type,
@@ -315,7 +316,13 @@ pub async fn archive_bot(
     Extension(auth): Extension<AuthContext>,
     Path(bot_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    let bot = load_owned_bot(&state, &auth, bot_id).await?;
+    if bot.is_primary {
+        return Err(ApiError::forbidden(
+            "primary_bot_cannot_be_deleted",
+            "The primary bot cannot be archived or deleted",
+        ));
+    }
     let repo = Spec005BotRepo::new(state.pool.clone());
     let archived = repo
         .archive_bot(bot_id)
@@ -347,7 +354,13 @@ pub async fn delete_bot(
         ));
     }
 
-    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    let bot = load_owned_bot(&state, &auth, bot_id).await?;
+    if bot.is_primary {
+        return Err(ApiError::forbidden(
+            "primary_bot_cannot_be_deleted",
+            "The primary bot cannot be deleted",
+        ));
+    }
     let repo = Spec005BotRepo::new(state.pool.clone());
     let Some(outcome) = repo.delete_bot(bot_id).await? else {
         return Err(ApiError::not_found("bot_not_found", "Bot not found"));
@@ -569,6 +582,7 @@ pub async fn install_bot_template_from_message(
         icon: recipe.profile.avatar_shape.clone(),
         color: recipe.profile.avatar_color.clone(),
         named_by: Some("template".to_owned()),
+        is_primary: false,
         status: BotStatus::Active,
         onboarding_status: "ready".to_owned(),
         space_type: auth.space_type,

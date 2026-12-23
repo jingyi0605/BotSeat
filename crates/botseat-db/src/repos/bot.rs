@@ -24,20 +24,20 @@ impl BotRepo {
             r#"
             INSERT INTO bots (
                 id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                 ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                 default_working_directory, inference_config, drafting_policy, template_recipe,
                 notify_level, preferences, created_at, updated_at, archived_at
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9,
-                $10, $11, $12, $13, $14, $15,
-                $16, $17, $18, $19,
-                $20, $21, $22, $23,
-                $24, $25, $26, $27, $28
+                $10, $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20,
+                $21, $22, $23, $24,
+                $25, $26, $27, $28, $29
             )
             RETURNING id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                      named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                      named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                       ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                       default_working_directory, inference_config, drafting_policy, template_recipe,
                       notify_level, preferences, created_at, updated_at, archived_at
@@ -53,6 +53,7 @@ impl BotRepo {
         .bind(&bot.icon)
         .bind(&bot.color)
         .bind(&bot.named_by)
+        .bind(bot.is_primary)
         .bind(bot.status.as_str())
         .bind(&bot.onboarding_status)
         .bind(bot.space_type.as_str())
@@ -81,7 +82,7 @@ impl BotRepo {
         let rows = sqlx::query(
             r#"
             SELECT id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                   named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                   named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                    ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                    default_working_directory, inference_config, drafting_policy, template_recipe,
                    notify_level, preferences, created_at, updated_at, archived_at
@@ -292,6 +293,7 @@ fn row_to_bot(row: &sqlx::postgres::PgRow) -> Result<Bot, DbError> {
         icon: row.try_get("icon")?,
         color: row.try_get("color")?,
         named_by: row.try_get("named_by")?,
+        is_primary: row.try_get("is_primary").unwrap_or(false),
         status: row.try_get::<String, _>("status")?.parse()?,
         onboarding_status: row.try_get("onboarding_status")?,
         space_type: row.try_get::<String, _>("space_type")?.parse()?,

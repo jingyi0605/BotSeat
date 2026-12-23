@@ -545,7 +545,45 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
         "CreateAgent schema must mark 'name' as required"
     );
 
-    // 3. Verify live HTTP APIs show both the new bot and the new group
+    // 3. Verify live HTTP APIs show primary vs secondary bot designations & protection
+    let snow_id = bot_json["bot"]["id"].as_str().unwrap().to_owned();
+    let bootstrap: Value = client
+        .get(format!("{daemon_base}/api/v0/client-bootstrap"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bs_bots = bootstrap["bots"].as_array().unwrap();
+    let snow_bs = bs_bots
+        .iter()
+        .find(|b| b["name"] == "雪兔")
+        .expect("Primary bot 雪兔 must appear in client-bootstrap");
+    let writer_bs = bs_bots
+        .iter()
+        .find(|b| b["name"] == "写作搭子")
+        .expect("Companion bot 写作搭子 must appear in client-bootstrap");
+    assert_eq!(snow_bs["isPrimary"], true, "First bot must be primary");
+    assert_eq!(
+        writer_bs["isPrimary"], false,
+        "Second bot created via CreateAgent must NOT be primary"
+    );
+
+    // Deleting primary bot MUST be rejected with 403 primary_bot_cannot_be_deleted
+    let del_primary_resp = client
+        .delete(format!("{daemon_base}/api/v0/bots/{snow_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_primary_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let del_primary_err: Value = del_primary_resp.json().await.unwrap();
+    assert_eq!(
+        del_primary_err["error"]["code"],
+        "primary_bot_cannot_be_deleted"
+    );
+
     let bots_resp: Value = client
         .get(format!("{daemon_base}/api/v0/bots"))
         .send()

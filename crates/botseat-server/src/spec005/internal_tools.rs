@@ -247,6 +247,12 @@ pub async fn post_internal_tool_call(
         // `CreateChannel`, `UpdateChannel`, `DisconnectChannel`, `ListSections`, `ReactToMessage`)
         // --------------------------------------------------------------------
         "CreateAgent" => {
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    "primary_bot_required",
+                    "Only the owner's primary bot can create new bots",
+                ));
+            }
             if is_background_automation_origin(effective_origin.as_deref()) {
                 return Ok(Json(json!({
                     "ok": false,
@@ -316,6 +322,7 @@ pub async fn post_internal_tool_call(
                 icon: Some(resolved_icon),
                 color: Some(resolved_color),
                 named_by: Some("agent".to_owned()),
+                is_primary: false,
                 status: BotStatus::Active,
                 onboarding_status: "ready".to_owned(),
                 space_type: bot.space_type,
@@ -348,6 +355,7 @@ pub async fn post_internal_tool_call(
                     "description": created.description,
                     "icon": created.icon,
                     "color": created.color,
+                    "isPrimary": created.is_primary,
                     "status": created.status.as_str(),
                 },
                 "dmChannelId": dm_channel_id,
@@ -481,7 +489,8 @@ pub async fn post_internal_tool_call(
                         "name": b.name,
                         "title": b.title,
                         "description": b.description,
-                            "status": b.status.as_str(),
+                        "isPrimary": b.is_primary,
+                        "status": b.status.as_str(),
                         "isSelf": b.id == bot.id,
                     })
                 })
