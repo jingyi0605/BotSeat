@@ -2098,6 +2098,7 @@ export function WorkspaceShell({
             locale={locale}
             enterprisePaused={enterprisePaused}
             isEnterprise={isEnterprise}
+            workspaceLoading={!snapshot && (loading || (Boolean(api) && !loadError))}
             refreshSeq={
               ((selectedChannelId ?? selectedChannel?.id)
                 ? (channelEventSeq[(selectedChannelId ?? selectedChannel?.id)!] ?? 0)

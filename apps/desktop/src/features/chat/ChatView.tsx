@@ -38,7 +38,6 @@ import {
   ContextMenuPopover,
   IconButton,
   MarkdownText,
-  Spinner,
   StatusDot,
   type ContextMenuItemSpec,
 } from "../../components/ui";
@@ -76,6 +75,7 @@ import {
   useThinkingPresence,
   type A2AExchangePhase,
   ChatEmptyState,
+  ChatLoadingState,
 } from "./ChatTranscript";
 import {
   appendThinkingIndicatorToGroup,
@@ -184,6 +184,8 @@ export interface ChatViewProps {
   locale?: Locale;
   enterprisePaused: boolean;
   isEnterprise: boolean;
+  /** True while the initial workspace bootstrap snapshot is still loading before channelId resolves. */
+  workspaceLoading?: boolean;
   /** Channel kind (`bot_dm`, `group`, ...); group chats show sender names, avatars and group activity. */
   channelKind?: string | null;
   /** Increments whenever SSE/poll delivers a new event for this channel, triggering live refresh. */
@@ -221,6 +223,7 @@ export function ChatView({
   bots,
   locale = "zh-CN",
   enterprisePaused,
+  workspaceLoading = false,
   channelKind = null,
   refreshSeq = 0,
   stopBranchSignal = 0,
@@ -266,8 +269,10 @@ export function ChatView({
     },
     [channelTitle, resolveBotForMessage],
   );
-  const [detail, setDetail] = useState<ChannelDetailSnapshot | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loadedDetail, setLoadedDetail] = useState<{
+    authScope: string;
+    snapshot: ChannelDetailSnapshot;
+  } | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
@@ -299,8 +304,30 @@ export function ChatView({
   const forceScrollRef = useRef(false);
   const feedbackTimerRef = useRef<number | null>(null);
   const localSchedulerRef = useRef<DurableSendScheduler | null>(null);
-  const detailRef = useRef<ChannelDetailSnapshot | null>(null);
-  detailRef.current = detail;
+  const authScopeRef = useRef(authScope);
+  authScopeRef.current = authScope;
+  const loadedDetailRef = useRef<{
+    authScope: string;
+    snapshot: ChannelDetailSnapshot;
+  } | null>(null);
+  loadedDetailRef.current = loadedDetail;
+  const matchedDetail =
+    loadedDetail &&
+    loadedDetail.authScope === authScope &&
+    loadedDetail.snapshot.channelId === channelId
+      ? loadedDetail.snapshot
+      : null;
+  const cachedDetail = useMemo(
+    () =>
+      channelId && authScope !== "default"
+        ? readCachedChannelDetail(authScope, channelId)
+        : null,
+    [authScope, channelId],
+  );
+  const activeDetail =
+    matchedDetail ?? (cachedDetail && cachedDetail.messages.length > 0 ? cachedDetail : null);
+  const isHistoryLoading =
+    workspaceLoading || Boolean(api && channelId && activeDetail === null);
   const sharedDurableSend = useDurableSend();
 
   useEffect(() => {
@@ -423,14 +450,17 @@ export function ChatView({
 
   const appendDeliveredMessage = (delivered: ChatMessage) => {
     if (delivered.senderKind === "user") forceScrollRef.current = true;
-    setDetail((prev) => {
-      if (!prev || prev.channelId !== delivered.channelId) return prev;
-      if (prev.messages.some((m) => m.id === delivered.id)) return prev;
-      const next = { ...prev, messages: [...prev.messages, delivered] };
-      if (authScope !== "default") {
-        writeCachedChannelDetail(authScope, next);
+    setLoadedDetail((prev) => {
+      const currentScope = authScopeRef.current;
+      if (!prev || prev.authScope !== currentScope || prev.snapshot.channelId !== delivered.channelId) {
+        return prev;
       }
-      return next;
+      if (prev.snapshot.messages.some((m) => m.id === delivered.id)) return prev;
+      const next = { ...prev.snapshot, messages: [...prev.snapshot.messages, delivered] };
+      if (currentScope !== "default") {
+        writeCachedChannelDetail(currentScope, next);
+      }
+      return { authScope: currentScope, snapshot: next };
     });
   };
 
@@ -507,7 +537,7 @@ export function ChatView({
       formatMessage(translate(locale, key), vars),
     [locale],
   );
-  const transcriptMessages = detail?.messages ?? EMPTY_MESSAGES;
+  const transcriptMessages = activeDetail?.messages ?? EMPTY_MESSAGES;
   const mainMessages = useMemo(
     () => transcriptMessages.filter((m) => !a2aProjectionFor(m)),
     [transcriptMessages],
@@ -517,8 +547,8 @@ export function ChatView({
     [mainMessages],
   );
   const timeline = useMemo(
-    () => collapseA2ATimeline(transcriptMessages, detail?.stoppedAt),
-    [transcriptMessages, detail?.stoppedAt],
+    () => collapseA2ATimeline(transcriptMessages, activeDetail?.stoppedAt),
+    [transcriptMessages, activeDetail?.stoppedAt],
   );
   const groupActivity = useMemo(
     () => (isGroupChat ? groupChatActivity(activityRuns, botsById, tv) : null),
@@ -557,8 +587,8 @@ export function ChatView({
     ids: new Set(),
   });
   useEffect(() => {
-    if (!detail || detail.channelId !== channelId) return;
-    const ids = new Set(detail.messages.map((m) => m.id));
+    if (!activeDetail || activeDetail.channelId !== channelId) return;
+    const ids = new Set(activeDetail.messages.map((m) => m.id));
     // Optimistic bubbles already animated in; their delivered message must not pop in again.
     for (const entry of queuedEntries) {
       if (entry.channelId === channelId) ids.add(`nonce:${entry.nonce}`);
@@ -567,7 +597,7 @@ export function ChatView({
       for (const id of seenMessagesRef.current.ids) if (id.startsWith("nonce:")) ids.add(id);
     }
     seenMessagesRef.current = { channelId, ids };
-  }, [channelId, detail, queuedEntries]);
+  }, [channelId, activeDetail, queuedEntries]);
 
   // Stick-to-bottom scrolling: follow new content while the reader is at the bottom,
   // and always jump to the bottom after the user sends a message.
@@ -592,8 +622,8 @@ export function ChatView({
     stickToBottomRef.current = true;
   }, [channelId]);
 
-  const lastMessage = detail?.messages[detail.messages.length - 1];
-  const streamContentKey = `${detail?.channelId ?? ""}:${detail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${queuedEntries.length}:${thinkingMounted}`;
+  const lastMessage = activeDetail?.messages[activeDetail.messages.length - 1];
+  const streamContentKey = `${activeDetail?.channelId ?? ""}:${activeDetail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${queuedEntries.length}:${thinkingMounted}`;
   useLayoutEffect(() => {
     if (!forceScrollRef.current && !stickToBottomRef.current) return;
     forceScrollRef.current = false;
@@ -726,37 +756,43 @@ export function ChatView({
   ]);
 
   // Initial load + live incremental refresh whenever SSE updates `refreshSeq` for this channel.
-  // Hydrates from per-scope local cache when available and preserves existing messages on outage.
+  // Hydrates non-empty per-scope cache immediately while refreshing, and preserves existing
+  // messages on outage without flashing the empty-conversation state while loading.
   useEffect(() => {
     if (!api || !channelId) {
-      setDetail(null);
+      setLoadedDetail(null);
       return;
     }
     let cancelled = false;
     const cached = authScope !== "default" ? readCachedChannelDetail(authScope, channelId) : null;
-    const hasCurrentForChannel = detailRef.current?.channelId === channelId;
-    if (cached && !hasCurrentForChannel) {
-      setDetail(cached);
-    }
-    if (refreshSeq === 0 && !cached && !hasCurrentForChannel) {
-      setLoading(true);
+    const hasCurrentForChannel =
+      loadedDetailRef.current?.authScope === authScope &&
+      loadedDetailRef.current.snapshot.channelId === channelId;
+    if (cached && cached.messages.length > 0 && !hasCurrentForChannel) {
+      setLoadedDetail({ authScope, snapshot: cached });
     }
     void api
       .getChannelDetail(channelId)
       .then((snap) => {
         if (cancelled) return;
-        setDetail(snap);
+        setLoadedDetail({ authScope, snapshot: snap });
         if (authScope !== "default") {
           writeCachedChannelDetail(authScope, snap);
         }
       })
       .catch(() => {
-        if (!cancelled && !cached && detailRef.current?.channelId !== channelId) {
-          setDetail({ channelId, messages: [] });
+        if (
+          !cancelled &&
+          !(
+            loadedDetailRef.current?.authScope === authScope &&
+            loadedDetailRef.current.snapshot.channelId === channelId
+          )
+        ) {
+          setLoadedDetail({
+            authScope,
+            snapshot: cached ?? { channelId, messages: [] },
+          });
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
@@ -821,15 +857,20 @@ export function ChatView({
   });
 
   const handleStopRelay = async () => {
-    if (!api || !channelId || !detail?.relay?.active) return;
-    await api.stopChannelBranch(channelId, detail.relay.branchId);
-    setDetail((prev) =>
-      prev?.relay ? { ...prev, relay: { ...prev.relay, active: false } } : prev,
+    if (!api || !channelId || !activeDetail?.relay?.active) return;
+    await api.stopChannelBranch(channelId, activeDetail.relay.branchId);
+    setLoadedDetail((prev) =>
+      prev && prev.authScope === authScope && prev.snapshot.channelId === channelId && prev.snapshot.relay
+        ? {
+            authScope: prev.authScope,
+            snapshot: { ...prev.snapshot, relay: { ...prev.snapshot.relay, active: false } },
+          }
+        : prev,
     );
   };
 
   useEffect(() => {
-    if (stopBranchSignal > 0 && detail?.relay?.active) {
+    if (stopBranchSignal > 0 && activeDetail?.relay?.active) {
       void handleStopRelay();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -900,11 +941,13 @@ export function ChatView({
         });
       } else {
         const created = await api.sendChannelMessage(channelId, draft.trim(), replyTo?.id ?? null);
-        setDetail((prev) =>
-          prev
-            ? { ...prev, messages: [...prev.messages, created] }
-            : { channelId, messages: [created] },
-        );
+        setLoadedDetail((prev) => ({
+          authScope,
+          snapshot:
+            prev && prev.authScope === authScope && prev.snapshot.channelId === channelId
+              ? { ...prev.snapshot, messages: [...prev.snapshot.messages, created] }
+              : { channelId, messages: [created] },
+        }));
       }
       setDraft("");
       setReplyTo(null);
@@ -922,13 +965,13 @@ export function ChatView({
   const handleCardAction = async (messageId: string, action: Record<string, unknown>) => {
     if (!api || !channelId) return;
     const next = await api.submitCardAction(channelId, messageId, action);
-    setDetail(next);
+    setLoadedDetail({ authScope, snapshot: next });
   };
 
   const handleSubmitSecret = async (messageId: string, payload: SecretSubmissionPayload) => {
     if (!api || !channelId) return;
     const next = await api.submitChannelSecret(channelId, messageId, payload);
-    setDetail(next);
+    setLoadedDetail({ authScope, snapshot: next });
   };
 
   const renderMarkdown = (content: string, compact = false) => {
@@ -958,15 +1001,6 @@ export function ChatView({
     (entry.status === "queued" || entry.status === "uploading" || entry.status === "sending");
   const inFlightQueue = channelQueue.filter(isInFlight);
   const channelPendingQueue = channelQueue.filter((entry) => !isInFlight(entry));
-
-  if (loading && !detail) {
-    return (
-      <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
-        <Spinner size={16} />
-        <span>{t("chatLoading")}</span>
-      </div>
-    );
-  }
 
   const renderMessageRow = (
     msg: ChatMessage,
@@ -1111,26 +1145,26 @@ export function ChatView({
   return (
     <div className="flex-1 min-h-0 flex flex-col relative">
       {/* Multi-Bot Relay & Branch Stop Bar */}
-      {detail?.relay && (
+      {activeDetail?.relay && (
         <div className="px-5 pt-3">
           <div className="max-w-[760px] mx-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
-              <StatusDot tone={detail.relay.active ? "success" : "neutral"} pulse={detail.relay.active} />
+              <StatusDot tone={activeDetail.relay.active ? "success" : "neutral"} pulse={activeDetail.relay.active} />
               <div className="min-w-0">
                 <div className="text-body-sm font-medium text-[var(--text-primary)] flex items-center gap-2">
                   <Users className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
                   <span>
-                    {detail.relay.active
-                      ? `${t("chatRelayActive")}${detail.relay.currentBotName}`
+                    {activeDetail.relay.active
+                      ? `${t("chatRelayActive")}${activeDetail.relay.currentBotName}`
                       : t("chatRelayStopped")}
                   </span>
                 </div>
                 <div className="text-micro text-[var(--text-tertiary)] truncate">
-                  {detail.relay.queue.join(" → ")}
+                  {activeDetail.relay.queue.join(" → ")}
                 </div>
               </div>
             </div>
-            {detail.relay.active && (
+            {activeDetail.relay.active && (
               <Button
                 variant="danger"
                 size="xs"
@@ -1157,20 +1191,20 @@ export function ChatView({
       >
         <div className="max-w-[760px] mx-auto space-y-5">
           {/* Group Goal & Group Tasks Board */}
-          {detail?.groupGoal && (
+          {activeDetail?.groupGoal && (
             <Card accentStripe="info" className="p-4 space-y-3" data-testid="group-goal-board">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-h3 text-[var(--text-primary)]">
                   <Target className="w-4 h-4 text-[var(--status-info-fg)]" strokeWidth={1.75} />
                   <span>
                     {t("chatGroupGoalPrefix")}
-                    {detail.groupGoal.title}
+                    {activeDetail.groupGoal.title}
                   </span>
                 </div>
-                <Badge tone="info">{detail.groupGoal.progressPercent}%</Badge>
+                <Badge tone="info">{activeDetail.groupGoal.progressPercent}%</Badge>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {detail.groupGoal.tasks.map((task) => (
+                {activeDetail.groupGoal.tasks.map((task) => (
                   <div
                     key={task.id}
                     className="p-2.5 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-1"
@@ -1196,9 +1230,9 @@ export function ChatView({
                   </div>
                 ))}
               </div>
-              {detail.relay?.subagents && detail.relay.subagents.length > 0 && (
+              {activeDetail.relay?.subagents && activeDetail.relay.subagents.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
-                  {detail.relay.subagents.map((sub) => (
+                  {activeDetail.relay.subagents.map((sub) => (
                     <Badge
                       key={sub.id}
                       size="sm"
@@ -1215,7 +1249,9 @@ export function ChatView({
           )}
 
           {/* Conversation transcript (bubbles, A2A rows, thinking slot) */}
-          {timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 ? (
+          {isHistoryLoading ? (
+            <ChatLoadingState label={t("chatLoading")} />
+          ) : timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 ? (
             <div className="bs-transcript" data-testid="chat-transcript">
               {timeline.map((entry, index) => (
                 <Fragment key={entry.id}>
