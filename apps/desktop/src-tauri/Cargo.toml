@@ -19,6 +19,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
 tauri-plugin-single-instance = "2"
+tempfile = "3"
 tauri-plugin-deep-link = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-global-shortcut = "2"
@@ -53,10 +54,10 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo", "
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSVisualEffectView", "NSAppearance", "NSColor", "NSWorkspace", "NSResponder", "NSPasteboard"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_Threading"] }
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
-tempfile = "3"
 rand = "0.8"
 
 [profile.release]

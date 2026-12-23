@@ -1,0 +1,6 @@
+(allow mach-lookup (global-name "com.apple.FontObjectsServer") (global-name "com.apple.FontRegistry") (global-name "com.apple.fonts") (global-name "com.apple.windowserver.active"))
+(allow file-read* (subpath "/private/var/db/timezone") (subpath "/Library/Preferences"))
+
+(allow file-read* file-write* (regex #"^/private/tmp/OSL_PIPE_.*"))
+(allow network* (local unix-socket (regex #"^/(private/)?tmp/OSL_PIPE_.*")) (remote unix-socket (regex #"^/(private/)?tmp/OSL_PIPE_.*")))
+(allow file-write-data (literal "/private/tmp"))

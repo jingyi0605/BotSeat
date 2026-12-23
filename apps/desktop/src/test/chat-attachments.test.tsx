@@ -210,6 +210,32 @@ describe("chat composer attachments", () => {
 });
 
 describe("sent message attachments", () => {
+  it("renders Web desktop approval in the standard card area of the original chat", async () => {
+    const desktopJob = vi.fn().mockResolvedValue({ devices: [{ id: "mac", name: "Studio Mac" }] });
+    const api = Object.assign(new DemoWorkspaceApi("personal"), { desktopJob });
+    const message: ChatMessage = {
+      id: "web-job",
+      channelId: "chan-attachments",
+      senderKind: "bot",
+      senderName: "Atlas",
+      content: "python · report.xlsx",
+      createdAt: new Date().toISOString(),
+      metadata: { desktopJob: {
+        engine: "python", fileName: "report.xlsx", script: "print(1)", inputs: [],
+        state: "pending", webApproval: true,
+      } },
+    };
+    vi.spyOn(api, "getChannelDetail").mockResolvedValue({ channelId: "chan-attachments", messages: [message] });
+    await openChat(api);
+    const row = await screen.findByTestId("chat-message-web-job");
+    const allow = await within(row).findByRole("button", { name: "Allow" });
+    await within(row).findByText("Use “Studio Mac” to perform this action?");
+    expect(allow.closest(".bs-message-footer .bs-card")).not.toBeNull();
+    expect(row.querySelector(".bs-message-bubble")).toBeNull();
+    fireEvent.click(allow);
+    await waitFor(() => expect(desktopJob).toHaveBeenCalledWith("web-job", "approve", { deviceId: "mac" }));
+  });
+
   it("renders sent photos as image tiles and other files as glyph cards outside the bubble", async () => {
     const api = new DemoWorkspaceApi("personal");
     const message: ChatMessage = {

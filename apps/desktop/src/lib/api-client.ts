@@ -1,3 +1,4 @@
+import { isHostedWebMode } from "./glass";
 import type {
   ActivityPanelOverview,
   ApiErrorPayload,
@@ -409,7 +410,34 @@ export interface ApiClientOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface DesktopJob {
+  webApproval?: boolean;
+  deviceName?: string;
+  expiresAt?: number;
+  engine: "python" | "libreoffice";
+  script: string;
+  fileName: string;
+  inputs: Array<{ fileName: string; sha256: string; byteSize: number }>;
+  state: "pending" | "approved" | "running" | "declined" | "failed" | "completed";
+}
+
+export interface DesktopDevice { id: string; name: string }
+type DesktopJobAction = "auto" | "claim" | "start" | "decline" | "complete" | "fail" | "cancel" | "devices" | "approve" | "assigned";
+type DesktopJobProof = string | { deviceId: string } | { runnerKey: string };
+type DesktopJobResult = {
+  sequence?: number;
+  receipt?: string;
+  job?: DesktopJob;
+  devices?: DesktopDevice[];
+  state?: DesktopJob["state"];
+  expiresAt?: number;
+};
+type DesktopRunner = { key: string; name?: string; after?: number };
+
 export interface WorkspaceApi {
+  pendingDesktopJobs?(after?: number): Promise<{ cursor?: number; ids: string[] }>;
+  desktopRunner?(runner: DesktopRunner): Promise<{ ids: string[]; assigned: string[] }>;
+  desktopJob?(id: string, action: DesktopJobAction, receipt?: DesktopJobProof, bytes?: ArrayBuffer): Promise<DesktopJobResult>;
   getBaseUrl?(): string;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
@@ -1142,6 +1170,29 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
+  async pendingDesktopJobs(after?: number): Promise<{ cursor?: number; ids: string[] }> {
+    const query = after == null ? "" : `?after=${after}`;
+    return this.request(`/api/v0/desktop-jobs/pending${query}`, { method: "GET" });
+  }
+
+  async desktopRunner(runner: DesktopRunner): Promise<{ ids: string[]; assigned: string[] }> {
+    return this.request("/api/v0/desktop-jobs/runner", { method: "POST", body: JSON.stringify(runner) });
+  }
+
+  async desktopJob(id: string, action: DesktopJobAction, receipt?: DesktopJobProof, bytes?: ArrayBuffer): Promise<DesktopJobResult> {
+    return this.request<DesktopJobResult>(
+      `/api/v0/channel-messages/${encodeURIComponent(id)}/desktop-job/${action}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": typeof receipt === "object" ? "application/json" : "application/octet-stream",
+          ...(typeof receipt === "string" ? { "X-Job-Receipt": receipt } : {}),
+        },
+        body: typeof receipt === "object" ? JSON.stringify(receipt) : bytes,
+      },
+    );
+  }
+
   async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
     const raw = await this.request<ChannelDetailSnapshot & { messages?: unknown[] }>(
       `/api/v0/channels/${encodeURIComponent(channelId)}/history`,
@@ -1211,6 +1262,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     },
   ): Promise<ChatMessage> {
     const metadata: Record<string, unknown> = {};
+    if (isHostedWebMode()) metadata.clientPlatform = "web";
     if (replyToId) {
       metadata.replyToMessageId = replyToId;
       if (options?.replyPreview) {

@@ -162,6 +162,7 @@ async function webStagingPrunePrefix(prefix: string, keepKeys: Set<string>): Pro
 }
 
 export interface HostPrefs {
+  localComputerControl?: Record<string, number>;
   locale: Locale;
   theme: AppearanceMode;
   accent: AccentColor;

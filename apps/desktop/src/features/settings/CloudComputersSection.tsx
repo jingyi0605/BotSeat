@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { LocalControl } from "../chat/DesktopJobCard";
+import { useCallback, useContext, useEffect, useState, type FormEvent } from "react";
 import { Monitor, MoreHorizontal, Plus, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
 import {
   Badge,
@@ -65,6 +66,9 @@ export function CloudComputersSection({
 }: CloudComputersSectionProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
 
+  const control = useContext(LocalControl);
+  const [savingControl, setSavingControl] = useState(false);
+  const [controlError, setControlError] = useState("");
   const [computers, setComputers] = useState<ExecutionEnvironmentView[]>([]);
   const [telemetry, setTelemetry] = useState<Record<string, CloudComputerTelemetryItem>>({});
   const [testResults, setTestResults] = useState<Record<string, ExecutionEnvironmentTestResult>>({});
@@ -402,7 +406,7 @@ export function CloudComputersSection({
         </SettingsGroup>
       ) : null}
 
-      {/* 2. Your Computer (Local Desktop Host — Spec 013 Unimplemented) */}
+      {/* Local desktop settings */}
       {!isHostedWeb ? (
         <>
           <SectionLabel>{t("settingsYourComputerSection")}</SectionLabel>
@@ -475,7 +479,6 @@ export function CloudComputersSection({
             />
           </SettingsGroup>
 
-          {/* Local Screen Control — Unimplemented Spec 013 */}
           {!isEnterprise ? (
             <>
               <SectionLabel>{t("settingsYourComputerScreenSection")}</SectionLabel>
@@ -483,18 +486,27 @@ export function CloudComputersSection({
                 <SettingsRow
                   title={t("settingsYourComputerScreenToggle")}
                   description={t("settingsYourComputerScreenDesc")}
-                  unimplemented
-                  unimplementedReasonKey="settingsUnimplementedSpec013Hint"
                   locale={locale}
                   control={
                     <Switch
-                      checked={Boolean(settings?.localComputer?.screenControlAuthorized)}
-                      disabled
+                      checked={control.after != null}
+                      disabled={!control.ready || !control.setEnabled || savingControl}
                       ariaLabel={t("settingsYourComputerScreenToggle")}
-                      onCheckedChange={() => {}}
+                      onCheckedChange={async (value) => {
+                        setSavingControl(true);
+                        setControlError("");
+                        try {
+                          await control.setEnabled?.(value);
+                        } catch (err) {
+                          setControlError((err as Error)?.message || String(err));
+                        } finally {
+                          setSavingControl(false);
+                        }
+                      }}
                     />
                   }
                 />
+                {controlError && <p role="alert">{controlError}</p>}
                 <SettingsRow
                   title={t("settingsYourComputerScreenPerms")}
                   unimplemented

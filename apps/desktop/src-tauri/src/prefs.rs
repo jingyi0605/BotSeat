@@ -29,6 +29,8 @@ pub struct DesktopPrefs {
     pub tray_close_notified: bool,
     #[serde(default = "default_update_track")]
     pub update_track: String,
+    #[serde(default)]
+    pub local_computer_control: std::collections::BTreeMap<String, i64>,
 }
 
 fn default_locale() -> String {
@@ -58,6 +60,7 @@ impl Default for DesktopPrefs {
             stop_service_on_quit: false,
             tray_close_notified: false,
             update_track: default_update_track(),
+            local_computer_control: Default::default(),
         }
     }
 }
@@ -73,6 +76,7 @@ pub struct DesktopPrefsPatch {
     pub stop_service_on_quit: Option<bool>,
     pub tray_close_notified: Option<bool>,
     pub update_track: Option<String>,
+    pub local_computer_control: Option<std::collections::BTreeMap<String, i64>>,
 }
 
 pub struct PrefsStore {
@@ -143,6 +147,9 @@ impl PrefsStore {
         }
         if let Some(notified) = patch.tray_close_notified {
             guard.tray_close_notified = notified;
+        }
+        if let Some(scopes) = patch.local_computer_control {
+            guard.local_computer_control = scopes;
         }
         if let Some(track) = patch.update_track {
             if track != "stable" && track != "beta" {
@@ -232,6 +239,7 @@ mod tests {
                 theme: Some("dark".into()),
                 accent: Some("purple".into()),
                 disable_native_glass: Some(true),
+                local_computer_control: Some([("server/account".into(), 42)].into()),
                 ..Default::default()
             })
             .unwrap();
@@ -240,6 +248,7 @@ mod tests {
         assert_eq!(updated.theme, "dark");
         assert_eq!(updated.accent, "purple");
         assert!(updated.disable_native_glass);
+        assert_eq!(updated.local_computer_control["server/account"], 42);
 
         let reloaded = PrefsStore::load_or_default(path);
         assert_eq!(reloaded.get(), updated);

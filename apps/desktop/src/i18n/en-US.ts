@@ -1,6 +1,23 @@
 import type { AppMessageKey } from "./zh-CN";
 
 export const EN_US: Record<AppMessageKey, string> = {
+  documentExpired: "No result was received. Allow this computer to generate the file again?",
+  documentWaiting: "Allow this computer to generate the file?",
+  documentWebConfirm: "Use “{device}” to perform this action?",
+  documentWebWaiting: "Awaiting confirmation on the web",
+  documentSearching: "Finding online computers…",
+  documentNotOnline: "No online computers have local control enabled. Available computers will appear automatically.",
+  documentUnavailable: "Device unavailable. Select an online computer again.",
+  documentSelectDevice: "Select an online computer",
+  documentApproved: "Approved. Waiting for “{device}” to pick up the job",
+  documentWebExpired: "Previous approval expired. Please confirm again.",
+  documentRunning: "Generating file in the sandbox",
+  documentCompleted: "File delivered",
+  documentDeclined: "Declined",
+  documentFailed: "Job failed",
+  documentDesktopOnly: "Open this chat in the signed-in Windows or macOS desktop app.",
+  documentRun: "Allow",
+  documentDecline: "Decline",
   // Brand & common
   appName: "BotSeat",
   tagline: "A professional-grade AI bot matrix, all on your device",
@@ -1102,9 +1119,9 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsYourComputerMessagesPerms: "macOS permissions (Automation, Contacts, Full Disk Access)",
   settingsYourComputerMessagesAutoSend: "Send without asking",
   settingsYourComputerMessagesRecipients: "Allowed recipients",
-  settingsYourComputerScreenSection: "Screen control",
-  settingsYourComputerScreenToggle: "Allow bots to control this computer's screen",
-  settingsYourComputerScreenDesc: "Lets bots capture screenshots and operate apps on this computer.",
+  settingsYourComputerScreenSection: "Local computer control",
+  settingsYourComputerScreenToggle: "Allow bots to generate files on this computer",
+  settingsYourComputerScreenDesc: "Automatically run new file jobs for this account in the system sandbox on this computer. When off, ask each time.",
   settingsYourComputerScreenPerms: "System permissions (Screen Recording & Accessibility)",
 
   // Goal Management Settings

@@ -469,7 +469,7 @@ export function MessageBubbleRow({
                 </div>
               )}
               {(bubble !== null && bubble !== undefined && bubble !== false && bubble !== "") ||
-              !attachments ? (
+              (!attachments && !footer) ? (
                 <div
                   data-testid={bubbleTestId}
                   className={cn("bs-message-bubble", bubbleClassName)}

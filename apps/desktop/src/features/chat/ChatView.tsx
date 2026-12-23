@@ -56,6 +56,7 @@ import { translate, type AppMessageKey } from "../../i18n";
 import { useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
 import { SmoothStreamContent } from "./SmoothStreamContent";
 import { useStickToBottom } from "./useStickToBottom";
+import { DesktopJobCard } from "./DesktopJobCard";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { fileDragContainsFiles, filesFromClipboard, pastedFileName } from "../../lib/file-drop";
@@ -809,7 +810,8 @@ export function ChatView({
       !streamedRunsRef.current.runs.has(runId) ||
       msg.senderKind !== "bot" ||
       msg.presentation ||
-      msg.card
+      msg.card ||
+      msg.metadata?.desktopJob != null
     ) {
       continue;
     }
@@ -1507,7 +1509,10 @@ export function ChatView({
     const hasPresentation = Boolean(
       msg.senderKind === "bot" && msg.presentation && renderPresentation,
     );
-    const hasBubble = hasPresentation || Boolean(msg.content);
+    const showDesktopJob = Boolean(
+      options.interactive && msg.senderKind === "bot" && api && msg.metadata?.desktopJob != null,
+    );
+    const hasBubble = hasPresentation || (!showDesktopJob && Boolean(msg.content));
     return (
       <MessageBubbleRow
         key={options.rowKey ?? msg.id}
@@ -1581,6 +1586,18 @@ export function ChatView({
         }
         footer={
           <>
+            {showDesktopJob && api && msg.metadata?.desktopJob != null && (
+              <div className="w-full pt-1.5" style={{ maxWidth: "min(100%, 640px)" }}>
+                <DesktopJobCard
+                  request={msg.metadata.desktopJob}
+                  sequence={msg.sequence}
+                  messageId={msg.id}
+                  locale={locale}
+                  api={api}
+                  refresh={() => setLocalRefreshSeq((n) => n + 1)}
+                />
+              </div>
+            )}
             {msg.card && (
               <div className="w-full pt-1.5" style={{ maxWidth: "min(100%, 640px)" }}>
                 <Suspense fallback={null}>

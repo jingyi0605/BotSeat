@@ -369,6 +369,7 @@ export interface ReplyQuoteSnapshot {
 }
 
 export interface ChatMessage {
+  sequence?: number;
   id: string;
   channelId: string;
   senderKind: "user" | "bot" | "system";

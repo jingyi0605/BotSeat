@@ -1,6 +1,8 @@
 pub mod auth_store;
 pub mod botdock;
 pub mod deep_link;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod document_job;
 pub mod downloader;
 pub mod durable_send;
 pub mod error;
@@ -279,6 +281,10 @@ pub fn run() {
             tailscale::local_server_tailscale_disable,
             link_favicons::link_favicon_fetch,
             open_asset::open_asset,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            document_job::document_device_name,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            document_job::run_document_job,
         ])
         .build(tauri::generate_context!())
         .expect("error while building BotSeat desktop application");

@@ -1,3 +1,4 @@
+import { DocumentJobProvider } from "../features/chat/DesktopJobCard";
 import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
@@ -1217,6 +1218,13 @@ export function WorkspaceShell({
   ) : null;
 
   return (
+    <DocumentJobProvider
+      key={session?.authScope ?? "default"}
+      scope={!isEnterprise && !isHostedWeb ? session?.authScope : undefined}
+      api={api}
+      bridge={bridge}
+      channelEvents={channelEventSeq}
+    >
     <DurableSendProvider scope={session?.authScope ?? "default"} api={api} bridge={bridge}>
     <DesktopOverlayBridge locale={locale} appearance={appearance} />
     <div
@@ -2418,5 +2426,6 @@ export function WorkspaceShell({
       </Modal>
     </div>
     </DurableSendProvider>
+    </DocumentJobProvider>
   );
 }

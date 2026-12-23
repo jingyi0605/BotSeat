@@ -404,6 +404,7 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
     expect(delivered.attachments?.[0]?.name).toBe("report.png");
     const sentBody = JSON.parse(String(calls[1].init?.body));
     expect(sentBody.clientId).toBe("cid-123");
+    expect(sentBody.metadata.clientPlatform).toBe("web");
     expect(sentBody.metadata.replyToMessageId).toBe("msg-1");
     expect(sentBody.metadata.attachments[0].sha256).toBe("a".repeat(64));
 
