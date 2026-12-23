@@ -857,6 +857,7 @@ impl Spec005GroupRepo {
                     "channelId": channel_id,
                     "messageId": msg_id,
                     "kind": "agent_dm",
+                    "a2a": true,
                     "fromBotId": from_bot_id,
                     "toBotId": to_bot_id,
                 }),

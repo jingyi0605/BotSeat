@@ -160,7 +160,7 @@ pub async fn search_handler(
                       )
                   )
                   AND (NOT $3 OR sd.owner_id = $4)
-                  AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL))
+                  AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm'))
                 ORDER BY sd.updated_at DESC
                 LIMIT $5
             )
@@ -211,7 +211,7 @@ pub async fn search_handler(
                   )
               )
               AND (NOT $3 OR sd.owner_id = $4)
-              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL))
+              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm'))
             ORDER BY (lower(sd.title) = $5) DESC, sd.updated_at DESC
             LIMIT 24
             "#,
@@ -267,7 +267,7 @@ pub async fn search_handler(
                   )
               )
               AND (NOT $2 OR sd.owner_id = $3)
-              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL))
+              AND (sd.entity_type <> 'channel' OR (c.id IS NOT NULL AND c.archived_at IS NULL AND c.kind <> 'agent_dm'))
             ORDER BY sd.updated_at DESC
             LIMIT 24
             "#,

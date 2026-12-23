@@ -44,7 +44,12 @@ pub async fn list_channels(
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec005ChatRepo::new(state.pool.clone());
-    let channels = repo.list_channels_for_owner(&auth.user_id).await?;
+    let channels: Vec<_> = repo
+        .list_channels_for_owner(&auth.user_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.kind != ChannelKind::AgentDm)
+        .collect();
     Ok(Json(json!({ "channels": channels })))
 }
 

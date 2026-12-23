@@ -401,3 +401,226 @@ async fn health_adapts_to_none_and_cloud_sandbox_providers_and_acp_proxy_route_g
         "acp_model_proxy_not_configured"
     );
 }
+
+#[tokio::test]
+async fn client_bootstrap_returns_authoritative_dm_channel_and_excludes_agent_dm() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+    let app = TestApp::with_config(cfg, tmp).await;
+
+    execute_owner_credentials(
+        &app.pool,
+        &OwnerCredentialsInput {
+            operation: OwnerCredentialsOperation::Setup,
+            username: Some("bootstrap-dm-owner".to_owned()),
+            password: Some("SuperSecretPass123!".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let login = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "bootstrap-dm-owner",
+                        "password": "SuperSecretPass123!"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let bearer = response_json(login).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let owner_id: String = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+        .bind("bootstrap-dm-owner")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+
+    let primary_bot_id = new_uuid_v7();
+    let fitness_bot_id = new_uuid_v7();
+    for (bid, name, primary) in [
+        (primary_bot_id, "雪兔", true),
+        (fitness_bot_id, "铁力", false),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO bots (id, owner_user_id, name, status, onboarding_status, space_type, enterprise_lifecycle, environment_mode, is_primary)
+            VALUES ($1, $2, $3, 'active', 'ready', 'personal', 'active', 'default_shared', $4)
+            "#,
+        )
+        .bind(bid)
+        .bind(&owner_id)
+        .bind(name)
+        .bind(primary)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    }
+
+    let bot_dm_id = new_uuid_v7();
+    let agent_dm_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO channels (id, kind, name, direct_key, group_mode)
+        VALUES ($1, 'bot_dm', '铁力', $2, 'relay'),
+               ($3, 'agent_dm', 'Agent DM', $4, 'relay')
+        "#,
+    )
+    .bind(bot_dm_id)
+    .bind(format!("bot_dm:{owner_id}:{fitness_bot_id}"))
+    .bind(agent_dm_id)
+    .bind(format!("agent_dm:{primary_bot_id}:{fitness_bot_id}"))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO channel_members (channel_id, bot_id, ordinal)
+        VALUES ($1, $2, 0), ($3, $4, 0), ($3, $2, 1)
+        "#,
+    )
+    .bind(bot_dm_id)
+    .bind(fitness_bot_id)
+    .bind(agent_dm_id)
+    .bind(primary_bot_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    // User's message is latest in bot_dm (sender_bot_id IS NULL), while agent_dm has a bot message
+    sqlx::query(
+        r#"
+        INSERT INTO channel_messages (id, channel_id, sender_kind, sender_bot_id, content)
+        VALUES ($1, $2, 'agent', $3, '收到，雪兔。'),
+               ($4, $5, 'user', NULL, '我想要大力水手的')
+        "#,
+    )
+    .bind(new_uuid_v7())
+    .bind(agent_dm_id)
+    .bind(fitness_bot_id)
+    .bind(new_uuid_v7())
+    .bind(bot_dm_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let resp = app
+        .send(
+            Request::builder()
+                .uri("/api/v0/client-bootstrap")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+
+    let bots = body["bots"].as_array().unwrap();
+    let fitness_bot = bots
+        .iter()
+        .find(|b| b["id"].as_str() == Some(&fitness_bot_id.to_string()))
+        .expect("fitness bot present in bootstrap");
+    assert_eq!(
+        fitness_bot["dmChannelId"].as_str(),
+        Some(bot_dm_id.to_string().as_str())
+    );
+
+    let channels = body["channels"].as_array().unwrap();
+    assert!(
+        channels
+            .iter()
+            .any(|c| c["id"].as_str() == Some(&bot_dm_id.to_string())),
+        "bot_dm must be included"
+    );
+    assert!(
+        !channels
+            .iter()
+            .any(|c| c["id"].as_str() == Some(&agent_dm_id.to_string())
+                || c["kind"].as_str() == Some("agent_dm")),
+        "internal agent_dm must be excluded from bootstrap channels"
+    );
+
+    let latest = body["latestMessages"].as_array().unwrap();
+    assert!(
+        latest
+            .iter()
+            .any(|m| m["channelId"].as_str() == Some(&bot_dm_id.to_string())),
+        "bot_dm latest user message must be included"
+    );
+    assert!(
+        !latest
+            .iter()
+            .any(|m| m["channelId"].as_str() == Some(&agent_dm_id.to_string())),
+        "agent_dm messages must be excluded from bootstrap latestMessages"
+    );
+
+    // GET /api/v0/channels must also exclude internal agent_dm channels
+    let ch_resp = app
+        .send(
+            Request::builder()
+                .uri("/api/v0/channels")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ch_resp.status(), StatusCode::OK);
+    let ch_body = response_json(ch_resp).await;
+    let listed_channels = ch_body["channels"].as_array().unwrap();
+    assert!(
+        listed_channels
+            .iter()
+            .any(|c| c["id"].as_str() == Some(&bot_dm_id.to_string())),
+        "bot_dm must remain visible in /api/v0/channels"
+    );
+    assert!(
+        !listed_channels
+            .iter()
+            .any(|c| c["id"].as_str() == Some(&agent_dm_id.to_string())
+                || c["kind"].as_str() == Some("agent_dm")),
+        "internal agent_dm must be excluded from /api/v0/channels"
+    );
+
+    // send_agent_dm_message must tag the agent_dm event itself with `a2a: true`
+    let group_repo = botseat_db::Spec005GroupRepo::new(app.pool.clone());
+    let (emitted_a2a_cid, _) = group_repo
+        .send_agent_dm_message(
+            &owner_id,
+            primary_bot_id,
+            fitness_bot_id,
+            None,
+            "同步健身目标",
+            &[],
+        )
+        .await
+        .unwrap();
+    let a2a_flag: Option<bool> = sqlx::query_scalar(
+        r#"
+        SELECT (payload->>'a2a')::boolean
+        FROM events
+        WHERE topic = 'channel.message.created'
+          AND entity_id = $1
+          AND payload->>'kind' = 'agent_dm'
+        ORDER BY sequence DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(emitted_a2a_cid.to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(a2a_flag, Some(true));
+}

@@ -131,14 +131,25 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     let bot_rows = if state.config.is_enterprise() {
         sqlx::query(
             r#"
-            SELECT id, name, title, description, is_primary, status, space_type, enterprise_lifecycle,
-                   ownership_epoch, icon, color, notify_level, preferences, updated_at
-            FROM bots
-            WHERE archived_at IS NULL
-              AND status <> 'archived'
-              AND owner_user_id = $1
-              AND enterprise_lifecycle = 'active'
-            ORDER BY is_primary DESC, created_at ASC, id ASC
+            SELECT b.id, b.name, b.title, b.description, b.is_primary, b.status, b.space_type,
+                   b.enterprise_lifecycle, b.ownership_epoch, b.icon, b.color, b.notify_level,
+                   b.preferences, b.updated_at,
+                   (
+                       SELECT c.id
+                       FROM channels c
+                       INNER JOIN channel_members cm ON cm.channel_id = c.id
+                       WHERE c.kind = 'bot_dm'
+                         AND c.archived_at IS NULL
+                         AND cm.bot_id = b.id
+                       ORDER BY c.created_at ASC
+                       LIMIT 1
+                   ) AS dm_channel_id
+            FROM bots b
+            WHERE b.archived_at IS NULL
+              AND b.status <> 'archived'
+              AND b.owner_user_id = $1
+              AND b.enterprise_lifecycle = 'active'
+            ORDER BY b.is_primary DESC, b.created_at ASC, b.id ASC
             "#,
         )
         .bind(&auth.user_id)
@@ -147,12 +158,23 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     } else {
         sqlx::query(
             r#"
-            SELECT id, name, title, description, is_primary, status, space_type, enterprise_lifecycle,
-                   ownership_epoch, icon, color, notify_level, preferences, updated_at
-            FROM bots
-            WHERE archived_at IS NULL
-              AND status <> 'archived'
-            ORDER BY is_primary DESC, created_at ASC, id ASC
+            SELECT b.id, b.name, b.title, b.description, b.is_primary, b.status, b.space_type,
+                   b.enterprise_lifecycle, b.ownership_epoch, b.icon, b.color, b.notify_level,
+                   b.preferences, b.updated_at,
+                   (
+                       SELECT c.id
+                       FROM channels c
+                       INNER JOIN channel_members cm ON cm.channel_id = c.id
+                       WHERE c.kind = 'bot_dm'
+                         AND c.archived_at IS NULL
+                         AND cm.bot_id = b.id
+                       ORDER BY c.created_at ASC
+                       LIMIT 1
+                   ) AS dm_channel_id
+            FROM bots b
+            WHERE b.archived_at IS NULL
+              AND b.status <> 'archived'
+            ORDER BY b.is_primary DESC, b.created_at ASC, b.id ASC
             "#,
         )
         .fetch_all(&mut *tx)
@@ -167,6 +189,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
             let avatar_url = botseat_core::bot::bot_avatar_url_from_preferences(bot_id, &prefs);
             Ok(json!({
                 "id": bot_id,
+                "dmChannelId": r.try_get::<Option<Uuid>, _>("dm_channel_id")?,
                 "name": r.try_get::<String, _>("name")?,
                 "title": r.try_get::<Option<String>, _>("title")?,
                 "description": r.try_get::<Option<String>, _>("description")?,
@@ -184,13 +207,14 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         })
         .collect::<Result<_, _>>()?;
 
-    // 4. Visible channels
+    // 4. Visible channels (exclude internal agent_dm channels; A2A messages project onto bot_dm)
     let channel_rows = sqlx::query(
         r#"
         SELECT id, kind, name, description, group_mode, notifications_muted,
                hidden_from_sidebar, updated_at
         FROM channels
         WHERE archived_at IS NULL
+          AND kind <> 'agent_dm'
         ORDER BY updated_at DESC
         LIMIT 200
         "#,
@@ -214,13 +238,16 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         })
         .collect::<Result<_, _>>()?;
 
-    // 5. Latest message per channel
+    // 5. Latest message per visible channel
     let msg_rows = sqlx::query(
         r#"
-        SELECT DISTINCT ON (channel_id)
-               id, sequence, channel_id, sender_kind, sender_bot_id, message_status, content, created_at
-        FROM channel_messages
-        ORDER BY channel_id, sequence DESC
+        SELECT DISTINCT ON (m.channel_id)
+               m.id, m.sequence, m.channel_id, m.sender_kind, m.sender_bot_id, m.message_status, m.content, m.created_at
+        FROM channel_messages m
+        INNER JOIN channels c ON c.id = m.channel_id
+        WHERE c.archived_at IS NULL
+          AND c.kind <> 'agent_dm'
+        ORDER BY m.channel_id, m.sequence DESC
         "#,
     )
     .fetch_all(&mut *tx)
