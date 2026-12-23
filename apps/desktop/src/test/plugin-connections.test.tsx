@@ -460,6 +460,12 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
     };
 
     render(<ConnectionPanel api={api} plugin={githubPlugin} locale="zh-CN" />);
+    // Level 1 shows only the concise instance record row (no inline SetupForm)
+    await screen.findByTestId("plugin-connection-row-conn-github-1");
+    expect(screen.queryByRole("button", { name: "保存配置" })).toBeNull();
+
+    // Click into Level 2 detail page
+    fireEvent.click(screen.getByTestId("plugin-connection-open-conn-github-1"));
     const card = await screen.findByTestId("plugin-connection-card-conn-github-1");
     expect(within(card).getByText("已配置")).toBeInTheDocument();
 
@@ -491,6 +497,13 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
       <ConnectionPanel api={api} plugin={githubPlugin} locale="zh-CN" onChanged={onChanged} />,
     );
 
+    // Level 1 displays instance record with status badge only
+    const row = await screen.findByTestId("plugin-connection-row-conn-github-1");
+    expect(within(row).getByText("已连接")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "断开" })).toBeNull();
+
+    // Enter Level 2 detail page
+    fireEvent.click(screen.getByTestId("plugin-connection-open-conn-github-1"));
     const card = await screen.findByTestId("plugin-connection-card-conn-github-1");
     expect(within(card).getByText("已连接")).toBeInTheDocument();
 
@@ -520,7 +533,11 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
     await within(card).findByText("已连接");
     expect(onChanged.mock.calls.length).toBeGreaterThan(prevChangedCalls);
 
-    // Enterprise-locked plugin hides setup form and lifecycle buttons
+    // Back to Level 1 instance list
+    fireEvent.click(screen.getByTestId("plugin-connection-back-btn"));
+    await screen.findByTestId("plugin-connection-row-conn-github-1");
+
+    // Enterprise-locked plugin hides setup form and lifecycle buttons on both levels
     const lockedPlugin: PluginItem = {
       id: "plg-erp-openapi",
       name: "星河 ERP",
@@ -534,8 +551,10 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
       connectionStatus: "ready",
     };
     rerender(<ConnectionPanel api={api} plugin={lockedPlugin} locale="zh-CN" />);
-    const lockedCard = await screen.findByTestId("plugin-connection-card-conn-erp-1");
+    await screen.findByTestId("plugin-connection-row-conn-erp-1");
     expect(screen.getByText(/由企业 Hub 统一管理/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("plugin-connection-open-conn-erp-1"));
+    const lockedCard = await screen.findByTestId("plugin-connection-card-conn-erp-1");
     expect(within(lockedCard).queryByRole("button", { name: "断开" })).toBeNull();
     expect(within(lockedCard).queryByRole("button", { name: "保存配置" })).toBeNull();
 
@@ -633,6 +652,9 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
         await Promise.resolve();
         await Promise.resolve();
       });
+
+      // Open Level 2 detail page for the WeChat account instance
+      fireEvent.click(screen.getByRole("button", { name: /配置 微信 iLink 桥接/ }));
 
       // Start QR session -> exactly 1 timer active (no duplicate timer!)
       await act(async () => {
@@ -991,25 +1013,31 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
     const detailPanel = await screen.findByTestId("plugin-detail-panel");
     const connPanel = await within(detailPanel).findByTestId("plugin-connection-panel");
 
-    // 3. Add a second account
+    // 3. Add a second account on Level 1 (instance records list)
     fireEvent.click(within(connPanel).getByRole("button", { name: "添加账号" }));
     fireEvent.change(within(connPanel).getByPlaceholderText(/工作邮箱/), {
       target: { value: "工作邮箱" },
     });
     fireEvent.click(within(connPanel).getByRole("button", { name: "创建账号" }));
-    await within(connPanel).findByText("工作邮箱");
+    const workAccountBtn = await within(connPanel).findByText("工作邮箱");
+
+    // 3b. Click into Level 2 detail page for "工作邮箱" and return to Level 1 via topbar back button
+    fireEvent.click(workAccountBtn);
+    await within(detailPanel).findByTestId("plugin-connection-detail-page");
+    fireEvent.click(within(detailPanel).getByTestId("plugin-detail-back-to-plugin"));
+    const connPanelAfterBack = await within(detailPanel).findByTestId("plugin-connection-panel");
 
     // 4. Delete both accounts -> plugin remains installed (uninstall button still shown)
-    const deleteButtons1 = within(connPanel).getAllByRole("button", { name: "删除账号" });
+    const deleteButtons1 = within(connPanelAfterBack).getAllByRole("button", { name: "删除账号" });
     fireEvent.click(deleteButtons1[0]);
-    fireEvent.click(within(connPanel).getByRole("button", { name: "确认删除" }));
+    fireEvent.click(within(connPanelAfterBack).getByRole("button", { name: "确认删除" }));
     await waitFor(() =>
-      expect(within(connPanel).getAllByRole("button", { name: "删除账号" })).toHaveLength(1),
+      expect(within(connPanelAfterBack).getAllByRole("button", { name: "删除账号" })).toHaveLength(1),
     );
 
-    fireEvent.click(within(connPanel).getByRole("button", { name: "删除账号" }));
-    fireEvent.click(within(connPanel).getByRole("button", { name: "确认删除" }));
-    await within(connPanel).findByText("暂无连接记录");
+    fireEvent.click(within(connPanelAfterBack).getByRole("button", { name: "删除账号" }));
+    fireEvent.click(within(connPanelAfterBack).getByRole("button", { name: "确认删除" }));
+    await within(connPanelAfterBack).findByText("暂无连接记录");
     expect(within(detailPanel).getByRole("button", { name: "卸载" })).toBeInTheDocument();
 
     // 5. "Needs attention" entry in Installed view opens detail & focuses setup
@@ -1021,6 +1049,10 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       clientId: "demo-cid",
       redirectUri: "http://127.0.0.1/cb",
     });
+
+    // Close the Email configuration modal before navigating back in Plugin Center
+    fireEvent.click(within(detailPanel).getByRole("button", { name: "返回" }));
+    await waitFor(() => expect(screen.queryByTestId("plugin-detail-panel")).toBeNull());
 
     fireEvent.click(screen.getByRole("button", { name: /已安装/ }));
     const attentionGroup = await screen.findByTestId("plugins-installed-attention");

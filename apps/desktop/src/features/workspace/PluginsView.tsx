@@ -1121,19 +1121,11 @@ function PluginDetailPanel({
   const meta = categoryMeta(plugin.category);
   const status = statusOf(plugin, locale);
   const [confirming, setConfirming] = useState(false);
-  useEffect(() => setConfirming(false), [plugin.id, plugin.installed]);
+  const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        // Nested dialogs (skill editor, custom MCP) handle their own Esc.
-        if (e.target instanceof Element && e.target.closest(".bs-dialog")) return;
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+    setConfirming(false);
+    setSelectedConnectionId(null);
+  }, [plugin.id, plugin.installed]);
 
   const stats: { label: AppMessageKey; value: string }[] = [
     { label: "pcStatAuth", value: t(AUTH_LABEL[plugin.authKind]) },
@@ -1142,110 +1134,185 @@ function PluginDetailPanel({
     { label: "pcStatVersion", value: plugin.version ? `v${plugin.version}` : "—" },
   ];
 
+  const handleBack = () => {
+    if (selectedConnectionId) {
+      setSelectedConnectionId(null);
+      return;
+    }
+    onClose();
+  };
+
   return (
-    <>
-      <div className="bs-plugin-detail-scrim" onClick={onClose} aria-hidden="true" />
-      <aside className="bs-plugin-detail" aria-label={name} data-testid="plugin-detail-panel">
-        <div className="flex items-center justify-between px-5 pt-4">
-          <button type="button" className="bs-plugin-link" onClick={onClose}>
-            {t("pcBack")}
-          </button>
-          <IconButton size="sm" pill label={t("close")} onClick={onClose}>
-            <X strokeWidth={1.75} />
-          </IconButton>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-6">
-          <div className="flex items-center gap-3.5 pt-3">
-            <PluginMark plugin={plugin} size="lg" />
-            <div className="min-w-0">
-              <h3 className="truncate text-h3 text-[var(--text-primary)]">{name}</h3>
-              <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                <Badge size="sm" tone="neutral">
-                  {t(meta.label)}
-                </Badge>
-                {status && (
-                  <Badge size="sm" tone={status.tone} dot>
-                    {status.label}
-                  </Badge>
-                )}
-              </div>
-            </div>
+    <DialogPrimitive.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="bs-dialog-overlay bs-plugin-detail-overlay" />
+        <DialogPrimitive.Content
+          aria-label={name}
+          data-testid="plugin-detail-panel"
+          className="bs-plugin-detail-modal"
+          onEscapeKeyDown={(e) => {
+            if (selectedConnectionId) {
+              e.preventDefault();
+              setSelectedConnectionId(null);
+            }
+          }}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            (e.currentTarget as HTMLElement | null)?.focus();
+          }}
+        >
+          <DialogPrimitive.Title className="sr-only">{name}</DialogPrimitive.Title>
+          <DialogPrimitive.Description className="sr-only">{description}</DialogPrimitive.Description>
+
+          <div className="bs-plugin-detail-topbar">
+            <button
+              type="button"
+              className="bs-plugin-detail-back"
+              onClick={handleBack}
+              data-testid={
+                selectedConnectionId ? "plugin-detail-back-to-plugin" : "plugin-detail-back"
+              }
+            >
+              <ChevronRight className="w-4 h-4 rotate-180" strokeWidth={1.75} />
+              <span>{selectedConnectionId ? `${t("pcBack")} · ${name}` : t("pcBack")}</span>
+            </button>
+            <IconButton size="sm" pill label={t("close")} onClick={onClose}>
+              <X strokeWidth={1.75} />
+            </IconButton>
           </div>
 
-          <div className="mt-4 flex flex-wrap gap-2">
-            {plugin.enterpriseLocked ? (
-              <Badge tone="enterprise">{t("pluginsEnterpriseReadonlyBadge")}</Badge>
-            ) : plugin.installed ? (
-              <Button
-                size="sm"
-                variant={confirming ? "danger" : "secondary"}
-                loading={busy}
-                disabled={disabled}
-                onClick={() => (confirming ? onToggleInstall() : setConfirming(true))}
-              >
-                {confirming ? t("pcConfirmUninstall") : t("pcUninstall")}
-              </Button>
-            ) : (
-              <Button
-                size="sm"
-                variant="primary"
-                leftIcon={<Plus strokeWidth={1.75} />}
-                loading={busy}
-                disabled={disabled || (plugin.personalModeOnly && isEnterprise)}
-                onClick={onToggleInstall}
-              >
-                {t("pcInstall")}
-              </Button>
-            )}
-          </div>
+          <div className="bs-plugin-detail-scroll">
+            <div className="bs-plugin-detail-inner">
+              {!selectedConnectionId && (
+                <>
+                  {/* Hero header (OutcomeGo-inspired wide layout) */}
+                  <div className="bs-plugin-detail-hero">
+                    <div className="flex items-start gap-4 min-w-0 flex-1">
+                      <PluginMark plugin={plugin} size="lg" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="truncate text-h2 text-[var(--text-primary)]">{name}</h3>
+                          <Badge size="sm" tone="neutral">
+                            {t(meta.label)}
+                          </Badge>
+                          {status && (
+                            <Badge size="sm" tone={status.tone} dot>
+                              {status.label}
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="mt-1.5 text-body-sm leading-relaxed text-[var(--text-secondary)]">
+                          {description}
+                        </p>
+                      </div>
+                    </div>
 
-          {(plugin.personalModeOnly || plugin.enterpriseLocked) && (
-            <div className="mt-3 space-y-2">
-              {plugin.personalModeOnly && <Banner tone="info">{t("pcPersonalOnly")}</Banner>}
-              {plugin.enterpriseLocked && <Banner tone="enterprise">{t("pcEnterpriseLocked")}</Banner>}
+                    <div className="shrink-0 flex items-center gap-2 pt-0.5">
+                      {plugin.enterpriseLocked ? (
+                        <Badge tone="enterprise">{t("pluginsEnterpriseReadonlyBadge")}</Badge>
+                      ) : plugin.installed ? (
+                        <Button
+                          size="sm"
+                          pill
+                          variant={confirming ? "danger" : "secondary"}
+                          loading={busy}
+                          disabled={disabled}
+                          onClick={() => (confirming ? onToggleInstall() : setConfirming(true))}
+                        >
+                          {confirming ? t("pcConfirmUninstall") : t("pcUninstall")}
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          pill
+                          variant="primary"
+                          leftIcon={<Plus strokeWidth={1.75} />}
+                          loading={busy}
+                          disabled={disabled || (plugin.personalModeOnly && isEnterprise)}
+                          onClick={onToggleInstall}
+                        >
+                          {t("pcInstall")}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  {(plugin.personalModeOnly || plugin.enterpriseLocked) && (
+                    <div className="mt-4 space-y-2">
+                      {plugin.personalModeOnly && (
+                        <Banner tone="info">{t("pcPersonalOnly")}</Banner>
+                      )}
+                      {plugin.enterpriseLocked && (
+                        <Banner tone="enterprise">{t("pcEnterpriseLocked")}</Banner>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="bs-plugin-stats">
+                    {stats.map((s) => (
+                      <div key={s.label} className="bs-plugin-stat">
+                        <span className="text-micro text-[var(--text-tertiary)]">
+                          {t(s.label)}
+                        </span>
+                        <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
+                          {s.value}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {plugin.installed && (
+                <ConnectionPanel
+                  api={api}
+                  bridge={bridge}
+                  authScope={authScope}
+                  plugin={plugin}
+                  bots={bots}
+                  locale={locale}
+                  disabled={disabled}
+                  focusSetup={focusSetup}
+                  selectedConnectionId={selectedConnectionId}
+                  onSelectConnection={setSelectedConnectionId}
+                  hideInlineBack
+                  onChanged={onConnectionsChanged}
+                />
+              )}
+
+              {!selectedConnectionId && (
+                <div className="mt-6">
+                  <h4 className="mb-2 text-caption font-semibold text-[var(--text-secondary)]">
+                    {t("pcDetails")}
+                  </h4>
+                  <div className="bs-settings-group">
+                    <div className="bs-settings-row">
+                      <span className="text-caption text-[var(--text-secondary)]">ID</span>
+                      <span className="font-mono text-micro text-[var(--text-primary)] truncate">
+                        {plugin.id}
+                      </span>
+                    </div>
+                    <div className="bs-settings-row">
+                      <span className="text-caption text-[var(--text-secondary)]">
+                        {t("pcStatConnections")}
+                      </span>
+                      <span className="text-caption text-[var(--text-primary)]">
+                        {plugin.connectionCount ?? 0}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
-          )}
-
-          <div className="bs-plugin-stats">
-            {stats.map((s) => (
-              <div key={s.label} className="bs-plugin-stat">
-                <span className="text-micro text-[var(--text-tertiary)]">{t(s.label)}</span>
-                <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">{s.value}</span>
-              </div>
-            ))}
           </div>
-
-          <h4 className="mt-5 mb-1.5 text-caption font-semibold text-[var(--text-secondary)]">{t("pcAbout")}</h4>
-          <p className="text-body-sm leading-relaxed text-[var(--text-primary)]">{description}</p>
-
-          {plugin.installed && (
-            <ConnectionPanel
-              api={api}
-              bridge={bridge}
-              authScope={authScope}
-              plugin={plugin}
-              bots={bots}
-              locale={locale}
-              disabled={disabled}
-              focusSetup={focusSetup}
-              onChanged={onConnectionsChanged}
-            />
-          )}
-
-          <h4 className="mt-5 mb-1.5 text-caption font-semibold text-[var(--text-secondary)]">{t("pcDetails")}</h4>
-          <div className="bs-settings-group">
-            <div className="bs-settings-row">
-              <span className="text-caption text-[var(--text-secondary)]">ID</span>
-              <span className="font-mono text-micro text-[var(--text-primary)] truncate">{plugin.id}</span>
-            </div>
-            <div className="bs-settings-row">
-              <span className="text-caption text-[var(--text-secondary)]">{t("pcStatConnections")}</span>
-              <span className="text-caption text-[var(--text-primary)]">{plugin.connectionCount ?? 0}</span>
-            </div>
-          </div>
-        </div>
-      </aside>
-    </>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }
 

@@ -275,8 +275,9 @@ export function SetupForm({
   return (
     <form className="bs-plugin-conn-form" onSubmit={(e) => void handleSubmit(e)} noValidate>
       {instructions && (
-        <p className="text-micro text-[var(--text-secondary)] leading-relaxed">{instructions}</p>
+        <p className="text-caption text-[var(--text-secondary)] leading-relaxed">{instructions}</p>
       )}
+      <div className="bs-plugin-conn-fields-grid">
       {fields.map((field) => {
         const inputId = `conn-${connectionId}-${field.name}`;
         const label = field.label || field.name;
@@ -434,6 +435,7 @@ export function SetupForm({
           </div>
         );
       })}
+      </div>
 
       {submitError && (
         <Banner tone="danger" onDismiss={() => setSubmitError(null)} dismissLabel={t("close")}>

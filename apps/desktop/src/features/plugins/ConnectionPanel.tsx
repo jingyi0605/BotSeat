@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Plug, Plus, RefreshCw, Trash2, Unplug, Zap } from "lucide-react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Pencil,
+  Plug,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Unplug,
+  X,
+  Zap,
+} from "lucide-react";
 import { Badge, Banner, Button, IconButton, type BadgeTone } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -11,6 +23,7 @@ import type {
   PluginConnection,
   PluginConnectionState,
   PluginItem,
+  PluginSetupField,
   StorageCapabilities,
 } from "../../lib/types";
 import { AuthBlock } from "./AuthBlock";
@@ -43,6 +56,11 @@ export interface ConnectionPanelProps {
   locale: Locale;
   disabled?: boolean;
   focusSetup?: boolean;
+  /** Controlled active instance ID (null = list view; string = detail view). Omit for uncontrolled mode. */
+  selectedConnectionId?: string | null;
+  onSelectConnection?: (connectionId: string | null) => void;
+  /** Hide the inline back button when the parent modal topbar already renders navigation back to the plugin page. */
+  hideInlineBack?: boolean;
   onChanged?: () => void;
 }
 
@@ -66,10 +84,35 @@ function statusBadge(
   }
 }
 
+/** Pick up to two non-secret configured values as a concise summary subtitle on the instance list row. */
+function summarizeConnectionValues(
+  conn: PluginConnection,
+  setupFields: PluginSetupField[],
+): string | null {
+  const secretKeys = new Set(setupFields.filter((f) => f.secret).map((f) => f.name));
+  const orderedKeys = [
+    ...setupFields.filter((f) => !f.secret).map((f) => f.name),
+    ...Object.keys(conn.values).filter((k) => !secretKeys.has(k)),
+  ];
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const key of orderedKeys) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const val = conn.values[key];
+    if (typeof val === "string" && val.trim()) {
+      parts.push(val.trim());
+      if (parts.length >= 2) break;
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 /**
- * Plugin connection management panel embedded inside `PluginDetailPanel`.
- * Displays per-account status, lifecycle controls, manifest-driven setup form,
- * QR/DSH pairing, OAuth/manual auth, outbound notification testing, and multi-account CRUD.
+ * Two-level plugin connection management panel embedded inside `PluginDetailPanel`:
+ * - Level 1 (plugin overview): displays ONLY concise account/instance records + add/delete controls.
+ * - Level 2 (instance detail): displays full lifecycle controls, rename, manifest setup form,
+ *   device pairing, OAuth/manual auth, outbound notifications, and storage bot permissions.
  */
 export function ConnectionPanel({
   api,
@@ -80,6 +123,9 @@ export function ConnectionPanel({
   locale,
   disabled = false,
   focusSetup = false,
+  selectedConnectionId,
+  onSelectConnection,
+  hideInlineBack = false,
   onChanged,
 }: ConnectionPanelProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
@@ -110,6 +156,19 @@ export function ConnectionPanel({
   });
 
   const sectionRef = useRef<HTMLElement | null>(null);
+  const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
+  const isControlled = selectedConnectionId !== undefined;
+  const activeConnectionId = isControlled ? selectedConnectionId : internalSelectedId;
+  const setActiveConnectionId = useCallback(
+    (nextId: string | null) => {
+      if (!isControlled) {
+        setInternalSelectedId(nextId);
+      }
+      onSelectConnection?.(nextId);
+    },
+    [isControlled, onSelectConnection],
+  );
+
   const [feedbackById, setFeedbackById] = useState<
     Record<string, { tone: "success" | "danger" | "info"; text: string }>
   >({});
@@ -119,7 +178,8 @@ export function ConnectionPanel({
   const [newAccountLabel, setNewAccountLabel] = useState("");
   const [accountActionBusy, setAccountActionBusy] = useState(false);
   const [accountError, setAccountError] = useState<string | null>(null);
-  const [focusedConnectionId, setFocusedConnectionId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
 
   useEffect(() => {
     setFeedbackById({});
@@ -128,15 +188,30 @@ export function ConnectionPanel({
     setAddingAccount(false);
     setNewAccountLabel("");
     setAccountError(null);
-    setFocusedConnectionId(null);
-  }, [plugin.id]);
+    setRenamingId(null);
+    setRenameDraft("");
+    if (!isControlled) {
+      setInternalSelectedId(null);
+    }
+  }, [plugin.id, isControlled]);
 
-  // Auto-scroll connection panel into view when opened after install or from "Needs attention"
+  // If the currently viewed instance no longer exists (e.g. deleted), return to the list view
+  const activeConnection = activeConnectionId
+    ? connections.find((c) => c.id === activeConnectionId) ?? null
+    : null;
+
   useEffect(() => {
-    if (focusSetup && !loading && sectionRef.current) {
+    if (!loading && activeConnectionId && !activeConnection) {
+      setActiveConnectionId(null);
+    }
+  }, [loading, activeConnectionId, activeConnection, setActiveConnectionId]);
+
+  // Auto-scroll connection section into view on list page when opened from "Needs attention" / post-install
+  useEffect(() => {
+    if (focusSetup && !loading && !activeConnectionId && sectionRef.current) {
       sectionRef.current.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }
-  }, [focusSetup, loading]);
+  }, [focusSetup, loading, activeConnectionId]);
 
   useEffect(() => {
     if (!confirmDisconnectId) return;
@@ -242,18 +317,36 @@ export function ConnectionPanel({
     });
   };
 
+  const handleRenameSubmit = (conn: PluginConnection) => {
+    if (!api?.renamePluginConnectionAccount || readonly) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed || trimmed === conn.accountLabel) {
+      setRenamingId(null);
+      return;
+    }
+    void run(conn.id, async () => {
+      try {
+        const updated = await api.renamePluginConnectionAccount!(conn.id, trimmed);
+        mergeConnection(updated);
+        setRenamingId(null);
+        setFeedback(conn.id, "success", t("pcConnAccountRenamed"));
+        onChanged?.();
+      } catch (err) {
+        setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
+      }
+    });
+  };
+
   const handleAddAccount = async (e: FormEvent) => {
     e.preventDefault();
     if (!api || readonly || accountActionBusy) return;
-    const label =
-      newAccountLabel.trim() || `${plugin.name} #${connections.length + 1}`;
+    const label = newAccountLabel.trim() || `${plugin.name} #${connections.length + 1}`;
     setAccountActionBusy(true);
     setAccountError(null);
     try {
       if (connections.length > 0 && api.createPluginConnectionAccount) {
         const created = await api.createPluginConnectionAccount(connections[0].id, label);
         mergeConnection(created);
-        setFocusedConnectionId(created.id);
       } else {
         // All accounts were previously deleted; re-install idempotently recreates default connection
         await api.togglePluginInstall(plugin.id, true);
@@ -264,7 +357,6 @@ export function ConnectionPanel({
           if (recreated) {
             const renamed = await api.renamePluginConnectionAccount(recreated.id, label);
             mergeConnection(renamed);
-            setFocusedConnectionId(renamed.id);
           }
         }
       }
@@ -289,6 +381,9 @@ export function ConnectionPanel({
       try {
         await api.deletePluginConnectionAccount!(conn.id);
         removeConnection(conn.id);
+        if (activeConnectionId === conn.id) {
+          setActiveConnectionId(null);
+        }
         onChanged?.();
       } catch (err) {
         setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
@@ -305,21 +400,405 @@ export function ConnectionPanel({
     ((manifest?.connectors.length ?? 0) > 0 || connections.length > 0) &&
     Boolean(api?.createPluginConnectionAccount);
 
+  // =========================================================================
+  // LEVEL 2: Instance Detail Page
+  // =========================================================================
+  if (activeConnection) {
+    const conn = activeConnection;
+    const index = Math.max(
+      0,
+      connections.findIndex((c) => c.id === conn.id),
+    );
+    const badge = statusBadge(conn.status, locale);
+    const isBusy = Boolean(busyById[conn.id]);
+    const feedback = feedbackById[conn.id];
+    const configuredOk = areRequiredFieldsConfigured(
+      setupFields,
+      conn.values,
+      conn.secretsConfigured,
+    );
+    const confirmingDisconnect = confirmDisconnectId === conn.id;
+    const confirmingDelete = confirmDeleteId === conn.id;
+    const isRenaming = renamingId === conn.id;
+    const displayLabel = conn.accountLabel || `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
+
+    return (
+      <section
+        ref={sectionRef}
+        className="bs-plugin-account-detail-page"
+        aria-label={displayLabel}
+        data-testid="plugin-connection-detail-page"
+      >
+        {!hideInlineBack && (
+          <div>
+            <button
+              type="button"
+              className="bs-plugin-detail-back"
+              onClick={() => setActiveConnectionId(null)}
+              data-testid="plugin-connection-back-btn"
+            >
+              <ChevronLeft className="w-4 h-4" strokeWidth={1.75} />
+              <span>{t("pcConnBackToAccounts")}</span>
+            </button>
+          </div>
+        )}
+
+        {plugin.enterpriseLocked && (
+          <Banner tone="enterprise">{t("pcConnReadonlyHint")}</Banner>
+        )}
+
+        <div
+          className="bs-plugin-conn-card"
+          data-testid={`plugin-connection-card-${conn.id}`}
+        >
+          <div className="bs-plugin-conn-card-head">
+            <div className="min-w-0 flex items-center gap-2 flex-1">
+              {isRenaming ? (
+                <form
+                  className="flex items-center gap-1.5 min-w-0 flex-1 max-w-[340px]"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleRenameSubmit(conn);
+                  }}
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    aria-label={t("pcConnAccountRename")}
+                    className="bs-plugin-conn-input min-w-0 flex-1 !h-8"
+                    value={renameDraft}
+                    disabled={isBusy}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setRenamingId(null);
+                      }
+                    }}
+                  />
+                  <IconButton
+                    size="sm"
+                    label={t("pcConnAccountRenameSave")}
+                    disabled={isBusy || !renameDraft.trim()}
+                    onClick={() => handleRenameSubmit(conn)}
+                  >
+                    <Check className="w-3.5 h-3.5" strokeWidth={2} />
+                  </IconButton>
+                  <IconButton
+                    size="sm"
+                    label={t("cancel")}
+                    disabled={isBusy}
+                    onClick={() => setRenamingId(null)}
+                  >
+                    <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </IconButton>
+                </form>
+              ) : (
+                <>
+                  <h3 className="truncate text-h3 text-[var(--text-primary)]">{displayLabel}</h3>
+                  {!readonly && api?.renamePluginConnectionAccount && (
+                    <IconButton
+                      size="sm"
+                      label={t("pcConnAccountRename")}
+                      disabled={isBusy}
+                      onClick={() => {
+                        setRenameDraft(displayLabel);
+                        setRenamingId(conn.id);
+                      }}
+                    >
+                      <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    </IconButton>
+                  )}
+                  <Badge size="sm" tone={badge.tone} dot>
+                    {badge.label}
+                  </Badge>
+                </>
+              )}
+            </div>
+
+            {!readonly && api?.deletePluginConnectionAccount && (
+              confirmingDelete ? (
+                <Button
+                  size="xs"
+                  variant="danger"
+                  pill
+                  disabled={isBusy}
+                  onClick={() => handleDeleteAccount(conn)}
+                >
+                  {t("pcConnAccountConfirmDelete")}
+                </Button>
+              ) : (
+                <IconButton
+                  size="sm"
+                  label={t("pcConnAccountDelete")}
+                  disabled={isBusy}
+                  onClick={() => handleDeleteAccount(conn)}
+                >
+                  <Trash2 strokeWidth={1.75} />
+                </IconButton>
+              )
+            )}
+          </div>
+
+          {isZeroConfig && conn.status === "ready" && (
+            <p className="text-caption text-[var(--text-secondary)]">
+              {t("pcConnReadyNoConfig")}
+            </p>
+          )}
+
+          {conn.lastError && <Banner tone="danger">{conn.lastError}</Banner>}
+
+          {feedback && (
+            <Banner
+              tone={feedback.tone}
+              onDismiss={() =>
+                setFeedbackById((prev) => {
+                  const copy = { ...prev };
+                  delete copy[conn.id];
+                  return copy;
+                })
+              }
+              dismissLabel={t("close")}
+            >
+              {feedback.text}
+            </Banner>
+          )}
+
+          {!readonly && (
+            <div className="bs-plugin-conn-actions" data-testid={`lifecycle-bar-${conn.id}`}>
+              {conn.status === "ready" && (
+                <>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    leftIcon={<Zap strokeWidth={1.75} />}
+                    loading={isBusy}
+                    onClick={() => handleTest(conn)}
+                  >
+                    {t("pcConnTest")}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    leftIcon={<RefreshCw strokeWidth={1.75} />}
+                    disabled={isBusy}
+                    onClick={() => handleConnect(conn, true)}
+                  >
+                    {t("pcConnReconnect")}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={confirmingDisconnect ? "danger" : "ghost"}
+                    leftIcon={<Unplug strokeWidth={1.75} />}
+                    disabled={isBusy}
+                    onClick={() => handleDisconnect(conn)}
+                  >
+                    {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
+                  </Button>
+                </>
+              )}
+
+              {conn.status === "disconnected" && (
+                <>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    leftIcon={<Plug strokeWidth={1.75} />}
+                    loading={isBusy}
+                    onClick={() => handleConnect(conn, false)}
+                  >
+                    {t("pcConnConnect")}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    leftIcon={<Zap strokeWidth={1.75} />}
+                    disabled={isBusy || !configuredOk}
+                    onClick={() => handleTest(conn)}
+                  >
+                    {t("pcConnTest")}
+                  </Button>
+                </>
+              )}
+
+              {conn.status === "error" && (
+                <>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    leftIcon={<RefreshCw strokeWidth={1.75} />}
+                    loading={isBusy}
+                    onClick={() => handleConnect(conn, true)}
+                  >
+                    {t("pcConnRetry")}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    leftIcon={<Zap strokeWidth={1.75} />}
+                    disabled={isBusy}
+                    onClick={() => handleTest(conn)}
+                  >
+                    {t("pcConnTest")}
+                  </Button>
+                </>
+              )}
+
+              {conn.status === "revoked" && primaryConnector?.auth !== "oauth" && (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  leftIcon={<RefreshCw strokeWidth={1.75} />}
+                  loading={isBusy}
+                  onClick={() => handleConnect(conn, true)}
+                >
+                  {t("pcConnReauth")}
+                </Button>
+              )}
+
+              {conn.status === "needs_auth" && (
+                <>
+                  {primaryConnector?.auth !== "oauth" && !primaryConnector?.hasDeviceLink && (
+                    <Button
+                      size="xs"
+                      variant="primary"
+                      leftIcon={<Plug strokeWidth={1.75} />}
+                      loading={isBusy}
+                      onClick={() => handleConnect(conn, false)}
+                    >
+                      {t("pcConnConnect")}
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    variant={confirmingDisconnect ? "danger" : "ghost"}
+                    leftIcon={<Unplug strokeWidth={1.75} />}
+                    disabled={isBusy}
+                    onClick={() => handleDisconnect(conn)}
+                  >
+                    {confirmingDisconnect ? t("pcConnConfirmDisconnect") : t("pcConnDisconnect")}
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+
+          {!readonly && setupFields.length > 0 && (
+            <SetupForm
+              connectionId={conn.id}
+              fields={setupFields}
+              values={conn.values}
+              secretsConfigured={conn.secretsConfigured}
+              instructions={setupInstructions}
+              locale={locale}
+              disabled={readonly}
+              busy={isBusy}
+              focusRequired={focusSetup}
+              onSave={handleSave(conn.id)}
+            />
+          )}
+
+          {!readonly && (
+            <DeviceLinkBlock
+              api={api}
+              bridge={bridge}
+              connection={conn}
+              hasDeviceLink={Boolean(primaryConnector?.hasDeviceLink)}
+              notice={deviceLinkNotices[conn.id] ?? null}
+              onDismissNotice={() => clearDeviceLinkNotice(conn.id)}
+              locale={locale}
+              disabled={readonly}
+              busy={isBusy}
+              run={run}
+              onConnectionUpdated={mergeConnection}
+              onRefresh={refresh}
+              onChanged={onChanged}
+            />
+          )}
+
+          {!readonly && (
+            <AuthBlock
+              api={api}
+              bridge={bridge}
+              authScope={authScope}
+              connection={conn}
+              connector={primaryConnector}
+              locale={locale}
+              disabled={readonly}
+              busy={isBusy}
+              run={run}
+              onConnectionUpdated={mergeConnection}
+              onChanged={onChanged}
+            />
+          )}
+
+          {!readonly && primaryConnector?.hasNotifications && (
+            <NotificationBlock
+              api={api}
+              connectionId={conn.id}
+              configured={configuredOk}
+              supportsTest={plugin.id.endsWith("-notify")}
+              locale={locale}
+              disabled={readonly}
+              busy={isBusy}
+              run={run}
+            />
+          )}
+
+          {(primaryConnector?.hasStorage || plugin.hasStorage) && (
+            <StorageAccessBlock
+              api={api}
+              connection={conn}
+              pluginTitle={locale === "en-US" && plugin.nameEn ? plugin.nameEn : plugin.name}
+              capabilities={
+                primaryConnector?.storageCapabilities ??
+                plugin.storageCapabilities ??
+                FALLBACK_STORAGE_CAPABILITIES
+              }
+              bots={bots}
+              locale={locale}
+              readonly={readonly}
+              enterpriseLocked={Boolean(plugin.enterpriseLocked)}
+            />
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  // =========================================================================
+  // LEVEL 1: Concise Instance / Account Records List
+  // =========================================================================
   return (
     <section
       ref={sectionRef}
       className="bs-plugin-conn-section"
-      aria-label={t("pcConnSectionTitle")}
+      aria-label={t("pcConnInstancesTitle")}
       data-testid="plugin-connection-panel"
     >
       <div className="bs-plugin-conn-head">
-        <h4 className="text-caption font-semibold text-[var(--text-secondary)]">
-          {t("pcConnSectionTitle")}
-        </h4>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <h4 className="text-caption font-semibold text-[var(--text-secondary)]">
+              {t("pcConnInstancesTitle")}
+            </h4>
+            {connections.length > 0 && (
+              <span className="text-micro px-1.5 py-0.5 rounded-full bg-[var(--bg-surface-subtle)] border border-[var(--border-hairline)] text-[var(--text-tertiary)] tabular-nums">
+                {connections.length}
+              </span>
+            )}
+          </div>
+          {connections.length > 0 && (
+            <p className="mt-0.5 text-micro text-[var(--text-tertiary)]">
+              {t("pcConnInstancesHint")}
+            </p>
+          )}
+        </div>
+
         {supportsMultiAccount && (
           <Button
             size="xs"
-            variant="ghost"
+            variant="secondary"
             leftIcon={<Plus strokeWidth={1.75} />}
             disabled={accountActionBusy}
             onClick={() => {
@@ -331,26 +810,6 @@ export function ConnectionPanel({
           </Button>
         )}
       </div>
-
-      {addingAccount && !readonly && (
-        <form className="bs-plugin-conn-card mb-3" onSubmit={(e) => void handleAddAccount(e)}>
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
-              className="bs-plugin-conn-input min-w-0 flex-1"
-              aria-label={t("pcConnAccountAdd")}
-              placeholder={t("pcConnAccountLabelPlaceholder")}
-              value={newAccountLabel}
-              disabled={accountActionBusy}
-              onChange={(e) => setNewAccountLabel(e.target.value)}
-            />
-            <Button type="submit" size="xs" variant="primary" loading={accountActionBusy}>
-              {t("pcConnAccountCreate")}
-            </Button>
-          </div>
-          {accountError && <Banner tone="danger">{accountError}</Banner>}
-        </form>
-      )}
 
       {plugin.enterpriseLocked && (
         <Banner tone="enterprise" className="mb-3">
@@ -374,12 +833,12 @@ export function ConnectionPanel({
         >
           {error}
         </Banner>
-      ) : connections.length === 0 ? (
+      ) : connections.length === 0 && !addingAccount ? (
         <div className="bs-plugin-conn-card">
           <p className="text-caption text-[var(--text-secondary)]">
             {isSkillsOnly ? t("pcConnSkillsOnly") : t("pcConnEmpty")}
           </p>
-          {supportsMultiAccount && !addingAccount && (
+          {supportsMultiAccount && (
             <div>
               <Button
                 size="xs"
@@ -393,287 +852,138 @@ export function ConnectionPanel({
           )}
         </div>
       ) : (
-        connections.map((conn, index) => {
-          const badge = statusBadge(conn.status, locale);
-          const isBusy = Boolean(busyById[conn.id]);
-          const feedback = feedbackById[conn.id];
-          const configuredOk = areRequiredFieldsConfigured(
-            setupFields,
-            conn.values,
-            conn.secretsConfigured,
-          );
-          const confirmingDisconnect = confirmDisconnectId === conn.id;
-          const confirmingDelete = confirmDeleteId === conn.id;
-          const shouldFocus =
-            focusedConnectionId === conn.id || (focusSetup && !focusedConnectionId && index === 0);
-
-          return (
-            <div
-              key={conn.id}
-              className="bs-plugin-conn-card"
-              data-testid={`plugin-connection-card-${conn.id}`}
+        <div className="bs-plugin-accounts-group">
+          {addingAccount && !readonly && (
+            <form
+              className="bs-plugin-account-add-form"
+              onSubmit={(e) => void handleAddAccount(e)}
             >
-              <div className="bs-plugin-conn-card-head">
-                <div className="min-w-0 flex items-center gap-2">
-                  <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
-                    {conn.accountLabel || `${t("pcConnAccountDefaultLabel")} ${index + 1}`}
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  autoFocus
+                  className="bs-plugin-conn-input min-w-0 flex-1"
+                  aria-label={t("pcConnAccountAdd")}
+                  placeholder={t("pcConnAccountLabelPlaceholder")}
+                  value={newAccountLabel}
+                  disabled={accountActionBusy}
+                  onChange={(e) => setNewAccountLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setAddingAccount(false);
+                      setNewAccountLabel("");
+                      setAccountError(null);
+                    }
+                  }}
+                />
+                <Button type="submit" size="xs" variant="primary" loading={accountActionBusy}>
+                  {t("pcConnAccountCreate")}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={accountActionBusy}
+                  onClick={() => {
+                    setAddingAccount(false);
+                    setNewAccountLabel("");
+                    setAccountError(null);
+                  }}
+                >
+                  {t("cancel")}
+                </Button>
+              </div>
+              {accountError && <Banner tone="danger">{accountError}</Banner>}
+            </form>
+          )}
+
+          {connections.map((conn, index) => {
+            const badge = statusBadge(conn.status, locale);
+            const isBusy = Boolean(busyById[conn.id]);
+            const confirmingDelete = confirmDeleteId === conn.id;
+            const displayLabel =
+              conn.accountLabel || `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
+            const configuredOk = areRequiredFieldsConfigured(
+              setupFields,
+              conn.values,
+              conn.secretsConfigured,
+            );
+            const valueSummary = summarizeConnectionValues(conn, setupFields);
+            const subtitle = conn.lastError
+              ? conn.lastError
+              : valueSummary
+                ? valueSummary
+                : isZeroConfig && conn.status === "ready"
+                  ? t("pcConnReadyNoConfig")
+                  : !configuredOk && setupFields.length > 0 && !readonly
+                    ? t("pcConnClickToSetup")
+                    : t("pcConnDetailSubtitle");
+
+            return (
+              <div
+                key={conn.id}
+                className="bs-plugin-account-row"
+                data-testid={`plugin-connection-row-${conn.id}`}
+              >
+                <button
+                  type="button"
+                  className="bs-plugin-account-main"
+                  data-testid={`plugin-connection-open-${conn.id}`}
+                  onClick={() => setActiveConnectionId(conn.id)}
+                >
+                  <span className="truncate max-w-full text-body-sm font-medium text-[var(--text-primary)]">
+                    {displayLabel}
                   </span>
+                  <span
+                    className="bs-plugin-account-sub"
+                    data-tone={conn.lastError ? "danger" : undefined}
+                  >
+                    {subtitle}
+                  </span>
+                </button>
+
+                <div className="flex items-center gap-2 shrink-0">
                   <Badge size="sm" tone={badge.tone} dot>
                     {badge.label}
                   </Badge>
+
+                  {!readonly && api?.deletePluginConnectionAccount && (
+                    confirmingDelete ? (
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        pill
+                        disabled={isBusy}
+                        onClick={() => handleDeleteAccount(conn)}
+                      >
+                        {t("pcConnAccountConfirmDelete")}
+                      </Button>
+                    ) : (
+                      <IconButton
+                        size="sm"
+                        label={t("pcConnAccountDelete")}
+                        disabled={isBusy}
+                        onClick={() => handleDeleteAccount(conn)}
+                      >
+                        <Trash2 strokeWidth={1.75} />
+                      </IconButton>
+                    )
+                  )}
+
+                  <button
+                    type="button"
+                    aria-label={`${t("pcConnConfigure")} ${displayLabel}`}
+                    className="inline-flex items-center justify-center w-7 h-7 rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors cursor-pointer"
+                    onClick={() => setActiveConnectionId(conn.id)}
+                  >
+                    <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
+                  </button>
                 </div>
-                {!readonly && api?.deletePluginConnectionAccount && (
-                  confirmingDelete ? (
-                    <Button
-                      size="xs"
-                      variant="danger"
-                      pill
-                      disabled={isBusy}
-                      onClick={() => handleDeleteAccount(conn)}
-                    >
-                      {t("pcConnAccountConfirmDelete")}
-                    </Button>
-                  ) : (
-                    <IconButton
-                      size="sm"
-                      label={t("pcConnAccountDelete")}
-                      disabled={isBusy}
-                      onClick={() => handleDeleteAccount(conn)}
-                    >
-                      <Trash2 strokeWidth={1.75} />
-                    </IconButton>
-                  )
-                )}
               </div>
-
-              {isZeroConfig && conn.status === "ready" && (
-                <p className="text-caption text-[var(--text-secondary)]">
-                  {t("pcConnReadyNoConfig")}
-                </p>
-              )}
-
-              {conn.lastError && <Banner tone="danger">{conn.lastError}</Banner>}
-
-              {feedback && (
-                <Banner
-                  tone={feedback.tone}
-                  onDismiss={() =>
-                    setFeedbackById((prev) => {
-                      const copy = { ...prev };
-                      delete copy[conn.id];
-                      return copy;
-                    })
-                  }
-                  dismissLabel={t("close")}
-                >
-                  {feedback.text}
-                </Banner>
-              )}
-
-              {!readonly && (
-                <div className="bs-plugin-conn-actions" data-testid={`lifecycle-bar-${conn.id}`}>
-                  {conn.status === "ready" && (
-                    <>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        leftIcon={<Zap strokeWidth={1.75} />}
-                        loading={isBusy}
-                        onClick={() => handleTest(conn)}
-                      >
-                        {t("pcConnTest")}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        leftIcon={<RefreshCw strokeWidth={1.75} />}
-                        disabled={isBusy}
-                        onClick={() => handleConnect(conn, true)}
-                      >
-                        {t("pcConnReconnect")}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant={confirmingDisconnect ? "danger" : "ghost"}
-                        leftIcon={<Unplug strokeWidth={1.75} />}
-                        disabled={isBusy}
-                        onClick={() => handleDisconnect(conn)}
-                      >
-                        {confirmingDisconnect
-                          ? t("pcConnConfirmDisconnect")
-                          : t("pcConnDisconnect")}
-                      </Button>
-                    </>
-                  )}
-
-                  {conn.status === "disconnected" && (
-                    <>
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        leftIcon={<Plug strokeWidth={1.75} />}
-                        loading={isBusy}
-                        onClick={() => handleConnect(conn, false)}
-                      >
-                        {t("pcConnConnect")}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        leftIcon={<Zap strokeWidth={1.75} />}
-                        disabled={isBusy || !configuredOk}
-                        onClick={() => handleTest(conn)}
-                      >
-                        {t("pcConnTest")}
-                      </Button>
-                    </>
-                  )}
-
-                  {conn.status === "error" && (
-                    <>
-                      <Button
-                        size="xs"
-                        variant="primary"
-                        leftIcon={<RefreshCw strokeWidth={1.75} />}
-                        loading={isBusy}
-                        onClick={() => handleConnect(conn, true)}
-                      >
-                        {t("pcConnRetry")}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        leftIcon={<Zap strokeWidth={1.75} />}
-                        disabled={isBusy}
-                        onClick={() => handleTest(conn)}
-                      >
-                        {t("pcConnTest")}
-                      </Button>
-                    </>
-                  )}
-
-                  {conn.status === "revoked" && primaryConnector?.auth !== "oauth" && (
-                    <Button
-                      size="xs"
-                      variant="primary"
-                      leftIcon={<RefreshCw strokeWidth={1.75} />}
-                      loading={isBusy}
-                      onClick={() => handleConnect(conn, true)}
-                    >
-                      {t("pcConnReauth")}
-                    </Button>
-                  )}
-
-                  {conn.status === "needs_auth" && (
-                    <>
-                      {primaryConnector?.auth !== "oauth" && !primaryConnector?.hasDeviceLink && (
-                        <Button
-                          size="xs"
-                          variant="primary"
-                          leftIcon={<Plug strokeWidth={1.75} />}
-                          loading={isBusy}
-                          onClick={() => handleConnect(conn, false)}
-                        >
-                          {t("pcConnConnect")}
-                        </Button>
-                      )}
-                      <Button
-                        size="xs"
-                        variant={confirmingDisconnect ? "danger" : "ghost"}
-                        leftIcon={<Unplug strokeWidth={1.75} />}
-                        disabled={isBusy}
-                        onClick={() => handleDisconnect(conn)}
-                      >
-                        {confirmingDisconnect
-                          ? t("pcConnConfirmDisconnect")
-                          : t("pcConnDisconnect")}
-                      </Button>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {!readonly && setupFields.length > 0 && (
-                <SetupForm
-                  connectionId={conn.id}
-                  fields={setupFields}
-                  values={conn.values}
-                  secretsConfigured={conn.secretsConfigured}
-                  instructions={setupInstructions}
-                  locale={locale}
-                  disabled={readonly}
-                  busy={isBusy}
-                  focusRequired={shouldFocus}
-                  onSave={handleSave(conn.id)}
-                />
-              )}
-
-              {!readonly && (
-                <DeviceLinkBlock
-                  api={api}
-                  bridge={bridge}
-                  connection={conn}
-                  hasDeviceLink={Boolean(primaryConnector?.hasDeviceLink)}
-                  notice={deviceLinkNotices[conn.id] ?? null}
-                  onDismissNotice={() => clearDeviceLinkNotice(conn.id)}
-                  locale={locale}
-                  disabled={readonly}
-                  busy={isBusy}
-                  run={run}
-                  onConnectionUpdated={mergeConnection}
-                  onRefresh={refresh}
-                  onChanged={onChanged}
-                />
-              )}
-
-              {!readonly && (
-                <AuthBlock
-                  api={api}
-                  bridge={bridge}
-                  authScope={authScope}
-                  connection={conn}
-                  connector={primaryConnector}
-                  locale={locale}
-                  disabled={readonly}
-                  busy={isBusy}
-                  run={run}
-                  onConnectionUpdated={mergeConnection}
-                  onChanged={onChanged}
-                />
-              )}
-
-              {!readonly && primaryConnector?.hasNotifications && (
-                <NotificationBlock
-                  api={api}
-                  connectionId={conn.id}
-                  configured={configuredOk}
-                  supportsTest={plugin.id.endsWith("-notify")}
-                  locale={locale}
-                  disabled={readonly}
-                  busy={isBusy}
-                  run={run}
-                />
-              )}
-
-              {(primaryConnector?.hasStorage || plugin.hasStorage) && (
-                <StorageAccessBlock
-                  api={api}
-                  connection={conn}
-                  pluginTitle={locale === "en-US" && plugin.nameEn ? plugin.nameEn : plugin.name}
-                  capabilities={
-                    primaryConnector?.storageCapabilities ??
-                    plugin.storageCapabilities ??
-                    FALLBACK_STORAGE_CAPABILITIES
-                  }
-                  bots={bots}
-                  locale={locale}
-                  readonly={readonly}
-                  enterpriseLocked={Boolean(plugin.enterpriseLocked)}
-                />
-              )}
-            </div>
-          );
-        })
+            );
+          })}
+        </div>
       )}
     </section>
   );
