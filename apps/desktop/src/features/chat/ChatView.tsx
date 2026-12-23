@@ -72,6 +72,7 @@ import type {
   DurableSendEntry,
   PluginSkillSummary,
   PreviewDocumentTarget,
+  ReplyQuoteSnapshot,
 } from "../../lib/types";
 import {
   DurableSendScheduler,
@@ -148,6 +149,12 @@ function getMessageCopyText(msg: ChatMessage): string {
     return msg.attachments.map((att) => att.name).join("\n");
   }
   return "";
+}
+
+const REPLY_EXCERPT_MAX_CHARS = 60;
+
+function buildReplyExcerpt(msg: ChatMessage): string {
+  return getMessageCopyText(msg).replace(/\s+/g, " ").slice(0, REPLY_EXCERPT_MAX_CHARS);
 }
 
 function formatMessageShareText(
@@ -1238,6 +1245,12 @@ export function ChatView({
     const targetChannelId = channelId;
     const filesToSend = pendingFiles;
     const replyTarget = replyTo;
+    const replyPreview: ReplyQuoteSnapshot | null = replyTarget
+      ? {
+          senderName: resolveSenderDisplayName(replyTarget),
+          excerpt: buildReplyExcerpt(replyTarget),
+        }
+      : null;
     setSending(true);
     setAttachError(null);
     forceScrollRef.current = true;
@@ -1256,6 +1269,7 @@ export function ChatView({
           channelId: targetChannelId,
           content: trimmed,
           replyToId: replyTarget?.id ?? null,
+          replyPreview,
           attachments: filesToSend,
         });
       } else if (localSchedulerRef.current) {
@@ -1263,10 +1277,13 @@ export function ChatView({
           channelId: targetChannelId,
           content: trimmed,
           replyToId: replyTarget?.id ?? null,
+          replyPreview,
           attachments: filesToSend,
         });
       } else {
-        const created = await api.sendChannelMessage(targetChannelId, trimmed, replyTarget?.id ?? null);
+        const created = await api.sendChannelMessage(targetChannelId, trimmed, replyTarget?.id ?? null, {
+          replyPreview,
+        });
         setLoadedDetail((prev) => ({
           authScope,
           snapshot:
@@ -1351,6 +1368,20 @@ export function ChatView({
     );
   };
 
+  // Older messages only carry the quoted message id; fill the header from the loaded transcript.
+  const resolveQuotedReply = (msg: ChatMessage): ChatMessage["replyTo"] => {
+    const quote = msg.replyTo;
+    if (!quote) return null;
+    if (quote.senderName && quote.excerpt) return quote;
+    const target = transcriptMessages.find((m) => m.id === quote.id);
+    if (!target) return quote.excerpt ? quote : null;
+    return {
+      id: quote.id,
+      senderName: quote.senderName || resolveSenderDisplayName(target),
+      excerpt: quote.excerpt || buildReplyExcerpt(target),
+    };
+  };
+
   const renderMessageRow = (
     msg: ChatMessage,
     options: {
@@ -1364,6 +1395,7 @@ export function ChatView({
     const from = msg.senderKind === "user" ? "user" : msg.senderKind === "system" ? "system" : "assistant";
     const sender = resolveBotForMessage(msg);
     const senderDisplayName = resolveSenderDisplayName(msg);
+    const quoted = resolveQuotedReply(msg);
     const attachments =
       msg.attachments && msg.attachments.length > 0 ? (
         <MessageAttachments
@@ -1410,11 +1442,13 @@ export function ChatView({
           options.interactive ? (event) => handleOpenMessageContextMenu(event, msg) : undefined
         }
         header={
-          msg.replyTo ? (
+          quoted ? (
             <div className="bs-message-reply-preview" style={{ alignSelf: from === "user" ? "flex-end" : "flex-start" }}>
               <Reply className="size-3 shrink-0" />
-              <span className="shrink-0 font-medium">{msg.replyTo.senderName}</span>
-              <span className="truncate">{msg.replyTo.excerpt}</span>
+              {quoted.senderName ? (
+                <span className="shrink-0 font-medium">{quoted.senderName}</span>
+              ) : null}
+              <span className="truncate">{quoted.excerpt}</span>
             </div>
           ) : null
         }
