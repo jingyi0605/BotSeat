@@ -1,6 +1,78 @@
-import { memo, useId, type ReactNode } from "react";
-import { decodeRobot, robotPalette, type Motif } from "./robotLooks";
-import { cn } from "../../lib/cn";
+import { memo, useEffect, useState, type ReactNode } from "react";
+import { decodeRobot, isRobotPaletteColor, robotLook, robotPalette, type Motif } from "./robotLooks";
+import { useOptionalAuth } from "../../stores/auth";
+
+const avatarObjectUrlCache = new Map<string, string>();
+
+function isDirectImageSrc(value: string): boolean {
+  return /^(?:https?:\/\/|data:image\/|blob:)/i.test(value);
+}
+
+function isRelativeAvatarPath(value: string): boolean {
+  return value.startsWith("/");
+}
+
+/**
+ * Resolves a custom uploaded avatar URL into a renderable `<img>` `src`:
+ * - Direct `https://` / `data:image/` / `blob:` URLs render directly.
+ * - Authenticated server paths (`/api/v0/bots/:id/avatar?...`) are fetched once with the active
+ *   session credentials and cached as an ObjectURL (gracefully returning `null` on failure so the
+ *   next avatar tier renders without broken-image artifacts).
+ */
+function useResolvedAvatarSrc(avatarUrl?: string | null): string | null {
+  const auth = useOptionalAuth();
+  const trimmed = avatarUrl?.trim() ?? "";
+  const direct = trimmed && isDirectImageSrc(trimmed) ? trimmed : null;
+  const relative = trimmed && isRelativeAvatarPath(trimmed) ? trimmed : null;
+
+  const baseUrl = auth?.session?.serverUrl?.replace(/\/+$/, "") ?? "";
+  const token = auth?.session?.token ?? null;
+  const fullUrl = relative ? `${baseUrl}${relative}` : null;
+  const cacheKey = fullUrl ? `${fullUrl}|${token ?? ""}` : null;
+
+  const [fetchedSrc, setFetchedSrc] = useState<string | null>(() =>
+    cacheKey ? (avatarObjectUrlCache.get(cacheKey) ?? null) : null,
+  );
+
+  useEffect(() => {
+    if (!fullUrl || !cacheKey) {
+      setFetchedSrc(null);
+      return;
+    }
+    const cached = avatarObjectUrlCache.get(cacheKey);
+    if (cached) {
+      setFetchedSrc(cached);
+      return;
+    }
+    if (typeof fetch !== "function" || typeof URL.createObjectURL !== "function") {
+      setFetchedSrc(fullUrl);
+      return;
+    }
+    let cancelled = false;
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    void fetch(fullUrl, {
+      method: "GET",
+      headers,
+      credentials: token ? "omit" : "include",
+    })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (cancelled || !blob || blob.size === 0) return;
+        const objectUrl = URL.createObjectURL(blob);
+        avatarObjectUrlCache.set(cacheKey, objectUrl);
+        setFetchedSrc(objectUrl);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [fullUrl, cacheKey, token]);
+
+  return direct ?? fetchedSrc;
+}
 
 /** Theme-invariant avatar tones defined in `styles/tokens.css`. */
 export const BOT_TONES = ["indigo", "amber", "orchid", "teal", "slate", "graphite"] as const;
@@ -197,121 +269,3 @@ function Eye({ style, right }: { style: number; right: boolean }) {
   return <rect x="-5.5" y="-9" width="11" height="18" rx="5.5" />;
 }
 
-export interface BotAvatarProps {
-  icon?: string | null;
-  color?: string | null;
-  size?: number;
-  className?: string;
-  children?: ReactNode;
-  /** `thinking` animates the robot (ponder tilt + glancing eyes) while a run is active. */
-  mode?: "still" | "thinking";
-}
-
-export function BotAvatar({ icon, color, size = 40, className, children, mode }: BotAvatarProps) {
-  const parts = decodeRobot(icon);
-  if (!parts) return children ?? null;
-  return (
-    <RobotArt {...parts} icon={icon} color={color} size={size} className={className} mode={mode} />
-  );
-}
-
-type RobotArtProps = BotAvatarProps & NonNullable<ReturnType<typeof decodeRobot>>;
-
-const RobotArt = memo(function RobotArt({
-  icon,
-  color,
-  size,
-  className,
-  motif,
-  shell,
-  eyes,
-  smile,
-  cheeks,
-  mode,
-}: RobotArtProps) {
-  const id = useId();
-  const [light, dark, lights] = robotPalette(color);
-  const radius = [28, 36, 19, 12][shell];
-  const paint = `url(#${id}-paint)`;
-  return (
-    <svg
-      aria-hidden="true"
-      className={cn("bs-bot-avatar", className)}
-      width={size}
-      height={size}
-      viewBox="0 0 112 112"
-      data-robot-icon={icon}
-      data-avatar-mode={mode ?? "still"}
-      color={light}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <defs>
-        <linearGradient id={`${id}-paint`} x2=".28" y2="1">
-          <stop stopColor={light} />
-          <stop offset="1" stopColor={dark} />
-        </linearGradient>
-        <linearGradient id={`${id}-visor`} x2="0" y2="1">
-          <stop stopColor="#0c1425" />
-          <stop offset="1" stopColor="#30415b" />
-        </linearGradient>
-      </defs>
-      <g fill={paint}>
-        <Headgear motif={motif} />
-        {motif !== "headphones" && (
-          <Pair>
-            <rect x="4" y="52" width="16" height="26" rx="8" />
-            <rect x="7" y="59" width="3" height="12" rx="1.5" fill={ink} opacity=".55" />
-          </Pair>
-        )}
-        <rect x="11" y="28" width="90" height="76" rx={radius} fill={dark} />
-        <rect
-          x="11"
-          y="26"
-          width="90"
-          height="74"
-          rx={radius}
-          stroke="white"
-          strokeOpacity=".28"
-          strokeWidth="2"
-        />
-      </g>
-      <rect
-        x="20"
-        y="40"
-        width="72"
-        height="49"
-        rx={radius * 0.68}
-        fill={`url(#${id}-visor)`}
-        stroke={light}
-        strokeWidth="2"
-      />
-      <path d="M36 46Q52 43 73 46" fill="none" stroke="white" opacity=".14" strokeWidth="3" />
-      <g color={lights} fill={lights}>
-        <g className="bs-robot-eyes">
-          <g transform="translate(40 61)">
-            <Eye style={eyes} right={false} />
-          </g>
-          <g transform="translate(72 61)">
-            <Eye style={eyes} right />
-          </g>
-        </g>
-        <path
-          d={
-            ["M50 74Q56 81 62 74", "M48 74Q52 80 56 74Q60 80 64 74", "M53 76H59", "M50 73H62Q56 85 50 73"][
-              smile
-            ]
-          }
-          fill={smile === 3 ? lights : "none"}
-          stroke={lights}
-          strokeWidth="2.8"
-        />
-        <Pair>
-          {cheeks === 0 && <ellipse cx="34" cy="74" rx="5" ry="2.5" fill="#ff9aad" />}
-          {cheeks === 1 && <path d="M32 72 30 76M37 72 35 76" stroke="#ffbca8" strokeWidth="2" />}
-          {cheeks === 2 && <circle cx="33" cy="74" r="2.5" />}
-        </Pair>
-      </g>
-    </svg>
-  );
-});

@@ -45,6 +45,7 @@ export interface BotSummary {
   ownershipEpoch: number;
   icon?: string | null;
   color?: string | null;
+  avatarUrl?: string | null;
   notifyLevel: string;
   updatedAt: string;
 }

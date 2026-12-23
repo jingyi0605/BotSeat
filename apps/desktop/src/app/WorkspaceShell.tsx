@@ -794,7 +794,13 @@ export function WorkspaceShell({
           <span className="relative inline-flex shrink-0">
             <span className="w-9 h-9 rounded-full overflow-hidden inline-flex items-center justify-center">
               {item.bot ? (
-                <BotAvatar icon={item.bot.icon} color={item.bot.color} size={36}>
+                <BotAvatar
+                  icon={item.bot.icon}
+                  color={item.bot.color}
+                  avatarUrl={item.bot.avatarUrl}
+                  fallbackName={item.bot.name}
+                  size={36}
+                >
                   <span
                     className="w-9 h-9 rounded-full inline-flex items-center justify-center text-[13px] font-semibold"
                     style={{
@@ -1382,7 +1388,13 @@ export function WorkspaceShell({
                           <span className="relative inline-flex shrink-0">
                             <span className="w-[52px] h-[52px] rounded-full overflow-hidden inline-flex items-center justify-center">
                               {item.bot ? (
-                                <BotAvatar icon={item.bot.icon} color={item.bot.color} size={52}>
+                                <BotAvatar
+                                  icon={item.bot.icon}
+                                  color={item.bot.color}
+                                  avatarUrl={item.bot.avatarUrl}
+                                  fallbackName={item.bot.name}
+                                  size={52}
+                                >
                                   <span
                                     className="w-[52px] h-[52px] rounded-full inline-flex items-center justify-center text-[18px] font-semibold"
                                     style={{

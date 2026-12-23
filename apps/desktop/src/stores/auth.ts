@@ -987,6 +987,10 @@ export function AuthProvider({ children, bridge = hostBridge, createHttpApi }: A
   return createElement(AuthContext.Provider, { value, key }, children);
 }
 
+export function useOptionalAuth(): AuthContextValue | null {
+  return useContext(AuthContext);
+}
+
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
   if (!ctx) {

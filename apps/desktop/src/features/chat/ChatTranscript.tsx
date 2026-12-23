@@ -31,7 +31,7 @@ export function ChatBotAvatar({
   size,
   thinking = false,
 }: {
-  bot?: Pick<BotSummary, "icon" | "color"> | null;
+  bot?: Pick<BotSummary, "icon" | "color" | "avatarUrl"> | null;
   name: string;
   size: number;
   thinking?: boolean;
@@ -42,7 +42,14 @@ export function ChatBotAvatar({
       data-thinking={thinking || undefined}
       style={{ width: size, height: size }}
     >
-      <BotAvatar icon={bot?.icon} color={bot?.color} size={size} mode={thinking ? "thinking" : "still"}>
+      <BotAvatar
+        icon={bot?.icon}
+        color={bot?.color}
+        avatarUrl={bot?.avatarUrl}
+        fallbackName={name}
+        size={size}
+        mode={thinking ? "thinking" : "still"}
+      >
         <span
           className="bs-chat-avatar-fallback"
           style={{

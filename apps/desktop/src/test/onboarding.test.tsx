@@ -165,6 +165,38 @@ describe("First-run onboarding", () => {
     expect(container.querySelector("svg")).toHaveAttribute("data-robot-icon", selected.icon);
     rerender(<BotAvatar icon="robot" color="indigo">Q</BotAvatar>);
     expect(container).toHaveTextContent("Q");
+
+    // Strict priority: custom uploaded avatarUrl > explicit icon > fallbackName auto-match
+    rerender(
+      <BotAvatar
+        avatarUrl="https://cdn.example.com/custom.png"
+        icon={selected.icon}
+        color={bot.color}
+        fallbackName="雪兔"
+      >
+        Q
+      </BotAvatar>,
+    );
+    expect(container.querySelector("img")).toHaveAttribute(
+      "src",
+      "https://cdn.example.com/custom.png",
+    );
+
+    rerender(
+      <BotAvatar icon="🦊" color="amber" fallbackName="青禾">
+        Q
+      </BotAvatar>,
+    );
+    expect(container.querySelector('[data-avatar-source="custom-icon"]')).toHaveTextContent("🦊");
+
+    rerender(
+      <BotAvatar icon={null} color={null} fallbackName="寻风">
+        Q
+      </BotAvatar>,
+    );
+    expect(container.querySelector("svg")?.getAttribute("data-robot-icon")).toMatch(
+      /^robot-v1-wings-/,
+    );
   });
 
   it("connects a preset, tests the model, creates the first bot and finishes", async () => {

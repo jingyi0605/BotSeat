@@ -50,8 +50,12 @@ export function robotLook(name: string, variant = 0) {
   return { icon: `robot-v1-${motif}-${shell}${eyes}${smile}${cheeks}`, color };
 }
 
+export function isRobotPaletteColor(color?: string | null): color is Color {
+  return Boolean(color && Object.hasOwn(palettes, color));
+}
+
 export function robotPalette(color?: string | null) {
-  return color && Object.hasOwn(palettes, color) ? palettes[color as Color] : palettes.indigo;
+  return isRobotPaletteColor(color) ? palettes[color] : palettes.indigo;
 }
 
 export function decodeRobot(icon?: string | null) {

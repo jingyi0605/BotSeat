@@ -186,6 +186,7 @@ export function applyEventsToSnapshot(
           description: typeof ev.payload.description === "string" ? ev.payload.description : null,
           icon: typeof ev.payload.icon === "string" ? ev.payload.icon : null,
           color: typeof ev.payload.color === "string" ? ev.payload.color : null,
+          avatarUrl: typeof ev.payload.avatarUrl === "string" ? ev.payload.avatarUrl : null,
           status: typeof ev.payload.status === "string" ? ev.payload.status : "active",
           spaceType:
             ev.payload.spaceType === "enterprise" ? "enterprise" : current.spaceContext.spaceType,
@@ -254,6 +255,12 @@ export function applyEventsToSnapshot(
                   ? ev.payload.color
                   : null
                 : b.color,
+            avatarUrl:
+              "avatarUrl" in ev.payload
+                ? typeof ev.payload.avatarUrl === "string"
+                  ? ev.payload.avatarUrl
+                  : null
+                : b.avatarUrl,
             notifyLevel:
               typeof ev.payload.notifyLevel === "string" ? ev.payload.notifyLevel : b.notifyLevel,
             updatedAt: ev.createdAt,

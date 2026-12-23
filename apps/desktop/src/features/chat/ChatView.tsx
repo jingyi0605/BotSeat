@@ -96,6 +96,7 @@ interface ComposerMentionOption {
   description?: string | null;
   icon?: string | null;
   color?: string | null;
+  avatarUrl?: string | null;
 }
 
 interface ActiveMentionQuery {
@@ -331,6 +332,7 @@ export function ChatView({
       description: b.title || b.description,
       icon: b.icon,
       color: b.color,
+      avatarUrl: b.avatarUrl,
     }));
     return [...skillItems, ...everyoneItem, ...botItems];
   }, [skills, bots]);
@@ -1429,7 +1431,13 @@ export function ChatView({
                       >
                         <span className="size-5 shrink-0 grid place-items-center overflow-hidden rounded-full">
                           {option.kind === "bot" ? (
-                            <BotAvatar icon={option.icon} color={option.color} size={20}>
+                            <BotAvatar
+                              icon={option.icon}
+                              color={option.color}
+                              avatarUrl={option.avatarUrl}
+                              fallbackName={option.label}
+                              size={20}
+                            >
                               <span
                                 className="size-5 rounded-full inline-flex items-center justify-center text-[10px] font-semibold"
                                 style={{
