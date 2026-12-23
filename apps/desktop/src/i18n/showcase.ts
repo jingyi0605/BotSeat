@@ -94,7 +94,7 @@ export const SHOWCASE_MESSAGES = {
     spaceName: "星河科技",
     tipSettings: "空间与设置",
     chatStatus: "执行中 · 星河 ERP 升级项目",
-    viewLive: "云电脑实时视图",
+    viewLive: "专用电脑实时视图",
     viewPreview: "预览",
     tipVoiceCall: "语音通话",
     tipMore: "更多操作",

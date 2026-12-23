@@ -195,7 +195,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(screen.queryByRole("radio", { name: "Allow" })).not.toBeInTheDocument();
     unmount();
 
-    // Personal Space renders Model tab, Cloud Computers (with unimplemented local host badges), Goals, Providers
+    // Personal Space renders Model tab, Dedicated Computers (with unimplemented local host badges), Goals, Providers
     const personalApi = new DemoWorkspaceApi("personal");
     render(
       <TooltipProvider>
@@ -224,7 +224,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     await screen.findByTestId("personal-model-editor");
     expect(screen.getByText("OpenAI (Preset)")).toBeInTheDocument();
 
-    // Cloud computers tab shows migrated cloud cards + annotated unimplemented local computer rows
+    // Dedicated computers tab shows migrated cloud cards + annotated unimplemented local computer rows
     fireEvent.click(screen.getByTestId("settings-tab-cloud-computers"));
     await screen.findByTestId("settings-computer-panel");
     expect(screen.getAllByText("本地尚未实现").length).toBeGreaterThan(0);

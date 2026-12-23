@@ -486,7 +486,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       },
       {
         id: "rt-2",
-        name: "每 4 小时巡检云电脑与回款异常",
+        name: "每 4 小时巡检专用电脑与回款异常",
         botName: "财务分析师 Ledger",
         triggerKind: "interval",
         scheduleExpr: "every 4h",
