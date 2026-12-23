@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::CoreError;
+use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::sandbox::{
     SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult,
 };
@@ -164,16 +167,46 @@ impl SandboxExecutionDriver for LocalVmDriver {
         match op {
             SandboxFsOp::ReadFile { path } => {
                 let target = safe_join(&base, path)?;
-                match std::fs::read_to_string(&target) {
-                    Ok(content) => Ok(SandboxFsResult {
-                        ok: true,
-                        content: Some(content),
-                        entries: Vec::new(),
-                        error: None,
-                    }),
+                match std::fs::read(&target) {
+                    Ok(bytes) => {
+                        if bytes.len() <= MAX_AVATAR_BYTES
+                            && let Some(fmt) = sniff_avatar_image(&bytes)
+                            && fmt.is_raster()
+                        {
+                            Ok(SandboxFsResult {
+                                ok: true,
+                                content: None,
+                                content_base64: Some(B64.encode(&bytes)),
+                                mime_type: Some(fmt.mime_type().to_owned()),
+                                entries: Vec::new(),
+                                error: None,
+                            })
+                        } else {
+                            match String::from_utf8(bytes) {
+                                Ok(content) => Ok(SandboxFsResult {
+                                    ok: true,
+                                    content: Some(content),
+                                    content_base64: None,
+                                    mime_type: None,
+                                    entries: Vec::new(),
+                                    error: None,
+                                }),
+                                Err(e) => Ok(SandboxFsResult {
+                                    ok: false,
+                                    content: None,
+                                    content_base64: None,
+                                    mime_type: None,
+                                    entries: Vec::new(),
+                                    error: Some(e.to_string()),
+                                }),
+                            }
+                        }
+                    }
                     Err(e) => Ok(SandboxFsResult {
                         ok: false,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: Some(e.to_string()),
                     }),
@@ -188,12 +221,16 @@ impl SandboxExecutionDriver for LocalVmDriver {
                     Ok(()) => Ok(SandboxFsResult {
                         ok: true,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: None,
                     }),
                     Err(e) => Ok(SandboxFsResult {
                         ok: false,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: Some(e.to_string()),
                     }),
@@ -210,6 +247,8 @@ impl SandboxExecutionDriver for LocalVmDriver {
                 Ok(SandboxFsResult {
                     ok: true,
                     content: None,
+                    content_base64: None,
+                    mime_type: None,
                     entries,
                     error: None,
                 })
@@ -221,6 +260,8 @@ impl SandboxExecutionDriver for LocalVmDriver {
                 Ok(SandboxFsResult {
                     ok: true,
                     content: None,
+                    content_base64: None,
+                    mime_type: None,
                     entries: Vec::new(),
                     error: None,
                 })
@@ -260,7 +301,16 @@ impl SandboxExecutionDriver for LocalVmDriver {
 }
 
 fn safe_join(base: &std::path::Path, rel: &str) -> Result<PathBuf, CoreError> {
-    let p = std::path::Path::new(rel);
+    // Allow `/workspace` and `/workspace/...` paths because LocalVm mounts the workspace at
+    // `/workspace`, matching `botseat-computer` and tool schema examples.
+    let normalized = if rel == "/workspace" {
+        "."
+    } else if let Some(stripped) = rel.strip_prefix("/workspace/") {
+        stripped
+    } else {
+        rel
+    };
+    let p = std::path::Path::new(normalized);
     if p.is_absolute()
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))

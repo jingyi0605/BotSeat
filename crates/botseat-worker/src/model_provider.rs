@@ -430,6 +430,7 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
             );
             extra_headers.insert("x-botseat-member-id".to_owned(), lease.member_id.clone());
 
+            let has_images = messages.iter().any(|m| !m.images.is_empty());
             let req = InferenceRequest {
                 invocation_id: invocation_id.clone(),
                 provider_id: "hub-managed".to_owned(),
@@ -443,21 +444,46 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                     .unwrap_or_else(|| "hub-managed".to_owned()),
                 reasoning: None,
                 max_tokens: Some(input.max_output_tokens),
-                messages,
-                tools,
+                messages: messages.clone(),
+                tools: tools.clone(),
                 auth: ProviderAuthMaterial {
                     oauth_access_token: lease.invocation_token.clone(),
                     ..ProviderAuthMaterial::default()
                 },
-                extra_headers,
+                extra_headers: extra_headers.clone(),
                 fallback_record: None,
             };
-            let s = self
-                .runtime
-                .routed_gateway
-                .stream_turn(req)
-                .await
-                .map_err(|e| CoreError::unavailable(e.classification.contract_code, e.message))?;
+            let s = match self.runtime.routed_gateway.stream_turn(req.clone()).await {
+                Ok(stream) => stream,
+                Err(err)
+                    if has_images
+                        && is_image_unsupported_error(
+                            &err.message,
+                            err.classification.category,
+                        ) =>
+                {
+                    warn!(
+                        invocation_id = %invocation_id,
+                        error = %err.message,
+                        "Enterprise model rejected inline image input; retrying turn without tool images"
+                    );
+                    let mut text_only_req = req;
+                    text_only_req.messages = strip_message_images(&messages);
+                    self.runtime
+                        .routed_gateway
+                        .stream_turn(text_only_req)
+                        .await
+                        .map_err(|e| {
+                            CoreError::unavailable(e.classification.contract_code, e.message)
+                        })?
+                }
+                Err(e) => {
+                    return Err(CoreError::unavailable(
+                        e.classification.contract_code,
+                        e.message,
+                    ));
+                }
+            };
             (s, "hub-managed".to_owned(), String::new())
         } else {
             self.open_personal_stream(&invocation_id, messages, tools, input.max_output_tokens)
@@ -686,6 +712,14 @@ impl RoutedModelTurnProvider {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| selection.model_id.clone());
         let reasoning = ReasoningLevel::parse(&selection.reasoning).ok();
+        let model_disables_images =
+            provider_model_disables_image_input(&provider.models_json, &model_id);
+        let effective_messages = if model_disables_images {
+            strip_message_images(&messages)
+        } else {
+            messages
+        };
+        let has_images = effective_messages.iter().any(|m| !m.images.is_empty());
 
         let (mut account_pool, base_auth) =
             load_provider_account_pool(&self.runtime.auth_secret, &provider)?;
@@ -730,16 +764,33 @@ impl RoutedModelTurnProvider {
                 model_id: model_id.clone(),
                 reasoning,
                 max_tokens: Some(max_output_tokens),
-                messages: messages.clone(),
+                messages: effective_messages.clone(),
                 tools: tools.clone(),
                 auth,
                 extra_headers,
                 fallback_record: None,
             };
 
-            match self.runtime.routed_gateway.stream_turn(req).await {
+            match self.runtime.routed_gateway.stream_turn(req.clone()).await {
                 Ok(stream) => return Ok((stream, provider.id, model_id)),
                 Err(err) => {
+                    if has_images
+                        && is_image_unsupported_error(&err.message, err.classification.category)
+                    {
+                        warn!(
+                            provider_id = %provider.id,
+                            model_id = %model_id,
+                            error = %err.message,
+                            "Model rejected inline image input; retrying turn without tool images"
+                        );
+                        let mut text_only_req = req;
+                        text_only_req.messages = strip_message_images(&effective_messages);
+                        if let Ok(stream) =
+                            self.runtime.routed_gateway.stream_turn(text_only_req).await
+                        {
+                            return Ok((stream, provider.id, model_id));
+                        }
+                    }
                     if matches!(
                         err.classification.category,
                         ModelErrorCategory::RateLimited
@@ -826,6 +877,56 @@ pub(crate) async fn post_group_speech_chunk(
     }
 }
 
+fn strip_message_images(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            copy.images.clear();
+            copy
+        })
+        .collect()
+}
+
+fn provider_model_disables_image_input(models_json: &Value, model_id: &str) -> bool {
+    let Some(list) = models_json.as_array() else {
+        return false;
+    };
+    for entry in list {
+        let id = entry
+            .get("id")
+            .or_else(|| entry.get("modelId"))
+            .and_then(Value::as_str);
+        if id == Some(model_id) {
+            if let Some(flag) = entry
+                .get("supportsImageInput")
+                .or_else(|| entry.get("supports_image_input"))
+                .and_then(Value::as_bool)
+            {
+                return !flag;
+            }
+        }
+    }
+    false
+}
+
+fn is_image_unsupported_error(message: &str, category: ModelErrorCategory) -> bool {
+    if matches!(
+        category,
+        ModelErrorCategory::RateLimited
+            | ModelErrorCategory::AccountQuotaExhausted
+            | ModelErrorCategory::AuthInvalid
+    ) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("image")
+        || lower.contains("vision")
+        || lower.contains("multimodal")
+        || lower.contains("input_image")
+        || lower.contains("image_url")
+}
+
 fn convert_turn_messages(messages: &[AgentTurnMessage]) -> Vec<ChatMessage> {
     messages
         .iter()
@@ -846,7 +947,7 @@ fn convert_turn_messages(messages: &[AgentTurnMessage]) -> Vec<ChatMessage> {
                     arguments: tc.arguments.to_string(),
                 })
                 .collect(),
-            images: Vec::new(),
+            images: m.images.clone(),
         })
         .collect()
 }

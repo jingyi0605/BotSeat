@@ -9,5 +9,5 @@ pub mod loop_runner;
 pub use loop_runner::{
     AgentTurnConfig, AgentTurnMessage, AgentTurnOutcome, CustomToolHandler, DynamicToolCatalog,
     ModelToolCall, ModelTurnInput, ModelTurnOutput, ModelTurnProvider, NativeAgentLoop,
-    ToolDescriptor, WebSearchProvider,
+    ToolDescriptor, ToolExecutionOutput, WebSearchProvider, read_sandbox_binary_file,
 };

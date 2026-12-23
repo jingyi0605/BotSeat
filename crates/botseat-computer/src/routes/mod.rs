@@ -18,7 +18,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::CoreError;
+use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::SpaceType;
 use botseat_core::execution_env::RuntimeEngineKind;
 use botseat_core::network_policy::ComputerNetworkPolicy;
@@ -532,16 +535,46 @@ async fn post_sandbox_fs(
     let res = match op {
         SandboxFsOp::ReadFile { path } => {
             match resolve_confined_path(&state.workspace_root, scope, &path) {
-                Ok(p) => match fs::read_to_string(&p) {
-                    Ok(content) => SandboxFsResult {
-                        ok: true,
-                        content: Some(content),
-                        entries: Vec::new(),
-                        error: None,
-                    },
+                Ok(p) => match fs::read(&p) {
+                    Ok(bytes) => {
+                        if bytes.len() <= MAX_AVATAR_BYTES
+                            && let Some(fmt) = sniff_avatar_image(&bytes)
+                            && fmt.is_raster()
+                        {
+                            SandboxFsResult {
+                                ok: true,
+                                content: None,
+                                content_base64: Some(B64.encode(&bytes)),
+                                mime_type: Some(fmt.mime_type().to_owned()),
+                                entries: Vec::new(),
+                                error: None,
+                            }
+                        } else {
+                            match String::from_utf8(bytes) {
+                                Ok(content) => SandboxFsResult {
+                                    ok: true,
+                                    content: Some(content),
+                                    content_base64: None,
+                                    mime_type: None,
+                                    entries: Vec::new(),
+                                    error: None,
+                                },
+                                Err(e) => SandboxFsResult {
+                                    ok: false,
+                                    content: None,
+                                    content_base64: None,
+                                    mime_type: None,
+                                    entries: Vec::new(),
+                                    error: Some(e.to_string()),
+                                },
+                            }
+                        }
+                    }
                     Err(e) => SandboxFsResult {
                         ok: false,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: Some(e.to_string()),
                     },
@@ -559,12 +592,16 @@ async fn post_sandbox_fs(
                         Ok(()) => SandboxFsResult {
                             ok: true,
                             content: None,
+                            content_base64: None,
+                            mime_type: None,
                             entries: Vec::new(),
                             error: None,
                         },
                         Err(e) => SandboxFsResult {
                             ok: false,
                             content: None,
+                            content_base64: None,
+                            mime_type: None,
                             entries: Vec::new(),
                             error: Some(e.to_string()),
                         },
@@ -585,6 +622,8 @@ async fn post_sandbox_fs(
                         SandboxFsResult {
                             ok: true,
                             content: None,
+                            content_base64: None,
+                            mime_type: None,
                             entries,
                             error: None,
                         }
@@ -592,6 +631,8 @@ async fn post_sandbox_fs(
                     Err(e) => SandboxFsResult {
                         ok: false,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: Some(e.to_string()),
                     },
@@ -605,12 +646,16 @@ async fn post_sandbox_fs(
                     Ok(()) => SandboxFsResult {
                         ok: true,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: None,
                     },
                     Err(e) => SandboxFsResult {
                         ok: false,
                         content: None,
+                        content_base64: None,
+                        mime_type: None,
                         entries: Vec::new(),
                         error: Some(e.to_string()),
                     },

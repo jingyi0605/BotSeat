@@ -9,7 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::CoreError;
+use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::RunItemKind;
 use botseat_core::models::RunItem;
 use botseat_core::new_uuid_v7;
@@ -19,6 +22,7 @@ use botseat_core::sandbox::{
     wrap_untrusted_tool_output,
 };
 use botseat_db::RuntimeRepo;
+use botseat_messaging::{MessageImage, inspect_image_for_vision};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -86,7 +90,7 @@ impl DynamicToolCatalog {
                 ToolDescriptor {
                     name: "WebFetch".into(),
                     namespace: "web".into(),
-                    description: "Fetch remote HTTP/HTTPS web page content".into(),
+                    description: "Fetch remote HTTP/HTTPS web page or image content. Image URLs (png, jpg, webp, gif) are returned inline with pixel dimensions so you can inspect them.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -154,7 +158,7 @@ impl DynamicToolCatalog {
                 ToolDescriptor {
                     name: "ReadFile".into(),
                     namespace: "sandbox".into(),
-                    description: "Read a file from the sandbox workspace".into(),
+                    description: "Read a file from the sandbox workspace. Image files (png, jpg, webp, gif) are returned inline with pixel dimensions so you can inspect them.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -367,6 +371,8 @@ pub struct AgentTurnMessage {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ModelToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<MessageImage>,
 }
 
 impl AgentTurnMessage {
@@ -377,7 +383,38 @@ impl AgentTurnMessage {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            images: Vec::new(),
         }
+    }
+}
+
+/// Structured tool execution output supporting optional inline multimodal images (e.g., `ReadFile`,
+/// `WebFetch` on image URLs, or `UpdateAvatar` inspection/confirmation previews).
+#[derive(Debug, Clone, Default)]
+pub struct ToolExecutionOutput {
+    pub text: String,
+    pub images: Vec<MessageImage>,
+}
+
+impl ToolExecutionOutput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn with_image(text: impl Into<String>, image: MessageImage) -> Self {
+        Self {
+            text: text.into(),
+            images: vec![image],
+        }
+    }
+}
+
+impl From<String> for ToolExecutionOutput {
+    fn from(text: String) -> Self {
+        Self::text(text)
     }
 }
 
@@ -399,6 +436,22 @@ pub trait CustomToolHandler: Send + Sync {
         args: &Value,
         cfg: &AgentTurnConfig,
     ) -> Result<Option<String>, CoreError>;
+
+    /// Extended tool handler that also receives the active sandbox driver/handle and may return
+    /// inline multimodal images alongside text output. Defaults to `handle_tool`.
+    async fn handle_tool_rich(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+        _sandbox: &dyn SandboxExecutionDriver,
+        _sandbox_handle: Option<&SandboxInstanceHandle>,
+    ) -> Result<Option<ToolExecutionOutput>, CoreError> {
+        self.handle_tool(call_id, tool_name, args, cfg)
+            .await
+            .map(|opt| opt.map(ToolExecutionOutput::text))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -644,6 +697,7 @@ impl NativeAgentLoop {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: model_out.tool_calls.clone(),
+                    images: Vec::new(),
                 });
                 sequence += 1;
                 self.persist_run_item(
@@ -661,6 +715,7 @@ impl NativeAgentLoop {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: model_out.tool_calls.clone(),
+                    images: Vec::new(),
                 });
             }
 
@@ -691,6 +746,7 @@ impl NativeAgentLoop {
                             tool_call_id: Some(s.call_id.clone()),
                             tool_name: Some(s.tool_name.clone()),
                             tool_calls: Vec::new(),
+                            images: Vec::new(),
                         });
                     }
                     return self
@@ -740,7 +796,7 @@ impl NativeAgentLoop {
                     .await;
 
                 match exec_res {
-                    Ok(raw_out) => {
+                    Ok(tool_out) => {
                         let is_plugin_tool = call.tool_name.contains(':')
                             || matches!(
                                 call.tool_name.as_str(),
@@ -748,9 +804,9 @@ impl NativeAgentLoop {
                             );
                         let fenced =
                             if self.catalog.is_untrusted_tool(&call.tool_name) || is_plugin_tool {
-                                wrap_untrusted_tool_output(&call.tool_name, &raw_out)
+                                wrap_untrusted_tool_output(&call.tool_name, &tool_out.text)
                             } else {
-                                raw_out
+                                tool_out.text
                             };
                         records[idx].completed = true;
                         records[idx].output = Some(fenced.clone());
@@ -760,7 +816,9 @@ impl NativeAgentLoop {
                             tool_call_id: Some(call.call_id.clone()),
                             tool_name: Some(call.tool_name.clone()),
                             tool_calls: Vec::new(),
+                            images: tool_out.images,
                         });
+                        prune_older_tool_images(&mut messages, 2);
                         self.settle_run_item(
                             live_item_id,
                             cfg.run_id,
@@ -792,6 +850,7 @@ impl NativeAgentLoop {
                             tool_call_id: Some(call.call_id.clone()),
                             tool_name: Some(call.tool_name.clone()),
                             tool_calls: Vec::new(),
+                            images: Vec::new(),
                         });
                         self.settle_run_item(
                             live_item_id,
@@ -845,7 +904,7 @@ impl NativeAgentLoop {
         args: &Value,
         cfg: &AgentTurnConfig,
         sandbox_handle: Option<&SandboxInstanceHandle>,
-    ) -> Result<String, CoreError> {
+    ) -> Result<ToolExecutionOutput, CoreError> {
         if let Some(ref allow) = cfg.allowed_tools
             && !allow.iter().any(|allowed| allowed == tool_name)
         {
@@ -856,7 +915,16 @@ impl NativeAgentLoop {
         }
 
         if let Some(custom) = &self.custom_tools
-            && let Some(custom_out) = custom.handle_tool(call_id, tool_name, args, cfg).await?
+            && let Some(custom_out) = custom
+                .handle_tool_rich(
+                    call_id,
+                    tool_name,
+                    args,
+                    cfg,
+                    self.sandbox.as_ref(),
+                    sandbox_handle,
+                )
+                .await?
         {
             return Ok(custom_out);
         }
@@ -874,7 +942,9 @@ impl NativeAgentLoop {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
             let count = self.catalog.discover_namespace(ns);
-            return Ok(format!("Discovered {count} tool(s) in namespace '{ns}'"));
+            return Ok(ToolExecutionOutput::text(format!(
+                "Discovered {count} tool(s) in namespace '{ns}'"
+            )));
         }
 
         if tool_name == "WebFetch" {
@@ -904,7 +974,10 @@ impl NativeAgentLoop {
                     "WebSearch provider is not configured on this worker",
                 ));
             };
-            return provider.search(query, max_results).await;
+            return provider
+                .search(query, max_results)
+                .await
+                .map(ToolExecutionOutput::text);
         }
 
         if let Some(bridge) = &self.plugin_tools
@@ -912,7 +985,7 @@ impl NativeAgentLoop {
                 .execute_plugin_tool(call_id, tool_name, args, cfg)
                 .await?
         {
-            return Ok(plugin_out);
+            return Ok(ToolExecutionOutput::text(plugin_out));
         }
 
         // Sandbox primitives routed through `SandboxExecutionDriver` (ZERO LLM keys passed!)
@@ -944,7 +1017,9 @@ impl NativeAgentLoop {
                         },
                     )
                     .await?;
-                Ok(serde_json::to_string(&resp).unwrap_or(resp.stdout))
+                Ok(ToolExecutionOutput::text(
+                    serde_json::to_string(&resp).unwrap_or(resp.stdout),
+                ))
             }
             "ReadFile" => {
                 let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -960,12 +1035,35 @@ impl NativeAgentLoop {
                     )
                     .await?;
                 if res.ok {
-                    Ok(res.content.unwrap_or_default())
+                    if let Some(b64) = res.content_base64.as_deref() {
+                        let bytes = B64.decode(b64.trim()).map_err(|e| {
+                            CoreError::unavailable(
+                                "read_file_decode_failed",
+                                format!("Failed decoding sandbox image bytes: {e}"),
+                            )
+                        })?;
+                        return format_inspected_image_output(
+                            &format!("Read image file: {path}"),
+                            &bytes,
+                        );
+                    }
+                    Ok(ToolExecutionOutput::text(res.content.unwrap_or_default()))
                 } else {
-                    Err(CoreError::unavailable(
-                        "read_file_failed",
-                        res.error.unwrap_or_else(|| "ReadFile failed".to_owned()),
-                    ))
+                    let err_text = res.error.unwrap_or_else(|| "ReadFile failed".to_owned());
+                    // Fallback for older remote `botseat-computer` containers whose `ReadFile`
+                    // still calls `fs::read_to_string` on binary image files.
+                    if err_text.contains("valid UTF-8")
+                        && let Ok(bytes) =
+                            read_sandbox_binary_via_shell(self.sandbox.as_ref(), handle, cfg, path)
+                                .await
+                        && sniff_avatar_image(&bytes).is_some_and(|f| f.is_raster())
+                    {
+                        return format_inspected_image_output(
+                            &format!("Read image file: {path}"),
+                            &bytes,
+                        );
+                    }
+                    Err(CoreError::unavailable("read_file_failed", err_text))
                 }
             }
             "WriteFile" => {
@@ -987,7 +1085,7 @@ impl NativeAgentLoop {
                     )
                     .await?;
                 if res.ok {
-                    Ok(format!("Wrote '{path}'"))
+                    Ok(ToolExecutionOutput::text(format!("Wrote '{path}'")))
                 } else {
                     Err(CoreError::unavailable(
                         "write_file_failed",
@@ -1007,7 +1105,7 @@ impl NativeAgentLoop {
                     )
                     .await?;
                 if res.ok {
-                    Ok(res.entries.join("\n"))
+                    Ok(ToolExecutionOutput::text(res.entries.join("\n")))
                 } else {
                     Err(CoreError::unavailable(
                         "list_dir_failed",
@@ -1017,7 +1115,7 @@ impl NativeAgentLoop {
             }
             name if name.starts_with("browser_") => {
                 let out = self.sandbox.browser_call(handle, name, args).await?;
-                Ok(out.to_string())
+                Ok(ToolExecutionOutput::text(out.to_string()))
             }
             other => Err(CoreError::validation(
                 "unknown_tool",
@@ -1026,7 +1124,7 @@ impl NativeAgentLoop {
         }
     }
 
-    async fn execute_web_fetch(&self, args: &Value) -> Result<String, CoreError> {
+    async fn execute_web_fetch(&self, args: &Value) -> Result<ToolExecutionOutput, CoreError> {
         let raw_url = args
             .get("url")
             .and_then(|v| v.as_str())
@@ -1049,35 +1147,87 @@ impl NativeAgentLoop {
             ));
         }
 
-        let resp = self.http.get(parsed).send().await.map_err(|e| {
-            CoreError::unavailable("web_fetch_failed", format!("WebFetch request failed: {e}"))
-        })?;
+        let mut resp = self
+            .http
+            .get(parsed)
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::unavailable("web_fetch_failed", format!("WebFetch request failed: {e}"))
+            })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| {
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.starts_with("image/")
+            && resp
+                .content_length()
+                .is_some_and(|n| n > MAX_AVATAR_BYTES as u64)
+        {
+            return Err(CoreError::validation(
+                "image_too_large",
+                "Fetched image exceeds the 5 MiB limit",
+            ));
+        }
+
+        // Stream response bounded to MAX_AVATAR_BYTES + 1 so large remote bodies cannot exhaust memory.
+        let mut bytes = Vec::new();
+        let mut exceeded_avatar_cap = false;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
             CoreError::unavailable(
                 "web_fetch_read_failed",
                 format!("WebFetch body read failed: {e}"),
             )
-        })?;
-        let truncated = bytes.len() > WEB_FETCH_MAX_BYTES;
-        let slice = if truncated {
-            &bytes[..WEB_FETCH_MAX_BYTES]
-        } else {
-            &bytes[..]
-        };
-        let body = String::from_utf8_lossy(slice);
+        })? {
+            if bytes.len() + chunk.len() > MAX_AVATAR_BYTES {
+                let remaining = MAX_AVATAR_BYTES.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..remaining]);
+                exceeded_avatar_cap = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
         if !status.is_success() {
+            let slice = &bytes[..bytes.len().min(4096)];
+            let body = String::from_utf8_lossy(slice);
             return Err(CoreError::unavailable(
                 "web_fetch_http_error",
                 format!("WebFetch returned HTTP {}: {}", status.as_u16(), body),
             ));
         }
-        if truncated {
-            Ok(format!(
-                "{body}\n...[truncated to {WEB_FETCH_MAX_BYTES} bytes]"
-            ))
+
+        // Return raster images inline so vision models can visually inspect them (e.g. before cropping an avatar).
+        if sniff_avatar_image(&bytes).is_some_and(|f| f.is_raster()) {
+            if exceeded_avatar_cap {
+                return Err(CoreError::validation(
+                    "image_too_large",
+                    "Fetched image exceeds the 5 MiB limit",
+                ));
+            }
+            return format_inspected_image_output(&format!("Fetched image URL: {raw_url}"), &bytes);
+        }
+
+        let truncated = exceeded_avatar_cap || bytes.len() > WEB_FETCH_MAX_BYTES;
+        let slice = if bytes.len() > WEB_FETCH_MAX_BYTES {
+            &bytes[..WEB_FETCH_MAX_BYTES]
         } else {
-            Ok(body.into_owned())
+            &bytes[..]
+        };
+        let body = String::from_utf8_lossy(slice);
+        if truncated {
+            Ok(ToolExecutionOutput::text(format!(
+                "{body}\n...[truncated to {WEB_FETCH_MAX_BYTES} bytes]"
+            )))
+        } else {
+            Ok(ToolExecutionOutput::text(body.into_owned()))
         }
     }
 
@@ -1177,4 +1327,230 @@ fn run_item_arguments(args: &Value) -> Value {
         cut -= 1;
     }
     Value::String(format!("{}…", &text[..cut]))
+}
+
+fn format_inspected_image_output(
+    label: &str,
+    bytes: &[u8],
+) -> Result<ToolExecutionOutput, CoreError> {
+    let info = inspect_image_for_vision(bytes)?;
+    let dims = match (info.width, info.height) {
+        (Some(w), Some(h)) => format!("{w}x{h}"),
+        _ => "unknown dimensions".to_owned(),
+    };
+    let text = format!(
+        "{label} ({}, {dims}, {} bytes)",
+        info.mime_type, info.byte_len
+    );
+    Ok(ToolExecutionOutput {
+        text,
+        images: info.preview_image.into_iter().collect(),
+    })
+}
+
+fn shell_single_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+/// Keep inline images only on the most recent `max_tool_messages` tool responses so multi-step
+/// image searches do not resend stale base64 previews on every turn step.
+fn prune_older_tool_images(messages: &mut [AgentTurnMessage], max_tool_messages: usize) {
+    let mut kept = 0usize;
+    for msg in messages.iter_mut().rev() {
+        if msg.role == "tool" && !msg.images.is_empty() {
+            kept += 1;
+            if kept > max_tool_messages {
+                msg.images.clear();
+            }
+        }
+    }
+}
+
+async fn read_sandbox_binary_via_shell(
+    sandbox: &dyn SandboxExecutionDriver,
+    handle: &SandboxInstanceHandle,
+    cfg: &AgentTurnConfig,
+    path: &str,
+) -> Result<Vec<u8>, CoreError> {
+    // Legacy `botseat-computer` PTY shell output is capped at 2 MiB; base64 expands bytes by 4/3,
+    // so keep shell-fallback reads under 1.4 MiB to guarantee no silent mid-stream truncation.
+    const SHELL_FALLBACK_MAX_BYTES: usize = 1_400_000;
+    let quoted = shell_single_quote(path);
+    let cmd = format!(
+        "size=$(wc -c < {quoted}) && \
+         if [ \"$size\" -le 0 ]; then echo 'empty_file' >&2; exit 2; fi && \
+         if [ \"$size\" -gt {SHELL_FALLBACK_MAX_BYTES} ]; then echo 'exceeds_legacy_shell_limit' >&2; exit 3; fi && \
+         base64 < {quoted} | tr -d '\\r\\n'"
+    );
+    let resp = sandbox
+        .execute_command(
+            handle,
+            &SandboxExecRequest {
+                bot_id: cfg.bot_id.clone(),
+                run_id: Some(cfg.run_id.to_string()),
+                command: cmd,
+                cwd: None,
+                timeout_ms: Some(15_000),
+            },
+        )
+        .await?;
+    if resp.exit_code.unwrap_or(-1) != 0 {
+        let stderr = resp.stderr.trim();
+        let detail = if stderr.contains("exceeds_legacy_shell_limit") {
+            format!(
+                "Image '{path}' exceeds 1.4 MiB on a legacy sandbox container; resize/compress it (e.g. with ffmpeg/convert) or rebuild botseat-computer to read up to 5 MiB natively"
+            )
+        } else if stderr.is_empty() {
+            format!("failed reading '{path}' from sandbox")
+        } else {
+            stderr.to_owned()
+        };
+        return Err(CoreError::validation("sandbox_file_read_failed", detail));
+    }
+    let b64 = resp.stdout.trim();
+    let bytes = B64.decode(b64).map_err(|e| {
+        CoreError::unavailable(
+            "sandbox_file_decode_failed",
+            format!("Failed decoding base64 bytes for '{path}': {e}"),
+        )
+    })?;
+    if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+        return Err(CoreError::validation(
+            "invalid_avatar",
+            "Image must be non-empty and under 5 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read raw file bytes (binary image or text/SVG) from the active sandbox workspace, with
+/// automatic `Shell` `base64` fallback when talking to an older remote `botseat-computer`.
+pub async fn read_sandbox_binary_file(
+    sandbox: &dyn SandboxExecutionDriver,
+    handle: &SandboxInstanceHandle,
+    cfg: &AgentTurnConfig,
+    path: &str,
+) -> Result<Vec<u8>, CoreError> {
+    let res = sandbox
+        .fs_op(
+            handle,
+            &SandboxFsOp::ReadFile {
+                path: path.to_owned(),
+            },
+        )
+        .await?;
+    if res.ok {
+        if let Some(b64) = res.content_base64.as_deref() {
+            return B64.decode(b64.trim()).map_err(|e| {
+                CoreError::unavailable(
+                    "sandbox_file_decode_failed",
+                    format!("Failed decoding sandbox image bytes: {e}"),
+                )
+            });
+        }
+        if let Some(content) = res.content {
+            return Ok(content.into_bytes());
+        }
+    }
+    let err_text = res.error.unwrap_or_else(|| "ReadFile failed".to_owned());
+    if err_text.contains("valid UTF-8") {
+        return read_sandbox_binary_via_shell(sandbox, handle, cfg, path).await;
+    }
+    Err(CoreError::validation(
+        "sandbox_file_read_failed",
+        format!("Could not read '{path}' from sandbox: {err_text}"),
+    ))
+}
+
+#[cfg(test)]
+mod avatar_vision_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use crate::sandbox::{LocalVmConfig, LocalVmDriver};
+
+    struct InspectingModel {
+        calls: Mutex<Vec<Vec<AgentTurnMessage>>>,
+    }
+
+    #[async_trait]
+    impl ModelTurnProvider for InspectingModel {
+        async fn next_turn(&self, input: &ModelTurnInput) -> Result<ModelTurnOutput, CoreError> {
+            let mut guard = self.calls.lock().unwrap();
+            let turn = guard.len();
+            guard.push(input.messages.clone());
+            if turn == 0 {
+                Ok(ModelTurnOutput {
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "call_read_img".to_owned(),
+                        tool_name: "ReadFile".to_owned(),
+                        arguments: json!({ "path": "coach.png" }),
+                    }],
+                    estimated_tokens_used: 32,
+                    ..ModelTurnOutput::default()
+                })
+            } else {
+                Ok(ModelTurnOutput {
+                    assistant_text: Some("Saw the image clearly.".to_owned()),
+                    estimated_tokens_used: 32,
+                    ..ModelTurnOutput::default()
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_returns_inline_image_and_dimensions_for_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(LocalVmDriver::new(LocalVmConfig {
+            workspace_root: dir.path().to_path_buf(),
+            ..LocalVmConfig::default()
+        }));
+        let handle = SandboxInstanceHandle {
+            provider_kind: botseat_core::SandboxProviderKind::LocalVm,
+            bot_id: "bot-img".to_owned(),
+            provider_ref: "local-test".to_owned(),
+            endpoint_url: None,
+            workspace_revision: 0,
+        };
+        let bot_dir = dir.path().join("bot-img");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        // Valid 1x1 PNG
+        let tiny_png = B64
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(bot_dir.join("coach.png"), &tiny_png).unwrap();
+
+        let model = Arc::new(InspectingModel {
+            calls: Mutex::new(Vec::new()),
+        });
+        let mut agent_loop = NativeAgentLoop::new(model.clone(), driver);
+        let cfg = AgentTurnConfig {
+            bot_id: "bot-img".to_owned(),
+            ..AgentTurnConfig::default()
+        };
+
+        let out = agent_loop
+            .run_turn(
+                &cfg,
+                "Inspect coach.png",
+                Some(&handle),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("turn succeeds");
+        assert_eq!(out.final_text, "Saw the image clearly.");
+
+        let recorded = model.calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let tool_msg = recorded[1]
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("tool result message");
+        assert!(tool_msg.content.contains("1x1"));
+        assert!(tool_msg.content.contains("image/png"));
+        assert_eq!(tool_msg.images.len(), 1);
+        assert_eq!(tool_msg.images[0].mime_type, "image/png");
+    }
 }

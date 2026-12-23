@@ -37,6 +37,7 @@ RUN apt-get update && \
         xclip \
         scrot \
         ffmpeg \
+        imagemagick \
         chromium \
         nftables \
         iproute2 \
