@@ -1,5 +1,6 @@
 //! Pure domain rules for Bot lifecycle, role templates (`BotRecipe`), and identity revisions.
 
+pub mod avatar;
 pub mod identity;
 pub mod recipe;
 pub mod robot_look;
@@ -7,6 +8,11 @@ pub mod robot_look;
 use uuid::Uuid;
 
 use crate::models::Bot;
+
+pub use avatar::{
+    AvatarCropInput, AvatarImageFormat, MAX_AVATAR_BYTES, PixelRect, compute_avatar_square_crop,
+    sniff_avatar_image,
+};
 
 pub use identity::{
     IdentityWriteDecision, IdentityWriteInput, MAX_IDENTITY_CHARS, MAX_IDENTITY_REVISIONS,

@@ -4,6 +4,7 @@
 
 pub mod account_pool;
 pub mod auth_sessions;
+pub mod avatar_image;
 pub mod catalog;
 pub mod gateway;
 pub mod image_generation;
@@ -20,6 +21,9 @@ pub use account_pool::{
 pub use auth_sessions::{
     AuthMethod, AuthNotice, AuthPrompt, AuthSessionManager, AuthSessionResponseOutcome,
     AuthSessionStatus, AuthSessionView,
+};
+pub use avatar_image::{
+    InspectedImage, ProcessedAvatar, inspect_image_for_vision, process_avatar_image,
 };
 pub use catalog::{
     discover_provider_models, google_ai_ultra_plan_catalog, is_non_chat_model,

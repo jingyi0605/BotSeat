@@ -383,10 +383,22 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
             let mut input: Vec<Value> = Vec::new();
             for m in &req.messages {
                 if m.role == "tool" {
+                    let output_val = if m.images.is_empty() {
+                        json!(m.content)
+                    } else {
+                        let mut parts = vec![json!({ "type": "input_text", "text": m.content })];
+                        for img in &m.images {
+                            parts.push(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+                            }));
+                        }
+                        Value::Array(parts)
+                    };
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": m.tool_call_id.as_deref().unwrap_or("call_0"),
-                        "output": m.content,
+                        "output": output_val,
                     }));
                 } else if m.role == "assistant" && !m.tool_calls.is_empty() {
                     if !m.content.is_empty() {
@@ -478,12 +490,28 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                 .filter(|m| m.role != "system")
                 .map(|m| {
                     if m.role == "tool" {
+                        let content_val = if m.images.is_empty() {
+                            json!(m.content)
+                        } else {
+                            let mut blocks = vec![json!({ "type": "text", "text": m.content })];
+                            for img in &m.images {
+                                blocks.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": img.mime_type,
+                                        "data": img.data_base64,
+                                    }
+                                }));
+                            }
+                            Value::Array(blocks)
+                        };
                         return json!({
                             "role": "user",
                             "content": [{
                                 "type": "tool_result",
                                 "tool_use_id": m.tool_call_id.as_deref().unwrap_or("call_0"),
-                                "content": m.content,
+                                "content": content_val,
                             }]
                         });
                     }
@@ -605,47 +633,82 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
 }
 
 fn encode_openai_chat_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|m| {
-            let content = if m.images.is_empty() {
-                json!(m.content)
-            } else {
-                let mut parts = vec![json!({ "type": "text", "text": m.content })];
-                for img in &m.images {
-                    parts.push(json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
-                        }
-                    }));
-                }
-                Value::Array(parts)
-            };
-            let mut msg = json!({ "role": m.role, "content": content });
-            if let Some(tc_id) = &m.tool_call_id {
-                msg["tool_call_id"] = json!(tc_id);
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending_tool_images: Vec<&crate::gateway::MessageImage> = Vec::new();
+
+    let flush_tool_images =
+        |out: &mut Vec<Value>, pending: &mut Vec<&crate::gateway::MessageImage>| {
+            if pending.is_empty() {
+                return;
             }
-            if !m.tool_calls.is_empty() {
-                msg["tool_calls"] = Value::Array(
-                    m.tool_calls
-                        .iter()
-                        .map(|tc| {
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments,
-                                }
-                            })
+            let mut parts = vec![json!({
+                "type": "text",
+                "text": "Image(s) returned by the preceding tool call(s):"
+            })];
+            for img in pending.drain(..) {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+                    }
+                }));
+            }
+            out.push(json!({
+                "role": "user",
+                "content": parts,
+            }));
+        };
+
+    for m in messages {
+        if m.role != "tool" {
+            flush_tool_images(&mut out, &mut pending_tool_images);
+        }
+
+        let content = if m.role == "tool" {
+            if !m.images.is_empty() {
+                pending_tool_images.extend(m.images.iter());
+            }
+            json!(m.content)
+        } else if m.images.is_empty() {
+            json!(m.content)
+        } else {
+            let mut parts = vec![json!({ "type": "text", "text": m.content })];
+            for img in &m.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+                    }
+                }));
+            }
+            Value::Array(parts)
+        };
+        let mut msg = json!({ "role": m.role, "content": content });
+        if let Some(tc_id) = &m.tool_call_id {
+            msg["tool_call_id"] = json!(tc_id);
+        }
+        if !m.tool_calls.is_empty() {
+            msg["tool_calls"] = Value::Array(
+                m.tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }
                         })
-                        .collect(),
-                );
-            }
-            msg
-        })
-        .collect()
+                    })
+                    .collect(),
+            );
+        }
+        out.push(msg);
+    }
+
+    flush_tool_images(&mut out, &mut pending_tool_images);
+    out
 }
 
 fn encode_google_body(req: &InferenceRequest) -> Value {
@@ -655,14 +718,23 @@ fn encode_google_body(req: &InferenceRequest) -> Value {
         .filter(|m| m.role != "system")
         .map(|m| {
             if m.role == "tool" {
+                let mut parts = vec![json!({
+                    "functionResponse": {
+                        "name": m.tool_name.as_deref().unwrap_or("tool"),
+                        "response": { "result": m.content }
+                    }
+                })];
+                for img in &m.images {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.data_base64,
+                        }
+                    }));
+                }
                 return json!({
                     "role": "user",
-                    "parts": [{
-                        "functionResponse": {
-                            "name": m.tool_name.as_deref().unwrap_or("tool"),
-                            "response": { "result": m.content }
-                        }
-                    }]
+                    "parts": parts,
                 });
             }
             let role = if m.role == "assistant" {
@@ -1465,5 +1537,106 @@ mod tests {
             calls.get("call_resp_2"),
             Some(&(Some("ListAgents".to_owned()), "{}".to_owned()))
         );
+    }
+
+    #[test]
+    fn encodes_tool_result_images_safely_across_all_four_protocols() {
+        let sample_img = crate::gateway::MessageImage {
+            mime_type: "image/png".to_owned(),
+            data_base64: "iVBORw0KGgo=".to_owned(),
+        };
+        let messages = vec![
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Change your avatar".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: vec![crate::gateway::MessageToolCall {
+                    id: "call_img_1".to_owned(),
+                    name: "ReadFile".to_owned(),
+                    arguments: r#"{"path":"coach.png"}"#.to_owned(),
+                }],
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "tool".to_owned(),
+                content: "Read image file: coach.png (image/png, 800x1200, 12345 bytes)".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: Some("call_img_1".to_owned()),
+                tool_name: Some("ReadFile".to_owned()),
+                tool_calls: Vec::new(),
+                images: vec![sample_img],
+            },
+        ];
+
+        let make_req = |api_format: InferenceApiFormat| InferenceRequest {
+            invocation_id: "inv-test".to_owned(),
+            provider_id: "test".to_owned(),
+            api_format,
+            base_url: "https://api.example.com/v1".to_owned(),
+            model_id: "test-model".to_owned(),
+            reasoning: None,
+            max_tokens: Some(1024),
+            messages: messages.clone(),
+            tools: Vec::new(),
+            auth: ProviderAuthMaterial::default(),
+            extra_headers: std::collections::BTreeMap::new(),
+            fallback_record: None,
+        };
+
+        let base = "https://api.example.com/v1";
+
+        // 1. OpenAI Chat Completions: role=tool stays string, followed by synthetic user image_url turn
+        let (_, _, oai_body) =
+            build_wire_request(&make_req(InferenceApiFormat::OpenaiCompletions), base);
+        let oai_msgs = oai_body["messages"].as_array().unwrap();
+        assert_eq!(oai_msgs.len(), 4);
+        assert_eq!(oai_msgs[2]["role"], "tool");
+        assert!(oai_msgs[2]["content"].is_string());
+        assert_eq!(oai_msgs[3]["role"], "user");
+        assert_eq!(oai_msgs[3]["content"][1]["type"], "image_url");
+
+        // 2. OpenAI Responses: function_call_output carries input_text + input_image
+        let (_, _, resp_body) =
+            build_wire_request(&make_req(InferenceApiFormat::OpenaiResponses), base);
+        let resp_input = resp_body["input"].as_array().unwrap();
+        let fn_out = resp_input
+            .iter()
+            .find(|v| v["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(fn_out["output"][0]["type"], "input_text");
+        assert_eq!(fn_out["output"][1]["type"], "input_image");
+
+        // 3. Anthropic Messages: tool_result carries text + base64 image block
+        let (_, _, ant_body) =
+            build_wire_request(&make_req(InferenceApiFormat::AnthropicMessages), base);
+        let ant_msgs = ant_body["messages"].as_array().unwrap();
+        let tool_res = &ant_msgs[2]["content"][0];
+        assert_eq!(tool_res["type"], "tool_result");
+        assert_eq!(tool_res["content"][1]["type"], "image");
+        assert_eq!(tool_res["content"][1]["source"]["media_type"], "image/png");
+
+        // 4. Google Generative AI: functionResponse + inlineData in parts
+        let (_, _, goog_body) =
+            build_wire_request(&make_req(InferenceApiFormat::GoogleGenerativeAi), base);
+        let goog_parts = goog_body["contents"][2]["parts"].as_array().unwrap();
+        assert!(goog_parts[0]["functionResponse"].is_object());
+        assert_eq!(goog_parts[1]["inlineData"]["mimeType"], "image/png");
     }
 }

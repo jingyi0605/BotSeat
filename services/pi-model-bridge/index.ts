@@ -231,11 +231,24 @@ function buildPiContext(req: StreamRequest, targetApi: Api): Context {
         timestamp: now,
       });
     } else if (m.role === "tool") {
+      const content: Array<
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+      > = [{ type: "text", text: m.content }];
+      if (m.images?.length) {
+        for (const img of m.images) {
+          content.push({
+            type: "image",
+            data: img.dataBase64,
+            mimeType: img.mimeType,
+          });
+        }
+      }
       messages.push({
         role: "toolResult",
         toolCallId: m.toolCallId || "call_0",
         toolName: m.toolName || "tool",
-        content: [{ type: "text", text: m.content }],
+        content,
         isError: false,
         timestamp: now,
       });
