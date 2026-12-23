@@ -747,6 +747,147 @@ impl BotWakeQueueHandler {
         .await?;
         Ok(())
     }
+
+    /// Runs one step of a newly created group's kickoff sequence (`group_kickoff`):
+    /// the group owner announces the group's purpose first, then each remaining member reads the
+    /// group context and introduces themselves once in order.
+    async fn process_group_kickoff(&self, payload: &Value) -> Result<(), DbError> {
+        let parse_id = |key: &str| {
+            payload
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+        };
+        let (Some(bot_id), Some(channel_id)) = (parse_id("botId"), parse_id("channelId")) else {
+            return Ok(());
+        };
+        let stage = payload
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or(introduction::GROUP_KICKOFF_STAGE_MEMBER);
+
+        // Stop if the channel was deleted or archived.
+        let channel_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channels WHERE id = $1 AND kind = 'group' AND archived_at IS NULL)",
+        )
+        .bind(channel_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if !channel_active {
+            return Ok(());
+        }
+
+        // If the user has already started talking in this group, yield immediately to normal rounds.
+        let has_user_message: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channel_messages WHERE channel_id = $1 AND sender_kind = 'user')",
+        )
+        .bind(channel_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if has_user_message {
+            return Ok(());
+        }
+
+        // Prevent duplicate owner announcement if kickoff already started.
+        if stage == introduction::GROUP_KICKOFF_STAGE_OWNER {
+            let has_agent_message: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM channel_messages WHERE channel_id = $1 AND sender_kind = 'agent')",
+            )
+            .bind(channel_id)
+            .fetch_one(&self.pool)
+            .await?;
+            if has_agent_message {
+                return Ok(());
+            }
+        }
+
+        // Load live member profiles so every speaker sees accurate names and roles.
+        let member_rows = sqlx::query(
+            r#"
+            SELECT cm.bot_id, b.name, b.title, b.description, b.status, b.enterprise_lifecycle
+            FROM channel_members cm
+            INNER JOIN bots b ON b.id = cm.bot_id
+            WHERE cm.channel_id = $1
+            ORDER BY cm.ordinal ASC, cm.bot_id ASC
+            "#,
+        )
+        .bind(channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut profiles = Vec::with_capacity(member_rows.len());
+        let mut current_bot_eligible = false;
+        for row in member_rows {
+            let mid: Uuid = row.try_get("bot_id")?;
+            let status: String = row.try_get("status")?;
+            let lifecycle: String = row.try_get("enterprise_lifecycle")?;
+            if mid == bot_id && status == "active" && lifecycle == "active" {
+                current_bot_eligible = true;
+            }
+            profiles.push(introduction::GroupMemberProfile {
+                bot_id: mid,
+                name: row.try_get("name")?,
+                title: row.try_get("title")?,
+                description: row.try_get("description")?,
+            });
+        }
+
+        if !current_bot_eligible {
+            if let Some(next_job) = introduction::next_group_kickoff_job(payload) {
+                let _ = JobQueueRepo::new(self.pool.clone())
+                    .enqueue_deduped(&next_job)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let foreground = BotLeaseScope::Foreground.as_scope_key();
+        let turn_payload = json!({
+            "kind": introduction::KIND_GROUP_KICKOFF,
+            "stage": stage,
+            "allowedTools": [],
+            "turnHint": introduction::group_kickoff_turn_hint(payload, &profiles, bot_id),
+            "prompt": introduction::group_kickoff_turn_prompt(payload),
+            "forcePrompt": true,
+        });
+        let run_id = self
+            .process_scoped_bot_turn(
+                bot_id,
+                channel_id,
+                None,
+                foreground,
+                "greeting",
+                turn_payload,
+            )
+            .await?;
+
+        // Do not chain remaining members if the user stopped this turn or sent a message meanwhile.
+        let was_cancelled: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT status = 'cancelled' FROM runs WHERE id = $1), FALSE)",
+        )
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if was_cancelled {
+            return Ok(());
+        }
+        let user_interjected: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channel_messages WHERE channel_id = $1 AND sender_kind = 'user')",
+        )
+        .bind(channel_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if user_interjected {
+            return Ok(());
+        }
+
+        if let Some(next_job) = introduction::next_group_kickoff_job(payload) {
+            let _ = JobQueueRepo::new(self.pool.clone())
+                .enqueue_deduped(&next_job)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -805,6 +946,9 @@ impl JobHandler for BotWakeQueueHandler {
             }
             introduction::KIND_BOT_GREETING | introduction::KIND_BOT_A2A_REPLY => {
                 self.process_bot_introduction(kind, &job.payload).await?;
+            }
+            introduction::KIND_GROUP_KICKOFF => {
+                self.process_group_kickoff(&job.payload).await?;
             }
             "voice_digest_silent" => {
                 // Silent voice memory digest (`P1-2`): enforce `apply_voice_digest_isolation`,

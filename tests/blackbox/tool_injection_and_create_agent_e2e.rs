@@ -40,7 +40,7 @@ async fn isolated_db(prefix: &str) -> (PgPool, String) {
     let db_url = u.to_string();
     let pool = PgPoolFactory::connect_test(&db_url).await.unwrap();
     let rep = run_migrations(&pool).await.unwrap();
-    assert_eq!(rep.table_count, 83);
+    assert_eq!(rep.table_count, 84);
     (pool, db_url)
 }
 
@@ -204,8 +204,13 @@ fn sse_tool_calls_response(calls: &[(&str, &str, Value)]) -> impl IntoResponse {
 
 const GREETING_HINT_MARKER: &str = "this direct chat with your owner is still empty";
 const A2A_ACK_HINT_MARKER: &str = "has privately briefed you";
+const GROUP_OWNER_KICKOFF_MARKER: &str = "You are the group owner (群主) for this group kickoff";
+const GROUP_MEMBER_KICKOFF_MARKER: &str = "This is your one-time group kickoff introduction";
 const GREETING_REPLY: &str = "你好！我刚到岗，很高兴认识你。想先交给我哪件事？";
 const A2A_ACK_REPLY: &str = "收到，我明白自己的角色了，这就去和主人打招呼。";
+const GROUP_OWNER_KICKOFF_REPLY: &str =
+    "欢迎大家来到这个群，这里负责统筹协作，请各位成员依次介绍一下自己。";
+const GROUP_MEMBER_KICKOFF_REPLY: &str = "收到群主通告，我已经了解群的定位，后续按分工配合大家。";
 
 fn system_prompt_text(body: &Value) -> String {
     body["messages"]
@@ -353,6 +358,14 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
                 if sys_text.contains(A2A_ACK_HINT_MARKER) {
                     intros.lock().await.push(body.clone());
                     return sse_text_response(A2A_ACK_REPLY).into_response();
+                }
+                if sys_text.contains(GROUP_OWNER_KICKOFF_MARKER) {
+                    intros.lock().await.push(body.clone());
+                    return sse_text_response(GROUP_OWNER_KICKOFF_REPLY).into_response();
+                }
+                if sys_text.contains(GROUP_MEMBER_KICKOFF_MARKER) {
+                    intros.lock().await.push(body.clone());
+                    return sse_text_response(GROUP_MEMBER_KICKOFF_REPLY).into_response();
                 }
                 let step = calls.fetch_add(1, Ordering::SeqCst);
                 captured.lock().await.push(body.clone());
@@ -864,8 +877,15 @@ async fn conversation_stop_interrupts_native_turns_and_preserves_relay_choice() 
         post(move |Json(body): Json<Value>| {
             let requests = requests.clone();
             async move {
-                if system_prompt_text(&body).contains(GREETING_HINT_MARKER) {
+                let sys = system_prompt_text(&body);
+                if sys.contains(GREETING_HINT_MARKER) {
                     return sse_text_response(GREETING_REPLY).into_response();
+                }
+                if sys.contains(GROUP_OWNER_KICKOFF_MARKER) {
+                    return sse_text_response(GROUP_OWNER_KICKOFF_REPLY).into_response();
+                }
+                if sys.contains(GROUP_MEMBER_KICKOFF_MARKER) {
+                    return sse_text_response(GROUP_MEMBER_KICKOFF_REPLY).into_response();
                 }
                 let (reply, wait) = tokio::sync::oneshot::channel::<String>();
                 requests.send(reply).unwrap();
@@ -923,6 +943,14 @@ async fn conversation_stop_interrupts_native_turns_and_preserves_relay_choice() 
     )
     .await;
     let group = channel["channel"]["id"].as_str().unwrap();
+    // Wait for the automatic group kickoff (owner announcement + Bob's intro) to finish
+    // so both bots' foreground leases are idle before testing conversation stop.
+    assert!(
+        wait_for_agent_message(&client, &base, group, GROUP_MEMBER_KICKOFF_REPLY)
+            .await
+            .is_some(),
+        "new group kickoff must complete before stop test"
+    );
     let mut next_reply = async || {
         tokio::time::timeout(Duration::from_secs(12), arrivals.recv())
             .await
@@ -993,3 +1021,203 @@ async fn conversation_stop_interrupts_native_turns_and_preserves_relay_choice() 
     }
     shutdown_daemon(child).await;
 }
+
+#[tokio::test]
+async fn group_creation_runs_owner_announcement_then_each_member_intro_with_context() {
+    let (_pool, db_url) = isolated_db("group_kickoff").await;
+    let tmp = TempDir::new().unwrap();
+
+    let kickoff_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let kickoff_c = Arc::clone(&kickoff_requests);
+
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let kickoff_reqs = Arc::clone(&kickoff_c);
+            async move {
+                let sys = system_prompt_text(&body);
+                if sys.contains(GREETING_HINT_MARKER) {
+                    return sse_text_response(GREETING_REPLY).into_response();
+                }
+                if sys.contains(GROUP_OWNER_KICKOFF_MARKER) {
+                    kickoff_reqs.lock().await.push(body.clone());
+                    return sse_text_response(
+                        "欢迎来到「生活馆」！这里是大家的兴趣生活群，主要交流摄影和美食，请各位依次认识一下。",
+                    )
+                    .into_response();
+                }
+                if sys.contains(GROUP_MEMBER_KICKOFF_MARKER) {
+                    kickoff_reqs.lock().await.push(body.clone());
+                    let reply = if sys.contains("光影 (you)") {
+                        "收到雪兔的群主通告！我是光影，负责摄影构图和后期修图建议。"
+                    } else if sys.contains("小灶 (you)") {
+                        "大家好！看到雪兔的通告和光影的介绍了，我是小灶，负责家常菜和美食灵感。"
+                    } else {
+                        GROUP_MEMBER_KICKOFF_REPLY
+                    };
+                    return sse_text_response(reply).into_response();
+                }
+                sse_text_response("ok").into_response()
+            }
+        }),
+    );
+
+    let llm = start_mock_http(mock).await;
+    let (child, client, base) = start_test_daemon(&db_url, &tmp, &llm).await;
+    let api = format!("{base}/api/v0");
+
+    // First bot is primary ("雪兔"); next two are secondary hobby bots ("光影", "小灶").
+    let mut bot_ids = Vec::new();
+    for (name, title, desc) in [
+        ("雪兔", "通用助理", "主机器人管家"),
+        ("光影", "摄影兴趣伙伴", "摄影与修图"),
+        ("小灶", "美食烹饪伙伴", "烹饪与食谱"),
+    ] {
+        let resp: Value = client
+            .post(format!("{api}/bots"))
+            .json(&json!({
+                "name": name,
+                "title": title,
+                "description": desc,
+                "instructions": format!("你是{name}，{title}。"),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dm = resp["dmChannelId"].as_str().unwrap().to_owned();
+        let id = resp["bot"]["id"].as_str().unwrap().to_owned();
+        bot_ids.push(id);
+        assert!(
+            wait_for_agent_message(&client, &base, &dm, GREETING_REPLY)
+                .await
+                .is_some(),
+            "bot {name} must finish DM greeting"
+        );
+    }
+
+    let snow_id = bot_ids[0].clone();
+    let photo_id = bot_ids[1].clone();
+    let cook_id = bot_ids[2].clone();
+
+    // Put 光影 first in memberBotIds to prove 雪兔 (primary bot) is still elected group owner first.
+    let group_resp: Value = client
+        .post(format!("{api}/channels"))
+        .json(&json!({
+            "name": "生活馆",
+            "description": "兴趣生活群：摄影与美食交流",
+            "groupMode": "relay",
+            "memberBotIds": [&photo_id, &snow_id, &cook_id],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group_id = group_resp["channel"]["id"].as_str().unwrap();
+
+    // Wait for all 3 sequential kickoff messages (owner announcement + 2 member intros).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let hist: Value = client
+            .get(format!("{api}/channels/{group_id}/history"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let msgs = hist["messages"].as_array().cloned().unwrap_or_default();
+        if msgs.len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Give a brief settle window and confirm no extra duplicate kickoff messages appear.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let final_hist: Value = client
+        .get(format!("{api}/channels/{group_id}/history"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group_messages = final_hist["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        group_messages.len(),
+        3,
+        "Expected exactly 3 kickoff messages (1 owner announcement + 2 member intros), got: {group_messages:?}"
+    );
+
+    let speakers: Vec<Option<&str>> = group_messages
+        .iter()
+        .map(|m| {
+            m["senderBotId"]
+                .as_str()
+                .or_else(|| m["sender_bot_id"].as_str())
+        })
+        .collect();
+    assert_eq!(
+        speakers,
+        vec![
+            Some(snow_id.as_str()),
+            Some(photo_id.as_str()),
+            Some(cook_id.as_str()),
+        ],
+        "Group owner (雪兔) must announce first, then remaining members (光影, 小灶) speak once in order"
+    );
+
+    // Verify each LLM turn actually received the full context from previous speakers.
+    let reqs = kickoff_requests.lock().await;
+    assert_eq!(reqs.len(), 3, "Expected 3 kickoff LLM calls");
+
+    let owner_sys = system_prompt_text(&reqs[0]);
+    assert!(owner_sys.contains("生活馆"));
+    assert!(owner_sys.contains("兴趣生活群：摄影与美食交流"));
+    assert!(owner_sys.contains("光影") && owner_sys.contains("小灶"));
+
+    let user_text_of = |req: &Value| -> String {
+        req["messages"]
+            .as_array()
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| m["role"] == "user")
+                    .filter_map(|m| m["content"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    };
+
+    let photo_user_ctx = user_text_of(&reqs[1]);
+    assert!(
+        photo_user_ctx.contains("[雪兔]: 欢迎来到「生活馆」"),
+        "Member 1 (光影) must receive owner announcement with speaker name, got: {photo_user_ctx}"
+    );
+
+    let cook_user_ctx = user_text_of(&reqs[2]);
+    assert!(
+        cook_user_ctx.contains("[雪兔]: 欢迎来到「生活馆」")
+            && cook_user_ctx.contains("[光影]: 收到雪兔的群主通告"),
+        "Member 2 (小灶) must receive both owner announcement and prior member intro, got: {cook_user_ctx}"
+    );
+
+    shutdown_daemon(child).await;
+}
+

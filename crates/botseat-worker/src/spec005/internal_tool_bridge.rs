@@ -417,7 +417,10 @@ fn tool_create_channel() -> ToolDescriptor {
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "Group channel name" },
-                "description": { "type": "string", "description": "Optional group purpose/description" },
+                "description": {
+                    "type": "string",
+                    "description": "Group purpose/description announced by the group owner when the group opens"
+                },
                 "groupMode": {
                     "type": "string",
                     "enum": ["relay", "coordinated"],
@@ -430,7 +433,7 @@ fn tool_create_channel() -> ToolDescriptor {
                 },
                 "coordinatorBotId": {
                     "type": "string",
-                    "description": "Coordinator bot UUID (required when groupMode is 'coordinated')"
+                    "description": "Group owner / coordinator bot UUID (required when groupMode is 'coordinated'; if omitted in relay mode, the primary or first member acts as group owner)"
                 },
                 "wakePolicy": {
                     "type": "string",

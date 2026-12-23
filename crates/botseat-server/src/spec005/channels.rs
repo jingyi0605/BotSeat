@@ -14,16 +14,16 @@ use botseat_core::chat::{
     validate_user_form_spec,
 };
 use botseat_core::enums::{
-    ChannelKind, GroupMode, GroupTaskStatus, LibraryEntryKind, LibraryOrigin,
+    ChannelKind, GroupMode, GroupTaskStatus, JobQueueName, LibraryEntryKind, LibraryOrigin,
 };
 use botseat_core::group::{
-    GroupGoalStatus, GroupTaskAction, WakePolicy, resolve_coordinated_responder_ids,
-    resolve_relay_responder_ids,
+    GroupGoalStatus, GroupMemberDescriptor, GroupTaskAction, WakePolicy,
+    resolve_coordinated_responder_ids, resolve_relay_responder_ids,
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::library::derive_library_system_tags;
-use botseat_core::models::LibraryEntry;
-use botseat_db::{LibraryRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo};
+use botseat_core::models::{Channel, EnqueueJob, LibraryEntry};
+use botseat_db::{JobQueueRepo, LibraryRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,6 +64,86 @@ pub struct CreateChannelRequest {
     pub wake_policy: Option<String>,
 }
 
+/// Enqueues the proactive kickoff sequence for a newly created group chat:
+/// the group owner bot announces the group's purpose first, then each remaining member reads the
+/// group context and speaks once in ordinal order.
+///
+/// Group owner resolution priority:
+/// 1. Explicit `coordinatorBotId` (if it belongs to `members`),
+/// 2. The user's primary bot (`is_primary = true`) if it belongs to `members`,
+/// 3. The creating bot (when created via `CreateChannel`) if it belongs to `members`,
+/// 4. The first group member (`members[0]`).
+pub(crate) async fn enqueue_group_kickoff(
+    state: &AppState,
+    channel: &Channel,
+    members: &[GroupMemberDescriptor],
+    creator_bot: Option<(Uuid, String)>,
+) -> ApiResult<()> {
+    if members.is_empty() {
+        return Ok(());
+    }
+
+    let coordinator_id = channel
+        .metadata
+        .get("coordinatorBotId")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .filter(|cid| members.iter().any(|m| m.bot_id == *cid));
+
+    let owner_member = if let Some(cid) = coordinator_id {
+        members.iter().find(|m| m.bot_id == cid)
+    } else {
+        let member_ids: Vec<Uuid> = members.iter().map(|m| m.bot_id).collect();
+        let primary_member_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM bots WHERE id = ANY($1) AND is_primary = TRUE LIMIT 1",
+        )
+        .bind(&member_ids)
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some(pid) = primary_member_id {
+            members.iter().find(|m| m.bot_id == pid)
+        } else if let Some((creator_id, _)) = creator_bot.as_ref() {
+            members
+                .iter()
+                .find(|m| m.bot_id == *creator_id)
+                .or_else(|| members.first())
+        } else {
+            members.first()
+        }
+    };
+
+    let Some(owner) = owner_member else {
+        return Ok(());
+    };
+    let remaining_bot_ids: Vec<String> = members
+        .iter()
+        .filter(|m| m.bot_id != owner.bot_id)
+        .map(|m| m.bot_id.to_string())
+        .collect();
+
+    let mut job = EnqueueJob::new(
+        JobQueueName::BotWake,
+        json!({
+            "kind": "group_kickoff",
+            "channelId": channel.id,
+            "stage": "owner_announce",
+            "stepIndex": 0,
+            "botId": owner.bot_id,
+            "ownerBotId": owner.bot_id,
+            "ownerName": owner.name,
+            "remainingBotIds": remaining_bot_ids,
+            "groupName": channel.name,
+            "groupDescription": channel.description,
+            "creatorName": creator_bot.map(|(_, name)| name),
+        }),
+    );
+    job.dedupe_key = Some(format!("group-kickoff:{}:0:{}", channel.id, owner.bot_id));
+    let _ = JobQueueRepo::new(state.pool.clone())
+        .enqueue_deduped(&job)
+        .await?;
+    Ok(())
+}
+
 pub async fn create_channel(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -98,6 +178,7 @@ pub async fn create_channel(
             wake_policy,
         )
         .await?;
+    enqueue_group_kickoff(&state, &channel, &members, None).await?;
     state.wakeup.notify();
 
     Ok((

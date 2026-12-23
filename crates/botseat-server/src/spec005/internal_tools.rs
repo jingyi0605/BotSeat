@@ -647,6 +647,13 @@ pub async fn post_internal_tool_call(
                     wake_policy,
                 )
                 .await?;
+            super::channels::enqueue_group_kickoff(
+                &state,
+                &created_ch,
+                &members,
+                Some((bot.id, bot.name.clone())),
+            )
+            .await?;
             state.wakeup.notify();
             Ok(Json(json!({
                 "ok": true,

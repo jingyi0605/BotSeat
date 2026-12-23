@@ -849,6 +849,7 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "memory_curation"
                 | "bot_greeting"
                 | "bot_a2a_reply"
+                | "group_kickoff"
         ) {
             return self.spec005_handler.handle(job).await;
         }

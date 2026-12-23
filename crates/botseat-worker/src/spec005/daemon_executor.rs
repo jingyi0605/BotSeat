@@ -364,7 +364,8 @@ impl DaemonBotRunExecutor {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut msgs = Vec::with_capacity(rows.len());
+        let mut msgs: Vec<AgentTurnMessage> = Vec::with_capacity(rows.len());
+        let mut last_was_peer = false;
         for row in rows {
             let sender: String = row.try_get("sender_kind")?;
             let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
@@ -407,10 +408,14 @@ impl DaemonBotRunExecutor {
             if is_peer {
                 let name: Option<String> = row.try_get("sender_name")?;
                 let name = name.unwrap_or_else(|| "Another agent".to_owned());
-                msgs.push(AgentTurnMessage::new(
-                    "user",
-                    format!("[{name}]: {content}"),
-                ));
+                let formatted = format!("[{name}]: {content}");
+                if last_was_peer && let Some(prev) = msgs.last_mut() {
+                    prev.content.push_str("\n\n");
+                    prev.content.push_str(&formatted);
+                } else {
+                    msgs.push(AgentTurnMessage::new("user", formatted));
+                }
+                last_was_peer = true;
                 continue;
             }
             let role = match sender.as_str() {
@@ -419,6 +424,7 @@ impl DaemonBotRunExecutor {
                 _ => "user",
             };
             msgs.push(AgentTurnMessage::new(role, content));
+            last_was_peer = false;
         }
 
         let last_user_prompt = if msgs.last().is_some_and(|m| m.role == "user") {
@@ -1163,21 +1169,29 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .load_recent_channel_history(
                 req.channel_id,
                 20,
-                (channel_kind == Some(ChannelKind::AgentDm)).then_some(req.bot_id),
+                matches!(
+                    channel_kind,
+                    Some(ChannelKind::AgentDm | ChannelKind::Group)
+                )
+                .then_some(req.bot_id),
             )
             .await?;
-        let user_prompt = if !latest_user_msg.is_empty() {
-            latest_user_msg
-        } else if let Some(p) = req
+        let synthetic_prompt = req
             .payload
             .get("prompt")
             .or_else(|| req.payload.get("transcript"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            p.to_owned()
-        } else {
-            "Continue the conversation.".to_owned()
+            .filter(|s| !s.trim().is_empty());
+        let force_prompt = req
+            .payload
+            .get("forcePrompt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let user_prompt = match (latest_user_msg.is_empty(), synthetic_prompt, force_prompt) {
+            (false, Some(p), true) => format!("{latest_user_msg}\n\n{p}"),
+            (false, _, _) => latest_user_msg,
+            (true, Some(p), _) => p.to_owned(),
+            (true, None, _) => "Continue the conversation.".to_owned(),
         };
 
         let model_override = if self.model_runtime.is_enterprise() {
