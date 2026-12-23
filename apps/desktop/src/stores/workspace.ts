@@ -24,7 +24,7 @@ import {
 } from "../lib/workspace-cache";
 import { useAuth } from "./auth";
 
-const BOOTSTRAP_RETRY_INTERVAL_MS = 3_000;
+const BOOTSTRAP_RETRY_INTERVAL_MS = 1_500;
 
 export type WorkspaceNavSection =
   | "chat"

@@ -42,7 +42,7 @@ export function isDemoModeAvailable(): boolean {
   return false;
 }
 
-const AUTO_RECONNECT_INTERVAL_MS = 3_000;
+const AUTO_RECONNECT_INTERVAL_MS = 1_500;
 
 function isAuthRejectionError(err: unknown): boolean {
   if (!(err instanceof BotSeatApiError)) {

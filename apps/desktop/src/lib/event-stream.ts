@@ -17,6 +17,44 @@ export interface EventStreamOptions {
   callbacks: EventStreamCallbacks;
   fetchImpl?: typeof fetch;
   pollWaitMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  connectTimeoutMs?: number;
+  sseIdleTimeoutMs?: number;
+}
+
+const DEFAULT_POLL_WAIT_MS = 25_000;
+const DEFAULT_INITIAL_BACKOFF_MS = 500;
+const DEFAULT_MAX_BACKOFF_MS = 2_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 4_000;
+const DEFAULT_SSE_IDLE_TIMEOUT_MS = 35_000;
+
+class SseUnsupportedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SseUnsupportedError";
+  }
+}
+
+function isSseUnsupportedStatus(status: number): boolean {
+  return status === 404 || status === 405 || status === 406 || status === 501;
+}
+
+function createLinkedAbortController(parent: AbortSignal): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parent.aborted) {
+    controller.abort();
+  } else {
+    parent.addEventListener("abort", onParentAbort, { once: true });
+  }
+  return {
+    controller,
+    cleanup: () => parent.removeEventListener("abort", onParentAbort),
+  };
 }
 
 /**
@@ -71,9 +109,12 @@ export function parseSseChunk(
  * Resilient commit-ordered event synchronizer:
  * 1. Connects to `GET /api/v0/events?after=<cursor>` using `fetch` ReadableStream
  *    so Bearer tokens work identically in Tauri and Hosted Web.
- * 2. Falls back to `GET /api/v0/events/poll?after=<cursor>&waitMs=25000` if SSE
- *    streaming is unavailable or drops repeatedly.
- * 3. Automatically recovers from `snapshot.required` (`cursor_expired` / `cursor_ahead`)
+ * 2. Keeps retrying SSE directly on transient server/network outages (capped at 2s
+ *    backoff) so recovery happens as soon as the server port starts listening.
+ * 3. Falls back to `GET /api/v0/events/poll` only when SSE itself is unsupported or
+ *    repeatedly closes empty, using `waitMs=0` on the initial recovery probe so
+ *    connected status is restored immediately instead of waiting 25s.
+ * 4. Automatically recovers from `snapshot.required` (`cursor_expired` / `cursor_ahead`)
  *    by requesting a fresh `/api/v0/client-bootstrap` snapshot and resetting the cursor.
  */
 export class EventStreamClient {
@@ -82,9 +123,16 @@ export class EventStreamClient {
   private readonly callbacks: EventStreamCallbacks;
   private readonly fetchImpl: typeof fetch;
   private readonly pollWaitMs: number;
+  private readonly initialBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly connectTimeoutMs: number;
+  private readonly sseIdleTimeoutMs: number;
   private cursor: string;
   private controller: AbortController | null = null;
+  private attemptController: AbortController | null = null;
+  private connected = false;
   private stopped = false;
+  private nudged = false;
   private wakeupSleep: (() => void) | null = null;
 
   constructor(options: EventStreamOptions) {
@@ -93,7 +141,11 @@ export class EventStreamClient {
     this.getToken = options.getToken;
     this.callbacks = options.callbacks;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    this.pollWaitMs = options.pollWaitMs ?? 25_000;
+    this.pollWaitMs = options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS;
+    this.initialBackoffMs = options.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS;
+    this.maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.sseIdleTimeoutMs = options.sseIdleTimeoutMs ?? DEFAULT_SSE_IDLE_TIMEOUT_MS;
   }
 
   start(): void {
@@ -101,22 +153,38 @@ export class EventStreamClient {
       return;
     }
     this.stopped = false;
+    this.connected = false;
+    this.nudged = false;
     this.controller = new AbortController();
     void this.runLoop(this.controller.signal);
   }
 
   stop(): void {
     this.stopped = true;
+    this.connected = false;
+    this.nudged = false;
     this.wakeupSleep?.();
     this.wakeupSleep = null;
+    this.attemptController?.abort();
+    this.attemptController = null;
     this.controller?.abort();
     this.controller = null;
     this.callbacks.onTransportChange?.("disconnected");
   }
 
-  /** Cancels any pending backoff sleep so the loop attempts reconnection immediately. */
+  /**
+   * Cancels any pending backoff sleep (and aborts a stalled disconnected probe)
+   * so the loop attempts a fresh reconnection immediately.
+   */
   nudgeReconnect(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.nudged = true;
     this.wakeupSleep?.();
+    if (!this.connected && this.attemptController) {
+      this.attemptController.abort();
+    }
   }
 
   updateCursor(nextCursor: string): void {
@@ -126,24 +194,24 @@ export class EventStreamClient {
   }
 
   private async runLoop(signal: AbortSignal): Promise<void> {
-    let consecutiveSseFailures = 0;
+    let consecutiveSseUnsupported = 0;
     let pollCyclesSinceFallback = 0;
-    let backoffMs = 800;
+    let backoffMs = this.initialBackoffMs;
 
     while (!this.stopped && !signal.aborted) {
       try {
-        if (consecutiveSseFailures < 2) {
+        if (consecutiveSseUnsupported < 2) {
           await this.consumeSseOnce(signal);
-          consecutiveSseFailures = 0;
+          consecutiveSseUnsupported = 0;
           pollCyclesSinceFallback = 0;
-          backoffMs = 800;
+          backoffMs = this.initialBackoffMs;
         } else {
           await this.consumePollOnce(signal);
-          backoffMs = 800;
+          backoffMs = this.initialBackoffMs;
           pollCyclesSinceFallback += 1;
           // Periodically probe SSE recovery after 3 healthy long-poll cycles
           if (pollCyclesSinceFallback >= 3) {
-            consecutiveSseFailures = 0;
+            consecutiveSseUnsupported = 0;
             pollCyclesSinceFallback = 0;
           }
         }
@@ -151,11 +219,34 @@ export class EventStreamClient {
         if (this.stopped || signal.aborted) {
           break;
         }
-        consecutiveSseFailures += 1;
+        this.connected = false;
+
+        // If `nudgeReconnect()` aborted a stalled disconnected probe, retry immediately with reset backoff.
+        if (this.nudged) {
+          this.nudged = false;
+          backoffMs = this.initialBackoffMs;
+          consecutiveSseUnsupported = 0;
+          continue;
+        }
+
+        if (err instanceof SseUnsupportedError) {
+          consecutiveSseUnsupported += 1;
+        } else {
+          // Transient network/5xx/timeout outage: keep probing SSE directly for instant reconnect
+          // once the server port starts listening instead of getting stuck in 25s long-poll waits.
+          consecutiveSseUnsupported = 0;
+        }
+
         this.callbacks.onTransportChange?.("disconnected");
         this.callbacks.onConnectionError?.(err instanceof Error ? err : new Error(String(err)));
         await this.sleepWithWakeup(backoffMs, signal);
-        backoffMs = Math.min(backoffMs * 2, 10_000);
+        if (this.nudged) {
+          this.nudged = false;
+          backoffMs = this.initialBackoffMs;
+          consecutiveSseUnsupported = 0;
+        } else {
+          backoffMs = Math.min(backoffMs * 2, this.maxBackoffMs);
+        }
       }
     }
   }
@@ -194,34 +285,103 @@ export class EventStreamClient {
 
   private async consumeSseOnce(signal: AbortSignal): Promise<void> {
     const url = `${this.baseUrl}/api/v0/events?after=${encodeURIComponent(this.cursor)}`;
-    const response = await this.fetchImpl(url, {
-      method: "GET",
-      credentials: "include",
-      headers: this.buildHeaders("text/event-stream"),
-      signal,
-    });
+    const { controller: attempt, cleanup } = createLinkedAbortController(signal);
+    this.attemptController = attempt;
+
+    let connectTimedOut = false;
+    const connectTimer = setTimeout(() => {
+      connectTimedOut = true;
+      attempt.abort();
+    }, this.connectTimeoutMs);
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: "GET",
+        credentials: "include",
+        headers: this.buildHeaders("text/event-stream"),
+        signal: attempt.signal,
+      });
+    } catch (err) {
+      clearTimeout(connectTimer);
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
+      if (connectTimedOut) {
+        throw new Error("SSE connect timeout");
+      }
+      throw err;
+    } finally {
+      clearTimeout(connectTimer);
+    }
 
     if (response.status === 401) {
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
       this.callbacks.onUnauthorized?.();
       this.stop();
       return;
     }
-    if (!response.ok || !response.body) {
-      throw new Error(`SSE stream unavailable (${response.status})`);
+    if (!response.ok) {
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
+      const msg = `SSE stream unavailable (${response.status})`;
+      if (isSseUnsupportedStatus(response.status)) {
+        throw new SseUnsupportedError(msg);
+      }
+      throw new Error(msg);
+    }
+    if (!response.body) {
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
+      throw new SseUnsupportedError("SSE response body missing");
     }
 
+    this.connected = true;
+    this.nudged = false;
     this.callbacks.onTransportChange?.("sse");
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
+    let receivedAnyChunk = false;
+    let idleTimedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const resetIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+      }
+      if (this.sseIdleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          attempt.abort();
+        }, this.sseIdleTimeoutMs);
+      }
+    };
 
     try {
       while (!this.stopped && !signal.aborted) {
+        resetIdleTimer();
         const { done, value } = await reader.read();
+        if (idleTimer !== null) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
         if (done) {
+          if (!receivedAnyChunk) {
+            throw new SseUnsupportedError("SSE stream closed empty");
+          }
           break;
         }
+        receivedAnyChunk = true;
         const decoded = decoder.decode(value, { stream: true });
         const { frames, remainder } = parseSseChunk(buffer, decoded);
         buffer = remainder;
@@ -253,47 +413,88 @@ export class EventStreamClient {
           this.callbacks.onEvents(batch);
         }
       }
+    } catch (err) {
+      if (idleTimedOut) {
+        throw new Error("SSE stream idle timeout");
+      }
+      throw err;
     } finally {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+      }
+      this.connected = false;
       reader.releaseLock();
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
     }
   }
 
   private async consumePollOnce(signal: AbortSignal): Promise<void> {
-    const url = `${this.baseUrl}/api/v0/events/poll?after=${encodeURIComponent(this.cursor)}&waitMs=${this.pollWaitMs}`;
-    const response = await this.fetchImpl(url, {
-      method: "GET",
-      credentials: "include",
-      headers: this.buildHeaders("application/json"),
-      signal,
-    });
+    // Use an immediate probe (`waitMs=0`) while disconnected so recovery clears the
+    // offline banner right away instead of waiting up to 25s for the next event.
+    const waitMs = this.connected ? this.pollWaitMs : 0;
+    const url = `${this.baseUrl}/api/v0/events/poll?after=${encodeURIComponent(this.cursor)}&waitMs=${waitMs}`;
+    const { controller: attempt, cleanup } = createLinkedAbortController(signal);
+    this.attemptController = attempt;
 
-    if (response.status === 401) {
-      this.callbacks.onUnauthorized?.();
-      this.stop();
-      return;
-    }
-    if (!response.ok) {
-      throw new Error(`Long-poll failed (${response.status})`);
-    }
+    let timedOut = false;
+    const timeoutMs = waitMs > 0 ? waitMs + this.connectTimeoutMs : this.connectTimeoutMs;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      attempt.abort();
+    }, timeoutMs);
 
-    this.callbacks.onTransportChange?.("poll");
-    const json = (await response.json()) as { events?: WireProductEvent[] };
-    const events = Array.isArray(json.events) ? json.events : [];
+    try {
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        credentials: "include",
+        headers: this.buildHeaders("application/json"),
+        signal: attempt.signal,
+      });
 
-    const snapshotGap = events.find((e) => e.topic === "snapshot.required");
-    if (snapshotGap) {
-      const reason = String(snapshotGap.payload?.reason ?? "cursor_gap");
-      const freshCursor = await this.callbacks.onSnapshotRequired(reason);
-      this.updateCursor(freshCursor);
-      return;
-    }
-
-    if (events.length > 0) {
-      const lastSeq = events[events.length - 1]?.sequence;
-      if (lastSeq) {
-        this.updateCursor(lastSeq);
+      if (response.status === 401) {
+        this.callbacks.onUnauthorized?.();
+        this.stop();
+        return;
       }
-      this.callbacks.onEvents(events);
+      if (!response.ok) {
+        throw new Error(`Long-poll failed (${response.status})`);
+      }
+
+      this.connected = true;
+      this.nudged = false;
+      this.callbacks.onTransportChange?.("poll");
+      const json = (await response.json()) as { events?: WireProductEvent[] };
+      const events = Array.isArray(json.events) ? json.events : [];
+
+      const snapshotGap = events.find((e) => e.topic === "snapshot.required");
+      if (snapshotGap) {
+        const reason = String(snapshotGap.payload?.reason ?? "cursor_gap");
+        const freshCursor = await this.callbacks.onSnapshotRequired(reason);
+        this.updateCursor(freshCursor);
+        return;
+      }
+
+      if (events.length > 0) {
+        const lastSeq = events[events.length - 1]?.sequence;
+        if (lastSeq) {
+          this.updateCursor(lastSeq);
+        }
+        this.callbacks.onEvents(events);
+      }
+    } catch (err) {
+      if (timedOut) {
+        throw new Error("Long-poll timeout");
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      cleanup();
+      if (this.attemptController === attempt) {
+        this.attemptController = null;
+      }
     }
   }
 }
