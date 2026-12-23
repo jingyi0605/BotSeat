@@ -1592,6 +1592,21 @@ export const ZH_CN = {
   storageAccessSaved: "已保存机器人访问权限",
   storageAccessSaveFailed: "保存权限失败",
   storageAccessRevokeAllBtn: "撤销权限",
+  storageAccessAddBtn: "添加权限",
+  storageAccessEditBtn: "编辑",
+  storageAccessRemoveBtn: "移除",
+  storageAccessEmptyTitle: "暂未为任何机器人配置访问权限",
+  storageAccessEmptyHint: "没有权限记录的机器人默认拒绝自主访问此网盘。点击「添加权限」选择机器人并配置允许的操作与目录范围。",
+  storageAccessAllBotsGranted: "所有可用机器人都已配置权限记录",
+  storageAccessModalAddTitle: "添加机器人访问权限",
+  storageAccessModalEditTitle: "编辑机器人访问权限",
+  storageAccessSelectBotLabel: "选择机器人",
+  storageAccessPermissionPresetLabel: "访问级别",
+  storageAccessPresetCustom: "自定义",
+  storageAccessSelectAtLeastOnePerm: "请至少勾选一项访问权限，如需禁止访问请直接移除该记录。",
+  storageAccessApprovalRequiredBadge: "写删需审批",
+  storageAccessApprovalAutoBadge: "写删免审批",
+  storageAccessUnknownBot: "未知机器人",
 } as const;
 
 export type AppMessageKey = keyof typeof ZH_CN;

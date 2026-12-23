@@ -292,7 +292,55 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
     ]);
   });
 
-  it("manages per-bot grants via StorageAccessBlock and respects enterpriseLocked readonly", async () => {
+  it("supports direct shared-folder selection, select-all shares, and select-all in current folder", async () => {
+    const { api } = createStorageMockApi();
+    const onFoldersConfirmed = vi.fn();
+
+    render(
+      <TooltipProvider>
+        <RemoteFilePickerModal
+          open
+          onOpenChange={() => {}}
+          api={api}
+          connectionId="conn-nas"
+          connectionTitle="Synology NAS"
+          capabilities={FULL_CAPS}
+          locale="en-US"
+          mode="folders"
+          onFoldersConfirmed={onFoldersConfirmed}
+        />
+      </TooltipProvider>,
+    );
+
+    // Wait for Share A to load; select subfolder `/docs` via "Select all in folder" checkbox
+    await screen.findByTestId("select-folder-/docs");
+    fireEvent.click(screen.getByTestId("storage-select-all-current"));
+    expect(screen.getByTestId("storage-selected-folders-tray")).toHaveTextContent("1");
+
+    // Now directly check the whole shared folder `Share A` -> subsumes `/docs` under `vol-a`
+    fireEvent.click(screen.getByTestId("select-root-vol-a"));
+    expect(screen.getByTestId("storage-selected-folders-tray")).toHaveTextContent("1");
+    expect(screen.getByTestId("storage-selected-folders-tray")).toHaveTextContent("Share A");
+
+    // Click "Select all shares" -> selects both Share A and Share B
+    fireEvent.click(screen.getByTestId("storage-select-all-roots"));
+    expect(screen.getByTestId("storage-selected-folders-tray")).toHaveTextContent("2");
+    expect(screen.getByTestId("storage-selected-folders-tray")).toHaveTextContent("Share B");
+
+    // Clicking "Select all shares" again clears all roots, then clicking once more re-selects all
+    fireEvent.click(screen.getByTestId("storage-select-all-roots"));
+    expect(screen.queryByTestId("storage-selected-folders-tray")).toBeNull();
+    fireEvent.click(screen.getByTestId("storage-select-all-roots"));
+    expect(screen.getByTestId("storage-selected-folders-tray")).toHaveTextContent("2");
+
+    fireEvent.click(screen.getByTestId("storage-picker-confirm"));
+    expect(onFoldersConfirmed).toHaveBeenCalledWith([
+      { rootId: "vol-a", folderId: null, path: "/", label: "Share A" },
+      { rootId: "vol-b", folderId: null, path: "/", label: "Share B" },
+    ]);
+  });
+
+  it("manages per-bot grants via add-record flow in StorageAccessBlock and respects enterpriseLocked readonly", async () => {
     const bots: BotSummary[] = [
       { id: "bot-1", name: "Alpha", isPrimary: true } as BotSummary,
       { id: "bot-2", name: "Beta", isPrimary: false } as BotSummary,
@@ -307,22 +355,41 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
       secretsConfigured: {},
       deviceLink: null,
     };
+    let storedGrants: Array<{
+      connectionId: string;
+      botId: string;
+      permissions: string[];
+      allowedScopes: unknown[];
+      requireWriteApproval: boolean;
+    }> = [];
     const getStorageBotAccess = vi.fn(async () => ({
       connectionId: "conn-1",
       pluginKey: "webdav-nas",
       accountLabel: "Home NAS",
       capabilities: FULL_CAPS,
       enterpriseLocked: false,
-      grants: [],
+      grants: storedGrants,
     }));
-    const patchStorageBotAccess = vi.fn(async (_cid: string, botId: string, patch: unknown) => ({
-      connectionId: "conn-1",
-      pluginKey: "webdav-nas",
-      accountLabel: "Home NAS",
-      capabilities: FULL_CAPS,
-      enterpriseLocked: false,
-      grants: [{ connectionId: "conn-1", botId, ...(patch as Record<string, unknown>) }],
-    }));
+    const patchStorageBotAccess = vi.fn(
+      async (
+        _cid: string,
+        botId: string,
+        patch: { permissions: string[]; allowedScopes: unknown[]; requireWriteApproval: boolean },
+      ) => {
+        storedGrants = storedGrants.filter((g) => g.botId !== botId);
+        if (patch.permissions.length > 0) {
+          storedGrants = [...storedGrants, { connectionId: "conn-1", botId, ...patch }];
+        }
+        return {
+          connectionId: "conn-1",
+          pluginKey: "webdav-nas",
+          accountLabel: "Home NAS",
+          capabilities: FULL_CAPS,
+          enterpriseLocked: false,
+          grants: storedGrants,
+        };
+      },
+    );
 
     const api = { getStorageBotAccess, patchStorageBotAccess } as unknown as WorkspaceApi;
 
@@ -339,21 +406,31 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
       </TooltipProvider>,
     );
 
-    await screen.findByTestId("storage-bot-grant-row-bot-1");
-    // Click "Read & Write" preset for Alpha
-    const alphaRow = screen.getByTestId("storage-bot-grant-row-bot-1");
-    fireEvent.click(alphaRow.querySelectorAll("button")[2]!); // Read & Write
-    fireEvent.click(screen.getByTestId("save-storage-grant-bot-1"));
+    // Initially no grant records are listed (all bots default deny)
+    await screen.findByTestId("storage-grants-empty-conn-1");
+    expect(screen.queryByTestId("storage-bot-grant-row-bot-1")).toBeNull();
+    expect(screen.queryByTestId("storage-bot-grant-row-bot-2")).toBeNull();
+
+    // Click "Add permission" -> choose Beta -> select Read & Write -> Save
+    fireEvent.click(screen.getByTestId("add-storage-grant-conn-1"));
+    const botSelect = await screen.findByTestId("storage-grant-bot-select");
+    fireEvent.change(botSelect, { target: { value: "bot-2" } });
+    fireEvent.click(screen.getByTestId("storage-grant-preset-rw"));
+    fireEvent.click(screen.getByTestId("storage-grant-modal-save"));
 
     await waitFor(() => {
-      expect(patchStorageBotAccess).toHaveBeenCalledWith("conn-1", "bot-1", {
+      expect(patchStorageBotAccess).toHaveBeenCalledWith("conn-1", "bot-2", {
         permissions: ["list", "read", "write"],
         allowedScopes: [],
         requireWriteApproval: true,
       });
     });
 
-    // Enterprise locked renders readonly banner and hides save button
+    // Only Beta appears in the permission record list; Alpha remains unlisted (default deny)
+    await screen.findByTestId("storage-bot-grant-row-bot-2");
+    expect(screen.queryByTestId("storage-bot-grant-row-bot-1")).toBeNull();
+
+    // Enterprise locked renders readonly banner and hides add/edit/remove actions
     rerender(
       <TooltipProvider>
         <StorageAccessBlock
@@ -370,7 +447,32 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
     expect(
       screen.getByText(/locked by enterprise policy and displayed read-only/i),
     ).toBeInTheDocument();
-    expect(screen.queryByTestId("save-storage-grant-bot-1")).toBeNull();
+    expect(screen.queryByTestId("add-storage-grant-conn-1")).toBeNull();
+    expect(screen.queryByTestId("edit-storage-grant-bot-2")).toBeNull();
+    expect(screen.queryByTestId("remove-storage-grant-bot-2")).toBeNull();
+
+    // Unlock and remove Beta's record -> reverts to empty default-deny state
+    rerender(
+      <TooltipProvider>
+        <StorageAccessBlock
+          api={api}
+          connection={conn}
+          pluginTitle="WebDAV NAS"
+          capabilities={FULL_CAPS}
+          bots={bots}
+          locale="en-US"
+        />
+      </TooltipProvider>,
+    );
+    fireEvent.click(screen.getByTestId("remove-storage-grant-bot-2"));
+    await waitFor(() => {
+      expect(patchStorageBotAccess).toHaveBeenLastCalledWith("conn-1", "bot-2", {
+        permissions: [],
+        allowedScopes: [],
+        requireWriteApproval: true,
+      });
+    });
+    await screen.findByTestId("storage-grants-empty-conn-1");
   });
 
   it("renders plugin_tool_write approval card with 3 actions", async () => {
