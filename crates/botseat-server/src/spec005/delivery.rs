@@ -386,7 +386,7 @@ struct OnlineDesktop {
 #[derive(Default)]
 pub(super) struct DesktopRunners(Mutex<HashMap<String, OnlineDesktop>>);
 
-const RUNNER_TTL: Duration = Duration::from_secs(35);
+const RUNNER_TTL: Duration = Duration::from_secs(75);
 
 impl DesktopRunners {
     fn register(&self, id: String, owner: String, name: String) {
@@ -446,18 +446,16 @@ pub(super) async fn runner(
     }
     let id = device_id(&auth, req.key);
     let runners = &state.spec005.desktop_runners;
-    let Some(after) = req.after else {
+    let Some(raw_name) = req.name.as_deref() else {
         runners.0.lock().unwrap().remove(&id);
         return Ok(Json(json!({"ids":[],"assigned":[]})));
     };
-    let name = req
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().count() <= 128 && !s.contains(char::is_control))
-        .ok_or_else(|| invalid("Missing desktop name"))?;
+    let name = raw_name.trim();
+    if name.is_empty() || name.chars().count() > 128 || name.contains(char::is_control) {
+        return Err(invalid("Missing desktop name"));
+    }
     runners.register(id.clone(), auth.user_id.clone(), name.to_owned());
-    discover_jobs(&state, &auth, after, Some(&id)).await
+    discover_jobs(&state, &auth, req.after, Some(&id)).await
 }
 
 #[derive(serde::Deserialize)]
@@ -482,13 +480,13 @@ pub(super) async fn pending_jobs(
                 .await?;
         return Ok(Json(json!({"cursor":cursor,"ids":[]})));
     };
-    discover_jobs(&state, &auth, after, None).await
+    discover_jobs(&state, &auth, Some(after), None).await
 }
 
 async fn discover_jobs(
     state: &AppState,
     auth: &AuthContext,
-    after: i64,
+    after: Option<i64>,
     device: Option<&str>,
 ) -> ApiResult<Json<Value>> {
     let jobs = sqlx::query_as::<_, (Uuid, bool)>(
@@ -498,9 +496,10 @@ async fn discover_jobs(
            WHERE b.owner_user_id=$2 AND m.sender_kind='agent'
              AND m.metadata ? 'desktopJob'
              AND c.kind='bot_dm' AND c.archived_at IS NULL
-             AND ((m.sequence > $1 AND m.metadata#>>'{desktopJob,state}'='pending'
+             AND (($1::bigint IS NOT NULL AND m.sequence > $1 AND m.metadata#>>'{desktopJob,state}'='pending'
                     AND m.metadata#>>'{desktopJob,webApproval}' IS DISTINCT FROM 'true')
-               OR (m.metadata#>>'{desktopJob,state}'='approved' AND m.metadata#>>'{desktopJob,deviceId}'=$3
+               OR ($3::text IS NOT NULL AND m.metadata#>>'{desktopJob,state}'='approved'
+                   AND m.metadata#>>'{desktopJob,deviceId}'=$3
                    AND (m.metadata#>>'{desktopJob,expiresAt}')::bigint > $4))
              AND m.metadata#>>'{desktopJob,epoch}'=b.ownership_epoch::text
            ORDER BY m.sequence LIMIT 32"#,

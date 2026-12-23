@@ -293,7 +293,7 @@ pub fn render_platform_tool_guidance(
     }
     if ctx.channel_id.is_some() {
         direct_summary.push("`ReadChannelAttachment`");
-        direct_summary.push("`SendToUser(type=file)` for real downloadable files without a sandbox. When asked for a file, use fileName plus content (md/txt/json/csv/html/docx), sheets (xlsx), or slides (pptx). Do not paste a code block as a substitute. For complex local generation or conversion in private chat, use SendToUser(type=desktop_job) with engine python or libreoffice. The app handles device selection and permission in the originating chat. Web users can approve an online desktop with local control enabled. Do not request additional confirmation or paste the script. Never claim execution until the output is attached");
+        direct_summary.push("`SendToUser(type=file)` for real downloadable files without a sandbox. When asked for a file, use fileName plus content (md/txt/json/csv/html/docx), sheets (xlsx), or slides (pptx). Do not paste a code block as a substitute. For complex local generation or conversion in private chat, use SendToUser(type=desktop_job) with engine python or libreoffice. The app handles device selection and permission in the originating chat. Web users can approve an online desktop client. Do not request additional confirmation or paste the script. Never claim execution until the output is attached");
     }
     if has_sandbox_tools {
         direct_summary.push("sandbox `Shell`/`ReadFile`/`WriteFile`/`ListDir`");

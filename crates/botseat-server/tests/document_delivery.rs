@@ -79,9 +79,18 @@ async fn web_approval_routes_only_to_the_selected_online_runner() {
         json_req(
             "POST",
             "/api/v0/desktop-jobs/runner",
-            json!({"key":key,"after":0,"name":name}),
+            json!({"key":key,"name":name}),
         )
     };
+    let local_req = response_json(
+        app.send(internal_tool_req(json!({
+            "botId":bot,"channelId":dm,"toolName":"SendToUser",
+            "arguments":{"type":"desktop_job","fileName":"local.txt","engine":"python","script":"print(2)"}
+        })))
+        .await,
+    )
+    .await;
+    assert!(local_req["message"]["metadata"]["desktopJob"]["webApproval"].is_null());
     let mac = Uuid::new_v4();
     let win = Uuid::new_v4();
     let list = response_json(app.send(runner(mac, "Mac")).await).await;
