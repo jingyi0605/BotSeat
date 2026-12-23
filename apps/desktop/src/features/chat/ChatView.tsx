@@ -1812,32 +1812,55 @@ export function ChatView({
             />
           )}
 
-          {/* Offline Durable Send Queue Pending / Retry Banner */}
+          {/* Offline durable send queue: compact liquid-glass pills, right-aligned like outgoing messages */}
           {channelPendingQueue.length > 0 && (
-            <div className="space-y-2" data-testid="durable-send-queue-list">
-              {channelPendingQueue.map((entry) => (
-                <Card
-                  key={entry.nonce}
-                  accentStripe={entry.status === "permanent_error" ? "danger" : "warning"}
-                  className="p-3 space-y-2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-caption font-medium text-[var(--text-primary)]">
-                      {t("durableQueuePendingPrefix")}{" "}
-                      {entry.status === "uploading"
-                        ? t("durableQueueUploading")
-                        : entry.status === "sending"
-                          ? t("durableQueueSending")
-                          : entry.status === "permanent_error"
-                            ? t("durableQueuePermanentError")
-                            : t("durableQueueFailed")}
-                    </div>
-                    <div className="flex items-center gap-1.5">
+            <div className="bs-send-queue" data-testid="durable-send-queue-list">
+              {channelPendingQueue.map((entry) => {
+                const busy = entry.status === "uploading" || entry.status === "sending";
+                const statusLabel =
+                  entry.status === "uploading"
+                    ? t("durableQueueUploading")
+                    : entry.status === "sending"
+                      ? t("durableQueueSending")
+                      : entry.status === "permanent_error"
+                        ? t("durableQueuePermanentError")
+                        : t("durableQueueFailed");
+                const preview = [
+                  entry.content,
+                  entry.attachments.length > 0
+                    ? `(${entry.attachments.map((a) => a.name).join(", ")})`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+                return (
+                  <div
+                    key={entry.nonce}
+                    className="bs-send-queue-pill"
+                    data-tone={entry.status === "permanent_error" ? "danger" : busy ? "info" : "warning"}
+                    data-testid={`durable-send-queue-item-${entry.nonce}`}
+                    role="status"
+                  >
+                    {busy ? (
+                      <Spinner size={12} />
+                    ) : (
+                      <span className="bs-send-queue-dot" aria-hidden="true" />
+                    )}
+                    <span className="sr-only">{t("durableQueuePendingPrefix")}</span>
+                    <span className="bs-send-queue-status">{statusLabel}</span>
+                    {preview && (
+                      <span className="bs-send-queue-text" title={preview}>
+                        {preview}
+                      </span>
+                    )}
+                    <span className="bs-send-queue-actions">
                       {entry.status !== "permanent_error" && (
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          leftIcon={<RefreshCw strokeWidth={1.75} />}
+                        <button
+                          type="button"
+                          className="bs-send-queue-action"
+                          aria-label={t("durableQueueRetryBtn")}
+                          title={t("durableQueueRetryBtn")}
+                          disabled={busy}
                           onClick={() =>
                             void (
                               sharedDurableSend?.retryNow(entry.nonce) ??
@@ -1845,12 +1868,15 @@ export function ChatView({
                             )
                           }
                         >
-                          {t("durableQueueRetryBtn")}
-                        </Button>
+                          <RefreshCw strokeWidth={2} />
+                        </button>
                       )}
-                      <Button
-                        variant="ghost"
-                        size="xs"
+                      <button
+                        type="button"
+                        className="bs-send-queue-action"
+                        data-danger=""
+                        aria-label={t("durableQueueDiscardBtn")}
+                        title={t("durableQueueDiscardBtn")}
                         onClick={() =>
                           void (
                             sharedDurableSend?.discard(entry.nonce) ??
@@ -1858,18 +1884,12 @@ export function ChatView({
                           )
                         }
                       >
-                        {t("durableQueueDiscardBtn")}
-                      </Button>
-                    </div>
+                        <X strokeWidth={2} />
+                      </button>
+                    </span>
                   </div>
-                  <div className="text-body-sm text-[var(--text-secondary)] truncate">
-                    {entry.content}
-                    {entry.attachments.length > 0
-                      ? ` (${entry.attachments.map((a) => a.name).join(", ")})`
-                      : ""}
-                  </div>
-                </Card>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
