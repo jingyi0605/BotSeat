@@ -9,7 +9,11 @@ import { EventStreamClient, parseSseChunk } from "../lib/event-stream";
 import { buildAuthScope, DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
 import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
 import { AuthProvider } from "../stores/auth";
-import { applyEventsToSnapshot, WorkspaceProvider } from "../stores/workspace";
+import {
+  applyEventsToSnapshot,
+  shouldRefreshWorkspaceForEvents,
+  WorkspaceProvider,
+} from "../stores/workspace";
 
 function createFakeBridge(overrides: Partial<HostBridge> = {}): HostBridge {
   const tokens = new Map<string, string>();
@@ -181,6 +185,53 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     expect(merged.cursor).toBe("12");
     expect(merged.bots[0].status).toBe("running");
     expect(merged.latestMessages[0].content).toBe("Hello from SSE");
+
+    // Bot created, updated, archived, and channel mutations stay real-time
+    const rosterEvents: WireProductEvent[] = [
+      {
+        sequence: "13",
+        topic: "bot.created",
+        entityId: "bot-2",
+        payload: {
+          botId: "bot-2",
+          channelId: "chan-2",
+          name: "青禾",
+          title: "AI 伙伴",
+          status: "active",
+        },
+        createdAt: "2026-12-22T00:02:00Z",
+      },
+      {
+        sequence: "14",
+        topic: "bot.updated",
+        entityId: "bot-2",
+        payload: {
+          botId: "bot-2",
+          name: "青禾 Pro",
+          status: "running",
+        },
+        createdAt: "2026-12-22T00:02:05Z",
+      },
+    ];
+    expect(shouldRefreshWorkspaceForEvents(rosterEvents)).toBe(true);
+    const afterCreate = applyEventsToSnapshot(merged, rosterEvents);
+    expect(afterCreate.bots).toHaveLength(2);
+    expect(afterCreate.bots[1].id).toBe("bot-2");
+    expect(afterCreate.bots[1].name).toBe("青禾 Pro");
+    expect(afterCreate.bots[1].status).toBe("running");
+    expect(afterCreate.channels.some((c) => c.id === "chan-2")).toBe(true);
+
+    const afterArchive = applyEventsToSnapshot(afterCreate, [
+      {
+        sequence: "15",
+        topic: "bot.archived",
+        entityId: "bot-2",
+        payload: { botId: "bot-2" },
+        createdAt: "2026-12-22T00:02:10Z",
+      },
+    ]);
+    expect(afterArchive.bots).toHaveLength(1);
+    expect(afterArchive.bots[0].id).toBe("bot-1");
   });
 
   it("recovers cleanly on snapshot.required event in EventStreamClient", async () => {

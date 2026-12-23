@@ -105,6 +105,53 @@ export function resolveBotDirectChannelId(
 }
 
 /**
+ * Event topics that mutate workspace roster, channel metadata, or live run state and should
+ * trigger a coalesced background bootstrap refresh for authoritative synchronization.
+ */
+const ROSTER_REFRESH_TOPICS = new Set<string>([
+  "bot.created",
+  "bot.updated",
+  "bot.archived",
+  "bot.ready",
+  "bot.state.updated",
+  "bot.provisioning_retried",
+  "bot.provisioning_failed",
+  "agent.profile_updated_by_agent",
+  "enterprise.template.bot_imported",
+  "enterprise.template.applied_to_bot",
+  "channel.created",
+  "channel.created_by_agent",
+  "channel.deleted",
+  "channel.renamed",
+  "channel.profile.updated",
+  "channel.avatar.updated",
+  "channel.members.updated",
+  "channel.members_updated_by_agent",
+  "channel.coordination.updated",
+  "channel.notification_mute.updated",
+  "channel.sidebar_visibility.updated",
+  "channel.round.created",
+  "channel.round.completed",
+  "channel.round.stopped",
+  "run.cancelled",
+  "run.interrupted",
+  "run.priority_interrupted",
+]);
+
+export function shouldRefreshWorkspaceForEvents(events: WireProductEvent[]): boolean {
+  return events.some((ev) => ROSTER_REFRESH_TOPICS.has(ev.topic));
+}
+
+function maxDecimalCursor(a: string, b: string): string {
+  const validA = /^\d+$/.test(a);
+  const validB = /^\d+$/.test(b);
+  if (validA && validB) {
+    return BigInt(a) >= BigInt(b) ? a : b;
+  }
+  return validA ? a : b;
+}
+
+/**
  * Pure incremental state merger for incoming `WireProductEvent` batches.
  * Keeps snapshot cursor monotonic and updates bot/channel/latestMessage projections cleanly.
  */
@@ -128,19 +175,143 @@ export function applyEventsToSnapshot(
       }
     }
 
-    if (ev.topic === "bot.updated" || ev.topic === "bot.status_changed") {
+    if (ev.topic === "bot.created") {
       const botId = String(ev.payload.botId ?? ev.entityId ?? "");
-      const status = typeof ev.payload.status === "string" ? ev.payload.status : undefined;
-      if (botId && status) {
-        bots = bots.map((b) =>
-          b.id === botId ? { ...b, status, updatedAt: ev.createdAt } : b,
+      const name = typeof ev.payload.name === "string" ? ev.payload.name.trim() : "";
+      if (botId && name && !bots.some((b) => b.id === botId)) {
+        const createdBot: BotSummary = {
+          id: botId,
+          name,
+          title: typeof ev.payload.title === "string" ? ev.payload.title : null,
+          description: typeof ev.payload.description === "string" ? ev.payload.description : null,
+          icon: typeof ev.payload.icon === "string" ? ev.payload.icon : null,
+          color: typeof ev.payload.color === "string" ? ev.payload.color : null,
+          status: typeof ev.payload.status === "string" ? ev.payload.status : "active",
+          spaceType:
+            ev.payload.spaceType === "enterprise" ? "enterprise" : current.spaceContext.spaceType,
+          enterpriseLifecycle:
+            typeof ev.payload.enterpriseLifecycle === "string"
+              ? ev.payload.enterpriseLifecycle
+              : "active",
+          ownershipEpoch:
+            typeof ev.payload.ownershipEpoch === "number" ? ev.payload.ownershipEpoch : 1,
+          notifyLevel:
+            typeof ev.payload.notifyLevel === "string" ? ev.payload.notifyLevel : "every_message",
+          updatedAt: ev.createdAt,
+        };
+        bots = [...bots, createdBot];
+      }
+      const dmChannelId = typeof ev.payload.channelId === "string" ? ev.payload.channelId : "";
+      if (dmChannelId && !channels.some((c) => c.id === dmChannelId)) {
+        channels = [
+          ...channels,
+          {
+            id: dmChannelId,
+            kind: "bot_dm",
+            name: name || null,
+            groupMode: "direct",
+            notificationsMuted: false,
+            hiddenFromSidebar: false,
+            updatedAt: ev.createdAt,
+          },
+        ];
+      }
+    } else if (
+      ev.topic === "bot.updated" ||
+      ev.topic === "bot.status_changed" ||
+      ev.topic === "bot.ready" ||
+      ev.topic === "bot.state.updated"
+    ) {
+      const botId = String(ev.payload.botId ?? ev.entityId ?? "");
+      if (botId) {
+        bots = bots.map((b) => {
+          if (b.id !== botId) return b;
+          return {
+            ...b,
+            status: typeof ev.payload.status === "string" ? ev.payload.status : b.status,
+            name: typeof ev.payload.name === "string" ? ev.payload.name : b.name,
+            title:
+              "title" in ev.payload
+                ? typeof ev.payload.title === "string"
+                  ? ev.payload.title
+                  : null
+                : b.title,
+            description:
+              "description" in ev.payload
+                ? typeof ev.payload.description === "string"
+                  ? ev.payload.description
+                  : null
+                : b.description,
+            icon:
+              "icon" in ev.payload
+                ? typeof ev.payload.icon === "string"
+                  ? ev.payload.icon
+                  : null
+                : b.icon,
+            color:
+              "color" in ev.payload
+                ? typeof ev.payload.color === "string"
+                  ? ev.payload.color
+                  : null
+                : b.color,
+            notifyLevel:
+              typeof ev.payload.notifyLevel === "string" ? ev.payload.notifyLevel : b.notifyLevel,
+            updatedAt: ev.createdAt,
+          };
+        });
+      }
+    } else if (ev.topic === "bot.archived") {
+      const botId = String(ev.payload.botId ?? ev.entityId ?? "");
+      if (botId) {
+        bots = bots.filter((b) => b.id !== botId);
+      }
+    } else if (ev.topic === "channel.deleted") {
+      const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+      if (channelId) {
+        channels = channels.filter((c) => c.id !== channelId);
+      }
+    } else if (ev.topic === "channel.renamed" || ev.topic === "channel.profile.updated") {
+      const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+      if (channelId) {
+        channels = channels.map((c) =>
+          c.id === channelId
+            ? {
+                ...c,
+                name: typeof ev.payload.name === "string" ? ev.payload.name : c.name,
+                updatedAt: ev.createdAt,
+              }
+            : c,
+        );
+      }
+    } else if (ev.topic === "channel.notification_mute.updated") {
+      const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+      if (channelId && typeof ev.payload.muted === "boolean") {
+        channels = channels.map((c) =>
+          c.id === channelId
+            ? { ...c, notificationsMuted: ev.payload.muted as boolean, updatedAt: ev.createdAt }
+            : c,
+        );
+      }
+    } else if (ev.topic === "channel.sidebar_visibility.updated") {
+      const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
+      if (channelId && typeof ev.payload.hidden === "boolean") {
+        channels = channels.map((c) =>
+          c.id === channelId
+            ? { ...c, hiddenFromSidebar: ev.payload.hidden as boolean, updatedAt: ev.createdAt }
+            : c,
         );
       }
     } else if (ev.topic === "channel.message.created") {
       const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
-      const content = typeof ev.payload.content === "string" ? ev.payload.content : "";
-      const id = String(ev.payload.id ?? `ev-${ev.sequence}`);
-      if (channelId) {
+      const content = typeof ev.payload.content === "string" ? ev.payload.content : null;
+      const id = String(ev.payload.messageId ?? ev.payload.id ?? `ev-${ev.sequence}`);
+      // A2A projections and content-less events only bump ordering; they must not blank the
+      // sidebar preview of the channel's real latest message.
+      if (channelId && (content === null || ev.payload.a2a === true)) {
+        channels = channels.map((c) =>
+          c.id === channelId ? { ...c, updatedAt: ev.createdAt } : c,
+        );
+      } else if (channelId && content !== null) {
         const updated = {
           id,
           sequence: ev.sequence,
@@ -202,6 +373,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const transportRef = useRef<StreamTransport>("disconnected");
   const sessionKeyRef = useRef<string | null>(null);
   const refreshInFlightRef = useRef<Promise<string> | null>(null);
+  const rosterSyncQueuedRef = useRef(false);
   const selectedChannelRef = useRef<string | null>(null);
   const activeSectionRef = useRef<WorkspaceNavSection>("chat");
   const notifyConfigRef = useRef<{ enabled: boolean; onlyWhenUnfocused: boolean }>({
@@ -218,98 +390,123 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   selectedChannelRef.current = selectedChannelId;
   activeSectionRef.current = activeSection;
 
-  const refreshSnapshot = useCallback(async (): Promise<string> => {
-    if (!api || !session) {
-      return "0";
-    }
+  const refreshSnapshot = useCallback(
+    async (options?: { silent?: boolean }): Promise<string> => {
+      if (!api || !session) {
+        return "0";
+      }
+      if (refreshInFlightRef.current) {
+        return refreshInFlightRef.current;
+      }
+
+      const silent = options?.silent === true;
+      const expectedSessionKey = `${session.mode}:${session.authScope}`;
+      const task = (async () => {
+        if (!silent) {
+          setLoading(true);
+        }
+        try {
+          const [snap, panel, settingsSnap] = await Promise.all([
+            api.getClientBootstrap(),
+            api.getActivityPanel().catch(() => null),
+            api.getSettingsWorkspace().catch(() => null),
+          ]);
+          if (sessionKeyRef.current !== expectedSessionKey) {
+            return "0";
+          }
+          const wasOfflineOrCached =
+            loadErrorRef.current !== null ||
+            (!liveSyncedRef.current && snapshotRef.current !== null);
+          const mergedCursor = maxDecimalCursor(snap.cursor, cursorRef.current);
+          const normalizedSnap =
+            mergedCursor === snap.cursor ? snap : { ...snap, cursor: mergedCursor };
+          liveSyncedRef.current = true;
+          snapshotRef.current = normalizedSnap;
+          cursorRef.current = mergedCursor;
+          loadErrorRef.current = null;
+          if (session.mode === "live") {
+            writeCachedWorkspaceSnapshot(session.authScope, normalizedSnap);
+          }
+          setSnapshot(normalizedSnap);
+          setLoadError(null);
+          if (panel) {
+            setActivity(panel);
+          }
+          if (settingsSnap?.notifications) {
+            notifyConfigRef.current = {
+              enabled: settingsSnap.notifications.enabled,
+              onlyWhenUnfocused: settingsSnap.notifications.onlyWhenUnfocused,
+            };
+          }
+          setCursor(mergedCursor);
+          if (session.spaceKind === "enterprise") {
+            setEnterprisePaused(false);
+          }
+          const initialBot = normalizedSnap.bots[0] ?? null;
+          setSelectedBotId((prev) =>
+            prev && normalizedSnap.bots.some((b) => b.id === prev)
+              ? prev
+              : (initialBot?.id ?? null),
+          );
+          setSelectedChannelId((prev) => {
+            if (
+              prev &&
+              (normalizedSnap.channels.some((c) => c.id === prev) ||
+                normalizedSnap.bots.some((b) => b.id === prev))
+            ) {
+              return prev;
+            }
+            if (initialBot) return resolveBotDirectChannelId(initialBot, normalizedSnap);
+            return normalizedSnap.channels[0]?.id ?? null;
+          });
+          if (wasOfflineOrCached) {
+            setReconnectSeq((n) => n + 1);
+            streamRef.current?.updateCursor(mergedCursor);
+            if (transportRef.current === "disconnected") {
+              streamRef.current?.nudgeReconnect();
+            }
+          }
+          return mergedCursor;
+        } catch (err) {
+          if (sessionKeyRef.current !== expectedSessionKey) {
+            return "0";
+          }
+          const message = err instanceof Error ? err.message : "Failed to load workspace";
+          loadErrorRef.current = message;
+          setLoadError(message);
+          if (session.spaceKind === "enterprise") {
+            // Enterprise Fail-Closed: pause workspace and never fall back to personal server
+            setEnterprisePaused(true);
+          }
+          return cursorRef.current;
+        } finally {
+          if (!silent && sessionKeyRef.current === expectedSessionKey) {
+            setLoading(false);
+          }
+        }
+      })().finally(() => {
+        if (refreshInFlightRef.current === task) {
+          refreshInFlightRef.current = null;
+        }
+        if (rosterSyncQueuedRef.current && sessionKeyRef.current === expectedSessionKey) {
+          rosterSyncQueuedRef.current = false;
+          void refreshSnapshot({ silent: true });
+        }
+      });
+
+      refreshInFlightRef.current = task;
+      return task;
+    },
+    [api, session, setEnterprisePaused],
+  );
+
+  const scheduleRosterRefresh = useCallback(() => {
     if (refreshInFlightRef.current) {
-      return refreshInFlightRef.current;
+      rosterSyncQueuedRef.current = true;
+      return;
     }
-
-    const expectedSessionKey = `${session.mode}:${session.authScope}`;
-    const task = (async () => {
-      setLoading(true);
-      try {
-        const [snap, panel, settingsSnap] = await Promise.all([
-          api.getClientBootstrap(),
-          api.getActivityPanel().catch(() => null),
-          api.getSettingsWorkspace().catch(() => null),
-        ]);
-        if (sessionKeyRef.current !== expectedSessionKey) {
-          return "0";
-        }
-        const wasOfflineOrCached =
-          loadErrorRef.current !== null || (!liveSyncedRef.current && snapshotRef.current !== null);
-        liveSyncedRef.current = true;
-        snapshotRef.current = snap;
-        cursorRef.current = snap.cursor;
-        loadErrorRef.current = null;
-        if (session.mode === "live") {
-          writeCachedWorkspaceSnapshot(session.authScope, snap);
-        }
-        setSnapshot(snap);
-        setLoadError(null);
-        if (panel) {
-          setActivity(panel);
-        }
-        if (settingsSnap?.notifications) {
-          notifyConfigRef.current = {
-            enabled: settingsSnap.notifications.enabled,
-            onlyWhenUnfocused: settingsSnap.notifications.onlyWhenUnfocused,
-          };
-        }
-        setCursor(snap.cursor);
-        if (session.spaceKind === "enterprise") {
-          setEnterprisePaused(false);
-        }
-        const initialBot = snap.bots[0] ?? null;
-        setSelectedBotId((prev) =>
-          prev && snap.bots.some((b) => b.id === prev) ? prev : (initialBot?.id ?? null),
-        );
-        setSelectedChannelId((prev) => {
-          if (
-            prev &&
-            (snap.channels.some((c) => c.id === prev) || snap.bots.some((b) => b.id === prev))
-          ) {
-            return prev;
-          }
-          if (initialBot) return resolveBotDirectChannelId(initialBot, snap);
-          return snap.channels[0]?.id ?? null;
-        });
-        if (wasOfflineOrCached) {
-          setReconnectSeq((n) => n + 1);
-          streamRef.current?.updateCursor(snap.cursor);
-          if (transportRef.current === "disconnected") {
-            streamRef.current?.nudgeReconnect();
-          }
-        }
-        return snap.cursor;
-      } catch (err) {
-        if (sessionKeyRef.current !== expectedSessionKey) {
-          return "0";
-        }
-        const message = err instanceof Error ? err.message : "Failed to load workspace";
-        loadErrorRef.current = message;
-        setLoadError(message);
-        if (session.spaceKind === "enterprise") {
-          // Enterprise Fail-Closed: pause workspace and never fall back to personal server
-          setEnterprisePaused(true);
-        }
-        return cursorRef.current;
-      } finally {
-        if (sessionKeyRef.current === expectedSessionKey) {
-          setLoading(false);
-        }
-      }
-    })().finally(() => {
-      if (refreshInFlightRef.current === task) {
-        refreshInFlightRef.current = null;
-      }
-    });
-
-    refreshInFlightRef.current = task;
-    return task;
-  }, [api, session, setEnterprisePaused]);
+    void refreshSnapshot({ silent: true });
+  }, [refreshSnapshot]);
 
   const nudgeReconnect = useCallback(() => {
     streamRef.current?.nudgeReconnect();
@@ -323,6 +520,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     streamRef.current?.stop();
     streamRef.current = null;
     refreshInFlightRef.current = null;
+    rosterSyncQueuedRef.current = false;
     liveSyncedRef.current = false;
     loadErrorRef.current = null;
 
@@ -436,9 +634,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           });
           const lastSeq = events[events.length - 1]?.sequence;
           if (lastSeq) {
-            setCursor(lastSeq);
+            cursorRef.current = maxDecimalCursor(lastSeq, cursorRef.current);
+            setCursor(cursorRef.current);
           }
           setRecentEvents((prev) => [...events.slice().reverse(), ...prev].slice(0, 30));
+
+          if (shouldRefreshWorkspaceForEvents(events)) {
+            scheduleRosterRefresh();
+          }
 
           // Track per-channel live refresh counters, unread counts, and trigger native notifications
           const seqUpdates: Record<string, number> = {};
