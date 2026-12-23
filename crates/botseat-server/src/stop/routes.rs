@@ -45,8 +45,12 @@ pub async fn cancel_run_handler(
 pub async fn stop_channel_round_handler(
     State(state): State<AppState>,
     Path(channel_id): Path<Uuid>,
+    Extension(auth): Extension<AuthContext>,
     body: Option<Json<StopChannelRoundRequest>>,
 ) -> ApiResult<Json<Value>> {
+    botseat_db::Spec005ChatRepo::new(state.pool.clone())
+        .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
+        .await?;
     let req = body.map(|b| b.0).unwrap_or_default();
     Ok(Json(stop_channel_round(&state, channel_id, req).await?))
 }

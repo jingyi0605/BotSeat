@@ -33,6 +33,29 @@ impl RuntimeRepo {
     }
 
     pub async fn insert_run(&self, run: &Run) -> Result<(), DbError> {
+        Self::insert_run_on(&mut *self.pool.acquire().await?, run).await
+    }
+
+    /// Claim and expose a member run atomically, even if a stop raced the relay snapshot.
+    pub async fn claim_delivery(&self, delivery_id: Uuid, run: &Run) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let claimed = sqlx::query(
+            "UPDATE channel_deliveries SET status = 'processing', run_id = $2, started_at = now(), updated_at = now()
+             WHERE id = $1 AND status IN ('pending', 'queued')",
+        )
+        .bind(delivery_id)
+        .bind(run.id)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::insert_run_on(&mut tx, run).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn insert_run_on(conn: &mut sqlx::PgConnection, run: &Run) -> Result<(), DbError> {
         sqlx::query(
             r#"
             INSERT INTO runs (
@@ -92,7 +115,7 @@ impl RuntimeRepo {
         .bind(run.completed_at)
         .bind(run.created_at)
         .bind(run.updated_at)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
         Ok(())
     }
@@ -208,7 +231,7 @@ impl RuntimeRepo {
                 result_summary = COALESCE($3, result_summary),
                 error = COALESCE($4, error),
                 updated_at = now()
-            WHERE id = $1
+            WHERE id = $1 AND status <> 'cancelled'
             "#,
         )
         .bind(run_id)

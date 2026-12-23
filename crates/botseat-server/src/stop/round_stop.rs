@@ -71,6 +71,15 @@ pub async fn stop_channel_round(
         FROM channel_rounds cr
         WHERE cr.channel_id = $1
           AND cr.status = 'running'
+          AND (COALESCE(cardinality($2::uuid[]), 0) = 0 OR EXISTS (
+              SELECT 1 FROM channel_deliveries seen
+              JOIN channel_rounds source ON source.id = seen.round_id
+              WHERE seen.run_id = ANY($2)
+                AND source.channel_id = cr.channel_id
+                AND source.status = 'running'
+                AND COALESCE(source.root_message_id, source.trigger_message_id)
+                    = COALESCE(cr.root_message_id, cr.trigger_message_id)
+          ))
           AND NOT EXISTS (
               SELECT 1 FROM routine_executions re
               WHERE re.channel_message_id = cr.trigger_message_id
@@ -80,6 +89,7 @@ pub async fn stop_channel_round(
         "#,
     )
     .bind(channel_id)
+    .bind(req.expected_run_ids.as_deref())
     .fetch_all(&state.pool)
     .await?;
 
@@ -88,20 +98,27 @@ pub async fn stop_channel_round(
         .filter_map(|r| r.try_get::<Uuid, _>("id").ok())
         .collect();
 
+    // Block new delivery claims while identifying and fencing the member runs.
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT id FROM channel_deliveries WHERE round_id = ANY($1) ORDER BY round_id, ordinal FOR UPDATE")
+        .bind(&running_round_ids)
+        .execute(&mut *tx)
+        .await?;
+
     // Collect all member runs belonging to those running rounds
     let member_runs: Vec<(Uuid, Uuid, Option<Uuid>, String)> = if running_round_ids.is_empty() {
         Vec::new()
     } else {
         let rows = sqlx::query(
             r#"
-            SELECT DISTINCT r.id, r.bot_id, r.target_computer_id, r.status
+            SELECT r.id, r.bot_id, r.target_computer_id, r.status
             FROM runs r
             INNER JOIN channel_deliveries cd ON cd.run_id = r.id
-            WHERE cd.round_id = ANY($1)
+            WHERE cd.round_id = ANY($1) FOR UPDATE OF r
             "#,
         )
         .bind(&running_round_ids)
-        .fetch_all(&state.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         rows.into_iter()
@@ -125,6 +142,7 @@ pub async fn stop_channel_round(
         let intersects = expected.iter().any(|id| current_run_set.contains(id));
         if !intersects {
             // Do NOT fence the new round! Only catch up any incomplete past stops matching expectedRunIds.
+            tx.rollback().await?;
             let catchup_runs =
                 catch_up_recent_stopped_rounds(state, channel_id, Some(expected)).await?;
             let bg = compute_background_work_pending(&state.pool, &catchup_runs).await?;
@@ -139,6 +157,7 @@ pub async fn stop_channel_round(
 
     // If no active running non-routine rounds exist, still run catch-up for recent stopped rounds (503 retry path)
     if running_round_ids.is_empty() {
+        tx.rollback().await?;
         let catchup_runs =
             catch_up_recent_stopped_rounds(state, channel_id, req.expected_run_ids.as_deref())
                 .await?;
@@ -160,8 +179,6 @@ pub async fn stop_channel_round(
 
     // Step 1: Write irreversible stop fence in a single DB transaction
     {
-        let mut tx = state.pool.begin().await?;
-
         sqlx::query(
             r#"
             UPDATE channel_deliveries
@@ -180,7 +197,7 @@ pub async fn stop_channel_round(
             sqlx::query(
                 r#"
                 UPDATE runs
-                SET status = 'cancelled',
+                SET status = 'cancelled', error = 'cancelled_by_user',
                     completed_at = COALESCE(completed_at, now()),
                     updated_at = now()
                 WHERE id = ANY($1)

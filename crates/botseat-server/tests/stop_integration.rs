@@ -75,6 +75,16 @@ async fn undispatched_run_cancel_advances_group_relay_and_round_stop_handles_sta
     .await
     .unwrap();
 
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, bot_id, ordinal) VALUES ($1, $2, 0), ($1, $3, 1)",
+    )
+    .bind(group_id)
+    .bind(bot_a)
+    .bind(bot_b)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
     let msg_id = new_uuid_v7();
     sqlx::query(
         "INSERT INTO channel_messages (id, channel_id, sender_kind, content) VALUES ($1, $2, 'user', 'Go team')",
@@ -249,6 +259,17 @@ async fn undispatched_run_cancel_advances_group_relay_and_round_stop_handles_sta
             .unwrap();
     assert_eq!(r1_still_running, "running");
 
+    // Another root starts after the user clicked Stop All for run2.
+    let concurrent = new_uuid_v7();
+    let concurrent_run = new_uuid_v7();
+    let concurrent_delivery = new_uuid_v7();
+    sqlx::query("INSERT INTO channel_rounds (id, channel_id, trigger_message_id, round_index, status) VALUES ($1,$2,$3,3,'running')")
+        .bind(concurrent).bind(group_id).bind(queued_msg).execute(&app.pool).await.unwrap();
+    sqlx::query("INSERT INTO channel_deliveries (id, round_id, bot_id, ordinal, status, run_id) VALUES ($1,$2,$3,0,'processing',$4)")
+        .bind(concurrent_delivery).bind(concurrent).bind(bot_a).bind(concurrent_run).execute(&app.pool).await.unwrap();
+    sqlx::query("INSERT INTO runs (id, bot_id, channel_id, delivery_id, origin, status) VALUES ($1,$2,$3,$4,'group','running')")
+        .bind(concurrent_run).bind(bot_a).bind(group_id).bind(concurrent_delivery).execute(&app.pool).await.unwrap();
+
     // Simulate computer transport failure during real round/stop -> returns retryable 503 round_stop_incomplete,
     // while DB fence + channel.round.stopped are committed; retry succeeds once computer recovers!
     app.computer
@@ -270,6 +291,20 @@ async fn undispatched_run_cancel_advances_group_relay_and_round_stop_handles_sta
     assert_eq!(fj["error"]["code"], "round_stop_incomplete");
     assert_eq!(fj["error"]["retryable"], true);
 
+    let untouched: (String, String, String) = sqlx::query_as(
+        "SELECT cr.status, d.status, r.status FROM channel_rounds cr JOIN channel_deliveries d ON d.round_id = cr.id JOIN runs r ON r.id = d.run_id WHERE cr.id = $1",
+    ).bind(concurrent).fetch_one(&app.pool).await.unwrap();
+    assert_eq!(
+        untouched,
+        ("running".into(), "processing".into(), "running".into())
+    );
+    assert!(
+        !app.computer
+            .calls()
+            .iter()
+            .any(|call| call.1 == concurrent_run)
+    );
+
     // Queued follow-up round must still be `queued`
     let q_status: String = sqlx::query_scalar("SELECT status FROM channel_rounds WHERE id = $1")
         .bind(queued_round)
@@ -281,6 +316,39 @@ async fn undispatched_run_cancel_advances_group_relay_and_round_stop_handles_sta
     // Computer recovers -> user retries Stop -> catches up via `channel.round.stopped` event!
     app.computer
         .set_cancel_outcome(TurnCancelOutcome::Cancelled);
+    app.computer.clear_calls();
+    let guarded_retry = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v0/channels/{group_id}/round/stop"))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "expectedRunIds": [run2] }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(guarded_retry.status(), StatusCode::OK);
+    assert_eq!(response_json(guarded_retry).await["stale"], true);
+    let calls = app.computer.calls();
+    assert!(calls.iter().any(|call| call.1 == run2));
+    assert!(!calls.iter().any(|call| call.1 == concurrent_run));
+
+    // An unguarded stop ends the remaining round. A second call replays recent stops.
+    let unguarded = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v0/channels/{group_id}/round/stop"))
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        response_json(unguarded).await["stoppedRunIds"],
+        json!([concurrent_run])
+    );
     let retry_stop = app
         .send(
             Request::builder()
@@ -465,6 +533,17 @@ async fn undispatched_run_cancel_advances_group_relay_and_round_stop_handles_sta
         )
         .await;
     assert_eq!(try1.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The successor must already be runnable even if the client never retries.
+    let ready: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channel_deliveries d JOIN job_queue j
+         ON j.payload->>'deliveryId' = d.id::text WHERE d.id = $1 AND d.status = 'queued'
+         AND j.status = 'queued' AND j.payload->>'kind' = 'channel_round')",
+    )
+    .bind(r_deliv2)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(ready);
 
     let try2 = app
         .send(

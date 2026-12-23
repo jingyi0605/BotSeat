@@ -350,6 +350,18 @@ pub async fn get_channel_history(
         }
         None => None,
     };
+    let stopped_at: Vec<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT DISTINCT completed_at FROM runs
+         WHERE channel_id = $1 AND status = 'cancelled' AND error = 'cancelled_by_user'
+           AND completed_at IS NOT NULL AND ($2::timestamptz IS NULL OR completed_at >= $2)
+           AND ($3::timestamptz IS NULL OR completed_at < $3)
+         ORDER BY completed_at DESC LIMIT 100",
+    )
+    .bind(channel_id)
+    .bind(after)
+    .bind(before)
+    .fetch_all(&state.pool)
+    .await?;
     let projected = repo.list_a2a_projection(channel_id, after, before).await?;
     let merged: Vec<Value> = if projected.is_empty() {
         messages
@@ -376,6 +388,7 @@ pub async fn get_channel_history(
     Ok(Json(json!({
         "channelId": channel_id,
         "messages": merged,
+        "stoppedAt": stopped_at,
         "nextBefore": next_before,
     })))
 }

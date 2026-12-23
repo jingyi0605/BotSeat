@@ -22,7 +22,8 @@ use uuid::Uuid;
 use crate::runtime::JobHandler;
 use crate::spec005::curation::run_curation_for_bot;
 use crate::spec005::executor::{
-    BotRunExecutor, BotTurnRequest, SubagentTurnRequest, build_running_run, spawn_lease_heartbeat,
+    BotRunExecutor, BotTurnOutcome, BotTurnRequest, SubagentTurnRequest, build_running_run,
+    spawn_lease_heartbeat,
 };
 use crate::voice::{
     GroupVoiceSettlementNotifier, HttpGroupVoiceSettlementNotifier, HttpVoiceReplyReadyNotifier,
@@ -32,6 +33,43 @@ use crate::voice::{
 
 const FOREGROUND_LEASE_SECS: i64 = 60;
 const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Drop the native model/tool future promptly when another process cancels the run.
+/// The conditional terminal write also covers cancellation between two checks.
+async fn execute_until_cancelled(
+    pool: &PgPool,
+    run_id: Uuid,
+    turn: impl Future<Output = Result<BotTurnOutcome, DbError>>,
+) -> Result<Option<BotTurnOutcome>, DbError> {
+    let cancelled = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(Some(true)) =
+                sqlx::query_scalar::<_, bool>("SELECT status = 'cancelled' FROM runs WHERE id = $1")
+                    .bind(run_id)
+                    .fetch_optional(pool)
+                    .await
+            {
+                return;
+            }
+        }
+    };
+    let result = tokio::select! {
+        _ = cancelled => return Ok(None),
+        result = turn => result,
+    };
+    let (status, summary, error) = match &result {
+        Ok(outcome) => ("completed", outcome.result_summary.clone(), None),
+        Err(err) => ("failed", None, Some(err.to_string())),
+    };
+    if !RuntimeRepo::new(pool.clone())
+        .update_run_status(run_id, status, summary, error.as_deref())
+        .await?
+    {
+        return Ok(None);
+    }
+    result.map(Some)
+}
 
 pub struct BotWakeQueueHandler {
     pool: PgPool,
@@ -166,20 +204,14 @@ impl BotWakeQueueHandler {
                 Some(delivery_id),
                 None,
             );
-            if let Err(err) = runtime_repo.insert_run(&run).await {
+            let claim = runtime_repo.claim_delivery(delivery_id, &run).await;
+            if !matches!(claim, Ok(true)) {
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await;
-                return Err(err);
+                claim?;
+                break;
             }
-
-            sqlx::query(
-                "UPDATE channel_deliveries SET status = 'processing', run_id = $2, started_at = now(), updated_at = now() WHERE id = $1",
-            )
-            .bind(delivery_id)
-            .bind(run_id)
-            .execute(&self.pool)
-            .await?;
 
             let hb_stop = CancellationToken::new();
             let hb_task = spawn_lease_heartbeat(
@@ -214,8 +246,10 @@ impl BotWakeQueueHandler {
                 }
             }
 
-            let exec_res = executor
-                .execute_bot_turn(BotTurnRequest {
+            let exec_res = execute_until_cancelled(
+                &self.pool,
+                run_id,
+                executor.execute_bot_turn(BotTurnRequest {
                     run_id,
                     bot_id,
                     channel_id,
@@ -223,18 +257,22 @@ impl BotWakeQueueHandler {
                     delivery_id: Some(delivery_id),
                     user_message_id: None,
                     payload: turn_payload,
-                })
-                .await;
+                }),
+            )
+            .await;
 
             hb_stop.cancel();
             let _ = hb_task.await;
 
             match exec_res {
-                Ok(outcome) => {
-                    let result_summary = outcome.result_summary.clone();
+                Ok(None) => {
                     let _ = runtime_repo
-                        .update_run_status(run_id, "completed", outcome.result_summary, None)
-                        .await?;
+                        .release_bot_lease(bot_id, &scope, lease.lease_token)
+                        .await;
+                    break;
+                }
+                Ok(Some(outcome)) => {
+                    let result_summary = outcome.result_summary;
                     // Complete delivery (also evaluates coordinated unreported-subtask auto-block & barrier)
                     let _ = group_repo
                         .complete_delivery(delivery_id, ChannelDeliveryStatus::Completed, None)
@@ -311,9 +349,6 @@ impl BotWakeQueueHandler {
                 }
                 Err(err) => {
                     let err_msg = err.to_string();
-                    let _ = runtime_repo
-                        .update_run_status(run_id, "failed", None, Some(&err_msg))
-                        .await;
                     let _ = group_repo
                         .complete_delivery(
                             delivery_id,
@@ -440,8 +475,10 @@ impl BotWakeQueueHandler {
             .and_then(Value::as_str)
             .is_some_and(|s| s == VOICE_DIGEST_SILENT_SOURCE);
 
-        let exec_res = executor
-            .execute_bot_turn(BotTurnRequest {
+        let exec_res = execute_until_cancelled(
+            &self.pool,
+            run_id,
+            executor.execute_bot_turn(BotTurnRequest {
                 run_id,
                 bot_id,
                 channel_id,
@@ -449,18 +486,22 @@ impl BotWakeQueueHandler {
                 delivery_id: None,
                 user_message_id,
                 payload,
-            })
-            .await;
+            }),
+        )
+        .await;
 
         hb_stop.cancel();
         let _ = hb_task.await;
 
         match exec_res {
-            Ok(outcome) => {
-                let result_summary = outcome.result_summary.clone();
+            Ok(None) => {
                 let _ = runtime_repo
-                    .update_run_status(run_id, "completed", outcome.result_summary, None)
-                    .await?;
+                    .release_bot_lease(bot_id, &scope, lease.lease_token)
+                    .await;
+                Ok(run_id)
+            }
+            Ok(Some(outcome)) => {
+                let result_summary = outcome.result_summary;
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await?;
@@ -513,10 +554,6 @@ impl BotWakeQueueHandler {
                 Ok(run_id)
             }
             Err(err) => {
-                let err_msg = err.to_string();
-                let _ = runtime_repo
-                    .update_run_status(run_id, "failed", None, Some(&err_msg))
-                    .await;
                 let _ = runtime_repo
                     .release_bot_lease(bot_id, &scope, lease.lease_token)
                     .await;
@@ -597,8 +634,10 @@ impl BotWakeQueueHandler {
             hb_stop.clone(),
         );
 
-        let exec_res = executor
-            .execute_subagent_turn(SubagentTurnRequest {
+        let exec_res = execute_until_cancelled(
+            &self.pool,
+            run_id,
+            executor.execute_subagent_turn(SubagentTurnRequest {
                 run_id,
                 subagent_id,
                 parent_bot_id: sub.parent_bot_id,
@@ -606,17 +645,21 @@ impl BotWakeQueueHandler {
                 subagent_type: sub.subagent_type.clone(),
                 prompt: sub.prompt.clone(),
                 model: sub.model.clone(),
-            })
-            .await;
+            }),
+        )
+        .await;
 
         hb_stop.cancel();
         let _ = hb_task.await;
 
         match exec_res {
-            Ok(outcome) => {
+            Ok(None) => {
                 let _ = runtime_repo
-                    .update_run_status(run_id, "completed", outcome.result_summary.clone(), None)
-                    .await?;
+                    .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
+                    .await;
+                Ok(())
+            }
+            Ok(Some(outcome)) => {
                 let _ = group_repo
                     .update_subagent_status(subagent_id, "completed", outcome.result_summary, None)
                     .await?;
@@ -627,9 +670,6 @@ impl BotWakeQueueHandler {
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                let _ = runtime_repo
-                    .update_run_status(run_id, "failed", None, Some(&err_msg))
-                    .await;
                 let _ = group_repo
                     .update_subagent_status(subagent_id, "failed", None, Some(&err_msg))
                     .await;

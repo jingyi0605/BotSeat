@@ -34,6 +34,28 @@ fn channel_lock_key(channel_id: Uuid) -> i32 {
     i32::from_be_bytes([b[12], b[13], b[14], b[15]])
 }
 
+// Serialize message publication with a concurrent user stop.
+async fn check_source_run(
+    tx: &mut Transaction<'_, Postgres>,
+    source: Option<Uuid>,
+) -> Result<(), DbError> {
+    if let Some(id) = source
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT status = 'cancelled' FROM runs WHERE id = $1 FOR SHARE",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+            == Some(true)
+    {
+        return Err(DbError::Core(CoreError::conflict(
+            "run_cancelled",
+            "Run was cancelled",
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec005ChatRepo {
     pool: PgPool,
@@ -361,7 +383,13 @@ impl Spec005ChatRepo {
                 JOIN channels c ON c.id = cm.channel_id
                 WHERE c.id = $1 AND c.kind = 'bot_dm'
             )
-            SELECT r.id AS run_id, r.bot_id, r.status, r.channel_id, r.created_at, r.started_at,
+            SELECT r.id AS run_id, r.bot_id, r.status, r.channel_id, r.created_at, r.started_at, r.origin,
+                   (r.origin = 'routine' OR EXISTS (
+                       SELECT 1 FROM channel_deliveries d
+                       JOIN channel_rounds cr ON cr.id = d.round_id
+                       JOIN routine_executions re ON re.channel_message_id IN (cr.trigger_message_id, cr.root_message_id)
+                       WHERE d.run_id = r.id
+                   )) AS routine,
                    li.kind AS item_kind, li.status AS item_status,
                    COALESCE(li.payload->>'toolName', li.payload->>'tool') AS tool_name,
                    li.created_at AS item_created_at,
@@ -405,6 +433,8 @@ impl Spec005ChatRepo {
                 };
                 Ok(json!({
                     "runId": r.try_get::<Uuid, _>("run_id")?,
+                    "origin": r.try_get::<String, _>("origin")?,
+                    "routine": r.try_get::<bool, _>("routine")?,
                     "botId": r.try_get::<Uuid, _>("bot_id")?,
                     "status": r.try_get::<String, _>("status")?,
                     "channelId": r.try_get::<Option<Uuid>, _>("channel_id")?,
@@ -822,6 +852,7 @@ impl Spec005ChatRepo {
         client_id: Option<&str>,
     ) -> Result<(ChannelMessage, Vec<Uuid>), DbError> {
         let mut tx = self.pool.begin().await?;
+        check_source_run(&mut tx, source_run_id).await?;
         lock_channel_in_tx(&mut tx, channel_id).await?;
 
         let superseded = settle_open_questions_in_scope_tx(
@@ -1533,6 +1564,7 @@ impl Spec005ChatRepo {
         metadata: Value,
     ) -> Result<(ChannelMessage, bool), DbError> {
         let mut tx = self.pool.begin().await?;
+        check_source_run(&mut tx, source_run_id).await?;
         lock_channel_in_tx(&mut tx, channel_id).await?;
 
         let clean_cid = client_id.map(str::trim).filter(|s| !s.is_empty());
