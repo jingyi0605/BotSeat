@@ -1019,6 +1019,7 @@ impl Spec005ChatRepo {
         .fetch_one(&mut *tx)
         .await?;
         let msg = row_to_message(&row)?;
+        super::LibraryRepo::index_group_files_in_tx(&mut tx, &msg).await?;
 
         EventLogRepo::append_in_tx(
             &mut tx,
@@ -1651,6 +1652,7 @@ impl Spec005ChatRepo {
         .fetch_one(&mut **tx)
         .await?;
         let msg = row_to_message(&row)?;
+        super::LibraryRepo::index_group_files_in_tx(tx, &msg).await?;
 
         // Create channel_notification row for unread tracking
         let notif_key = format!("msg:{}:{}", channel_id, msg.sequence);

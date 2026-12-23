@@ -559,7 +559,14 @@ pub async fn get_channel_library(
     let _ = repo
         .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
-    Ok(Json(json!({ "channelId": channel_id, "items": [] })))
+    let files = LibraryRepo::new(state.pool.clone())
+        .list_group_files(&auth.user_id, channel_id)
+        .await?;
+    let items: Vec<_> = files
+        .iter()
+        .map(crate::library::routes::entry_to_json)
+        .collect();
+    Ok(Json(json!({ "channelId": channel_id, "items": items })))
 }
 
 pub async fn get_channel_client_state(

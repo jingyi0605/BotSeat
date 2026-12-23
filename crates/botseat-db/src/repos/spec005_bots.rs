@@ -531,6 +531,7 @@ impl Spec005BotRepo {
                         FROM library_entries
                         WHERE owner_id = $1
                           AND asset_sha256 = $2
+                          AND group_channel_id IS NULL
                           AND source_kind <> 'direct_upload'
                         ORDER BY created_at ASC
                         LIMIT 1

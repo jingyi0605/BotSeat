@@ -479,3 +479,103 @@ async fn attachment_delivery_and_desktop_job() {
         StatusCode::CONFLICT
     );
 }
+
+#[tokio::test]
+async fn group_inspector_isolates_files_runs_and_schedules() {
+    let app = personal_app().await;
+    let mut bots = vec![];
+    for name in ["One", "Two"] {
+        bots.push(
+            response_json(
+                app.send(json_req("POST", "/api/v0/bots", json!({"name":name})))
+                    .await,
+            )
+            .await,
+        );
+    }
+    let bot = &bots[0]["bot"]["id"];
+    let dm = &bots[0]["dmChannelId"];
+    let group = response_json(
+        app.send(json_req(
+            "POST",
+            "/api/v0/channels",
+            json!({"name":"Team","memberBotIds":[bot,bots[1]["bot"]["id"]]}),
+        ))
+        .await,
+    )
+    .await;
+    let id = group["channel"]["id"].as_str().unwrap();
+    let base = format!("/api/v0/channels/{id}");
+    let get = |path: &str| json_req("GET", path, Value::Null);
+    for (channel, name, content) in [
+        (json!(id), "team.txt", "same"),
+        (dm.clone(), "private.txt", "same"),
+        (dm.clone(), "other.txt", "other"),
+    ] {
+        let message = response_json(app.send(internal_tool_req(json!({"botId":bot,"channelId":channel,
+            "toolName":"SendToUser","arguments":{"type":"file","fileName":name,"content":content}
+        }))).await).await;
+        if name == "other.txt" {
+            let sha = &message["message"]["metadata"]["attachments"][0]["sha256"];
+            let send = json!({"content":"Shared","metadata":{"attachments":[{"assetRef":format!("asset:{}",sha.as_str().unwrap()),"fileName":"shared.txt"}]}});
+            assert_eq!(
+                app.send(json_req("POST", &format!("{base}/messages"), send))
+                    .await
+                    .status(),
+                StatusCode::ACCEPTED
+            );
+        }
+    }
+    let library = format!("{base}/library");
+    let files = response_json(app.send(get(&library)).await).await;
+    let items = files["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{files}");
+    assert!(
+        items
+            .iter()
+            .any(|e| e["fileName"] == "shared.txt" && e["origin"] == "user")
+    );
+    let entry = items.iter().find(|e| e["fileName"] == "team.txt").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let pin = format!("/api/v0/library/entries/{entry}/pin");
+    assert_eq!(
+        app.send(json_req("POST", &pin, json!({"pinned":true})))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let files = response_json(app.send(get(&library)).await).await;
+    assert_eq!(files["items"][0]["pinned"], true);
+    let private = response_json(
+        app.send(get(&format!(
+            "/api/v0/library/entries?botId={}",
+            bot.as_str().unwrap()
+        )))
+        .await,
+    )
+    .await;
+    assert!(
+        private["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["fileName"] == "private.txt" && e["pinned"] == false),
+        "{private}"
+    );
+    for channel in [id, dm.as_str().unwrap()] {
+        sqlx::query("INSERT INTO runs(id,bot_id,channel_id,origin,status) VALUES(gen_random_uuid(),$1,$2,'user','completed')")
+            .bind(Uuid::parse_str(bot.as_str().unwrap()).unwrap()).bind(Uuid::parse_str(channel).unwrap()).execute(&app.pool).await.unwrap();
+    }
+    let log = response_json(
+        app.send(get(&format!("/api/v0/activity/panel/groups/{id}")))
+            .await,
+    )
+    .await;
+    assert_eq!(log["today"].as_array().unwrap().len(), 1, "{log}");
+    assert_eq!(log["today"][0]["channelId"], id);
+    let routines = format!("{base}/routines");
+    let result = response_json(app.send(json_req("POST",&routines,json!({"name":"Daily","prompt":"Update","scheduleKind":"cron","cronExpression":"0 9 * * *"}))).await).await;
+    let list = response_json(app.send(get(&routines)).await).await;
+    assert_eq!(list["routines"][0]["name"], "Daily", "{result} {list}");
+}

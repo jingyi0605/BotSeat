@@ -384,6 +384,136 @@ async fn summarize_bot(
     })
 }
 
+enum RunScope<'a> {
+    Bot(Uuid),
+    Group(Uuid, &'a str),
+}
+
+struct PanelRuns {
+    today: Vec<PanelTaskSummary>,
+    earlier: Vec<PanelTaskSummary>,
+    failed_since: Option<DateTime<Utc>>,
+}
+
+pub async fn build_panel_group_runs(
+    state: &AppState,
+    auth: &AuthContext,
+    id: Uuid,
+) -> ApiResult<Value> {
+    let channel = botseat_db::Spec005ChatRepo::new(state.pool.clone())
+        .verify_channel_access(id, &auth.user_id, auth.actor_ownership_epoch)
+        .await?;
+    if channel.kind != botseat_core::enums::ChannelKind::Group {
+        return Err(ApiError::not_found("group_not_found", "Group not found"));
+    }
+    let known = load_known_secrets(&state.pool, &state.config.auth_secret).await;
+    let tz = load_user_timezone(&state.pool).await;
+    let runs = panel_runs(state, RunScope::Group(id, &auth.user_id), &tz, &known).await?;
+    Ok(json!({"today": runs.today, "earlier": runs.earlier}))
+}
+
+async fn panel_runs(
+    state: &AppState,
+    scope: RunScope<'_>,
+    user_tz: &str,
+    known: &[String],
+) -> ApiResult<PanelRuns> {
+    let (bot_id, channel_id, owner_id) = match scope {
+        RunScope::Bot(id) => (Some(id), None, None),
+        RunScope::Group(id, owner) => (None, Some(id), Some(owner)),
+    };
+    // Tasks derived from `runs` (split into `today` vs `earlier` in user TZ via PG17; unresolved NEVER sink to `earlier`)
+    let run_rows = sqlx::query(
+        r#"
+        SELECT r.id, r.bot_id, r.origin, r.status, r.error, r.result_summary, r.started_at, r.created_at,
+               r.updated_at, r.channel_id, m.content AS trigger_text,
+               ((r.updated_at AT TIME ZONE $2)::date >= (now() AT TIME ZONE $2)::date) AS is_today
+        FROM runs r
+        LEFT JOIN channel_messages m ON m.id = r.user_message_id
+        WHERE (($1::uuid IS NOT NULL AND r.bot_id = $1)
+               OR (r.channel_id = $3 AND EXISTS (
+                   SELECT 1 FROM bots b WHERE b.id = r.bot_id AND b.owner_user_id = $4
+                     AND b.ownership_epoch = r.ownership_epoch
+               )))
+          AND COALESCE((r.result_summary->>'panelDismissed')::boolean, false) = false
+        ORDER BY r.updated_at DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(bot_id)
+    .bind(user_tz)
+    .bind(channel_id)
+    .bind(owner_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut today = Vec::new();
+    let mut earlier = Vec::new();
+    let mut failed_since: Option<DateTime<Utc>> = None;
+
+    for r in run_rows {
+        let id: Uuid = r.try_get("id")?;
+        let origin: String = r.try_get("origin")?;
+        let status: String = r.try_get("status")?;
+        let error: Option<String> = r.try_get("error")?;
+        let result_summary: Option<Value> = r.try_get("result_summary")?;
+        let started_at: DateTime<Utc> = r
+            .try_get::<Option<DateTime<Utc>>, _>("started_at")?
+            .unwrap_or_else(|| r.try_get("created_at").unwrap_or_else(|_| Utc::now()));
+        let updated_at: DateTime<Utc> = r.try_get("updated_at")?;
+        let is_today: bool = r.try_get("is_today")?;
+        let channel_id: Option<Uuid> = r.try_get("channel_id")?;
+        let trigger_text: Option<String> = r.try_get("trigger_text")?;
+
+        let unresolved = matches!(
+            status.as_str(),
+            "queued" | "running" | "failed" | "interrupted"
+        );
+        if matches!(status.as_str(), "failed" | "interrupted") {
+            failed_since = Some(failed_since.map_or(started_at, |cur| cur.min(started_at)));
+        }
+
+        let raw_title = result_summary
+            .as_ref()
+            .and_then(|v| v.get("title").and_then(Value::as_str))
+            .or(trigger_text.as_deref().filter(|t| !t.trim().is_empty()))
+            .unwrap_or(&origin);
+        let raw_detail = error
+            .as_deref()
+            .or_else(|| {
+                result_summary
+                    .as_ref()
+                    .and_then(|v| v.get("summary").and_then(Value::as_str))
+            })
+            .unwrap_or("");
+
+        let item = PanelTaskSummary {
+            id,
+            bot_id: r.try_get("bot_id")?,
+            status,
+            title: mask_line(raw_title, MAX_TITLE_CHARS, known),
+            detail: mask_line(raw_detail, MAX_DETAIL_CHARS, known),
+            unresolved,
+            started_at: started_at.to_rfc3339(),
+            updated_at: updated_at.to_rfc3339(),
+            origin,
+            channel_id,
+        };
+
+        if unresolved || is_today {
+            today.push(item);
+        } else {
+            earlier.push(item);
+        }
+    }
+
+    Ok(PanelRuns {
+        today,
+        earlier,
+        failed_since,
+    })
+}
+
 /// Layer 2: `GET /api/v0/activity/panel/bots/:botId`
 pub async fn build_panel_bot_detail(
     state: &AppState,
@@ -431,84 +561,11 @@ pub async fn build_panel_bot_detail(
         })
         .collect::<Result<_, _>>()?;
 
-    // Tasks derived from `runs` (split into `today` vs `earlier` in user TZ via PG17; unresolved NEVER sink to `earlier`)
-    let run_rows = sqlx::query(
-        r#"
-        SELECT r.id, r.origin, r.status, r.error, r.result_summary, r.started_at, r.created_at,
-               r.updated_at, r.channel_id, m.content AS trigger_text,
-               ((r.updated_at AT TIME ZONE $2)::date >= (now() AT TIME ZONE $2)::date) AS is_today
-        FROM runs r
-        LEFT JOIN channel_messages m ON m.id = r.user_message_id
-        WHERE r.bot_id = $1
-          AND COALESCE((r.result_summary->>'panelDismissed')::boolean, false) = false
-        ORDER BY r.updated_at DESC
-        LIMIT 100
-        "#,
-    )
-    .bind(bot_id)
-    .bind(&user_tz)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let mut today = Vec::new();
-    let mut earlier = Vec::new();
-    let mut failed_since: Option<DateTime<Utc>> = None;
-
-    for r in run_rows {
-        let id: Uuid = r.try_get("id")?;
-        let origin: String = r.try_get("origin")?;
-        let status: String = r.try_get("status")?;
-        let error: Option<String> = r.try_get("error")?;
-        let result_summary: Option<Value> = r.try_get("result_summary")?;
-        let started_at: DateTime<Utc> = r
-            .try_get::<Option<DateTime<Utc>>, _>("started_at")?
-            .unwrap_or_else(|| r.try_get("created_at").unwrap_or_else(|_| Utc::now()));
-        let updated_at: DateTime<Utc> = r.try_get("updated_at")?;
-        let is_today: bool = r.try_get("is_today")?;
-        let channel_id: Option<Uuid> = r.try_get("channel_id")?;
-        let trigger_text: Option<String> = r.try_get("trigger_text")?;
-
-        let unresolved = matches!(
-            status.as_str(),
-            "queued" | "running" | "failed" | "interrupted"
-        );
-        if matches!(status.as_str(), "failed" | "interrupted") {
-            failed_since = Some(failed_since.map_or(started_at, |cur| cur.min(started_at)));
-        }
-
-        let raw_title = result_summary
-            .as_ref()
-            .and_then(|v| v.get("title").and_then(Value::as_str))
-            .or(trigger_text.as_deref().filter(|t| !t.trim().is_empty()))
-            .unwrap_or(&origin);
-        let raw_detail = error
-            .as_deref()
-            .or_else(|| {
-                result_summary
-                    .as_ref()
-                    .and_then(|v| v.get("summary").and_then(Value::as_str))
-            })
-            .unwrap_or("");
-
-        let item = PanelTaskSummary {
-            id,
-            bot_id,
-            status,
-            title: mask_line(raw_title, MAX_TITLE_CHARS, &known),
-            detail: mask_line(raw_detail, MAX_DETAIL_CHARS, &known),
-            unresolved,
-            started_at: started_at.to_rfc3339(),
-            updated_at: updated_at.to_rfc3339(),
-            origin,
-            channel_id,
-        };
-
-        if unresolved || is_today {
-            today.push(item);
-        } else {
-            earlier.push(item);
-        }
-    }
+    let PanelRuns {
+        today,
+        earlier,
+        failed_since,
+    } = panel_runs(state, RunScope::Bot(bot_id), &user_tz, &known).await?;
 
     // Pending approvals for this bot (structured allowlist fields only!)
     let approval_rows = sqlx::query(

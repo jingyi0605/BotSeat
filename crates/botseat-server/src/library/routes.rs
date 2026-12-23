@@ -713,7 +713,7 @@ async fn hydrate_entry_to_json(
     Ok(items.pop().unwrap_or_else(|| entry_to_json(entry)))
 }
 
-fn entry_to_json(e: &LibraryEntry) -> Value {
+pub(crate) fn entry_to_json(e: &LibraryEntry) -> Value {
     json!({
         "id": e.id,
         "ownerId": e.owner_id,

@@ -113,6 +113,7 @@ pub(super) async fn send(
             state,
             bot,
             channel: ch.id,
+            group: !dm,
             name,
             client_id: cid,
             run,
@@ -128,6 +129,7 @@ struct Delivery<'a> {
     state: &'a AppState,
     bot: &'a Bot,
     channel: Uuid,
+    group: bool,
     name: &'a str,
     client_id: Option<&'a str>,
     run: Option<Uuid>,
@@ -172,7 +174,8 @@ impl Delivery<'_> {
                 .bind(&stored.sha256)
                 .execute(&mut *tx)
                 .await?;
-        } else {
+        } else if !self.group {
+            // Group files are indexed when the message is appended.
             let now = Utc::now();
             LibraryRepo::upsert_or_merge_in_tx(
                 &mut tx,
@@ -626,6 +629,7 @@ pub(super) async fn desktop_job(
             state: &state,
             bot: &bot,
             channel: msg.channel_id,
+            group: false,
             name: job["fileName"].as_str().ok_or_else(denied)?,
             client_id: Some(&cid),
             run: None,

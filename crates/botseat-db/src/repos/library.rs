@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 
-use botseat_core::enums::LibraryEntryKind;
+use botseat_core::enums::{LibraryEntryKind, MessageSenderKind};
+use botseat_core::ids::new_uuid_v7;
 use botseat_core::library::{
     LibraryCursor, LibraryOutcomeLink, OutcomeLinkRelation, SYS_TAG_LINKED,
     derive_library_system_tags,
 };
-use botseat_core::models::LibraryEntry;
+use botseat_core::models::{ChannelMessage, LibraryEntry};
 use botseat_core::outcome::OutcomeErrors;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -102,6 +103,86 @@ impl LibraryRepo {
         row.as_ref().map(row_to_entry).transpose()
     }
 
+    pub async fn list_group_files(
+        &self,
+        owner_id: &str,
+        channel_id: Uuid,
+    ) -> Result<Vec<LibraryEntry>, DbError> {
+        let rows = sqlx::query(
+            "SELECT * FROM library_entries
+             WHERE owner_id = $1 AND group_channel_id = $2
+               AND archived_at IS NULL AND trashed_at IS NULL
+             ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT 100",
+        )
+        .bind(owner_id)
+        .bind(channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_entry).collect()
+    }
+
+    /// Publish group files in the message transaction so the first event-driven read sees them.
+    pub(super) async fn index_group_files_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        msg: &ChannelMessage,
+    ) -> Result<(), DbError> {
+        let Some(files) = msg.metadata["attachments"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+        else {
+            return Ok(());
+        };
+        let owner = sqlx::query_scalar::<_, String>(
+            "SELECT metadata->>'ownerUserId' FROM channels
+             WHERE id = $1 AND kind = 'group' AND metadata->>'ownerUserId' IS NOT NULL",
+        )
+        .bind(msg.channel_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(owner) = owner else { return Ok(()) };
+        let origin = if msg.sender_kind == MessageSenderKind::User {
+            "user"
+        } else {
+            "bot"
+        };
+        for file in files {
+            let Some(sha) = file["sha256"]
+                .as_str()
+                .or_else(|| file["assetRef"].as_str()?.strip_prefix("asset:"))
+            else {
+                continue;
+            };
+            let name = file["fileName"].as_str().filter(|s| !s.is_empty());
+            let mime = file["mimeType"].as_str();
+            let tags = derive_library_system_tags(mime, name, "chat_attachment", false);
+            sqlx::query(
+                r#"
+                INSERT INTO library_entries (id, owner_id, group_channel_id, kind, source_kind,
+                    origin, title, file_name, asset_sha256, mime_type, system_tags)
+                SELECT $1, $2, $3, 'file', 'chat_attachment', $4,
+                       COALESCE($5, left(sha256, 8)), $5, sha256, COALESCE($6, mime_type), $7
+                FROM assets WHERE sha256 = $8
+                ON CONFLICT (group_channel_id, asset_sha256) WHERE group_channel_id IS NOT NULL
+                DO UPDATE SET title = EXCLUDED.title, file_name = EXCLUDED.file_name,
+                    mime_type = EXCLUDED.mime_type, origin = EXCLUDED.origin,
+                    system_tags = EXCLUDED.system_tags, trashed_at = NULL, trash_purge_at = NULL,
+                    updated_at = now()
+                "#,
+            )
+            .bind(new_uuid_v7())
+            .bind(&owner)
+            .bind(msg.channel_id)
+            .bind(origin)
+            .bind(name)
+            .bind(mime)
+            .bind(tags)
+            .bind(sha)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn get_entry_by_dedupe_key(
         &self,
         dedupe_key: &str,
@@ -160,6 +241,7 @@ impl LibraryRepo {
                 FROM library_entries
                 WHERE owner_id = $1
                   AND asset_sha256 = $2
+                  AND group_channel_id IS NULL
                   AND source_kind <> 'direct_upload'
                   AND archived_at IS NULL
                 ORDER BY created_at ASC

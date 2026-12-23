@@ -100,6 +100,16 @@ pub async fn get_panel_bot_handler(
     ))
 }
 
+pub async fn get_panel_group_handler(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(channel_id): Path<Uuid>,
+) -> ApiResult<Response> {
+    Ok(no_store_json(
+        crate::activity::panel::build_panel_group_runs(&state, &auth, channel_id).await?,
+    ))
+}
+
 pub async fn get_panel_task_handler(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,

@@ -182,6 +182,10 @@ pub fn build_api_router(state: AppState) -> Router {
             get(activity_routes::get_panel_bot_handler),
         )
         .route(
+            "/api/activity/panel/groups/{channel_id}",
+            get(activity_routes::get_panel_group_handler),
+        )
+        .route(
             "/api/activity/panel/tasks/{task_id}",
             get(activity_routes::get_panel_task_handler),
         )
