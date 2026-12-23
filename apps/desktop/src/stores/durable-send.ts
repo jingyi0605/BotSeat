@@ -18,10 +18,32 @@ import type {
   StagedAttachmentRef,
 } from "../lib/types";
 
-export interface IncomingAttachmentFile {
+export interface LocalIncomingAttachmentFile {
+  kind?: "local";
   name: string;
   mimeType: string;
   bytes: Uint8Array;
+}
+
+export interface PreuploadedIncomingAttachmentFile {
+  kind: "preuploaded";
+  name: string;
+  mimeType: string;
+  byteSize: number;
+  uploadedAssetSha256: string;
+  sourceLabel?: string;
+}
+
+export type IncomingAttachmentFile =
+  | LocalIncomingAttachmentFile
+  | PreuploadedIncomingAttachmentFile;
+
+export function getIncomingAttachmentByteSize(file: IncomingAttachmentFile): number {
+  return file.kind === "preuploaded" ? file.byteSize : file.bytes.byteLength;
+}
+
+function isStagedAttachmentRef(att: StagedAttachmentRef): att is StagedAttachmentRef & { stagingId: string } {
+  return att.storageKind !== "preuploaded" && typeof att.stagingId === "string" && att.stagingId.length > 0;
 }
 
 export interface EnqueueSendParams {
@@ -83,7 +105,7 @@ export class DurableSendScheduler {
   private readonly maxBackoffMs: number;
 
   private items: DurableSendEntry[] = [];
-  private flushing = false;
+  private flushPromise: Promise<void> | null = null;
   private dirty = false;
   private forceRescan = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -156,7 +178,9 @@ export class DurableSendScheduler {
     }
 
     if (readSucceeded) {
-      const referencedIds = this.items.flatMap((it) => it.attachments.map((a) => a.stagingId));
+      const referencedIds = this.items.flatMap((it) =>
+        it.attachments.filter(isStagedAttachmentRef).map((a) => a.stagingId),
+      );
       await this.bridge.durableSendPruneOrphans(this.scope, referencedIds).catch(() => 0);
     }
 
@@ -179,7 +203,11 @@ export class DurableSendScheduler {
     const incoming = params.attachments ?? [];
     const validation = validateAttachmentBatch(
       0,
-      incoming.map((f) => ({ name: f.name, size: f.bytes.byteLength, type: f.mimeType })),
+      incoming.map((f) => ({
+        name: f.name,
+        size: getIncomingAttachmentByteSize(f),
+        type: f.mimeType,
+      })),
     );
     if (!validation.ok) {
       const first = validation.errors[0];
@@ -189,19 +217,33 @@ export class DurableSendScheduler {
     const stagedRefs: StagedAttachmentRef[] = [];
     try {
       for (const file of incoming) {
-        const stagingId = createUuidV4();
-        const meta = await this.bridge.durableSendStageFile(this.scope, stagingId, file.bytes);
-        stagedRefs.push({
-          stagingId: meta.stagingId,
-          name: file.name,
-          mimeType: file.mimeType,
-          byteSize: meta.byteSize,
-          sha256: meta.sha256,
-        });
+        if (file.kind === "preuploaded") {
+          stagedRefs.push({
+            storageKind: "preuploaded",
+            name: file.name,
+            mimeType: file.mimeType,
+            byteSize: file.byteSize,
+            sha256: file.uploadedAssetSha256,
+            uploadedAssetSha256: file.uploadedAssetSha256,
+          });
+        } else {
+          const stagingId = createUuidV4();
+          const meta = await this.bridge.durableSendStageFile(this.scope, stagingId, file.bytes);
+          stagedRefs.push({
+            storageKind: "staged",
+            stagingId: meta.stagingId,
+            name: file.name,
+            mimeType: file.mimeType,
+            byteSize: meta.byteSize,
+            sha256: meta.sha256,
+          });
+        }
       }
     } catch (err) {
       for (const partial of stagedRefs) {
-        await this.bridge.durableSendDiscardStaged(this.scope, partial.stagingId).catch(() => {});
+        if (isStagedAttachmentRef(partial)) {
+          await this.bridge.durableSendDiscardStaged(this.scope, partial.stagingId).catch(() => {});
+        }
       }
       throw err;
     }
@@ -226,7 +268,9 @@ export class DurableSendScheduler {
       } catch (err) {
         // Roll back staged files so failed persist leaves no duplicate in memory
         for (const att of stagedRefs) {
-          await this.bridge.durableSendDiscardStaged(this.scope, att.stagingId).catch(() => {});
+          if (isStagedAttachmentRef(att)) {
+            await this.bridge.durableSendDiscardStaged(this.scope, att.stagingId).catch(() => {});
+          }
         }
         throw err;
       }
@@ -234,8 +278,9 @@ export class DurableSendScheduler {
       this.emitChange();
     }
 
-    // Do NOT override existing backoff for earlier failed head-of-line items
-    await this.flush(false);
+    // Trigger delivery in the background without blocking callers on network round-trips;
+    // do NOT override existing backoff for earlier failed head-of-line items.
+    void this.flush(false);
     return entry;
   }
 
@@ -268,7 +313,7 @@ export class DurableSendScheduler {
       this.emitChange();
     }
 
-    await this.flush(false);
+    void this.flush(false);
     return entry;
   }
 
@@ -278,10 +323,12 @@ export class DurableSendScheduler {
     this.items = this.items.filter((i) => i.nonce !== nonce);
     await this.persist();
     for (const att of target.attachments) {
-      await this.bridge.durableSendDiscardStaged(this.scope, att.stagingId).catch(() => {});
+      if (isStagedAttachmentRef(att)) {
+        await this.bridge.durableSendDiscardStaged(this.scope, att.stagingId).catch(() => {});
+      }
     }
     this.emitChange();
-    await this.flush(false);
+    void this.flush(false);
   }
 
   async retryNow(nonce?: string): Promise<void> {
@@ -300,114 +347,122 @@ export class DurableSendScheduler {
    */
   async flush(force = false): Promise<void> {
     if (this.disposed) return;
-    if (this.flushing) {
+    if (this.flushPromise) {
       this.dirty = true;
       if (force) this.forceRescan = true;
-      return;
+      return this.flushPromise;
     }
-    this.flushing = true;
-
+    const task = this.runFlush(force);
+    this.flushPromise = task;
     try {
-      let runForce = force;
-      do {
-        this.dirty = false;
-        const now = Date.now();
-        let earliestNextRetry = Number.POSITIVE_INFINITY;
-        const blockedChannels = new Set<string>();
+      await task;
+    } finally {
+      if (this.flushPromise === task) {
+        this.flushPromise = null;
+      }
+    }
+  }
 
-        for (const entry of [...this.items]) {
-          if (this.disposed) break;
-          if (blockedChannels.has(entry.channelId)) {
-            continue;
-          }
-          if (entry.status === "permanent_error") {
-            blockedChannels.add(entry.channelId);
-            continue;
-          }
-          if (!runForce && entry.nextAttemptAt > now) {
-            blockedChannels.add(entry.channelId);
-            earliestNextRetry = Math.min(earliestNextRetry, entry.nextAttemptAt);
-            continue;
-          }
+  private async runFlush(force: boolean): Promise<void> {
+    let runForce = force;
+    do {
+      this.dirty = false;
+      const now = Date.now();
+      let earliestNextRetry = Number.POSITIVE_INFINITY;
+      const blockedChannels = new Set<string>();
 
-          try {
-            // Step 1: Upload any staged attachments not yet uploaded (keyed by backend `sha256`)
-            if (entry.attachments.some((a) => !a.uploadedAssetSha256)) {
-              entry.status = "uploading";
-              this.emitChange();
-              for (const att of entry.attachments) {
-                if (att.uploadedAssetSha256) continue;
-                const rawBytes = await this.bridge.durableSendReadStaged(this.scope, att.stagingId);
-                const uploaded = await this.api.uploadAsset(att.name, att.mimeType, rawBytes);
-                att.uploadedAssetSha256 = uploaded.sha256;
-              }
-              await this.persist();
-            }
+      for (const entry of [...this.items]) {
+        if (this.disposed) break;
+        if (blockedChannels.has(entry.channelId)) {
+          continue;
+        }
+        if (entry.status === "permanent_error") {
+          blockedChannels.add(entry.channelId);
+          continue;
+        }
+        if (!runForce && entry.nextAttemptAt > now) {
+          blockedChannels.add(entry.channelId);
+          earliestNextRetry = Math.min(earliestNextRetry, entry.nextAttemptAt);
+          continue;
+        }
 
-            // Step 2: Send message with idempotent `clientId` + attachment descriptors
-            entry.status = "sending";
+        try {
+          // Step 1: Upload any staged attachments not yet uploaded (keyed by backend `sha256`)
+          if (entry.attachments.some((a) => !a.uploadedAssetSha256 && isStagedAttachmentRef(a))) {
+            entry.status = "uploading";
             this.emitChange();
-
-            const delivered = await this.api.sendChannelMessage(
-              entry.channelId,
-              entry.content,
-              entry.replyToId ?? null,
-              {
-                clientId: entry.nonce,
-                attachments: entry.attachments
-                  .filter((a) => Boolean(a.uploadedAssetSha256))
-                  .map((a) => ({
-                    sha256: a.uploadedAssetSha256!,
-                    fileName: a.name,
-                    mimeType: a.mimeType,
-                    byteSize: a.byteSize,
-                  })),
-              },
-            );
-
-            // Step 3: Remove from durable journal and clean up staged files
-            this.items = this.items.filter((i) => i.nonce !== entry.nonce);
-            await this.persist();
             for (const att of entry.attachments) {
+              if (att.uploadedAssetSha256 || !isStagedAttachmentRef(att)) continue;
+              const rawBytes = await this.bridge.durableSendReadStaged(this.scope, att.stagingId);
+              const uploaded = await this.api.uploadAsset(att.name, att.mimeType, rawBytes);
+              att.uploadedAssetSha256 = uploaded.sha256;
+            }
+            await this.persist();
+          }
+
+          // Step 2: Send message with idempotent `clientId` + attachment descriptors
+          entry.status = "sending";
+          this.emitChange();
+
+          const delivered = await this.api.sendChannelMessage(
+            entry.channelId,
+            entry.content,
+            entry.replyToId ?? null,
+            {
+              clientId: entry.nonce,
+              attachments: entry.attachments
+                .filter((a) => Boolean(a.uploadedAssetSha256))
+                .map((a) => ({
+                  sha256: a.uploadedAssetSha256!,
+                  fileName: a.name,
+                  mimeType: a.mimeType,
+                  byteSize: a.byteSize,
+                })),
+            },
+          );
+
+          // Step 3: Remove from durable journal and clean up staged files
+          this.items = this.items.filter((i) => i.nonce !== entry.nonce);
+          await this.persist();
+          for (const att of entry.attachments) {
+            if (isStagedAttachmentRef(att)) {
               await this.bridge.durableSendDiscardStaged(this.scope, att.stagingId).catch(() => {});
             }
-            this.emitChange();
-            this.onDelivered?.(delivered, entry);
-          } catch (err) {
-            blockedChannels.add(entry.channelId);
-            entry.lastError = err instanceof Error ? err.message : String(err);
-
-            if (isPermanentHttpError(err)) {
-              entry.status = "permanent_error";
-            } else {
-              entry.retryCount += 1;
-              entry.status = "failed";
-              const delay = Math.min(
-                this.baseBackoffMs * 2 ** Math.min(entry.retryCount - 1, 5),
-                this.maxBackoffMs,
-              );
-              entry.nextAttemptAt = Date.now() + delay;
-              earliestNextRetry = Math.min(earliestNextRetry, entry.nextAttemptAt);
-            }
-            await this.persist();
-            this.emitChange();
           }
-        }
+          this.emitChange();
+          this.onDelivered?.(delivered, entry);
+        } catch (err) {
+          blockedChannels.add(entry.channelId);
+          entry.lastError = err instanceof Error ? err.message : String(err);
 
-        if (!this.disposed && Number.isFinite(earliestNextRetry)) {
-          const waitMs = Math.max(100, earliestNextRetry - Date.now());
-          if (this.retryTimer) clearTimeout(this.retryTimer);
-          this.retryTimer = setTimeout(() => {
-            void this.flush(false);
-          }, waitMs);
+          if (isPermanentHttpError(err)) {
+            entry.status = "permanent_error";
+          } else {
+            entry.retryCount += 1;
+            entry.status = "failed";
+            const delay = Math.min(
+              this.baseBackoffMs * 2 ** Math.min(entry.retryCount - 1, 5),
+              this.maxBackoffMs,
+            );
+            entry.nextAttemptAt = Date.now() + delay;
+            earliestNextRetry = Math.min(earliestNextRetry, entry.nextAttemptAt);
+          }
+          await this.persist();
+          this.emitChange();
         }
+      }
 
-        runForce = this.forceRescan;
-        this.forceRescan = false;
-      } while (!this.disposed && this.dirty);
-    } finally {
-      this.flushing = false;
-    }
+      if (!this.disposed && Number.isFinite(earliestNextRetry)) {
+        const waitMs = Math.max(100, earliestNextRetry - Date.now());
+        if (this.retryTimer) clearTimeout(this.retryTimer);
+        this.retryTimer = setTimeout(() => {
+          void this.flush(false);
+        }, waitMs);
+      }
+
+      runForce = this.forceRescan;
+      this.forceRescan = false;
+    } while (!this.disposed && this.dirty);
   }
 
   dispose(): void {

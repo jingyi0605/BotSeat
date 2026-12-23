@@ -20,12 +20,15 @@ import {
   Copy,
   Eye,
   FileText,
+  HardDrive,
   OctagonX,
   Paperclip,
   RefreshCw,
   Reply,
+  Settings2,
   Share2,
   Sparkles,
+  Upload,
   Target,
   Users,
   X,
@@ -36,6 +39,12 @@ import {
   Button,
   Card,
   ContextMenuPopover,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   IconButton,
   MarkdownText,
   StatusDot,
@@ -55,15 +64,18 @@ import type {
   ChannelActivityRun,
   ChannelDetailSnapshot,
   ChatMessage,
+  ComposerStorageConnection,
   DurableSendEntry,
   PluginSkillSummary,
   PreviewDocumentTarget,
 } from "../../lib/types";
 import {
   DurableSendScheduler,
+  getIncomingAttachmentByteSize,
   useDurableSend,
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
+import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
 import { useConversationStop } from "./ConversationStop";
 import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
 import {
@@ -202,6 +214,10 @@ export interface ChatViewProps {
   onOpenActivity?: (target: { botId: string; runId: string | null }) => void;
   /** Syncs the polled channel activity back to workspace-level activeRuns state. */
   onActivityRunsChange?: (channelId: string, runs: ChannelActivityRun[]) => void;
+  /** Opens Plugin Center directly to the `category:storage` section. */
+  onOpenStoragePlugins?: () => void;
+  /** Incremented when Plugin Center closes so the composer refreshes storage drives. */
+  storageRefreshSeq?: number;
 }
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
@@ -232,6 +248,8 @@ export function ChatView({
   queuedPrompt,
   onOpenActivity,
   onActivityRunsChange,
+  onOpenStoragePlugins,
+  storageRefreshSeq = 0,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
@@ -288,6 +306,44 @@ export function ChatView({
   const [mentionQuery, setMentionQuery] = useState<ActiveMentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [pendingFiles, setPendingFiles] = useState<IncomingAttachmentFile[]>([]);
+  const [storageConnections, setStorageConnections] = useState<ComposerStorageConnection[]>([]);
+  const [activeStoragePicker, setActiveStoragePicker] =
+    useState<ComposerStorageConnection | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!api?.getPluginsComposer) return;
+    void api
+      .getPluginsComposer()
+      .then((res) => {
+        if (!cancelled) {
+          setStorageConnections(res.storageConnections ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setStorageConnections([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, storageRefreshSeq, refreshSeq]);
+
+  const handleActOnPluginWrite = useCallback(
+    async (action: "approve_once" | "approve_always" | "deny", approvalId: string) => {
+      if (!api) return;
+      if (action === "deny") {
+        if (!api.denyApprovalRequest) return;
+        await api.denyApprovalRequest(approvalId);
+      } else {
+        if (!api.approveApprovalRequest) return;
+        await api.approveApprovalRequest(approvalId, {
+          alwaysAllowTool: action === "approve_always",
+        });
+      }
+      setLocalRefreshSeq((s) => s + 1);
+    },
+    [api],
+  );
   const [attachError, setAttachError] = useState<string | null>(null);
   const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
   const [contextMenu, setContextMenu] = useState<{
@@ -1110,6 +1166,7 @@ export function ChatView({
                   disabled={enterprisePaused || !options.interactive}
                   onAction={(action) => handleCardAction(msg.id, action)}
                   onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
+                  onActOnPluginWrite={handleActOnPluginWrite}
                 />
               </div>
             )}
@@ -1608,8 +1665,13 @@ export function ChatView({
                 >
                   <FileText className="w-3 h-3 shrink-0" strokeWidth={1.75} />
                   <span className="truncate max-w-[140px]">{file.name}</span>
+                  {file.kind === "preuploaded" && file.sourceLabel && (
+                    <span className="text-micro text-[var(--text-tertiary)] truncate max-w-[80px]">
+                      · {file.sourceLabel}
+                    </span>
+                  )}
                   <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
-                    {formatByteSize(file.bytes.byteLength)}
+                    {formatByteSize(getIncomingAttachmentByteSize(file))}
                   </span>
                   <button
                     type="button"
@@ -1632,14 +1694,58 @@ export function ChatView({
               className="hidden"
               onChange={(e) => void handleFileSelection(e)}
             />
-            <IconButton
-              label={t("attachBtnLabel")}
-              size="sm"
-              disabled={enterprisePaused}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Paperclip strokeWidth={1.75} />
-            </IconButton>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <IconButton
+                  label={t("attachBtnLabel")}
+                  size="sm"
+                  disabled={enterprisePaused}
+                  data-testid="composer-attach-trigger"
+                >
+                  <Paperclip strokeWidth={1.75} />
+                </IconButton>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent side="top" align="start" className="min-w-[220px]">
+                <DropdownMenuItem
+                  icon={<Upload strokeWidth={1.75} />}
+                  onSelect={() => fileInputRef.current?.click()}
+                >
+                  {t("composerAttachLocalFile")}
+                </DropdownMenuItem>
+                {storageConnections.length > 0 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>{t("composerAttachStorageHeader")}</DropdownMenuLabel>
+                    {storageConnections.map((conn) => {
+                      const label =
+                        conn.accountLabel && conn.accountLabel !== conn.pluginName
+                          ? `${conn.pluginName} · ${conn.accountLabel}`
+                          : conn.pluginName;
+                      return (
+                        <DropdownMenuItem
+                          key={conn.connectionId}
+                          icon={<HardDrive strokeWidth={1.75} />}
+                          onSelect={() => setActiveStoragePicker(conn)}
+                        >
+                          {label}
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </>
+                )}
+                {onOpenStoragePlugins && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      icon={<Settings2 strokeWidth={1.75} />}
+                      onSelect={() => onOpenStoragePlugins()}
+                    >
+                      {t("composerAttachManageStorage")}
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
             <textarea
               ref={composerInputRef}
               rows={1}
@@ -1680,6 +1786,34 @@ export function ChatView({
           </div>
         </div>
       </form>
+
+      {activeStoragePicker && (
+        <RemoteFilePickerModal
+          open={Boolean(activeStoragePicker)}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setActiveStoragePicker(null);
+          }}
+          api={api}
+          connectionId={activeStoragePicker.connectionId}
+          connectionTitle={
+            activeStoragePicker.accountLabel &&
+            activeStoragePicker.accountLabel !== activeStoragePicker.pluginName
+              ? `${activeStoragePicker.pluginName} · ${activeStoragePicker.accountLabel}`
+              : activeStoragePicker.pluginName
+          }
+          capabilities={activeStoragePicker.capabilities}
+          locale={locale}
+          mode="files"
+          existingAttachmentCount={pendingFiles.length}
+          onFilesImported={(imported) => {
+            setPendingFiles((prev) => [...prev, ...imported]);
+          }}
+          onReauthorize={() => {
+            setActiveStoragePicker(null);
+            onOpenStoragePlugins?.();
+          }}
+        />
+      )}
 
       {exchange && exchangeMessages.length > 0 && (
         <A2AExchangeSheet

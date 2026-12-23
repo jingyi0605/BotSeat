@@ -676,7 +676,26 @@ export interface PluginConnectorSummary {
   storageCapabilities?: StorageCapabilities | null;
 }
 
-export type StorageProviderKind = "cloud_drive" | "nas" | "network_fs" | "photos";
+export type StorageProviderKind =
+  | "cloud_drive"
+  | "nas"
+  | "network_fs"
+  | "photos"
+  | "webdav"
+  | "onedrive"
+  | "google_drive"
+  | "baidu_netdisk"
+  | "aliyun_drive"
+  | "dropbox"
+  | "box"
+  | "alist"
+  | "nextcloud"
+  | "synology"
+  | "fnos"
+  | "smb"
+  | "nfs"
+  | "s3"
+  | "custom";
 
 export interface StorageCapabilities {
   list: boolean;

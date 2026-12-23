@@ -310,15 +310,27 @@ export function mapMetadataToInteractiveCard(
   if (metaType === "plugin-tool-write") {
     const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
     const cardState =
-      rawState === "approved" || rawState === "rejected" || rawState === "failed"
-        ? rawState
-        : "pending";
+      rawState === "approved" ||
+      rawState === "approved_once" ||
+      rawState === "approved_always"
+        ? "approved"
+        : rawState === "rejected" || rawState === "denied"
+          ? "rejected"
+          : rawState === "failed"
+            ? "failed"
+            : "pending";
     const argsObj = asOptionalRecord(meta.arguments);
     const argsPreview =
       typeof meta.argumentsPreview === "string"
         ? meta.argumentsPreview
         : argsObj
           ? JSON.stringify(argsObj, null, 2)
+          : null;
+    const summaryText =
+      typeof meta.storageSummary === "string"
+        ? meta.storageSummary
+        : typeof meta.summary === "string"
+          ? meta.summary
           : null;
     return {
       kind: "plugin_tool_write",
@@ -328,11 +340,12 @@ export function mapMetadataToInteractiveCard(
       pluginKey: typeof meta.pluginKey === "string" ? meta.pluginKey : null,
       toolName: typeof meta.toolName === "string" ? meta.toolName : "storage_write",
       botId: typeof meta.botId === "string" ? meta.botId : senderBotId,
-      storageSummary: typeof meta.storageSummary === "string" ? meta.storageSummary : null,
+      storageSummary: summaryText,
       argumentsPreview: argsPreview,
       cardState,
       isStorageWrite:
         meta.isStorageWrite === true ||
+        meta.approvalType === "storage_bot_write" ||
         (typeof meta.toolName === "string" && meta.toolName.startsWith("storage_")),
     };
   }
@@ -565,6 +578,12 @@ export interface WorkspaceApi {
     },
   ): Promise<StorageListResult>;
   getStorageThumbnailUrl?(connectionId: string, itemId: string, rootId?: string): string;
+  fetchStorageThumbnailBlobUrl?(
+    connectionId: string,
+    itemId: string,
+    rootId?: string,
+    signal?: AbortSignal,
+  ): Promise<string | null>;
   importStorageFiles?(
     connectionId: string,
     items: StorageImportRequestItem[],
@@ -2774,7 +2793,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     if (params?.parentId) qs.set("parentId", params.parentId);
     if (params?.cursor) qs.set("cursor", params.cursor);
     if (typeof params?.limit === "number") qs.set("limit", String(params.limit));
-    if (params?.q) qs.set("q", params.q);
+    if (params?.q) qs.set("query", params.q);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const raw = await this.request<Record<string, unknown>>(
       `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/entries${suffix}`,
@@ -2787,6 +2806,29 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const qs = new URLSearchParams({ itemId });
     if (rootId) qs.set("rootId", rootId);
     return `${this.baseUrl}/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/thumbnail?${qs.toString()}`;
+  }
+
+  async fetchStorageThumbnailBlobUrl(
+    connectionId: string,
+    itemId: string,
+    rootId?: string,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const url = this.getStorageThumbnailUrl(connectionId, itemId, rootId);
+    try {
+      const res = await this.fetchImpl(url, {
+        method: "GET",
+        headers: this.buildHeaders({ Accept: "image/*" }),
+        credentials: "include",
+        signal,
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) return null;
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
   }
 
   async importStorageFiles(
@@ -2985,25 +3027,43 @@ function normalizeStorageListResult(
   };
 }
 
-function normalizeComposerStorageConnection(raw: unknown): ComposerStorageConnection {
+function extractLocalizedLabel(raw: unknown, fallback: string): string {
+  if (typeof raw === "string" && raw.trim()) return raw;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const o = raw as Record<string, unknown>;
+    const zh = typeof o.zhCn === "string" && o.zhCn.trim() ? o.zhCn : "";
+    const en = typeof o.en === "string" && o.en.trim() ? o.en : "";
+    return zh || en || fallback;
+  }
+  return fallback;
+}
+
+export function normalizeComposerStorageConnection(raw: unknown): ComposerStorageConnection {
   const r = asRecord(raw);
+  const pluginKey = String(r.pluginKey ?? "");
+  const rawIcon = r.iconUrl ?? r.icon;
   return {
     connectionId: String(r.connectionId ?? ""),
-    pluginKey: String(r.pluginKey ?? ""),
-    pluginName: String(r.pluginName ?? r.pluginKey ?? ""),
+    pluginKey,
+    pluginName: extractLocalizedLabel(r.pluginName, pluginKey),
     accountLabel: String(r.accountLabel ?? ""),
     providerKind: (typeof r.providerKind === "string"
       ? r.providerKind
       : "nas") as ComposerStorageConnection["providerKind"],
     capabilities: normalizeStorageCapabilities(r.capabilities),
-    icon: typeof r.icon === "string" ? r.icon : null,
+    icon: typeof rawIcon === "string" ? rawIcon : null,
   };
 }
 
-function normalizeStorageBotAccess(
+export function normalizeStorageBotAccess(
   raw: Record<string, unknown>,
   fallbackConnectionId: string,
 ): StorageBotAccessSnapshot {
+  const grants = Array.isArray(raw.grants)
+    ? (raw.grants as StorageBotAccessSnapshot["grants"])
+    : raw.grant && typeof raw.grant === "object" && !Array.isArray(raw.grant)
+      ? [raw.grant as StorageBotAccessSnapshot["grants"][number]]
+      : [];
   return {
     connectionId:
       typeof raw.connectionId === "string" ? raw.connectionId : fallbackConnectionId,
@@ -3011,9 +3071,7 @@ function normalizeStorageBotAccess(
     accountLabel: typeof raw.accountLabel === "string" ? raw.accountLabel : "",
     capabilities: normalizeStorageCapabilities(raw.capabilities),
     enterpriseLocked: raw.enterpriseLocked === true ? true : undefined,
-    grants: Array.isArray(raw.grants)
-      ? (raw.grants as StorageBotAccessSnapshot["grants"])
-      : [],
+    grants,
   };
 }
 

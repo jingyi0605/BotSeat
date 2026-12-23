@@ -28,6 +28,10 @@ export interface ChatCardRendererProps {
   disabled?: boolean;
   onAction: (action: Record<string, unknown>) => Promise<void>;
   onSubmitSecret?: (payload: SecretSubmissionPayload) => Promise<void>;
+  onActOnPluginWrite?: (
+    action: "approve_once" | "approve_always" | "deny",
+    approvalId: string,
+  ) => Promise<void>;
 }
 
 /**
@@ -42,6 +46,7 @@ export function ChatCardRenderer({
   disabled = false,
   onAction,
   onSubmitSecret,
+  onActOnPluginWrite,
 }: ChatCardRendererProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [busy, setBusy] = useState(false);
@@ -421,6 +426,99 @@ export function ChatCardRenderer({
           >
             {t("cardHandoffResumeBtn")}
           </Button>
+        )}
+      </Card>
+    );
+  }
+
+  if (card.kind === "plugin_tool_write") {
+    const isPending = card.cardState === "pending";
+    const statusTone =
+      card.cardState === "approved"
+        ? "success"
+        : card.cardState === "rejected" || card.cardState === "failed"
+          ? "danger"
+          : "warning";
+    const statusLabel =
+      card.cardState === "approved"
+        ? t("cardPluginWriteApproved")
+        : card.cardState === "rejected"
+          ? t("cardPluginWriteRejected")
+          : card.cardState === "failed"
+            ? t("cardPluginWriteFailed")
+            : t("cardPluginWritePending");
+
+    const handleWriteDecision = async (action: "approve_once" | "approve_always" | "deny") => {
+      if (!card.approvalId || !onActOnPluginWrite) return;
+      setBusy(true);
+      try {
+        await onActOnPluginWrite(action, card.approvalId);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return (
+      <Card accentStripe={statusTone} className="p-4 space-y-3" data-testid="card-plugin-tool-write">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2.5">
+            <span className="bs-card-icon" data-tone={statusTone}>
+              <ShieldAlert strokeWidth={1.75} />
+            </span>
+            <div>
+              <div className="text-h3 text-[var(--text-primary)]">
+                {card.isStorageWrite
+                  ? t("cardPluginWriteStorageTitle")
+                  : t("cardPluginWriteGenericTitle")}
+              </div>
+              <div className="text-caption text-[var(--text-secondary)]">
+                {card.storageSummary || `${card.pluginKey ? `${card.pluginKey}:` : ""}${card.toolName}`}
+              </div>
+            </div>
+          </div>
+          <Badge tone={statusTone} dot>
+            {statusLabel}
+          </Badge>
+        </div>
+
+        {card.argumentsPreview && (
+          <pre className="px-3 py-2 rounded-[var(--radius-sm)] bg-[var(--code-block-bg)] font-mono text-caption text-[var(--text-secondary)] overflow-x-auto max-h-40 whitespace-pre-wrap break-all">
+            {card.argumentsPreview}
+          </pre>
+        )}
+
+        {isPending && card.approvalId && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busy}
+              disabled={disabled || !onActOnPluginWrite}
+              onClick={() => void handleWriteDecision("approve_once")}
+            >
+              {t("cardPluginWriteApproveOnce")}
+            </Button>
+            {card.isStorageWrite && (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={busy}
+                disabled={disabled || !onActOnPluginWrite}
+                onClick={() => void handleWriteDecision("approve_always")}
+              >
+                {t("cardPluginWriteApproveAlwaysStorage")}
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              loading={busy}
+              disabled={disabled || !onActOnPluginWrite}
+              onClick={() => void handleWriteDecision("deny")}
+            >
+              {t("cardPluginWriteDeny")}
+            </Button>
+          </div>
         )}
       </Card>
     );
