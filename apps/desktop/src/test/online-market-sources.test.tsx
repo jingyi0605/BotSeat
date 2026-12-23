@@ -118,6 +118,37 @@ describe("Online market — ModelScope (Chinese) source", () => {
     expect(within(page).getByText("upstream 503")).toBeInTheDocument();
     expect(within(page).getByRole("button", { name: "安装" })).toBeDisabled();
   });
+
+  it("shows a floating spinning overlay and dims stale results while searching again", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const real = api.getOnlineDirectory.bind(api);
+    let releaseSearch: (() => void) | null = null;
+    vi.spyOn(api, "getOnlineDirectory").mockImplementation(async (params) => {
+      if (params?.q === "思源") {
+        await new Promise<void>((resolve) => {
+          releaseSearch = resolve;
+        });
+      }
+      return real(params);
+    });
+    renderExplore(api);
+
+    // Wait for initial browse items to render so the grid is populated.
+    await screen.findByRole("button", { name: "Context7 Docs" });
+    expect(screen.queryByTestId("online-search-overlay")).toBeNull();
+
+    // Start a new search while stale results are on screen.
+    await search("思源");
+    const overlay = await screen.findByTestId("online-search-overlay");
+    expect(overlay).toHaveTextContent("正在搜索在线应用…");
+    expect(overlay.querySelector(".bs-spinner")).not.toBeNull();
+    expect(overlay.closest(".bs-explore-results")).toHaveAttribute("data-searching", "true");
+
+    // Once the search settles, the overlay clears and new results replace the old ones.
+    releaseSearch!();
+    await screen.findByRole("button", { name: "思源笔记 MCP" });
+    await waitFor(() => expect(screen.queryByTestId("online-search-overlay")).toBeNull());
+  });
 });
 
 describe("Online market — Pipedream / Composio discovered before any account exists", () => {
@@ -175,7 +206,54 @@ describe("Online market — Pipedream / Composio discovered before any account e
     expect(within(page).queryByTestId("online-app-platform")).toBeNull();
     expect(within(page).getByRole("button", { name: "安装" })).toBeEnabled();
   });
+
+  it("tracks installed status per Composio app so installing one does not lock out others", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.saveManagedCatalogConfig({
+      composio: { mode: "personal_mcp", apiKey: "ck_demo" },
+    });
+    renderExplore(api);
+
+    await search("slack");
+    await waitFor(() => expect(resultCards("Slack")).toHaveLength(2));
+    fireEvent.click(resultCards("Slack").find((c) => within(c).queryByText("Composio"))!);
+    const page = await screen.findByTestId("online-app-detail");
+    const installBtn = within(page).getByRole("button", { name: "安装" });
+    await waitFor(() => expect(installBtn).toBeEnabled());
+    fireEvent.click(installBtn);
+
+    // Return to Explore and search another Composio app (Notion): it must remain installable.
+    const nav = await screen.findByRole("navigation", { name: "插件中心" });
+    fireEvent.click(within(nav).getByRole("button", { name: /在线市场/ }));
+    await search("notion");
+    await waitFor(() =>
+      expect(resultCards("Notion").some((c) => within(c).queryByText("Composio"))).toBe(true),
+    );
+    const composioNotion = resultCards("Notion").find((c) => within(c).queryByText("Composio"))!;
+    expect(within(composioNotion).queryByText("已安装")).toBeNull();
+    fireEvent.click(composioNotion);
+    const notionPage = await screen.findByTestId("online-app-detail");
+    await waitFor(() =>
+      expect(within(notionPage).getByRole("button", { name: "安装" })).toBeEnabled(),
+    );
+  });
 });
+
+/** jsdom in this setup exposes no `localStorage`; install a small in-memory one. */
+function installFakeLocalStorage() {
+  const store = new Map<string, string>();
+  const fake: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (key) => store.get(key) ?? null,
+    key: (index) => Array.from(store.keys())[index] ?? null,
+    removeItem: (key) => void store.delete(key),
+    setItem: (key, value) => void store.set(key, String(value)),
+  };
+  Object.defineProperty(window, "localStorage", { value: fake, configurable: true });
+}
 
 describe("Online market — cached app count", () => {
   beforeEach(() => {
@@ -239,22 +317,6 @@ describe("Online market — cached app count", () => {
       const spy = vi.spyOn(api, "getOnlineDirectoryStats");
       spy.mockResolvedValueOnce({
         total: 16841,
-/** jsdom in this setup exposes no `localStorage`; install a small in-memory one. */
-function installFakeLocalStorage() {
-  const store = new Map<string, string>();
-  const fake: Storage = {
-    get length() {
-      return store.size;
-    },
-    clear: () => store.clear(),
-    getItem: (key) => store.get(key) ?? null,
-    key: (index) => Array.from(store.keys())[index] ?? null,
-    removeItem: (key) => void store.delete(key),
-    setItem: (key, value) => void store.set(key, String(value)),
-  };
-  Object.defineProperty(window, "localStorage", { value: fake, configurable: true });
-}
-
         sources: [
           { source: "mcp_registry", count: null },
           { source: "modelscope", count: 13623 },
@@ -299,7 +361,6 @@ function installFakeLocalStorage() {
     const pop = await screen.findByTestId("online-stats-popover");
     expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("统计中…");
   });
-});
 
   it("shows a dash instead of Counting when a source is missing and no refresh is running", async () => {
     const api = new DemoWorkspaceApi("personal");
@@ -374,3 +435,4 @@ function installFakeLocalStorage() {
     expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("100,000+");
     expect(within(pop).getByText("合计").nextSibling).toHaveTextContent("119,157+");
   });
+});

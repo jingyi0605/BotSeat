@@ -1704,6 +1704,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   pcConnSecretUndoClear: "Undo",
   pcConnSecretWillClear: "Stored secret will be cleared on save",
   pcConnFieldRequired: "This field is required",
+  pcExploreSearching: "Searching online apps…",
   pcConnFieldInvalidUrl: "Enter a valid http:// or https:// URL",
   pcConnFieldInvalidEmail: "Enter a valid email address",
   pcConnAccountAdd: "Add account",

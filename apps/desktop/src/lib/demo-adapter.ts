@@ -3118,22 +3118,25 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         ? managedNames
             .filter((n) => n.toLowerCase().includes(q))
             .flatMap((name) =>
-              (["pipedream", "composio"] as const).map((source) => ({
-                id: `${source}:${name.toLowerCase()}`,
-                source,
-                title: name,
-                description: `Connect ${name} through your ${source === "pipedream" ? "Pipedream" : "Composio"} account`,
-                descriptionZh: `通过 ${source === "pipedream" ? "Pipedream" : "Composio"} 账号接入 ${name} 的常用工具与操作。`,
-                version: "1.0.0",
-                websiteUrl:
-                  source === "pipedream"
-                    ? `https://pipedream.com/apps/${name.toLowerCase()}`
-                    : "https://app.composio.dev",
-                installKind: source === "pipedream" ? ("pipedream_oauth" as const) : ("composio_oauth" as const),
-                appSlug: name.toLowerCase(),
-                fields: [],
-                installed: false,
-              })),
+              (["pipedream", "composio"] as const).map((source) => {
+                const slug = name.toLowerCase();
+                return {
+                  id: `${source}:${slug}`,
+                  source,
+                  title: name,
+                  description: `Connect ${name} through your ${source === "pipedream" ? "Pipedream" : "Composio"} account`,
+                  descriptionZh: `通过 ${source === "pipedream" ? "Pipedream" : "Composio"} 账号接入 ${name} 的常用工具与操作。`,
+                  version: "1.0.0",
+                  websiteUrl:
+                    source === "pipedream"
+                      ? `https://pipedream.com/apps/${slug}`
+                      : "https://app.composio.dev",
+                  installKind: source === "pipedream" ? ("pipedream_oauth" as const) : ("composio_oauth" as const),
+                  appSlug: slug,
+                  fields: [],
+                  installed: installedIds.has(`${source}.${slug}`),
+                };
+              }),
             )
         : [];
     const registryItems = hasCjk ? [] : catalog.filter(matches);
@@ -3197,11 +3200,15 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async installOnlineApp(input: InstallOnlineAppInput): Promise<PluginCenterSnapshot> {
-    const slug = input.app.id
-      .replace(/^mcp-registry:/, "")
-      .replace(/[^a-z0-9]+/gi, "-")
-      .toLowerCase();
-    const id = `custom-mcp.${slug}`;
+    const id =
+      input.app.installKind === "pipedream_oauth"
+        ? `pipedream.${(input.app.appSlug ?? input.app.title).toLowerCase()}`
+        : input.app.installKind === "composio_oauth"
+          ? `composio.${(input.app.appSlug ?? input.app.title).toLowerCase()}`
+          : `custom-mcp.${input.app.id
+              .replace(/^mcp-registry:/, "")
+              .replace(/[^a-z0-9]+/gi, "-")
+              .toLowerCase()}`;
     if (!this.pluginCenter.plugins.some((p) => p.id === id)) {
       this.pluginCenter.plugins.unshift({
         id,

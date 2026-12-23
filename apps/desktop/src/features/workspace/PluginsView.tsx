@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type FormEvent,
@@ -148,6 +149,7 @@ export function PluginsView({
   const [onlineNextCursor, setOnlineNextCursor] = useState<string | null>(null);
   const [onlineHasMore, setOnlineHasMore] = useState(false);
   const [onlineLoading, setOnlineLoading] = useState(false);
+  const [onlineAppending, setOnlineAppending] = useState(false);
   const [onlineError, setOnlineError] = useState<string | null>(null);
   // Set once the first request settles, so an empty result is not mistaken for "never loaded".
   const [onlineLoaded, setOnlineLoaded] = useState(false);
@@ -156,11 +158,14 @@ export function PluginsView({
   const [onlineSelected, setOnlineSelected] = useState<OnlineDirectoryApp | null>(null);
   // Cached app count of the online market (server refreshes it daily).
   const onlineStats = useOnlineDirectoryStats(api?.getOnlineDirectoryStats ? api : null);
+  const onlineReqSeqRef = useRef(0);
 
   const loadOnlineDirectory = useCallback(
     async (q: string, cursor?: string, append = false) => {
       if (!api?.getOnlineDirectory) return;
+      const reqId = ++onlineReqSeqRef.current;
       setOnlineLoading(true);
+      setOnlineAppending(append);
       setOnlineError(null);
       try {
         const page = await api.getOnlineDirectory({
@@ -168,6 +173,7 @@ export function PluginsView({
           cursor,
           limit: 24,
         });
+        if (reqId !== onlineReqSeqRef.current) return;
         setOnlineItems((prev) => {
           if (!append) return page.items;
           const seen = new Set(prev.map((i) => i.id));
@@ -178,10 +184,14 @@ export function PluginsView({
         setOnlineFailedSources(page.failedSources ?? []);
         setOnlineAppliedQuery(q.trim());
       } catch (err) {
+        if (reqId !== onlineReqSeqRef.current) return;
         setOnlineError(err instanceof Error ? err.message : String(err));
       } finally {
-        setOnlineLoading(false);
-        setOnlineLoaded(true);
+        if (reqId === onlineReqSeqRef.current) {
+          setOnlineLoading(false);
+          setOnlineAppending(false);
+          setOnlineLoaded(true);
+        }
       }
     },
     [api],
@@ -578,16 +588,6 @@ export function PluginsView({
               {t("pcExploreSearchBtn")}
             </Button>
           </div>
-          <Button
-            size="sm"
-            variant="primary"
-            loading={onlineLoading && onlineItems.length === 0}
-            leftIcon={<Search className="h-3.5 w-3.5" />}
-            onClick={() => void loadOnlineDirectory(onlineQuery)}
-          >
-            {t("pcExploreSearchBtn")}
-          </Button>
-        </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           {EXPLORE_SHORTCUTS.map((kw) => {
@@ -638,11 +638,14 @@ export function PluginsView({
         </Banner>
       )}
 
-      {onlineLoading && onlineItems.length === 0 ? (
-        <div className="flex justify-center py-16">
-          <Spinner size={20} />
+      {(!onlineLoaded || onlineSearching) && onlineItems.length === 0 && !onlineError ? (
+        <div className="flex justify-center py-16" data-testid="online-search-overlay" role="status">
+          <div className="bs-explore-search-pill bs-glass-overlay">
+            <Spinner size={16} className="text-[var(--accent)]" />
+            <span>{t("pcExploreSearching")}</span>
+          </div>
         </div>
-      ) : onlineItems.length === 0 ? (
+      ) : !onlineError && onlineItems.length === 0 ? (
         <EmptyState icon={<Globe strokeWidth={1.6} />} title={t("pcExploreEmpty")} />
       ) : onlineItems.length > 0 ? (
         <div
@@ -720,7 +723,8 @@ export function PluginsView({
               <Button
                 size="sm"
                 variant="secondary"
-                loading={onlineLoading}
+                loading={onlineLoadingMore}
+                disabled={onlineSearching}
                 onClick={() =>
                   void loadOnlineDirectory(onlineAppliedQuery, onlineNextCursor, true)
                 }
@@ -729,10 +733,11 @@ export function PluginsView({
               </Button>
             </div>
           )}
-        </>
-      )}
+        </div>
+      ) : null}
     </div>
-  );
+    );
+  };
 
   const renderInstalled = () => {
     if (!installedList.length) {
@@ -1096,7 +1101,13 @@ export function PluginsView({
         bridge={bridge}
         locale={locale}
         busy={busy === "online-install"}
-        onOpenChange={(open) => !open && setOnlineSelected(null)}
+        installError={actionError}
+        onOpenChange={(open) => {
+          if (!open) {
+            setOnlineSelected(null);
+            setActionError(null);
+          }
+        }}
         onInstall={async (target, values, confirmLocalPackage, platform) => {
           if (!api?.installOnlineApp || !onlineSelected) return;
           const ok = await mutate("online-install", async () => {
@@ -2818,6 +2829,7 @@ function OnlineAppInstallModal({
   bridge,
   locale,
   busy,
+  installError,
   onOpenChange,
   onInstall,
 }: {
@@ -2826,6 +2838,7 @@ function OnlineAppInstallModal({
   bridge?: HostBridge;
   locale: Locale;
   busy: boolean;
+  installError?: string | null;
   onOpenChange: (open: boolean) => void;
   onInstall: (
     app: OnlineDirectoryApp,
@@ -2846,6 +2859,7 @@ function OnlineAppInstallModal({
   const [detailError, setDetailError] = useState<string | null>(null);
   // Pipedream / Composio account credentials are only asked for once an app is being added.
   const [platformStatus, setPlatformStatus] = useState<ManagedCatalogConfigView | null>(null);
+  const [platformLoading, setPlatformLoading] = useState(false);
   const [platformValues, setPlatformValues] = useState<Record<string, string>>({});
   const [platformGuideOpen, setPlatformGuideOpen] = useState(false);
 
@@ -2889,15 +2903,20 @@ function OnlineAppInstallModal({
       (listApp.installKind !== "pipedream_oauth" && listApp.installKind !== "composio_oauth") ||
       !api?.getManagedCatalogConfig
     ) {
+      setPlatformLoading(false);
       return;
     }
     let cancelled = false;
+    setPlatformLoading(true);
     api
       .getManagedCatalogConfig()
       .then((status) => {
         if (!cancelled) setPlatformStatus(status);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setPlatformLoading(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -2921,6 +2940,10 @@ function OnlineAppInstallModal({
     setOauthError(null);
     setOauthNotice(null);
     try {
+      if (platformMissing && platformPayload && api?.saveManagedCatalogConfig) {
+        const updated = await api.saveManagedCatalogConfig(platformPayload);
+        setPlatformStatus(updated);
+      }
       if (app.installKind === "pipedream_oauth" && api?.createPipedreamConnectToken) {
         const res = await api.createPipedreamConnectToken(app.appSlug ?? undefined);
         if (res.connectLinkUrl) {
@@ -2979,6 +3002,7 @@ function OnlineAppInstallModal({
     !app.installed &&
     !detailLoading &&
     !detailError &&
+    !platformLoading &&
     app.installKind !== "unsupported" &&
     !missingRequired &&
     (app.installKind !== "local_package" || confirmLocal) &&
@@ -3079,6 +3103,11 @@ function OnlineAppInstallModal({
 
           <div className="bs-plugin-detail-scroll">
             <div className="bs-plugin-detail-inner">
+              {installError && (
+                <Banner tone="danger" data-testid="online-install-error">
+                  {installError}
+                </Banner>
+              )}
               <div className="bs-plugin-detail-hero">
                 <div className="flex items-start gap-4 min-w-0 flex-1">
                   <OnlineAppIcon app={app} size="lg" />
@@ -3268,6 +3297,7 @@ function OnlineAppInstallModal({
                         size="sm"
                         variant="secondary"
                         loading={oauthBusy}
+                        disabled={platformLoading || (platformMissing && !platformFilled)}
                         leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
                         onClick={() => void handleOAuthLogin()}
                       >

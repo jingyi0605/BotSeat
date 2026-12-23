@@ -1691,6 +1691,7 @@ export const ZH_CN = {
   pcConnSecretUndoClear: "撤销清除",
   pcConnSecretWillClear: "保存后将清除已存密钥",
   pcConnFieldRequired: "请填写此必填项",
+  pcExploreSearching: "正在搜索在线应用…",
   pcConnFieldInvalidUrl: "请输入有效的 http:// 或 https:// 地址",
   pcConnFieldInvalidEmail: "请输入有效的邮箱地址",
   pcConnAccountAdd: "添加账号",
