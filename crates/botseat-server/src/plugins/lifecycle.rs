@@ -16,7 +16,10 @@ use botseat_core::models::{
     NewEvent, PluginConnection, PluginDraft, PluginInstallation, PluginSource,
 };
 use botseat_db::{EventLogRepo, Spec010PluginRepo};
-use botseat_plugins::connectors::{builtin_plugin_catalog, find_builtin_manifest};
+use botseat_plugins::connectors::{
+    FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES, builtin_plugin_catalog, find_builtin_manifest,
+    plugin_category,
+};
 use botseat_plugins::custom_mcp::{
     CustomMcpTransport, ensure_stdio_confirmed, parse_custom_mcp_json,
 };
@@ -40,28 +43,110 @@ use crate::plugins::connection_visible_to;
 use crate::state::AppState;
 
 /// `GET /api/plugins`
+///
+/// Returns marketplace cards for every built-in plugin plus any installed third-party
+/// package, enriched with category, auth kind, capability counts and the aggregate
+/// connection status of the caller's visible connections.
 pub async fn list_plugins(
     State(state): State<AppState>,
-    Extension(_auth): Extension<AuthContext>,
+    Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let installed = repo.list_installations().await?;
-    let installed_keys: BTreeSet<&str> = installed.iter().map(|i| i.plugin_key.as_str()).collect();
-    let catalog: Vec<Value> = builtin_plugin_catalog()
+    let connections: Vec<PluginConnection> = repo
+        .list_connections(None)
+        .await?
         .into_iter()
-        .map(|m| {
-            let is_installed = installed_keys.contains(m.key.as_str());
-            json!({
-                "key": m.key,
-                "version": m.version,
-                "name": m.name,
-                "description": m.description,
-                "personalModeOnly": m.personal_mode_only,
-                "installed": is_installed,
-            })
-        })
+        .filter(|c| connection_visible_to(c, &auth))
         .collect();
-    Ok(Json(json!({ "plugins": catalog, "installed": installed })))
+    let installed_keys: BTreeSet<&str> = installed.iter().map(|i| i.plugin_key.as_str()).collect();
+    let builtin = builtin_plugin_catalog();
+    let builtin_keys: BTreeSet<String> = builtin.iter().map(|m| m.key.clone()).collect();
+    let mut catalog: Vec<Value> = builtin
+        .iter()
+        .map(|m| plugin_card(m, installed_keys.contains(m.key.as_str()), &connections))
+        .collect();
+    for inst in installed
+        .iter()
+        .filter(|i| !builtin_keys.contains(&i.plugin_key))
+    {
+        if let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest.clone()) {
+            catalog.push(plugin_card(&manifest, true, &connections));
+        }
+    }
+    Ok(Json(json!({
+        "plugins": catalog,
+        "categories": PLUGIN_CATEGORIES,
+        "installed": installed,
+    })))
+}
+
+/// Marketplace card JSON for one manifest (legacy fields kept for older clients).
+fn plugin_card(m: &PluginManifest, installed: bool, connections: &[PluginConnection]) -> Value {
+    let auth_kind = if m.connections.iter().any(|c| c.device_link.is_some()) {
+        "qr"
+    } else if m.connections.iter().any(|c| c.auth == ConnectorAuth::Oauth) {
+        "oauth"
+    } else if m.connections.iter().any(|c| c.auth == ConnectorAuth::Token)
+        || m.setup_fields.iter().any(|f| f.secret)
+        || m.connections
+            .iter()
+            .filter_map(|c| c.setup.as_ref())
+            .any(|s| s.fields.iter().any(|f| f.secret))
+    {
+        "api_key"
+    } else {
+        "none"
+    };
+    let own: Vec<&PluginConnection> = connections
+        .iter()
+        .filter(|c| c.plugin_key == m.key)
+        .collect();
+    // Custom MCP packages declare no tools in the manifest; their bot-visible tools
+    // live in each connection's discovered `tool_snapshot`.
+    let manifest_tools = m
+        .connections
+        .iter()
+        .flat_map(|c| c.tools.iter())
+        .filter(|t| !t.host_only)
+        .count();
+    let tool_count = if manifest_tools > 0 {
+        manifest_tools
+    } else {
+        own.iter()
+            .filter_map(|c| c.config.get("tool_snapshot").and_then(Value::as_array))
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+    };
+    let statuses: Vec<PluginConnectionStatus> = own.iter().map(|c| c.status).collect();
+    let connection_status = [
+        PluginConnectionStatus::Ready,
+        PluginConnectionStatus::NeedsAuth,
+        PluginConnectionStatus::Error,
+        PluginConnectionStatus::Revoked,
+        PluginConnectionStatus::Disconnected,
+    ]
+    .into_iter()
+    .find(|s| statuses.contains(s));
+    json!({
+        "key": m.key,
+        "version": m.version,
+        "name": m.name,
+        "description": m.description,
+        "personalModeOnly": m.personal_mode_only,
+        "installed": installed,
+        "logoUrl": m.icon_data_url,
+        "category": plugin_category(&m.key),
+        "featured": FEATURED_PLUGIN_KEYS.contains(&m.key.as_str()),
+        "authKind": auth_kind,
+        "components": m.components,
+        "toolCount": tool_count,
+        "skillCount": m.skills.len(),
+        "connectionCount": statuses.len(),
+        "connectionStatus": connection_status,
+        "connected": connection_status == Some(PluginConnectionStatus::Ready),
+    })
 }
 
 /// `GET /api/plugin-management`
@@ -135,14 +220,26 @@ pub async fn install_plugin(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<InstallPluginRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let repo = Spec010PluginRepo::new(state.pool.clone());
     let manifest = match (req.manifest, req.plugin_key) {
         (Some(m), _) => m,
-        (None, Some(key)) => find_builtin_manifest(&key).ok_or_else(|| {
-            ApiError::not_found(
-                "plugin_not_found",
-                format!("Built-in plugin '{key}' not found"),
-            )
-        })?,
+        (None, Some(key)) => match find_builtin_manifest(&key) {
+            Some(m) => m,
+            None => {
+                let existing_inst = repo.get_installation(&key).await?.ok_or_else(|| {
+                    ApiError::not_found(
+                        "plugin_not_found",
+                        format!("Plugin '{key}' not found in built-in catalog or installations"),
+                    )
+                })?;
+                serde_json::from_value::<PluginManifest>(existing_inst.manifest).map_err(|e| {
+                    ApiError::bad_request(
+                        "invalid_manifest",
+                        format!("Stored manifest for '{key}' is invalid: {e}"),
+                    )
+                })?
+            }
+        },
         (None, None) => {
             return Err(ApiError::bad_request(
                 "invalid_manifest",
@@ -157,7 +254,6 @@ pub async fn install_plugin(
         PluginPolicyAction::InstallPlugin,
     )?;
 
-    let repo = Spec010PluginRepo::new(state.pool.clone());
     let existing_envs = collect_existing_global_envs(&repo, Some(&manifest.key)).await?;
     validate_manifest(&manifest, &existing_envs)?;
 
@@ -234,17 +330,35 @@ pub async fn install_plugin(
             })
             .collect();
         let visible = filter_bot_visible_tools(Some(conn_def), &discovered);
+        let mut conn_config = json!({
+            "ownerUserId": auth.user_id,
+            "values": {},
+            "tool_snapshot": visible,
+            "runtime_generation": 1,
+        });
+        // Preserve custom MCP transport target (`url` / `command` / `args`) when recreating a
+        // default connection for non-built-in packages so connect & invoke continue to work.
+        if find_builtin_manifest(&manifest.key).is_none()
+            && let Some(obj) = conn_config.as_object_mut()
+        {
+            if let Some(ref endpoint) = conn_def.endpoint
+                && !endpoint.trim().is_empty()
+            {
+                obj.insert("url".to_owned(), json!(endpoint));
+            }
+            if let Some(ref command) = conn_def.command
+                && !command.trim().is_empty()
+            {
+                obj.insert("command".to_owned(), json!(command));
+                obj.insert("args".to_owned(), json!(conn_def.args));
+            }
+        }
         let conn = PluginConnection {
             id: new_uuid_v7(),
             plugin_key: manifest.key.clone(),
             account_label: manifest.name.en.clone(),
             status: PluginConnectionStatus::Disconnected,
-            config: json!({
-                "ownerUserId": auth.user_id,
-                "values": {},
-                "tool_snapshot": visible,
-                "runtime_generation": 1,
-            }),
+            config: conn_config,
             secrets_enc: None,
             device_link_state: None,
             poll_lease_owner: None,

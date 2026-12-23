@@ -10,8 +10,8 @@ pub mod productivity;
 
 pub use bitwarden::{BitwardenFetchedCredential, BitwardenVaultClient, BitwardenVaultConfig};
 pub use catalog::{
-    ALL_BUILTIN_PLUGIN_KEYS, ALL_NOTIFICATION_PLUGIN_KEYS, builtin_plugin_catalog,
-    find_builtin_manifest, validate_builtin_catalog,
+    ALL_BUILTIN_PLUGIN_KEYS, ALL_NOTIFICATION_PLUGIN_KEYS, FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES,
+    builtin_plugin_catalog, find_builtin_manifest, plugin_category, validate_builtin_catalog,
 };
 pub use comm::{
     DingTalkClient, EmailConnectorClient, FeishuClient, WechatDiskQueue, WechatIlinkClient,
@@ -21,7 +21,8 @@ pub use dispatcher::{
     build_connector_env_map, builtin_connector_tools, dispatch_builtin_connector_tool,
 };
 pub use notify_shared::{
-    NotificationChannelKind, NotificationChannelRequest, deliver_outbound_notification,
+    NotificationChannelKind, NotificationChannelRequest, build_notification_channel_request,
+    deliver_outbound_notification,
 };
 pub use productivity::{
     AmapClient, CodexHostClient, HomeAssistantClient, OsmClient, SiYuanClient, T3CodeClient,

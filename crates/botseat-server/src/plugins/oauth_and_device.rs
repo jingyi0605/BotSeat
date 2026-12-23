@@ -41,6 +41,10 @@ pub struct StartOAuthRequest {
     pub redirect_uri: String,
     #[serde(default)]
     pub scope: Option<String>,
+    /// Optional client-supplied state (e.g. from Tauri loopback OAuth listener) so
+    /// desktop loopback verification and server single-use state match exactly.
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 /// `POST /api/plugin-connections/:id/authenticate`
@@ -67,7 +71,28 @@ pub async fn start_oauth(
     rand::rng().fill_bytes(&mut raw_state);
     rand::rng().fill_bytes(&mut raw_verifier);
 
-    let oauth_state = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_state);
+    let oauth_state = match req
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => {
+            if custom.len() < 16
+                || custom.len() > 256
+                || !custom
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(ApiError::bad_request(
+                    "plugin_oauth_state_invalid",
+                    "Provided OAuth state must be 16..256 URL-safe characters",
+                ));
+            }
+            custom.to_owned()
+        }
+        None => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_state),
+    };
     let code_verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_verifier);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(code_verifier.as_bytes()));
@@ -102,7 +127,8 @@ pub async fn start_oauth(
                 redirect_uri: req.redirect_uri,
                 token_endpoint: req.token_endpoint,
                 client_id: req.client_id,
-                expires_at: Utc::now() + Duration::minutes(10),
+                // Aligned with OutcomeGo's 15-minute OAuth state lifetime.
+                expires_at: Utc::now() + Duration::minutes(15),
             },
         );
 
@@ -168,7 +194,14 @@ pub async fn post_manual_auth(
         .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
 
     if let Some(ref cb_url) = req.callback_url {
-        let parsed = Url::parse(cb_url.trim()).map_err(|_| {
+        let mut candidate = cb_url.trim().to_owned();
+        // Safari may copy loopback address-bar text without its http:// prefix.
+        if !candidate.contains("://")
+            && (candidate.starts_with("127.0.0.1") || candidate.starts_with("localhost"))
+        {
+            candidate = format!("http://{candidate}");
+        }
+        let parsed = Url::parse(&candidate).map_err(|_| {
             ApiError::bad_request(
                 "plugin_oauth_callback_invalid",
                 "Manual OAuth callback URL is malformed",
@@ -176,14 +209,54 @@ pub async fn post_manual_auth(
         })?;
         let mut states = Vec::new();
         let mut codes = Vec::new();
+        let mut errors = Vec::new();
+        let mut issuers = Vec::new();
         for (k, v) in parsed.query_pairs() {
-            if k == "state" {
-                states.push(v.into_owned());
-            } else if k == "code" {
-                codes.push(v.into_owned());
+            match k.as_ref() {
+                "state" => states.push(v.into_owned()),
+                "code" => codes.push(v.into_owned()),
+                "error" => errors.push(v.into_owned()),
+                "iss" => issuers.push(v.into_owned()),
+                _ => {}
             }
         }
-        if states.len() != 1 || codes.len() != 1 || states[0].is_empty() || codes[0].is_empty() {
+        if states.len() != 1
+            || states[0].is_empty()
+            || codes.len() > 1
+            || errors.len() > 1
+            || issuers.len() > 1
+            || codes.is_empty() == errors.is_empty()
+        {
+            return Err(ApiError::bad_request(
+                "plugin_oauth_callback_invalid",
+                "Manual OAuth callback URL must contain single non-empty state and code (or error) parameters",
+            ));
+        }
+        if !errors.is_empty() {
+            // Provider returned an OAuth error (e.g. access_denied): cancel matching state cleanly.
+            let removed = state
+                .plugins
+                .oauth_states
+                .lock()
+                .expect("oauth_states")
+                .remove(&states[0]);
+            if removed.is_none_or(|p| p.connection_id != id || p.owner_user_id != auth.user_id) {
+                return Err(ApiError::bad_request(
+                    "plugin_oauth_state_invalid",
+                    "OAuth state is invalid, expired, or already consumed",
+                ));
+            }
+            repo.update_connection_state(
+                id,
+                PluginConnectionStatus::Disconnected,
+                &conn.config,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(Json(json!({ "authenticated": false, "cancelled": true })));
+        }
+        if codes[0].is_empty() {
             return Err(ApiError::bad_request(
                 "plugin_oauth_callback_invalid",
                 "Manual OAuth callback URL must contain single non-empty state and code parameters",
@@ -283,14 +356,28 @@ pub async fn get_oauth_callback_page(RawQuery(raw_query): RawQuery) -> Response 
         )
     };
 
+    let post_message_snippet = if status == StatusCode::OK {
+        r#"
+try {
+  var params = new URLSearchParams(window.location.search);
+  var st = params.get("state");
+  var cd = params.get("code");
+  if (st && cd && window.opener && !window.opener.closed) {
+    window.opener.postMessage({ type: "botseat:plugin-oauth-callback", state: st, code: cd }, window.location.origin);
+  }
+} catch (_) {}
+"#
+    } else {
+        ""
+    };
+
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><title>BotSeat OAuth Callback</title></head>
 <body>
 <p>{message}</p>
-<script nonce="{nonce}">
-if (window.history && window.history.replaceState) {{
+<script nonce="{nonce}">{post_message_snippet}if (window.history && window.history.replaceState) {{
   window.history.replaceState(null, document.title, window.location.pathname);
 }}
 </script>
@@ -347,12 +434,20 @@ async fn complete_oauth_exchange(
         ));
     }
 
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
+        ApiError::not_found(
+            "plugin_connection_unavailable",
+            "Plugin connection not found",
+        )
+    })?;
+
     let token_payload = if let Some(ref token_url) = pending.token_endpoint {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| ApiError::unavailable("oauth_exchange_failed", e.to_string()))?;
-        let resp = client
+        let resp = match client
             .post(token_url)
             .form(&[
                 ("grant_type", "authorization_code"),
@@ -363,34 +458,51 @@ async fn complete_oauth_exchange(
             ])
             .send()
             .await
-            .map_err(|e| {
-                ApiError::unavailable(
-                    "oauth_exchange_failed",
-                    redact_text(&e.to_string(), &[code, &pending.code_verifier]),
-                )
-            })?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let safe_msg = redact_text(&e.to_string(), &[code, &pending.code_verifier]);
+                let _ = repo
+                    .update_connection_state(
+                        connection_id,
+                        PluginConnectionStatus::Error,
+                        &conn.config,
+                        None,
+                        Some(&safe_msg),
+                    )
+                    .await;
+                return Err(ApiError::unavailable("oauth_exchange_failed", safe_msg));
+            }
+        };
         if !resp.status().is_success() {
-            return Err(ApiError::bad_request(
-                "plugin_oauth_callback_invalid",
-                format!("OAuth token exchange failed with status {}", resp.status()),
-            ));
+            let msg = format!("OAuth token exchange failed with status {}", resp.status());
+            let _ = repo
+                .update_connection_state(
+                    connection_id,
+                    PluginConnectionStatus::Error,
+                    &conn.config,
+                    None,
+                    Some(&msg),
+                )
+                .await;
+            return Err(ApiError::bad_request("plugin_oauth_callback_invalid", msg));
         }
         resp.json::<Value>().await.unwrap_or_else(|_| json!({}))
     } else {
         json!({ "access_token": format!("oauth-exchanged-{}", sha256_hex_bytes(code.as_bytes())) })
     };
 
-    let repo = Spec010PluginRepo::new(state.pool.clone());
-    let conn = repo.get_connection(connection_id).await?.ok_or_else(|| {
-        ApiError::not_found(
-            "plugin_connection_unavailable",
-            "Plugin connection not found",
-        )
-    })?;
     let mut secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
+    if let Some(at) = token_payload
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        secrets["access_token"] = json!(at);
+    }
     secrets["oauth"] = token_payload;
     repo.set_connection_secrets(connection_id, &state.config.auth_secret, &secrets)
         .await?;
@@ -482,13 +594,6 @@ pub async fn poll_device_link(
                 .get("sessionId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            if let Some(ref provided_sid) = req.session_id
-                && provided_sid != stored_sid
-            {
-                return Ok(Json(
-                    json!({ "status": "stale", "sessionId": provided_sid }),
-                ));
-            }
             let fixed_expires_str = current
                 .get("sessionExpiresAt")
                 .and_then(Value::as_str)
@@ -497,6 +602,7 @@ pub async fn poll_device_link(
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or(now);
 
+            // Aligned with OutcomeGo `deviceLinkTransition`: deadline -> session fence -> readiness.
             if now >= fixed_expires {
                 repo.update_device_link_state(id, None, Some(PluginConnectionStatus::Disconnected))
                     .await?;
@@ -504,6 +610,14 @@ pub async fn poll_device_link(
                     "status": "expired",
                     "sessionExpiresAt": fixed_expires_str,
                 })));
+            }
+
+            if let Some(ref provided_sid) = req.session_id
+                && provided_sid != stored_sid
+            {
+                return Ok(Json(
+                    json!({ "status": "stale", "sessionId": provided_sid }),
+                ));
             }
 
             let cur_gen = current

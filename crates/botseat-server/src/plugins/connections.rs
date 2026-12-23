@@ -22,14 +22,16 @@ use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::comm::EmailConnectorClient;
 use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
 use botseat_plugins::connectors::{
-    NotificationChannelKind, NotificationChannelRequest, deliver_outbound_notification,
+    NotificationChannelKind, build_notification_channel_request, deliver_outbound_notification,
     find_builtin_manifest,
 };
 use botseat_plugins::external_messaging::validate_reminder_time;
 use botseat_plugins::host_gate::{
     DiscoveredMcpTool, ToolInvocationContext, filter_bot_visible_tools,
 };
-use botseat_plugins::manifest::{PluginConnectorDef, PluginManifest, sha256_hex_bytes};
+use botseat_plugins::manifest::{
+    ConnectorAuth, ConnectorTransport, PluginConnectorDef, PluginManifest, sha256_hex_bytes,
+};
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
 };
@@ -38,6 +40,7 @@ use botseat_plugins::notifications::{
 };
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiParsedSpec};
 use botseat_plugins::permission_gate::ToolGateDecision;
+use botseat_plugins::redactor::redact_text;
 use botseat_plugins::url_guard::{validate_bitwarden_server_origin, validate_self_hosted_endpoint};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
@@ -93,6 +96,7 @@ pub async fn batch_connection_status(
                 "accountLabel": c.account_label,
                 "status": c.status,
                 "lastError": c.last_error,
+                "deviceLinkState": c.device_link_state,
             })
         })
         .collect();
@@ -148,6 +152,7 @@ pub async fn get_connection_configuration(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretEdit {
+    #[serde(alias = "action")]
     pub mode: String, // "keep" | "replace" | "clear"
     pub value: Option<String>,
 }
@@ -202,6 +207,7 @@ pub async fn put_connection_configuration(
         "CODEXHOST_BASE_URL",
         "T3_CODE_BASE_URL",
         "MCP_URL",
+        "mcpUrl",
         "GOTIFY_SERVER_URL",
         "NTFY_SERVER_URL",
         "BARK_SERVER_URL",
@@ -232,12 +238,20 @@ pub async fn put_connection_configuration(
             _ => {}
         }
     }
+    // Clear stale OAuth session tokens when configuration changes (aligned with OutcomeGo).
+    sec_map.remove("oauth");
 
     let mut cfg = conn.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
     }
     cfg["values"] = serde_json::to_value(&req.values).unwrap_or_else(|_| json!({}));
+    let next_gen = cfg
+        .get("runtime_generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        + 1;
+    cfg["runtime_generation"] = json!(next_gen);
 
     repo.set_connection_secrets(id, &state.config.auth_secret, &existing_secrets)
         .await?;
@@ -293,46 +307,86 @@ pub async fn connect_connection(
 
     let mut cfg = conn.config.clone();
     let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
 
-    // If HTTP MCP endpoint is configured, run real initialize + tools/list probe
-    if let Some(endpoint) = cfg
-        .get("url")
-        .or_else(|| cfg.get("values").and_then(|v| v.get("MCP_URL")))
-        .and_then(Value::as_str)
-        && !endpoint.trim().is_empty()
-    {
-        let secrets = repo
-            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
-            .await
-            .unwrap_or_else(|_| json!({}));
-        let mut headers = BTreeMap::new();
-        if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
-            for (k, v) in hdrs {
-                if let Some(s) = v.as_str() {
-                    headers.insert(k.clone(), s.to_owned());
+    if let Some(ref def) = conn_def {
+        let has_headers = secrets
+            .get("headers")
+            .and_then(Value::as_object)
+            .is_some_and(|h| !h.is_empty());
+        let has_token = resolve_bearer_token(&secrets).is_some();
+        if def.auth == ConnectorAuth::Token && !has_token && !has_headers {
+            let msg = "Add a token or request headers first.";
+            repo.update_connection_state(
+                id,
+                PluginConnectionStatus::NeedsAuth,
+                &cfg,
+                None,
+                Some(msg),
+            )
+            .await?;
+            return Err(ApiError::conflict("plugin_token_required", msg));
+        }
+        if def.auth == ConnectorAuth::Oauth && !has_token {
+            let msg = "Complete OAuth authorization before connecting.";
+            repo.update_connection_state(
+                id,
+                PluginConnectionStatus::NeedsAuth,
+                &cfg,
+                None,
+                Some(msg),
+            )
+            .await?;
+            return Err(ApiError::conflict("plugin_oauth_required", msg));
+        }
+    }
+
+    // If HTTP MCP endpoint is configured (explicitly or via built-in manifest endpoint with credentials),
+    // run real initialize + tools/list probe and persist Error/NeedsAuth status on failure.
+    if let Some(endpoint) = resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), &secrets) {
+        let headers = build_http_mcp_headers(&secrets);
+        let probe_res: Result<Vec<DiscoveredMcpTool>, botseat_core::CoreError> = async {
+            let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+                .map_err(|e| e.to_core_error())?;
+            client.initialize().await.map_err(|e| e.to_core_error())?;
+            client.list_tools().await.map_err(|e| e.to_core_error())
+        }
+        .await;
+
+        match probe_res {
+            Ok(discovered) => {
+                let visible = filter_bot_visible_tools(conn_def.as_ref(), &discovered);
+                cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+            }
+            Err(err) => {
+                let raw_msg = err.message().to_owned();
+                let mut secret_vals: Vec<&str> = Vec::new();
+                if let Some(tok) = resolve_bearer_token(&secrets) {
+                    secret_vals.push(tok);
                 }
+                let safe_msg = redact_text(&raw_msg, &secret_vals);
+                let lower = safe_msg.to_ascii_lowercase();
+                let is_auth_failure = conn_def
+                    .as_ref()
+                    .is_some_and(|d| d.auth != ConnectorAuth::None)
+                    && (lower.contains("401")
+                        || lower.contains("unauthoriz")
+                        || lower.contains("invalid_token")
+                        || lower.contains("invalid_grant"));
+                let next_status = if is_auth_failure {
+                    PluginConnectionStatus::NeedsAuth
+                } else {
+                    PluginConnectionStatus::Error
+                };
+                let _ = repo
+                    .update_connection_state(id, next_status, &cfg, None, Some(&safe_msg))
+                    .await;
+                return Err(ApiError::from(err));
             }
         }
-        if let Some(tok) = secrets
-            .get("API_TOKEN")
-            .or_else(|| secrets.get("access_token"))
-            .and_then(Value::as_str)
-            && !tok.is_empty()
-        {
-            headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
-        }
-        let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
-            .map_err(|e| ApiError::from(e.to_core_error()))?;
-        client
-            .initialize()
-            .await
-            .map_err(|e| ApiError::from(e.to_core_error()))?;
-        let discovered = client
-            .list_tools()
-            .await
-            .map_err(|e| ApiError::from(e.to_core_error()))?;
-        let visible = filter_bot_visible_tools(conn_def.as_ref(), &discovered);
-        cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
     } else if let Some(ref def) = conn_def {
         let declared: Vec<DiscoveredMcpTool> = def
             .tools
@@ -493,6 +547,35 @@ pub async fn test_connection(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         validate_bitwarden_url(raw_url, allow_local_test)?;
+    }
+
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if let Some(endpoint) = resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets) {
+        let headers = build_http_mcp_headers(&secrets);
+        let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        if let Err(e) = client.initialize().await {
+            let core_err = e.to_core_error();
+            let mut secret_vals: Vec<&str> = Vec::new();
+            if let Some(tok) = resolve_bearer_token(&secrets) {
+                secret_vals.push(tok);
+            }
+            let safe_msg = redact_text(core_err.message(), &secret_vals);
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &conn.config,
+                    None,
+                    Some(&safe_msg),
+                )
+                .await;
+            return Err(ApiError::from(core_err));
+        }
     }
 
     let updated = repo
@@ -966,25 +1049,16 @@ pub async fn invoke_plugin_tool(
             botseat_plugins::openapi::OpenApiExecutor::new(spec, None, auth_cfg, allow_priv)?;
         let res = executor.execute(&req.tool_name, &req.arguments).await?;
         Ok(json!({ "status": res.status, "body": res.body }))
-    } else if let Some(endpoint) = conn
-        .config
-        .get("url")
-        .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
-        .and_then(Value::as_str)
-        && !endpoint.trim().is_empty()
+    } else if let Some(endpoint) =
+        resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets)
     {
-        let mut headers = BTreeMap::new();
-        if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
-            for (k, v) in hdrs {
-                if let Some(s) = v.as_str() {
-                    headers.insert(k.clone(), s.to_owned());
-                }
-            }
-        }
+        let headers = build_http_mcp_headers(&secrets);
         let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
             .map_err(|e| ApiError::from(e.to_core_error()))?;
+        let safe_args =
+            botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
         let res = client
-            .call_tool(&req.tool_name, req.arguments.clone())
+            .call_tool(&req.tool_name, safe_args)
             .await
             .map_err(|e| ApiError::from(e.to_core_error()))?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))
@@ -1010,8 +1084,10 @@ pub async fn invoke_plugin_tool(
             }
         }
         let client = StdioMcpClient::new(cmd, args, env, DEFAULT_HTTP_MCP_TIMEOUT);
+        let safe_args =
+            botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
         let res = client
-            .call_tool(&req.tool_name, req.arguments.clone())
+            .call_tool(&req.tool_name, safe_args)
             .await
             .map_err(|e| ApiError::from(e.to_core_error()))?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))
@@ -1358,71 +1434,87 @@ pub async fn test_notification_subscription(
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
-    let endpoint = secrets
-        .get("WEBHOOK_URL")
-        .or_else(|| secrets.get("FEISHU_WEBHOOK_URL"))
-        .or_else(|| secrets.get("DINGTALK_WEBHOOK_URL"))
-        .or_else(|| secrets.get("DISCORD_WEBHOOK_URL"))
-        .or_else(|| secrets.get("WECOM_WEBHOOK_URL"))
-        .or_else(|| {
-            conn.config
-                .get("values")
-                .and_then(|v| v.get("GOTIFY_SERVER_URL"))
-        })
-        .or_else(|| {
-            conn.config
-                .get("values")
-                .and_then(|v| v.get("NTFY_SERVER_URL"))
-        })
-        .or_else(|| {
-            conn.config
-                .get("values")
-                .and_then(|v| v.get("BARK_SERVER_URL"))
-        })
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "notification_endpoint_missing",
-                "Notification channel endpoint URL is not configured",
-            )
-        })?;
-
-    let req = NotificationChannelRequest {
+    let empty_values = json!({});
+    let values = conn.config.get("values").unwrap_or(&empty_values);
+    let req = build_notification_channel_request(
         kind,
-        endpoint_url: endpoint.to_owned(),
-        secret_token: secrets
-            .get("TOKEN")
-            .or_else(|| secrets.get("GOTIFY_APP_TOKEN"))
-            .or_else(|| secrets.get("BARK_DEVICE_KEY"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        signing_secret: secrets
-            .get("FEISHU_WEBHOOK_SECRET")
-            .or_else(|| secrets.get("DINGTALK_WEBHOOK_SECRET"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        target_id: conn
-            .config
-            .get("values")
-            .and_then(|v| v.get("NTFY_TOPIC").or_else(|| v.get("TELEGRAM_CHAT_ID")))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        proxy_url: conn
-            .config
-            .get("values")
-            .and_then(|v| v.get("TELEGRAM_PROXY_URL"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        input: PluginNotificationDeliveryInput {
+        values,
+        &secrets,
+        false,
+        PluginNotificationDeliveryInput {
             delivery_id: new_uuid_v7(),
             category: NotificationCategory::Test,
             title: "BotSeat Notification Test".to_owned(),
             body: "Outbound notification channel is connected and working.".to_owned(),
             occurred_at: Utc::now(),
         },
-    };
+    )?;
     let outcome = deliver_outbound_notification(&req).await?;
     Ok(Json(json!({ "outcome": outcome })))
+}
+
+fn resolve_bearer_token(secrets: &Value) -> Option<&str> {
+    secrets
+        .get("token")
+        .or_else(|| secrets.get("API_TOKEN"))
+        .or_else(|| secrets.get("GITHUB_TOKEN"))
+        .or_else(|| secrets.get("access_token"))
+        .or_else(|| secrets.get("oauth").and_then(|o| o.get("access_token")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn build_http_mcp_headers(secrets: &Value) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    if let Some(hdrs) = secrets.get("headers").and_then(Value::as_object) {
+        for (k, v) in hdrs {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    if !headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
+        && let Some(tok) = resolve_bearer_token(secrets)
+    {
+        headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
+    }
+    headers
+}
+
+fn resolve_http_mcp_endpoint(
+    cfg: &Value,
+    conn_def: Option<&PluginConnectorDef>,
+    secrets: &Value,
+) -> Option<String> {
+    if let Some(explicit) = cfg
+        .get("url")
+        .or_else(|| cfg.get("values").and_then(|v| v.get("MCP_URL")))
+        .or_else(|| cfg.get("values").and_then(|v| v.get("mcpUrl")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_owned());
+    }
+    let def = conn_def?;
+    if def.transport != ConnectorTransport::Http {
+        return None;
+    }
+    let ep = def.endpoint.as_deref()?.trim();
+    if ep.is_empty() || ep.contains("${") {
+        return None;
+    }
+    let has_headers = secrets
+        .get("headers")
+        .and_then(Value::as_object)
+        .is_some_and(|h| !h.is_empty());
+    if def.auth == ConnectorAuth::None || resolve_bearer_token(secrets).is_some() || has_headers {
+        return Some(ep.to_owned());
+    }
+    None
 }
 
 async fn load_connector_def(

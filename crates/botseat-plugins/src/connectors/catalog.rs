@@ -58,6 +58,22 @@ pub const ALL_BUILTIN_PLUGIN_KEYS: &[&str] = &[
     "t3-code",
 ];
 
+fn infer_field_format(name: &str) -> Option<String> {
+    match name {
+        "EMAIL_ADDRESS" | "BW_EMAIL" | "SMTP_TO" => Some("email".to_owned()),
+        // Bitwarden requires a strict https:// origin without path/query/fragment.
+        "BW_SERVER_URL" => Some("https-origin".to_owned()),
+        // DSH-WEB / remote MCP URLs follow OutcomeGo's `mcp-url` format.
+        "MCP_URL" => Some("mcp-url".to_owned()),
+        // Telegram proxy supports socks5:// and socks5h:// in addition to http(s)://;
+        // do not restrict it to http(s)-only `url` validation.
+        "TELEGRAM_PROXY_URL" => None,
+        "SMTP_HOST" => Some("url".to_owned()),
+        n if n.ends_with("_URL") => Some("url".to_owned()),
+        _ => None,
+    }
+}
+
 fn field(name: &str, label: &str, required: bool, secret: bool) -> PluginFieldDef {
     PluginFieldDef {
         name: name.to_owned(),
@@ -66,8 +82,28 @@ fn field(name: &str, label: &str, required: bool, secret: bool) -> PluginFieldDe
         secret,
         default: None,
         environment: None,
-        format: None,
+        format: infer_field_format(name),
         description: None,
+    }
+}
+
+fn field_with_meta(
+    name: &str,
+    label: &str,
+    required: bool,
+    secret: bool,
+    default: Option<serde_json::Value>,
+    description: Option<&str>,
+) -> PluginFieldDef {
+    PluginFieldDef {
+        name: name.to_owned(),
+        label: Some(label.to_owned()),
+        required,
+        secret,
+        default,
+        environment: None,
+        format: infer_field_format(name),
+        description: description.map(str::to_owned),
     }
 }
 
@@ -313,7 +349,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             field("FEISHU_WEBHOOK_URL", "Webhook URL", true, true),
             field("FEISHU_WEBHOOK_SECRET", "Signing Secret", true, true),
         ],
-        4000,
+        2000,
         false,
         Some("Enable signature verification in Feishu group robot settings."),
     ));
@@ -346,6 +382,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
                 fields: vec![
                     field("DINGTALK_CLIENT_ID", "Client ID", true, false),
                     field("DINGTALK_CLIENT_SECRET", "Client Secret", true, true),
+                    field("DINGTALK_ROBOT_CODE", "Robot Code", true, true),
                 ],
                 instructions: Some("Enable Stream mode in DingTalk developer console.".to_owned()),
             }),
@@ -406,7 +443,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             field("DINGTALK_WEBHOOK_URL", "Webhook URL", true, true),
             field("DINGTALK_WEBHOOK_SECRET", "Signing Secret", true, true),
         ],
-        4000,
+        600,
         false,
         Some("Enable HMAC signing in DingTalk custom webhook settings."),
     ));
@@ -474,10 +511,42 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
                 fields: vec![
                     field("EMAIL_ADDRESS", "Email Address", true, false),
                     field("EMAIL_PASSWORD", "App Password", true, true),
-                    field("EMAIL_USERNAME", "Username", false, false),
-                    field("IMAP_SERVER", "IMAP Server", true, false),
-                    field("SMTP_SERVER", "SMTP Server", true, false),
-                    field("OWNER_ADDRESSES", "Owner Addresses", false, false),
+                    field_with_meta(
+                        "EMAIL_USERNAME",
+                        "Sign-in Username",
+                        false,
+                        false,
+                        Some(json!("auto")),
+                        Some("auto signs in with the email address."),
+                    ),
+                    field_with_meta(
+                        "IMAP_SERVER",
+                        "IMAP Server",
+                        false,
+                        false,
+                        Some(json!("auto")),
+                        Some(
+                            "auto detects it from the address, or enter host[:port] / imap://host:port.",
+                        ),
+                    ),
+                    field_with_meta(
+                        "SMTP_SERVER",
+                        "SMTP Server",
+                        false,
+                        false,
+                        Some(json!("auto")),
+                        Some(
+                            "auto detects it from the address, or enter host[:port] / smtp://host:port.",
+                        ),
+                    ),
+                    field_with_meta(
+                        "OWNER_ADDRESSES",
+                        "Owner Addresses",
+                        false,
+                        false,
+                        Some(json!("none")),
+                        Some("Comma-separated owner email addresses; none marks all mail external."),
+                    ),
                 ],
                 instructions: None,
             }),
@@ -807,7 +876,14 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
                 fields: vec![
                     field("SIYUAN_BASE_URL", "SiYuan URL", true, false),
                     field("SIYUAN_API_TOKEN", "API Token", true, true),
-                    field("SIYUAN_DEFAULT_NOTEBOOK", "Default Notebook", false, false),
+                    field_with_meta(
+                        "SIYUAN_DEFAULT_NOTEBOOK",
+                        "Default Notebook",
+                        false,
+                        false,
+                        Some(json!("")),
+                        Some("Optional fallback notebook ID."),
+                    ),
                 ],
                 instructions: None,
             }),
@@ -865,6 +941,32 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
                 fields: vec![
                     field("HA_BASE_URL", "Home Assistant URL", true, false),
                     field("HA_ACCESS_TOKEN", "Long-Lived Access Token", true, true),
+                    field_with_meta(
+                        "HA_ACCESS_PROFILE",
+                        "Access Profile",
+                        false,
+                        false,
+                        Some(json!("device_control")),
+                        Some("Permission tier: read_only, device_control (default), or admin."),
+                    ),
+                    field_with_meta(
+                        "HA_ALLOWED_HIGH_RISK_DOMAINS",
+                        "Allowed High-Risk Domains",
+                        false,
+                        false,
+                        None,
+                        Some(
+                            "Optional comma-separated domains (lock, alarm_control_panel, siren).",
+                        ),
+                    ),
+                    field_with_meta(
+                        "HA_WATCH_RULES",
+                        "Real-Time Watch Rules",
+                        false,
+                        false,
+                        None,
+                        Some("Optional comma-separated entity=state rules for WebSocket wake-ups."),
+                    ),
                 ],
                 instructions: None,
             }),
@@ -1161,10 +1263,41 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
         "One-way iOS Bark push notifications with action priority boost",
         "iOS Bark 单向推送通知，action 类自动提权",
         vec![
-            field("BARK_SERVER_URL", "Bark Server URL", false, false),
             field("BARK_DEVICE_KEY", "Bark Device Key", true, true),
+            field_with_meta(
+                "BARK_SERVER_URL",
+                "Bark Server URL",
+                false,
+                false,
+                None,
+                Some("Optional. Leave empty for https://api.day.app, or enter self-hosted URL."),
+            ),
+            field_with_meta(
+                "BARK_GROUP",
+                "Notification Group",
+                false,
+                false,
+                Some(json!("BotSeat")),
+                Some("Optional Bark notification group name (defaults to BotSeat)."),
+            ),
+            field_with_meta(
+                "BARK_SOUND",
+                "Sound",
+                false,
+                false,
+                None,
+                Some("Optional Bark sound name, e.g. bell or minuet."),
+            ),
+            field_with_meta(
+                "BARK_LEVEL",
+                "Level",
+                false,
+                false,
+                None,
+                Some("Optional: active, timeSensitive, passive, or critical."),
+            ),
         ],
-        4000,
+        1000,
         true,
         None,
     ));
@@ -1178,7 +1311,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             field("GOTIFY_SERVER_URL", "Gotify Server URL", true, false),
             field("GOTIFY_APP_TOKEN", "Gotify App Token", true, true),
         ],
-        4000,
+        2000,
         true,
         None,
     ));
@@ -1193,7 +1326,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             field("NTFY_TOPIC", "Topic", true, false),
             field("NTFY_ACCESS_TOKEN", "Access Token", false, true),
         ],
-        4000,
+        2000,
         true,
         None,
     ));
@@ -1204,7 +1337,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
         "One-way PushPlus WeChat relay notification",
         "PushPlus 第三方中转微信单向通知",
         vec![field("PUSHPLUS_TOKEN", "PushPlus Token", true, true)],
-        4000,
+        2000,
         false,
         Some("Notice: Notifications are relayed via the third-party PushPlus service."),
     ));
@@ -1215,12 +1348,12 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
         "One-way ServerChan (Server酱) relay notification",
         "Server酱第三方中转单向通知",
         vec![field(
-            "SERVERCHAN_SEND_KEY",
+            "SERVERCHAN_SENDKEY",
             "ServerChan SendKey",
             true,
             true,
         )],
-        4000,
+        2000,
         false,
         Some("Notice: Notifications are relayed via the third-party ServerChan service."),
     ));
@@ -1228,17 +1361,19 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
         "smtp-notify",
         "SMTP Notify",
         "SMTP 邮件通知",
-        "One-way SMTP email notification channel",
-        "单向 SMTP 邮件通知渠道",
+        "One-way SMTP email notification channel via HTTP gateway",
+        "单向 SMTP 邮件通知渠道（HTTP 网关形态）",
         vec![
-            field("SMTP_HOST", "SMTP Host", true, false),
+            field("SMTP_HOST", "SMTP HTTP Gateway URL", true, false),
             field("SMTP_USERNAME", "Username", true, false),
             field("SMTP_PASSWORD", "Password", true, true),
             field("SMTP_TO", "Recipient Address", true, false),
         ],
-        8000,
+        5000,
         false,
-        None,
+        Some(
+            "Enter an http(s):// SMTP relay/gateway URL in SMTP HTTP Gateway URL; raw SMTP host:port is not yet supported directly.",
+        ),
     ));
     list.push(notify_manifest(
         "telegram-notify",
@@ -1251,7 +1386,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             field("TELEGRAM_CHAT_ID", "Chat ID", true, false),
             field("TELEGRAM_PROXY_URL", "Optional Proxy URL", false, false),
         ],
-        4096,
+        2000,
         false,
         None,
     ));
@@ -1267,7 +1402,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
             true,
             true,
         )],
-        2000,
+        1800,
         false,
         None,
     ));
@@ -1278,7 +1413,7 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
         "One-way WeCom group robot webhook notification",
         "企业微信群机器人单向通知",
         vec![field("WECOM_WEBHOOK_URL", "WeCom Webhook URL", true, true)],
-        4096,
+        2000,
         false,
         None,
     ));
@@ -1339,6 +1474,44 @@ pub fn builtin_plugin_catalog() -> Vec<PluginManifest> {
     });
 
     list
+}
+
+/// Fixed marketplace category ids, in display order. `custom` holds imported or third-party packages.
+pub const PLUGIN_CATEGORIES: &[&str] = &[
+    "messaging",
+    "office",
+    "notification",
+    "developer",
+    "storage",
+    "smart_home",
+    "maps",
+    "security",
+    "custom",
+];
+
+/// Built-in plugins promoted in the marketplace "Featured" shelf.
+pub const FEATURED_PLUGIN_KEYS: &[&str] = &[
+    "wechat",
+    "feishu-bot",
+    "dingtalk-bot",
+    "email",
+    "notion",
+    "github",
+];
+
+/// Marketplace category of a plugin key; unknown keys fall back to `custom`.
+pub fn plugin_category(plugin_key: &str) -> &'static str {
+    match plugin_key {
+        "wechat" | "feishu-bot" | "dingtalk-bot" => "messaging",
+        "email" | "notion" | "siyuan" | "dingtalk-workspace" => "office",
+        key if ALL_NOTIFICATION_PLUGIN_KEYS.contains(&key) => "notification",
+        "github" | "dsh-web" | "codex-host" | "t3-code" => "developer",
+        "webdav-nas" => "storage",
+        "home-assistant" => "smart_home",
+        "amap" | "openstreetmap" => "maps",
+        "bitwarden" => "security",
+        _ => "custom",
+    }
 }
 
 /// Find a built-in plugin manifest by key.
@@ -1433,4 +1606,90 @@ pub fn validate_builtin_catalog() -> Result<usize, CoreError> {
     }
 
     Ok(catalog.len())
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_plugin_has_a_fixed_category() {
+        for key in ALL_BUILTIN_PLUGIN_KEYS {
+            let category = plugin_category(key);
+            assert_ne!(category, "custom", "{key} must map to a fixed category");
+            assert!(PLUGIN_CATEGORIES.contains(&category));
+        }
+        for key in FEATURED_PLUGIN_KEYS {
+            assert!(ALL_BUILTIN_PLUGIN_KEYS.contains(key));
+        }
+        assert_eq!(plugin_category("feishu-notify"), "notification");
+        assert_eq!(plugin_category("my-private-mcp"), "custom");
+    }
+
+    #[test]
+    fn builtin_catalog_declares_email_and_url_field_formats() {
+        let email_manifest = find_builtin_manifest("email").expect("email manifest");
+        let email_field = email_manifest.connections[0]
+            .setup
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "EMAIL_ADDRESS")
+            .unwrap();
+        assert_eq!(email_field.format.as_deref(), Some("email"));
+
+        let dsh_manifest = find_builtin_manifest("dsh-web").expect("dsh-web manifest");
+        let mcp_url = dsh_manifest.connections[0]
+            .setup
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "MCP_URL")
+            .unwrap();
+        assert_eq!(mcp_url.format.as_deref(), Some("mcp-url"));
+
+        let bw_manifest = find_builtin_manifest("bitwarden").expect("bitwarden manifest");
+        let bw_url = bw_manifest.connections[0]
+            .setup
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "BW_SERVER_URL")
+            .unwrap();
+        assert_eq!(bw_url.format.as_deref(), Some("https-origin"));
+        let bw_email = bw_manifest.connections[0]
+            .setup
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "BW_EMAIL")
+            .unwrap();
+        assert_eq!(bw_email.format.as_deref(), Some("email"));
+
+        let smtp_manifest = find_builtin_manifest("smtp-notify").expect("smtp-notify manifest");
+        let smtp_host = smtp_manifest.connections[0]
+            .setup
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "SMTP_HOST")
+            .unwrap();
+        assert_eq!(smtp_host.format.as_deref(), Some("url"));
+
+        let tg_manifest = find_builtin_manifest("telegram-notify").expect("telegram-notify");
+        let tg_proxy = tg_manifest.connections[0]
+            .setup
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "TELEGRAM_PROXY_URL")
+            .unwrap();
+        assert_eq!(tg_proxy.format, None);
+    }
 }

@@ -349,6 +349,38 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
         .unwrap();
     assert_eq!(snap.len(), 2); // `_secret_host_poll` MUST be stripped!
 
+    // 2b. Marketplace cards expose fixed categories, auth kind and connection status;
+    // imported custom MCP packages are listed under `custom`.
+    let (st_list, list) = send_json(&app, Method::GET, "/api/v0/plugins", &cookie, None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let categories: Vec<&str> = list["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(categories.first(), Some(&"messaging"));
+    assert_eq!(categories.last(), Some(&"custom"));
+    let cards = list["plugins"].as_array().unwrap();
+    let card = |key: &str| cards.iter().find(|c| c["key"] == key).cloned();
+    let notion = card("notion").expect("notion card");
+    assert_eq!(notion["installed"], true);
+    assert_eq!(notion["category"], "office");
+    assert_eq!(notion["featured"], true);
+    assert!(notion["name"]["zhCn"].is_string());
+    let wechat = card("wechat").expect("wechat card");
+    assert_eq!(wechat["category"], "messaging");
+    assert_eq!(wechat["authKind"], "qr");
+    assert_eq!(wechat["installed"], false);
+    assert_eq!(card("bark-notify").unwrap()["category"], "notification");
+    let custom = cards
+        .iter()
+        .find(|c| c["category"] == "custom" && c["installed"] == true)
+        .expect("imported custom MCP card");
+    assert_eq!(custom["connectionStatus"], "ready");
+    assert_eq!(custom["connected"], true);
+    assert_eq!(custom["toolCount"], 2);
+
     // 3. Direct call to host-only tool rejected with 404 plugin_tool_not_found
     let (st_host, err_host) = send_json(
         &app,
@@ -1428,5 +1460,457 @@ async fn external_drafts_oauth_device_link_file_transfers_bitwarden_and_webhooks
         events
             .iter()
             .any(|e| e.topic == botseat_core::event_topics::PLUGIN_WORK_CHANGED)
+    );
+}
+
+#[tokio::test]
+async fn spec010_1_plugin_management_status_notifications_and_accounts() {
+    let app = TestApp::new_personal().await;
+    let (_owner_id, cookie, _bot_id) = setup_owner_session_and_bot(&app).await;
+
+    // 1. Install bark-notify and verify GET /api/v0/plugin-management exposes connections with device_link_state & last_error
+    let (st_inst, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "bark-notify" })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::CREATED);
+
+    let (st_mgmt, mgmt) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_mgmt, StatusCode::OK);
+    let conns = mgmt["connections"].as_array().unwrap();
+    let bark_conn = conns
+        .iter()
+        .find(|c| c["plugin_key"] == "bark-notify")
+        .expect("bark-notify default connection");
+    assert!(bark_conn.get("device_link_state").is_some());
+    assert!(bark_conn.get("last_error").is_some());
+    assert!(bark_conn.get("secrets_enc").is_none());
+    let conn_id = bark_conn["id"].as_str().unwrap().to_owned();
+
+    // 2. GET /notifications on unsubscribed connection returns 200 with default disabled state
+    let (st_notif, notif) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugin-connections/{conn_id}/notifications"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_notif, StatusCode::OK);
+    assert_eq!(notif["subscription"]["enabled"], false);
+
+    // 3. Configure bark-notify against local mock server and run POST /notifications/test
+    let mock_bark = spawn_mock(Router::new().route(
+        "/push",
+        post(|| async { Json(json!({ "code": 200, "message": "success" })) }),
+    ))
+    .await;
+    let (st_cfg, cfg) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/v0/plugin-connections/{conn_id}/configuration"),
+        &cookie,
+        Some(json!({
+            "values": { "BARK_SERVER_URL": format!("{mock_bark}/push") },
+            "secrets": { "BARK_DEVICE_KEY": { "mode": "replace", "value": "bark_dev_key_1" } }
+        })),
+    )
+    .await;
+    assert_eq!(st_cfg, StatusCode::OK);
+    assert_eq!(cfg["secrets"]["BARK_DEVICE_KEY"]["configured"], true);
+    assert!(!cfg.to_string().contains("bark_dev_key_1"));
+
+    let (st_test_n, test_n) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/notifications/test"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_test_n, StatusCode::OK);
+    assert_eq!(test_n["outcome"]["sent"], true);
+
+    // 4. Device link state appears in batch status endpoint
+    let (st_dl, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/device-link/poll"),
+        &cookie,
+        Some(json!({
+            "action": "start",
+            "sessionId": "sid-status-1",
+            "qrCodeDataUrl": "data:image/png;base64,iVBORw0KGgo=",
+            "ttlSeconds": 120
+        })),
+    )
+    .await;
+    assert_eq!(st_dl, StatusCode::OK);
+
+    let (st_batch, batch) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v0/plugin-connections/status?id={conn_id}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_batch, StatusCode::OK);
+    assert_eq!(batch["connections"][0]["status"], "needs_auth");
+    assert_eq!(
+        batch["connections"][0]["deviceLinkState"]["sessionId"],
+        "sid-status-1"
+    );
+
+    // 5. Multi-account create & delete preserves plugin installation
+    let (st_acc, acc) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{conn_id}/accounts"),
+        &cookie,
+        Some(json!({ "accountLabel": "Work Phone" })),
+    )
+    .await;
+    assert_eq!(st_acc, StatusCode::CREATED);
+    let acc2_id = acc["connection"]["id"].as_str().unwrap().to_owned();
+
+    let (st_del1, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v0/plugin-connections/{acc2_id}/account"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_del1, StatusCode::OK);
+    let (st_del2, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v0/plugin-connections/{conn_id}/account"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_del2, StatusCode::OK);
+
+    // Installation remains intact after deleting last account
+    let (st_mgmt2, mgmt2) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_mgmt2, StatusCode::OK);
+    assert!(
+        mgmt2["installations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["plugin_key"] == "bark-notify")
+    );
+    assert!(
+        !mgmt2["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["plugin_key"] == "bark-notify")
+    );
+
+    // 6. P1-7(b): Unconfigured Bark/PushPlus/Ntfy MUST return 400 without making outbound requests
+    for key in ["bark-notify", "pushplus-notify", "ntfy-notify"] {
+        let (st_i, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v0/plugins/install",
+            &cookie,
+            Some(json!({ "pluginKey": key })),
+        )
+        .await;
+        assert_eq!(st_i, StatusCode::CREATED);
+        let (_, m) = send_json(
+            &app,
+            Method::GET,
+            "/api/v0/plugin-management",
+            &cookie,
+            None,
+        )
+        .await;
+        let cid = m["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["plugin_key"] == key)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st_t, body_t) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v0/plugin-connections/{cid}/notifications/test"),
+            &cookie,
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_t,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for unconfigured {key}"
+        );
+        assert_eq!(body_t["error"]["code"], "notification_credential_missing");
+    }
+
+    // 7. P0-1 & P0-2: OAuth accepts client-supplied state (matching Tauri loopback) & callback page postMessages opener
+    let (st_no, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "notion" })),
+    )
+    .await;
+    assert_eq!(st_no, StatusCode::CREATED);
+    let (_, mgmt_no) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    let notion_cid = mgmt_no["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "notion")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let client_state = "tauri_loopback_state_0123456789abcdef";
+    let (st_oa, oa) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{notion_cid}/authenticate"),
+        &cookie,
+        Some(json!({
+            "authorizationEndpoint": "https://api.notion.com/v1/oauth/authorize",
+            "clientId": "test-client-id",
+            "redirectUri": "http://127.0.0.1:41234/callback",
+            "state": client_state
+        })),
+    )
+    .await;
+    assert_eq!(st_oa, StatusCode::OK);
+    assert_eq!(oa["state"], client_state);
+    assert!(
+        oa["authorizationUrl"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("state={client_state}"))
+    );
+    let (st_cb, cb) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{notion_cid}/authenticate/callback"),
+        &cookie,
+        Some(json!({ "state": client_state, "code": "code_from_tauri" })),
+    )
+    .await;
+    assert_eq!(st_cb, StatusCode::OK);
+    assert_eq!(cb["authenticated"], true);
+
+    let cb_page = botseat_server::build_app(app.state.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/plugin-oauth/callback?state=webstate1234567890&code=webcode1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_page.status(), StatusCode::OK);
+    let cb_html = String::from_utf8(
+        to_bytes(cb_page.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(cb_html.contains("botseat:plugin-oauth-callback"));
+    assert!(cb_html.contains("window.opener.postMessage"));
+    assert!(cb_html.contains("history.replaceState"));
+
+    // 8. P1-8: Custom MCP plugin can recreate default connection via install after deleting last account
+    let custom_manifest = json!({
+        "schemaVersion": 1,
+        "key": "custom-recreate-mcp",
+        "version": "1.0.0",
+        "name": { "en": "Custom Recreate MCP", "zhCn": "自定义重建 MCP" },
+        "description": { "en": "Custom MCP test", "zhCn": "自定义测试" },
+        "components": ["mcp"],
+        "connections": [{
+            "id": "custom-recreate-mcp",
+            "transport": "http",
+            "auth": "none",
+            "endpoint": "https://example.com/mcp",
+            "tools": []
+        }]
+    });
+    let (st_cm1, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "manifest": custom_manifest })),
+    )
+    .await;
+    assert_eq!(st_cm1, StatusCode::CREATED);
+    let (_, mgmt_cm1) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    let cm_cid = mgmt_cm1["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "custom-recreate-mcp")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st_del_cm, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v0/plugin-connections/{cm_cid}/account"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_del_cm, StatusCode::OK);
+
+    // Re-calling install with only pluginKey recreates default connection from stored manifest
+    let (st_cm2, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "custom-recreate-mcp" })),
+    )
+    .await;
+    assert_eq!(st_cm2, StatusCode::CREATED);
+    let (_, mgmt_cm2) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    let recreated_http = mgmt_cm2["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "custom-recreate-mcp")
+        .expect("recreated custom HTTP MCP connection");
+    assert_eq!(recreated_http["config"]["url"], "https://example.com/mcp");
+
+    // Also verify stdio custom MCP preserves command & args when recreated
+    let custom_stdio_manifest = json!({
+        "schemaVersion": 1,
+        "key": "custom-recreate-stdio",
+        "version": "1.0.0",
+        "name": { "en": "Custom Stdio MCP", "zhCn": "自定义 Stdio MCP" },
+        "description": { "en": "Custom stdio test", "zhCn": "自定义 stdio 测试" },
+        "components": ["mcp"],
+        "connections": [{
+            "id": "custom-recreate-stdio",
+            "transport": "stdio",
+            "auth": "none",
+            "command": "npx",
+            "args": ["-y", "example-mcp"],
+            "tools": []
+        }]
+    });
+    let (st_cs1, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "manifest": custom_stdio_manifest })),
+    )
+    .await;
+    assert_eq!(st_cs1, StatusCode::CREATED);
+    let (_, mgmt_cs1) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    let cs_cid = mgmt_cs1["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "custom-recreate-stdio")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st_del_cs, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/v0/plugin-connections/{cs_cid}/account"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_del_cs, StatusCode::OK);
+    let (st_cs2, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/install",
+        &cookie,
+        Some(json!({ "pluginKey": "custom-recreate-stdio" })),
+    )
+    .await;
+    assert_eq!(st_cs2, StatusCode::CREATED);
+    let (_, mgmt_cs2) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugin-management",
+        &cookie,
+        None,
+    )
+    .await;
+    let recreated_stdio = mgmt_cs2["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "custom-recreate-stdio")
+        .expect("recreated custom stdio MCP connection");
+    assert_eq!(recreated_stdio["config"]["command"], "npx");
+    assert_eq!(
+        recreated_stdio["config"]["args"],
+        json!(["-y", "example-mcp"])
     );
 }

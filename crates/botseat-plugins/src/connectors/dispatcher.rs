@@ -18,7 +18,7 @@ use crate::connectors::comm::{
     DingTalkClient, EmailConnectorClient, EmailDraftPayload, FeishuClient, WechatIlinkClient,
 };
 use crate::connectors::notify_shared::{
-    NotificationChannelKind, NotificationChannelRequest, deliver_outbound_notification,
+    NotificationChannelKind, build_notification_channel_request, deliver_outbound_notification,
 };
 use crate::connectors::productivity::{
     AmapClient, CodexHostClient, HomeAssistantClient, OsmClient, SiYuanClient, T3CodeClient,
@@ -101,55 +101,27 @@ pub async fn dispatch_builtin_connector_tool(
                 format!("Notification connector '{plugin_key}' does not implement '{tool_name}'"),
             ));
         }
-        let endpoint = get_cfg(values, secrets, "WEBHOOK_URL")
-            .or_else(|| get_cfg(values, secrets, "FEISHU_WEBHOOK_URL"))
-            .or_else(|| get_cfg(values, secrets, "DINGTALK_WEBHOOK_URL"))
-            .or_else(|| get_cfg(values, secrets, "DISCORD_WEBHOOK_URL"))
-            .or_else(|| get_cfg(values, secrets, "WECOM_WEBHOOK_URL"))
-            .or_else(|| get_cfg(values, secrets, "GOTIFY_SERVER_URL"))
-            .or_else(|| get_cfg(values, secrets, "NTFY_SERVER_URL"))
-            .or_else(|| get_cfg(values, secrets, "BARK_SERVER_URL"))
-            .or_else(|| get_cfg(values, secrets, "SMTP_HOST"))
-            .ok_or_else(|| missing_cfg(plugin_key, "endpoint/webhook URL"))?;
-        let req = NotificationChannelRequest {
-            kind,
-            endpoint_url: endpoint,
-            secret_token: get_cfg(values, secrets, "TOKEN")
-                .or_else(|| get_cfg(values, secrets, "GOTIFY_APP_TOKEN"))
-                .or_else(|| get_cfg(values, secrets, "BARK_DEVICE_KEY"))
-                .or_else(|| get_cfg(values, secrets, "PUSHPLUS_TOKEN"))
-                .or_else(|| get_cfg(values, secrets, "SERVERCHAN_SEND_KEY"))
-                .or_else(|| get_cfg(values, secrets, "TELEGRAM_BOT_TOKEN"))
-                .or_else(|| get_cfg(values, secrets, "SMTP_PASSWORD")),
-            signing_secret: get_cfg(values, secrets, "FEISHU_WEBHOOK_SECRET")
-                .or_else(|| get_cfg(values, secrets, "DINGTALK_WEBHOOK_SECRET")),
-            target_id: get_cfg(values, secrets, "NTFY_TOPIC")
-                .or_else(|| get_cfg(values, secrets, "TELEGRAM_CHAT_ID"))
-                .or_else(|| get_cfg(values, secrets, "SMTP_TO")),
-            proxy_url: get_cfg(values, secrets, "TELEGRAM_PROXY_URL"),
-            input: PluginNotificationDeliveryInput {
-                delivery_id: args
-                    .get("deliveryId")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .unwrap_or_else(Uuid::new_v4),
-                category: args
-                    .get("category")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or(NotificationCategory::Action),
-                title: args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("BotSeat Notification")
-                    .to_owned(),
-                body: args
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                occurred_at: Utc::now(),
-            },
+        let input = PluginNotificationDeliveryInput {
+            delivery_id: args
+                .get("deliveryId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .unwrap_or_else(Uuid::new_v4),
+            category: args
+                .get("category")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(NotificationCategory::Action),
+            title: args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("BotSeat Notification")
+                .to_owned(),
+            body: botseat_core::chat::render_plain_fallback(
+                args.get("body").and_then(Value::as_str).unwrap_or(""),
+            ),
+            occurred_at: Utc::now(),
         };
+        let req = build_notification_channel_request(kind, values, secrets, true, input)?;
         let outcome = deliver_outbound_notification(&req).await?;
         return Ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({})));
     }
@@ -173,8 +145,9 @@ pub async fn dispatch_builtin_connector_tool(
                 }
                 "deliver_message" => {
                     let peer_id = args.get("peerId").and_then(Value::as_str).unwrap_or("");
-                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                    let ids = client.send_text_chunks(peer_id, text).await?;
+                    let raw_text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    let text = botseat_core::chat::render_plain_fallback(raw_text);
+                    let ids = client.send_text_chunks(peer_id, &text).await?;
                     Ok(json!({ "messageIds": ids }))
                 }
                 _ => Err(CoreError::not_found(
@@ -198,8 +171,9 @@ pub async fn dispatch_builtin_connector_tool(
                         .or_else(|| args.get("openId"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| CoreError::validation("invalid_args", "peerId required"))?;
-                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                    let msg_id = client.send_direct_message(open_id, text).await?;
+                    let raw_text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    let text = botseat_core::chat::render_plain_fallback(raw_text);
+                    let msg_id = client.send_direct_message(open_id, &text).await?;
                     Ok(json!({ "messageId": msg_id }))
                 }
                 "connection_status" => {
@@ -226,8 +200,9 @@ pub async fn dispatch_builtin_connector_tool(
                         .or_else(|| args.get("conversationId"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| CoreError::validation("invalid_args", "peerId required"))?;
-                    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                    let key = client.send_stream_reply(conv_id, text).await?;
+                    let raw_text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                    let text = botseat_core::chat::render_plain_fallback(raw_text);
+                    let key = client.send_stream_reply(conv_id, &text).await?;
                     Ok(json!({ "messageId": key }))
                 }
                 "connection_status" => {
@@ -394,11 +369,17 @@ pub async fn dispatch_builtin_connector_tool(
                 .ok_or_else(|| missing_cfg(plugin_key, "AMAP_API_KEY"))?;
             let accepted = values
                 .get("acceptAmapTerms")
-                .and_then(Value::as_bool)
+                .and_then(|v| {
+                    v.as_bool().or_else(|| {
+                        v.as_str().map(|s| {
+                            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                        })
+                    })
+                })
                 .or_else(|| {
-                    std::env::var("acceptAmapTerms")
-                        .ok()
-                        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE"))
+                    std::env::var("acceptAmapTerms").ok().map(|v| {
+                        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                    })
                 })
                 .unwrap_or(false);
             let client = AmapClient::new(base, key, accepted)?;
@@ -482,4 +463,79 @@ pub fn build_connector_env_map(values: &Value, secrets: &Value) -> BTreeMap<Stri
         }
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_capture_server(response_body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let state = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        state.lock().unwrap().push(req_text);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    #[tokio::test]
+    async fn dispatcher_degrades_rich_blocks_before_wechat_and_notification_delivery() {
+        let rich = "周报如下：\n```chart\n{\"type\":\"hbar\",\"title\":\"内存\",\"unit\":\"GB\",\"data\":[{\"label\":\"Mac Studio\",\"value\":192}]}\n```\n```datatable\n{\"columns\":[{\"key\":\"k\",\"label\":\"项\"},{\"key\":\"v\",\"label\":\"值\"}],\"rows\":[{\"k\":\"进度\",\"v\":\"92%\"}]}\n```\n```html-preview\n<div>demo</div>\n```";
+
+        // 1. WeChat deliver_message
+        let (wx_url, wx_captured) = spawn_capture_server(r#"{"message_id":"wx-1"}"#).await;
+        let _ = dispatch_builtin_connector_tool(
+            "wechat",
+            "deliver_message",
+            &json!({ "peerId": "user-1", "text": rich }),
+            &json!({ "WECHAT_ILINK_BASE_URL": wx_url }),
+            &json!({ "WECHAT_BOT_TOKEN": "tok-1" }),
+        )
+        .await
+        .expect("wechat deliver_message should succeed");
+        let wx_reqs = wx_captured.lock().unwrap().join("\n");
+        assert!(wx_reqs.contains("Mac Studio：192 GB"), "got: {wx_reqs}");
+        assert!(wx_reqs.contains("| 项 | 值 |"), "got: {wx_reqs}");
+        assert!(wx_reqs.contains("[HTML 内容，请在 BotSeat 中查看]"));
+        assert!(!wx_reqs.contains("```chart"));
+        assert!(!wx_reqs.contains("```datatable"));
+        assert!(!wx_reqs.contains("```html-preview"));
+
+        // 2. Notification deliver_notification (shared notify_shared degrades before length cap)
+        let (bark_url, bark_captured) = spawn_capture_server(r#"{"code":200,"message":"ok"}"#).await;
+        let _ = dispatch_builtin_connector_tool(
+            "bark-notify",
+            "deliver_notification",
+            &json!({ "title": "Report", "body": rich }),
+            &json!({ "BARK_SERVER_URL": bark_url }),
+            &json!({ "BARK_DEVICE_KEY": "dev-key-1" }),
+        )
+        .await
+        .expect("bark deliver_notification should succeed");
+        let bark_reqs = bark_captured.lock().unwrap().join("\n");
+        assert!(bark_reqs.contains("Mac Studio：192 GB"), "got: {bark_reqs}");
+        assert!(!bark_reqs.contains("```chart"));
+        assert!(!bark_reqs.contains("```html-preview"));
+    }
 }
