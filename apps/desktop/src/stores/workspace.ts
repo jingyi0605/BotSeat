@@ -11,8 +11,10 @@ import {
 } from "react";
 import { EventStreamClient, type StreamTransport } from "../lib/event-stream";
 import type {
+  ActiveRunSummary,
   ActivityPanelOverview,
   BotSummary,
+  ChannelActivityRun,
   ChannelSummary,
   ClientBootstrapSnapshot,
   SearchHit,
@@ -60,6 +62,7 @@ export interface WorkspaceContextValue {
   setSearchOpen: (open: boolean) => void;
   runSearch: (query: string) => Promise<void>;
   refreshSnapshot: () => Promise<string>;
+  reconcileChannelActiveRuns: (channelId: string, runs: ChannelActivityRun[]) => void;
   nudgeReconnect: () => void;
 }
 
@@ -136,10 +139,102 @@ const ROSTER_REFRESH_TOPICS = new Set<string>([
   "run.cancelled",
   "run.interrupted",
   "run.priority_interrupted",
+  "request.stopped",
+  "runtime.recovered",
 ]);
 
+/** Silent background maintenance runs that should not light up the user-facing bot working badge. */
+const SILENT_BACKGROUND_RUN_ORIGINS = new Set<string>(["curation", "voice_digest_silent"]);
+
+export function isActiveRunStatus(status: string): boolean {
+  return status === "running" || status === "queued";
+}
+
+export function isVisibleActiveRun(run: Pick<ActiveRunSummary, "status" | "origin">): boolean {
+  return isActiveRunStatus(run.status) && !SILENT_BACKGROUND_RUN_ORIGINS.has(run.origin);
+}
+
+function isPureRunStateEvent(ev: WireProductEvent): boolean {
+  if (ev.topic !== "bot.state.updated") return false;
+  const rawRun = ev.payload.run;
+  if (!rawRun || typeof rawRun !== "object" || Array.isArray(rawRun)) return false;
+  return Object.keys(ev.payload).every((k) => k === "botId" || k === "run");
+}
+
+function parseRunSummaryPayload(
+  raw: unknown,
+  fallbackCreatedAt: string,
+): ActiveRunSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id : "";
+  const botId = typeof obj.botId === "string" ? obj.botId : "";
+  const status = typeof obj.status === "string" ? obj.status : "";
+  if (!id || !botId || !status) return null;
+  return {
+    id,
+    botId,
+    channelId: typeof obj.channelId === "string" ? obj.channelId : null,
+    origin: typeof obj.origin === "string" && obj.origin ? obj.origin : "user",
+    status,
+    backgroundWorkPending: obj.backgroundWorkPending === true,
+    startedAt: typeof obj.startedAt === "string" ? obj.startedAt : null,
+    createdAt: typeof obj.createdAt === "string" ? obj.createdAt : fallbackCreatedAt,
+  };
+}
+
+/**
+ * Reconciles `snapshot.activeRuns` entries belonging to `channelId` against the latest
+ * `GET /api/v0/channels/:id/activity` poll result, preserving runs on other channels.
+ */
+export function reconcileActiveRunsForChannel(
+  current: ActiveRunSummary[],
+  channelId: string,
+  polledRuns: ChannelActivityRun[],
+): ActiveRunSummary[] {
+  const existingById = new Map(current.map((r) => [r.id, r]));
+  const existingForChannel = current.filter((r) => r.channelId === channelId);
+  const nextForChannel: ActiveRunSummary[] = [];
+  const seen = new Set<string>();
+
+  for (const run of polledRuns) {
+    if (run.channelId !== channelId || !isActiveRunStatus(run.status)) continue;
+    if (!run.runId || !run.botId || seen.has(run.runId)) continue;
+    seen.add(run.runId);
+    const prev = existingById.get(run.runId);
+    nextForChannel.push({
+      id: run.runId,
+      botId: run.botId,
+      channelId,
+      origin: run.origin ?? prev?.origin ?? "user",
+      status: run.status,
+      backgroundWorkPending: prev?.backgroundWorkPending ?? false,
+      startedAt: run.startedAt ?? prev?.startedAt ?? null,
+      createdAt: run.createdAt || prev?.createdAt || new Date().toISOString(),
+    });
+  }
+
+  if (
+    existingForChannel.length === nextForChannel.length &&
+    existingForChannel.every((prev, idx) => {
+      const next = nextForChannel[idx];
+      return (
+        next &&
+        prev.id === next.id &&
+        prev.botId === next.botId &&
+        prev.status === next.status &&
+        prev.origin === next.origin
+      );
+    })
+  ) {
+    return current;
+  }
+
+  return [...current.filter((r) => r.channelId !== channelId), ...nextForChannel];
+}
+
 export function shouldRefreshWorkspaceForEvents(events: WireProductEvent[]): boolean {
-  return events.some((ev) => ROSTER_REFRESH_TOPICS.has(ev.topic));
+  return events.some((ev) => !isPureRunStateEvent(ev) && ROSTER_REFRESH_TOPICS.has(ev.topic));
 }
 
 function maxDecimalCursor(a: string, b: string): string {
@@ -167,6 +262,7 @@ export function applyEventsToSnapshot(
   let bots: BotSummary[] = current.bots;
   let channels: ChannelSummary[] = current.channels;
   let latestMessages = current.latestMessages;
+  let activeRuns: ActiveRunSummary[] = current.activeRuns;
 
   for (const ev of events) {
     if (/^\d+$/.test(ev.sequence)) {
@@ -224,8 +320,21 @@ export function applyEventsToSnapshot(
       ev.topic === "bot.ready" ||
       ev.topic === "bot.state.updated"
     ) {
+      if (ev.topic === "bot.state.updated" && "run" in ev.payload) {
+        const parsedRun = parseRunSummaryPayload(ev.payload.run, ev.createdAt);
+        if (parsedRun) {
+          if (isActiveRunStatus(parsedRun.status)) {
+            const exists = activeRuns.some((r) => r.id === parsedRun.id);
+            activeRuns = exists
+              ? activeRuns.map((r) => (r.id === parsedRun.id ? parsedRun : r))
+              : [...activeRuns, parsedRun];
+          } else {
+            activeRuns = activeRuns.filter((r) => r.id !== parsedRun.id);
+          }
+        }
+      }
       const botId = String(ev.payload.botId ?? ev.entityId ?? "");
-      if (botId) {
+      if (botId && !isPureRunStateEvent(ev)) {
         bots = bots.map((b) => {
           if (b.id !== botId) return b;
           return {
@@ -270,10 +379,26 @@ export function applyEventsToSnapshot(
           };
         });
       }
+    } else if (
+      ev.topic === "run.cancelled" ||
+      ev.topic === "run.interrupted" ||
+      ev.topic === "run.priority_interrupted" ||
+      ev.topic === "request.stopped"
+    ) {
+      const runId =
+        typeof ev.payload.runId === "string"
+          ? ev.payload.runId
+          : ev.topic.startsWith("run.") && typeof ev.entityId === "string"
+            ? ev.entityId
+            : "";
+      if (runId) {
+        activeRuns = activeRuns.filter((r) => r.id !== runId);
+      }
     } else if (ev.topic === "bot.archived") {
       const botId = String(ev.payload.botId ?? ev.entityId ?? "");
       if (botId) {
         bots = bots.filter((b) => b.id !== botId);
+        activeRuns = activeRuns.filter((r) => r.botId !== botId);
       }
     } else if (ev.topic === "channel.deleted") {
       const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
@@ -350,6 +475,7 @@ export function applyEventsToSnapshot(
     bots,
     channels,
     latestMessages,
+    activeRuns,
   };
 }
 
@@ -517,6 +643,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     }
     void refreshSnapshot({ silent: true });
   }, [refreshSnapshot]);
+
+  const reconcileChannelActiveRuns = useCallback(
+    (channelId: string, runs: ChannelActivityRun[]) => {
+      setSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextActiveRuns = reconcileActiveRunsForChannel(prev.activeRuns, channelId, runs);
+        if (nextActiveRuns === prev.activeRuns) return prev;
+        const next = { ...prev, activeRuns: nextActiveRuns };
+        if (session?.mode === "live") {
+          writeCachedWorkspaceSnapshot(session.authScope, next);
+        }
+        return next;
+      });
+    },
+    [session?.authScope, session?.mode],
+  );
 
   const nudgeReconnect = useCallback(() => {
     streamRef.current?.nudgeReconnect();
@@ -859,6 +1001,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       setSearchOpen,
       runSearch,
       refreshSnapshot,
+      reconcileChannelActiveRuns,
       nudgeReconnect,
     }),
     [
@@ -883,6 +1026,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       selectChannel,
       runSearch,
       refreshSnapshot,
+      reconcileChannelActiveRuns,
       nudgeReconnect,
     ],
   );

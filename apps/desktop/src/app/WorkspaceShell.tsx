@@ -98,6 +98,7 @@ import type { BotSummary, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
 import { DurableSendProvider, useDurableSend } from "../stores/durable-send";
 import {
+  isVisibleActiveRun,
   resolveBotDirectChannelId,
   useWorkspace,
   type WorkspaceNavSection,
@@ -298,6 +299,9 @@ function DesktopOverlayBridge({
       })
       .catch(() => {});
 
+    const visibleActiveRuns = snapshot.activeRuns.filter(isVisibleActiveRun);
+    const activeBotIds = new Set(visibleActiveRuns.map((r) => r.botId));
+
     const activeDockBots = snapshot.bots
       .map((b) => {
         const directChan = snapshot.channels.find(
@@ -312,7 +316,7 @@ function DesktopOverlayBridge({
           name: b.name,
           messages: unread,
           goals,
-          running: b.status === "running",
+          running: b.status === "running" || activeBotIds.has(b.id),
           channelId: directChan?.id ?? null,
         };
       })
@@ -344,7 +348,7 @@ function DesktopOverlayBridge({
         roster,
         outcomes:
           actionCount + reviewCount > 0 ? { action: actionCount, review: reviewCount } : null,
-        anyRunning: (activity?.runningCount ?? 0) > 0,
+        anyRunning: visibleActiveRuns.length > 0,
       })
       .catch(() => {});
   }, [bridge, isHostedWeb, session, snapshot, activity, unreadByChannel, locale, appearance]);
@@ -618,6 +622,7 @@ export function WorkspaceShell({
     setSearchOpen,
     runSearch,
     refreshSnapshot,
+    reconcileChannelActiveRuns,
     nudgeReconnect,
   } = useWorkspace();
 
@@ -752,15 +757,10 @@ export function WorkspaceShell({
     if (!snapshot) return [];
     const latestByChannel = new Map(snapshot.latestMessages.map((m) => [m.channelId, m]));
     const channelById = new Map(snapshot.channels.map((c) => [c.id, c]));
-    const activeBotIds = new Set(
-      snapshot.activeRuns
-        .filter((r) => r.status === "running" || r.status === "queued")
-        .map((r) => r.botId),
-    );
+    const visibleActiveRuns = snapshot.activeRuns.filter(isVisibleActiveRun);
+    const activeBotIds = new Set(visibleActiveRuns.map((r) => r.botId));
     const activeChannelIds = new Set(
-      snapshot.activeRuns
-        .filter((r) => (r.status === "running" || r.status === "queued") && r.channelId)
-        .map((r) => r.channelId as string),
+      visibleActiveRuns.filter((r) => r.channelId).map((r) => r.channelId as string),
     );
 
     const items: SidebarRosterItem[] = [];
@@ -1258,7 +1258,10 @@ export function WorkspaceShell({
           <>
             <div className="flex items-center gap-1.5">
               <Badge tone="success" size="sm">
-                {t("runningTasksLabel")} {activity?.runningCount ?? snapshot?.activeRuns.length ?? 0}
+                {t("runningTasksLabel")}{" "}
+                {snapshot
+                  ? snapshot.activeRuns.filter(isVisibleActiveRun).length
+                  : (activity?.runningCount ?? 0)}
               </Badge>
               <Badge tone="warning" size="sm">
                 {t("needsMeLabel")} {activity?.needsMeCount ?? 0}
@@ -2094,6 +2097,7 @@ export function WorkspaceShell({
             stopBranchSignal={stopBranchSignal}
             queuedPrompt={queuedPrompt}
             onOpenActivity={openBotActivity}
+            onActivityRunsChange={reconcileChannelActiveRuns}
             onPreviewAttachment={setPreviewDoc}
             renderRichContent={(content, compact) => (
               <RichMarkdown

@@ -198,6 +198,8 @@ export interface ChatViewProps {
   queuedPrompt?: { id: number; text: string } | null;
   /** Opens the inspector's activity log for a bot (clicked from the live status row). */
   onOpenActivity?: (target: { botId: string; runId: string | null }) => void;
+  /** Syncs the polled channel activity back to workspace-level activeRuns state. */
+  onActivityRunsChange?: (channelId: string, runs: ChannelActivityRun[]) => void;
 }
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
@@ -226,6 +228,7 @@ export function ChatView({
   onPreviewAttachment,
   queuedPrompt,
   onOpenActivity,
+  onActivityRunsChange,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
@@ -271,6 +274,8 @@ export function ChatView({
   const [activityRuns, setActivityRuns] = useState<ChannelActivityRun[]>([]);
   const [localRefreshSeq, setLocalRefreshSeq] = useState(0);
   const pollActivityNowRef = useRef<(() => void) | null>(null);
+  const onActivityRunsChangeRef = useRef(onActivityRunsChange);
+  onActivityRunsChangeRef.current = onActivityRunsChange;
   const [exchange, setExchange] = useState<{ peerId: string; phase: A2AExchangePhase } | null>(
     null,
   );
@@ -779,6 +784,7 @@ export function ChatView({
         setActivityRuns((prev) =>
           JSON.stringify(prev) === JSON.stringify(active) ? prev : active,
         );
+        onActivityRunsChangeRef.current?.(channelId, active);
         if (active.length < previousActive) setLocalRefreshSeq((n) => n + 1);
         previousActive = active.length;
       } catch {
@@ -802,7 +808,13 @@ export function ChatView({
   const stop = useConversationStop({
     api, channelId, channelKind, runs: activityRuns, disabled: enterprisePaused, t,
     refresh: (finished) => {
-      setActivityRuns((runs) => runs.filter((run) => !finished.includes(run.runId)));
+      setActivityRuns((runs) => {
+        const remaining = runs.filter((run) => !finished.includes(run.runId));
+        if (channelId) {
+          onActivityRunsChangeRef.current?.(channelId, remaining);
+        }
+        return remaining;
+      });
       setLocalRefreshSeq((n) => n + 1);
       pollActivityNowRef.current?.();
     },

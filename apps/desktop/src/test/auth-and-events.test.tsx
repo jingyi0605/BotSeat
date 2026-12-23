@@ -11,6 +11,8 @@ import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
 import { AuthProvider } from "../stores/auth";
 import {
   applyEventsToSnapshot,
+  isVisibleActiveRun,
+  reconcileActiveRunsForChannel,
   shouldRefreshWorkspaceForEvents,
   WorkspaceProvider,
 } from "../stores/workspace";
@@ -232,6 +234,157 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     ]);
     expect(afterArchive.bots).toHaveLength(1);
     expect(afterArchive.bots[0].id).toBe("bot-1");
+  });
+
+  it("incrementally syncs activeRuns from run lifecycle events and channel activity polling", () => {
+    const base: ClientBootstrapSnapshot = {
+      cursor: "20",
+      workspace: { userId: "u-1", username: "owner", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-1",
+          name: "小灶",
+          title: "美食烹饪伙伴",
+          description: null,
+          status: "active",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "every_message",
+          updatedAt: "2026-12-23T02:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-1",
+          kind: "bot_dm",
+          name: "小灶",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-23T02:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    };
+
+    const startEvent: WireProductEvent = {
+      sequence: "21",
+      topic: "bot.state.updated",
+      entityId: "bot-1",
+      payload: {
+        botId: "bot-1",
+        run: {
+          id: "run-1",
+          botId: "bot-1",
+          channelId: "chan-1",
+          origin: "user",
+          status: "running",
+          backgroundWorkPending: false,
+          startedAt: "2026-12-23T02:01:00Z",
+          createdAt: "2026-12-23T02:01:00Z",
+        },
+      },
+      createdAt: "2026-12-23T02:01:00Z",
+    };
+
+    // Pure run-state update applies incrementally without forcing a full bootstrap refetch
+    expect(shouldRefreshWorkspaceForEvents([startEvent])).toBe(false);
+    const afterStart = applyEventsToSnapshot(base, [startEvent]);
+    expect(afterStart.bots[0].status).toBe("active");
+    expect(afterStart.activeRuns).toHaveLength(1);
+    expect(afterStart.activeRuns[0]).toMatchObject({
+      id: "run-1",
+      botId: "bot-1",
+      channelId: "chan-1",
+      status: "running",
+    });
+
+    const completeEvent: WireProductEvent = {
+      sequence: "22",
+      topic: "bot.state.updated",
+      entityId: "bot-1",
+      payload: {
+        botId: "bot-1",
+        run: {
+          id: "run-1",
+          botId: "bot-1",
+          channelId: "chan-1",
+          origin: "user",
+          status: "completed",
+          backgroundWorkPending: false,
+          startedAt: "2026-12-23T02:01:00Z",
+          createdAt: "2026-12-23T02:01:00Z",
+        },
+      },
+      createdAt: "2026-12-23T02:01:30Z",
+    };
+    const afterComplete = applyEventsToSnapshot(afterStart, [completeEvent]);
+    expect(afterComplete.activeRuns).toHaveLength(0);
+
+    // run.cancelled & request.stopped also clear matching runs immediately
+    const afterCancel = applyEventsToSnapshot(afterStart, [
+      {
+        sequence: "23",
+        topic: "run.cancelled",
+        entityId: "run-1",
+        payload: { runId: "run-1", botId: "bot-1" },
+        createdAt: "2026-12-23T02:01:31Z",
+      },
+    ]);
+    expect(afterCancel.activeRuns).toHaveLength(0);
+
+    // Silent background maintenance runs are excluded from the visible working badge
+    expect(isVisibleActiveRun({ status: "running", origin: "user" })).toBe(true);
+    expect(isVisibleActiveRun({ status: "running", origin: "curation" })).toBe(false);
+    expect(isVisibleActiveRun({ status: "running", origin: "voice_digest_silent" })).toBe(false);
+
+    // Channel activity poll reconciliation clears stale runs for that channel while keeping others
+    const mixedRuns = [
+      ...afterStart.activeRuns,
+      {
+        id: "run-other",
+        botId: "bot-2",
+        channelId: "chan-other",
+        origin: "group",
+        status: "running",
+        backgroundWorkPending: false,
+        startedAt: "2026-12-23T02:01:00Z",
+        createdAt: "2026-12-23T02:01:00Z",
+      },
+    ];
+    const unchanged = reconcileActiveRunsForChannel(mixedRuns, "chan-1", [
+      {
+        runId: "run-1",
+        botId: "bot-1",
+        channelId: "chan-1",
+        origin: "user",
+        status: "running",
+        createdAt: "2026-12-23T02:01:00Z",
+      },
+    ]);
+    expect(unchanged).toBe(mixedRuns);
+
+    const cleared = reconcileActiveRunsForChannel(mixedRuns, "chan-1", []);
+    expect(cleared.map((r) => r.id)).toEqual(["run-other"]);
+
+    // runtime.recovered refreshes workspace snapshot
+    expect(
+      shouldRefreshWorkspaceForEvents([
+        {
+          sequence: "24",
+          topic: "runtime.recovered",
+          payload: { recoveredOrphanedRuns: 1 },
+          createdAt: "2026-12-23T02:02:00Z",
+        },
+      ]),
+    ).toBe(true);
   });
 
   it("recovers cleanly on snapshot.required event in EventStreamClient", async () => {
