@@ -70,15 +70,19 @@ const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 /**
  * Resolves the single direct conversation (`channelId`) bound 1:1 to a Bot.
- * Matches explicit DM channels by id, active run, latest message sender, or bot name,
- * and falls back to `bot.id` (accepted directly by the server channel API).
+ * Prefers the server-authoritative `bot.dmChannelId`, then falls back to matching
+ * explicit user-bot DM channels (`bot_dm` / `direct`, never internal `agent_dm`)
+ * by id, active run, latest message sender, or bot name, and finally `bot.id`.
  */
 export function resolveBotDirectChannelId(
   bot: BotSummary,
   snapshot: ClientBootstrapSnapshot | null,
 ): string {
+  if (bot.dmChannelId) return bot.dmChannelId;
   if (!snapshot) return bot.id;
-  const directChannels = snapshot.channels.filter((c) => c.kind !== "group");
+  const directChannels = snapshot.channels.filter(
+    (c) => c.kind === "bot_dm" || c.kind === "direct",
+  );
   const stripped = bot.id.replace(/^bot-/, "");
 
   const byId = directChannels.find(
@@ -274,9 +278,11 @@ export function applyEventsToSnapshot(
     if (ev.topic === "bot.created") {
       const botId = String(ev.payload.botId ?? ev.entityId ?? "");
       const name = typeof ev.payload.name === "string" ? ev.payload.name.trim() : "";
+      const dmChannelId = typeof ev.payload.channelId === "string" ? ev.payload.channelId : "";
       if (botId && name && !bots.some((b) => b.id === botId)) {
         const createdBot: BotSummary = {
           id: botId,
+          dmChannelId: dmChannelId || null,
           name,
           title: typeof ev.payload.title === "string" ? ev.payload.title : null,
           description: typeof ev.payload.description === "string" ? ev.payload.description : null,
@@ -299,7 +305,6 @@ export function applyEventsToSnapshot(
         };
         bots = [...bots, createdBot];
       }
-      const dmChannelId = typeof ev.payload.channelId === "string" ? ev.payload.channelId : "";
       if (dmChannelId && !channels.some((c) => c.id === dmChannelId)) {
         channels = [
           ...channels,
@@ -437,6 +442,7 @@ export function applyEventsToSnapshot(
         );
       }
     } else if (ev.topic === "channel.message.created") {
+      if (ev.payload.kind === "agent_dm") continue;
       const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
       const content = typeof ev.payload.content === "string" ? ev.payload.content : null;
       const id = String(ev.payload.messageId ?? ev.payload.id ?? `ev-${ev.sequence}`);
@@ -510,6 +516,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const sessionKeyRef = useRef<string | null>(null);
   const refreshInFlightRef = useRef<Promise<string> | null>(null);
   const rosterSyncQueuedRef = useRef(false);
+  const selectedBotRef = useRef<string | null>(null);
   const selectedChannelRef = useRef<string | null>(null);
   const activeSectionRef = useRef<WorkspaceNavSection>("chat");
   const notifyConfigRef = useRef<{ enabled: boolean; onlyWhenUnfocused: boolean }>({
@@ -523,6 +530,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   cursorRef.current = cursor;
   loadErrorRef.current = loadError;
   transportRef.current = transport;
+  selectedBotRef.current = selectedBotId;
   selectedChannelRef.current = selectedChannelId;
   activeSectionRef.current = activeSection;
 
@@ -579,6 +587,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             setEnterprisePaused(false);
           }
           const initialBot = normalizedSnap.bots[0] ?? null;
+          const activeBot =
+            (selectedBotRef.current
+              ? normalizedSnap.bots.find((b) => b.id === selectedBotRef.current)
+              : null) ?? initialBot;
           setSelectedBotId((prev) =>
             prev && normalizedSnap.bots.some((b) => b.id === prev)
               ? prev
@@ -592,7 +604,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             ) {
               return prev;
             }
-            if (initialBot) return resolveBotDirectChannelId(initialBot, normalizedSnap);
+            if (activeBot) return resolveBotDirectChannelId(activeBot, normalizedSnap);
             return normalizedSnap.channels[0]?.id ?? null;
           });
           if (wasOfflineOrCached) {
@@ -809,8 +821,8 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
             const senderKind = String(ev.payload.senderKind ?? "bot");
             if (senderKind === "user") continue;
-            // Agent-to-agent exchanges refresh the DM timeline but never count as unread.
-            if (ev.payload.a2a === true) continue;
+            // Agent-to-agent exchanges refresh the DM timeline but never count as unread or notify.
+            if (ev.payload.a2a === true || ev.payload.kind === "agent_dm") continue;
 
             const isViewingChannel =
               activeSectionRef.current === "chat" && selectedChannelRef.current === channelId;
@@ -941,13 +953,20 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const selectChannel = useCallback((channelId: string) => {
-    setSelectedChannelId(channelId);
-    setActiveSection("chat");
     const snap = snapshotRef.current;
     if (snap) {
+      const knownChannel = snap.channels.find((c) => c.id === channelId);
+      const isKnownBotTarget = snap.bots.some(
+        (b) => b.id === channelId || resolveBotDirectChannelId(b, snap) === channelId,
+      );
+      if (knownChannel?.kind === "agent_dm" || (!knownChannel && !isKnownBotTarget)) {
+        return;
+      }
       const matchedBot = snap.bots.find((b) => resolveBotDirectChannelId(b, snap) === channelId);
       setSelectedBotId(matchedBot ? matchedBot.id : null);
     }
+    setSelectedChannelId(channelId);
+    setActiveSection("chat");
     setUnreadByChannel((prev) => {
       if (!prev[channelId]) return prev;
       const next = { ...prev };

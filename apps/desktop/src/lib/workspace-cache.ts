@@ -66,7 +66,19 @@ export function readCachedWorkspaceSnapshot(authScope: string): ClientBootstrapS
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.bots) || !Array.isArray(parsed.channels)) {
       return null;
     }
-    return parsed as ClientBootstrapSnapshot;
+    const agentDmIds = new Set(
+      parsed.channels.filter((c) => c?.kind === "agent_dm").map((c) => c.id),
+    );
+    if (agentDmIds.size === 0) {
+      return parsed as ClientBootstrapSnapshot;
+    }
+    return {
+      ...(parsed as ClientBootstrapSnapshot),
+      channels: parsed.channels.filter((c) => c?.kind !== "agent_dm"),
+      latestMessages: Array.isArray(parsed.latestMessages)
+        ? parsed.latestMessages.filter((m) => !agentDmIds.has(m.channelId))
+        : [],
+    };
   } catch {
     return null;
   }

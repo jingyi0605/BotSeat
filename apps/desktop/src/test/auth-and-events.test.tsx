@@ -7,12 +7,17 @@ import { APP_MESSAGES } from "../i18n";
 import { BotSeatApiError, HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
 import { EventStreamClient, parseSseChunk } from "../lib/event-stream";
 import { buildAuthScope, DEFAULT_HOST_PREFS, hostBridge, type HostBridge } from "../lib/host-bridge";
+import {
+  readCachedWorkspaceSnapshot,
+  writeCachedWorkspaceSnapshot,
+} from "../lib/workspace-cache";
 import type { ClientBootstrapSnapshot, WireProductEvent } from "../lib/types";
 import { AuthProvider } from "../stores/auth";
 import {
   applyEventsToSnapshot,
   isVisibleActiveRun,
   reconcileActiveRunsForChannel,
+  resolveBotDirectChannelId,
   shouldRefreshWorkspaceForEvents,
   WorkspaceProvider,
 } from "../stores/workspace";
@@ -2103,5 +2108,123 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     });
     await screen.findByTestId("workspace-viewport");
     expect(screen.getAllByText("星河网页助理").length).toBeGreaterThan(0);
+  });
+});
+
+describe("resolveBotDirectChannelId regression (bot_dm vs agent_dm)", () => {
+  const baseBot = {
+    id: "01a2a0b0-37b3-718f-8c37-aa61d252198c",
+    name: "铁力",
+    status: "active",
+    spaceType: "personal" as const,
+    enterpriseLifecycle: "active",
+    ownershipEpoch: 1,
+    notifyLevel: "every_message",
+    updatedAt: "2026-12-23T03:00:18Z",
+  };
+
+  const makeSnapshot = (bots: ClientBootstrapSnapshot["bots"]): ClientBootstrapSnapshot => ({
+    cursor: "108",
+    workspace: { userId: "u-1", username: "jackson", locationEnabled: false },
+    bots,
+    channels: [
+      {
+        id: "01a2a0b0-37e9-71d0-af18-2e8caad259f8",
+        kind: "bot_dm",
+        name: "铁力",
+        groupMode: "relay",
+        notificationsMuted: false,
+        hiddenFromSidebar: false,
+        updatedAt: "2026-12-23T02:17:12Z",
+      },
+      {
+        id: "01a2a0b0-3861-76f5-b41d-434c16e75f5b",
+        kind: "agent_dm",
+        name: "Agent DM",
+        groupMode: "relay",
+        notificationsMuted: false,
+        hiddenFromSidebar: false,
+        updatedAt: "2026-12-23T02:17:13Z",
+      },
+    ],
+    latestMessages: [
+      {
+        id: "msg-user-latest",
+        sequence: "59",
+        channelId: "01a2a0b0-37e9-71d0-af18-2e8caad259f8",
+        senderKind: "user",
+        senderBotId: null,
+        status: "completed",
+        content: "我想要大力水手的",
+        createdAt: "2026-12-23T03:00:22Z",
+      },
+      {
+        id: "msg-a2a-latest",
+        sequence: "39",
+        channelId: "01a2a0b0-3861-76f5-b41d-434c16e75f5b",
+        senderKind: "agent",
+        senderBotId: baseBot.id,
+        status: "completed",
+        content: "收到，雪兔。",
+        createdAt: "2026-12-23T02:17:15Z",
+      },
+    ],
+    activeRuns: [
+      {
+        id: "run-a2a",
+        botId: baseBot.id,
+        channelId: "01a2a0b0-3861-76f5-b41d-434c16e75f5b",
+        origin: "a2a",
+        status: "running",
+        backgroundWorkPending: false,
+        startedAt: "2026-12-23T02:17:13Z",
+        createdAt: "2026-12-23T02:17:13Z",
+      },
+    ],
+    channelRounds: [],
+    subagents: [],
+    runtime: { status: "ready" },
+    capabilities: { instance: [], modelSettingsHidden: false },
+    spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "normal" },
+  });
+
+  it("uses server-authoritative dmChannelId directly when provided", () => {
+    const bot = { ...baseBot, dmChannelId: "01a2a0b0-37e9-71d0-af18-2e8caad259f8" };
+    const snap = makeSnapshot([bot]);
+    expect(resolveBotDirectChannelId(bot, snap)).toBe("01a2a0b0-37e9-71d0-af18-2e8caad259f8");
+  });
+
+  it("never falls back to agent_dm when bot_dm latest message is from the user", () => {
+    const snap = makeSnapshot([baseBot]);
+    expect(resolveBotDirectChannelId(baseBot, snap)).toBe("01a2a0b0-37e9-71d0-af18-2e8caad259f8");
+  });
+
+  it("ignores agent_dm channel.message.created events and strips agent_dm from cached snapshots", () => {
+    const snap = makeSnapshot([{ ...baseBot, dmChannelId: "01a2a0b0-37e9-71d0-af18-2e8caad259f8" }]);
+    const scope = "test-agent-dm-cache-strip";
+    writeCachedWorkspaceSnapshot(scope, snap);
+    const hydrated = readCachedWorkspaceSnapshot(scope);
+    expect(hydrated?.channels.some((c) => c.kind === "agent_dm")).toBe(false);
+    expect(
+      hydrated?.latestMessages.some((m) => m.channelId === "01a2a0b0-3861-76f5-b41d-434c16e75f5b"),
+    ).toBe(false);
+
+    const afterEvent = applyEventsToSnapshot(hydrated!, [
+      {
+        sequence: "109",
+        topic: "channel.message.created",
+        entityId: "01a2a0b0-3861-76f5-b41d-434c16e75f5b",
+        payload: {
+          channelId: "01a2a0b0-3861-76f5-b41d-434c16e75f5b",
+          messageId: "msg-a2a-new",
+          kind: "agent_dm",
+          content: "should not enter latestMessages",
+        },
+        createdAt: "2026-12-23T06:00:00Z",
+      },
+    ]);
+    expect(
+      afterEvent.latestMessages.some((m) => m.channelId === "01a2a0b0-3861-76f5-b41d-434c16e75f5b"),
+    ).toBe(false);
   });
 });
