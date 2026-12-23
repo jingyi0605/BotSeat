@@ -3,15 +3,23 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
 import { Button, MarkdownText } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
+import type { WorkspaceApi } from "../../lib/api-client";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { AppearanceMode, Locale } from "../../lib/theme";
-import { RichBlockSkeleton, type RichSkeletonKind } from "../rich/RichBlockSkeleton";
+import type { PreviewDocumentTarget } from "../../lib/types";
+import type { RichSkeletonKind } from "../rich/RichBlockSkeleton";
 
+const LazyRichBlockSkeleton = lazy(() =>
+  import("../rich/RichBlockSkeleton").then((m) => ({ default: m.RichBlockSkeleton })),
+);
 const LazyChartBlock = lazy(() =>
   import("../rich/ChartBlock").then((m) => ({ default: m.ChartBlock })),
 );
 const LazyDataTableBlock = lazy(() =>
   import("../rich/DataTableBlock").then((m) => ({ default: m.DataTableBlock })),
+);
+const LazyHtmlPreviewBlock = lazy(() =>
+  import("../rich/HtmlPreviewBlock").then((m) => ({ default: m.HtmlPreviewBlock })),
 );
 
 export interface RichMarkdownProps {
@@ -21,6 +29,8 @@ export interface RichMarkdownProps {
   compact?: boolean;
   className?: string;
   bridge?: HostBridge;
+  api?: WorkspaceApi | null;
+  onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
   /** Only assistant messages and streaming previews enable rich block rendering (default: false). */
   richBlocks?: boolean;
   /** True while rendering an active streaming preview bubble so unclosed rich fences show skeletons. */
@@ -495,6 +505,8 @@ export function RichMarkdown({
   compact = false,
   className,
   bridge = hostBridge,
+  api = null,
+  onPreviewAttachment,
   richBlocks = false,
   streaming = false,
 }: RichMarkdownProps) {
@@ -561,11 +573,20 @@ export function RichMarkdown({
           if (!seg.closed) {
             if (streaming) {
               return (
-                <RichBlockSkeleton
+                <Suspense
                   key={`rich-skel-${idx}`}
-                  kind={seg.richKind}
-                  locale={locale}
-                />
+                  fallback={
+                    <div
+                      className="bs-rich-skeleton"
+                      role="status"
+                      aria-live="polite"
+                      data-testid="rich-block-skeleton"
+                      data-block-kind={seg.richKind}
+                    />
+                  }
+                >
+                  <LazyRichBlockSkeleton kind={seg.richKind} locale={locale} />
+                </Suspense>
               );
             }
             return (
@@ -578,35 +599,45 @@ export function RichMarkdown({
               />
             );
           }
+          const richSkeletonFallback = (kind: RichSkeletonKind) => (
+            <Suspense
+              fallback={
+                <div
+                  className="bs-rich-skeleton"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="rich-block-skeleton"
+                  data-block-kind={kind}
+                />
+              }
+            >
+              <LazyRichBlockSkeleton kind={kind} locale={locale} />
+            </Suspense>
+          );
           if (seg.richKind === "chart") {
             return (
-              <Suspense
-                key={`chart-${idx}`}
-                fallback={<RichBlockSkeleton kind="chart" locale={locale} />}
-              >
+              <Suspense key={`chart-${idx}`} fallback={richSkeletonFallback("chart")}>
                 <LazyChartBlock source={seg.code} locale={locale} />
               </Suspense>
             );
           }
           if (seg.richKind === "datatable") {
             return (
-              <Suspense
-                key={`dt-${idx}`}
-                fallback={<RichBlockSkeleton kind="datatable" locale={locale} />}
-              >
+              <Suspense key={`dt-${idx}`} fallback={richSkeletonFallback("datatable")}>
                 <LazyDataTableBlock source={seg.code} locale={locale} />
               </Suspense>
             );
           }
-          // html-preview renders source until Task 4.2 wires HtmlPreviewBlock.
           return (
-            <LazyShikiCodeBlock
-              key={`html-src-${idx}`}
-              lang="html"
-              code={seg.code}
-              isDark={isDark}
-              locale={locale}
-            />
+            <Suspense key={`html-${idx}`} fallback={richSkeletonFallback("html-preview")}>
+              <LazyHtmlPreviewBlock
+                html={seg.code}
+                locale={locale}
+                api={api}
+                bridge={bridge}
+                onOpenFullscreen={onPreviewAttachment}
+              />
+            </Suspense>
           );
         }
         if (seg.kind === "code") {

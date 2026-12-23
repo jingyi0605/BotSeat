@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -14,10 +14,15 @@ import { Badge, Button, Input, Modal, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
+import type { HostBridge } from "../../lib/host-bridge";
 import type { AppearanceMode, Locale } from "../../lib/theme";
 import type { PreviewDocumentTarget } from "../../lib/types";
 import { AssetActions } from "./AssetActions";
 import { RichMarkdown } from "./RichMarkdown";
+
+const LazyHtmlPreviewBlock = lazy(() =>
+  import("../rich/HtmlPreviewBlock").then((m) => ({ default: m.HtmlPreviewBlock })),
+);
 
 const SHEET_PAGE_SIZE = 200;
 
@@ -30,6 +35,7 @@ export interface AttachmentPreviewModalProps {
   locale: Locale;
   appearance: AppearanceMode;
   api?: WorkspaceApi | null;
+  bridge?: HostBridge;
   onFollowUp?: (doc: PreviewDocumentTarget, question: string) => void;
 }
 
@@ -156,6 +162,7 @@ export function AttachmentPreviewModal({
   locale,
   appearance,
   api = null,
+  bridge,
   onFollowUp,
 }: AttachmentPreviewModalProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -227,6 +234,11 @@ export function AttachmentPreviewModal({
     setResolvedTextState(null);
 
     if (!doc || !open) return;
+
+    // Raw HTML preview target uses `/api/v0/html-shell` directly without downloading assets.
+    if (typeof doc.htmlSource === "string") {
+      return;
+    }
 
     let cancelled = false;
     const assetKey =
@@ -513,7 +525,7 @@ export function AttachmentPreviewModal({
             <div className="flex items-center gap-2 text-caption text-[var(--text-secondary)]">
               <FileText className="w-4 h-4 shrink-0" strokeWidth={1.75} />
               <Badge tone="neutral" size="sm">
-                {mediaKind.toUpperCase()}
+                {typeof doc.htmlSource === "string" ? "HTML" : mediaKind.toUpperCase()}
               </Badge>
               {doc.sizeLabel && <span className="tabular-nums">{doc.sizeLabel}</span>}
               {doc.sourceLabel && <span>· {doc.sourceLabel}</span>}
@@ -776,6 +788,18 @@ export function AttachmentPreviewModal({
                   src={objectUrl ?? undefined}
                   className="max-h-[360px] max-w-full rounded-[var(--radius-sm)]"
                 />
+              </div>
+            ) : typeof doc.htmlSource === "string" ? (
+              <div data-testid="preview-html-shell-view">
+                <Suspense fallback={<Spinner size={18} />}>
+                  <LazyHtmlPreviewBlock
+                    html={doc.htmlSource}
+                    locale={locale}
+                    api={api}
+                    bridge={bridge}
+                    fullscreen
+                  />
+                </Suspense>
               </div>
             ) : mediaKind === "code" ? (
               <RichMarkdown

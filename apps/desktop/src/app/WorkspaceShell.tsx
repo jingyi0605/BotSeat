@@ -2256,6 +2256,7 @@ export function WorkspaceShell({
         locale={locale}
         appearance={appearance}
         api={api}
+        bridge={bridge}
         onFollowUp={(doc, question) => {
           setActiveSection("chat");
           setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}` });
