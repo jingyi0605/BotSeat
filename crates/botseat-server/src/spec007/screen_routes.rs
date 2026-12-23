@@ -13,6 +13,7 @@ use axum::extract::{Extension, Path, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::event_topics;
+use botseat_core::execution_env::BotEnvironmentMode;
 use botseat_core::models::NewEvent;
 use botseat_db::{ComputersRepo, EventLogRepo};
 use serde::Deserialize;
@@ -53,14 +54,9 @@ pub async fn post_vnc_ticket(
     });
 
     // Strict Bot ownership check (`P1-1`): never issue VNC tickets for another user's bot!
-    let bot_target_computer_id = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
-
-    let (computer_base, control_token) = resolve_owned_computer(
-        &state,
-        &auth.user_id,
-        req.computer_id.or(bot_target_computer_id),
-    )
-    .await?;
+    let mut binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
+    binding.computer_id = req.computer_id.or(binding.computer_id);
+    let (computer_base, control_token) = resolve_owned_computer(&state, &auth, binding).await?;
 
     let control_check_url = format!(
         "{}/v1/screens/{bot_id}/control",
@@ -186,9 +182,8 @@ pub async fn post_screen_takeover(
     Path(bot_id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let bot_target_computer_id = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
-    let (computer_base, control_token) =
-        resolve_owned_computer(&state, &auth.user_id, bot_target_computer_id).await?;
+    let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
+    let (computer_base, control_token) = resolve_owned_computer(&state, &auth, binding).await?;
 
     let url = format!(
         "{}/v1/screens/{bot_id}/takeover",
@@ -238,13 +233,11 @@ pub async fn post_computer_handoff(
         ));
     }
 
-    let bot_target_computer_id = verify_bot_ownership(&state, &req.bot_id, &auth.user_id).await?;
+    let binding = verify_bot_ownership(&state, &req.bot_id, &auth.user_id).await?;
 
     // Forward takeover/release to computer control plane when configured.
     let mut control_result = json!(null);
-    if let Ok((base, control_token)) =
-        resolve_owned_computer(&state, &auth.user_id, bot_target_computer_id).await
-    {
+    if let Ok((base, control_token)) = resolve_owned_computer(&state, &auth, binding).await {
         let active = req.action == "takeover";
         let url = format!(
             "{}/v1/screens/{}/takeover",
@@ -295,15 +288,21 @@ pub async fn post_computer_handoff(
     })))
 }
 
+struct ScreenBinding {
+    computer_id: Option<Uuid>,
+    mode: BotEnvironmentMode,
+}
+
 async fn verify_bot_ownership(
     state: &AppState,
     bot_id: &str,
     user_id: &str,
-) -> ApiResult<Option<Uuid>> {
+) -> ApiResult<ScreenBinding> {
     let parsed_id = Uuid::parse_str(bot_id)
         .map_err(|_| ApiError::not_found("bot_not_found", format!("Bot '{bot_id}' not found")))?;
     let row = sqlx::query(
-        "SELECT owner_user_id, target_computer_id FROM bots WHERE id = $1 AND archived_at IS NULL",
+        "SELECT owner_user_id, target_computer_id, environment_mode
+         FROM bots WHERE id = $1 AND archived_at IS NULL",
     )
     .bind(parsed_id)
     .fetch_optional(&state.pool)
@@ -325,16 +324,28 @@ async fn verify_bot_ownership(
             "Authenticated user does not own this bot",
         ));
     }
-    let target_computer_id: Option<Uuid> = row.try_get("target_computer_id").unwrap_or(None);
-    Ok(target_computer_id)
+    Ok(ScreenBinding {
+        computer_id: row.try_get("target_computer_id")?,
+        // Legacy 'box' bots use the shared default, as in worker dispatch.
+        mode: BotEnvironmentMode::parse(row.try_get("environment_mode")?).unwrap_or_default(),
+    })
 }
 
 async fn resolve_owned_computer(
     state: &AppState,
-    user_id: &str,
-    computer_id: Option<Uuid>,
+    auth: &AuthContext,
+    binding: ScreenBinding,
 ) -> ApiResult<(String, Option<String>)> {
-    if let Some(cid) = computer_id {
+    let unassigned = || {
+        ApiError::not_found(
+            "computer_not_assigned",
+            "No cloud computer is assigned to this bot",
+        )
+    };
+    if binding.mode == BotEnvironmentMode::HeadlessOnly {
+        return Err(unassigned());
+    }
+    if let Some(cid) = binding.computer_id {
         let repo = ComputersRepo::new(state.pool.clone());
         let Some(c) = repo.get_by_id(cid).await? else {
             return Err(ApiError::not_found(
@@ -342,7 +353,7 @@ async fn resolve_owned_computer(
                 format!("Computer '{cid}' not found"),
             ));
         };
-        if c.owner_user_id != user_id {
+        if c.owner_user_id != auth.user_id {
             return Err(ApiError::forbidden(
                 "computer_access_denied",
                 "Authenticated user does not own this computer",
@@ -358,7 +369,21 @@ async fn resolve_owned_computer(
         return Ok((c.base_url, token));
     }
     if let Some(base) = &state.config.computer_base_url {
+        if binding.mode != BotEnvironmentMode::DefaultShared {
+            return Err(unassigned());
+        }
         return Ok((base.clone(), state.config.computer_control_token.clone()));
+    }
+    let has_computers: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM computers
+         WHERE owner_user_id = $1 AND enterprise_id IS NOT DISTINCT FROM $2)",
+    )
+    .bind(&auth.user_id)
+    .bind(auth.enterprise_id.as_deref())
+    .fetch_one(&state.pool)
+    .await?;
+    if has_computers {
+        return Err(unassigned());
     }
     Err(ApiError::unavailable(
         "computer_not_configured",

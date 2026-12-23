@@ -161,6 +161,62 @@ async fn seed_owner_and_token(pool: &sqlx::PgPool, username: &str) -> (String, S
 }
 
 #[tokio::test]
+async fn vnc_ticket_distinguishes_missing_configuration_from_missing_assignment() {
+    let mut app = common::TestApp::new_personal().await;
+    let (_, token) = seed_owner_and_token(&app.pool, "viewer").await;
+    let post = |path: &str, body: Value| {
+        Request::post(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let create = |name: &str, mode: &str| {
+        post(
+            "/api/v0/bots",
+            json!({"name": name, "environmentMode": mode}),
+        )
+    };
+    let ticket = |bot: &Value| {
+        let id = bot["bot"]["id"].as_str().unwrap();
+        post(&format!("/api/v0/bots/{id}/screen/vnc-ticket"), json!({}))
+    };
+    let bot = common::response_json(app.send(create("Shared", "box")).await).await;
+    let missing = app.send(ticket(&bot)).await;
+    assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        common::response_json(missing).await["error"]["code"],
+        "computer_not_configured"
+    );
+
+    let registered = app
+        .send(post(
+            "/api/v0/execution-environments",
+            json!({"name":"Dedicated", "role":"dedicated", "baseUrl":"http://127.0.0.1:1"}),
+        ))
+        .await;
+    assert!(registered.status().is_success());
+    let unassigned = app.send(ticket(&bot)).await;
+    assert_eq!(unassigned.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        common::response_json(unassigned).await["error"]["code"],
+        "computer_not_assigned"
+    );
+
+    Arc::make_mut(&mut app.state.config).computer_base_url =
+        Some(spawn_trusted_screen_metadata_server(6200).await);
+    assert_eq!(app.send(ticket(&bot)).await.status(), StatusCode::OK);
+    for mode in ["headless_only", "dedicated_isolated", "ephemeral_per_task"] {
+        let bot = common::response_json(app.send(create(mode, mode)).await).await;
+        let response = app.send(ticket(&bot)).await;
+        assert_eq!(
+            common::response_json(response).await["error"]["code"],
+            "computer_not_assigned"
+        );
+    }
+}
+
+#[tokio::test]
 async fn vnc_proxy_ticket_security_and_chaos_c4_c5_c6_e2e() {
     assert!(
         std::env::var("TEST_DATABASE_URL").is_ok(),
