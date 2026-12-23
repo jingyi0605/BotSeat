@@ -1,0 +1,530 @@
+//! Real PG17 E2E tests for Bot Deletion rules:
+//! 1. Deleting a bot requires explicit second confirmation (`confirm=true`);
+//! 2. Deleting a bot synchronously moves that bot's library files to Trash and schedules
+//!    automatic permanent deletion after 7 days (restoring cancels auto-deletion; other bots' files remain untouched);
+//! 3. Only manual deletion is allowed — bot tool calls (`DeleteAgent`/`DeleteBot`/`ArchiveBot`/etc.
+//!    or `UpdateAgent` archive/delete flags) are strictly forbidden.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use botseat_core::AuthMode;
+use botseat_core::library::BOT_DELETE_TRASH_RETENTION_DAYS;
+use botseat_db::LibraryRepo;
+use chrono::{DateTime, Duration, Utc};
+use common::{TestApp, response_json};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+async fn personal_app_no_auth() -> TestApp {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = botseat_server::ServerConfig::for_tests(tmp.path().to_path_buf());
+    cfg.space_env.auth_mode = AuthMode::Disabled;
+    TestApp::with_config(cfg, tmp).await
+}
+
+fn json_req(method: &str, uri: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn empty_req(method: &str, uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn internal_tool_req(body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/internal/tools/call")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn upload_test_asset(app: &TestApp, file_name: &str, mime: &str, content: &[u8]) -> String {
+    let resp = app
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v0/assets")
+                .header("x-file-name", file_name)
+                .header(header::CONTENT_TYPE, mime)
+                .body(Body::from(content.to_vec()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = response_json(resp).await;
+    body["sha256"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn bot_delete_requires_confirmation_forbids_tool_calls_and_trashes_files_for_7_days() {
+    let app = personal_app_no_auth().await;
+
+    // Create Bot A (target to delete) and Bot B (control bot that must stay untouched)
+    let resp_a = app
+        .send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Delete Target Bot" }),
+        ))
+        .await;
+    assert_eq!(resp_a.status(), StatusCode::CREATED);
+    let body_a = response_json(resp_a).await;
+    let bot_a = Uuid::parse_str(body_a["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_a = Uuid::parse_str(body_a["dmChannelId"].as_str().unwrap()).unwrap();
+
+    let resp_b = app
+        .send(json_req(
+            "POST",
+            "/api/v0/bots",
+            json!({ "name": "Survivor Bot" }),
+        ))
+        .await;
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let body_b = response_json(resp_b).await;
+    let bot_b = Uuid::parse_str(body_b["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // Upload 4 distinct assets:
+    // 1) Direct library upload bound to Bot A (and pinned; will be restored before 7d deadline)
+    let sha_a_upload =
+        upload_test_asset(&app, "bot-a-report.pdf", "application/pdf", b"pdf-a-1").await;
+    let up_a = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": bot_a,
+                "attachments": [{ "sha256": sha_a_upload, "fileName": "bot-a-report.pdf", "mimeType": "application/pdf" }],
+                "clientRequestId": "req-upload-a-1"
+            }),
+        ))
+        .await;
+    assert_eq!(up_a.status(), StatusCode::CREATED);
+    let entry_a_upload = response_json(up_a).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1b) Second direct library upload bound to Bot A (will NOT be restored -> must purge asset after 7d)
+    let sha_a_upload_purge = upload_test_asset(
+        &app,
+        "bot-a-temp-notes.txt",
+        "text/plain",
+        b"bot-a-temp-notes",
+    )
+    .await;
+    let up_a_purge = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": bot_a,
+                "attachments": [{ "sha256": sha_a_upload_purge, "fileName": "bot-a-temp-notes.txt", "mimeType": "text/plain" }],
+                "clientRequestId": "req-upload-a-2"
+            }),
+        ))
+        .await;
+    assert_eq!(up_a_purge.status(), StatusCode::CREATED);
+
+    // Pin Bot A's file to verify deletion unpins it when moving to Trash
+    let pin_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/library/entries/{entry_a_upload}/pin"),
+            json!({ "pinned": true }),
+        ))
+        .await;
+    assert_eq!(pin_resp.status(), StatusCode::OK);
+
+    // Create a routine and test-run it on Bot A so `routine_executions` has FK rows referencing `routine_revisions`
+    let create_routine = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/bots/{bot_a}/routines"),
+            json!({
+                "name": "Daily Summary",
+                "scheduleKind": "interval",
+                "intervalSeconds": 3600,
+                "prompt": "Summarize today"
+            }),
+        ))
+        .await;
+    assert_eq!(create_routine.status(), StatusCode::CREATED);
+    let routine_id = response_json(create_routine).await["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let test_routine = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/routines/{routine_id}/test"),
+            json!({}),
+        ))
+        .await;
+    assert!(
+        test_routine.status() == StatusCode::ACCEPTED || test_routine.status() == StatusCode::OK
+    );
+
+    // 2) Chat attachment sent to Bot A's DM channel
+    let sha_a_chat =
+        upload_test_asset(&app, "bot-a-chat.csv", "text/csv", b"col1,col2\n1,2\n").await;
+    let msg_a = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/channels/{dm_a}/messages"),
+            json!({
+                "content": "Here is the CSV for Bot A",
+                "clientId": "msg-a-att-1",
+                "metadata": {
+                    "attachments": [{
+                        "sha256": sha_a_chat,
+                        "fileName": "bot-a-chat.csv",
+                        "mimeType": "text/csv",
+                        "byteSize": 14
+                    }]
+                }
+            }),
+        ))
+        .await;
+    assert_eq!(msg_a.status(), StatusCode::ACCEPTED);
+
+    // 3) Direct library upload bound to Bot B (must remain active)
+    let sha_b_upload = upload_test_asset(&app, "bot-b-keep.txt", "text/plain", b"keep-b").await;
+    let up_b = app
+        .send(json_req(
+            "POST",
+            "/api/v0/library/files",
+            json!({
+                "botId": bot_b,
+                "attachments": [{ "sha256": sha_b_upload, "fileName": "bot-b-keep.txt", "mimeType": "text/plain" }],
+                "clientRequestId": "req-upload-b-1"
+            }),
+        ))
+        .await;
+    assert_eq!(up_b.status(), StatusCode::CREATED);
+    let entry_b_id = response_json(up_b).await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // --- Requirement 3: Bot tools CANNOT delete or archive bots ---
+    for forbidden_tool in [
+        "DeleteAgent",
+        "DeleteBot",
+        "RemoveAgent",
+        "ArchiveBot",
+        "delete_bot",
+    ] {
+        let tool_resp = app
+            .send(internal_tool_req(json!({
+                "toolName": forbidden_tool,
+                "botId": bot_b,
+                "arguments": { "botId": bot_a }
+            })))
+            .await;
+        assert_eq!(
+            tool_resp.status(),
+            StatusCode::FORBIDDEN,
+            "Tool {forbidden_tool} must be forbidden"
+        );
+        let err = response_json(tool_resp).await;
+        assert_eq!(err["error"]["code"], "bot_delete_tool_forbidden");
+    }
+
+    // UpdateAgent with archive/delete flags is also forbidden
+    let update_archive = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateAgent",
+            "botId": bot_b,
+            "arguments": { "botId": bot_a, "status": "archived" }
+        })))
+        .await;
+    assert_eq!(update_archive.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(update_archive).await["error"]["code"],
+        "bot_delete_tool_forbidden"
+    );
+
+    // --- Requirement 1: DELETE without explicit second confirmation is rejected ---
+    let del_no_confirm = app
+        .send(empty_req("DELETE", &format!("/api/v0/bots/{bot_a}")))
+        .await;
+    assert_eq!(del_no_confirm.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(del_no_confirm).await["error"]["code"],
+        "delete_confirmation_required"
+    );
+
+    let del_false_confirm = app
+        .send(json_req(
+            "DELETE",
+            &format!("/api/v0/bots/{bot_a}"),
+            json!({ "confirm": false }),
+        ))
+        .await;
+    assert_eq!(del_false_confirm.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(del_false_confirm).await["error"]["code"],
+        "delete_confirmation_required"
+    );
+
+    // Bot A still exists before confirmation
+    let still_there = app
+        .send(empty_req("GET", &format!("/api/v0/bots/{bot_a}")))
+        .await;
+    assert_eq!(still_there.status(), StatusCode::OK);
+
+    // --- Requirement 1 + 2: Confirmed manual deletion removes Bot A and synchronously archives its files ---
+    let del_ok = app
+        .send(json_req(
+            "DELETE",
+            &format!("/api/v0/bots/{bot_a}"),
+            json!({ "confirm": true }),
+        ))
+        .await;
+    assert_eq!(del_ok.status(), StatusCode::OK);
+    let del_body = response_json(del_ok).await;
+    assert_eq!(del_body["ok"], true);
+    assert_eq!(del_body["archivedLibraryFiles"], 3);
+    let purge_at_str = del_body["archivePurgeAt"].as_str().unwrap();
+    let purge_at: DateTime<Utc> = DateTime::parse_from_rfc3339(purge_at_str)
+        .unwrap()
+        .with_timezone(&Utc);
+    let delta_hours = (purge_at - Utc::now()).num_hours();
+    assert!(
+        (BOT_DELETE_TRASH_RETENTION_DAYS * 24 - 1..=BOT_DELETE_TRASH_RETENTION_DAYS * 24 + 1)
+            .contains(&delta_hours),
+        "Expected ~7 days purge window, got {delta_hours}h"
+    );
+
+    // Bot A is gone
+    let gone = app
+        .send(empty_req("GET", &format!("/api/v0/bots/{bot_a}")))
+        .await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+
+    // Active library now contains ONLY Bot B's file
+    let active_lib = app
+        .send(empty_req("GET", "/api/v0/library/entries?scope=all"))
+        .await;
+    assert_eq!(active_lib.status(), StatusCode::OK);
+    let active_json = response_json(active_lib).await;
+    let active_items = active_json["items"].as_array().unwrap();
+    assert_eq!(active_items.len(), 1);
+    assert_eq!(active_items[0]["id"], entry_b_id);
+    assert_eq!(active_json["scopeCounts"]["archived"], 3);
+    assert_eq!(active_json["scopeCounts"]["trash"], 0);
+
+    // Trash must remain empty (deleted bot's files go to "Archived", NOT "Trash")
+    let trash_lib = app
+        .send(empty_req("GET", "/api/v0/library/entries?scope=trash"))
+        .await;
+    assert_eq!(trash_lib.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(trash_lib).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Archived contains ALL 3 of Bot A's files, unpinned, with 7-day `archivePurgeAt`
+    let archived_lib = app
+        .send(empty_req("GET", "/api/v0/library/entries?scope=archived"))
+        .await;
+    assert_eq!(archived_lib.status(), StatusCode::OK);
+    let archived_json = response_json(archived_lib).await;
+    let archived_items = archived_json["items"].as_array().unwrap();
+    assert_eq!(archived_items.len(), 3);
+    for item in archived_items {
+        assert_eq!(item["pinned"], false);
+        assert!(item["trashedAt"].is_null());
+        assert!(item["archivedAt"].as_str().is_some());
+        assert!(item["archivePurgeAt"].as_str().is_some());
+    }
+
+    // --- Archived entries ONLY allow local download or forwarding to another bot ---
+    // Reject tags edit, pin, trash, restore, manual delete, and link mutations with 409 library_entry_archived
+    let archived_patch = app
+        .send(json_req(
+            "PATCH",
+            &format!("/api/v0/library/entries/{entry_a_upload}"),
+            json!({ "tags": ["retag"], "clientRequestId": "req-archived-patch" }),
+        ))
+        .await;
+    assert_eq!(archived_patch.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(archived_patch).await["error"]["code"],
+        "library_entry_archived"
+    );
+
+    let archived_pin = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/library/entries/{entry_a_upload}/pin"),
+            json!({ "pinned": true }),
+        ))
+        .await;
+    assert_eq!(archived_pin.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(archived_pin).await["error"]["code"],
+        "library_entry_archived"
+    );
+
+    let archived_trash = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/library/entries/{entry_a_upload}/trash"),
+            json!({}),
+        ))
+        .await;
+    assert_eq!(archived_trash.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(archived_trash).await["error"]["code"],
+        "library_entry_archived"
+    );
+
+    let archived_restore = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/library/entries/{entry_a_upload}/restore"),
+            json!({}),
+        ))
+        .await;
+    assert_eq!(archived_restore.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(archived_restore).await["error"]["code"],
+        "library_entry_archived"
+    );
+
+    let archived_delete = app
+        .send(empty_req(
+            "DELETE",
+            &format!("/api/v0/library/entries/{entry_a_upload}"),
+        ))
+        .await;
+    assert_eq!(archived_delete.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(archived_delete).await["error"]["code"],
+        "library_entry_archived"
+    );
+
+    let archived_open = app
+        .send(empty_req(
+            "POST",
+            &format!("/api/v0/library/entries/{entry_a_upload}/open"),
+        ))
+        .await;
+    assert_eq!(archived_open.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response_json(archived_open).await["error"]["code"],
+        "library_entry_archived"
+    );
+
+    // Allowed action #1: Download archived file locally via /api/v0/assets/:sha256
+    let download_resp = app
+        .send(empty_req("GET", &format!("/api/v0/assets/{sha_a_upload}")))
+        .await;
+    assert_eq!(download_resp.status(), StatusCode::OK);
+    let downloaded_bytes = axum::body::to_bytes(download_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(&downloaded_bytes[..], b"pdf-a-1");
+
+    // Allowed action #2: Forward archived file to another active bot (Bot B)
+    let forward_resp = app
+        .send(json_req(
+            "POST",
+            &format!("/api/v0/library/entries/{entry_a_upload}/forward"),
+            json!({
+                "targetBotId": bot_b,
+                "note": "Please continue working on this report"
+            }),
+        ))
+        .await;
+    assert_eq!(forward_resp.status(), StatusCode::OK);
+    let forward_body = response_json(forward_resp).await;
+    assert_eq!(forward_body["ok"], true);
+    assert_eq!(forward_body["targetBotId"], bot_b.to_string());
+    assert!(forward_body["entry"]["archivedAt"].is_null());
+    assert!(forward_body["entry"]["trashedAt"].is_null());
+    assert_eq!(forward_body["entry"]["botId"], bot_b.to_string());
+
+    // Auto-purge at +6 days must NOT delete any of the 3 archived entries yet
+    let lib_repo = LibraryRepo::new(app.state.pool.clone());
+    let before_deadline = lib_repo
+        .purge_expired_trashed_entries(Utc::now() + Duration::days(6))
+        .await
+        .unwrap();
+    assert_eq!(before_deadline.deleted_entries, 0);
+
+    // Auto-purge after 7 days permanently deletes ALL 3 expired archived entries;
+    // the 2 unforwarded assets are purged as orphans, while `sha_a_upload` is PRESERVED
+    // because Bot B's active forwarded copy still references it!
+    let after_deadline = lib_repo
+        .purge_expired_trashed_entries(Utc::now() + Duration::days(7) + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(after_deadline.deleted_entries, 3);
+    assert_eq!(after_deadline.deleted_asset_paths.len(), 2);
+
+    // Archived is now empty; active library has Bot B's original file + forwarded copy of `bot-a-report.pdf`
+    let archived_after = app
+        .send(empty_req("GET", "/api/v0/library/entries?scope=archived"))
+        .await;
+    assert_eq!(
+        response_json(archived_after).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let active_after = app
+        .send(empty_req("GET", "/api/v0/library/entries?scope=all"))
+        .await;
+    assert_eq!(
+        response_json(active_after).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Verify the 2 unforwarded orphan assets were deleted, while the forwarded asset remains intact
+    for purged_sha in [&sha_a_chat, &sha_a_upload_purge] {
+        let orphan_asset_exists: Option<String> =
+            sqlx::query_scalar("SELECT sha256 FROM assets WHERE sha256 = $1")
+                .bind(purged_sha)
+                .fetch_optional(&app.state.pool)
+                .await
+                .unwrap();
+        assert!(
+            orphan_asset_exists.is_none(),
+            "Expected orphan asset {purged_sha} to be purged"
+        );
+    }
+    let forwarded_asset_exists: Option<String> =
+        sqlx::query_scalar("SELECT sha256 FROM assets WHERE sha256 = $1")
+            .bind(&sha_a_upload)
+            .fetch_optional(&app.state.pool)
+            .await
+            .unwrap();
+    assert!(
+        forwarded_asset_exists.is_some(),
+        "Forwarded asset must remain preserved after original archived entry expires"
+    );
+}

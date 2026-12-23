@@ -163,7 +163,7 @@ pub fn render_platform_tool_guidance(
     let mut lines = vec![
         "<platform_capabilities>".to_owned(),
         "You are running inside BotSeat with real backend tools available in this turn:".to_owned(),
-        "- Bot & team management: you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats.".to_owned(),
+        "- Bot & team management: you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool.".to_owned(),
         "- Identity & memory: use `UpdateProfile` to update your own profile/identity (identity edits are permitted in foreground DM), `RecallMemory`/`UpdateMemory`/`RetireMemory`/`ListMemory` for persistent memory, `UpdateSkill` for skills, and `TodoWrite` for internal checklist items.".to_owned(),
         "- Collaboration & delegation: use `SendToAgent` to message another bot owned by the same user, and `Task`/`CheckSubagent`/`MessageSubagent`/`StopSubagent` to delegate parallel subtasks to subagents.".to_owned(),
         "- Tasks & interactive UI: use `CreateTodo`/`SuggestTodo`/`TrackOutcome`/`CloseOutcome` to track work, and `RequestUserForm` when structured user input is needed.".to_owned(),
@@ -231,6 +231,12 @@ impl InternalToolsHttpClient {
         tool_name: &str,
         args: &Value,
     ) -> Result<String, CoreError> {
+        if botseat_core::library::is_forbidden_bot_delete_tool_name(tool_name) {
+            return Err(CoreError::forbidden(
+                "bot_delete_tool_forbidden",
+                "Bots can only be deleted manually by the owner and cannot be deleted via bot tool calls",
+            ));
+        }
 
         let mut effective_args = args.clone();
         if tool_name == "CreateTodo"
@@ -1117,4 +1123,27 @@ mod tests {
         assert!(coord_tools.iter().any(|t| t.name == "SetGroupGoal"));
     }
 
+    #[tokio::test]
+    async fn bot_deletion_is_never_exposed_or_callable_via_internal_tools() {
+        let dm_tools = build_internal_tool_descriptors(&sample_dm_ctx());
+        assert!(
+            dm_tools
+                .iter()
+                .all(|t| !botseat_core::library::is_forbidden_bot_delete_tool_name(&t.name))
+        );
+
+        let guidance = render_platform_tool_guidance(&sample_dm_ctx(), false, false);
+        assert!(guidance.contains("Deleting a bot is strictly a manual action"));
+
+        let client = InternalToolsHttpClient::new("http://127.0.0.1:9".to_owned(), None);
+        let err = client
+            .call_tool(
+                &sample_dm_ctx(),
+                "DeleteAgent",
+                &json!({ "botId": Uuid::nil() }),
+            )
+            .await
+            .expect_err("DeleteAgent must be refused client-side");
+        assert_eq!(err.code(), "bot_delete_tool_forbidden");
+    }
 }
