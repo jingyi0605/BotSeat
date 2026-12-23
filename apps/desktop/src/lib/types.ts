@@ -921,11 +921,15 @@ export interface OnlineDirectorySourceCount {
 
 export interface OnlineDirectoryStats {
   /** Sum of the known per-source counts (one app can be listed by several sources). */
+  /** True when counting stopped at the crawl limit (actual catalog is larger, e.g. `100,000+`). */
+  capped?: boolean;
   total: number;
   sources: OnlineDirectorySourceCount[];
   /** Last time every source was counted successfully; `null` before the first full refresh. */
   updatedAt: string | null;
   /** A background recount is running; a later call returns fresher numbers. */
+  /** True when at least one counted source stopped at the crawl limit. */
+  capped?: boolean;
   refreshing: boolean;
 }
 

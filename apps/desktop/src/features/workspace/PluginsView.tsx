@@ -63,7 +63,12 @@ import type {
 import { PLUGIN_CATEGORIES, categoryMeta } from "../plugins/pluginCategories";
 import { builtinPluginIcon } from "../plugins/pluginIcons";
 import { ConnectionPanel } from "../plugins/ConnectionPanel";
-import { OnlineMarketDesc, useOnlineDirectoryStats } from "../plugins/OnlineMarketStats";
+import {
+  formatOnlineCount,
+  isOnlineStatsCapped,
+  OnlineMarketDesc,
+  useOnlineDirectoryStats,
+} from "../plugins/OnlineMarketStats";
 import {
   DetailAccordion,
   DetailInfoCard,
@@ -536,28 +541,42 @@ export function PluginsView({
     return "MCP Registry";
   };
 
-  const renderExplore = () => (
-    <div className="space-y-4">
-      <div className="space-y-2.5">
-        <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1">
-            <SearchInput
-              aria-label={t("pcExploreSearchPlaceholder")}
-              placeholder={t("pcExploreSearchPlaceholder")}
-              shortcutHint=""
-              value={onlineQuery}
-              onChange={(e) => setOnlineQuery(e.target.value)}
-              onClear={() => {
-                setOnlineQuery("");
-                void loadOnlineDirectory("");
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void loadOnlineDirectory(onlineQuery);
-                }
-              }}
-            />
+  const renderExplore = () => {
+    const onlineSearching = onlineLoading && !onlineAppending;
+    const onlineLoadingMore = onlineLoading && onlineAppending;
+
+    return (
+      <div className="space-y-4">
+        <div className="space-y-2.5">
+          <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <SearchInput
+                aria-label={t("pcExploreSearchPlaceholder")}
+                placeholder={t("pcExploreSearchPlaceholder")}
+                shortcutHint=""
+                value={onlineQuery}
+                onChange={(e) => setOnlineQuery(e.target.value)}
+                onClear={() => {
+                  setOnlineQuery("");
+                  void loadOnlineDirectory("");
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void loadOnlineDirectory(onlineQuery);
+                  }
+                }}
+              />
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              loading={onlineSearching}
+              leftIcon={<Search className="h-3.5 w-3.5" />}
+              onClick={() => void loadOnlineDirectory(onlineQuery)}
+            >
+              {t("pcExploreSearchBtn")}
+            </Button>
           </div>
           <Button
             size="sm"
@@ -625,9 +644,21 @@ export function PluginsView({
         </div>
       ) : onlineItems.length === 0 ? (
         <EmptyState icon={<Globe strokeWidth={1.6} />} title={t("pcExploreEmpty")} />
-      ) : (
-        <>
-          <div className="bs-plugin-grid">
+      ) : onlineItems.length > 0 ? (
+        <div
+          className="bs-explore-results"
+          data-searching={onlineSearching ? "true" : undefined}
+          aria-busy={onlineSearching || undefined}
+        >
+          {onlineSearching && (
+            <div className="bs-explore-search-overlay" data-testid="online-search-overlay" role="status">
+              <div className="bs-explore-search-pill bs-glass-overlay">
+                <Spinner size={16} className="text-[var(--accent)]" />
+                <span>{t("pcExploreSearching")}</span>
+              </div>
+            </div>
+          )}
+          <div className="bs-plugin-grid bs-explore-grid">
             {onlineItems.map((app) => {
               const kind = onlineKindBadge(app.installKind);
               const title = onlineAppTitle(app);
@@ -884,7 +915,12 @@ export function PluginsView({
   };
 
   // ---------------------------------------------------------------- rail
-  const navItem = (id: PluginCenterView, icon: ReactNode, label: string, count?: number) => (
+  const navItem = (
+    id: PluginCenterView,
+    icon: ReactNode,
+    label: string,
+    count?: number | string,
+  ) => (
     <button
       key={id}
       type="button"
@@ -894,9 +930,9 @@ export function PluginsView({
     >
       <span className="bs-plugin-nav-icon" aria-hidden="true">{icon}</span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {count !== undefined && count > 0 && (
-        <span className="bs-plugin-nav-count">{count.toLocaleString(locale)}</span>
-      )}
+      {typeof count === "number"
+        ? count > 0 && <span className="bs-plugin-nav-count">{count.toLocaleString(locale)}</span>
+        : count && <span className="bs-plugin-nav-count">{count}</span>}
     </button>
   );
 
@@ -924,7 +960,14 @@ export function PluginsView({
         {navItem("featured", <Sparkles strokeWidth={1.75} />, t("pcNavFeatured"))}
         {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), list.length)}
         {api?.getOnlineDirectory &&
-          navItem("explore", <Globe strokeWidth={1.75} />, t("pcNavExplore"), onlineStats?.total)}
+          navItem(
+            "explore",
+            <Globe strokeWidth={1.75} />,
+            t("pcNavExplore"),
+            onlineStats
+              ? formatOnlineCount(locale, onlineStats.total, isOnlineStatsCapped(onlineStats))
+              : undefined,
+          )}
         <div className="bs-plugin-rail-label">{t("pcNavCategories")}</div>
         {PLUGIN_CATEGORIES.filter((c) => c.id !== "custom" || countByCategory.get("custom")).map((c) => {
           const Icon = c.icon;
@@ -970,7 +1013,7 @@ export function PluginsView({
                 </Badge>
               )}
             </h2>
-            <p
+            <div
               className={cn(
                 "mt-0.5 text-caption text-[var(--text-secondary)]",
                 // The online market subtitle hosts a popover, which `truncate` would clip.
@@ -978,7 +1021,7 @@ export function PluginsView({
               )}
             >
               {heading.desc}
-            </p>
+            </div>
           </div>
           {onClose && (
             <IconButton label={t("pcClose")} size="sm" pill onClick={onClose}>

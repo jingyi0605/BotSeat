@@ -1466,8 +1466,10 @@
     z-index: calc(var(--z-sticky) + 1);
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 9px;
     height: 36px;
+    min-width: min(14%, 128px);
     max-width: min(280px, calc(100% - 200px));
     padding: 3px 15px 3px 3px;
     cursor: pointer;
@@ -2645,13 +2647,12 @@
     background: var(--accent-soft);
   }
   /* Online market total in the header subtitle: clickable number + per-source popover */
-  .bs-plugin-stats {
+  .bs-market-count {
     position: relative;
     display: inline-block;
   }
-  .bs-plugin-stats-link {
+  .bs-market-count-link {
     padding: 0 2px;
-    margin: 0 1px;
     border-radius: 4px;
     font: inherit;
     font-weight: 600;
@@ -2662,19 +2663,21 @@
     text-underline-offset: 3px;
     cursor: pointer;
   }
-  .bs-plugin-stats-link:hover,
-  .bs-plugin-stats-link[aria-expanded="true"] {
+  .bs-market-count-link:hover,
+  .bs-market-count-link[aria-expanded="true"] {
     background: var(--accent-soft);
   }
-  .bs-plugin-stats-link:focus-visible {
+  .bs-market-count-link:focus-visible {
     outline: none;
     box-shadow: var(--shadow-focus);
   }
-  .bs-plugin-stats-pop {
+  .bs-market-count-pop {
     position: absolute;
     top: calc(100% + 6px);
+    left: 0;
     z-index: var(--z-popover);
     width: 248px;
+    max-width: calc(100vw - 24px);
     padding: 10px 12px;
     border-radius: var(--radius-md);
     color: var(--text-primary);
@@ -2683,24 +2686,18 @@
     animation: bs-pop-in var(--duration-normal) var(--ease-spring);
     --pop-from: translateY(-4px);
   }
-  .bs-plugin-stats-pop[data-align="start"] {
-    left: 0;
-  }
-  .bs-plugin-stats-pop[data-align="end"] {
-    right: 0;
-  }
-  .bs-plugin-stats-title {
+  .bs-market-count-title {
     margin-bottom: 6px;
     font-size: 12px;
     font-weight: 600;
     color: var(--text-secondary);
   }
-  .bs-plugin-stats-list {
+  .bs-market-count-list {
     margin: 0;
     padding: 0;
     list-style: none;
   }
-  .bs-plugin-stats-list li {
+  .bs-market-count-list li {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2709,20 +2706,20 @@
     font-size: 13px;
     line-height: 19px;
   }
-  .bs-plugin-stats-num {
+  .bs-market-count-num {
     font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
   }
-  .bs-plugin-stats-total {
+  .bs-market-count-total {
     margin-top: 4px;
     padding-top: 6px !important;
     border-top: 1px solid var(--border-subtle);
     font-weight: 600;
   }
-  .bs-plugin-stats-total .bs-plugin-stats-num {
+  .bs-market-count-total .bs-market-count-num {
     color: var(--text-primary);
   }
-  .bs-plugin-stats-note {
+  .bs-market-count-note {
     margin: 8px 0 0;
     font-size: 11px;
     line-height: 16px;

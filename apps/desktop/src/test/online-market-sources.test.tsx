@@ -179,7 +179,7 @@ describe("Online market — Pipedream / Composio discovered before any account e
 
 describe("Online market — cached app count", () => {
   beforeEach(() => {
-    window.localStorage.clear();
+    installFakeLocalStorage();
   });
 
   it("shows the total in the sidebar and a clickable subtitle number with a per-source popover", async () => {
@@ -193,7 +193,7 @@ describe("Online market — cached app count", () => {
 
     expect(screen.getByText(/直接搜索并接入全网数千个公开应用，点击应用按指引完成安装，当前应用数量：/)).toBeInTheDocument();
     const link = screen.getByRole("button", { name: /查看各数据源提供的应用数量/ });
-    expect(link).toHaveTextContent("22,276");
+    expect(link).toHaveTextContent("22,276 个");
     expect(screen.queryByTestId("online-stats-popover")).toBeNull();
 
     fireEvent.click(link);
@@ -239,6 +239,22 @@ describe("Online market — cached app count", () => {
       const spy = vi.spyOn(api, "getOnlineDirectoryStats");
       spy.mockResolvedValueOnce({
         total: 16841,
+/** jsdom in this setup exposes no `localStorage`; install a small in-memory one. */
+function installFakeLocalStorage() {
+  const store = new Map<string, string>();
+  const fake: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (key) => store.get(key) ?? null,
+    key: (index) => Array.from(store.keys())[index] ?? null,
+    removeItem: (key) => void store.delete(key),
+    setItem: (key, value) => void store.set(key, String(value)),
+  };
+  Object.defineProperty(window, "localStorage", { value: fake, configurable: true });
+}
+
         sources: [
           { source: "mcp_registry", count: null },
           { source: "modelscope", count: 13623 },
@@ -284,3 +300,77 @@ describe("Online market — cached app count", () => {
     expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("统计中…");
   });
 });
+
+  it("shows a dash instead of Counting when a source is missing and no refresh is running", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    vi.spyOn(api, "getOnlineDirectoryStats").mockResolvedValue({
+      total: 18000,
+      sources: [
+        { source: "mcp_registry", count: null },
+        { source: "modelscope", count: 13623 },
+        { source: "pipedream", count: 2300 },
+        { source: "composio", count: 2077 },
+      ],
+      updatedAt: "2026-12-22T08:00:00Z",
+      refreshing: false,
+    });
+    renderExplore(api);
+
+    fireEvent.click(await screen.findByRole("button", { name: /查看各数据源提供的应用数量/ }));
+    const pop = await screen.findByTestId("online-stats-popover");
+    expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("—");
+  });
+
+  it("displays a plus suffix for capped sources (100,000+), total, subtitle and sidebar badge", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    vi.spyOn(api, "getOnlineDirectoryStats").mockResolvedValue({
+      total: 119157,
+      capped: true,
+      sources: [
+        { source: "mcp_registry", count: 100000, capped: true },
+        { source: "modelscope", count: 13624, capped: false },
+        { source: "pipedream", count: 3218, capped: false },
+        { source: "composio", count: 2315, capped: false },
+      ],
+      updatedAt: "2026-12-23T15:17:42Z",
+      refreshing: false,
+    });
+    renderExplore(api);
+
+    const nav = await screen.findByRole("navigation", { name: "插件中心" });
+    await waitFor(() => expect(within(nav).getByText("119,157+")).toBeInTheDocument());
+
+    const link = screen.getByRole("button", { name: /查看各数据源提供的应用数量/ });
+    expect(link).toHaveTextContent("119,157+ 个");
+
+    fireEvent.click(link);
+    const pop = await screen.findByTestId("online-stats-popover");
+    expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("100,000+");
+    expect(within(pop).getByText("魔搭社区").nextSibling).toHaveTextContent("13,624");
+    expect(within(pop).getByText("合计").nextSibling).toHaveTextContent("119,157+");
+  });
+
+  it("infers 100,000+ for legacy cached responses that omit the capped flag", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    vi.spyOn(api, "getOnlineDirectoryStats").mockResolvedValue({
+      total: 119157,
+      sources: [
+        { source: "mcp_registry", count: 100000 },
+        { source: "modelscope", count: 13624 },
+        { source: "pipedream", count: 3218 },
+        { source: "composio", count: 2315 },
+      ],
+      updatedAt: "2026-12-23T14:53:38Z",
+      refreshing: false,
+    });
+    renderExplore(api);
+
+    const nav = await screen.findByRole("navigation", { name: "插件中心" });
+    await waitFor(() => expect(within(nav).getByText("119,157+")).toBeInTheDocument());
+    const link = screen.getByRole("button", { name: /查看各数据源提供的应用数量/ });
+    expect(link).toHaveTextContent("119,157+ 个");
+    fireEvent.click(link);
+    const pop = await screen.findByTestId("online-stats-popover");
+    expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("100,000+");
+    expect(within(pop).getByText("合计").nextSibling).toHaveTextContent("119,157+");
+  });

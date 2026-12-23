@@ -7,8 +7,17 @@ import type { OnlineDirectorySourceCount, OnlineDirectoryStats } from "../../lib
 const STORAGE_KEY = "botseat.onlineDirectoryStats.v1";
 /** While the server recounts in the background, ask again this often. */
 const POLL_MS = 5000;
-/** Give up polling after about five minutes; the next visit asks again. */
-const MAX_POLLS = 60;
+/** Give up polling after about one minute; the next visit asks again. */
+const MAX_POLLS = 12;
+
+function isSourceCount(value: unknown): value is OnlineDirectorySourceCount {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<OnlineDirectorySourceCount>;
+  return (
+    typeof item.source === "string" &&
+    (item.count === null || typeof item.count === "number")
+  );
+}
 
 function readCached(): OnlineDirectoryStats | null {
   try {
@@ -16,9 +25,16 @@ function readCached(): OnlineDirectoryStats | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<OnlineDirectoryStats>;
     if (typeof parsed.total !== "number" || !Array.isArray(parsed.sources)) return null;
+    const sources = parsed.sources.filter(isSourceCount).map((s) => ({
+      source: s.source,
+      count: s.count,
+      capped: Boolean(s.capped),
+    }));
+    if (sources.length === 0) return null;
     return {
       total: parsed.total,
-      sources: parsed.sources,
+      capped: Boolean(parsed.capped) || sources.some((s) => s.count !== null && s.capped),
+      sources,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
       refreshing: false,
     };
@@ -79,7 +95,22 @@ export function useOnlineDirectoryStats(
   return stats && stats.total > 0 ? stats : null;
 }
 
-const formatCount = (locale: Locale, n: number) => n.toLocaleString(locale);
+/** Crawling the official MCP Registry stops at 1,000 pages × 100 servers. */
+const MCP_REGISTRY_CAP_COUNT = 100_000;
+
+export function isSourceCapped(source: OnlineDirectorySourceCount): boolean {
+  if (typeof source.count !== "number") return false;
+  return Boolean(
+    source.capped || (source.source === "mcp_registry" && source.count >= MCP_REGISTRY_CAP_COUNT),
+  );
+}
+
+export function isOnlineStatsCapped(stats: OnlineDirectoryStats): boolean {
+  return Boolean(stats.capped || stats.sources.some(isSourceCapped));
+}
+
+export const formatOnlineCount = (locale: Locale, n: number, capped?: boolean) =>
+  `${n.toLocaleString(locale)}${capped ? "+" : ""}`;
 
 function sourceLabel(locale: Locale, source: OnlineDirectorySourceCount["source"]): string {
   if (source === "modelscope") return translate(locale, "pcOnlineSourceModelScope");
@@ -117,7 +148,7 @@ export function OnlineMarketStatsLink({
   stats: OnlineDirectoryStats;
 }) {
   const [open, setOpen] = useState(false);
-  const [alignEnd, setAlignEnd] = useState(false);
+  const [offsetX, setOffsetX] = useState(0);
   const wrapRef = useRef<HTMLSpanElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const panelId = useId();
@@ -142,31 +173,54 @@ export function OnlineMarketStatsLink({
     };
   }, [open]);
 
-  // Flip to the right edge when the panel would overflow the viewport.
+  // Clamp the popover horizontally inside the plugin center body (or viewport) on open and resize.
   useLayoutEffect(() => {
     if (!open) return;
-    const panel = panelRef.current;
-    const wrap = wrapRef.current;
-    if (!panel || !wrap) return;
-    const left = wrap.getBoundingClientRect().left;
-    setAlignEnd(left + panel.offsetWidth > window.innerWidth - 12);
+    const reposition = () => {
+      const panel = panelRef.current;
+      const wrap = wrapRef.current;
+      if (!panel || !wrap) return;
+      const bodyRect = wrap.closest(".bs-plugin-body")?.getBoundingClientRect();
+      const minLeft = (bodyRect?.left ?? 0) + 12;
+      const maxRight = (bodyRect?.right ?? window.innerWidth) - 12;
+      const wrapLeft = wrap.getBoundingClientRect().left;
+      const panelW = panel.offsetWidth || 248;
+      const desiredLeft = Math.max(minLeft, Math.min(wrapLeft, maxRight - panelW));
+      setOffsetX(Math.round(desiredLeft - wrapLeft));
+    };
+    reposition();
+    window.addEventListener("resize", reposition);
+    return () => window.removeEventListener("resize", reposition);
   }, [open]);
 
   const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
   const updated = stats.updatedAt ? new Date(stats.updatedAt) : null;
+  const totalCapped = isOnlineStatsCapped(stats);
+  const formattedTotal = formatOnlineCount(locale, stats.total, totalCapped);
+  const countLabel = translateVars(locale, "pcExploreCountLink", {
+    count: formattedTotal,
+  });
 
   return (
-    <span ref={wrapRef} className="bs-plugin-stats">
+    <span
+      ref={wrapRef}
+      className="bs-market-count"
+      onBlur={(e) => {
+        if (!open) return;
+        const next = e.relatedTarget as Node | null;
+        if (next && !wrapRef.current?.contains(next)) setOpen(false);
+      }}
+    >
       <button
         type="button"
-        className="bs-plugin-stats-link"
+        className="bs-market-count-link"
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        aria-label={`${formatCount(locale, stats.total)} — ${t("pcStatsAria")}`}
+        aria-label={`${countLabel} — ${t("pcStatsAria")}`}
         onClick={() => setOpen((v) => !v)}
       >
-        {formatCount(locale, stats.total)}
+        {countLabel}
       </button>
       {open && (
         <div
@@ -174,26 +228,30 @@ export function OnlineMarketStatsLink({
           id={panelId}
           role="dialog"
           aria-label={t("pcStatsTitle")}
-          className="bs-plugin-stats-pop bs-glass-overlay"
-          data-align={alignEnd ? "end" : "start"}
+          className="bs-market-count-pop bs-glass-overlay"
+          style={{ left: `${offsetX}px` }}
           data-testid="online-stats-popover"
         >
-          <div className="bs-plugin-stats-title">{t("pcStatsTitle")}</div>
-          <ul className="bs-plugin-stats-list">
+          <div className="bs-market-count-title">{t("pcStatsTitle")}</div>
+          <ul className="bs-market-count-list">
             {stats.sources.map((s) => (
               <li key={s.source}>
                 <span>{sourceLabel(locale, s.source)}</span>
-                <span className="bs-plugin-stats-num" data-source={s.source}>
-                  {s.count === null ? t("pcStatsPending") : formatCount(locale, s.count)}
+                <span className="bs-market-count-num" data-source={s.source}>
+                  {typeof s.count === "number"
+                    ? formatOnlineCount(locale, s.count, isSourceCapped(s))
+                    : stats.refreshing
+                      ? t("pcStatsPending")
+                      : "—"}
                 </span>
               </li>
             ))}
-            <li className="bs-plugin-stats-total">
+            <li className="bs-market-count-total">
               <span>{t("pcStatsTotal")}</span>
-              <span className="bs-plugin-stats-num">{formatCount(locale, stats.total)}</span>
+              <span className="bs-market-count-num">{formattedTotal}</span>
             </li>
           </ul>
-          <p className="bs-plugin-stats-note">
+          <p className="bs-market-count-note">
             {t("pcStatsNote")}
             {updated && !Number.isNaN(updated.getTime()) && (
               <>
