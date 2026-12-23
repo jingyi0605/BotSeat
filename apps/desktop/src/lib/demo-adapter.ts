@@ -1522,6 +1522,11 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     }, 4600);
   }
 
+  async getGroupMemberBotIds(channelId: string): Promise<string[]> {
+    if (channelId !== "chan-warroom") return [];
+    return ["bot-atlas", "bot-ledger", "bot-nova"].filter((id) => !this.deletedBotIds.has(id));
+  }
+
   async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
     const existing = this.channels[channelId];
     if (existing) {

@@ -1244,6 +1244,7 @@ export const ZH_CN = {
   mentionTypeSkill: "技能",
   mentionTypeBot: "机器人",
   mentionTypeEveryone: "所有人",
+  mentionMembersUnavailable: "群成员加载失败，请重新输入 @ 重试。",
   mentionEmptyQuery: "暂无可调用的技能或机器人",
   mentionNoMatches: "未找到匹配的技能或机器人",
   mentionEscHint: "输入 @ 调用技能或提及机器人 · 按 Esc 关闭",

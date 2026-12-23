@@ -252,6 +252,7 @@ export function ChatView({
   storageRefreshSeq = 0,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const isGroupChat = channelKind === "group";
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
   const resolveBotForMessage = useCallback(
     (msg: ChatMessage): BotSummary | undefined => {
@@ -408,7 +409,53 @@ export function ChatView({
     };
   }, [api]);
 
-  const mentionOptions = useMemo<ComposerMentionOption[]>(() => {
+  const mentionGroupId = isGroupChat && mentionQuery ? channelId : null;
+  const [mentionRoster, setMentionRoster] = useState<{
+    channelId: string;
+    authScope: string;
+    ids: string[] | null;
+  } | null>(null);
+
+  // Fetch once per open picker so changes to the group are reflected on the next mention.
+  useEffect(() => {
+    setMentionRoster(null);
+    if (!mentionGroupId || !api?.getGroupMemberBotIds) return;
+    const controller = new AbortController();
+    void api
+      .getGroupMemberBotIds(mentionGroupId, controller.signal)
+      .catch(() => null)
+      .then((ids) => {
+        if (!controller.signal.aborted) {
+          setMentionRoster({ channelId: mentionGroupId, authScope, ids });
+        }
+      });
+    return () => controller.abort();
+  }, [api, authScope, mentionGroupId]);
+
+  const memberIds =
+    mentionRoster?.channelId === mentionGroupId && mentionRoster.authScope === authScope
+      ? mentionRoster.ids
+      : undefined;
+  const loadingMembers = Boolean(mentionGroupId && api?.getGroupMemberBotIds && memberIds === undefined);
+
+  const filteredMentions = useMemo<ComposerMentionOption[]>(() => {
+    if (!mentionQuery || loadingMembers) return [];
+    const q = mentionQuery.query;
+    const candidates = isGroupChat
+      ? (memberIds ?? []).flatMap((id) => botsById.get(id) ?? [])
+      : bots;
+    const botItems: ComposerMentionOption[] = candidates.map((b) => ({
+      id: `bot:${b.id}`,
+      kind: "bot",
+      label: b.name,
+      handle: isGroupChat ? b.name : b.name.replace(/\s+/g, "-"),
+      description: b.title || b.description,
+      icon: b.icon,
+      color: b.color,
+      avatarUrl: b.avatarUrl,
+    }));
+    if (isGroupChat && !q) return botItems;
+
     const skillItems: ComposerMentionOption[] = skills.map((s) => ({
       id: `skill:${s.id}`,
       kind: "skill",
@@ -417,25 +464,17 @@ export function ChatView({
       description: s.description,
     }));
     const everyoneItem: ComposerMentionOption[] =
-      bots.length >= 2
-        ? [{ id: "__everyone__", kind: "everyone", label: "everyone", handle: "everyone" }]
+      candidates.length >= 2
+        ? [{
+            id: "__everyone__",
+            kind: "everyone",
+            label: "everyone",
+            handle: isGroupChat ? "all" : "everyone",
+          }]
         : [];
-    const botItems: ComposerMentionOption[] = bots.map((b) => ({
-      id: `bot:${b.id}`,
-      kind: "bot",
-      label: b.name,
-      handle: b.name.replace(/\s+/g, "-"),
-      description: b.title || b.description,
-      icon: b.icon,
-      color: b.color,
-      avatarUrl: b.avatarUrl,
-    }));
-    return [...skillItems, ...everyoneItem, ...botItems];
-  }, [skills, bots]);
-
-  const filteredMentions = useMemo(() => {
-    if (!mentionQuery) return [];
-    const q = mentionQuery.query;
+    const mentionOptions = isGroupChat
+      ? [...botItems, ...everyoneItem, ...skillItems]
+      : [...skillItems, ...everyoneItem, ...botItems];
     if (!q) return mentionOptions;
     return mentionOptions.filter(
       (opt) =>
@@ -443,7 +482,7 @@ export function ChatView({
         opt.handle.toLocaleLowerCase("en-US").includes(q) ||
         (opt.description ?? "").toLocaleLowerCase("en-US").includes(q),
     );
-  }, [mentionOptions, mentionQuery]);
+  }, [bots, botsById, isGroupChat, loadingMembers, memberIds, mentionQuery, skills]);
 
   const syncMentionAtCaret = (nextValue: string, caretPos: number | null) => {
     const found = detectMentionQuery(nextValue, caretPos ?? nextValue.length);
@@ -484,7 +523,7 @@ export function ChatView({
         event.keyCode !== 229
       ) {
         event.preventDefault();
-        composerFormRef.current?.requestSubmit();
+        if (!loadingMembers) composerFormRef.current?.requestSubmit();
       }
       return;
     }
@@ -595,7 +634,6 @@ export function ChatView({
   }, [draft]);
 
   // ---- Transcript projection (OutcomeGo-style timeline) ----
-  const isGroupChat = channelKind === "group";
   const tv = useCallback(
     (key: AppMessageKey, vars?: Record<string, string | number>) =>
       formatMessage(translate(locale, key), vars),
@@ -704,7 +742,8 @@ export function ChatView({
 
   useEffect(() => {
     setContextMenu(null);
-  }, [channelId]);
+    setMentionQuery(null);
+  }, [authScope, channelId]);
 
   useEffect(() => {
     return () => {
@@ -1656,10 +1695,14 @@ export function ChatView({
               data-testid="composer-mention-popover"
               className="bs-mention-popover bs-glass-overlay"
             >
-              {filteredMentions.length === 0 ? (
+              {loadingMembers ? (
+                <div className="px-3 py-2.5 text-body-sm text-[var(--text-tertiary)]">{t("loading")}</div>
+              ) : filteredMentions.length === 0 ? (
                 <div className="px-3 py-2.5 space-y-0.5">
                   <div className="text-body-sm text-[var(--text-primary)]">
-                    {mentionQuery.query ? t("mentionNoMatches") : t("mentionEmptyQuery")}
+                    {isGroupChat && !memberIds
+                      ? t("mentionMembersUnavailable")
+                      : mentionQuery.query ? t("mentionNoMatches") : t("mentionEmptyQuery")}
                   </div>
                   <div className="text-micro text-[var(--text-tertiary)]">
                     {t("mentionEscHint")}

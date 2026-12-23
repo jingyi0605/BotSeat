@@ -495,9 +495,15 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     }
   });
 
-  it("renders actual bot robot icon and display name when server history returns snake_case sender_bot_id", async () => {
+  it("renders snake_case sender_bot_id history but uses current membership for group mentions", async () => {
     const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
       const url = String(input);
+      if (url.includes("/reply-preview")) {
+        return Promise.resolve(Response.json({ revision: 0, active: false }));
+      }
+      if (url.endsWith("/channels/chan-snow")) {
+        return Promise.resolve(Response.json({ members: [] }));
+      }
       if (url.includes("/history")) {
         return Promise.resolve(
           new Response(
@@ -577,6 +583,10 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     expect(avatars).toHaveLength(2);
     expect(screen.getAllByText("雪兔")).toHaveLength(2);
     expect(screen.queryByText("bot")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "@雪兔" } });
+    expect(await screen.findByText("未找到匹配的技能或机器人")).toBeVisible();
+    expect(screen.queryByRole("option")).toBeNull();
   });
 
   it("enforces zero cross-feature circular imports across features/{chat,outcomes,workspace}", () => {

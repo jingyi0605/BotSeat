@@ -391,6 +391,7 @@ export interface WorkspaceApi {
 
   // Spec 005 Chat & Multi-Bot Relay endpoints
   getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot>;
+  getGroupMemberBotIds?(channelId: string, signal?: AbortSignal): Promise<string[]>;
   /** Live bot activity (thinking / tool captions) for a channel. */
   getChannelActivity?(channelId: string): Promise<ChannelActivityRun[]>;
   getReplyPreview?(
@@ -1106,6 +1107,15 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         ? raw.messages.map((m) => this.normalizeChatMessage(m, channelId))
         : [],
     };
+  }
+
+  async getGroupMemberBotIds(channelId: string, signal?: AbortSignal): Promise<string[]> {
+    // The channel endpoint includes the ordered roster, unlike the history endpoint.
+    const { members } = await this.request<{ members: { botId: string }[] }>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}`,
+      { method: "GET", signal },
+    );
+    return members.map(({ botId }) => botId);
   }
 
   async getChannelActivity(channelId: string): Promise<ChannelActivityRun[]> {

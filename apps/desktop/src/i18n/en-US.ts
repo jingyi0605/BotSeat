@@ -1257,6 +1257,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   mentionTypeSkill: "Skill",
   mentionTypeBot: "Bot",
   mentionTypeEveryone: "Everyone",
+  mentionMembersUnavailable: "Couldn’t load group members. Type @ again to retry.",
   mentionEmptyQuery: "No skills or bots available yet",
   mentionNoMatches: "No matching skills or bots",
   mentionEscHint: "Type @ to invoke a skill or mention a bot · Press Esc to close",
