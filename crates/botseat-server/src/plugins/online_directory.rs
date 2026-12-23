@@ -1,0 +1,1331 @@
+//! App-first Online Plugin Directory (`GET /api/plugins/online-directory` &
+//! `POST /api/plugins/online-directory/install`).
+//!
+//! Fetches public apps from the official open MCP Registry
+//! (`https://registry.modelcontextprotocol.io/v0.1/servers?version=latest`) with zero credentials
+//! required, normalizes each entry into a user-friendly app card with exact guided setup fields
+//! (`remote_free`, `remote_key`, `local_package`), and seamlessly merges Pipedream / Composio
+//! catalog apps whenever platform credentials are configured via `.env` or UI.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Extension, Query, State};
+use axum::http::StatusCode;
+use botseat_core::PluginPolicyAction;
+use botseat_core::enums::{PluginConnectionStatus, PluginInstallationStatus, SpaceType};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::{PluginConnection, PluginInstallation};
+use botseat_db::Spec010PluginRepo;
+use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
+use botseat_plugins::managed_catalog::{ComposioConnector, PipedreamConnector};
+use botseat_plugins::manifest::{
+    ComponentKind, ConnectorAuth, ConnectorTransport, PluginConnectorDef, PluginLocalizedText,
+    PluginManifest, sha256_hex_bytes,
+};
+use botseat_plugins::mcp_client::{
+    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::plugins::webhooks_and_catalog::{
+    ConnectComposioRequest, ConnectPipedreamRequest, connect_composio_app, connect_pipedream_app,
+    resolve_effective_composio_config, resolve_effective_pipedream_config,
+};
+use crate::state::AppState;
+
+pub const DEFAULT_MCP_REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
+const CACHE_TTL: Duration = Duration::from_secs(300);
+const CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineDirectoryField {
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// `"header"` or `"env"`
+    pub target: String,
+    #[serde(default)]
+    pub header_name: Option<String>,
+    #[serde(default)]
+    pub value_template: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineDirectoryApp {
+    pub id: String,
+    /// `"mcp_registry"` | `"pipedream"` | `"composio"`
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub title_zh: Option<String>,
+    pub description: String,
+    #[serde(default)]
+    pub description_zh: Option<String>,
+    pub version: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    #[serde(default)]
+    pub website_url: Option<String>,
+    #[serde(default)]
+    pub repository_url: Option<String>,
+    /// `"remote_free"` | `"remote_key"` | `"local_package"` | `"pipedream_oauth"` | `"composio_oauth"`
+    pub install_kind: String,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub package_command: Option<String>,
+    #[serde(default)]
+    pub package_args: Vec<String>,
+    #[serde(default)]
+    pub app_slug: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<OnlineDirectoryField>,
+    #[serde(default)]
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRegistryPage {
+    fetched_at: Instant,
+    items: Vec<OnlineDirectoryApp>,
+    next_cursor: Option<String>,
+}
+
+fn registry_cache() -> &'static Mutex<HashMap<String, CachedRegistryPage>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedRegistryPage>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn registry_base_url() -> String {
+    std::env::var("BOTSEAT_ONLINE_REGISTRY_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MCP_REGISTRY_URL.to_owned())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OnlineDirectoryQuery {
+    pub q: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// `GET /api/plugins/online-directory?q=&cursor=&limit=`
+pub async fn get_online_directory(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<OnlineDirectoryQuery>,
+) -> ApiResult<Json<Value>> {
+    let q_trimmed = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let limit = query.limit.unwrap_or(24).clamp(6, 50);
+
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    let installed_keys: BTreeSet<String> = repo
+        .list_installations()
+        .await?
+        .into_iter()
+        .map(|i| i.plugin_key)
+        .collect();
+
+    let (mut items, next_cursor) =
+        fetch_mcp_registry_page(q_trimmed.as_deref(), cursor.as_deref(), limit).await?;
+    let mut sources = vec!["mcp_registry"];
+
+    // Best-effort merge of Pipedream / Composio apps on first page when credentials exist
+    if cursor.is_none() {
+        if let Ok((Some(pd_cfg), _)) =
+            resolve_effective_pipedream_config(&state, &auth.user_id).await
+            && let Ok(pd) = PipedreamConnector::new(pd_cfg)
+            && let Ok(apps) = pd.list_apps(q_trimmed.as_deref()).await
+        {
+            sources.push("pipedream");
+            for app in apps.into_iter().take(16) {
+                let slug = app.name_slug.clone();
+                let desc = app
+                    .description
+                    .unwrap_or_else(|| format!("Connect {slug} via Pipedream"));
+                let desc_zh = if contains_cjk(&desc) {
+                    Some(desc.clone())
+                } else {
+                    known_app_zh_description(&slug)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            Some(format!(
+                                "通过 Pipedream 接入 {} 的常用工具与操作。",
+                                app.name
+                            ))
+                        })
+                };
+                items.push(OnlineDirectoryApp {
+                    id: format!("pipedream:{slug}"),
+                    source: "pipedream".to_owned(),
+                    title: app.name,
+                    title_zh: None,
+                    description: desc,
+                    description_zh: desc_zh,
+                    version: "1.0.0".to_owned(),
+                    icon_url: None,
+                    website_url: Some(format!("https://pipedream.com/apps/{slug}")),
+                    repository_url: None,
+                    install_kind: "pipedream_oauth".to_owned(),
+                    endpoint_url: None,
+                    package_command: None,
+                    package_args: Vec::new(),
+                    app_slug: Some(slug.clone()),
+                    fields: Vec::new(),
+                    installed: installed_keys.contains(&format!("pipedream.{slug}")),
+                });
+            }
+        }
+
+        if let Ok((Some(comp_cfg), _)) =
+            resolve_effective_composio_config(&state, &auth.user_id).await
+            && let Ok(comp) = ComposioConnector::new(comp_cfg)
+            && let Ok(mut apps) = comp.list_managed_apps().await
+        {
+            sources.push("composio");
+            if let Some(ref q) = q_trimmed {
+                let ql = q.to_ascii_lowercase();
+                apps.retain(|a| {
+                    a.key.to_ascii_lowercase().contains(&ql)
+                        || a.name.to_ascii_lowercase().contains(&ql)
+                        || a.description
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .contains(&ql)
+                });
+            }
+            for app in apps.into_iter().take(12) {
+                let key = app.key.clone();
+                let desc = app
+                    .description
+                    .unwrap_or_else(|| format!("Connect {key} via Composio"));
+                let desc_zh = if contains_cjk(&desc) {
+                    Some(desc.clone())
+                } else {
+                    known_app_zh_description(&key)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            Some(format!(
+                                "通过 Composio 接入 {} 的常用工具与操作。",
+                                app.name
+                            ))
+                        })
+                };
+                items.push(OnlineDirectoryApp {
+                    id: format!("composio:{key}"),
+                    source: "composio".to_owned(),
+                    title: app.name,
+                    title_zh: None,
+                    description: desc,
+                    description_zh: desc_zh,
+                    version: "1.0.0".to_owned(),
+                    icon_url: None,
+                    website_url: Some("https://app.composio.dev".to_owned()),
+                    repository_url: None,
+                    install_kind: "composio_oauth".to_owned(),
+                    endpoint_url: None,
+                    package_command: None,
+                    package_args: Vec::new(),
+                    app_slug: Some(key),
+                    fields: Vec::new(),
+                    installed: installed_keys.contains("composio"),
+                });
+            }
+        }
+    }
+
+    // Mark installed status for MCP Registry items
+    for item in &mut items {
+        if item.source == "mcp_registry" {
+            let pkey = online_mcp_plugin_key(&item.id, &item.title);
+            item.installed = installed_keys.contains(&pkey);
+        }
+    }
+
+    Ok(Json(json!({
+        "items": items,
+        "nextCursor": next_cursor,
+        "hasMore": next_cursor.is_some(),
+        "sources": sources,
+    })))
+}
+
+async fn fetch_mcp_registry_page(
+    q: Option<&str>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> ApiResult<(Vec<OnlineDirectoryApp>, Option<String>)> {
+    let base = registry_base_url();
+    let cache_key = format!(
+        "{base}|q={}|c={}|l={limit}",
+        q.unwrap_or(""),
+        cursor.unwrap_or("")
+    );
+
+    if let Ok(guard) = registry_cache().lock()
+        && let Some(hit) = guard.get(&cache_key)
+        && hit.fetched_at.elapsed() < CACHE_TTL
+    {
+        return Ok((hit.items.clone(), hit.next_cursor.clone()));
+    }
+
+    let mut params: Vec<(String, String)> = vec![
+        ("version".to_owned(), "latest".to_owned()),
+        ("limit".to_owned(), limit.to_string()),
+    ];
+    let upstream_search = q.filter(|s| s.chars().count() >= 3);
+    if let Some(s) = upstream_search {
+        params.push(("search".to_owned(), s.to_owned()));
+    }
+    if let Some(c) = cursor {
+        params.push(("cursor".to_owned(), c.to_owned()));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("BotSeat-OnlineDirectory/1.0")
+        .build()
+        .map_err(|e| ApiError::unavailable("online_directory_client_error", e.to_string()))?;
+
+    let resp = client.get(&base).query(&params).send().await.map_err(|e| {
+        ApiError::unavailable(
+            "online_directory_unreachable",
+            format!("Failed contacting online app directory: {e}"),
+        )
+    })?;
+
+    if !resp.status().is_success() {
+        return Err(ApiError::unavailable(
+            "online_directory_upstream_error",
+            format!("Online app directory returned HTTP {}", resp.status()),
+        ));
+    }
+
+    let body: Value = resp.json().await.map_err(|e| {
+        ApiError::unavailable(
+            "online_directory_invalid_json",
+            format!("Invalid JSON from online app directory: {e}"),
+        )
+    })?;
+
+    let raw_servers = body
+        .get("servers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let next_cursor = body
+        .get("metadata")
+        .and_then(|m| m.get("nextCursor"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+
+    let mut seen_ids = BTreeSet::new();
+    let mut items = Vec::new();
+    for entry in &raw_servers {
+        let Some(app) = normalize_registry_entry(entry) else {
+            continue;
+        };
+        if !seen_ids.insert(app.id.clone()) {
+            continue;
+        }
+        items.push(app);
+    }
+
+    // For short queries (< 3 chars), filter locally so short keywords still work cleanly
+    if let Some(q_short) = q
+        && upstream_search.is_none()
+    {
+        let ql = q_short.to_ascii_lowercase();
+        items.retain(|a| {
+            a.title.to_ascii_lowercase().contains(&ql)
+                || a.description.to_ascii_lowercase().contains(&ql)
+                || a.id.to_ascii_lowercase().contains(&ql)
+        });
+    }
+
+    if let Ok(mut guard) = registry_cache().lock() {
+        if guard.len() >= CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            CachedRegistryPage {
+                fetched_at: Instant::now(),
+                items: items.clone(),
+                next_cursor: next_cursor.clone(),
+            },
+        );
+    }
+
+    Ok((items, next_cursor))
+}
+
+fn normalize_registry_entry(entry: &Value) -> Option<OnlineDirectoryApp> {
+    let srv = entry.get("server").unwrap_or(entry);
+    let raw_name = srv.get("name").and_then(Value::as_str)?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+
+    let title = extract_plain_or_en_text(srv.get("title"))
+        .unwrap_or_else(|| prettify_registry_name(raw_name));
+    let title_zh = extract_zh_field(entry, srv, "title");
+    let description = extract_plain_or_en_text(srv.get("description")).unwrap_or_default();
+    let description_zh = extract_zh_field(entry, srv, "description").or_else(|| {
+        if contains_cjk(&description) {
+            Some(description.clone())
+        } else {
+            let tail = raw_name.rsplit('/').next().unwrap_or(raw_name);
+            known_app_zh_description(tail)
+                .or_else(|| known_app_zh_description(&title))
+                .map(str::to_owned)
+        }
+    });
+    let version = srv
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("1.0.0")
+        .to_owned();
+    let icon_url = srv
+        .get("icons")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|i| i.get("src").and_then(Value::as_str))
+                .find(|s| s.starts_with("https://") || s.starts_with("http://"))
+        })
+        .map(str::to_owned);
+    let repository_url = srv
+        .get("repository")
+        .and_then(|r| r.get("url"))
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_owned);
+    let website_url = srv
+        .get("websiteUrl")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_owned)
+        .or_else(|| repository_url.clone());
+
+    // Prefer remote HTTP / Streamable-HTTP endpoints (zero local runtime setup!)
+    if let Some(remotes) = srv.get("remotes").and_then(Value::as_array) {
+        let best_remote = remotes
+            .iter()
+            .find(|r| {
+                let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+                let ty = r.get("type").and_then(Value::as_str).unwrap_or("");
+                (url.starts_with("https://") || url.starts_with("http://"))
+                    && !url.contains('{')
+                    && matches!(ty, "streamable-http" | "http" | "sse" | "")
+            })
+            .or_else(|| {
+                remotes.iter().find(|r| {
+                    let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+                    (url.starts_with("https://") || url.starts_with("http://"))
+                        && !url.contains('{')
+                })
+            });
+
+        if let Some(remote) = best_remote {
+            let endpoint = remote.get("url")?.as_str()?.trim().to_owned();
+            let fields = extract_remote_header_fields(remote);
+            let install_kind = if fields.is_empty() {
+                "remote_free"
+            } else {
+                "remote_key"
+            };
+            return Some(OnlineDirectoryApp {
+                id: format!("mcp-registry:{raw_name}"),
+                source: "mcp_registry".to_owned(),
+                title,
+                title_zh,
+                description,
+                description_zh,
+                version,
+                icon_url,
+                website_url,
+                repository_url,
+                install_kind: install_kind.to_owned(),
+                endpoint_url: Some(endpoint),
+                package_command: None,
+                package_args: Vec::new(),
+                app_slug: None,
+                fields,
+                installed: false,
+            });
+        }
+    }
+
+    // Fallback to stdio npm / pypi package
+    if let Some(packages) = srv.get("packages").and_then(Value::as_array) {
+        for pkg in packages {
+            let reg_type = pkg
+                .get("registryType")
+                .or_else(|| pkg.get("registry_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let identifier = pkg
+                .get("identifier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if identifier.is_empty() {
+                continue;
+            }
+            let (cmd, args) = match reg_type.as_str() {
+                "npm" => (
+                    "npx".to_owned(),
+                    vec!["-y".to_owned(), identifier.to_owned()],
+                ),
+                "pypi" => ("uvx".to_owned(), vec![identifier.to_owned()]),
+                _ => continue,
+            };
+            let fields = extract_package_env_fields(pkg);
+            return Some(OnlineDirectoryApp {
+                id: format!("mcp-registry:{raw_name}"),
+                source: "mcp_registry".to_owned(),
+                title,
+                title_zh,
+                description,
+                description_zh,
+                version,
+                icon_url,
+                website_url,
+                repository_url,
+                install_kind: "local_package".to_owned(),
+                endpoint_url: None,
+                package_command: Some(cmd),
+                package_args: args,
+                app_slug: None,
+                fields,
+                installed: false,
+            });
+        }
+    }
+
+    None
+}
+
+fn extract_remote_header_fields(remote: &Value) -> Vec<OnlineDirectoryField> {
+    let mut out = Vec::new();
+    let Some(headers) = remote.get("headers").and_then(Value::as_array) else {
+        return out;
+    };
+    for h in headers {
+        let Some(name) = h.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let template = h
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_placeholder = template
+            .as_deref()
+            .is_some_and(|t| t.contains('{') && t.contains('}'));
+        let is_required = h
+            .get("isRequired")
+            .or_else(|| h.get("is_required"))
+            .and_then(Value::as_bool)
+            .unwrap_or(has_placeholder);
+        let is_secret = h
+            .get("isSecret")
+            .or_else(|| h.get("is_secret"))
+            .and_then(Value::as_bool)
+            .unwrap_or(
+                name.eq_ignore_ascii_case("authorization")
+                    || name.to_ascii_lowercase().contains("key")
+                    || name.to_ascii_lowercase().contains("token"),
+            );
+
+        // Skip fixed static non-secret headers that don't need user input
+        if !has_placeholder && template.is_some() && !is_required && !is_secret {
+            continue;
+        }
+
+        let placeholder_name = template
+            .as_deref()
+            .and_then(extract_placeholder_key)
+            .unwrap_or_else(|| name.to_owned());
+        let label = prettify_field_label(&placeholder_name);
+        out.push(OnlineDirectoryField {
+            key: format!("header:{name}"),
+            label,
+            description: h
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            target: "header".to_owned(),
+            header_name: Some(name.to_owned()),
+            value_template: if has_placeholder { template } else { None },
+            required: is_required || has_placeholder,
+            secret: is_secret,
+        });
+    }
+    out
+}
+
+fn extract_package_env_fields(pkg: &Value) -> Vec<OnlineDirectoryField> {
+    let mut out = Vec::new();
+    let Some(envs) = pkg
+        .get("environmentVariables")
+        .or_else(|| pkg.get("environment_variables"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for env in envs {
+        let Some(name) = env.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let is_required = env
+            .get("isRequired")
+            .or_else(|| env.get("is_required"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let is_secret = env
+            .get("isSecret")
+            .or_else(|| env.get("is_secret"))
+            .and_then(Value::as_bool)
+            .unwrap_or(
+                name.to_ascii_lowercase().contains("key")
+                    || name.to_ascii_lowercase().contains("token")
+                    || name.to_ascii_lowercase().contains("secret"),
+            );
+        out.push(OnlineDirectoryField {
+            key: format!("env:{name}"),
+            label: prettify_field_label(name),
+            description: env
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            target: "env".to_owned(),
+            header_name: Some(name.to_owned()),
+            value_template: None,
+            required: is_required,
+            secret: is_secret,
+        });
+    }
+    out
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn pick_zh_from_map(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["zh-CN", "zh_CN", "zhCn", "zh_cn", "zh-Hans", "zh"] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_plain_or_en_text(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    if let Some(obj) = v.as_object() {
+        for key in ["en", "en-US", "default"] {
+            if let Some(s) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_owned());
+            }
+        }
+        return pick_zh_from_map(obj);
+    }
+    None
+}
+
+/// Inspect upstream registry JSON for explicit Chinese localized metadata (`titleZh`/`descriptionZh`,
+/// localized object `{ "zh-CN": ... }`, or `i18n` / `locales` / `translations` / `_meta.i18n`).
+fn extract_zh_field(entry: &Value, srv: &Value, field: &str) -> Option<String> {
+    // 1. Direct localized object on the field itself: `{ "zh-CN": "...", "en": "..." }`
+    if let Some(obj) = srv.get(field).and_then(Value::as_object)
+        && let Some(zh) = pick_zh_from_map(obj)
+    {
+        return Some(zh);
+    }
+
+    // 2. Explicit suffixed keys on `server`
+    let suffixed = match field {
+        "title" => ["titleZh", "title_zh", "titleZhCn", "nameZh", "name_zh"],
+        "description" => [
+            "descriptionZh",
+            "description_zh",
+            "descriptionZhCn",
+            "summaryZh",
+            "summary_zh",
+        ],
+        _ => ["", "", "", "", ""],
+    };
+    for key in suffixed {
+        if !key.is_empty()
+            && let Some(s) = srv
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+
+    // 3. Nested i18n / locales / translations maps on `server` or `_meta`
+    let containers = [
+        srv.get("i18n"),
+        srv.get("locales"),
+        srv.get("translations"),
+        entry.get("_meta").and_then(|m| m.get("i18n")),
+        entry.get("_meta").and_then(|m| m.get("locales")),
+        entry.get("_meta").and_then(|m| m.get("translations")),
+    ];
+    for container in containers.into_iter().flatten() {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for locale_key in ["zh-CN", "zh_CN", "zhCn", "zh_cn", "zh-Hans", "zh"] {
+            if let Some(s) = map
+                .get(locale_key)
+                .and_then(|loc| loc.get(field))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+
+    None
+}
+
+/// Curated Chinese summaries strictly for exact well-known official apps when upstream only
+/// provides English (never applied blindly to arbitrary third-party servers).
+fn known_app_zh_description(raw_key: &str) -> Option<&'static str> {
+    let norm: String = raw_key
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let trimmed = norm.trim_matches('_');
+    match trimmed {
+        "notion" => Some("搜索、阅读和整理 Notion 笔记、文档与数据库。"),
+        "github" => Some("查看代码仓库、Issue、Pull Request 与代码提交记录。"),
+        "gitlab" => Some("管理 GitLab 项目、议题、合并请求与流水线。"),
+        "linear" => Some("查看、创建和更新 Linear 需求、缺陷与迭代进度。"),
+        "figma" => Some("读取 Figma 设计稿节点、组件样式与标注信息。"),
+        "stripe" => Some("查询和管理 Stripe 支付订单、客户、账单与订阅。"),
+        "slack" => Some("读取和发送 Slack 频道消息、回复与团队动态。"),
+        "discord" => Some("读取和发送 Discord 频道消息与社区通知。"),
+        "telegram" => Some("收发 Telegram 消息并管理机器人会话。"),
+        "gmail" => Some("搜索、阅读邮件并起草发送 Gmail 邮件。"),
+        "google_calendar" => Some("查看、创建和调整 Google 日历日程安排。"),
+        "google_drive" => Some("搜索与读取 Google Drive 云端文件。"),
+        "google_sheets" => Some("读取和更新 Google Sheets 电子表格数据。"),
+        "postgres" | "postgresql" => Some("查询 PostgreSQL 数据库表结构与只读 SQL 数据。"),
+        "sqlite" => Some("浏览和查询 SQLite 数据库表与记录。"),
+        "mysql" => Some("查询 MySQL 数据库表结构与数据。"),
+        "mongodb" => Some("检索和查询 MongoDB 集合与文档数据。"),
+        "redis" => Some("查看和读写 Redis 键值与缓存数据。"),
+        "supabase" => Some("管理 Supabase 数据库、Edge Functions 与项目配置。"),
+        "vercel" => Some("查看 Vercel 部署状态、项目日志与环境变量。"),
+        "cloudflare" => Some("管理 Cloudflare Workers、DNS 与站点配置。"),
+        "sentry" => Some("排查 Sentry 错误告警、堆栈追踪与异常趋势。"),
+        "jira" => Some("查询、创建和流转 Jira 任务与项目工单。"),
+        "confluence" => Some("搜索和阅读 Confluence 团队知识库文档。"),
+        "airtable" => Some("查询和更新 Airtable 多维表格记录。"),
+        "hubspot" => Some("查询和管理 HubSpot 客户、联系人与销售线索。"),
+        "asana" => Some("管理 Asana 项目任务与协作进度。"),
+        "trello" => Some("查看和更新 Trello 看板、列表与卡片。"),
+        "context7" => Some("免密钥实时查询主流开发框架与 SDK 的最新官方文档。"),
+        "brave_search" => Some("使用 Brave 搜索引擎进行实时网页与新闻检索。"),
+        "exa" => Some("使用 Exa 进行高质量语义网页搜索与内容提取。"),
+        "tavily" => Some("面向 AI 的实时网页检索与摘要提取服务。"),
+        "firecrawl" => Some("抓取网页并转换为结构化 Markdown 内容。"),
+        "playwright" | "puppeteer" => Some("控制无头浏览器访问网页、点击交互与截图。"),
+        "filesystem" => Some("安全读写和浏览指定目录内的本地文件。"),
+        "docker" => Some("查看和管理 Docker 容器、镜像与运行日志。"),
+        "kubernetes" => Some("查看和诊断 Kubernetes 集群 Pod 与工作负载状态。"),
+        "youtube" => Some("检索 YouTube 视频信息并提取字幕内容。"),
+        _ => None,
+    }
+}
+
+fn extract_placeholder_key(template: &str) -> Option<String> {
+    let start = template.find('{')?;
+    let rest = &template[start + 1..];
+    let end = rest.find('}')?;
+    let key = rest[..end].trim();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_owned())
+    }
+}
+
+fn apply_value_template(template: Option<&str>, user_value: &str) -> String {
+    let Some(tpl) = template else {
+        return user_value.to_owned();
+    };
+    if let Some(start) = tpl.find('{')
+        && let Some(end_rel) = tpl[start + 1..].find('}')
+    {
+        let end = start + 1 + end_rel;
+        let prefix = &tpl[..start];
+        let suffix = &tpl[end + 1..];
+        // Avoid double-prefixing if the user already pasted "Bearer sk-..."
+        if !prefix.is_empty()
+            && user_value
+                .to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        {
+            return user_value.to_owned();
+        }
+        return format!("{prefix}{user_value}{suffix}");
+    }
+    user_value.to_owned()
+}
+
+fn prettify_registry_name(raw_name: &str) -> String {
+    let tail = raw_name.rsplit('/').next().unwrap_or(raw_name);
+    tail.split(['-', '_'])
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("mcp"))
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn prettify_field_label(raw: &str) -> String {
+    raw.split(['_', '-'])
+        .filter(|s| !s.is_empty())
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            match lower.as_str() {
+                "api" => "API".to_owned(),
+                "url" => "URL".to_owned(),
+                "id" => "ID".to_owned(),
+                _ => {
+                    let mut chars = lower.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn online_mcp_plugin_key(id: &str, title: &str) -> String {
+    let raw = id.strip_prefix("mcp-registry:").unwrap_or(id);
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(56)
+        .collect();
+    if slug.is_empty() {
+        format!(
+            "custom-mcp.{}",
+            sha256_hex_bytes(title.as_bytes())[..8].to_owned()
+        )
+    } else {
+        format!("custom-mcp.{slug}")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOnlineAppRequest {
+    pub app: OnlineDirectoryApp,
+    #[serde(default)]
+    pub values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub confirm_local_package: bool,
+    #[serde(default)]
+    pub skip_probe: bool,
+}
+
+/// `POST /api/plugins/online-directory/install`
+pub async fn install_online_directory_app(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<InstallOnlineAppRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let app = req.app;
+
+    // Pipedream / Composio apps delegate cleanly to existing managed-catalog connect flows
+    if app.install_kind == "pipedream_oauth" {
+        let slug = app.app_slug.unwrap_or_else(|| app.title.to_lowercase());
+        return connect_pipedream_app(
+            State(state),
+            Extension(auth),
+            Json(ConnectPipedreamRequest {
+                app_slug: slug,
+                client_id: None,
+                client_secret: None,
+                project_id: None,
+                environment: None,
+                api_base_url: None,
+                remote_mcp_url: None,
+            }),
+        )
+        .await;
+    }
+    if app.install_kind == "composio_oauth" {
+        return connect_composio_app(
+            State(state),
+            Extension(auth),
+            Json(ConnectComposioRequest {
+                mode: None,
+                api_key: None,
+                mcp_url: None,
+                api_base_url: None,
+            }),
+        )
+        .await;
+    }
+
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ImportCustomMcp)?;
+
+    // Validate required guided fields
+    for f in &app.fields {
+        if f.required {
+            let val = req.values.get(&f.key).map(|s| s.trim()).unwrap_or_default();
+            if val.is_empty() {
+                return Err(ApiError::bad_request(
+                    "missing_required_field",
+                    format!("Required field '{}' is missing", f.label),
+                ));
+            }
+        }
+    }
+
+    let plugin_key = online_mcp_plugin_key(&app.id, &app.title);
+    let now = Utc::now();
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+
+    match app.install_kind.as_str() {
+        "remote_free" | "remote_key" => {
+            let endpoint = app
+                .endpoint_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_online_app",
+                        "Online remote app is missing a valid HTTP/HTTPS endpoint URL",
+                    )
+                })?
+                .to_owned();
+
+            let mut headers = BTreeMap::new();
+            for f in &app.fields {
+                if f.target != "header" {
+                    continue;
+                }
+                let Some(val) = req
+                    .values
+                    .get(&f.key)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let hname = f.header_name.as_deref().unwrap_or(&f.key).to_owned();
+                let rendered = apply_value_template(f.value_template.as_deref(), val);
+                headers.insert(hname, rendered);
+            }
+
+            let manifest = PluginManifest {
+                schema_version: 1,
+                key: plugin_key.clone(),
+                version: app.version.clone(),
+                name: PluginLocalizedText {
+                    en: app.title.clone(),
+                    zh_cn: Some(app.title_zh.clone().unwrap_or_else(|| app.title.clone())),
+                },
+                description: PluginLocalizedText {
+                    en: app.description.clone(),
+                    zh_cn: Some(
+                        app.description_zh
+                            .clone()
+                            .unwrap_or_else(|| app.description.clone()),
+                    ),
+                },
+                components: vec![ComponentKind::Mcp],
+                icon_data_url: app.icon_url.clone(),
+                personal_mode_only: false,
+                connections: vec![PluginConnectorDef {
+                    id: "remote".to_owned(),
+                    transport: ConnectorTransport::Http,
+                    auth: if headers.is_empty() {
+                        ConnectorAuth::None
+                    } else {
+                        ConnectorAuth::Token
+                    },
+                    endpoint: Some(endpoint.clone()),
+                    command: None,
+                    args: Vec::new(),
+                    persistent_state: false,
+                    setup: None,
+                    tools: Vec::new(),
+                    events: None,
+                    drafts: None,
+                    notifications: None,
+                    messaging: None,
+                    device_link: None,
+                    work_tracking: None,
+                    storage: None,
+                }],
+                skills: Vec::new(),
+                setup_fields: Vec::new(),
+                upstream: None,
+                runtime_assets: Vec::new(),
+            };
+            repo.upsert_installation(&PluginInstallation {
+                id: new_uuid_v7(),
+                plugin_key: plugin_key.clone(),
+                version: app.version.clone(),
+                source_id: None,
+                status: PluginInstallationStatus::Installed,
+                manifest: serde_json::to_value(&manifest).unwrap_or_else(|_| json!({})),
+                install_path: format!("online-directory/{plugin_key}"),
+                sha256: sha256_hex_bytes(app.id.as_bytes()),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+
+            let mut visible_tools: Vec<DiscoveredMcpTool> = Vec::new();
+            let mut last_error: Option<String> = None;
+
+            let status = if !req.skip_probe {
+                match HttpMcpClient::new(
+                    endpoint.clone(),
+                    headers.clone(),
+                    DEFAULT_HTTP_MCP_TIMEOUT,
+                ) {
+                    Ok(client) => match client.initialize().await {
+                        Ok(_) => match client.list_tools().await {
+                            Ok(tools) => {
+                                visible_tools = filter_bot_visible_tools(None, &tools);
+                                PluginConnectionStatus::Ready
+                            }
+                            Err(e) => {
+                                last_error = Some(e.to_core_error().message().to_owned());
+                                PluginConnectionStatus::Error
+                            }
+                        },
+                        Err(e) => {
+                            last_error = Some(e.to_core_error().message().to_owned());
+                            PluginConnectionStatus::Error
+                        }
+                    },
+                    Err(e) => {
+                        last_error = Some(e.to_core_error().message().to_owned());
+                        PluginConnectionStatus::Error
+                    }
+                }
+            } else {
+                PluginConnectionStatus::Ready
+            };
+
+            let conn_id = new_uuid_v7();
+            let conn = PluginConnection {
+                id: conn_id,
+                plugin_key: plugin_key.clone(),
+                account_label: app.title,
+                status,
+                config: json!({
+                    "ownerUserId": auth.user_id,
+                    "transport": "http",
+                    "url": endpoint,
+                    "websiteUrl": app.website_url,
+                    "onlineDirectoryId": app.id,
+                    "header_keys": headers.keys().collect::<Vec<_>>(),
+                    "tool_snapshot": visible_tools,
+                    "runtime_generation": 1,
+                }),
+                secrets_enc: None,
+                device_link_state: None,
+                poll_lease_owner: None,
+                poll_lease_expires_at: None,
+                last_error,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.insert_connection(&conn).await?;
+            if !headers.is_empty() {
+                repo.set_connection_secrets(
+                    conn_id,
+                    &state.config.auth_secret,
+                    &json!({ "headers": headers }),
+                )
+                .await?;
+            }
+
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "ok": true,
+                    "pluginKey": plugin_key,
+                    "connection": conn,
+                    "toolCount": visible_tools.len(),
+                    "tools": visible_tools,
+                })),
+            ))
+        }
+        "local_package" => {
+            if auth.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_stdio_forbidden",
+                    "Enterprise space forbids running local stdio packages on the server",
+                ));
+            }
+            if !req.confirm_local_package {
+                return Err(ApiError::bad_request(
+                    "local_package_confirm_required",
+                    "Please confirm running this local package on your server",
+                ));
+            }
+            let cmd = app
+                .package_command
+                .as_deref()
+                .filter(|c| matches!(*c, "npx" | "uvx"))
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "unsupported_package_runner",
+                        "Only npx and uvx package runners are supported",
+                    )
+                })?
+                .to_owned();
+            if app.package_args.is_empty() {
+                return Err(ApiError::bad_request(
+                    "invalid_online_app",
+                    "Local package is missing package arguments",
+                ));
+            }
+
+            let mut env = BTreeMap::new();
+            for f in &app.fields {
+                if f.target != "env" {
+                    continue;
+                }
+                if let Some(val) = req
+                    .values
+                    .get(&f.key)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    let ename = f.header_name.as_deref().unwrap_or(&f.key).to_owned();
+                    env.insert(ename, val.to_owned());
+                }
+            }
+
+            let manifest = PluginManifest {
+                schema_version: 1,
+                key: plugin_key.clone(),
+                version: app.version.clone(),
+                name: PluginLocalizedText {
+                    en: app.title.clone(),
+                    zh_cn: Some(app.title_zh.clone().unwrap_or_else(|| app.title.clone())),
+                },
+                description: PluginLocalizedText {
+                    en: app.description.clone(),
+                    zh_cn: Some(
+                        app.description_zh
+                            .clone()
+                            .unwrap_or_else(|| app.description.clone()),
+                    ),
+                },
+                components: vec![ComponentKind::Mcp],
+                icon_data_url: app.icon_url.clone(),
+                personal_mode_only: true,
+                connections: vec![PluginConnectorDef {
+                    id: "local".to_owned(),
+                    transport: ConnectorTransport::Stdio,
+                    auth: ConnectorAuth::None,
+                    endpoint: None,
+                    command: Some(cmd.clone()),
+                    args: app.package_args.clone(),
+                    persistent_state: false,
+                    setup: None,
+                    tools: Vec::new(),
+                    events: None,
+                    drafts: None,
+                    notifications: None,
+                    messaging: None,
+                    device_link: None,
+                    work_tracking: None,
+                    storage: None,
+                }],
+                skills: Vec::new(),
+                setup_fields: Vec::new(),
+                upstream: None,
+                runtime_assets: Vec::new(),
+            };
+            repo.upsert_installation(&PluginInstallation {
+                id: new_uuid_v7(),
+                plugin_key: plugin_key.clone(),
+                version: app.version.clone(),
+                source_id: None,
+                status: PluginInstallationStatus::Installed,
+                manifest: serde_json::to_value(&manifest).unwrap_or_else(|_| json!({})),
+                install_path: format!("online-directory/{plugin_key}"),
+                sha256: sha256_hex_bytes(app.id.as_bytes()),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+
+            let mut visible_tools: Vec<DiscoveredMcpTool> = Vec::new();
+            let mut last_error: Option<String> = None;
+
+            let status = if !req.skip_probe {
+                let client = StdioMcpClient::new(
+                    cmd.clone(),
+                    app.package_args.clone(),
+                    env.clone(),
+                    DEFAULT_HTTP_MCP_TIMEOUT,
+                );
+                match client.list_tools().await {
+                    Ok(tools) => {
+                        visible_tools = filter_bot_visible_tools(None, &tools);
+                        PluginConnectionStatus::Ready
+                    }
+                    Err(e) => {
+                        last_error = Some(e.to_core_error().message().to_owned());
+                        PluginConnectionStatus::Error
+                    }
+                }
+            } else {
+                PluginConnectionStatus::Ready
+            };
+
+            let conn_id = new_uuid_v7();
+            let conn = PluginConnection {
+                id: conn_id,
+                plugin_key: plugin_key.clone(),
+                account_label: app.title,
+                status,
+                config: json!({
+                    "ownerUserId": auth.user_id,
+                    "transport": "stdio",
+                    "command": cmd,
+                    "args": app.package_args,
+                    "websiteUrl": app.website_url,
+                    "onlineDirectoryId": app.id,
+                    "env_keys": env.keys().collect::<Vec<_>>(),
+                    "tool_snapshot": visible_tools,
+                    "runtime_generation": 1,
+                }),
+                secrets_enc: None,
+                device_link_state: None,
+                poll_lease_owner: None,
+                poll_lease_expires_at: None,
+                last_error,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.insert_connection(&conn).await?;
+            if !env.is_empty() {
+                repo.set_connection_secrets(
+                    conn_id,
+                    &state.config.auth_secret,
+                    &json!({ "env": env }),
+                )
+                .await?;
+            }
+
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "ok": true,
+                    "pluginKey": plugin_key,
+                    "connection": conn,
+                    "toolCount": visible_tools.len(),
+                    "tools": visible_tools,
+                })),
+            ))
+        }
+        other => Err(ApiError::bad_request(
+            "unsupported_install_kind",
+            format!("Unsupported online app install kind '{other}'"),
+        )),
+    }
+}

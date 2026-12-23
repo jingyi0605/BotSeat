@@ -29,6 +29,11 @@ use botseat_plugins::external_messaging::validate_reminder_time;
 use botseat_plugins::host_gate::{
     DiscoveredMcpTool, ToolInvocationContext, filter_bot_visible_tools,
 };
+use botseat_plugins::managed_catalog::{
+    COMPOSIO_DEFAULT_API_BASE, COMPOSIO_PERSONAL_MCP_URL, ComposioConfig, ComposioConnector,
+    ComposioMode, PIPEDREAM_DEFAULT_API_BASE, PIPEDREAM_DEFAULT_MCP_URL, PipedreamConfig,
+    PipedreamConnector,
+};
 use botseat_plugins::manifest::{
     ConnectorAuth, ConnectorTransport, PluginConnectorDef, PluginManifest, sha256_hex_bytes,
 };
@@ -1146,6 +1151,93 @@ pub async fn invoke_plugin_tool(
             botseat_plugins::openapi::OpenApiExecutor::new(spec, None, auth_cfg, allow_priv)?;
         let res = executor.execute(&req.tool_name, &req.arguments).await?;
         Ok(json!({ "status": res.status, "body": res.body }))
+    } else if conn.config.get("managedProvider").and_then(Value::as_str) == Some("pipedream") {
+        let client_id = conn
+            .config
+            .get("clientId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let project_id = conn
+            .config
+            .get("projectId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let app_slug = conn
+            .config
+            .get("appSlug")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let client_secret = secrets
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let cfg = PipedreamConfig {
+            client_id,
+            client_secret,
+            project_id,
+            environment: conn
+                .config
+                .get("environment")
+                .and_then(Value::as_str)
+                .unwrap_or("production")
+                .to_owned(),
+            api_base_url: conn
+                .config
+                .get("apiBaseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or(PIPEDREAM_DEFAULT_API_BASE)
+                .to_owned(),
+            remote_mcp_url: conn
+                .config
+                .get("remoteMcpUrl")
+                .and_then(Value::as_str)
+                .unwrap_or(PIPEDREAM_DEFAULT_MCP_URL)
+                .to_owned(),
+        };
+        let pd = PipedreamConnector::new(cfg)?;
+        let safe_args =
+            botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
+        let res = pd
+            .call_app_tool(&auth.user_id, &app_slug, &req.tool_name, safe_args)
+            .await?;
+        Ok(json!({ "content": res.content, "isError": res.is_error }))
+    } else if conn.config.get("managedProvider").and_then(Value::as_str) == Some("composio") {
+        let mode = match conn.config.get("mode").and_then(Value::as_str) {
+            Some("managed_catalog") => ComposioMode::ManagedCatalog,
+            _ => ComposioMode::PersonalMcp,
+        };
+        let api_key = secrets
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let cfg = ComposioConfig {
+            mode,
+            api_key,
+            mcp_url: conn
+                .config
+                .get("mcpUrl")
+                .and_then(Value::as_str)
+                .unwrap_or(COMPOSIO_PERSONAL_MCP_URL)
+                .to_owned(),
+            api_base_url: conn
+                .config
+                .get("apiBaseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or(COMPOSIO_DEFAULT_API_BASE)
+                .to_owned(),
+        };
+        let comp = ComposioConnector::new(cfg)?;
+        let safe_args =
+            botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
+        let res = comp
+            .execute_action(&auth.user_id, &req.tool_name, safe_args)
+            .await?;
+        Ok(json!({ "content": res.content, "isError": res.is_error }))
     } else if let Some(endpoint) =
         resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets)
     {

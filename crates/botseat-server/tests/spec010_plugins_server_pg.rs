@@ -763,6 +763,498 @@ async fn lifecycle_custom_mcp_host_gate_and_platform_leverage_e2e() {
     assert_eq!(st_cat, StatusCode::OK);
     assert_eq!(cat_res["lazyModeActive"], true);
     assert_eq!(cat_res["metaTools"].as_array().unwrap().len(), 3);
+
+    // Connect Pipedream & Composio against local mock MCP/OAuth endpoints to verify
+    // saved platform credentials (encrypted in system_settings) -> app search -> OAuth token ->
+    // zero-reentry connect -> Plugin Center card -> live tool execution loop
+    let managed_mock = spawn_mock(
+        Router::new()
+            .route(
+                "/v1/oauth/token",
+                post(|| async {
+                    Json(json!({ "access_token": "pd-tok-test", "expires_in": 3600 }))
+                }),
+            )
+            .route(
+                "/v1/apps",
+                get(|| async {
+                    Json(json!({
+                        "data": [
+                            { "name_slug": "slack", "name": "Slack", "description": "Team chat", "auth_type": "oauth" },
+                            { "name_slug": "notion", "name": "Notion", "description": "Docs & wiki", "auth_type": "oauth" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/connect/proj_test/tokens",
+                post(|| async {
+                    Json(json!({
+                        "token": "ctok_live_1",
+                        "connect_link_url": "https://pipedream.com/_static/connect.html?token=ctok_live_1",
+                        "expires_at": "2026-12-23T19:00:00Z"
+                    }))
+                }),
+            )
+            .route(
+                "/pd-mcp",
+                post(|Json(req): Json<Value>| async move {
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "tools/list" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "slack_list_channels",
+                                    "description": "List Slack channels",
+                                    "inputSchema": { "type": "object" },
+                                    "annotations": { "readOnlyHint": true }
+                                }]
+                            }
+                        })),
+                        "tools/call" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": "pd-channels-ok" }],
+                                "isError": false
+                            }
+                        })),
+                        _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                    }
+                }),
+            )
+            .route(
+                "/comp-mcp",
+                post(|Json(req): Json<Value>| async move {
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "tools/list" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "notion_search_pages",
+                                    "description": "Search Notion pages",
+                                    "inputSchema": { "type": "object" },
+                                    "annotations": { "readOnlyHint": true }
+                                }]
+                            }
+                        })),
+                        "tools/call" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": "composio-pages-ok" }],
+                                "isError": false
+                            }
+                        })),
+                        _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    // 9a. Save Pipedream & Composio platform credentials once via UI config endpoint (encrypted at rest)
+    let (st_cfg_save, cfg_saved) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/plugins/managed-catalog/config",
+        &cookie,
+        Some(json!({
+            "pipedream": {
+                "clientId": "pd-cid",
+                "clientSecret": "pd-secret-plaintext",
+                "projectId": "proj_test",
+                "environment": "production",
+                "apiBaseUrl": managed_mock,
+                "remoteMcpUrl": format!("{managed_mock}/pd-mcp"),
+            },
+            "composio": {
+                "mode": "personal_mcp",
+                "apiKey": "comp-key-plaintext",
+                "mcpUrl": format!("{managed_mock}/comp-mcp"),
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_cfg_save, StatusCode::OK);
+    assert_eq!(cfg_saved["pipedream"]["configured"], true);
+    assert_eq!(cfg_saved["pipedream"]["source"], "saved");
+    assert_eq!(cfg_saved["pipedream"]["hasClientSecret"], true);
+    assert_eq!(cfg_saved["composio"]["configured"], true);
+    assert_eq!(cfg_saved["composio"]["source"], "saved");
+    assert_eq!(cfg_saved["composio"]["hasApiKey"], true);
+    // Plaintext secrets MUST NEVER be echoed in API responses or stored unencrypted in PG
+    let cfg_str = cfg_saved.to_string();
+    assert!(!cfg_str.contains("pd-secret-plaintext"));
+    assert!(!cfg_str.contains("comp-key-plaintext"));
+    let stored_tc = IdentityRepo::new(app.pool.clone())
+        .get_setting(botseat_core::enums::SettingsNamespace::ToolCatalog)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_str = stored_tc.value.to_string();
+    assert!(!stored_str.contains("pd-secret-plaintext"));
+    assert!(!stored_str.contains("comp-key-plaintext"));
+
+    // 9b. Search Pipedream apps & request browser OAuth link using saved credentials (zero re-entry!)
+    let (st_pd_apps, pd_apps) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/managed-catalog/pipedream/apps?q=slack",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_pd_apps, StatusCode::OK);
+    assert_eq!(pd_apps["apps"][0]["nameSlug"], "slack");
+
+    let (st_pd_tok, pd_tok) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/managed-catalog/pipedream/connect-token",
+        &cookie,
+        Some(json!({ "appSlug": "slack" })),
+    )
+    .await;
+    assert_eq!(st_pd_tok, StatusCode::OK);
+    assert!(
+        pd_tok["connectLinkUrl"]
+            .as_str()
+            .unwrap()
+            .contains("app=slack")
+    );
+
+    // 9c. Connect Pipedream with ONLY `{ "appSlug": "slack" }` and Composio with `{}` (reusing saved creds!)
+    let (st_pd, pd_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/managed-catalog/pipedream/connect",
+        &cookie,
+        Some(json!({ "appSlug": "slack" })),
+    )
+    .await;
+    assert_eq!(st_pd, StatusCode::CREATED);
+    let pd_conn_id = pd_res["connection"]["id"].as_str().unwrap().to_owned();
+
+    let (st_comp, comp_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/managed-catalog/composio/connect",
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_comp, StatusCode::CREATED);
+    let comp_conn_id = comp_res["connection"]["id"].as_str().unwrap().to_owned();
+
+    // Verify live tool execution through both Pipedream and Composio connections
+    let (st_pd_exec, pd_exec) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{pd_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "pd-call-1", "toolName": "slack_list_channels"})),
+    )
+    .await;
+    assert_eq!(st_pd_exec, StatusCode::OK);
+    assert_eq!(pd_exec["result"]["content"][0]["text"], "pd-channels-ok");
+
+    let (st_comp_exec, comp_exec) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{comp_conn_id}/invoke"),
+        &cookie,
+        Some(json!({"callId": "comp-call-1", "toolName": "notion_search_pages"})),
+    )
+    .await;
+    assert_eq!(st_comp_exec, StatusCode::OK);
+    assert_eq!(
+        comp_exec["result"]["content"][0]["text"],
+        "composio-pages-ok"
+    );
+
+    // Threshold update endpoint persists cleanly and `GET /api/v0/plugins` exposes
+    // OpenAPI / Pipedream / Composio cards + live tools + lazyThreshold for Plugin Center UI
+    let (st_thr, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/v0/plugins/tool-catalog/threshold",
+        &cookie,
+        Some(json!({ "threshold": 12 })),
+    )
+    .await;
+    assert_eq!(st_thr, StatusCode::OK);
+
+    let (st_center, center) = send_json(&app, Method::GET, "/api/v0/plugins", &cookie, None).await;
+    assert_eq!(st_center, StatusCode::OK);
+    assert_eq!(center["lazyThreshold"], 12);
+    let cards = center["plugins"].as_array().unwrap();
+    assert!(
+        cards
+            .iter()
+            .any(|p| p["source"] == "openapi" && p["installed"] == true && p["connected"] == true),
+        "OpenAPI connector must appear as an installed ready card in GET /api/v0/plugins"
+    );
+    assert!(
+        cards.iter().any(|p| p["source"] == "pipedream"
+            && p["installed"] == true
+            && p["connected"] == true),
+        "Pipedream connector must appear as an installed ready card in GET /api/v0/plugins"
+    );
+    assert!(
+        cards
+            .iter()
+            .any(|p| p["source"] == "composio" && p["installed"] == true && p["connected"] == true),
+        "Composio connector must appear as an installed ready card in GET /api/v0/plugins"
+    );
+    let tools = center["tools"].as_array().unwrap();
+    assert!(
+        tools.iter().any(|t| t["source"] == "OpenAPI"),
+        "GET /api/v0/plugins must expose discovered OpenAPI tools for Settings -> Tools"
+    );
+    assert!(
+        tools.iter().any(|t| t["source"] == "Pipedream"),
+        "GET /api/v0/plugins must expose discovered Pipedream tools for Settings -> Tools"
+    );
+    assert!(
+        tools.iter().any(|t| t["source"] == "Composio"),
+        "GET /api/v0/plugins must expose discovered Composio tools for Settings -> Tools"
+    );
+}
+
+#[tokio::test]
+async fn online_directory_normalizes_public_registry_and_installs_guided_remote_app_e2e() {
+    let app = TestApp::new_personal().await;
+    let (_owner_id, cookie, _bot_id) = setup_owner_session_and_bot(&app).await;
+
+    let seen_auth = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_auth_clone = Arc::clone(&seen_auth);
+
+    // Local mock of the official MCP Registry + target remote MCP endpoint
+    let mock_remote_url_holder = Arc::new(tokio::sync::OnceCell::<String>::new());
+    let holder_for_reg = Arc::clone(&mock_remote_url_holder);
+
+    let mock_base = spawn_mock(
+        Router::new()
+            .route(
+                "/v0.1/servers",
+                get(move || {
+                    let h = Arc::clone(&holder_for_reg);
+                    async move {
+                        let base = h.get().cloned().unwrap_or_default();
+                        Json(json!({
+                            "servers": [
+                                {
+                                    "server": {
+                                        "name": "ai.casefetch/casefetch",
+                                        "title": "CaseFetch",
+                                        "description": "Free public legal search",
+                                        "i18n": {
+                                            "zh-CN": {
+                                                "title": "CaseFetch 法律检索",
+                                                "description": "免密钥检索公开判例与法律条文"
+                                            }
+                                        },
+                                        "version": "1.2.0",
+                                        "websiteUrl": "https://casefetch.ai",
+                                        "icons": [{ "src": "https://casefetch.ai/icon.png" }],
+                                        "remotes": [{ "type": "streamable-http", "url": format!("{base}/free-mcp") }]
+                                    },
+                                    "_meta": { "io.modelcontextprotocol.registry/official": { "isLatest": true } }
+                                },
+                                {
+                                    "server": {
+                                        "name": "com.notion/mcp",
+                                        "title": "Notion",
+                                        "description": "Search and manage Notion pages",
+                                        "version": "2.0.0",
+                                        "websiteUrl": "https://notion.so/integrations",
+                                        "remotes": [{
+                                            "type": "streamable-http",
+                                            "url": format!("{base}/key-mcp"),
+                                            "headers": [{
+                                                "name": "Authorization",
+                                                "description": "Notion integration token",
+                                                "value": "Bearer {notion_api_key}",
+                                                "isRequired": true,
+                                                "isSecret": true
+                                            }]
+                                        }]
+                                    },
+                                    "_meta": { "io.modelcontextprotocol.registry/official": { "isLatest": true } }
+                                },
+                                {
+                                    "server": {
+                                        "name": "ai.clawfetch/mcp",
+                                        "description": "Local npm MCP package",
+                                        "version": "0.4.3",
+                                        "packages": [{
+                                            "registryType": "npm",
+                                            "identifier": "@clawfetch/mcp",
+                                            "transport": { "type": "stdio" },
+                                            "environmentVariables": [{
+                                                "name": "CLAWFETCH_KEY",
+                                                "description": "API key",
+                                                "isRequired": true,
+                                                "isSecret": true
+                                            }]
+                                        }]
+                                    },
+                                    "_meta": { "io.modelcontextprotocol.registry/official": { "isLatest": true } }
+                                }
+                            ],
+                            "metadata": { "nextCursor": "cursor-page-2", "count": 3 }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/key-mcp",
+                post(move |headers: axum::http::HeaderMap, Json(req): Json<Value>| {
+                    let auth_log = Arc::clone(&seen_auth_clone);
+                    async move {
+                        if let Some(auth) = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            auth_log.lock().await.push(auth.to_owned());
+                        }
+                        let id = req.get("id").cloned().unwrap_or(json!(1));
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        match method {
+                            "initialize" => Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2024-11-05",
+                                    "serverInfo": { "name": "notion-mock", "version": "1.0.0" },
+                                    "capabilities": {}
+                                }
+                            })),
+                            "tools/list" => Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "search_pages",
+                                        "description": "Search Notion pages",
+                                        "inputSchema": { "type": "object" },
+                                        "annotations": { "readOnlyHint": true }
+                                    }]
+                                }
+                            })),
+                            _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    mock_remote_url_holder.set(mock_base.clone()).unwrap();
+
+    // Point online directory to our hermetic mock registry for this test
+    unsafe {
+        std::env::set_var(
+            "BOTSEAT_ONLINE_REGISTRY_URL",
+            format!("{mock_base}/v0.1/servers"),
+        );
+    }
+
+    let (st_dir, dir) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=notion",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_dir, StatusCode::OK);
+    assert_eq!(dir["hasMore"], true);
+    let items = dir["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["installKind"], "remote_free");
+    assert_eq!(items[0]["titleZh"], "CaseFetch 法律检索");
+    assert_eq!(items[0]["descriptionZh"], "免密钥检索公开判例与法律条文");
+    assert_eq!(items[1]["installKind"], "remote_key");
+    assert!(
+        items[1]["descriptionZh"]
+            .as_str()
+            .unwrap()
+            .contains("Notion")
+    );
+    assert_eq!(items[1]["fields"][0]["label"], "Notion API Key");
+    assert_eq!(
+        items[1]["fields"][0]["valueTemplate"],
+        "Bearer {notion_api_key}"
+    );
+    assert_eq!(items[2]["installKind"], "local_package");
+    assert_eq!(items[2]["packageCommand"], "npx");
+
+    // 1. Missing required key -> 400 missing_required_field
+    let (st_missing, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({
+            "app": items[1],
+            "values": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::BAD_REQUEST);
+
+    // 2. Guided install with plain user key -> auto-renders `Bearer sk-user-notion-123` and probes tools
+    let (st_inst, inst) = send_json(
+        &app,
+        Method::POST,
+        "/api/v0/plugins/online-directory/install",
+        &cookie,
+        Some(json!({
+            "app": items[1],
+            "values": { "header:Authorization": "sk-user-notion-123" }
+        })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::CREATED);
+    assert_eq!(inst["ok"], true);
+    assert_eq!(inst["toolCount"], 1);
+    assert_eq!(inst["connection"]["status"], "ready");
+    let captured_auth = seen_auth.lock().await.clone();
+    assert!(
+        captured_auth
+            .iter()
+            .any(|h| h == "Bearer sk-user-notion-123"),
+        "Guided install must expand valueTemplate into Authorization header: {captured_auth:?}"
+    );
+
+    // 3. Subsequent online directory fetch marks Notion as `installed: true`
+    let (st_dir2, dir2) = send_json(
+        &app,
+        Method::GET,
+        "/api/v0/plugins/online-directory?q=notion",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_dir2, StatusCode::OK);
+    let notion_after = dir2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "mcp-registry:com.notion/mcp")
+        .unwrap();
+    assert_eq!(notion_after["installed"], true);
+
+    unsafe {
+        std::env::remove_var("BOTSEAT_ONLINE_REGISTRY_URL");
+    }
 }
 
 #[tokio::test]

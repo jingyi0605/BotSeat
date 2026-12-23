@@ -17,7 +17,10 @@ use botseat_plugins::lazy_catalog::{CatalogToolEntry, LazyToolCatalog, ToolPinMo
 use botseat_plugins::managed_catalog::{
     ComposioConfig, ComposioConnector, ComposioMode, PipedreamConfig, PipedreamConnector,
 };
-use botseat_plugins::manifest::sha256_hex_bytes;
+use botseat_plugins::manifest::{
+    ComponentKind, ConnectorAuth, ConnectorTransport, PluginConnectorDef, PluginLocalizedText,
+    PluginManifest, sha256_hex_bytes,
+};
 use botseat_plugins::openapi::{OpenApiAuthConfig, parse_openapi_3x};
 use botseat_plugins::permission_gate::ToolPermissionMode;
 use botseat_plugins::url_guard::validate_self_hosted_endpoint;
@@ -33,8 +36,8 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::plugins::{
-    connection_visible_to, load_owner_tool_catalog_state, save_owner_lazy_catalog_config,
-    save_owner_tool_permission,
+    connection_visible_to, load_owner_managed_catalog_creds, load_owner_tool_catalog_state,
+    save_owner_lazy_catalog_config, save_owner_managed_catalog_creds, save_owner_tool_permission,
 };
 use crate::state::AppState;
 
@@ -295,20 +298,75 @@ pub async fn import_openapi_connector(
         parsed.base_url = ov.trim_end_matches('/').to_owned();
     }
     let tools = parsed.to_discovered_tools();
-    let plugin_key = format!(
-        "openapi.{}",
-        req.name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() {
+    let conn_id = new_uuid_v7();
+    let slug: String = req
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
                 c.to_ascii_lowercase()
             } else {
                 '-'
-            })
-            .collect::<String>()
-            .trim_matches('-')
-    );
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let slug = if slug.is_empty() {
+        conn_id.simple().to_string()[..8].to_owned()
+    } else {
+        slug
+    };
+    let plugin_key = format!("openapi.{slug}");
     let now = Utc::now();
     let repo = Spec010PluginRepo::new(state.pool.clone());
+
+    let display_name = if req.name.trim().is_empty() {
+        parsed.title.clone()
+    } else {
+        req.name.trim().to_owned()
+    };
+    let manifest = PluginManifest {
+        schema_version: 1,
+        key: plugin_key.clone(),
+        version: parsed.version.clone(),
+        name: PluginLocalizedText {
+            en: display_name.clone(),
+            zh_cn: Some(display_name.clone()),
+        },
+        description: PluginLocalizedText {
+            en: format!("OpenAPI 3.x connector ({})", parsed.base_url),
+            zh_cn: Some(format!("OpenAPI 3.x 连接器（{}）", parsed.base_url)),
+        },
+        components: vec![ComponentKind::Mcp],
+        icon_data_url: None,
+        personal_mode_only: false,
+        connections: vec![PluginConnectorDef {
+            id: "openapi".to_owned(),
+            transport: ConnectorTransport::Http,
+            auth: match req.auth.as_ref() {
+                Some(OpenApiAuthConfig::None) | None => ConnectorAuth::None,
+                Some(_) => ConnectorAuth::Token,
+            },
+            endpoint: Some(parsed.base_url.clone()),
+            command: None,
+            args: Vec::new(),
+            persistent_state: false,
+            setup: None,
+            tools: Vec::new(),
+            events: None,
+            drafts: None,
+            messaging: None,
+            work_tracking: None,
+            device_link: None,
+            notifications: None,
+            storage: None,
+        }],
+        skills: Vec::new(),
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    };
 
     repo.upsert_installation(&PluginInstallation {
         id: new_uuid_v7(),
@@ -316,13 +374,7 @@ pub async fn import_openapi_connector(
         version: parsed.version.clone(),
         source_id: None,
         status: PluginInstallationStatus::Installed,
-        manifest: json!({
-            "schemaVersion": 1,
-            "key": plugin_key,
-            "version": parsed.version,
-            "kind": "openapi_3x",
-            "title": parsed.title,
-        }),
+        manifest: serde_json::to_value(&manifest).unwrap_or_else(|_| json!({})),
         install_path: format!("openapi/{plugin_key}"),
         sha256: sha256_hex_bytes(req.spec_text.as_bytes()),
         created_at: now,
@@ -330,11 +382,10 @@ pub async fn import_openapi_connector(
     })
     .await?;
 
-    let conn_id = new_uuid_v7();
     let conn = PluginConnection {
         id: conn_id,
         plugin_key: plugin_key.clone(),
-        account_label: req.name,
+        account_label: display_name,
         status: PluginConnectionStatus::Ready,
         config: json!({
             "ownerUserId": auth.user_id,
@@ -374,11 +425,439 @@ pub async fn import_openapi_connector(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PipedreamConfigUpdate {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub project_id: Option<String>,
+    pub environment: Option<String>,
+    pub api_base_url: Option<String>,
+    pub remote_mcp_url: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposioConfigUpdate {
+    pub mode: Option<String>,
+    pub api_key: Option<String>,
+    pub mcp_url: Option<String>,
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutManagedCatalogConfigRequest {
+    pub pipedream: Option<PipedreamConfigUpdate>,
+    pub composio: Option<ComposioConfigUpdate>,
+}
+
+pub(crate) async fn resolve_effective_pipedream_config(
+    state: &AppState,
+    owner_user_id: &str,
+) -> ApiResult<(Option<PipedreamConfig>, &'static str)> {
+    let saved =
+        load_owner_managed_catalog_creds(&state.pool, &state.config.auth_secret, owner_user_id)
+            .await?;
+    if let Some(cfg) = saved.pipedream {
+        return Ok((Some(cfg), "saved"));
+    }
+    if let Some(cfg) = PipedreamConfig::from_env() {
+        return Ok((Some(cfg), "env"));
+    }
+    Ok((None, "none"))
+}
+
+pub(crate) async fn resolve_effective_composio_config(
+    state: &AppState,
+    owner_user_id: &str,
+) -> ApiResult<(Option<ComposioConfig>, &'static str)> {
+    let saved =
+        load_owner_managed_catalog_creds(&state.pool, &state.config.auth_secret, owner_user_id)
+            .await?;
+    if let Some(cfg) = saved.composio {
+        return Ok((Some(cfg), "saved"));
+    }
+    if let Some(cfg) = ComposioConfig::managed_from_env() {
+        return Ok((Some(cfg), "env"));
+    }
+    Ok((None, "none"))
+}
+
+fn managed_catalog_config_json(
+    pd: &(Option<PipedreamConfig>, &'static str),
+    comp: &(Option<ComposioConfig>, &'static str),
+) -> Value {
+    let pd_json = match &pd.0 {
+        Some(cfg) => json!({
+            "configured": true,
+            "source": pd.1,
+            "projectId": cfg.project_id,
+            "clientId": cfg.client_id,
+            "hasClientSecret": !cfg.client_secret.trim().is_empty(),
+            "environment": cfg.environment,
+            "apiBaseUrl": cfg.api_base_url,
+            "remoteMcpUrl": cfg.remote_mcp_url,
+        }),
+        None => json!({
+            "configured": false,
+            "source": "none",
+            "projectId": "",
+            "clientId": "",
+            "hasClientSecret": false,
+            "environment": "production",
+            "apiBaseUrl": botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_API_BASE,
+            "remoteMcpUrl": botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_MCP_URL,
+        }),
+    };
+    let comp_json = match &comp.0 {
+        Some(cfg) => json!({
+            "configured": true,
+            "source": comp.1,
+            "mode": match cfg.mode {
+                ComposioMode::ManagedCatalog => "managed_catalog",
+                ComposioMode::PersonalMcp => "personal_mcp",
+            },
+            "hasApiKey": !cfg.api_key.trim().is_empty(),
+            "mcpUrl": cfg.mcp_url,
+            "apiBaseUrl": cfg.api_base_url,
+        }),
+        None => json!({
+            "configured": false,
+            "source": "none",
+            "mode": "personal_mcp",
+            "hasApiKey": false,
+            "mcpUrl": botseat_plugins::managed_catalog::COMPOSIO_PERSONAL_MCP_URL,
+            "apiBaseUrl": botseat_plugins::managed_catalog::COMPOSIO_DEFAULT_API_BASE,
+        }),
+    };
+    json!({
+        "pipedream": pd_json,
+        "composio": comp_json,
+    })
+}
+
+/// `GET /api/plugins/managed-catalog/config`
+pub async fn get_managed_catalog_config(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    let pd = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
+    let comp = resolve_effective_composio_config(&state, &auth.user_id).await?;
+    Ok(Json(managed_catalog_config_json(&pd, &comp)))
+}
+
+/// `PUT /api/plugins/managed-catalog/config`
+pub async fn put_managed_catalog_config(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<PutManagedCatalogConfigRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageManagedCatalog)?;
+
+    let mut saved =
+        load_owner_managed_catalog_creds(&state.pool, &state.config.auth_secret, &auth.user_id)
+            .await?;
+
+    if let Some(pd_patch) = req.pipedream {
+        if pd_patch.clear {
+            saved.pipedream = None;
+        } else {
+            let existing = saved.pipedream.as_ref();
+            let client_id = pd_patch
+                .client_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.client_id.clone()))
+                .unwrap_or_default();
+            let project_id = pd_patch
+                .project_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.project_id.clone()))
+                .unwrap_or_default();
+            let client_secret = pd_patch
+                .client_secret
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| existing.map(|e| e.client_secret.clone()))
+                .unwrap_or_default();
+            if client_id.is_empty() || project_id.is_empty() || client_secret.is_empty() {
+                return Err(ApiError::bad_request(
+                    "pipedream_credentials_incomplete",
+                    "Pipedream requires projectId, clientId, and clientSecret",
+                ));
+            }
+            let environment = pd_patch
+                .environment
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.environment.clone()))
+                .unwrap_or_else(|| "production".to_owned());
+            let api_base_url = pd_patch
+                .api_base_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.api_base_url.clone()))
+                .unwrap_or_else(|| {
+                    botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_API_BASE.to_owned()
+                });
+            let remote_mcp_url = pd_patch
+                .remote_mcp_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.remote_mcp_url.clone()))
+                .unwrap_or_else(|| {
+                    botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_MCP_URL.to_owned()
+                });
+            saved.pipedream = Some(PipedreamConfig {
+                client_id,
+                client_secret,
+                project_id,
+                environment,
+                api_base_url,
+                remote_mcp_url,
+            });
+        }
+    }
+
+    if let Some(comp_patch) = req.composio {
+        if comp_patch.clear {
+            saved.composio = None;
+        } else {
+            let existing = saved.composio.as_ref();
+            let api_key = comp_patch
+                .api_key
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| existing.map(|e| e.api_key.clone()))
+                .unwrap_or_default();
+            if api_key.is_empty() {
+                return Err(ApiError::bad_request(
+                    "composio_credentials_incomplete",
+                    "Composio requires an API key",
+                ));
+            }
+            let mode = match comp_patch.mode.as_deref() {
+                Some("managed_catalog") => ComposioMode::ManagedCatalog,
+                Some("personal_mcp") => ComposioMode::PersonalMcp,
+                _ => existing
+                    .map(|e| e.mode)
+                    .unwrap_or(ComposioMode::PersonalMcp),
+            };
+            let mcp_url = comp_patch
+                .mcp_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.mcp_url.clone()))
+                .unwrap_or_else(|| {
+                    botseat_plugins::managed_catalog::COMPOSIO_PERSONAL_MCP_URL.to_owned()
+                });
+            let api_base_url = comp_patch
+                .api_base_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.map(|e| e.api_base_url.clone()))
+                .unwrap_or_else(|| {
+                    botseat_plugins::managed_catalog::COMPOSIO_DEFAULT_API_BASE.to_owned()
+                });
+            saved.composio = Some(ComposioConfig {
+                mode,
+                api_key,
+                mcp_url,
+                api_base_url,
+            });
+        }
+    }
+
+    save_owner_managed_catalog_creds(
+        &state.pool,
+        &state.config.auth_secret,
+        &auth.user_id,
+        &saved,
+    )
+    .await?;
+
+    let pd = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
+    let comp = resolve_effective_composio_config(&state, &auth.user_id).await?;
+    Ok(Json(managed_catalog_config_json(&pd, &comp)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManagedAppsQuery {
+    pub q: Option<String>,
+}
+
+/// `GET /api/plugins/managed-catalog/pipedream/apps?q=...`
+pub async fn list_pipedream_apps(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<ManagedAppsQuery>,
+) -> ApiResult<Json<Value>> {
+    let (cfg_opt, _) = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
+    let cfg = cfg_opt.ok_or_else(|| {
+        ApiError::bad_request(
+            "pipedream_not_configured",
+            "Pipedream credentials are not configured yet (save in UI or set PIPEDREAM_* env vars)",
+        )
+    })?;
+    let pd = PipedreamConnector::new(cfg)?;
+    let apps = pd.list_apps(query.q.as_deref()).await?;
+    Ok(Json(json!({ "apps": apps })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipedreamConnectTokenRequest {
+    pub app_slug: Option<String>,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+/// `POST /api/plugins/managed-catalog/pipedream/connect-token`
+pub async fn create_pipedream_connect_token(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<PipedreamConnectTokenRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ManageManagedCatalog)?;
+    let (cfg_opt, _) = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
+    let cfg = cfg_opt.ok_or_else(|| {
+        ApiError::bad_request(
+            "pipedream_not_configured",
+            "Pipedream credentials are not configured yet (save in UI or set PIPEDREAM_* env vars)",
+        )
+    })?;
+    let pd = PipedreamConnector::new(cfg)?;
+    let mut tok = pd
+        .create_connect_token(&auth.user_id, &req.allowed_origins)
+        .await?;
+    if let Some(slug) = req
+        .app_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !tok.connect_link_url.is_empty()
+        && !tok.connect_link_url.contains("app=")
+    {
+        let sep = if tok.connect_link_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        tok.connect_link_url.push(sep);
+        tok.connect_link_url.push_str("app=");
+        tok.connect_link_url.push_str(
+            &percent_encoding::utf8_percent_encode(slug, percent_encoding::NON_ALPHANUMERIC)
+                .to_string(),
+        );
+    }
+    Ok(Json(
+        serde_json::to_value(tok).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+/// `GET /api/plugins/managed-catalog/composio/apps?q=...`
+pub async fn list_composio_apps(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<ManagedAppsQuery>,
+) -> ApiResult<Json<Value>> {
+    let (cfg_opt, _) = resolve_effective_composio_config(&state, &auth.user_id).await?;
+    let cfg = cfg_opt.ok_or_else(|| {
+        ApiError::bad_request(
+            "composio_not_configured",
+            "Composio credentials are not configured yet (save in UI or set COMPOSIO_API_KEY)",
+        )
+    })?;
+    let comp = ComposioConnector::new(cfg)?;
+    let mut apps = comp.list_managed_apps().await?;
+    if let Some(q) = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        apps.retain(|a| {
+            a.key.to_ascii_lowercase().contains(&q)
+                || a.name.to_ascii_lowercase().contains(&q)
+                || a.description
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains(&q)
+        });
+    }
+    apps.truncate(60);
+    Ok(Json(json!({ "apps": apps })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposioInitiateRequest {
+    pub app_key: String,
+    pub redirect_uri: Option<String>,
+}
+
+/// `POST /api/plugins/managed-catalog/composio/initiate`
+pub async fn initiate_composio_connection(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<ComposioInitiateRequest>,
+) -> ApiResult<Json<Value>> {
+    state.plugins.check_policy(
+        &auth,
+        Some("composio"),
+        PluginPolicyAction::ManageManagedCatalog,
+    )?;
+    let (cfg_opt, _) = resolve_effective_composio_config(&state, &auth.user_id).await?;
+    let cfg = cfg_opt.ok_or_else(|| {
+        ApiError::bad_request(
+            "composio_not_configured",
+            "Composio credentials are not configured yet (save in UI or set COMPOSIO_API_KEY)",
+        )
+    })?;
+    let app_key = req.app_key.trim();
+    if app_key.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "appKey is required",
+        ));
+    }
+    let comp = ComposioConnector::new(cfg)?;
+    let redirect_uri = req
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://app.composio.dev");
+    let res = comp
+        .initiate_connection(&auth.user_id, app_key, redirect_uri)
+        .await?;
+    let redirect_url = res
+        .get("redirectUrl")
+        .or_else(|| res.get("redirect_url"))
+        .or_else(|| res.get("connectionUrl"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(Json(json!({
+        "redirectUrl": redirect_url,
+        "raw": res,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectPipedreamRequest {
     pub app_slug: String,
-    pub client_id: String,
-    pub client_secret: String,
-    pub project_id: String,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub project_id: Option<String>,
     pub environment: Option<String>,
     pub api_base_url: Option<String>,
     pub remote_mcp_url: Option<String>,
@@ -390,41 +869,153 @@ pub async fn connect_pipedream_app(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<ConnectPipedreamRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let app_slug = req.app_slug.trim().to_owned();
+    if app_slug.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "appSlug is required",
+        ));
+    }
     state.plugins.check_policy(
         &auth,
-        Some(&format!("pipedream.{}", req.app_slug)),
+        Some(&format!("pipedream.{app_slug}")),
         PluginPolicyAction::ManageManagedCatalog,
     )?;
 
+    let (fallback_opt, _) = resolve_effective_pipedream_config(&state, &auth.user_id).await?;
+    let client_id = req
+        .client_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_opt.as_ref().map(|c| c.client_id.clone()))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "pipedream_not_configured",
+                "Pipedream clientId is missing (save credentials in UI or set PIPEDREAM_* env vars)",
+            )
+        })?;
+    let client_secret = req
+        .client_secret
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| fallback_opt.as_ref().map(|c| c.client_secret.clone()))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "pipedream_not_configured",
+                "Pipedream clientSecret is missing (save credentials in UI or set PIPEDREAM_* env vars)",
+            )
+        })?;
+    let project_id = req
+        .project_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_opt.as_ref().map(|c| c.project_id.clone()))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "pipedream_not_configured",
+                "Pipedream projectId is missing (save credentials in UI or set PIPEDREAM_* env vars)",
+            )
+        })?;
+
     let cfg = PipedreamConfig {
-        client_id: req.client_id,
-        client_secret: req.client_secret.clone(),
-        project_id: req.project_id,
-        environment: req.environment.unwrap_or_else(|| "production".to_owned()),
-        api_base_url: req.api_base_url.unwrap_or_else(|| {
-            botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_API_BASE.to_owned()
-        }),
-        remote_mcp_url: req.remote_mcp_url.unwrap_or_else(|| {
-            botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_MCP_URL.to_owned()
-        }),
+        client_id,
+        client_secret: client_secret.clone(),
+        project_id,
+        environment: req
+            .environment
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_opt.as_ref().map(|c| c.environment.clone()))
+            .unwrap_or_else(|| "production".to_owned()),
+        api_base_url: req
+            .api_base_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_opt.as_ref().map(|c| c.api_base_url.clone()))
+            .unwrap_or_else(|| {
+                botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_API_BASE.to_owned()
+            }),
+        remote_mcp_url: req
+            .remote_mcp_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_opt.as_ref().map(|c| c.remote_mcp_url.clone()))
+            .unwrap_or_else(|| {
+                botseat_plugins::managed_catalog::PIPEDREAM_DEFAULT_MCP_URL.to_owned()
+            }),
     };
     let pd = PipedreamConnector::new(cfg.clone())?;
-    let discovered = pd.discover_app_tools(&auth.user_id, &req.app_slug).await?;
+    let discovered = pd.discover_app_tools(&auth.user_id, &app_slug).await?;
     let visible = filter_bot_visible_tools(None, &discovered);
 
     let now = Utc::now();
     let conn_id = new_uuid_v7();
-    let plugin_key = format!("pipedream.{}", req.app_slug);
+    let plugin_key = format!("pipedream.{app_slug}");
     let repo = Spec010PluginRepo::new(state.pool.clone());
+    let manifest = PluginManifest {
+        schema_version: 1,
+        key: plugin_key.clone(),
+        version: "1.0.0".to_owned(),
+        name: PluginLocalizedText {
+            en: format!("Pipedream: {app_slug}"),
+            zh_cn: Some(format!("Pipedream: {app_slug}")),
+        },
+        description: PluginLocalizedText {
+            en: format!("Pipedream Connect remote MCP integration for '{app_slug}'"),
+            zh_cn: Some(format!("Pipedream Connect 远程 MCP 连接器（{app_slug}）")),
+        },
+        components: vec![ComponentKind::Mcp],
+        icon_data_url: None,
+        personal_mode_only: false,
+        connections: vec![PluginConnectorDef {
+            id: "pipedream".to_owned(),
+            transport: ConnectorTransport::Http,
+            auth: ConnectorAuth::Token,
+            endpoint: Some(cfg.remote_mcp_url.clone()),
+            command: None,
+            args: Vec::new(),
+            persistent_state: false,
+            setup: None,
+            tools: Vec::new(),
+            events: None,
+            drafts: None,
+            messaging: None,
+            work_tracking: None,
+            device_link: None,
+            notifications: None,
+            storage: None,
+        }],
+        skills: Vec::new(),
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    };
+    repo.upsert_installation(&PluginInstallation {
+        id: new_uuid_v7(),
+        plugin_key: plugin_key.clone(),
+        version: "1.0.0".to_owned(),
+        source_id: None,
+        status: PluginInstallationStatus::Installed,
+        manifest: serde_json::to_value(&manifest).unwrap_or_else(|_| json!({})),
+        install_path: format!("pipedream/{plugin_key}"),
+        sha256: sha256_hex_bytes(plugin_key.as_bytes()),
+        created_at: now,
+        updated_at: now,
+    })
+    .await?;
+
     let conn = PluginConnection {
         id: conn_id,
         plugin_key,
-        account_label: format!("Pipedream: {}", req.app_slug),
+        account_label: format!("Pipedream: {app_slug}"),
         status: PluginConnectionStatus::Ready,
         config: json!({
             "ownerUserId": auth.user_id,
             "managedProvider": "pipedream",
-            "appSlug": req.app_slug,
+            "appSlug": app_slug,
+            "clientId": cfg.client_id,
+            "projectId": cfg.project_id,
+            "environment": cfg.environment,
+            "apiBaseUrl": cfg.api_base_url,
             "remoteMcpUrl": cfg.remote_mcp_url,
             "tool_snapshot": visible,
         }),
@@ -440,7 +1031,7 @@ pub async fn connect_pipedream_app(
     repo.set_connection_secrets(
         conn_id,
         &state.config.auth_secret,
-        &json!({ "clientSecret": req.client_secret }),
+        &json!({ "clientSecret": client_secret }),
     )
     .await?;
 
@@ -453,8 +1044,8 @@ pub async fn connect_pipedream_app(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectComposioRequest {
-    pub mode: String, // "personal_mcp" | "managed_catalog"
-    pub api_key: String,
+    pub mode: Option<String>, // "personal_mcp" | "managed_catalog"
+    pub api_key: Option<String>,
     pub mcp_url: Option<String>,
     pub api_base_url: Option<String>,
 }
@@ -471,19 +1062,49 @@ pub async fn connect_composio_app(
         PluginPolicyAction::ManageManagedCatalog,
     )?;
 
-    let mode = match req.mode.as_str() {
-        "managed_catalog" => ComposioMode::ManagedCatalog,
-        _ => ComposioMode::PersonalMcp,
+    let (fallback_opt, _) = resolve_effective_composio_config(&state, &auth.user_id).await?;
+    let api_key = req
+        .api_key
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| fallback_opt.as_ref().map(|c| c.api_key.clone()))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "composio_not_configured",
+                "Composio apiKey is missing (save credentials in UI or set COMPOSIO_API_KEY)",
+            )
+        })?;
+
+    let mode = match req.mode.as_deref() {
+        Some("managed_catalog") => ComposioMode::ManagedCatalog,
+        Some("personal_mcp") => ComposioMode::PersonalMcp,
+        _ => fallback_opt
+            .as_ref()
+            .map(|c| c.mode)
+            .unwrap_or(ComposioMode::PersonalMcp),
+    };
+    let mode_str = match mode {
+        ComposioMode::ManagedCatalog => "managed_catalog",
+        ComposioMode::PersonalMcp => "personal_mcp",
     };
     let cfg = ComposioConfig {
         mode,
-        api_key: req.api_key.clone(),
-        mcp_url: req.mcp_url.unwrap_or_else(|| {
-            botseat_plugins::managed_catalog::COMPOSIO_PERSONAL_MCP_URL.to_owned()
-        }),
-        api_base_url: req.api_base_url.unwrap_or_else(|| {
-            botseat_plugins::managed_catalog::COMPOSIO_DEFAULT_API_BASE.to_owned()
-        }),
+        api_key: api_key.clone(),
+        mcp_url: req
+            .mcp_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_opt.as_ref().map(|c| c.mcp_url.clone()))
+            .unwrap_or_else(|| {
+                botseat_plugins::managed_catalog::COMPOSIO_PERSONAL_MCP_URL.to_owned()
+            }),
+        api_base_url: req
+            .api_base_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_opt.as_ref().map(|c| c.api_base_url.clone()))
+            .unwrap_or_else(|| {
+                botseat_plugins::managed_catalog::COMPOSIO_DEFAULT_API_BASE.to_owned()
+            }),
     };
     let comp = ComposioConnector::new(cfg.clone())?;
     let discovered = comp.discover_tools().await?;
@@ -492,6 +1113,58 @@ pub async fn connect_composio_app(
     let now = Utc::now();
     let conn_id = new_uuid_v7();
     let repo = Spec010PluginRepo::new(state.pool.clone());
+    let manifest = PluginManifest {
+        schema_version: 1,
+        key: "composio".to_owned(),
+        version: "1.0.0".to_owned(),
+        name: PluginLocalizedText {
+            en: "Composio".to_owned(),
+            zh_cn: Some("Composio".to_owned()),
+        },
+        description: PluginLocalizedText {
+            en: "Composio managed connector catalog (Personal MCP & Managed API)".to_owned(),
+            zh_cn: Some("Composio 托管连接器目录（支持个人 MCP 与部署级目录）".to_owned()),
+        },
+        components: vec![ComponentKind::Mcp],
+        icon_data_url: None,
+        personal_mode_only: false,
+        connections: vec![PluginConnectorDef {
+            id: "composio".to_owned(),
+            transport: ConnectorTransport::Http,
+            auth: ConnectorAuth::Token,
+            endpoint: Some(cfg.mcp_url.clone()),
+            command: None,
+            args: Vec::new(),
+            persistent_state: false,
+            setup: None,
+            tools: Vec::new(),
+            events: None,
+            drafts: None,
+            messaging: None,
+            work_tracking: None,
+            device_link: None,
+            notifications: None,
+            storage: None,
+        }],
+        skills: Vec::new(),
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    };
+    repo.upsert_installation(&PluginInstallation {
+        id: new_uuid_v7(),
+        plugin_key: "composio".to_owned(),
+        version: "1.0.0".to_owned(),
+        source_id: None,
+        status: PluginInstallationStatus::Installed,
+        manifest: serde_json::to_value(&manifest).unwrap_or_else(|_| json!({})),
+        install_path: "composio/composio".to_owned(),
+        sha256: sha256_hex_bytes(b"composio"),
+        created_at: now,
+        updated_at: now,
+    })
+    .await?;
+
     let conn = PluginConnection {
         id: conn_id,
         plugin_key: "composio".to_owned(),
@@ -500,8 +1173,9 @@ pub async fn connect_composio_app(
         config: json!({
             "ownerUserId": auth.user_id,
             "managedProvider": "composio",
-            "mode": req.mode,
+            "mode": mode_str,
             "mcpUrl": cfg.mcp_url,
+            "apiBaseUrl": cfg.api_base_url,
             "tool_snapshot": visible,
         }),
         secrets_enc: None,
@@ -516,7 +1190,7 @@ pub async fn connect_composio_app(
     repo.set_connection_secrets(
         conn_id,
         &state.config.auth_secret,
-        &json!({ "apiKey": req.api_key }),
+        &json!({ "apiKey": api_key }),
     )
     .await?;
 
@@ -672,4 +1346,25 @@ pub async fn set_tool_permission_override(
         "toolId": req.tool_id,
         "mode": req.mode,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetCatalogThresholdRequest {
+    pub threshold: usize,
+}
+
+/// `PUT /api/plugins/tool-catalog/threshold`
+pub async fn set_tool_catalog_threshold(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<SetCatalogThresholdRequest>,
+) -> ApiResult<Json<Value>> {
+    state
+        .plugins
+        .check_policy(&auth, None, PluginPolicyAction::ConfigureConnection)?;
+    let (mut cfg, _) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
+    cfg.threshold = req.threshold.clamp(1, 200);
+    let snapshot = save_owner_lazy_catalog_config(&state.pool, &auth.user_id, &cfg).await?;
+    Ok(Json(json!({ "ok": true, "config": snapshot })))
 }

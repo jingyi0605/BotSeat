@@ -5,6 +5,7 @@ pub mod connections;
 pub mod drafts_and_bitwarden;
 pub mod lifecycle;
 pub mod oauth_and_device;
+pub mod online_directory;
 pub mod storage_routes;
 pub mod storage_service;
 pub mod webhooks_and_catalog;
@@ -16,14 +17,20 @@ use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::enums::SettingsNamespace;
 use botseat_core::models::PluginConnection;
 use botseat_core::{
     DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook, PluginPolicyAction,
     PluginPolicyRequest,
 };
-use botseat_db::IdentityRepo;
+use botseat_db::{IdentityRepo, decrypt_secret, encrypt_secret};
 use botseat_plugins::lazy_catalog::LazyCatalogConfig;
+use botseat_plugins::managed_catalog::{
+    COMPOSIO_DEFAULT_API_BASE, COMPOSIO_PERSONAL_MCP_URL, ComposioConfig, ComposioMode,
+    PIPEDREAM_DEFAULT_API_BASE, PIPEDREAM_DEFAULT_MCP_URL, PipedreamConfig,
+};
 use botseat_plugins::permission_gate::{ToolPermissionGate, ToolPermissionMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -362,6 +369,213 @@ pub async fn save_owner_tool_permission(
     Ok(())
 }
 
+/// Encrypted persisted managed-catalog platform credentials per owner (`system_settings('tool_catalog')`).
+#[derive(Debug, Clone, Default)]
+pub struct SavedManagedCatalogCreds {
+    pub pipedream: Option<PipedreamConfig>,
+    pub composio: Option<ComposioConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredPipedreamCreds {
+    pub client_id: String,
+    pub client_secret_enc: String,
+    pub project_id: String,
+    pub environment: String,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub remote_mcp_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredComposioCreds {
+    pub mode: String,
+    pub api_key_enc: String,
+    #[serde(default)]
+    pub mcp_url: Option<String>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredManagedCatalogBlock {
+    #[serde(default)]
+    pub pipedream: Option<StoredPipedreamCreds>,
+    #[serde(default)]
+    pub composio: Option<StoredComposioCreds>,
+}
+
+fn encrypt_string_b64(auth_secret: &[u8], plain: &str) -> ApiResult<String> {
+    let bytes = encrypt_secret(auth_secret, plain.as_bytes())?;
+    Ok(B64.encode(bytes))
+}
+
+fn decrypt_string_b64(auth_secret: &[u8], b64: &str) -> Option<String> {
+    let raw = B64.decode(b64.trim()).ok()?;
+    let plain = decrypt_secret(auth_secret, &raw).ok()?;
+    String::from_utf8(plain).ok()
+}
+
+/// Load decrypted per-owner Pipedream & Composio platform credentials saved via UI.
+pub async fn load_owner_managed_catalog_creds(
+    pool: &PgPool,
+    auth_secret: &[u8],
+    owner_user_id: &str,
+) -> ApiResult<SavedManagedCatalogCreds> {
+    let setting = IdentityRepo::new(pool.clone())
+        .get_setting(SettingsNamespace::ToolCatalog)
+        .await?;
+    let Some(root) = setting.map(|s| s.value) else {
+        return Ok(SavedManagedCatalogCreds::default());
+    };
+    let Some(block) = root
+        .get("owners")
+        .and_then(|o| o.get(owner_user_id))
+        .and_then(|o| o.get("managedCatalog"))
+        .and_then(|v| serde_json::from_value::<StoredManagedCatalogBlock>(v.clone()).ok())
+    else {
+        return Ok(SavedManagedCatalogCreds::default());
+    };
+
+    let pipedream = block.pipedream.and_then(|p| {
+        let client_secret = decrypt_string_b64(auth_secret, &p.client_secret_enc)?;
+        if p.client_id.trim().is_empty()
+            || client_secret.trim().is_empty()
+            || p.project_id.trim().is_empty()
+        {
+            return None;
+        }
+        Some(PipedreamConfig {
+            client_id: p.client_id,
+            client_secret,
+            project_id: p.project_id,
+            environment: if p.environment.trim().is_empty() {
+                "production".to_owned()
+            } else {
+                p.environment
+            },
+            api_base_url: p
+                .api_base_url
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| PIPEDREAM_DEFAULT_API_BASE.to_owned()),
+            remote_mcp_url: p
+                .remote_mcp_url
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| PIPEDREAM_DEFAULT_MCP_URL.to_owned()),
+        })
+    });
+
+    let composio = block.composio.and_then(|c| {
+        let api_key = decrypt_string_b64(auth_secret, &c.api_key_enc)?;
+        if api_key.trim().is_empty() {
+            return None;
+        }
+        let mode = match c.mode.as_str() {
+            "managed_catalog" => ComposioMode::ManagedCatalog,
+            _ => ComposioMode::PersonalMcp,
+        };
+        Some(ComposioConfig {
+            mode,
+            api_key,
+            mcp_url: c
+                .mcp_url
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| COMPOSIO_PERSONAL_MCP_URL.to_owned()),
+            api_base_url: c
+                .api_base_url
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| COMPOSIO_DEFAULT_API_BASE.to_owned()),
+        })
+    });
+
+    Ok(SavedManagedCatalogCreds {
+        pipedream,
+        composio,
+    })
+}
+
+/// Atomically persist encrypted per-owner managed-catalog credentials into
+/// `system_settings(namespace = 'tool_catalog')` (zero new tables, zero lost updates).
+pub async fn save_owner_managed_catalog_creds(
+    pool: &PgPool,
+    auth_secret: &[u8],
+    owner_user_id: &str,
+    creds: &SavedManagedCatalogCreds,
+) -> ApiResult<()> {
+    let pipedream = match &creds.pipedream {
+        Some(p) => Some(StoredPipedreamCreds {
+            client_id: p.client_id.clone(),
+            client_secret_enc: encrypt_string_b64(auth_secret, &p.client_secret)?,
+            project_id: p.project_id.clone(),
+            environment: p.environment.clone(),
+            api_base_url: Some(p.api_base_url.clone()),
+            remote_mcp_url: Some(p.remote_mcp_url.clone()),
+        }),
+        None => None,
+    };
+    let composio = match &creds.composio {
+        Some(c) => Some(StoredComposioCreds {
+            mode: match c.mode {
+                ComposioMode::ManagedCatalog => "managed_catalog".to_owned(),
+                ComposioMode::PersonalMcp => "personal_mcp".to_owned(),
+            },
+            api_key_enc: encrypt_string_b64(auth_secret, &c.api_key)?,
+            mcp_url: Some(c.mcp_url.clone()),
+            api_base_url: Some(c.api_base_url.clone()),
+        }),
+        None => None,
+    };
+    let block_val = serde_json::to_value(StoredManagedCatalogBlock {
+        pipedream,
+        composio,
+    })
+    .unwrap_or_else(|_| json!({}));
+
+    sqlx::query(
+        r#"
+        INSERT INTO system_settings (namespace, value, updated_at)
+        VALUES (
+            $1,
+            jsonb_build_object(
+                'owners',
+                jsonb_build_object($2::text, jsonb_build_object('managedCatalog', $3::jsonb))
+            ),
+            now()
+        )
+        ON CONFLICT (namespace) DO UPDATE SET
+            value = jsonb_set(
+                CASE
+                    WHEN jsonb_typeof(system_settings.value) = 'object'
+                         AND jsonb_typeof(system_settings.value->'owners') = 'object'
+                    THEN system_settings.value
+                    ELSE jsonb_build_object('owners', '{}'::jsonb)
+                END,
+                ARRAY['owners', $2::text],
+                COALESCE(
+                    CASE
+                        WHEN jsonb_typeof(system_settings.value->'owners'->$2::text) = 'object'
+                        THEN system_settings.value->'owners'->$2::text
+                        ELSE '{}'::jsonb
+                    END,
+                    '{}'::jsonb
+                ) || jsonb_build_object('managedCatalog', $3::jsonb),
+                true
+            ),
+            updated_at = now()
+        "#,
+    )
+    .bind(SettingsNamespace::ToolCatalog.as_str())
+    .bind(owner_user_id)
+    .bind(&block_val)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Unified dispatcher for `POST /api/plugins/custom-mcp` bridging Spec 010 (`rawJson` import)
 /// and Spec 011 Enterprise Plugin Center (`{ name, url }` / `enterprise_custom_mcp_blocked`).
 async fn dispatch_custom_mcp_post(
@@ -648,12 +862,41 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route(
+            "/api/plugins/online-directory",
+            get(online_directory::get_online_directory),
+        )
+        .route(
+            "/api/plugins/online-directory/install",
+            post(online_directory::install_online_directory_app),
+        )
+        .route(
             "/api/plugins/openapi/import",
             post(webhooks_and_catalog::import_openapi_connector),
         )
         .route(
+            "/api/plugins/managed-catalog/config",
+            get(webhooks_and_catalog::get_managed_catalog_config)
+                .put(webhooks_and_catalog::put_managed_catalog_config),
+        )
+        .route(
+            "/api/plugins/managed-catalog/pipedream/apps",
+            get(webhooks_and_catalog::list_pipedream_apps),
+        )
+        .route(
+            "/api/plugins/managed-catalog/pipedream/connect-token",
+            post(webhooks_and_catalog::create_pipedream_connect_token),
+        )
+        .route(
             "/api/plugins/managed-catalog/pipedream/connect",
             post(webhooks_and_catalog::connect_pipedream_app),
+        )
+        .route(
+            "/api/plugins/managed-catalog/composio/apps",
+            get(webhooks_and_catalog::list_composio_apps),
+        )
+        .route(
+            "/api/plugins/managed-catalog/composio/initiate",
+            post(webhooks_and_catalog::initiate_composio_connection),
         )
         .route(
             "/api/plugins/managed-catalog/composio/connect",
@@ -678,5 +921,9 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugins/tool-catalog/permission",
             put(webhooks_and_catalog::set_tool_permission_override),
+        )
+        .route(
+            "/api/plugins/tool-catalog/threshold",
+            put(webhooks_and_catalog::set_tool_catalog_threshold),
         )
 }

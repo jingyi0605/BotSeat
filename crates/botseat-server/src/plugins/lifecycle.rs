@@ -24,6 +24,7 @@ use botseat_plugins::custom_mcp::{
     CustomMcpTransport, ensure_stdio_confirmed, parse_custom_mcp_json,
 };
 use botseat_plugins::host_gate::{DiscoveredMcpTool, filter_bot_visible_tools};
+use botseat_plugins::lazy_catalog::ToolPinMode;
 use botseat_plugins::manifest::{
     ComponentKind, ConnectorAuth, ConnectorTransport, MAX_PACKAGE_BYTES, PluginConnectorDef,
     PluginLocalizedText, PluginManifest, export_sanitized_zip, sha256_hex_bytes, validate_manifest,
@@ -32,6 +33,7 @@ use botseat_plugins::manifest::{
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
 };
+use botseat_plugins::permission_gate::ToolPermissionMode;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,7 +41,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
-use crate::plugins::connection_visible_to;
+use crate::plugins::{connection_visible_to, load_owner_tool_catalog_state};
 use crate::state::AppState;
 
 /// `GET /api/plugins`
@@ -103,11 +105,88 @@ pub async fn list_plugins(
             catalog.push(plugin_card(&manifest, true, &connections, locked));
         }
     }
+    let (lazy_cfg, perm_gate) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
+    let mut seen_tools = BTreeSet::new();
+    let mut tools_list: Vec<Value> = Vec::new();
+    for conn in connections
+        .iter()
+        .filter(|c| c.status == PluginConnectionStatus::Ready)
+    {
+        let discovered: Vec<DiscoveredMcpTool> = conn
+            .config
+            .get("tool_snapshot")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let source_label = plugin_source_label(&conn.plugin_key);
+        for tool in discovered {
+            let tool_id = format!("{}:{}", conn.plugin_key, tool.name);
+            if !seen_tools.insert(tool_id.clone()) {
+                continue;
+            }
+            let read_only = tool.is_read_only();
+            let pin_mode = lazy_cfg
+                .pin_overrides
+                .get(&tool_id)
+                .copied()
+                .unwrap_or(ToolPinMode::Auto);
+            let catalog_mode = match pin_mode {
+                ToolPinMode::Auto => "auto",
+                ToolPinMode::Pin => "pin",
+                ToolPinMode::Lazy => "lazy",
+            };
+            let approval = match perm_gate.mode_of(&tool_id, &tool.name) {
+                ToolPermissionMode::Allow => "allow",
+                ToolPermissionMode::Ask => "ask",
+                ToolPermissionMode::Block => "block",
+                ToolPermissionMode::Default => {
+                    if read_only {
+                        "allow"
+                    } else {
+                        "ask"
+                    }
+                }
+            };
+            tools_list.push(json!({
+                "name": tool_id,
+                "source": source_label,
+                "access": if read_only { "read" } else { "write" },
+                "catalogMode": catalog_mode,
+                "approval": approval,
+            }));
+        }
+    }
+
     Ok(Json(json!({
         "plugins": catalog,
         "categories": PLUGIN_CATEGORIES,
         "installed": installed,
+        "lazyThreshold": lazy_cfg.threshold,
+        "tools": tools_list,
     })))
+}
+
+fn plugin_source_for_key(key: &str) -> &'static str {
+    if key.starts_with("openapi.") {
+        "openapi"
+    } else if key.starts_with("pipedream.") {
+        "pipedream"
+    } else if key == "composio" || key.starts_with("composio.") {
+        "composio"
+    } else if key.starts_with("custom-mcp.") {
+        "mcp"
+    } else {
+        "marketplace"
+    }
+}
+
+fn plugin_source_label(key: &str) -> &'static str {
+    match plugin_source_for_key(key) {
+        "openapi" => "OpenAPI",
+        "pipedream" => "Pipedream",
+        "composio" => "Composio",
+        "mcp" => "MCP",
+        _ => "Plugin",
+    }
 }
 
 /// Marketplace card JSON for one manifest (legacy fields kept for older clients).
@@ -168,6 +247,7 @@ fn plugin_card(
         "key": m.key,
         "version": m.version,
         "name": m.name,
+        "source": plugin_source_for_key(&m.key),
         "description": m.description,
         "personalModeOnly": m.personal_mode_only,
         "enterpriseLocked": enterprise_locked,
