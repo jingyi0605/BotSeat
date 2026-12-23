@@ -48,6 +48,49 @@
   --loading-bubble-user-highlight: rgb(245 245 245 / 16%);
 }
 
+/* Solid accent user bubbles (Scheme A): non-black accents tint the user bubble directly. */
+[data-theme="light"][data-accent="blue"],
+[data-theme="light"][data-accent="purple"],
+[data-theme="light"][data-accent="green"] {
+  --message-user: var(--accent);
+  --message-user-foreground: var(--accent-fg);
+  --message-user-selection-bg: #ffffff;
+  --message-user-selection-fg: var(--accent-text);
+  --message-user-specular: rgb(255 255 255 / 12%);
+  --loading-bubble-user-base: color-mix(in srgb, var(--accent) 16%, transparent);
+  --loading-bubble-user-highlight: color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+[data-theme="dark"][data-accent="blue"] {
+  --message-user: #1d64d4;
+  --message-user-foreground: #ffffff;
+  --message-user-selection-bg: #ffffff;
+  --message-user-selection-fg: #145bc2;
+  --message-user-specular: rgb(255 255 255 / 8%);
+  --loading-bubble-user-base: color-mix(in srgb, var(--accent) 18%, transparent);
+  --loading-bubble-user-highlight: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+[data-theme="dark"][data-accent="purple"] {
+  --message-user: #6d44c2;
+  --message-user-foreground: #ffffff;
+  --message-user-selection-bg: #ffffff;
+  --message-user-selection-fg: #5b34ad;
+  --message-user-specular: rgb(255 255 255 / 8%);
+  --loading-bubble-user-base: color-mix(in srgb, var(--accent) 18%, transparent);
+  --loading-bubble-user-highlight: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+[data-theme="dark"][data-accent="green"] {
+  --message-user: #18754d;
+  --message-user-foreground: #ffffff;
+  --message-user-selection-bg: #ffffff;
+  --message-user-selection-fg: #146340;
+  --message-user-specular: rgb(255 255 255 / 8%);
+  --loading-bubble-user-base: color-mix(in srgb, var(--accent) 18%, transparent);
+  --loading-bubble-user-highlight: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
 @layer components {
   .bs-transcript {
     display: flex;
