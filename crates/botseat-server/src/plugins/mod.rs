@@ -5,6 +5,8 @@ pub mod connections;
 pub mod drafts_and_bitwarden;
 pub mod lifecycle;
 pub mod oauth_and_device;
+pub mod storage_routes;
+pub mod storage_service;
 pub mod webhooks_and_catalog;
 
 use std::collections::HashMap;
@@ -43,6 +45,7 @@ pub struct PendingOAuthState {
     pub redirect_uri: String,
     pub token_endpoint: Option<String>,
     pub client_id: String,
+    pub scope: Option<String>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -78,6 +81,7 @@ pub struct SecureFillLease {
 pub struct PluginServerState {
     pub policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     pub oauth_states: Mutex<HashMap<String, PendingOAuthState>>,
+    pub oauth_refresh_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     pub file_transfers: Mutex<HashMap<String, PreparedFileTransfer>>,
     pub secure_fill_leases: Mutex<HashMap<String, SecureFillLease>>,
 }
@@ -93,6 +97,7 @@ impl PluginServerState {
         Self {
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
             oauth_states: Mutex::new(HashMap::new()),
+            oauth_refresh_locks: Mutex::new(HashMap::new()),
             file_transfers: Mutex::new(HashMap::new()),
             secure_fill_leases: Mutex::new(HashMap::new()),
         }
@@ -103,6 +108,18 @@ impl PluginServerState {
             policy_hook,
             ..Self::new()
         }
+    }
+
+    /// Return a per-connection async mutex to serialize concurrent OAuth token refreshes.
+    pub fn oauth_refresh_lock(&self, connection_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .oauth_refresh_locks
+            .lock()
+            .expect("oauth_refresh_locks");
+        Arc::clone(
+            map.entry(connection_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Evaluate the unified enterprise plugin policy hook across all management/runtime entrypoints.
@@ -124,25 +141,42 @@ impl PluginServerState {
     }
 }
 
-/// Enforce strict owner isolation on a `plugin_connections` row (`P1-3`).
+/// Enforce strict owner isolation on a `plugin_connections` row (`P1-3` & `Spec 017` §4.1).
+/// In Enterprise space, missing `ownerUserId` fails closed.
 pub fn ensure_connection_owner(conn: &PluginConnection, auth: &AuthContext) -> ApiResult<()> {
-    if let Some(owner) = conn.config.get("ownerUserId").and_then(Value::as_str)
-        && !owner.is_empty()
-        && owner != auth.user_id
+    match conn
+        .config
+        .get("ownerUserId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return Err(ApiError::forbidden(
+        Some(owner) if owner == auth.user_id => Ok(()),
+        Some(_) => Err(ApiError::forbidden(
             "connection_owner_forbidden",
             "Plugin connection belongs to another user",
-        ));
+        )),
+        None if auth.space_type == botseat_core::enums::SpaceType::Enterprise => {
+            Err(ApiError::forbidden(
+                "connection_owner_missing",
+                "Enterprise plugin connection is missing authoritative ownerUserId",
+            ))
+        }
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Returns whether a `plugin_connections` row is visible to `auth` in list/catalog views (`P1-3`).
 pub fn connection_visible_to(conn: &PluginConnection, auth: &AuthContext) -> bool {
-    match conn.config.get("ownerUserId").and_then(Value::as_str) {
-        Some(owner) if !owner.is_empty() => owner == auth.user_id,
-        _ => true,
+    match conn
+        .config
+        .get("ownerUserId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(owner) => owner == auth.user_id,
+        None => auth.space_type != botseat_core::enums::SpaceType::Enterprise,
     }
 }
 
@@ -487,6 +521,31 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugin-connections/{id}/invoke",
             post(connections::invoke_plugin_tool),
+        )
+        // Spec 017: Storage per-bot access control & owner browsing/import routes
+        .route(
+            "/api/plugin-connections/{id}/storage/bot-access",
+            get(storage_routes::get_storage_bot_access).put(storage_routes::put_storage_bot_access),
+        )
+        .route(
+            "/api/plugin-connections/{id}/storage/bot-access/{bot_id}",
+            patch(storage_routes::patch_storage_bot_access),
+        )
+        .route(
+            "/api/plugin-connections/{id}/storage/roots",
+            get(storage_routes::list_storage_roots),
+        )
+        .route(
+            "/api/plugin-connections/{id}/storage/entries",
+            get(storage_routes::list_storage_entries),
+        )
+        .route(
+            "/api/plugin-connections/{id}/storage/thumbnail",
+            get(storage_routes::get_storage_thumbnail),
+        )
+        .route(
+            "/api/plugin-connections/{id}/storage/import",
+            post(storage_routes::import_storage_files),
         )
         .route(
             "/api/plugin-connections/{id}/dsh-pair",

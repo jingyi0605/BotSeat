@@ -41,7 +41,7 @@ async fn isolated_pg_pool() -> PgPool {
     u.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(u.as_str()).await.unwrap();
     let report = run_migrations(&pool).await.unwrap();
-    assert_eq!(report.table_count, 83);
+    assert_eq!(report.table_count, 84);
     pool
 }
 

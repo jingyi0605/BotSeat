@@ -123,7 +123,7 @@ async fn setup_worker_pool() -> PgPool {
     parsed.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(parsed.as_str()).await.unwrap();
     let report = run_migrations(&pool).await.unwrap();
-    assert_eq!(report.table_count, 83);
+    assert_eq!(report.table_count, 84);
     pool
 }
 

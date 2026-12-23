@@ -245,6 +245,10 @@ pub async fn put_connection_configuration(
     if !cfg.is_object() {
         cfg = json!({});
     }
+    let identity_changed = crate::plugins::storage_service::storage_identity_config_changed(
+        cfg.get("values"),
+        &req.values,
+    );
     cfg["values"] = serde_json::to_value(&req.values).unwrap_or_else(|_| json!({}));
     let next_gen = cfg
         .get("runtime_generation")
@@ -257,6 +261,9 @@ pub async fn put_connection_configuration(
         .await?;
     repo.update_connection_state(id, PluginConnectionStatus::Disconnected, &cfg, None, None)
         .await?;
+    if identity_changed {
+        let _ = repo.clear_storage_bot_grants_for_connection(id).await?;
+    }
     if let Some(label) = req.account_label {
         repo.rename_connection_account(id, &label).await?;
     }
@@ -307,6 +314,37 @@ pub async fn connect_connection(
 
     let mut cfg = conn.config.clone();
     let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+
+    // Spec 017 (I6): Perform real root probe for built-in storage connections before marking Ready
+    if crate::plugins::storage_service::resolve_effective_storage_def(&repo, &conn.plugin_key)
+        .await
+        .is_some()
+        && conn
+            .config
+            .get("url")
+            .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Err(err) = crate::plugins::storage_service::probe_storage_connection(
+            &state,
+            &conn,
+            auth.space_type,
+        )
+        .await
+        {
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &cfg,
+                    None,
+                    Some("Storage connectivity probe failed"),
+                )
+                .await;
+            return Err(err);
+        }
+    }
     let secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
@@ -549,6 +587,36 @@ pub async fn test_connection(
         validate_bitwarden_url(raw_url, allow_local_test)?;
     }
 
+    if crate::plugins::storage_service::resolve_effective_storage_def(&repo, &conn.plugin_key)
+        .await
+        .is_some()
+        && conn
+            .config
+            .get("url")
+            .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Err(err) = crate::plugins::storage_service::probe_storage_connection(
+            &state,
+            &conn,
+            auth.space_type,
+        )
+        .await
+        {
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &conn.config,
+                    None,
+                    Some("Storage connectivity test failed"),
+                )
+                .await;
+            return Err(err);
+        }
+    }
+
     let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
     let secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
@@ -770,6 +838,35 @@ pub async fn invoke_plugin_tool(
                 conn.account_label, conn.status
             ),
         ));
+    }
+
+    // Spec 017: Storage connections & legacy `webdav_*` tool names MUST route through the unified
+    // default-deny StorageExecutionService with authoritative bot/run context checks.
+    if crate::plugins::storage_service::is_storage_invocation(
+        &repo,
+        &conn.plugin_key,
+        &req.tool_name,
+    )
+    .await
+    {
+        let out = crate::plugins::storage_service::execute_bot_storage_tool(
+            &state,
+            crate::plugins::storage_service::BotStorageToolCall {
+                auth_user_id: &auth.user_id,
+                space_type: auth.space_type,
+                enterprise_id: auth.enterprise_id.clone(),
+                connection_id: id,
+                tool_name: &req.tool_name,
+                arguments: &req.arguments,
+                call_id: &req.call_id,
+                bot_id: req.bot_id,
+                run_id: req.run_id,
+                claimed_research_readonly: req.research_readonly,
+                approval_already_consumed: false,
+            },
+        )
+        .await?;
+        return Ok(Json(out));
     }
 
     if auth.space_type == SpaceType::Enterprise

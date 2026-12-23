@@ -95,6 +95,7 @@ pub const TOPOLOGICAL_TABLE_ORDER: &[&str] = &[
     "plugin_installations",
     "plugin_drafts",
     "plugin_connections",
+    "plugin_storage_bot_grants",
     "plugin_invocations",
     "plugin_work_items",
     "plugin_activities",
@@ -807,7 +808,7 @@ mod tests {
 
     #[test]
     fn topological_order_contains_exact_83_unique_tables() {
-        assert_eq!(TOPOLOGICAL_TABLE_ORDER.len(), 83);
+        assert_eq!(TOPOLOGICAL_TABLE_ORDER.len(), 84);
         let unique: HashSet<&str> = TOPOLOGICAL_TABLE_ORDER.iter().copied().collect();
         assert_eq!(unique.len(), 83);
     }

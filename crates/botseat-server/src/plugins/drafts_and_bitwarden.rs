@@ -1069,7 +1069,30 @@ pub async fn approve_approval_request(
             )
         })?;
 
-    // If user ticked "always allow this tool" on a plugin_tool_write approval card, persist Allow mode in PG17 (`P1-2`)
+    // Spec 017 (S9): `storage_bot_write` approvals re-verify live grant, execute immediately,
+    // and scoped-update ONLY `(connection_id, bot_id).require_write_approval` (NEVER global Allow).
+    let is_storage_approval = approved
+        .request_payload
+        .get("approvalType")
+        .and_then(Value::as_str)
+        == Some("storage_bot_write");
+    if is_storage_approval {
+        let always_allow = body.as_ref().is_some_and(|b| b.always_allow_tool);
+        let execution_result = crate::plugins::storage_service::execute_approved_storage_bot_write(
+            &state,
+            &auth,
+            &approved,
+            always_allow,
+        )
+        .await?;
+        return Ok(Json(json!({
+            "approval": approved,
+            "readLeaseDigest": lease_digest,
+            "executionResult": execution_result,
+        })));
+    }
+
+    // If user ticked "always allow this tool" on a non-storage plugin_tool_write approval card, persist Allow mode in PG17 (`P1-2`)
     if body.as_ref().is_some_and(|b| b.always_allow_tool)
         && let Some(tool_id) = approved
             .request_payload
@@ -1119,5 +1142,18 @@ pub async fn deny_approval_request(
                 "Approval request not found or already decided",
             )
         })?;
+    if let Some(msg_id) = denied.message_id {
+        let _ = sqlx::query(
+            r#"
+            UPDATE channel_messages
+            SET metadata = jsonb_set(metadata, '{cardState}', '"rejected"'::jsonb, true),
+                updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(msg_id)
+        .execute(&state.pool)
+        .await;
+    }
     Ok(Json(json!({ "approval": denied })))
 }

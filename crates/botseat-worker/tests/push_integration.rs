@@ -76,7 +76,7 @@ async fn isolated_pool() -> PgPool {
     parsed.push_str(&db_name);
     let pool = PgPoolFactory::connect_test(&parsed).await.unwrap();
     let rep = run_migrations(&pool).await.unwrap();
-    assert_eq!(rep.table_count, 83);
+    assert_eq!(rep.table_count, 84);
     pool
 }
 

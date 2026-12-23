@@ -366,11 +366,19 @@ pub async fn post_connect_plugin(
         None => None,
     };
 
+    // Server-side authoritative ownerUserId: never trust client-supplied owner claims (S8)
+    let mut safe_config = if req.config.is_object() {
+        req.config.clone()
+    } else {
+        json!({})
+    };
+    safe_config["ownerUserId"] = json!(auth.user_id);
+
     let conn = repo
         .upsert_connection(
             &plugin_key,
             req.account_label.trim(),
-            &req.config,
+            &safe_config,
             enc_secret.as_deref(),
         )
         .await?;
@@ -408,9 +416,15 @@ pub struct InvokePluginToolRequest {
     #[serde(default)]
     pub arguments: Value,
     #[serde(default)]
+    pub connection_id: Option<Uuid>,
+    #[serde(default)]
     pub bot_id: Option<Uuid>,
     #[serde(default)]
     pub run_id: Option<Uuid>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub research_readonly: bool,
 }
 
 /// `POST /api/plugins/{plugin_key}/invoke`
@@ -436,11 +450,83 @@ pub async fn post_invoke_plugin_tool(
         .await?;
 
     let conns = repo.list_connections(Some(&plugin_key)).await?;
-    let active_conn = conns
+    let ready_conns: Vec<_> = conns
         .iter()
-        .find(|c| c.status == botseat_core::enums::PluginConnectionStatus::Ready);
+        .filter(|c| {
+            c.status == botseat_core::enums::PluginConnectionStatus::Ready
+                && crate::plugins::connection_visible_to(c, &auth)
+        })
+        .collect();
+    let active_conn = if let Some(cid) = req.connection_id {
+        ready_conns.iter().copied().find(|c| c.id == cid)
+    } else {
+        ready_conns.first().copied()
+    };
 
-    let call_id = format!("call-{}", new_uuid_v7());
+    let call_id = req
+        .call_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("call-{}", new_uuid_v7()));
+
+    // Spec 017 (S1): Enterprise `/api/plugins/{plugin_key}/invoke` MUST route storage plugins and
+    // storage/legacy-webdav tool calls through the unified default-deny StorageExecutionService.
+    let s10_repo = botseat_db::Spec010PluginRepo::new(state.pool.clone());
+    if crate::plugins::storage_service::is_storage_invocation(
+        &s10_repo,
+        &plugin_key,
+        &req.tool_name,
+    )
+    .await
+    {
+        let target_conn = if let Some(cid) = req.connection_id {
+            ready_conns
+                .iter()
+                .copied()
+                .find(|c| c.id == cid)
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "plugin_connection_unavailable",
+                        format!(
+                            "No ready connection '{cid}' found for storage plugin '{plugin_key}'"
+                        ),
+                    )
+                })?
+        } else if ready_conns.len() == 1 {
+            ready_conns[0]
+        } else if ready_conns.is_empty() {
+            return Err(ApiError::not_found(
+                "plugin_connection_unavailable",
+                format!("No ready connection found for storage plugin '{plugin_key}'"),
+            ));
+        } else {
+            return Err(ApiError::conflict(
+                "ambiguous_plugin_connection",
+                format!(
+                    "Multiple ready connections exist for storage plugin '{plugin_key}'; supply explicit connectionId"
+                ),
+            ));
+        };
+
+        let out = crate::plugins::storage_service::execute_bot_storage_tool(
+            &state,
+            crate::plugins::storage_service::BotStorageToolCall {
+                auth_user_id: &auth.user_id,
+                space_type: auth.space_type,
+                enterprise_id: auth.enterprise_id.clone(),
+                connection_id: target_conn.id,
+                tool_name: &req.tool_name,
+                arguments: &req.arguments,
+                call_id: &call_id,
+                bot_id: req.bot_id,
+                run_id: req.run_id,
+                claimed_research_readonly: req.research_readonly,
+                approval_already_consumed: false,
+            },
+        )
+        .await?;
+        return Ok(Json(out));
+    }
 
     // Pathway 4: If enterprise intranet HTTP-MCP, invoke real HTTP JSON-RPC endpoint!
     if let Some(ref item) = allowed_item

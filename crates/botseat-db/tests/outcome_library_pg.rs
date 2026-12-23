@@ -46,7 +46,7 @@ async fn setup_isolated_pool() -> PgPool {
         .await
         .expect("connect isolated");
     let report = run_migrations(&pool).await.expect("run migrations");
-    assert_eq!(report.table_count, 83);
+    assert_eq!(report.table_count, 84);
     pool
 }
 

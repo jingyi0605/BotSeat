@@ -39,7 +39,7 @@ async fn isolated_pg_pool() -> PgPool {
     u.set_path(&format!("/{db_name}"));
     let pool = PgPoolFactory::connect_test(u.as_str()).await.unwrap();
     let report = run_migrations(&pool).await.unwrap();
-    assert_eq!(report.table_count, 83);
+    assert_eq!(report.table_count, 84);
     pool
 }
 
@@ -730,5 +730,254 @@ async fn external_messaging_dedup_conflict_uncertain_recovery_work_events_and_ap
             .await
             .unwrap()
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn spec017_storage_bot_grants_constraints_crud_cascade_and_bot_bound_approval() {
+    use botseat_core::storage::{StorageBotGrant, StoragePermission, StorageScope};
+
+    let pool = isolated_pg_pool().await;
+    let (owner_id, bot1) = seed_owner_and_bot(&pool).await;
+    let bot_repo = BotRepo::new(pool.clone());
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let now = Utc::now();
+
+    let bot2 = new_uuid_v7();
+    bot_repo
+        .insert_bot(&Bot {
+            id: bot2,
+            owner_user_id: owner_id.clone(),
+            name: "Bot Two".to_owned(),
+            title: None,
+            description: None,
+            instructions: String::new(),
+            voice: None,
+            icon: None,
+            color: None,
+            named_by: None,
+            is_primary: false,
+            status: BotStatus::Active,
+            onboarding_status: "completed".to_owned(),
+            space_type: SpaceType::Personal,
+            enterprise_lifecycle: EnterpriseLifecycle::Active,
+            freeze_reason: None,
+            ownership_epoch: 1,
+            environment_mode: "none".to_owned(),
+            target_computer_id: None,
+            required_isolation_rank: 0,
+            default_working_directory: None,
+            inference_config: None,
+            drafting_policy: json!({}),
+            template_recipe: None,
+            notify_level: "all".to_owned(),
+            preferences: json!({}),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .unwrap();
+
+    let conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: conn_id,
+        plugin_key: "webdav-nas".to_owned(),
+        account_label: "Home NAS".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({"ownerUserId": owner_id}),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Default deny: no grants initially
+    assert!(
+        repo.get_storage_bot_grant(conn_id, bot1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Invalid permission rejected by DB CHECK constraint
+    let bad_perm = sqlx::query(
+        "INSERT INTO plugin_storage_bot_grants (connection_id, bot_id, owner_user_id, permissions) VALUES ($1, $2, $3, ARRAY['admin'])",
+    )
+    .bind(conn_id)
+    .bind(bot1)
+    .bind(&owner_id)
+    .execute(&pool)
+    .await;
+    assert!(bad_perm.is_err());
+
+    // Non-array allowed_scopes rejected by DB CHECK constraint
+    let bad_scope = sqlx::query(
+        "INSERT INTO plugin_storage_bot_grants (connection_id, bot_id, owner_user_id, permissions, allowed_scopes) VALUES ($1, $2, $3, ARRAY['list'], '{}'::jsonb)",
+    )
+    .bind(conn_id)
+    .bind(bot1)
+    .bind(&owner_id)
+    .execute(&pool)
+    .await;
+    assert!(bad_scope.is_err());
+
+    // Upsert with Read implies List and persists structured cross-volume scopes
+    let grant1 = StorageBotGrant {
+        connection_id: conn_id,
+        bot_id: bot1,
+        owner_user_id: owner_id.clone(),
+        permissions: vec![StoragePermission::Read, StoragePermission::Write],
+        allowed_scopes: vec![StorageScope {
+            root_id: "vol-a".to_owned(),
+            folder_id: None,
+            path: Some("/docs/".to_owned()),
+            label: Some("Docs".to_owned()),
+        }],
+        require_write_approval: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let saved1 = repo
+        .upsert_storage_bot_grant(&grant1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved1.permissions,
+        vec![
+            StoragePermission::List,
+            StoragePermission::Read,
+            StoragePermission::Write
+        ]
+    );
+    assert_eq!(saved1.allowed_scopes[0].path.as_deref(), Some("/docs"));
+    assert!(saved1.require_write_approval);
+
+    // Scoped approval flag toggle
+    assert!(
+        repo.set_storage_bot_write_approval(conn_id, bot1, false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .get_storage_bot_grant(conn_id, bot1)
+            .await
+            .unwrap()
+            .unwrap()
+            .require_write_approval
+    );
+
+    // Bot-bound storage_bot_write approval consumption rejects wrong bot_id
+    let appr_id = new_uuid_v7();
+    let call_id = format!("st-call-{}", new_uuid_v7());
+    let (appr, _) = repo
+        .insert_or_get_approval(&ApprovalRequest {
+            id: appr_id,
+            kind: ApprovalKind::HostAction,
+            owner_user_id: owner_id.clone(),
+            bot_id: Some(bot1),
+            run_id: None,
+            channel_id: None,
+            message_id: None,
+            source_call_id: Some(call_id.clone()),
+            status: ApprovalStatus::ApprovalPending,
+            policy_version: Some(1),
+            read_lease_digest: None,
+            request_payload: json!({
+                "approvalType": "storage_bot_write",
+                "connectionId": conn_id.to_string(),
+                "toolName": "storage_write",
+                "argsHash": "hash-abc",
+            }),
+            decision_payload: None,
+            expires_at: Some(now + Duration::minutes(10)),
+            decided_at: None,
+            consumed_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    repo.approve_request(appr.id, &owner_id, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    // Wrong bot2 cannot consume bot1's approval
+    assert!(
+        repo.consume_storage_bot_write_approval(
+            &owner_id,
+            bot2,
+            &call_id,
+            conn_id,
+            "storage_write",
+            "hash-abc",
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    // Matching bot1 consumes once
+    assert!(
+        repo.consume_storage_bot_write_approval(
+            &owner_id,
+            bot1,
+            &call_id,
+            conn_id,
+            "storage_write",
+            "hash-abc",
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+
+    // Replace grants atomically and verify cascade delete on bot deletion
+    let grant2 = StorageBotGrant {
+        connection_id: conn_id,
+        bot_id: bot2,
+        owner_user_id: owner_id.clone(),
+        permissions: vec![StoragePermission::List],
+        allowed_scopes: vec![],
+        require_write_approval: true,
+        created_at: now,
+        updated_at: now,
+    };
+    let replaced = repo
+        .replace_storage_bot_grants_for_connection(conn_id, &owner_id, &[grant1, grant2])
+        .await
+        .unwrap();
+    assert_eq!(replaced.len(), 2);
+
+    // Deleting bot2 cascades only bot2's grant
+    sqlx::query("DELETE FROM bots WHERE id = $1")
+        .bind(bot2)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let remaining = repo
+        .list_storage_bot_grants_for_connection(conn_id)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].bot_id, bot1);
+
+    // Deleting connection cascades remaining grant
+    sqlx::query("DELETE FROM plugin_connections WHERE id = $1")
+        .bind(conn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        repo.list_storage_bot_grants_for_bot(bot1)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

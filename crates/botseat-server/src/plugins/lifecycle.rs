@@ -62,16 +62,45 @@ pub async fn list_plugins(
     let installed_keys: BTreeSet<&str> = installed.iter().map(|i| i.plugin_key.as_str()).collect();
     let builtin = builtin_plugin_catalog();
     let builtin_keys: BTreeSet<String> = builtin.iter().map(|m| m.key.clone()).collect();
+    let hub_cfg = state.config.plugin_hub_config();
+    let ent_policy = if hub_cfg.is_enterprise {
+        Some(
+            state
+                .enterprise
+                .plugin_policy
+                .get_effective_policy(&hub_cfg, &auth.user_id, false)
+                .await,
+        )
+    } else {
+        None
+    };
+    let is_locked = |key: &str| -> bool {
+        let Some(ref policy) = ent_policy else {
+            return false;
+        };
+        policy
+            .allowed_plugins
+            .get(key)
+            .is_some_and(|item| item.source_origin == "enterprise_mcp" || !item.enabled)
+    };
     let mut catalog: Vec<Value> = builtin
         .iter()
-        .map(|m| plugin_card(m, installed_keys.contains(m.key.as_str()), &connections))
+        .map(|m| {
+            plugin_card(
+                m,
+                installed_keys.contains(m.key.as_str()),
+                &connections,
+                is_locked(&m.key),
+            )
+        })
         .collect();
     for inst in installed
         .iter()
         .filter(|i| !builtin_keys.contains(&i.plugin_key))
     {
         if let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest.clone()) {
-            catalog.push(plugin_card(&manifest, true, &connections));
+            let locked = is_locked(&manifest.key);
+            catalog.push(plugin_card(&manifest, true, &connections, locked));
         }
     }
     Ok(Json(json!({
@@ -82,7 +111,12 @@ pub async fn list_plugins(
 }
 
 /// Marketplace card JSON for one manifest (legacy fields kept for older clients).
-fn plugin_card(m: &PluginManifest, installed: bool, connections: &[PluginConnection]) -> Value {
+fn plugin_card(
+    m: &PluginManifest,
+    installed: bool,
+    connections: &[PluginConnection],
+    enterprise_locked: bool,
+) -> Value {
     let auth_kind = if m.connections.iter().any(|c| c.device_link.is_some()) {
         "qr"
     } else if m.connections.iter().any(|c| c.auth == ConnectorAuth::Oauth) {
@@ -129,12 +163,14 @@ fn plugin_card(m: &PluginManifest, installed: bool, connections: &[PluginConnect
     ]
     .into_iter()
     .find(|s| statuses.contains(s));
+    let storage_def = m.connections.iter().find_map(|c| c.storage.as_ref());
     json!({
         "key": m.key,
         "version": m.version,
         "name": m.name,
         "description": m.description,
         "personalModeOnly": m.personal_mode_only,
+        "enterpriseLocked": enterprise_locked,
         "installed": installed,
         "logoUrl": m.icon_data_url,
         "category": plugin_category(&m.key),
@@ -146,6 +182,8 @@ fn plugin_card(m: &PluginManifest, installed: bool, connections: &[PluginConnect
         "connectionCount": statuses.len(),
         "connectionStatus": connection_status,
         "connected": connection_status == Some(PluginConnectionStatus::Ready),
+        "hasStorage": storage_def.is_some(),
+        "storageCapabilities": storage_def.map(|s| s.effective_capabilities()),
     })
 }
 
@@ -185,10 +223,14 @@ pub async fn get_plugins_composer(
     Query(query): Query<ComposerQuery>,
 ) -> ApiResult<Json<Value>> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
-    let connections = repo.list_connections(None).await?;
-    let ready: Vec<Value> = connections
+    let connections: Vec<PluginConnection> = repo
+        .list_connections(None)
+        .await?
         .into_iter()
         .filter(|c| c.status == PluginConnectionStatus::Ready && connection_visible_to(c, &auth))
+        .collect();
+    let ready: Vec<Value> = connections
+        .iter()
         .map(|c| {
             let tools = c
                 .config
@@ -203,7 +245,49 @@ pub async fn get_plugins_composer(
             })
         })
         .collect();
-    Ok(Json(json!({ "botId": query.bot_id, "connections": ready })))
+
+    let mut storage_connections: Vec<Value> = Vec::new();
+    for c in &connections {
+        if state
+            .plugins
+            .check_policy(&auth, Some(&c.plugin_key), PluginPolicyAction::InvokeTool)
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(st_def) =
+            crate::plugins::storage_service::resolve_effective_storage_def(&repo, &c.plugin_key)
+                .await
+        {
+            let manifest = repo
+                .get_installation(&c.plugin_key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|inst| serde_json::from_value::<PluginManifest>(inst.manifest).ok())
+                .or_else(|| find_builtin_manifest(&c.plugin_key));
+            let plugin_name = manifest
+                .as_ref()
+                .map(|m| json!(m.name))
+                .unwrap_or_else(|| json!({ "en": c.plugin_key, "zhCn": c.plugin_key }));
+            let icon_url = manifest.as_ref().and_then(|m| m.icon_data_url.clone());
+            storage_connections.push(json!({
+                "connectionId": c.id,
+                "pluginKey": c.plugin_key,
+                "pluginName": plugin_name,
+                "accountLabel": c.account_label,
+                "providerKind": st_def.provider_kind,
+                "iconUrl": icon_url,
+                "capabilities": st_def.effective_capabilities(),
+            }));
+        }
+    }
+
+    Ok(Json(json!({
+        "botId": query.bot_id,
+        "connections": ready,
+        "storageConnections": storage_connections,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1160,6 +1244,7 @@ pub async fn import_custom_mcp(
                 messaging: None,
                 device_link: None,
                 work_tracking: None,
+                storage: None,
             }],
             skills: Vec::new(),
             setup_fields: Vec::new(),
