@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod presentation;
 pub mod process_secrets;
 pub mod question;
+pub mod rich_content;
 pub mod silent_reply;
 pub mod user_forms;
 
@@ -23,6 +24,16 @@ pub use process_secrets::validate_process_secret_name;
 pub use question::{
     QuestionCardState, QuestionDismissalReason, QuestionMutationOutcome, evaluate_question_dismiss,
     evaluate_question_response,
+};
+pub use rich_content::{
+    ChartDatum, ChartSeries, ChartSpec, ChartType, ColumnAlign, DEFAULT_RICH_SPEC_VERSION,
+    DataTableCellType, DataTableColumn, DataTableSpec, DeltaTone, HTML_PREVIEW_FALLBACK_TEXT,
+    INVALID_RICH_BLOCK_FALLBACK_TEXT, RadarIndicator, RichBlockKind, RichMarkdownSegment,
+    ScatterPoint, SemanticTone, StatItem, StatValue, chart_fallback_text, datatable_fallback_text,
+    parse_chart_spec_str, parse_chart_spec_value, parse_datatable_spec_str,
+    parse_datatable_spec_value, render_plain_fallback, scan_rich_markdown,
+    stat_tiles_fallback_text, strip_trailing_commas, validate_chart_spec, validate_datatable_spec,
+    validate_stat_items,
 };
 pub use silent_reply::{
     MAX_REPLY_PREVIEW_CHARS, SilentReplyResult, may_be_silent_reply_prefix,

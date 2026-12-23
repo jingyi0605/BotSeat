@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "type": "stat",
+  "title": "本周关键指标",
+  "items": [
+    { "label": "活跃工作流", "value": 18, "unit": "个", "delta": 3, "deltaTone": "auto", "note": "较上周" },
+    { "label": "平均完成率", "value": 86.5, "unit": "%", "delta": "+4.2%", "deltaTone": "positive" },
+    { "label": "平均响应", "value": "390ms", "delta": -45, "deltaTone": "positive", "note": "越低越好" },
+    { "label": "异常告警", "value": 2, "unit": "次", "delta": 0, "deltaTone": "neutral" }
+  ]
+}

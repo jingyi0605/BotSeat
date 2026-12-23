@@ -1,0 +1,9 @@
+{
+  "type": "hbar",
+  "title": "尾逗号容错样例",
+  "unit": "GB",
+  "data": [
+    { "label": "A", "value": 64, "highlight": true, },
+    { "label": "B", "value": 32, },
+  ],
+}

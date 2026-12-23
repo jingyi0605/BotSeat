@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "type": "radar",
+  "title": "候选方案多维评估",
+  "indicators": [
+    { "name": "响应速度", "max": 100 },
+    { "name": "稳定性", "max": 100 },
+    { "name": "成本优势", "max": 100 },
+    { "name": "扩展性", "max": 100 },
+    { "name": "易用性", "max": 100 }
+  ],
+  "series": [
+    { "name": "新架构", "values": [92, 95, 84, 90, 88], "highlight": true },
+    { "name": "旧架构", "values": [68, 82, 74, 60, 72] }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "type": "bar",
+  "title": "季度研发与运维支出",
+  "unit": "万元",
+  "categories": ["Q1", "Q2", "Q3", "Q4"],
+  "stack": true,
+  "series": [
+    { "name": "研发", "values": [32, 36, 41, 45], "highlightIndexes": [3] },
+    { "name": "运维", "values": [14, 15, 16, 18] }
+  ]
+}

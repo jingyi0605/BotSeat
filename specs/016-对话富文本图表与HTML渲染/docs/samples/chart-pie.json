@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "type": "pie",
+  "title": "模型调用占比",
+  "unit": "%",
+  "data": [
+    { "label": "主力推理模型", "value": 58, "highlight": true },
+    { "label": "轻量速答模型", "value": 29 },
+    { "label": "代码专用模型", "value": 13 }
+  ]
+}

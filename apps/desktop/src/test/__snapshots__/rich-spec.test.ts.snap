@@ -1,0 +1,1389 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-area.json 1`] = `
+{
+  "animationDuration": 300,
+  "grid": {
+    "bottom": 36,
+    "containLabel": true,
+    "left": 12,
+    "right": 16,
+    "top": 40,
+  },
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "series": [
+    {
+      "areaStyle": {
+        "color": "#3B82F6",
+        "opacity": 0.18,
+      },
+      "data": [
+        120,
+        145,
+        138,
+        162,
+        180,
+      ],
+      "itemStyle": {
+        "color": "#3B82F6",
+      },
+      "lineStyle": {
+        "color": "#3B82F6",
+        "width": 2,
+      },
+      "name": "输入 Token",
+      "smooth": true,
+      "stack": "total",
+      "symbolSize": 6,
+      "type": "line",
+    },
+    {
+      "areaStyle": {
+        "color": "#10B981",
+        "opacity": 0.18,
+      },
+      "data": [
+        64,
+        78,
+        72,
+        88,
+        95,
+      ],
+      "itemStyle": {
+        "color": "#10B981",
+      },
+      "lineStyle": {
+        "color": "#10B981",
+        "width": 2,
+      },
+      "name": "输出 Token",
+      "smooth": true,
+      "stack": "total",
+      "symbolSize": 6,
+      "type": "line",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "每日 Token 消耗趋势",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "axisPointer": {
+      "type": "line",
+    },
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "axis",
+  },
+  "xAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "axisTick": {
+      "show": false,
+    },
+    "boundaryGap": false,
+    "data": [
+      "周一",
+      "周二",
+      "周三",
+      "周四",
+      "周五",
+    ],
+    "type": "category",
+  },
+  "yAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "name": "K",
+    "nameTextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+        "type": "dashed",
+      },
+    },
+    "type": "value",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-bar-multi.json 1`] = `
+{
+  "animationDuration": 300,
+  "grid": {
+    "bottom": 36,
+    "containLabel": true,
+    "left": 12,
+    "right": 16,
+    "top": 40,
+  },
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "series": [
+    {
+      "barMaxWidth": 32,
+      "data": [
+        32,
+        36,
+        41,
+        {
+          "itemStyle": {
+            "color": "#3B82F6",
+          },
+          "value": 45,
+        },
+      ],
+      "itemStyle": {
+        "borderRadius": [
+          4,
+          4,
+          0,
+          0,
+        ],
+        "color": "#CBD5E1",
+      },
+      "name": "研发",
+      "stack": "total",
+      "type": "bar",
+    },
+    {
+      "barMaxWidth": 32,
+      "data": [
+        14,
+        15,
+        16,
+        18,
+      ],
+      "itemStyle": {
+        "borderRadius": [
+          4,
+          4,
+          0,
+          0,
+        ],
+        "color": "#CBD5E1",
+      },
+      "name": "运维",
+      "stack": "total",
+      "type": "bar",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "季度研发与运维支出",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "axisPointer": {
+      "type": "shadow",
+    },
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "axis",
+  },
+  "xAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "axisTick": {
+      "show": false,
+    },
+    "boundaryGap": true,
+    "data": [
+      "Q1",
+      "Q2",
+      "Q3",
+      "Q4",
+    ],
+    "type": "category",
+  },
+  "yAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "name": "万元",
+    "nameTextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+        "type": "dashed",
+      },
+    },
+    "type": "value",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-bar-single.json 1`] = `
+{
+  "animationDuration": 300,
+  "grid": {
+    "bottom": 24,
+    "containLabel": true,
+    "left": 12,
+    "right": 16,
+    "top": 40,
+  },
+  "series": [
+    {
+      "barMaxWidth": 36,
+      "data": [
+        {
+          "itemStyle": {
+            "borderRadius": [
+              6,
+              6,
+              0,
+              0,
+            ],
+            "color": "#3B82F6",
+          },
+          "value": 420,
+        },
+        {
+          "itemStyle": {
+            "borderRadius": [
+              6,
+              6,
+              0,
+              0,
+            ],
+            "color": "#CBD5E1",
+          },
+          "value": 285,
+        },
+        {
+          "itemStyle": {
+            "borderRadius": [
+              6,
+              6,
+              0,
+              0,
+            ],
+            "color": "#CBD5E1",
+          },
+          "value": 164,
+        },
+        {
+          "itemStyle": {
+            "borderRadius": [
+              6,
+              6,
+              0,
+              0,
+            ],
+            "color": "#CBD5E1",
+          },
+          "value": 98,
+        },
+      ],
+      "type": "bar",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "各渠道本周会话量",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "axisPointer": {
+      "type": "shadow",
+    },
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "axis",
+  },
+  "xAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "axisTick": {
+      "show": false,
+    },
+    "data": [
+      "桌面端",
+      "托管 Web",
+      "飞书",
+      "企业微信",
+    ],
+    "type": "category",
+  },
+  "yAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "name": "次",
+    "nameTextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+        "type": "dashed",
+      },
+    },
+    "type": "value",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-donut.json 1`] = `
+{
+  "animationDuration": 300,
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "series": [
+    {
+      "center": [
+        "50%",
+        "52%",
+      ],
+      "data": [
+        {
+          "itemStyle": {
+            "color": "#3B82F6",
+          },
+          "name": "已完成",
+          "value": 84,
+        },
+        {
+          "itemStyle": {
+            "color": "#10B981",
+          },
+          "name": "处理中",
+          "value": 21,
+        },
+        {
+          "itemStyle": {
+            "color": "#F59E0B",
+          },
+          "name": "待分配",
+          "value": 9,
+        },
+      ],
+      "itemStyle": {
+        "borderColor": "#FFFFFF",
+        "borderRadius": 4,
+        "borderWidth": 2,
+      },
+      "label": {
+        "color": "#0F172A",
+        "fontSize": 12,
+      },
+      "radius": [
+        "48%",
+        "72%",
+      ],
+      "type": "pie",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "工单处理分布",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "formatter": "{b}: {c} 单 ({d}%)",
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "item",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-funnel.json 1`] = `
+{
+  "animationDuration": 300,
+  "series": [
+    {
+      "bottom": 16,
+      "data": [
+        {
+          "itemStyle": {
+            "borderWidth": 0,
+            "color": "#CBD5E1",
+          },
+          "name": "访问引导页",
+          "value": 1000,
+        },
+        {
+          "itemStyle": {
+            "borderWidth": 0,
+            "color": "#CBD5E1",
+          },
+          "name": "创建首个机器人",
+          "value": 640,
+        },
+        {
+          "itemStyle": {
+            "borderWidth": 0,
+            "color": "#CBD5E1",
+          },
+          "name": "发送首条消息",
+          "value": 490,
+        },
+        {
+          "itemStyle": {
+            "borderWidth": 0,
+            "color": "#3B82F6",
+          },
+          "name": "持续 7 日留存",
+          "value": 265,
+        },
+      ],
+      "gap": 4,
+      "label": {
+        "color": "#FFFFFF",
+        "fontSize": 12,
+        "position": "inside",
+        "show": true,
+      },
+      "left": "10%",
+      "sort": "descending",
+      "top": 40,
+      "type": "funnel",
+      "width": "80%",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "用户激活漏斗",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "formatter": "{b}: {c} 人",
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "item",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-gauge.json 1`] = `
+{
+  "animationDuration": 300,
+  "series": [
+    {
+      "axisLabel": {
+        "color": "#64748B",
+        "distance": 18,
+        "fontSize": 11,
+      },
+      "axisLine": {
+        "lineStyle": {
+          "color": [
+            [
+              1,
+              "#CBD5E1",
+            ],
+          ],
+          "width": 14,
+        },
+      },
+      "axisTick": {
+        "show": false,
+      },
+      "center": [
+        "50%",
+        "62%",
+      ],
+      "data": [
+        {
+          "name": "可用性",
+          "value": 99.4,
+        },
+      ],
+      "detail": {
+        "color": "#0F172A",
+        "fontSize": 22,
+        "fontWeight": 600,
+        "formatter": "{value}%",
+        "offsetCenter": [
+          0,
+          "42%",
+        ],
+        "valueAnimation": true,
+      },
+      "max": 100,
+      "min": 90,
+      "pointer": {
+        "itemStyle": {
+          "color": "#3B82F6",
+        },
+      },
+      "progress": {
+        "itemStyle": {
+          "color": "#3B82F6",
+        },
+        "show": true,
+        "width": 14,
+      },
+      "radius": "82%",
+      "splitLine": {
+        "length": 8,
+        "lineStyle": {
+          "color": "#E2E8F0",
+        },
+      },
+      "title": {
+        "color": "#64748B",
+        "fontSize": 12,
+        "offsetCenter": [
+          0,
+          "70%",
+        ],
+      },
+      "type": "gauge",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "本月 SLA 达成率",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "item",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-hbar-memory.json 1`] = `
+{
+  "animationDuration": 300,
+  "grid": {
+    "bottom": 8,
+    "containLabel": true,
+    "left": 8,
+    "right": 64,
+    "top": 56,
+  },
+  "series": [
+    {
+      "barMaxWidth": 24,
+      "data": [
+        {
+          "itemStyle": {
+            "borderRadius": [
+              0,
+              6,
+              6,
+              0,
+            ],
+            "color": "#3B82F6",
+          },
+          "value": 192,
+        },
+        {
+          "itemStyle": {
+            "borderRadius": [
+              0,
+              6,
+              6,
+              0,
+            ],
+            "color": "#CBD5E1",
+          },
+          "value": 128,
+        },
+        {
+          "itemStyle": {
+            "borderRadius": [
+              0,
+              6,
+              6,
+              0,
+            ],
+            "color": "#CBD5E1",
+          },
+          "value": 64,
+        },
+        {
+          "itemStyle": {
+            "borderRadius": [
+              0,
+              6,
+              6,
+              0,
+            ],
+            "color": "#CBD5E1",
+          },
+          "value": 24,
+        },
+      ],
+      "label": {
+        "color": "#0F172A",
+        "fontSize": 12,
+        "fontWeight": 500,
+        "formatter": "{c} GB",
+        "position": "right",
+        "show": true,
+      },
+      "type": "bar",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtext": "统一内存（GB）",
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "各设备内存容量对比",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "axisPointer": {
+      "type": "none",
+    },
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "axis",
+  },
+  "xAxis": {
+    "show": false,
+    "type": "value",
+  },
+  "yAxis": {
+    "axisLabel": {
+      "color": "#0F172A",
+      "fontSize": 13,
+    },
+    "axisLine": {
+      "show": false,
+    },
+    "axisTick": {
+      "show": false,
+    },
+    "data": [
+      "Mac Studio (M3 Ultra)",
+      "MacBook Pro 16 (M4 Max)",
+      "Mac mini (M4 Pro)",
+      "MacBook Air 15 (M3)",
+    ],
+    "inverse": true,
+    "type": "category",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-line.json 1`] = `
+{
+  "animationDuration": 300,
+  "grid": {
+    "bottom": 36,
+    "containLabel": true,
+    "left": 12,
+    "right": 16,
+    "top": 40,
+  },
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "series": [
+    {
+      "data": [
+        620,
+        580,
+        510,
+        460,
+        420,
+        390,
+      ],
+      "itemStyle": {
+        "color": "#3B82F6",
+      },
+      "lineStyle": {
+        "color": "#3B82F6",
+        "width": 2,
+      },
+      "name": "首字延迟",
+      "smooth": true,
+      "symbolSize": 6,
+      "type": "line",
+    },
+    {
+      "data": [
+        2400,
+        2320,
+        2180,
+        2050,
+        1980,
+        1890,
+      ],
+      "itemStyle": {
+        "color": "#CBD5E1",
+      },
+      "lineStyle": {
+        "color": "#CBD5E1",
+        "width": 2,
+      },
+      "name": "总耗时",
+      "smooth": true,
+      "symbolSize": 6,
+      "type": "line",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "近 6 周平均响应耗时",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "axisPointer": {
+      "type": "line",
+    },
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "axis",
+  },
+  "xAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "axisTick": {
+      "show": false,
+    },
+    "boundaryGap": false,
+    "data": [
+      "W1",
+      "W2",
+      "W3",
+      "W4",
+      "W5",
+      "W6",
+    ],
+    "type": "category",
+  },
+  "yAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "name": "ms",
+    "nameTextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+        "type": "dashed",
+      },
+    },
+    "type": "value",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-pie.json 1`] = `
+{
+  "animationDuration": 300,
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "series": [
+    {
+      "center": [
+        "50%",
+        "52%",
+      ],
+      "data": [
+        {
+          "itemStyle": {
+            "color": "#3B82F6",
+          },
+          "name": "主力推理模型",
+          "value": 58,
+        },
+        {
+          "itemStyle": {
+            "color": "#CBD5E1",
+          },
+          "name": "轻量速答模型",
+          "value": 29,
+        },
+        {
+          "itemStyle": {
+            "color": "#CBD5E1",
+          },
+          "name": "代码专用模型",
+          "value": 13,
+        },
+      ],
+      "itemStyle": {
+        "borderColor": "#FFFFFF",
+        "borderRadius": 4,
+        "borderWidth": 2,
+      },
+      "label": {
+        "color": "#0F172A",
+        "fontSize": 12,
+      },
+      "radius": "68%",
+      "type": "pie",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "模型调用占比",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "formatter": "{b}: {c}% ({d}%)",
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "item",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-radar.json 1`] = `
+{
+  "animationDuration": 300,
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "radar": {
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "axisName": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "center": [
+      "50%",
+      "52%",
+    ],
+    "indicator": [
+      {
+        "max": 100,
+        "name": "响应速度",
+      },
+      {
+        "max": 100,
+        "name": "稳定性",
+      },
+      {
+        "max": 100,
+        "name": "成本优势",
+      },
+      {
+        "max": 100,
+        "name": "扩展性",
+      },
+      {
+        "max": 100,
+        "name": "易用性",
+      },
+    ],
+    "radius": "62%",
+    "splitArea": {
+      "show": false,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+  },
+  "series": [
+    {
+      "data": [
+        {
+          "areaStyle": {
+            "color": "#3B82F6",
+            "opacity": 0.16,
+          },
+          "itemStyle": {
+            "color": "#3B82F6",
+          },
+          "lineStyle": {
+            "color": "#3B82F6",
+            "width": 2,
+          },
+          "name": "新架构",
+          "value": [
+            92,
+            95,
+            84,
+            90,
+            88,
+          ],
+        },
+        {
+          "areaStyle": {
+            "color": "#CBD5E1",
+            "opacity": 0.16,
+          },
+          "itemStyle": {
+            "color": "#CBD5E1",
+          },
+          "lineStyle": {
+            "color": "#CBD5E1",
+            "width": 2,
+          },
+          "name": "旧架构",
+          "value": [
+            68,
+            82,
+            74,
+            60,
+            72,
+          ],
+        },
+      ],
+      "type": "radar",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "候选方案多维评估",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "item",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > chart-option:chart-scatter.json 1`] = `
+{
+  "animationDuration": 300,
+  "grid": {
+    "bottom": 36,
+    "containLabel": true,
+    "left": 16,
+    "right": 24,
+    "top": 40,
+  },
+  "legend": {
+    "bottom": 0,
+    "textStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+  },
+  "series": [
+    {
+      "data": [
+        {
+          "itemStyle": {
+            "color": "#CBD5E1",
+          },
+          "name": "方案 A",
+          "value": [
+            320,
+            91.2,
+          ],
+        },
+      ],
+      "name": "轻量",
+      "symbolSize": 10,
+      "type": "scatter",
+    },
+    {
+      "data": [
+        {
+          "itemStyle": {
+            "color": "#3B82F6",
+          },
+          "name": "方案 B",
+          "value": [
+            540,
+            95.8,
+          ],
+        },
+      ],
+      "name": "均衡",
+      "symbolSize": 10,
+      "type": "scatter",
+    },
+    {
+      "data": [
+        {
+          "itemStyle": {
+            "color": "#CBD5E1",
+          },
+          "name": "方案 C",
+          "value": [
+            1120,
+            97.1,
+          ],
+        },
+      ],
+      "name": "高精度",
+      "symbolSize": 10,
+      "type": "scatter",
+    },
+  ],
+  "textStyle": {
+    "color": "#0F172A",
+    "fontFamily": "var(--font-sans, system-ui, -apple-system, sans-serif)",
+  },
+  "title": {
+    "left": 0,
+    "subtextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "text": "延迟与准确率分布",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 14,
+      "fontWeight": 600,
+    },
+    "top": 0,
+  },
+  "tooltip": {
+    "backgroundColor": "#FFFFFF",
+    "borderColor": "#E2E8F0",
+    "borderWidth": 1,
+    "renderMode": "richText",
+    "textStyle": {
+      "color": "#0F172A",
+      "fontSize": 12,
+    },
+    "trigger": "item",
+  },
+  "xAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "name": "延迟 (ms)",
+    "nameGap": 24,
+    "nameLocation": "middle",
+    "nameTextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+        "type": "dashed",
+      },
+    },
+    "type": "value",
+  },
+  "yAxis": {
+    "axisLabel": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "axisLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+      },
+    },
+    "name": "准确率 (%)",
+    "nameTextStyle": {
+      "color": "#64748B",
+      "fontSize": 12,
+    },
+    "splitLine": {
+      "lineStyle": {
+        "color": "#E2E8F0",
+        "type": "dashed",
+      },
+    },
+    "type": "value",
+  },
+}
+`;
+
+exports[`richSpec shared samples and option snapshots > parses all shared chart and datatable samples cleanly > stat-items:chart-stat-kpis.json 1`] = `
+[
+  {
+    "delta": 3,
+    "deltaTone": "auto",
+    "label": "活跃工作流",
+    "note": "较上周",
+    "unit": "个",
+    "value": 18,
+  },
+  {
+    "delta": "+4.2%",
+    "deltaTone": "positive",
+    "label": "平均完成率",
+    "unit": "%",
+    "value": 86.5,
+  },
+  {
+    "delta": -45,
+    "deltaTone": "positive",
+    "label": "平均响应",
+    "note": "越低越好",
+    "value": "390ms",
+  },
+  {
+    "delta": 0,
+    "deltaTone": "neutral",
+    "label": "异常告警",
+    "unit": "次",
+    "value": 2,
+  },
+]
+`;

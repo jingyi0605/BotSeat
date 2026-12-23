@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "type": "scatter",
+  "title": "延迟与准确率分布",
+  "xLabel": "延迟 (ms)",
+  "yLabel": "准确率 (%)",
+  "points": [
+    { "x": 320, "y": 91.2, "label": "方案 A", "group": "轻量" },
+    { "x": 540, "y": 95.8, "label": "方案 B", "group": "均衡", "highlight": true },
+    { "x": 1120, "y": 97.1, "label": "方案 C", "group": "高精度" }
+  ]
+}

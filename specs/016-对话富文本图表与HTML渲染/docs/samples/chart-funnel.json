@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "type": "funnel",
+  "title": "用户激活漏斗",
+  "unit": "人",
+  "data": [
+    { "label": "访问引导页", "value": 1000 },
+    { "label": "创建首个机器人", "value": 640 },
+    { "label": "发送首条消息", "value": 490 },
+    { "label": "持续 7 日留存", "value": 265, "highlight": true }
+  ]
+}

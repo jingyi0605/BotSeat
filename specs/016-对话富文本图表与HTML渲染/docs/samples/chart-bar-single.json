@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "type": "bar",
+  "title": "各渠道本周会话量",
+  "unit": "次",
+  "data": [
+    { "label": "桌面端", "value": 420, "highlight": true },
+    { "label": "托管 Web", "value": 285 },
+    { "label": "飞书", "value": 164 },
+    { "label": "企业微信", "value": 98 }
+  ]
+}

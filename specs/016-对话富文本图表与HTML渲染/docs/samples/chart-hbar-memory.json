@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "type": "hbar",
+  "title": "各设备内存容量对比",
+  "subtitle": "统一内存（GB）",
+  "unit": "GB",
+  "data": [
+    { "label": "Mac Studio (M3 Ultra)", "value": 192, "highlight": true, "note": "主力推理机" },
+    { "label": "MacBook Pro 16 (M4 Max)", "value": 128 },
+    { "label": "Mac mini (M4 Pro)", "value": 64 },
+    { "label": "MacBook Air 15 (M3)", "value": 24 }
+  ]
+}

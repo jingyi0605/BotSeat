@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "title": "全单元格类型示例",
+  "columns": [
+    { "key": "name", "label": "指标项", "type": "text" },
+    { "key": "count", "label": "调用量", "type": "number", "unit": "次" },
+    { "key": "cost", "label": "费用", "type": "currency", "currency": "USD" },
+    { "key": "rate", "label": "成功率", "type": "percent" },
+    { "key": "progress", "label": "目标进度", "type": "progress" },
+    { "key": "quota", "label": "配额", "type": "ratio", "unit": "GB" },
+    { "key": "delta", "label": "环比", "type": "delta", "unit": "%" },
+    { "key": "state", "label": "状态", "type": "badge" }
+  ],
+  "rows": [
+    {
+      "name": "主集群",
+      "count": 12480,
+      "cost": 320.5,
+      "rate": 99.2,
+      "progress": 88,
+      "quota": [42, 100],
+      "delta": 6.4,
+      "state": { "text": "健康", "tone": "success" }
+    },
+    {
+      "name": "备用集群",
+      "count": 3120,
+      "cost": 98,
+      "rate": 94.5,
+      "progress": { "value": 45, "tone": "warning" },
+      "quota": [110, 100],
+      "delta": -2.1,
+      "state": "观察"
+    }
+  ]
+}

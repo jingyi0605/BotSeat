@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "type": "line",
+  "title": "近 6 周平均响应耗时",
+  "unit": "ms",
+  "categories": ["W1", "W2", "W3", "W4", "W5", "W6"],
+  "series": [
+    { "name": "首字延迟", "values": [620, 580, 510, 460, 420, 390], "highlight": true },
+    { "name": "总耗时", "values": [2400, 2320, 2180, 2050, 1980, 1890] }
+  ]
+}

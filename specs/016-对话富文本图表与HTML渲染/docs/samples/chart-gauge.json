@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "type": "gauge",
+  "title": "本月 SLA 达成率",
+  "unit": "%",
+  "value": 99.4,
+  "min": 90,
+  "max": 100,
+  "label": "可用性"
+}

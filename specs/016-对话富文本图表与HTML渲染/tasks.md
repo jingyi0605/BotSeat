@@ -15,8 +15,8 @@
 
 ## 阶段 1：格式契约与样例
 
-- [ ] 1.1 定义富内容格式与降级函数（Rust）
-  - 状态：TODO
+- [x] 1.1 定义富内容格式与降级函数（Rust）
+  - 状态：DONE（`cargo test -p botseat-core rich_content` 6/6 通过，`cargo clippy -p botseat-core --all-targets -- -D warnings` 通过）
   - 这一步到底做什么：在 `botseat-core` 新增 `ChartSpec`、`DataTableSpec`、`StatItem`、校验、富代码块扫描与 `render_plain_fallback`。
   - 做完你能看到什么：给含三种富代码块的 Markdown，得到可读降级文本，且不含富围栏。
   - 先依赖什么：无
@@ -34,8 +34,8 @@
   - 对应需求：`requirements.md` 需求 1、2、6.3、8.1–8.3、非功能 3
   - 对应设计：`design.md` §3.2.1、§3.2.2、§3.3.4、§6.3
 
-- [ ] 1.2 定义前端格式类型、解析器与共用样例
-  - 状态：TODO
+- [x] 1.2 定义前端格式类型、解析器与共用样例
+  - 状态：DONE（`vitest run src/test/rich-spec.test.ts` 5/5 通过并生成 12 份快照，与 `botseat-core` 共用 `docs/samples/` 15 份样例）
   - 这一步到底做什么：新增 `richSpec.ts`（类型、`parseChartSpec`、`parseDataTableSpec`、尾逗号容错、转 ECharts option）；建立 `docs/samples/`，包含“周报摘要”“内存容量对比”“指标卡”及每种图表类型至少一个样例。
   - 做完你能看到什么：样例 JSON 在 Rust 与 TS 两端都能解析，非法输入给出明确错误。
   - 先依赖什么：1.1
@@ -56,8 +56,8 @@
 
 ### 阶段检查
 
-- [ ] 1.3 格式契约检查
-  - 状态：TODO
+- [x] 1.3 格式契约检查
+  - 状态：DONE（核对 Rust `rich_content.rs` 与 TS `richSpec.ts` 全部字段、校验约束、尾逗号容错与共用样例，差异为零）
   - 这一步到底做什么：确认两份格式一致、样例齐全，再进入后续阶段。
   - 做完你能看到什么：差异为零或已回写到 `design.md`。
   - 先依赖什么：1.1、1.2

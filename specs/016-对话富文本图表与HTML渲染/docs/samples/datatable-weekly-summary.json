@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "title": "周报摘要",
+  "columns": [
+    { "key": "workflow", "label": "工作流", "type": "text" },
+    { "key": "owner", "label": "负责人", "type": "text" },
+    { "key": "progress", "label": "进度", "type": "progress" },
+    { "key": "budget", "label": "已用 / 预算", "type": "ratio", "currency": "CNY" },
+    { "key": "status", "label": "状态", "type": "badge" }
+  ],
+  "rows": [
+    {
+      "workflow": "客户端富文本渲染",
+      "owner": "林然",
+      "progress": 92,
+      "budget": [18400, 20000],
+      "status": { "text": "正常推进", "tone": "success" }
+    },
+    {
+      "workflow": "外部渠道降级联调",
+      "owner": "周明",
+      "progress": { "value": 64, "tone": "accent" },
+      "budget": [12800, 15000],
+      "status": { "text": "进行中", "tone": "info" }
+    },
+    {
+      "workflow": "算力扩容采购",
+      "owner": "陈越",
+      "progress": { "value": 38, "tone": "warning" },
+      "budget": [24500, 20000],
+      "status": { "text": "超预算", "tone": "danger" }
+    },
+    {
+      "workflow": "临时调研专项",
+      "owner": "许晴",
+      "progress": 50,
+      "budget": [3200, 0],
+      "status": { "text": "待审批", "tone": "neutral" }
+    }
+  ],
+  "footnote": "数据截止本周五 18:00，金额单位为人民币。"
+}
