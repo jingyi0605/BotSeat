@@ -1410,10 +1410,32 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         .await;
 
         let trimmed = outcome.final_text.trim();
-        let is_silent_pass = !delivery.has_new_text(trimmed, &outcome.messages);
+        let explicit_silent_pass = trimmed == "(pass)";
+        let has_new_text = delivery.has_new_text(trimmed, &outcome.messages);
+        let is_silent_pass = !has_new_text;
 
         // Group voice fallback persists the final text via result_summary.lastAgentMessage.
         let defer_to_group_voice_fallback = req.origin == "group" && voice_speech;
+
+        // Direct user turns that neither emitted visible text nor delivered anything via SendToUser
+        // (and did not explicitly pass) must fail visibly instead of completing silently.
+        if is_unexpected_empty_user_turn(
+            is_silent_digest,
+            explicit_silent_pass,
+            a2a_reply_to.is_some(),
+            defer_to_group_voice_fallback,
+            &req.origin,
+            delivery.sent_any(),
+            is_silent_pass,
+        ) {
+            if let Some(ref publisher) = preview_publisher {
+                publisher.retract_now("error").await;
+            }
+            return Err(DbError::Core(CoreError::unavailable(
+                "empty_agent_reply",
+                "Bot finished the turn without producing a visible reply or tool delivery",
+            )));
+        }
         if let Some(peer_bot_id) = a2a_reply_to {
             // Agent-to-agent reply: deliver the final text back to the peer bot as an A2A message
             // so it is projected into both bots' home DMs like a `SendToAgent` call.
@@ -1972,9 +1994,46 @@ impl BotRunExecutor for DaemonBotRunExecutor {
     }
 }
 
+fn is_unexpected_empty_user_turn(
+    is_silent_digest: bool,
+    explicit_silent_pass: bool,
+    is_a2a_reply: bool,
+    defer_to_group_voice_fallback: bool,
+    origin: &str,
+    sent_any: bool,
+    is_silent_pass: bool,
+) -> bool {
+    !is_silent_digest
+        && !explicit_silent_pass
+        && !is_a2a_reply
+        && !defer_to_group_voice_fallback
+        && origin != "group"
+        && !sent_any
+        && is_silent_pass
+}
+
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+
+    #[test]
+    fn empty_direct_user_turn_without_send_to_user_is_flagged() {
+        assert!(is_unexpected_empty_user_turn(
+            false, false, false, false, "user", false, true
+        ));
+        assert!(!is_unexpected_empty_user_turn(
+            false, false, false, false, "user", true, true
+        ));
+        assert!(!is_unexpected_empty_user_turn(
+            false, true, false, false, "user", false, true
+        ));
+        assert!(!is_unexpected_empty_user_turn(
+            false, false, false, false, "group", false, true
+        ));
+        assert!(!is_unexpected_empty_user_turn(
+            true, false, false, false, "user", false, true
+        ));
+    }
 
     #[test]
     fn file_delivery_allows_new_text_but_skips_echoes_and_pre_tool_narration() {

@@ -829,6 +829,8 @@ impl NativeAgentLoop {
         let mut steps_executed = 0usize;
         let mut final_text = String::new();
         let mut sequence = 0i32;
+        let mut sent_to_user_in_turn = false;
+        let mut empty_turn_retries = 0usize;
 
         let sandbox_enabled = self.sandbox.exposes_sandbox_tools();
         let allowed_set: Option<BTreeSet<String>> = cfg
@@ -920,7 +922,14 @@ impl NativeAgentLoop {
             steps_executed += 1;
             used_tokens = used_tokens.saturating_add(model_out.estimated_tokens_used.max(32));
 
-            if let Some(txt) = &model_out.assistant_text {
+            let has_visible_text = model_out
+                .assistant_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+
+            if let Some(txt) = &model_out.assistant_text
+                && !txt.trim().is_empty()
+            {
                 final_text = txt.clone();
                 messages.push(AgentTurnMessage {
                     role: "assistant".to_owned(),
@@ -951,6 +960,61 @@ impl NativeAgentLoop {
             }
 
             if model_out.tool_calls.is_empty() {
+                let truncated_empty = !has_visible_text
+                    && is_length_finish_reason(model_out.finish_reason.as_deref());
+                let empty_without_progress =
+                    !has_visible_text && !sent_to_user_in_turn && final_text.trim().is_empty();
+
+                if truncated_empty || empty_without_progress {
+                    let reason = model_out.finish_reason.as_deref().unwrap_or("unknown");
+                    if empty_turn_retries < 1 {
+                        empty_turn_retries += 1;
+                        warn!(
+                            run_id = %cfg.run_id,
+                            step = steps_executed,
+                            finish_reason = %reason,
+                            "Model returned no visible text or tool calls; injecting recovery reminder and retrying once"
+                        );
+                        let reminder = if truncated_empty {
+                            "Your previous response hit the output token limit before producing any tool call or visible answer. Keep reasoning concise and immediately execute the required tool call or reply directly to the user."
+                        } else {
+                            "Your previous response produced no visible text or tool calls. Please complete the user's request with a concrete reply or tool call."
+                        };
+                        messages.push(AgentTurnMessage::new("system", reminder));
+                        continue;
+                    }
+
+                    let (code, err_msg) = if truncated_empty {
+                        (
+                            "model_output_truncated",
+                            format!(
+                                "Model response was truncated (finish_reason='{reason}') before producing any visible text or tool call"
+                            ),
+                        )
+                    } else {
+                        (
+                            "empty_model_response",
+                            format!(
+                                "Model finished (finish_reason='{reason}') without producing any visible text or tool call"
+                            ),
+                        )
+                    };
+                    sequence += 1;
+                    self.persist_run_item(
+                        cfg.run_id,
+                        sequence,
+                        RunItemKind::Error,
+                        "failed",
+                        json!({
+                            "errorCode": code,
+                            "errorMessage": err_msg,
+                            "finishReason": reason,
+                            "step": steps_executed,
+                        }),
+                    )
+                    .await;
+                    return Err(CoreError::unavailable(code, err_msg));
+                }
                 break;
             }
 
@@ -1028,6 +1092,9 @@ impl NativeAgentLoop {
 
                 match exec_res {
                     Ok(tool_out) => {
+                        if call.tool_name == "SendToUser" {
+                            sent_to_user_in_turn = true;
+                        }
                         let is_plugin_tool = call.tool_name.contains(':')
                             || matches!(
                                 call.tool_name.as_str(),
@@ -1764,6 +1831,16 @@ pub async fn read_sandbox_binary_file(
     ))
 }
 
+fn is_length_finish_reason(reason: Option<&str>) -> bool {
+    let Some(r) = reason else {
+        return false;
+    };
+    matches!(
+        r.trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens" | "max_output_tokens"
+    )
+}
+
 #[cfg(test)]
 mod avatar_vision_tests {
     use super::*;
@@ -2025,5 +2102,101 @@ mod avatar_vision_tests {
         let restricted = catalog.visible_tools_filtered(true, Some(&allowed_only_shell));
         assert_eq!(restricted.len(), 1);
         assert_eq!(restricted[0].name, "Shell");
+    }
+
+    struct SequenceModel {
+        outputs: Mutex<std::collections::VecDeque<ModelTurnOutput>>,
+        seen_max_output_tokens: Mutex<Vec<Option<u32>>>,
+    }
+
+    #[async_trait]
+    impl ModelTurnProvider for SequenceModel {
+        async fn next_turn(&self, input: &ModelTurnInput) -> Result<ModelTurnOutput, CoreError> {
+            self.seen_max_output_tokens
+                .lock()
+                .unwrap()
+                .push(input.max_output_tokens);
+            let next = self.outputs.lock().unwrap().pop_front().unwrap_or_default();
+            Ok(next)
+        }
+    }
+
+    #[tokio::test]
+    async fn default_config_defers_max_output_tokens_and_retries_length_truncated_empty_turn() {
+        let model = Arc::new(SequenceModel {
+            outputs: Mutex::new(std::collections::VecDeque::from([
+                ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: Vec::new(),
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 8192,
+                    finish_reason: Some("length".to_owned()),
+                },
+                ModelTurnOutput {
+                    assistant_text: Some("Recovered after concise retry.".to_owned()),
+                    tool_calls: Vec::new(),
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 120,
+                    finish_reason: Some("stop".to_owned()),
+                },
+            ])),
+            seen_max_output_tokens: Mutex::new(Vec::new()),
+        });
+
+        let mut agent_loop =
+            NativeAgentLoop::new(model.clone(), Arc::new(crate::sandbox::NoneDriver));
+        let out = agent_loop
+            .run_turn(
+                &AgentTurnConfig::default(),
+                "Beautify the Word report",
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("retry should recover");
+        assert_eq!(out.final_text, "Recovered after concise retry.");
+        assert_eq!(out.steps_executed, 2);
+        assert_eq!(
+            *model.seen_max_output_tokens.lock().unwrap(),
+            vec![None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_length_truncated_empty_turn_returns_explicit_error() {
+        let model = Arc::new(SequenceModel {
+            outputs: Mutex::new(std::collections::VecDeque::from([
+                ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: Vec::new(),
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 8192,
+                    finish_reason: Some("length".to_owned()),
+                },
+                ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: Vec::new(),
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 8192,
+                    finish_reason: Some("length".to_owned()),
+                },
+            ])),
+            seen_max_output_tokens: Mutex::new(Vec::new()),
+        });
+
+        let mut agent_loop =
+            NativeAgentLoop::new(model.clone(), Arc::new(crate::sandbox::NoneDriver));
+        let err = agent_loop
+            .run_turn(
+                &AgentTurnConfig::default(),
+                "Beautify the Word report",
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("repeated truncated empty turn must fail");
+        assert_eq!(err.code(), "model_output_truncated");
     }
 }
