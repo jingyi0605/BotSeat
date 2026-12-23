@@ -76,7 +76,7 @@ import {
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
 import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
-import { useConversationStop } from "./ConversationStop";
+import { conversationTargets, useConversationStop } from "./ConversationStop";
 import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
 import {
   A2AActivityRow,
@@ -346,6 +346,9 @@ export function ChatView({
   );
   const [attachError, setAttachError] = useState<string | null>(null);
   const [localQueuedEntries, setLocalQueuedEntries] = useState<DurableSendEntry[]>([]);
+  const [awaitingReplyByChannel, setAwaitingReplyByChannel] = useState<
+    Record<string, { startedAt: number; lastBotMessageId: string | null } | undefined>
+  >({});
   const [contextMenu, setContextMenu] = useState<{
     message: ChatMessage;
     x: number;
@@ -507,7 +510,8 @@ export function ChatView({
   const appendDeliveredMessage = (delivered: ChatMessage) => {
     if (delivered.senderKind === "user") {
       forceScrollRef.current = true;
-      // A new turn usually starts right away once delivered; show its thinking row without waiting a poll cycle.
+      // A new turn usually starts right away once delivered; poll immediately and once more shortly after.
+      pollActivityNowRef.current?.();
       window.setTimeout(() => pollActivityNowRef.current?.(), 250);
     }
     setLoadedDetail((prev) => {
@@ -859,6 +863,80 @@ export function ChatView({
     };
   }, [api, authScope, channelId, refreshSeq, localRefreshSeq]);
 
+  const clearAwaitingReply = useCallback((targetChannelId: string) => {
+    setAwaitingReplyByChannel((prev) => {
+      if (!prev[targetChannelId]) return prev;
+      const next = { ...prev };
+      delete next[targetChannelId];
+      return next;
+    });
+  }, []);
+
+  const awaitingReply = channelId ? awaitingReplyByChannel[channelId] : undefined;
+  const deliveredNonces = useMemo(
+    () => new Set(transcriptMessages.map((m) => m.nonce).filter((n): n is string => Boolean(n))),
+    [transcriptMessages],
+  );
+  const channelQueue = useMemo(
+    () =>
+      queuedEntries.filter(
+        (entry) => entry.channelId === channelId && !deliveredNonces.has(entry.nonce),
+      ),
+    [queuedEntries, channelId, deliveredNonces],
+  );
+  // A normal in-flight send renders as an optimistic outgoing bubble; only failed or
+  // retrying entries surface the durable-queue recovery card.
+  const isInFlight = (entry: DurableSendEntry) =>
+    entry.retryCount === 0 &&
+    (entry.status === "queued" || entry.status === "uploading" || entry.status === "sending");
+  const inFlightQueue = useMemo(() => channelQueue.filter(isInFlight), [channelQueue]);
+  const channelPendingQueue = useMemo(
+    () => channelQueue.filter((entry) => !isInFlight(entry)),
+    [channelQueue],
+  );
+
+  const latestBotMessageId = useMemo(() => {
+    for (let i = transcriptMessages.length - 1; i >= 0; i -= 1) {
+      if (transcriptMessages[i]?.senderKind === "bot") return transcriptMessages[i]!.id;
+    }
+    return null;
+  }, [transcriptMessages]);
+
+  const hasActiveConversationRun = Boolean(
+    channelId && conversationTargets(activityRuns, channelId).expected.length > 0,
+  );
+  const awaitingReplyRef = useRef(false);
+  awaitingReplyRef.current = Boolean(awaitingReply) || inFlightQueue.length > 0;
+
+  // Clear optimistic awaiting-reply state once a real run takes over, a new bot reply arrives,
+  // delivery fails into the retry queue, or the safety window expires with no bot response.
+  useEffect(() => {
+    if (!channelId || !awaitingReply) return;
+    if (hasActiveConversationRun) {
+      clearAwaitingReply(channelId);
+      return;
+    }
+    if (inFlightQueue.length > 0) return;
+    if (channelPendingQueue.length > 0) {
+      clearAwaitingReply(channelId);
+      return;
+    }
+    if (latestBotMessageId && latestBotMessageId !== awaitingReply.lastBotMessageId) {
+      clearAwaitingReply(channelId);
+      return;
+    }
+    const timer = window.setTimeout(() => clearAwaitingReply(channelId), 6_000);
+    return () => window.clearTimeout(timer);
+  }, [
+    channelId,
+    awaitingReply,
+    hasActiveConversationRun,
+    inFlightQueue.length,
+    channelPendingQueue.length,
+    latestBotMessageId,
+    clearAwaitingReply,
+  ]);
+
   // Live bot activity (thinking / tool captions). When a run finishes, re-read the
   // history so the reply replaces the thinking row even if its event is delayed.
   useEffect(() => {
@@ -888,7 +966,14 @@ export function ChatView({
       } finally {
         if (!cancelled && id === requestId) {
           const hidden = typeof document !== "undefined" && document.hidden;
-          timer = window.setTimeout(() => void tick(), hidden ? 5_000 : previousActive ? 800 : 1_500);
+          const nextDelay = hidden
+            ? 5_000
+            : previousActive
+              ? 800
+              : awaitingReplyRef.current
+                ? 300
+                : 1_500;
+          timer = window.setTimeout(() => void tick(), nextDelay);
         }
       }
     };
@@ -903,6 +988,9 @@ export function ChatView({
 
   const stop = useConversationStop({
     api, channelId, channelKind, runs: activityRuns, disabled: enterprisePaused, t,
+    starting: inFlightQueue.length > 0 || Boolean(awaitingReply),
+    onEarlyStopResolved: clearAwaitingReply,
+    pollNow: () => pollActivityNowRef.current?.(),
     refresh: (finished) => {
       setActivityRuns((runs) => {
         const remaining = runs.filter((run) => !finished.includes(run.runId));
@@ -988,11 +1076,15 @@ export function ChatView({
     setSending(true);
     setAttachError(null);
     forceScrollRef.current = true;
-    // Clear the composer immediately so the outgoing text never lingers while persisting or sending.
+    // Clear the composer and switch the action button into stop-ready state immediately on submit.
     setDraft("");
     setReplyTo(null);
     setPendingFiles([]);
     setMentionQuery(null);
+    setAwaitingReplyByChannel((prev) => ({
+      ...prev,
+      [targetChannelId]: { startedAt: Date.now(), lastBotMessageId: latestBotMessageId },
+    }));
     try {
       if (sharedDurableSend) {
         await sharedDurableSend.enqueue({
@@ -1017,9 +1109,11 @@ export function ChatView({
               ? { ...prev.snapshot, messages: [...prev.snapshot.messages, created] }
               : { channelId: targetChannelId, messages: [created] },
         }));
+        pollActivityNowRef.current?.();
         window.setTimeout(() => pollActivityNowRef.current?.(), 250);
       }
     } catch {
+      clearAwaitingReply(targetChannelId);
       // Restore the draft if local enqueue failed and the user has not typed a new message.
       setDraft((current) => (current === "" ? trimmed : current));
       if (filesToSend.length > 0) {
@@ -1059,20 +1153,6 @@ export function ChatView({
       />
     );
   };
-
-  const deliveredNonces = new Set(
-    transcriptMessages.map((m) => m.nonce).filter((n): n is string => Boolean(n)),
-  );
-  const channelQueue = queuedEntries.filter(
-    (entry) => entry.channelId === channelId && !deliveredNonces.has(entry.nonce),
-  );
-  // A normal in-flight send renders as an optimistic outgoing bubble; only failed or
-  // retrying entries surface the durable-queue recovery card.
-  const isInFlight = (entry: DurableSendEntry) =>
-    entry.retryCount === 0 &&
-    (entry.status === "queued" || entry.status === "uploading" || entry.status === "sending");
-  const inFlightQueue = channelQueue.filter(isInFlight);
-  const channelPendingQueue = channelQueue.filter((entry) => !isInFlight(entry));
 
   const renderMessageRow = (
     msg: ChatMessage,

@@ -116,4 +116,102 @@ describe("Conversation stop", () => {
       method: "POST", body: JSON.stringify({ expectedRunIds: ["r1"] }),
     });
   });
+
+  it("switches to Stop immediately when the user sends a message and cancels once the run appears", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    let currentRuns: ChannelActivityRun[] = [];
+    vi.spyOn(api, "getChannelActivity").mockImplementation(async () => currentRuns);
+    const realSend = api.sendChannelMessage.bind(api);
+    let resolveSend: (() => void) | null = null;
+    vi.spyOn(api, "sendChannelMessage").mockImplementation(
+      (channelId, content, replyToId, options) =>
+        new Promise((resolve, reject) => {
+          resolveSend = () => {
+            realSend(channelId, content, replyToId, options).then(resolve, reject);
+          };
+        }),
+    );
+    const cancel = vi.spyOn(api, "cancelRun").mockImplementation(async () => {
+      currentRuns = [];
+      return { status: "cancelled" };
+    });
+
+    render(bot(api, "bot_dm", "chat"));
+    const input = await screen.findByRole("textbox");
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+
+    fireEvent.change(input, { target: { value: "Create two more" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // Stop button appears immediately on submit while sendChannelMessage is still in flight.
+    const earlyStop = screen.getByRole("button", { name: "Stop reply" });
+    expect(earlyStop).toBeEnabled();
+
+    // Clicking Stop before delivery/run creation enters pending state and cancels once the run arrives.
+    fireEvent.click(earlyStop);
+    expect(screen.getByRole("button", { name: "Stopping…" })).toBeDisabled();
+
+    await waitFor(() => expect(resolveSend).not.toBeNull());
+    currentRuns = [run];
+    resolveSend!();
+
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith("r1"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send message" })).toBeInTheDocument(),
+    );
+  });
+
+  it("stops the whole round in a group chat when clicked early right after sending", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    let currentRuns: ChannelActivityRun[] = [];
+    vi.spyOn(api, "getChannelActivity").mockImplementation(async () => currentRuns);
+    const realSend = api.sendChannelMessage.bind(api);
+    let resolveSend: (() => void) | null = null;
+    vi.spyOn(api, "sendChannelMessage").mockImplementation(
+      (channelId, content, replyToId, options) =>
+        new Promise((resolve, reject) => {
+          resolveSend = () => {
+            realSend(channelId, content, replyToId, options).then(resolve, reject);
+          };
+        }),
+    );
+    const round = vi.spyOn(api, "stopChannelRound").mockImplementation(async () => {
+      currentRuns = [];
+      return { status: "cancelled", stoppedRunIds: ["r1", "queued"] };
+    });
+
+    render(bot(api, "group", "chat"));
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: "Group task" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    const earlyStop = screen.getByRole("button", { name: "Stop reply" });
+    fireEvent.click(earlyStop);
+    expect(screen.getByRole("button", { name: "Stopping…" })).toBeDisabled();
+
+    await waitFor(() => expect(resolveSend).not.toBeNull());
+    currentRuns = [run, queued];
+    resolveSend!();
+
+    await waitFor(() => expect(round).toHaveBeenCalledWith("chat", ["r1", "queued"]));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send message" })).toBeInTheDocument(),
+    );
+  });
+
+  it("reverts from Stop back to Send if an in-flight message fails to deliver", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    vi.spyOn(api, "getChannelActivity").mockResolvedValue([]);
+    vi.spyOn(api, "sendChannelMessage").mockRejectedValue(new Error("Network offline"));
+
+    render(bot(api, "bot_dm", "chat"));
+    const input = await screen.findByRole("textbox");
+    fireEvent.change(input, { target: { value: "Offline message" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(screen.getByRole("button", { name: "Stop reply" })).toBeEnabled();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Send message" })).toBeInTheDocument(),
+    );
+  });
 });
