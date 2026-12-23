@@ -1158,7 +1158,7 @@ export function ChatView({
     msg: ChatMessage,
     options: {
       position: ReturnType<typeof messageGroupPosition>;
-      gutter: boolean;
+      gutter: "group" | "exchange" | null;
       interactive: boolean;
       entering?: boolean;
     },
@@ -1202,7 +1202,7 @@ export function ChatView({
         groupPosition={options.position}
         gutter={
           options.gutter && msg.senderKind === "bot"
-            ? { bot: sender, name: senderDisplayName }
+            ? { kind: options.gutter, bot: sender, name: senderDisplayName }
             : null
         }
         entering={options.entering}
@@ -1457,7 +1457,7 @@ export function ChatView({
                             !thinkingBot ||
                             entry.message.senderBotId === thinkingBot.id),
                       ),
-                      gutter: isGroupChat,
+                      gutter: isGroupChat ? "group" : null,
                       interactive: true,
                       entering:
                         seenMessagesRef.current.channelId === channelId &&
@@ -1941,7 +1941,7 @@ export function ChatView({
                 )}
                 {renderMessageRow(msg, {
                   position: messageGroupPosition(exchangeMessages, index),
-                  gutter: true,
+                  gutter: "exchange",
                   interactive: false,
                 })}
               </Fragment>

@@ -366,13 +366,26 @@ export function IdleGapTimestamp({
   );
 }
 
-export function TranscriptSenderName({ bot, name }: { bot?: BotSummary; name: string }) {
+interface TranscriptSender {
+  kind?: "group" | "exchange";
+  bot?: BotSummary;
+  name: string;
+}
+
+export function TranscriptSenderName({ kind, bot, name }: TranscriptSender) {
   const [light, dark] = groupSenderColors(bot?.color);
   const style = { "--sender-light": light, "--sender-dark": dark } as CSSProperties;
-  return (
+  const label = (
     <span className="bs-group-sender-name" data-message-agent-name="" style={style}>
       {name}
     </span>
+  );
+  if (kind === "exchange") return label;
+  return (
+    <div className="bs-group-sender">
+      <ChatBotAvatar bot={bot} name={name} size={22} />
+      {label}
+    </div>
   );
 }
 
@@ -383,8 +396,8 @@ export function TranscriptSenderName({ bot, name }: { bot?: BotSummary; name: st
 export interface MessageBubbleRowProps extends Omit<HTMLAttributes<HTMLDivElement>, "children"> {
   from: "user" | "assistant" | "system";
   groupPosition: MessageGroupPosition;
-  /** Group / agent_dm transcripts: show the sender name on the first bubble and avatar on the last. */
-  gutter?: { bot?: BotSummary; name: string } | null;
+  /** Group chats pair the avatar with the sender name. Exchanges keep it on the last bubble. */
+  gutter?: TranscriptSender | null;
   bubble: ReactNode;
   /** Hover actions placed beside the bubble. */
   actions?: ReactNode;
@@ -420,8 +433,8 @@ export function MessageBubbleRow({
   useLayoutEffect(() => {
     if (entering) setEnter(true);
   }, [entering]);
-  const showName = Boolean(gutter) && (groupPosition === "single" || groupPosition === "first");
-  const showAvatar = Boolean(gutter) && (groupPosition === "single" || groupPosition === "last");
+  const startsGroup = groupPosition === "single" || groupPosition === "first";
+  const endsGroup = groupPosition === "single" || groupPosition === "last";
   return (
     <div
       className={cn("bs-message-row group/message", className)}
@@ -434,12 +447,14 @@ export function MessageBubbleRow({
       {...rest}
     >
       <div className="bs-message-row-content" data-role={from}>
-        {showName && gutter && <TranscriptSenderName bot={gutter.bot} name={gutter.name} />}
+        {gutter && startsGroup && <TranscriptSenderName {...gutter} />}
         {header}
         <div className={cn("bs-message-body", from === "user" ? "justify-end" : "justify-start")}>
           {gutter && (
             <div className="bs-message-gutter" data-message-agent-gutter="">
-              {showAvatar && <ChatBotAvatar bot={gutter.bot} name={gutter.name} size={22} />}
+              {gutter.kind === "exchange" && endsGroup && (
+                <ChatBotAvatar bot={gutter.bot} name={gutter.name} size={22} />
+              )}
             </div>
           )}
           <div className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}>

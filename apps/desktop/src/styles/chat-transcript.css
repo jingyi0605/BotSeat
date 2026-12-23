@@ -316,12 +316,17 @@
     to { opacity: 1; }
   }
 
-  /* ----- Group sender name ------------------------------------------------ */
+  /* ----- Group sender ----------------------------------------------------- */
+  .bs-group-sender {
+    display: flex;
+    max-width: 100%;
+    align-items: center;
+    gap: 14px;
+    margin: 8px 0 2px;
+  }
   .bs-group-sender-name {
     display: block;
-    align-self: flex-start;
-    max-width: calc(100% - 36px);
-    margin: 12px 0 4px 36px;
+    min-width: 0;
     padding: 0 6px;
     border-radius: 6px;
     color: var(--sender-light);
@@ -331,6 +336,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .bs-message-row-content > .bs-group-sender-name {
+    max-width: calc(100% - 36px);
+    margin: 12px 0 4px 36px;
   }
   [data-theme="dark"] .bs-group-sender-name {
     color: var(--sender-dark);
