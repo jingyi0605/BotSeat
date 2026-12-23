@@ -137,6 +137,11 @@ describe("Bot deletion & primary bot protection flow", () => {
       expect((err as BotSeatApiError).code).toBe("delete_confirmation_required");
     }
 
+    // Primary bot (bot-atlas) cannot be deleted even with confirm=true
+    await expect(api.deleteBot("bot-atlas", { confirm: true })).rejects.toMatchObject({
+      code: "primary_bot_cannot_be_deleted",
+      status: 403,
+    });
   });
 
   it("shows golden crown on primary bot without delete option, while secondary bots move library files to Archived with download & forward only", async () => {
@@ -152,7 +157,16 @@ describe("Bot deletion & primary bot protection flow", () => {
 
     // Wait for sidebar bot list to load
     const botList = await screen.findByTestId("sidebar-bot-list");
+    const atlasBtn = within(botList).getByRole("button", { name: /项目管家 Atlas/ });
+
+    // Primary bot displays golden crown badge and hides Delete Bot in context menu
+    expect(within(atlasBtn).getByTestId("primary-bot-crown")).toBeInTheDocument();
+    fireEvent.contextMenu(atlasBtn);
+    expect(screen.queryByRole("menuitem", { name: "删除机器人" })).toBeNull();
+
+    // Secondary bot (合同审阅 Lex) has NO crown and supports second-confirmation deletion
     const lexBtn = within(botList).getByRole("button", { name: /合同审阅 Lex/ });
+    expect(within(lexBtn).queryByTestId("primary-bot-crown")).toBeNull();
 
     // Right-click -> click Delete Bot -> opens second-confirmation modal without deleting yet
     fireEvent.contextMenu(lexBtn);

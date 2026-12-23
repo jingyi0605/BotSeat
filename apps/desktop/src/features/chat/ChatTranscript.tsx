@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowLeftRight, LockKeyhole } from "lucide-react";
-import { BotAvatar, botToneVar } from "../../components/brand/BotAvatar";
+import { BotAvatar, botToneVar, PrimaryBotCrownBadge } from "../../components/brand/BotAvatar";
 import { cn } from "../../lib/cn";
 import type { BotSummary } from "../../lib/types";
 import {
@@ -31,14 +31,14 @@ export function ChatBotAvatar({
   size,
   thinking = false,
 }: {
-  bot?: Pick<BotSummary, "icon" | "color" | "avatarUrl"> | null;
+  bot?: Pick<BotSummary, "icon" | "color" | "avatarUrl" | "isPrimary"> | null;
   name: string;
   size: number;
   thinking?: boolean;
 }) {
   return (
     <span
-      className="bs-chat-avatar"
+      className="bs-chat-avatar relative"
       data-thinking={thinking || undefined}
       style={{ width: size, height: size }}
     >
@@ -62,6 +62,7 @@ export function ChatBotAvatar({
           {name.slice(0, 1).toUpperCase()}
         </span>
       </BotAvatar>
+      {bot?.isPrimary && size >= 20 && <PrimaryBotCrownBadge size="sm" />}
     </span>
   );
 }

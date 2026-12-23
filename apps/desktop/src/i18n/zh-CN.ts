@@ -53,6 +53,7 @@ export const ZH_CN = {
     "」？删除后将移除该机器人及其对话和例行任务；该机器人资料库中的文件将同步移入「已归档」，并在 7 天后自动永久删除（归档期间仅支持下载到本地或转发给其他机器人）。",
   deleteBotConfirmBtn: "确认删除",
   deleteBotDeleting: "正在删除...",
+  primaryBotBadge: "主机器人",
   personalShort: "个人",
   enterpriseShort: "企业",
   chatLiveVoiceBtn: "实时对话",

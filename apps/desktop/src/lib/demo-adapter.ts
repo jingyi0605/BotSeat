@@ -723,6 +723,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           name: "项目管家 Atlas",
           title: "ERP 升级与交付统筹",
           description: "负责周报汇总、预算追踪与飞书外发审批",
+          isPrimary: true,
           status: "running",
           spaceType: this.spaceKind,
           enterpriseLifecycle: "active",
@@ -1685,6 +1686,13 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         code: "delete_confirmation_required",
         message: "Deleting a bot requires explicit second confirmation (confirm=true)",
         status: 400,
+      });
+    }
+    if (botId === "bot-atlas") {
+      throw new BotSeatApiError({
+        code: "primary_bot_cannot_be_deleted",
+        message: "The primary bot cannot be deleted",
+        status: 403,
       });
     }
     this.deletedBotIds.add(botId);

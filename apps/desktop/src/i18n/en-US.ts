@@ -55,6 +55,7 @@ export const EN_US: Record<AppMessageKey, string> = {
     "”? Its direct chat and routines will be removed, and files in its library will be moved to Archived and permanently deleted after 7 days (archived files can only be downloaded locally or forwarded to another bot).",
   deleteBotConfirmBtn: "Confirm Delete",
   deleteBotDeleting: "Deleting...",
+  primaryBotBadge: "Primary Bot",
   personalShort: "Personal",
   enterpriseShort: "Enterprise",
   chatLiveVoiceBtn: "Live Voice",

@@ -1,4 +1,4 @@
-import { BotAvatar } from "../components/brand/BotAvatar";
+import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
   useEffect,
@@ -244,7 +244,7 @@ function DesktopOverlayBridge({
       id: b.id,
       name: b.name,
       title: b.title ?? null,
-      isPrimary: idx === 0,
+      isPrimary: b.isPrimary ?? idx === 0,
     }));
 
     void bridge
@@ -280,7 +280,7 @@ function DesktopOverlayBridge({
       id: b.id,
       name: b.name,
       title: b.title ?? null,
-      isPrimary: idx === 0,
+      isPrimary: b.isPrimary ?? idx === 0,
       channelId:
         snapshot.channels.find(
           (c) => c.kind === "direct" && (c.name === b.name || c.id.includes(b.id)),
@@ -829,7 +829,16 @@ export function WorkspaceShell({
                 </span>
               )}
             </span>
-            {item.isWorking && <span className="bs-working-dot" data-size="md" />}
+            {item.isWorking && (
+              <span
+                className="bs-working-dot"
+                data-size="md"
+                data-corner={item.bot?.isPrimary ? "bl" : undefined}
+              />
+            )}
+            {item.bot?.isPrimary && (
+              <PrimaryBotCrownBadge size="md" title={t("primaryBotBadge")} />
+            )}
           </span>
 
           <div className="min-w-0 flex-1 pr-5">
@@ -925,7 +934,7 @@ export function WorkspaceShell({
   };
 
   const handleDeleteBotConfirm = async () => {
-    if (!deleteBotTarget || !api?.deleteBot || deletingBot) return;
+    if (!deleteBotTarget || deleteBotTarget.isPrimary || !api?.deleteBot || deletingBot) return;
     setDeletingBot(true);
     setDeleteBotError(null);
     const targetId = deleteBotTarget.id;
@@ -1450,7 +1459,16 @@ export function WorkspaceShell({
                                 </span>
                               )}
                             </span>
-                            {item.isWorking && <span className="bs-working-dot" data-size="pin" />}
+                            {item.isWorking && (
+                              <span
+                                className="bs-working-dot"
+                                data-size="pin"
+                                data-corner={item.bot?.isPrimary ? "bl" : undefined}
+                              />
+                            )}
+                            {item.bot?.isPrimary && (
+                              <PrimaryBotCrownBadge size="pin" title={t("primaryBotBadge")} />
+                            )}
                             {item.unread > 0 && (
                               <span className="absolute -top-0.5 -right-0.5">
                                 <CountBadge count={item.unread} tone="danger" size="sm" />
@@ -2209,6 +2227,7 @@ export function WorkspaceShell({
             const targetItem = rosterItems.find((it) => it.id === contextMenu.itemId);
             if (!targetItem || targetItem.kind !== "bot" || !targetItem.bot) return null;
             const botToDelete = targetItem.bot;
+            if (botToDelete.isPrimary) return null;
             return (
               <>
                 <div role="separator" className="bs-menu-separator" />

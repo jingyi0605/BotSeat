@@ -39,6 +39,7 @@ export interface BotSummary {
   name: string;
   title?: string | null;
   description?: string | null;
+  isPrimary?: boolean;
   status: string;
   spaceType: SpaceKind;
   enterpriseLifecycle: string;

@@ -1,5 +1,6 @@
-import { memo, useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useState, type ReactNode } from "react";
 import { decodeRobot, isRobotPaletteColor, robotLook, robotPalette, type Motif } from "./robotLooks";
+import { cn } from "../../lib/cn";
 import { useOptionalAuth } from "../../stores/auth";
 
 const avatarObjectUrlCache = new Map<string, string>();
@@ -269,3 +270,265 @@ function Eye({ style, right }: { style: number; right: boolean }) {
   return <rect x="-5.5" y="-9" width="11" height="18" rx="5.5" />;
 }
 
+export interface PrimaryBotCrownBadgeProps {
+  size?: "sm" | "md" | "pin";
+  title?: string;
+  className?: string;
+}
+
+/**
+ * Subtle, minimal golden crown icon anchored at the bottom-right corner of the primary bot's avatar.
+ */
+export const PrimaryBotCrownBadge = memo(function PrimaryBotCrownBadge({
+  size = "md",
+  title,
+  className,
+}: PrimaryBotCrownBadgeProps) {
+  const uid = useId();
+  return (
+    <span
+      className={cn("bs-primary-crown-badge", className)}
+      data-size={size}
+      data-testid="primary-bot-crown"
+      title={title}
+      aria-label={title}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true" className="w-full h-full block">
+        <defs>
+          <linearGradient id={`${uid}-gold`} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#f8d86b" />
+            <stop offset="100%" stopColor="#d49317" />
+          </linearGradient>
+        </defs>
+        <path
+          d="M2.2 12.2L1.5 5.4L5.2 8.2L8 3.6L10.8 8.2L14.5 5.4L13.8 12.2C13.7 12.8 13.2 13.2 12.6 13.2H3.4C2.8 13.2 2.3 12.8 2.2 12.2Z"
+          fill={`url(#${uid}-gold)`}
+          stroke="#9c6506"
+          strokeOpacity="0.45"
+          strokeWidth="0.7"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </span>
+  );
+});
+
+export interface BotAvatarProps {
+  icon?: string | null;
+  color?: string | null;
+  /** Highest-priority custom uploaded avatar image URL (never overridden by automatic matching). */
+  avatarUrl?: string | null;
+  /** Lowest-priority fallback: ONLY used when both `avatarUrl` and `icon` are unset. */
+  fallbackName?: string | null;
+  size?: number;
+  className?: string;
+  children?: ReactNode;
+  /** `thinking` animates the robot (ponder tilt + glancing eyes) while a run is active. */
+  mode?: "still" | "thinking";
+}
+
+export function BotAvatar({
+  icon,
+  color,
+  avatarUrl,
+  fallbackName,
+  size = 40,
+  className,
+  children,
+  mode,
+}: BotAvatarProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const trimmedIcon = icon?.trim() ?? "";
+  const iconImageUrl =
+    trimmedIcon && (isDirectImageSrc(trimmedIcon) || isRelativeAvatarPath(trimmedIcon))
+      ? trimmedIcon
+      : null;
+
+  // Priority 1: User-uploaded custom image (`avatarUrl`), or explicit image URL in `icon`.
+  const primaryImageInput = avatarUrl?.trim() ? avatarUrl : iconImageUrl;
+  const resolvedImgSrc = useResolvedAvatarSrc(primaryImageInput);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [primaryImageInput]);
+
+  if (resolvedImgSrc && !imgFailed) {
+    return (
+      <img
+        src={resolvedImgSrc}
+        alt=""
+        aria-hidden="true"
+        width={size}
+        height={size}
+        className={cn("bs-bot-avatar rounded-full object-cover", className)}
+        style={{ width: size, height: size }}
+        data-avatar-source={avatarUrl?.trim() ? "custom-upload" : "custom-icon-url"}
+        data-avatar-mode={mode ?? "still"}
+        onError={() => setImgFailed(true)}
+      />
+    );
+  }
+
+  // Priority 2: Explicit persisted `robot-v1-*` icon (never recomputed from name).
+  const explicitRobot = decodeRobot(trimmedIcon);
+  if (explicitRobot) {
+    return (
+      <RobotArt
+        {...explicitRobot}
+        icon={trimmedIcon}
+        color={color}
+        size={size}
+        className={className}
+        mode={mode}
+      />
+    );
+  }
+
+  // Priority 2b: Explicit user-specified custom symbol/emoji in `icon` (never overwritten by auto-match).
+  if (trimmedIcon && !iconImageUrl) {
+    if (!fallbackName) {
+      return children ?? null;
+    }
+    return (
+      <span
+        aria-hidden="true"
+        className={cn(
+          "bs-bot-avatar rounded-full inline-flex items-center justify-center font-semibold select-none",
+          className,
+        )}
+        style={{
+          width: size,
+          height: size,
+          fontSize: Math.max(12, Math.round(size * 0.52)),
+          background: isRobotPaletteColor(color) ? botToneVar(color) : color || botToneVar(null),
+          color: "var(--avatar-fg)",
+        }}
+        data-avatar-source="custom-icon"
+        data-custom-icon={trimmedIcon}
+      >
+        {trimmedIcon}
+      </span>
+    );
+  }
+
+  // Priority 3: Automatic name-based robot avatar ONLY when both `avatarUrl` and `icon` are unset.
+  if (fallbackName && fallbackName.trim()) {
+    const derived = robotLook(fallbackName);
+    const derivedParts = decodeRobot(derived.icon);
+    if (derivedParts) {
+      return (
+        <RobotArt
+          {...derivedParts}
+          icon={derived.icon}
+          color={isRobotPaletteColor(color) ? color : derived.color}
+          size={size}
+          className={className}
+          mode={mode}
+        />
+      );
+    }
+  }
+
+  return children ?? null;
+}
+
+type RobotArtProps = BotAvatarProps & NonNullable<ReturnType<typeof decodeRobot>>;
+
+const RobotArt = memo(function RobotArt({
+  icon,
+  color,
+  size,
+  className,
+  motif,
+  shell,
+  eyes,
+  smile,
+  cheeks,
+  mode,
+}: RobotArtProps) {
+  const id = useId();
+  const [light, dark, lights] = robotPalette(color);
+  const radius = [28, 36, 19, 12][shell];
+  const paint = `url(#${id}-paint)`;
+  return (
+    <svg
+      aria-hidden="true"
+      className={cn("bs-bot-avatar", className)}
+      width={size}
+      height={size}
+      viewBox="0 0 112 112"
+      data-robot-icon={icon}
+      data-avatar-mode={mode ?? "still"}
+      color={light}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <defs>
+        <linearGradient id={`${id}-paint`} x2=".28" y2="1">
+          <stop stopColor={light} />
+          <stop offset="1" stopColor={dark} />
+        </linearGradient>
+        <linearGradient id={`${id}-visor`} x2="0" y2="1">
+          <stop stopColor="#0c1425" />
+          <stop offset="1" stopColor="#30415b" />
+        </linearGradient>
+      </defs>
+      <g fill={paint}>
+        <Headgear motif={motif} />
+        {motif !== "headphones" && (
+          <Pair>
+            <rect x="4" y="52" width="16" height="26" rx="8" />
+            <rect x="7" y="59" width="3" height="12" rx="1.5" fill={ink} opacity=".55" />
+          </Pair>
+        )}
+        <rect x="11" y="28" width="90" height="76" rx={radius} fill={dark} />
+        <rect
+          x="11"
+          y="26"
+          width="90"
+          height="74"
+          rx={radius}
+          stroke="white"
+          strokeOpacity=".28"
+          strokeWidth="2"
+        />
+      </g>
+      <rect
+        x="20"
+        y="40"
+        width="72"
+        height="49"
+        rx={radius * 0.68}
+        fill={`url(#${id}-visor)`}
+        stroke={light}
+        strokeWidth="2"
+      />
+      <path d="M36 46Q52 43 73 46" fill="none" stroke="white" opacity=".14" strokeWidth="3" />
+      <g color={lights} fill={lights}>
+        <g className="bs-robot-eyes">
+          <g transform="translate(40 61)">
+            <Eye style={eyes} right={false} />
+          </g>
+          <g transform="translate(72 61)">
+            <Eye style={eyes} right />
+          </g>
+        </g>
+        <path
+          d={
+            ["M50 74Q56 81 62 74", "M48 74Q52 80 56 74Q60 80 64 74", "M53 76H59", "M50 73H62Q56 85 50 73"][
+              smile
+            ]
+          }
+          fill={smile === 3 ? lights : "none"}
+          stroke={lights}
+          strokeWidth="2.8"
+        />
+        <Pair>
+          {cheeks === 0 && <ellipse cx="34" cy="74" rx="5" ry="2.5" fill="#ff9aad" />}
+          {cheeks === 1 && <path d="M32 72 30 76M37 72 35 76" stroke="#ffbca8" strokeWidth="2" />}
+          {cheeks === 2 && <circle cx="33" cy="74" r="2.5" />}
+        </Pair>
+      </g>
+    </svg>
+  );
+});
