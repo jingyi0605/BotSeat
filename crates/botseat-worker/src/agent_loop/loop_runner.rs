@@ -511,6 +511,21 @@ impl NativeAgentLoop {
                 }
 
                 let norm_args = normalize_tool_arguments(&call.arguments);
+                sequence += 1;
+                // Record the call as `running` first so clients can show live activity
+                // (e.g. "Searching the web") while the tool executes.
+                let live_item_id = self
+                    .persist_run_item(
+                        cfg.run_id,
+                        sequence,
+                        RunItemKind::Tool,
+                        "running",
+                        json!({
+                            "callId": call.call_id,
+                            "toolName": call.tool_name,
+                        }),
+                    )
+                    .await;
                 let exec_res = self
                     .dispatch_tool(
                         &call.call_id,
@@ -521,7 +536,6 @@ impl NativeAgentLoop {
                     )
                     .await;
 
-                sequence += 1;
                 match exec_res {
                     Ok(raw_out) => {
                         let is_plugin_tool = call.tool_name.contains(':')
@@ -544,7 +558,8 @@ impl NativeAgentLoop {
                             tool_name: Some(call.tool_name.clone()),
                             tool_calls: Vec::new(),
                         });
-                        self.persist_run_item(
+                        self.settle_run_item(
+                            live_item_id,
                             cfg.run_id,
                             sequence,
                             RunItemKind::Tool,
@@ -574,7 +589,8 @@ impl NativeAgentLoop {
                             tool_name: Some(call.tool_name.clone()),
                             tool_calls: Vec::new(),
                         });
-                        self.persist_run_item(
+                        self.settle_run_item(
+                            live_item_id,
                             cfg.run_id,
                             sequence,
                             RunItemKind::Tool,
@@ -860,6 +876,32 @@ impl NativeAgentLoop {
         }
     }
 
+    /// Update the live item inserted before a tool call, or insert a fresh one if that failed.
+    async fn settle_run_item(
+        &self,
+        live_item_id: Option<Uuid>,
+        run_id: Uuid,
+        sequence: i32,
+        kind: RunItemKind,
+        status: &str,
+        payload: Value,
+    ) {
+        if let (Some(pool), Some(item_id)) = (&self.pool, live_item_id) {
+            match RuntimeRepo::new(pool.clone())
+                .update_run_item(item_id, status, &payload)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(run_id = %run_id, sequence, error = %err, "Failed to settle run_item");
+                }
+            }
+        }
+        self.persist_run_item(run_id, sequence, kind, status, payload)
+            .await;
+    }
+
     async fn persist_run_item(
         &self,
         run_id: Uuid,
@@ -867,9 +909,9 @@ impl NativeAgentLoop {
         kind: RunItemKind,
         status: &str,
         payload: Value,
-    ) {
+    ) -> Option<Uuid> {
         let Some(pool) = &self.pool else {
-            return;
+            return None;
         };
         let now = Utc::now();
         let item = RunItem {
@@ -882,6 +924,7 @@ impl NativeAgentLoop {
             created_at: now,
             updated_at: now,
         };
+        let item_id = item.id;
         if let Err(err) = RuntimeRepo::new(pool.clone()).insert_run_item(&item).await {
             warn!(
                 run_id = %run_id,
@@ -890,7 +933,9 @@ impl NativeAgentLoop {
                 error = %err,
                 "Failed to persist run_item to PostgreSQL"
             );
+            return None;
         }
+        Some(item_id)
     }
 
     async fn finish_with_checkpoint(

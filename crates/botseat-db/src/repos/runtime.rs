@@ -336,6 +336,28 @@ impl RuntimeRepo {
         Ok(())
     }
 
+    /// Settle a previously inserted (typically `running`) run item in place.
+    pub async fn update_run_item(
+        &self,
+        item_id: Uuid,
+        status: &str,
+        payload: &Value,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE run_items
+            SET status = $2, payload = $3, updated_at = now()
+            WHERE id = $1
+            "#,
+        )
+        .bind(item_id)
+        .bind(status)
+        .bind(payload)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn list_run_items(&self, run_id: Uuid) -> Result<Vec<RunItem>, DbError> {
         let rows = sqlx::query(
             r#"
