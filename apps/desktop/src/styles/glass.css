@@ -155,6 +155,10 @@
     border-radius: var(--radius-pill);
   }
 
+  [data-theme="light"] .bs-chat-bot-pill {
+    box-shadow: var(--shadow-chat-bot-pill);
+  }
+
   [data-glass-disabled="true"] .bs-glass-capsule {
     background: var(--bg-surface-card);
     backdrop-filter: none;
