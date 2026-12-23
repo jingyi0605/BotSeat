@@ -2,6 +2,7 @@ import * as React from "react";
 import { Badge, type BadgeTone } from "../../components/ui/Badge";
 import { translateRich } from "../../i18n/rich";
 import type { Locale } from "../../lib/theme";
+import { RichBlockErrorBoundary } from "./RichBlockErrorBoundary";
 import {
   parseDataTableSpec,
   type ColumnAlign,
@@ -189,64 +190,68 @@ export const DataTableBlock: React.FC<DataTableBlockProps> = ({ source, spec, lo
 
   const fallbackText = source ?? (spec ? JSON.stringify(spec, null, 2) : "");
 
-  if (!parsed.ok) {
-    return (
-      <div className="bs-rich-fallback" data-testid="rich-table-fallback">
-        <div className="bs-rich-fallback-header">
-          <span>{translateRich(locale, "richTableParseError")}</span>
-          <span className="bs-rich-fallback-detail">{parsed.error}</span>
-        </div>
-        <pre className="bs-rich-fallback-code">
-          <code>{fallbackText}</code>
-        </pre>
+  const sourceFallback = (detail?: string) => (
+    <div className="bs-rich-fallback" data-testid="rich-table-fallback">
+      <div className="bs-rich-fallback-header">
+        <span>{translateRich(locale, "richTableParseError")}</span>
+        {detail && <span className="bs-rich-fallback-detail">{detail}</span>}
       </div>
-    );
+      <pre className="bs-rich-fallback-code">
+        <code>{fallbackText}</code>
+      </pre>
+    </div>
+  );
+
+  if (!parsed.ok) {
+    return sourceFallback(parsed.error);
   }
 
   const tableSpec = parsed.spec;
 
   return (
-    <section
-      className="bs-rich-card bs-dt-card"
-      aria-label={tableSpec.title || "Data table"}
-      data-testid="rich-datatable-block"
-    >
-      {tableSpec.title && (
-        <header className="bs-rich-header">
-          <div className="bs-rich-title">{tableSpec.title}</div>
-        </header>
-      )}
-      <div className="bs-dt-scroll">
-        <table className="bs-dt-table">
-          <thead>
-            <tr>
-              {tableSpec.columns.map((col) => {
-                const align = effectiveAlign(col);
-                return (
-                  <th key={col.key} data-align={align} scope="col">
-                    {col.label}
-                  </th>
-                );
-              })}
-            </tr>
-          </thead>
-          <tbody>
-            {tableSpec.rows.map((row, rIdx) => (
-              <tr key={rIdx}>
+    <RichBlockErrorBoundary fallback={sourceFallback()}>
+      <section
+        className="bs-rich-card bs-dt-card"
+        aria-label={tableSpec.title || "Data table"}
+        data-testid="rich-datatable-block"
+      >
+        {tableSpec.title && (
+          <header className="bs-rich-header">
+            <div className="bs-rich-title">{tableSpec.title}</div>
+          </header>
+        )}
+        <div className="bs-dt-scroll">
+          <table className="bs-dt-table">
+            <thead>
+              <tr>
                 {tableSpec.columns.map((col) => {
                   const align = effectiveAlign(col);
                   return (
-                    <td key={col.key} data-align={align}>
-                      {renderCell(col, row[col.key], locale)}
-                    </td>
+                    <th key={col.key} data-align={align} scope="col">
+                      {col.label}
+                    </th>
                   );
                 })}
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {tableSpec.footnote && <footer className="bs-dt-footnote">{tableSpec.footnote}</footer>}
-    </section>
+            </thead>
+            <tbody>
+              {tableSpec.rows.map((row, rIdx) => (
+                <tr key={rIdx}>
+                  {tableSpec.columns.map((col) => {
+                    const align = effectiveAlign(col);
+                    return (
+                      <td key={col.key} data-align={align}>
+                        {renderCell(col, row[col.key], locale)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {tableSpec.footnote && <footer className="bs-dt-footnote">{tableSpec.footnote}</footer>}
+      </section>
+    </RichBlockErrorBoundary>
   );
 };

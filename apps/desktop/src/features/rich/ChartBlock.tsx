@@ -10,6 +10,7 @@ import {
   parseChartSpec,
   type ChartSpec,
 } from "./richSpec";
+import { RichBlockErrorBoundary } from "./RichBlockErrorBoundary";
 import { StatTiles } from "./StatTiles";
 import "./rich-content.css";
 
@@ -17,28 +18,6 @@ export interface ChartBlockProps {
   source?: string;
   spec?: ChartSpec;
   locale: Locale;
-}
-
-interface ErrorBoundaryState {
-  hasError: boolean;
-}
-
-class RichChartErrorBoundary extends React.Component<
-  { fallback: React.ReactNode; children: React.ReactNode },
-  ErrorBoundaryState
-> {
-  state: ErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return this.props.fallback;
-    }
-    return this.props.children;
-  }
 }
 
 const ChartSourceFallback: React.FC<{ source: string; locale: Locale; detail?: string }> = ({
@@ -64,6 +43,8 @@ const EChartsCanvas: React.FC<{ spec: ChartSpec; source: string; locale: Locale 
 }) => {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
   const chartRef = React.useRef<ECharts | null>(null);
+  const specRef = React.useRef<ChartSpec>(spec);
+  specRef.current = spec;
   const [inView, setInView] = React.useState(
     () => typeof IntersectionObserver === "undefined",
   );
@@ -86,6 +67,15 @@ const EChartsCanvas: React.FC<{ spec: ChartSpec; source: string; locale: Locale 
     return () => observer.disconnect();
   }, [inView]);
 
+  const applySpecOption = React.useCallback((instance: ECharts, targetSpec: ChartSpec) => {
+    const node = containerRef.current;
+    if (!node) return;
+    const palette = readChartThemePalette(node);
+    const option = buildEChartsOption(targetSpec, palette);
+    instance.setOption(option, true);
+  }, []);
+
+  // Lifecycle effect: instantiate ECharts once when visible; dispose only on unmount.
   React.useEffect(() => {
     if (!inView) return;
     const node = containerRef.current;
@@ -95,22 +85,16 @@ const EChartsCanvas: React.FC<{ spec: ChartSpec; source: string; locale: Locale 
     let resizeObserver: ResizeObserver | null = null;
     let stopThemeObserve: (() => void) | null = null;
 
-    const renderOption = (instance: ECharts) => {
-      const palette = readChartThemePalette(node);
-      const option = buildEChartsOption(spec, palette);
-      instance.setOption(option, true);
-    };
-
     import("./echartsRuntime")
       .then((runtime) => {
         if (cancelled) return;
         const instance = runtime.createSvgChart(node);
         chartRef.current = instance;
-        renderOption(instance);
+        applySpecOption(instance, specRef.current);
 
         stopThemeObserve = observeThemeChanges(() => {
           if (chartRef.current) {
-            renderOption(chartRef.current);
+            applySpecOption(chartRef.current, specRef.current);
           }
         });
 
@@ -136,7 +120,14 @@ const EChartsCanvas: React.FC<{ spec: ChartSpec; source: string; locale: Locale 
         chartRef.current = null;
       }
     };
-  }, [inView, spec]);
+  }, [inView, applySpecOption]);
+
+  // Update option in place when `spec` changes without tearing down the ECharts instance.
+  React.useEffect(() => {
+    if (chartRef.current) {
+      applySpecOption(chartRef.current, spec);
+    }
+  }, [spec, applySpecOption]);
 
   if (runtimeFailed) {
     return <ChartSourceFallback source={source} locale={locale} />;
@@ -176,7 +167,7 @@ export const ChartBlock: React.FC<ChartBlockProps> = ({ source, spec, locale }) 
 
   if (parsed.spec.type === "stat") {
     return (
-      <RichChartErrorBoundary
+      <RichBlockErrorBoundary
         fallback={<ChartSourceFallback source={fallbackText} locale={locale} />}
       >
         <StatTiles
@@ -184,15 +175,15 @@ export const ChartBlock: React.FC<ChartBlockProps> = ({ source, spec, locale }) 
           title={parsed.spec.title}
           subtitle={parsed.spec.subtitle}
         />
-      </RichChartErrorBoundary>
+      </RichBlockErrorBoundary>
     );
   }
 
   return (
-    <RichChartErrorBoundary
+    <RichBlockErrorBoundary
       fallback={<ChartSourceFallback source={fallbackText} locale={locale} />}
     >
       <EChartsCanvas spec={parsed.spec} source={fallbackText} locale={locale} />
-    </RichChartErrorBoundary>
+    </RichBlockErrorBoundary>
   );
 };

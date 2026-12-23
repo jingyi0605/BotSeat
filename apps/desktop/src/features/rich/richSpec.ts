@@ -757,7 +757,7 @@ export function buildEChartsOption(
   const unitSuffix = formatUnitSuffix(spec.unit);
   const baseTextStyle = {
     color: palette.textPrimary,
-    fontFamily: "var(--font-sans, system-ui, -apple-system, sans-serif)",
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   };
   const axisLabelStyle = { color: palette.textSecondary, fontSize: 12 };
   const axisLineStyle = { lineStyle: { color: palette.borderHairline } };
@@ -783,6 +783,8 @@ export function buildEChartsOption(
     : undefined;
 
   const topGridOffset = spec.title ? (spec.subtitle ? 56 : 40) : 16;
+  const cartesianTopOffset =
+    spec.title && spec.unit ? topGridOffset + 14 : topGridOffset;
 
   switch (spec.type) {
     case "hbar": {
@@ -849,7 +851,7 @@ export function buildEChartsOption(
           splitLineStyle,
           baseTooltip,
           titleOption,
-          topGridOffset,
+          topGridOffset: cartesianTopOffset,
         });
       }
       const data = spec.data ?? [];
@@ -859,7 +861,7 @@ export function buildEChartsOption(
         textStyle: baseTextStyle,
         ...(titleOption ? { title: titleOption } : {}),
         tooltip: { ...baseTooltip, trigger: "axis", axisPointer: { type: "shadow" } },
-        grid: { left: 12, right: 16, top: topGridOffset, bottom: 24, containLabel: true },
+        grid: { left: 12, right: 16, top: cartesianTopOffset, bottom: 24, containLabel: true },
         xAxis: {
           type: "category",
           data: data.map((d) => d.label),
@@ -903,7 +905,7 @@ export function buildEChartsOption(
         splitLineStyle,
         baseTooltip,
         titleOption,
-        topGridOffset,
+        topGridOffset: cartesianTopOffset,
         area: spec.type === "area",
       });
 
