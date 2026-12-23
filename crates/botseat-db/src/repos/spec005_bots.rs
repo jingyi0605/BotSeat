@@ -334,7 +334,7 @@ impl Spec005BotRepo {
     /// per Spec 005 §1.5.
     pub async fn archive_bot(&self, bot_id: Uuid) -> Result<Option<Bot>, DbError> {
         let mut tx = self.pool.begin().await?;
-        let Some(_) = self.get_bot_in_tx(&mut tx, bot_id).await? else {
+        let Some(bot) = self.get_bot_in_tx(&mut tx, bot_id).await? else {
             return Ok(None);
         };
 
@@ -367,13 +367,38 @@ impl Spec005BotRepo {
             .execute(&mut *tx)
             .await?;
 
+        let dm_direct_key = format!("bot_dm:{}:{}", bot.owner_user_id, bot_id);
+        sqlx::query(
+            r#"
+            UPDATE channels
+            SET archived_at = COALESCE(archived_at, now()),
+                updated_at = now()
+            WHERE archived_at IS NULL
+              AND (
+                  (kind = 'bot_dm' AND (direct_key = $1 OR metadata->>'botId' = $2))
+                  OR (
+                      kind = 'agent_dm'
+                      AND (
+                          id IN (SELECT channel_id FROM channel_members WHERE bot_id = $3)
+                          OR direct_key LIKE '%' || $2 || '%'
+                      )
+                  )
+              )
+            "#,
+        )
+        .bind(&dm_direct_key)
+        .bind(bot_id.to_string())
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+
         let row = sqlx::query(
             r#"
             UPDATE bots
             SET status = 'archived', archived_at = now(), updated_at = now()
             WHERE id = $1
             RETURNING id, owner_user_id, name, title, description, instructions, voice, icon, color,
-                      named_by, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                      named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
                       ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
                       default_working_directory, inference_config, drafting_policy, template_recipe,
                       notify_level, preferences, created_at, updated_at, archived_at
@@ -604,7 +629,29 @@ impl Spec005BotRepo {
         )
         .await?;
 
-        // Clean dependent FK rows referencing bots & dedicated DM channels without ON DELETE CASCADE
+        // Collect orphaned `agent_dm` channels involving this bot so they are removed alongside its `bot_dm` channel(s)
+        let agent_dm_channel_ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT c.id
+            FROM channels c
+            LEFT JOIN channel_members cm ON cm.channel_id = c.id
+            WHERE c.kind = 'agent_dm'
+              AND (cm.bot_id = $1 OR c.direct_key LIKE '%' || $2 || '%')
+            "#,
+        )
+        .bind(bot_id)
+        .bind(bot_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut channels_to_delete = dm_channel_ids.clone();
+        for cid in agent_dm_channel_ids {
+            if !channels_to_delete.contains(&cid) {
+                channels_to_delete.push(cid);
+            }
+        }
+
+        // Clean dependent FK rows referencing bots & dedicated DM / A2A channels without ON DELETE CASCADE
         sqlx::query("DELETE FROM channel_deliveries WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
@@ -622,7 +669,7 @@ impl Spec005BotRepo {
             "#,
         )
         .bind(bot_id)
-        .bind(&dm_channel_ids)
+        .bind(&channels_to_delete)
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM runs WHERE bot_id = $1")
@@ -631,14 +678,14 @@ impl Spec005BotRepo {
             .await?;
         sqlx::query("DELETE FROM routines WHERE bot_id = $1 OR channel_id = ANY($2)")
             .bind(bot_id)
-            .bind(&dm_channel_ids)
+            .bind(&channels_to_delete)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
             "DELETE FROM external_channel_mappings WHERE bot_id = $1 OR channel_id = ANY($2)",
         )
         .bind(bot_id)
-        .bind(&dm_channel_ids)
+        .bind(&channels_to_delete)
         .execute(&mut *tx)
         .await?;
         sqlx::query("UPDATE outcome_threads SET bot_id = NULL WHERE bot_id = $1")
@@ -646,19 +693,19 @@ impl Spec005BotRepo {
             .execute(&mut *tx)
             .await?;
 
-        if !dm_channel_ids.is_empty() {
+        if !channels_to_delete.is_empty() {
             sqlx::query("DELETE FROM voice_sessions WHERE channel_id = ANY($1)")
-                .bind(&dm_channel_ids)
+                .bind(&channels_to_delete)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
                 "UPDATE runs SET channel_id = NULL, group_task_id = NULL WHERE channel_id = ANY($1)",
             )
-            .bind(&dm_channel_ids)
+            .bind(&channels_to_delete)
             .execute(&mut *tx)
             .await?;
             sqlx::query("DELETE FROM channels WHERE id = ANY($1)")
-                .bind(&dm_channel_ids)
+                .bind(&channels_to_delete)
                 .execute(&mut *tx)
                 .await?;
         }

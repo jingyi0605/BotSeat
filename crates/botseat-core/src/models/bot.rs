@@ -46,6 +46,17 @@ pub struct Bot {
     pub archived_at: Option<DateTime<Utc>>,
 }
 
+impl Bot {
+    /// Whether this bot is currently active for its owner:
+    /// not archived (`archived_at.is_none()`), in `BotStatus::Active`,
+    /// and in `EnterpriseLifecycle::Active`.
+    pub fn is_active(&self) -> bool {
+        self.archived_at.is_none()
+            && self.status == BotStatus::Active
+            && self.enterprise_lifecycle == EnterpriseLifecycle::Active
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BotIdentityRevision {
     pub id: Uuid,

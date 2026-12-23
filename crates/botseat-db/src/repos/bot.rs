@@ -98,6 +98,34 @@ impl BotRepo {
         rows.iter().map(row_to_bot).collect()
     }
 
+    /// List only currently active bots owned by `owner_user_id`
+    /// (`archived_at IS NULL`, `status = 'active'`, `enterprise_lifecycle = 'active'`).
+    pub async fn list_active_bots_by_owner(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<Bot>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, owner_user_id, name, title, description, instructions, voice, icon, color,
+                   named_by, is_primary, status, onboarding_status, space_type, enterprise_lifecycle, freeze_reason,
+                   ownership_epoch, environment_mode, target_computer_id, required_isolation_rank,
+                   default_working_directory, inference_config, drafting_policy, template_recipe,
+                   notify_level, preferences, created_at, updated_at, archived_at
+            FROM bots
+            WHERE owner_user_id = $1
+              AND archived_at IS NULL
+              AND status = 'active'
+              AND enterprise_lifecycle = 'active'
+            ORDER BY is_primary DESC, created_at ASC, id ASC
+            "#,
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(row_to_bot).collect()
+    }
+
     pub async fn insert_identity_revision(&self, rev: &BotIdentityRevision) -> Result<(), DbError> {
         sqlx::query(
             r#"
