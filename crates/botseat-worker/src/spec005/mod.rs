@@ -27,8 +27,9 @@ pub use executor::{
     SubagentTurnRequest,
 };
 pub use internal_tool_bridge::{
-    InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
-    render_platform_tool_guidance, render_rich_output_guidance,
+    InternalToolCategory, InternalToolPlan, InternalToolTurnContext, InternalToolsHttpClient,
+    build_internal_tool_descriptors, build_internal_tool_plan, render_platform_tool_guidance,
+    render_rich_output_guidance,
 };
 pub use preview_publisher::{PreviewPublisher, retract_preview_directly};
 pub use prompt_context::{AssembledPromptContext, PromptContextAssembler};

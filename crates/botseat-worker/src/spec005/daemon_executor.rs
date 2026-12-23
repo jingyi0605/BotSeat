@@ -53,7 +53,7 @@ use crate::spec005::executor::{
 };
 use crate::spec005::internal_tool_bridge::{
     InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
-    render_platform_tool_guidance, render_rich_output_guidance,
+    build_internal_tool_plan, render_platform_tool_guidance, render_rich_output_guidance,
 };
 use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
 use crate::spec005::prompt_context::PromptContextAssembler;
@@ -450,6 +450,9 @@ struct ChannelSendToUserHandler {
     http: reqwest::Client,
     internal_client: Option<InternalToolsHttpClient>,
     internal_ctx: InternalToolTurnContext,
+    /// Subset of internal tools exposed directly on step 1 (others are unlocked lazily via `DiscoverTools`).
+    direct_internal_descriptors: Vec<ToolDescriptor>,
+    /// Full authorized internal tool set for execution routing (direct + lazy).
     internal_descriptors: Vec<ToolDescriptor>,
 }
 
@@ -457,7 +460,7 @@ struct ChannelSendToUserHandler {
 impl CustomToolHandler for ChannelSendToUserHandler {
     fn extra_tools(&self) -> Vec<ToolDescriptor> {
         if self.internal_client.is_some() {
-            self.internal_descriptors.clone()
+            self.direct_internal_descriptors.clone()
         } else {
             Vec::new()
         }
@@ -1148,7 +1151,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             is_silent_digest,
             user_message_id: req.user_message_id,
         };
-        let internal_descriptors = build_internal_tool_descriptors(&internal_ctx);
+        let internal_plan = build_internal_tool_plan(&internal_ctx);
+        let direct_internal_descriptors = internal_plan.direct_tools.clone();
+        let internal_descriptors = internal_plan.all_tools();
+        let lazy_internal_categories = internal_plan.lazy_categories;
         let internal_client = self.internal_tools_client();
 
         let (sandbox, sandbox_handle_opt, computer_opt, sandbox_meta) =
@@ -1275,6 +1281,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             preview_publisher: preview_publisher.clone(),
         });
 
+        let has_internal_client = internal_client.is_some();
         let send_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
             channel_id: Some(req.channel_id),
@@ -1288,6 +1295,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             http: reqwest::Client::new(),
             internal_client,
             internal_ctx,
+            direct_internal_descriptors,
             internal_descriptors,
         });
 
@@ -1296,6 +1304,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge)
             .with_custom_tool_handler(send_handler);
+        if has_internal_client {
+            for cat in lazy_internal_categories {
+                agent_loop
+                    .catalog_mut()
+                    .register_lazy_category(cat.id, cat.description, cat.tools);
+            }
+        }
         if let Some(ws) = &self.web_search {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
         }
@@ -1499,6 +1514,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             http: reqwest::Client::new(),
             internal_client,
             internal_ctx,
+            direct_internal_descriptors: internal_descriptors.clone(),
             internal_descriptors: internal_descriptors.clone(),
         });
 
@@ -1746,6 +1762,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 http: reqwest::Client::new(),
                 internal_client: self.internal_tools_client(),
                 internal_ctx,
+                direct_internal_descriptors: internal_descriptors.clone(),
                 internal_descriptors,
             });
             agent_loop = agent_loop.with_custom_tool_handler(send_handler);

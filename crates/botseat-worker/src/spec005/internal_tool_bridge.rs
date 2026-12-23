@@ -49,16 +49,53 @@ fn desc(name: &str, namespace: &str, description: &str, parameters: Value) -> To
     }
 }
 
-/// Build the context-filtered set of server-side internal tools with accurate JSON Schemas.
-pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<ToolDescriptor> {
+/// A categorized group of internal tools disclosed on demand via `DiscoverTools`.
+#[derive(Debug, Clone)]
+pub struct InternalToolCategory {
+    pub id: &'static str,
+    pub description: String,
+    pub tools: Vec<ToolDescriptor>,
+}
+
+/// Progressive-disclosure split of internal tools for a turn.
+///
+/// - `direct_tools`: small, immediately needed tools exposed from step 1.
+/// - `lazy_categories`: specialized tool groups summarized in `<available_tool_categories>` and
+///   unlocked on demand via `DiscoverTools`.
+#[derive(Debug, Clone, Default)]
+pub struct InternalToolPlan {
+    pub direct_tools: Vec<ToolDescriptor>,
+    pub lazy_categories: Vec<InternalToolCategory>,
+}
+
+impl InternalToolPlan {
+    /// Flattened list of all authorized internal tools for this turn (direct + lazy).
+    pub fn all_tools(&self) -> Vec<ToolDescriptor> {
+        let mut out = self.direct_tools.clone();
+        for cat in &self.lazy_categories {
+            out.extend(cat.tools.iter().cloned());
+        }
+        out
+    }
+}
+
+/// Build the progressive-disclosure internal tool plan for this turn.
+///
+/// Tiny tool sets (silent digest, subagent, background automation) stay direct to avoid extra
+/// discovery hops; foreground DM/Group turns keep only the minimal core direct and disclose
+/// specialized capabilities by category via `DiscoverTools`.
+pub fn build_internal_tool_plan(ctx: &InternalToolTurnContext) -> InternalToolPlan {
     if ctx.is_silent_digest {
-        return vec![tool_recall_memory(), tool_update_memory()];
+        return InternalToolPlan {
+            direct_tools: vec![tool_recall_memory(), tool_update_memory()],
+            lazy_categories: Vec::new(),
+        };
     }
 
     if ctx.is_subagent {
         let stype = normalize_subagent_type(ctx.subagent_type.as_deref());
         if stype.is_zero_tool() {
-            return Vec::new();
+            return InternalToolPlan::default();
         }
         let forbidden = parent_only_tools_for(stype);
         let mut sub_tools = vec![
@@ -70,96 +107,174 @@ pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<Too
         if ctx.channel_id.is_some() {
             sub_tools.push(tool_read_channel_attachment());
         }
-        return sub_tools
+        let direct_tools = sub_tools
             .into_iter()
             .filter(|t| !forbidden.contains(&t.name.as_str()))
             .collect();
+        return InternalToolPlan {
+            direct_tools,
+            lazy_categories: Vec::new(),
+        };
     }
 
     let is_bg = ctx.is_background_automation();
+    if is_bg {
+        let mut tools = vec![
+            tool_recall_memory(),
+            tool_update_memory(),
+            tool_retire_memory(),
+            tool_list_memory(),
+            tool_todo_write(),
+            tool_list_agents(),
+            tool_list_sections(),
+            tool_wake_parent(),
+            tool_send_to_agent(),
+            tool_suggest_todo(),
+        ];
+        if ctx.is_primary_bot && matches!(ctx.run_origin.as_str(), "routine" | "automation") {
+            tools.push(tool_get_token_usage());
+        }
+        return InternalToolPlan {
+            direct_tools: tools,
+            lazy_categories: Vec::new(),
+        };
+    }
+
     let is_dm = ctx.channel_kind == Some(ChannelKind::BotDm);
     let is_group = ctx.channel_kind == Some(ChannelKind::Group);
     let is_coordinated = is_group && ctx.group_mode == Some(GroupMode::Coordinated);
 
-    // Always-available self-management & memory tools for main bot
-    let mut tools = vec![
-        tool_recall_memory(),
-        tool_update_memory(),
-        tool_retire_memory(),
-        tool_list_memory(),
+    // Keep only channel attachment reading direct so foreground turns stay lightweight on step 1.
+    let mut direct_tools = Vec::new();
+    if ctx.channel_id.is_some() {
+        direct_tools.push(tool_read_channel_attachment());
+    }
+
+    let memory_cat = InternalToolCategory {
+        id: "memory",
+        description: "Search, save, list, or retire persistent memory facts.".to_owned(),
+        tools: vec![
+            tool_recall_memory(),
+            tool_update_memory(),
+            tool_retire_memory(),
+            tool_list_memory(),
+        ],
+    };
+
+    let mut admin_tools = vec![tool_list_agents(), tool_list_sections()];
+    if ctx.is_primary_bot {
+        admin_tools.push(tool_create_agent());
+        admin_tools.push(tool_get_token_usage());
+    }
+    admin_tools.push(tool_update_agent());
+    admin_tools.push(tool_create_channel());
+    admin_tools.push(tool_update_channel());
+    admin_tools.push(tool_disconnect_channel());
+    if is_dm {
+        admin_tools.push(tool_create_bot_share_json());
+    }
+    let admin_desc = if ctx.is_primary_bot {
+        "Create/manage companion bots and group chats, share bots, inspect active workspace sections, and query real workspace token usage (today/7d/30d/current_month/all)."
+    } else {
+        "List/update active bots, create/manage group chats, share bots, and inspect workspace sections."
+    };
+    let workspace_admin_cat = InternalToolCategory {
+        id: "workspace_admin",
+        description: admin_desc.to_owned(),
+        tools: admin_tools,
+    };
+
+    let profile_config_cat = InternalToolCategory {
+        id: "profile_config",
+        description: "Update your own profile/identity, inspect/crop/set/clear a custom photo avatar, manage reusable skills, and edit scheduled routines.".to_owned(),
+        tools: vec![
+            tool_update_profile(),
+            tool_update_avatar(),
+            tool_update_skill(),
+            tool_update_routine(),
+        ],
+    };
+
+    let collaboration_cat = InternalToolCategory {
+        id: "collaboration",
+        description: "Message another bot owned by the same user, or spawn, check, message, and stop parallel subagents.".to_owned(),
+        tools: vec![
+            tool_send_to_agent(),
+            tool_task(),
+            tool_check_subagent(),
+            tool_message_subagent(),
+            tool_stop_subagent(),
+        ],
+    };
+
+    let mut tasks_ui_tools = vec![
         tool_todo_write(),
-        tool_list_agents(),
-        tool_list_sections(),
+        tool_track_outcome(),
+        tool_close_outcome(),
+        tool_suggest_todo(),
+    ];
+    if ctx.channel_id.is_some() {
+        tasks_ui_tools.push(tool_create_todo());
+        tasks_ui_tools.push(tool_request_user_form());
+        tasks_ui_tools.push(tool_react_to_message());
+    }
+    let tasks_ui_cat = InternalToolCategory {
+        id: "tasks_ui",
+        description: "Manage scratchpad checklists, create/suggest todos, track/close outcomes, show interactive user forms, and react to messages.".to_owned(),
+        tools: tasks_ui_tools,
+    };
+
+    let mut lazy_categories = vec![
+        memory_cat,
+        workspace_admin_cat,
+        profile_config_cat,
+        collaboration_cat,
+        tasks_ui_cat,
     ];
 
-    if is_bg {
-        tools.push(tool_wake_parent());
-        tools.push(tool_send_to_agent());
-        tools.push(tool_suggest_todo());
-        return tools;
-    }
-
-    // Foreground main bot tools (DM or Group)
-    tools.push(tool_update_profile());
-    tools.push(tool_update_avatar());
-    if ctx.is_primary_bot {
-        tools.push(tool_create_agent());
-    }
-    tools.push(tool_update_agent());
-    tools.push(tool_create_channel());
-    tools.push(tool_update_channel());
-    tools.push(tool_disconnect_channel());
-    tools.push(tool_update_skill());
-    tools.push(tool_update_routine());
-    tools.push(tool_send_to_agent());
-
-    if ctx.channel_id.is_some() {
-        tools.push(tool_read_channel_attachment());
-        tools.push(tool_request_user_form());
-        tools.push(tool_react_to_message());
-    }
-    if is_dm {
-        tools.push(tool_create_bot_share_json());
-    }
-
-    // Subagent orchestration
-    tools.push(tool_task());
-    tools.push(tool_check_subagent());
-    tools.push(tool_message_subagent());
-    tools.push(tool_stop_subagent());
-
-    // Outcome & Todo chat tools
-    tools.push(tool_track_outcome());
-    tools.push(tool_close_outcome());
-    if ctx.channel_id.is_some() {
-        tools.push(tool_create_todo());
-    }
-    tools.push(tool_suggest_todo());
-
-    // Group task board tools
     if is_group {
-        tools.push(tool_list_group_tasks());
-        tools.push(tool_create_group_task());
-        tools.push(tool_claim_group_task());
-        tools.push(tool_update_group_task());
-    }
-
-    // Coordinated group tools
-    if is_coordinated {
-        tools.push(tool_report_group_work());
-        if ctx.is_group_coordinator {
-            tools.push(tool_delegate_group_work());
-            tools.push(tool_set_group_goal());
-            tools.push(tool_review_group_stage());
-            tools.push(tool_update_group_memory());
+        let mut group_tools = vec![
+            tool_list_group_tasks(),
+            tool_create_group_task(),
+            tool_claim_group_task(),
+            tool_update_group_task(),
+        ];
+        if is_coordinated {
+            group_tools.push(tool_report_group_work());
+            if ctx.is_group_coordinator {
+                group_tools.push(tool_delegate_group_work());
+                group_tools.push(tool_set_group_goal());
+                group_tools.push(tool_review_group_stage());
+                group_tools.push(tool_update_group_memory());
+            }
         }
+        let group_desc = if is_coordinated && ctx.is_group_coordinator {
+            "Manage the shared group task board, set group goals, delegate work, review stages, update shared group memory, and report work."
+        } else if is_coordinated {
+            "Manage the shared group task board and report completed delegated group work."
+        } else {
+            "List, create, claim, and update shared tasks on the group task board."
+        };
+        lazy_categories.push(InternalToolCategory {
+            id: "group_ops",
+            description: group_desc.to_owned(),
+            tools: group_tools,
+        });
     }
 
-    tools
+    InternalToolPlan {
+        direct_tools,
+        lazy_categories,
+    }
+}
+
+/// Build the full context-filtered set of server-side internal tools with accurate JSON Schemas.
+pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<ToolDescriptor> {
+    build_internal_tool_plan(ctx).all_tools()
 }
 
 /// Concise platform capability guidance injected into the system prompt so the model knows
-/// which real BotSeat tools it can invoke in this turn.
+/// which direct tools and on-demand tool categories are available in this turn.
 pub fn render_platform_tool_guidance(
     ctx: &InternalToolTurnContext,
     has_sandbox_tools: bool,
@@ -169,51 +284,53 @@ pub fn render_platform_tool_guidance(
         return String::new();
     }
 
-    let team_mgmt_line = if ctx.is_primary_bot {
-        "- Bot & team management (Primary Bot): as the owner's primary bot, you can use `CreateAgent` to create new companion bots, `ListAgents` to inspect existing active bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool. Because the owner may delete bots in the UI between turns, NEVER count or list bots from prior conversation history or memory — always use `<active_bots_data>`, `ListAgents`, or `CreateAgent`'s `activeBotCount`/`activeBots` response as the sole source of truth.".to_owned()
+    let plan = build_internal_tool_plan(ctx);
+    let mut direct_summary = Vec::new();
+    if has_web_search {
+        direct_summary.push("`WebSearch`/`WebFetch`");
     } else {
-        "- Bot & team collaboration: use `ListAgents` to inspect existing active bots, `UpdateAgent` to update a bot's name/description, and `CreateChannel`/`UpdateChannel` to create or manage multi-bot group chats. Only the owner's primary bot can create new bots, and deleting a bot is strictly a manual action by the owner in the UI. Because the owner may delete bots in the UI between turns, NEVER count or list bots from prior conversation history or memory — always use `<active_bots_data>` or `ListAgents` as the sole source of truth.".to_owned()
+        direct_summary.push("`WebFetch`");
+    }
+    if ctx.channel_id.is_some() {
+        direct_summary.push("`ReadChannelAttachment`");
+        direct_summary.push("`SendToUser(type=file)` for real downloadable files without a sandbox. When asked for a file, use fileName plus content (md/txt/json/csv/html/docx), sheets (xlsx), or slides (pptx). Do not paste a code block as a substitute. For complex local generation or conversion in private chat, use SendToUser(type=desktop_job) with engine python or libreoffice. The app handles device selection and permission in the originating chat. Web users can approve an online desktop with local control enabled. Do not request additional confirmation or paste the script. Never claim execution until the output is attached");
+    }
+    if has_sandbox_tools {
+        direct_summary.push("sandbox `Shell`/`ReadFile`/`WriteFile`/`ListDir`");
+    }
+
+    let roster_rule = if ctx.is_primary_bot {
+        "- Primary Bot rules: you can create companion bots and inspect real workspace token usage (load `workspace_admin` via `DiscoverTools`). Deleting a bot is strictly a manual action by the owner in the UI and cannot be performed via any tool. Always use `<active_bots_data>` or `ListAgents` as the sole source of truth for active bots."
+    } else {
+        "- Bot rules: only the owner's primary bot can create new bots or query workspace token usage; deleting a bot is strictly a manual action by the owner in the UI. Always use `<active_bots_data>` or `ListAgents` as the sole source of truth for active bots."
     };
 
     let mut lines = vec![
         "<platform_capabilities>".to_owned(),
-        "You are running inside BotSeat with real backend tools available in this turn:".to_owned(),
-        team_mgmt_line,
-        "- Identity, avatar & memory: use `UpdateProfile` to update your own profile/identity (identity edits are permitted in foreground DM), `UpdateAvatar` to inspect, crop (head/upper body), set, or clear your custom photo avatar (from an image URL, sandbox file, or chat image attachment — always view the image content first before setting it), `RecallMemory`/`UpdateMemory`/`RetireMemory`/`ListMemory` for persistent memory, `UpdateSkill` for skills, and `TodoWrite` for internal checklist items.".to_owned(),
-        "- Collaboration & delegation: use `SendToAgent` to message another bot owned by the same user, and `Task`/`CheckSubagent`/`MessageSubagent`/`StopSubagent` to delegate parallel subtasks to subagents.".to_owned(),
-        "- Tasks & interactive UI: use `CreateTodo`/`SuggestTodo`/`TrackOutcome`/`CloseOutcome` to track work, and `RequestUserForm` when structured user input is needed.".to_owned(),
+        format!(
+            "Direct tools active now: {}.",
+            direct_summary.join(", ")
+        ),
+        roster_rule.to_owned(),
+        "<available_tool_categories>".to_owned(),
+        "Specialized platform tools are disclosed on demand to save context. Only when the current request needs a category below, call `DiscoverTools` with one or more category names (e.g. `{\"categories\":[\"workspace_admin\"]}`) to load their full parameter schemas before invoking them:".to_owned(),
     ];
 
-    if ctx.channel_kind == Some(ChannelKind::Group) {
-        lines.push(
-            "- Group task board: use `ListGroupTasks`/`CreateGroupTask`/`ClaimGroupTask`/`UpdateGroupTask` to coordinate shared tasks in this group.".to_owned(),
-        );
-        if ctx.group_mode == Some(GroupMode::Coordinated) {
-            if ctx.is_group_coordinator {
-                lines.push(
-                    "- Coordinated group administrator: you can set goals (`SetGroupGoal`), delegate work (`DelegateGroupWork`), review stages (`ReviewGroupStage`), and update shared memory (`UpdateGroupMemory`).".to_owned(),
-                );
-            } else {
-                lines.push(
-                    "- Coordinated group member: report completed delegated work via `ReportGroupWork`.".to_owned(),
-                );
-            }
-        }
+    for cat in &plan.lazy_categories {
+        lines.push(format!("- `{}`: {}", cat.id, cat.description));
     }
-
     if has_sandbox_tools {
         lines.push(
-            "- Cloud computer sandbox: `Shell`, `ReadFile`, `WriteFile`, `ListDir`, and `browser_*` tools are active in this turn.".to_owned(),
+            "- `browser`: Control the cloud computer sandbox browser (navigate, DOM snapshot, click, type, take screenshot).".to_owned(),
         );
     }
-    if has_web_search {
-        lines.push("- Web tools: `WebSearch` and `WebFetch` are available.".to_owned());
-    } else {
-        lines.push("- Web tools: `WebFetch` is available for fetching URLs.".to_owned());
-    }
 
+    lines.push("</available_tool_categories>".to_owned());
+    if ctx.channel_id.is_some() {
+        lines.push("After successfully sending files with SendToUser(type=file), give a brief final reply highlighting what changed or a useful next step, unless the user requested files only. Avoid repeating filenames, captions or the file contents.".to_owned());
+    }
     lines.push(
-        "When the user asks you to perform an action supported by these tools (such as creating a new bot), call the appropriate tool directly instead of claiming you lack backend access. Your final assistant response is delivered automatically to the user.".to_owned(),
+        "When the user asks for an action supported by any direct tool or category above, call the tool (loading its category via `DiscoverTools` first if needed) instead of claiming you lack backend access. Your final assistant response is delivered automatically to the user.".to_owned(),
     );
     lines.push("</platform_capabilities>".to_owned());
     lines.join("\n")
@@ -533,6 +650,30 @@ fn tool_list_sections() -> ToolDescriptor {
         json!({
             "type": "object",
             "properties": {}
+        }),
+    )
+}
+
+fn tool_get_token_usage() -> ToolDescriptor {
+    desc(
+        "GetTokenUsage",
+        "admin",
+        "Query real workspace token usage statistics for a time window (Primary Bot only). In personal spaces returns summary totals (total/input/output/cache/reasoning tokens and invocations) plus breakdowns by time bucket, model, bot, and task type (routine, cloud_computer, chat, other). In enterprise spaces returns the owner's read-only token usage summary from Hub.",
+        json!({
+            "type": "object",
+            "properties": {
+                "period": {
+                    "type": "string",
+                    "enum": ["today", "7d", "30d", "current_month", "all"],
+                    "description": "Time window: 'today' (hourly), '7d' (daily), '30d' (daily, default), 'current_month' (daily), or 'all' (monthly)"
+                },
+                "tzOffsetMinutes": {
+                    "type": "integer",
+                    "minimum": -840,
+                    "maximum": 840,
+                    "description": "Optional UTC offset in minutes (e.g., 480 for UTC+8); omit to use the owner's configured timezone"
+                }
+            }
         }),
     )
 }
@@ -1232,6 +1373,13 @@ mod tests {
             .expect("CreateAgent must be exposed in foreground DM");
         assert_eq!(create_agent.parameters["type"], "object");
         assert!(create_agent.parameters["properties"]["name"].is_object());
+        let get_token_usage = tools
+            .iter()
+            .find(|t| t.name == "GetTokenUsage")
+            .expect("GetTokenUsage must be exposed to primary bot in foreground DM");
+        assert_eq!(get_token_usage.parameters["type"], "object");
+        assert!(get_token_usage.parameters["properties"]["period"].is_object());
+        assert!(get_token_usage.parameters["properties"]["tzOffsetMinutes"].is_object());
         assert!(tools.iter().any(|t| t.name == "CreateBotShareJson"));
         let update_avatar = tools
             .iter()
@@ -1243,12 +1391,64 @@ mod tests {
         assert!(!tools.iter().any(|t| t.name == "ListGroupTasks"));
         assert!(!tools.iter().any(|t| t.name == "DelegateGroupWork"));
 
-        // Non-primary bot MUST NOT receive CreateAgent
+        // Primary bot in scheduled routine receives GetTokenUsage (read-only) but not CreateAgent
+        let mut routine_ctx = sample_dm_ctx();
+        routine_ctx.run_origin = "routine".to_owned();
+        let routine_tools = build_internal_tool_descriptors(&routine_ctx);
+        assert!(routine_tools.iter().any(|t| t.name == "GetTokenUsage"));
+        assert!(!routine_tools.iter().any(|t| t.name == "CreateAgent"));
+
+        // Curation background turn does NOT receive GetTokenUsage
+        let mut curation_ctx = sample_dm_ctx();
+        curation_ctx.run_origin = "curation".to_owned();
+        assert!(
+            !build_internal_tool_descriptors(&curation_ctx)
+                .iter()
+                .any(|t| t.name == "GetTokenUsage")
+        );
+
+        // Non-primary bot MUST NOT receive CreateAgent or GetTokenUsage
         let mut secondary_ctx = sample_dm_ctx();
         secondary_ctx.is_primary_bot = false;
         let secondary_tools = build_internal_tool_descriptors(&secondary_ctx);
         assert!(!secondary_tools.iter().any(|t| t.name == "CreateAgent"));
+        assert!(!secondary_tools.iter().any(|t| t.name == "GetTokenUsage"));
         assert!(secondary_tools.iter().any(|t| t.name == "ListAgents"));
+
+        // Guidance uses progressive category disclosure (`<available_tool_categories>` + `DiscoverTools`)
+        let primary_guidance = render_platform_tool_guidance(&sample_dm_ctx(), false, false);
+        assert!(primary_guidance.contains("<available_tool_categories>"));
+        assert!(primary_guidance.contains("DiscoverTools"));
+        assert!(primary_guidance.contains("`workspace_admin`"));
+        assert!(primary_guidance.contains("`profile_config`"));
+        assert!(primary_guidance.contains("query real workspace token usage"));
+        assert!(!primary_guidance.contains("`browser`"));
+
+        let primary_with_sandbox = render_platform_tool_guidance(&sample_dm_ctx(), true, false);
+        assert!(primary_with_sandbox.contains("`browser`"));
+
+        let secondary_guidance = render_platform_tool_guidance(&secondary_ctx, false, false);
+        assert!(secondary_guidance.contains("<available_tool_categories>"));
+        assert!(!secondary_guidance.contains("query real workspace token usage"));
+
+        // Progressive plan keeps step-1 direct tools minimal (only ReadChannelAttachment)
+        // and groups remaining tools into categorized lazy bundles
+        let plan = build_internal_tool_plan(&sample_dm_ctx());
+        assert_eq!(plan.direct_tools.len(), 1);
+        assert_eq!(plan.direct_tools[0].name, "ReadChannelAttachment");
+        let cat_ids: Vec<&str> = plan.lazy_categories.iter().map(|c| c.id).collect();
+        assert_eq!(
+            cat_ids,
+            vec![
+                "memory",
+                "workspace_admin",
+                "profile_config",
+                "collaboration",
+                "tasks_ui"
+            ]
+        );
+        assert!(!plan.direct_tools.iter().any(|t| t.name == "UpdateAvatar"));
+        assert!(plan.all_tools().len() > 20);
     }
 
     #[test]
@@ -1258,6 +1458,7 @@ mod tests {
         sub_ctx.subagent_type = Some("executor".to_owned());
         let sub_tools = build_internal_tool_descriptors(&sub_ctx);
         assert!(!sub_tools.iter().any(|t| t.name == "CreateAgent"));
+        assert!(!sub_tools.iter().any(|t| t.name == "GetTokenUsage"));
         assert!(!sub_tools.iter().any(|t| t.name == "UpdateProfile"));
         assert!(!sub_tools.iter().any(|t| t.name == "UpdateAvatar"));
         assert!(sub_tools.iter().any(|t| t.name == "RecallMemory"));
@@ -1271,6 +1472,7 @@ mod tests {
         let digest_tools = build_internal_tool_descriptors(&digest_ctx);
         assert_eq!(digest_tools.len(), 2);
         assert!(!digest_tools.iter().any(|t| t.name == "CreateAgent"));
+        assert!(!digest_tools.iter().any(|t| t.name == "GetTokenUsage"));
     }
 
     #[test]
@@ -1301,7 +1503,7 @@ mod tests {
 
         let guidance = render_platform_tool_guidance(&sample_dm_ctx(), false, false);
         assert!(guidance.contains("Deleting a bot is strictly a manual action"));
-        assert!(guidance.contains("UpdateAvatar"));
+        assert!(guidance.contains("custom photo avatar"));
 
         let client = InternalToolsHttpClient::new("http://127.0.0.1:9".to_owned(), None);
         let err = client

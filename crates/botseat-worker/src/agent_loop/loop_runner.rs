@@ -36,6 +36,7 @@ use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHand
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 512 * 1024;
+pub const DISCOVER_TOOLS_NAME: &str = "DiscoverTools";
 
 pub fn default_tool_parameters() -> Value {
     json!({
@@ -57,18 +58,42 @@ pub struct ToolDescriptor {
     pub untrusted_output: bool,
 }
 
-/// Dynamic tool catalog supporting core static tools + lazy namespace discovery and
-/// automatic sandbox-tool hiding when `BOTSEAT_SANDBOX_PROVIDER=none`.
+/// Dynamic tool catalog supporting core static tools + lazy category discovery (`DiscoverTools`)
+/// and automatic sandbox-tool hiding when `BOTSEAT_SANDBOX_PROVIDER=none`.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicToolCatalog {
     static_tools: Vec<ToolDescriptor>,
     lazy_namespaces: BTreeMap<String, Vec<ToolDescriptor>>,
+    lazy_namespace_descriptions: BTreeMap<String, String>,
     discovered_namespaces: BTreeSet<String>,
+    discovered_order: Vec<String>,
+}
+
+fn tool_discover_tools() -> ToolDescriptor {
+    ToolDescriptor {
+        name: DISCOVER_TOOLS_NAME.into(),
+        namespace: "core".into(),
+        description: "Load full parameter schemas for one or more specialized tool categories listed in <available_tool_categories>. Call this only when the current request needs tools from those categories; once loaded, those tools become directly callable in the next step.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "categories": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "description": "One or more category names from <available_tool_categories> to load (e.g. [\"workspace_admin\"] or [\"memory\", \"tasks_ui\"])"
+                }
+            },
+            "required": ["categories"]
+        }),
+        requires_sandbox: false,
+        untrusted_output: false,
+    }
 }
 
 impl DynamicToolCatalog {
     pub fn with_defaults() -> Self {
-        Self {
+        let mut catalog = Self {
             static_tools: vec![
                 ToolDescriptor {
                     name: "SendToUser".into(),
@@ -234,6 +259,14 @@ impl DynamicToolCatalog {
                     requires_sandbox: true,
                     untrusted_output: false,
                 },
+            ],
+            ..Self::default()
+        };
+
+        catalog.register_lazy_category(
+            "browser",
+            "Control the cloud computer sandbox browser (navigate, DOM snapshot, click, type, take screenshot).",
+            vec![
                 ToolDescriptor {
                     name: "browser_navigate".into(),
                     namespace: "browser".into(),
@@ -331,8 +364,9 @@ impl DynamicToolCatalog {
                     untrusted_output: true,
                 },
             ],
-            ..Self::default()
-        }
+        );
+
+        catalog
     }
 
     pub fn register_lazy_namespace(
@@ -340,35 +374,165 @@ impl DynamicToolCatalog {
         namespace: impl Into<String>,
         tools: Vec<ToolDescriptor>,
     ) {
-        self.lazy_namespaces.insert(namespace.into(), tools);
+        self.register_lazy_category(namespace, "", tools);
+    }
+
+    pub fn register_lazy_category(
+        &mut self,
+        namespace: impl Into<String>,
+        description: impl Into<String>,
+        tools: Vec<ToolDescriptor>,
+    ) {
+        let ns = namespace.into();
+        if tools.is_empty() {
+            self.lazy_namespaces.remove(&ns);
+            self.lazy_namespace_descriptions.remove(&ns);
+            return;
+        }
+        let desc = description.into();
+        if !desc.trim().is_empty() {
+            self.lazy_namespace_descriptions.insert(ns.clone(), desc);
+        }
+        self.lazy_namespaces.insert(ns, tools);
     }
 
     pub fn discover_namespace(&mut self, namespace: &str) -> usize {
         if let Some(list) = self.lazy_namespaces.get(namespace) {
-            self.discovered_namespaces.insert(namespace.to_owned());
+            if self.discovered_namespaces.insert(namespace.to_owned()) {
+                self.discovered_order.push(namespace.to_owned());
+            }
             list.len()
         } else {
             0
         }
     }
 
+    /// Return all lazy categories that have at least one eligible tool in this turn.
+    pub fn available_categories(
+        &self,
+        sandbox_enabled: bool,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Vec<(String, String, usize)> {
+        self.lazy_namespaces
+            .iter()
+            .filter_map(|(ns, tools)| {
+                let count = tools
+                    .iter()
+                    .filter(|t| {
+                        (sandbox_enabled || !t.requires_sandbox)
+                            && allowed.is_none_or(|a| a.contains(&t.name))
+                    })
+                    .count();
+                if count == 0 {
+                    return None;
+                }
+                let desc = self
+                    .lazy_namespace_descriptions
+                    .get(ns)
+                    .cloned()
+                    .unwrap_or_default();
+                Some((ns.clone(), desc, count))
+            })
+            .collect()
+    }
+
+    /// Return names of lazy categories that have eligible tools and are not yet unlocked.
+    pub fn undiscovered_category_names(
+        &self,
+        sandbox_enabled: bool,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Vec<String> {
+        self.available_categories(sandbox_enabled, allowed)
+            .into_iter()
+            .filter(|(ns, _, _)| !self.discovered_namespaces.contains(ns))
+            .map(|(ns, _, _)| ns)
+            .collect()
+    }
+
+    /// Unlock one or more lazy categories, returning `(unlocked, not_found)`.
+    #[allow(clippy::type_complexity)]
+    pub fn discover_categories(
+        &mut self,
+        categories: &[String],
+        sandbox_enabled: bool,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> (Vec<(String, Vec<(String, String)>)>, Vec<String>) {
+        let mut unlocked = Vec::new();
+        let mut not_found = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for raw in categories {
+            let ns = raw.trim();
+            if ns.is_empty() || !seen.insert(ns.to_owned()) {
+                continue;
+            }
+            let Some(tools) = self.lazy_namespaces.get(ns) else {
+                not_found.push(ns.to_owned());
+                continue;
+            };
+            let visible: Vec<(String, String)> = tools
+                .iter()
+                .filter(|t| {
+                    (sandbox_enabled || !t.requires_sandbox)
+                        && allowed.is_none_or(|a| a.contains(&t.name))
+                })
+                .map(|t| (t.name.clone(), concise_tool_summary(&t.description)))
+                .collect();
+            if visible.is_empty() {
+                not_found.push(ns.to_owned());
+                continue;
+            }
+            if self.discovered_namespaces.insert(ns.to_owned()) {
+                self.discovered_order.push(ns.to_owned());
+            }
+            unlocked.push((ns.to_owned(), visible));
+        }
+
+        (unlocked, not_found)
+    }
+
     /// Return all visible tools for the current turn, automatically hiding sandbox tools
-    /// when `sandbox_enabled == false` (`BOTSEAT_SANDBOX_PROVIDER=none`).
+    /// when `sandbox_enabled == false` (`BOTSEAT_SANDBOX_PROVIDER=none`) and exposing
+    /// `DiscoverTools` whenever at least one lazy category is available.
     pub fn visible_tools(&self, sandbox_enabled: bool) -> Vec<ToolDescriptor> {
+        self.visible_tools_filtered(sandbox_enabled, None)
+    }
+
+    /// Filtered variant respecting `allowed_tools` while preserving `DiscoverTools` whenever
+    /// at least one lazy category contains an allowed tool, and appending discovered categories
+    /// in stable discovery order to maximize Prompt Cache hits.
+    pub fn visible_tools_filtered(
+        &self,
+        sandbox_enabled: bool,
+        allowed: Option<&BTreeSet<String>>,
+    ) -> Vec<ToolDescriptor> {
         let mut out: Vec<ToolDescriptor> = self
             .static_tools
             .iter()
-            .filter(|t| sandbox_enabled || !t.requires_sandbox)
+            .filter(|t| {
+                (sandbox_enabled || !t.requires_sandbox)
+                    && allowed.is_none_or(|a| a.contains(&t.name))
+            })
             .cloned()
             .collect();
-        for ns in &self.discovered_namespaces {
+
+        let has_lazy = !self
+            .available_categories(sandbox_enabled, allowed)
+            .is_empty();
+        if has_lazy {
+            out.push(tool_discover_tools());
+        }
+
+        for ns in &self.discovered_order {
             if let Some(extra) = self.lazy_namespaces.get(ns) {
-                out.extend(
-                    extra
-                        .iter()
-                        .filter(|t| sandbox_enabled || !t.requires_sandbox)
-                        .cloned(),
-                );
+                for tool in extra.iter().filter(|t| {
+                    (sandbox_enabled || !t.requires_sandbox)
+                        && allowed.is_none_or(|a| a.contains(&t.name))
+                }) {
+                    if !out.iter().any(|existing| existing.name == tool.name) {
+                        out.push(tool.clone());
+                    }
+                }
             }
         }
         out
@@ -382,6 +546,17 @@ impl DynamicToolCatalog {
             .iter()
             .chain(self.lazy_namespaces.values().flatten())
             .any(|t| t.name == tool_name && t.untrusted_output)
+    }
+}
+
+fn concise_tool_summary(description: &str) -> String {
+    let trimmed = description.trim();
+    let first_sentence = trimmed.split(". ").next().unwrap_or(trimmed).trim();
+    if first_sentence.chars().count() <= 140 {
+        first_sentence.to_owned()
+    } else {
+        let truncated: String = first_sentence.chars().take(137).collect();
+        format!("{truncated}...")
     }
 }
 
@@ -677,9 +852,16 @@ impl NativeAgentLoop {
                 cfg.compaction_reserve_tokens,
                 cfg.requested_max_output_tokens,
             );
-            let mut available_tools = self.catalog.visible_tools(sandbox_enabled);
+            let mut available_tools = self
+                .catalog
+                .visible_tools_filtered(sandbox_enabled, allowed_set.as_ref());
             if let Some(custom) = &self.custom_tools {
                 for extra in custom.extra_tools() {
+                    if let Some(ref allow) = allowed_set
+                        && !allow.contains(&extra.name)
+                    {
+                        continue;
+                    }
                     if let Some(slot) = available_tools.iter_mut().find(|t| t.name == extra.name) {
                         *slot = extra;
                     } else {
@@ -691,6 +873,11 @@ impl NativeAgentLoop {
                 match bridge.visible_plugin_tools(user_prompt).await {
                     Ok(ptools) => {
                         for pt in ptools {
+                            if let Some(ref allow) = allowed_set
+                                && !allow.contains(&pt.name)
+                            {
+                                continue;
+                            }
                             if !available_tools.iter().any(|t| t.name == pt.name) {
                                 available_tools.push(pt);
                             }
@@ -700,9 +887,6 @@ impl NativeAgentLoop {
                         warn!(error = %err, "Failed loading visible plugin tools for agent turn");
                     }
                 }
-            }
-            if let Some(ref allow) = allowed_set {
-                available_tools.retain(|t| allow.contains(&t.name));
             }
             let model_out = self
                 .model
@@ -931,13 +1115,95 @@ impl NativeAgentLoop {
         cfg: &AgentTurnConfig,
         sandbox_handle: Option<&SandboxInstanceHandle>,
     ) -> Result<ToolExecutionOutput, CoreError> {
-        if let Some(ref allow) = cfg.allowed_tools
-            && !allow.iter().any(|allowed| allowed == tool_name)
+        let is_discover_call = matches!(tool_name, DISCOVER_TOOLS_NAME | "discover_tools");
+        let sandbox_enabled = self.sandbox.exposes_sandbox_tools();
+        let allowed_set: Option<BTreeSet<String>> = cfg
+            .allowed_tools
+            .as_ref()
+            .map(|list| list.iter().cloned().collect());
+        if let Some(ref allow) = allowed_set
+            && !allow.contains(tool_name)
         {
-            return Err(CoreError::forbidden(
-                "tool_not_allowed",
-                format!("Tool '{tool_name}' is not permitted in this turn's allowedTools policy"),
-            ));
+            let allow_discover = is_discover_call
+                && !self
+                    .catalog
+                    .available_categories(sandbox_enabled, Some(allow))
+                    .is_empty();
+            if !allow_discover {
+                return Err(CoreError::forbidden(
+                    "tool_not_allowed",
+                    format!(
+                        "Tool '{tool_name}' is not permitted in this turn's allowedTools policy"
+                    ),
+                ));
+            }
+        }
+
+        if is_discover_call {
+            let mut requested: Vec<String> = Vec::new();
+            if let Some(arr) = args.get("categories").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        requested.push(s.to_owned());
+                    }
+                }
+            }
+            for key in ["category", "namespace"] {
+                if let Some(s) = args.get(key).and_then(Value::as_str) {
+                    requested.push(s.to_owned());
+                }
+            }
+            if requested.is_empty() {
+                let available: Vec<Value> = self
+                    .catalog
+                    .available_categories(sandbox_enabled, allowed_set.as_ref())
+                    .into_iter()
+                    .map(|(cat, desc, count)| {
+                        json!({
+                            "category": cat,
+                            "description": desc,
+                            "toolCount": count,
+                        })
+                    })
+                    .collect();
+                return Ok(ToolExecutionOutput::text(
+                    json!({
+                        "ok": false,
+                        "error": "Provide at least one category name in 'categories'",
+                        "availableCategories": available,
+                    })
+                    .to_string(),
+                ));
+            }
+
+            let (unlocked, not_found) =
+                self.catalog
+                    .discover_categories(&requested, sandbox_enabled, allowed_set.as_ref());
+            let unlocked_json: Vec<Value> = unlocked
+                .into_iter()
+                .map(|(cat, tools)| {
+                    json!({
+                        "category": cat,
+                        "tools": tools
+                            .into_iter()
+                            .map(|(name, summary)| json!({ "name": name, "summary": summary }))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let remaining = self
+                .catalog
+                .undiscovered_category_names(sandbox_enabled, allowed_set.as_ref());
+            let mut resp = json!({
+                "ok": !unlocked_json.is_empty(),
+                "unlocked": unlocked_json,
+                "remainingCategories": remaining,
+                "note": "Full JSON parameter schemas for unlocked tools are now available in the next step.",
+            });
+            if !not_found.is_empty() {
+                resp["notFound"] = json!(not_found);
+            }
+            return Ok(ToolExecutionOutput::text(resp.to_string()));
         }
 
         if let Some(custom) = &self.custom_tools
@@ -960,17 +1226,6 @@ impl NativeAgentLoop {
                 "send_to_user_not_bound",
                 "SendToUser is not bound to a delivery channel handler in this turn",
             ));
-        }
-
-        if tool_name == "discover_tools" {
-            let ns = args
-                .get("namespace")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            let count = self.catalog.discover_namespace(ns);
-            return Ok(ToolExecutionOutput::text(format!(
-                "Discovered {count} tool(s) in namespace '{ns}'"
-            )));
         }
 
         if tool_name == "WebFetch" {
@@ -1578,5 +1833,176 @@ mod avatar_vision_tests {
         assert!(tool_msg.content.contains("image/png"));
         assert_eq!(tool_msg.images.len(), 1);
         assert_eq!(tool_msg.images[0].mime_type, "image/png");
+    }
+
+    struct LazyDisclosureModel {
+        seen_tool_names: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ModelTurnProvider for LazyDisclosureModel {
+        async fn next_turn(&self, input: &ModelTurnInput) -> Result<ModelTurnOutput, CoreError> {
+            let mut guard = self.seen_tool_names.lock().unwrap();
+            let step = guard.len();
+            guard.push(
+                input
+                    .available_tools
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect(),
+            );
+            match step {
+                0 => Ok(ModelTurnOutput {
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "call_disc_1".to_owned(),
+                        tool_name: DISCOVER_TOOLS_NAME.to_owned(),
+                        arguments: json!({ "categories": ["workspace_admin"] }),
+                    }],
+                    estimated_tokens_used: 32,
+                    ..ModelTurnOutput::default()
+                }),
+                1 => Ok(ModelTurnOutput {
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "call_usage_1".to_owned(),
+                        tool_name: "GetTokenUsage".to_owned(),
+                        arguments: json!({ "period": "today" }),
+                    }],
+                    estimated_tokens_used: 32,
+                    ..ModelTurnOutput::default()
+                }),
+                _ => Ok(ModelTurnOutput {
+                    assistant_text: Some("Today's total usage is 4200 tokens.".to_owned()),
+                    estimated_tokens_used: 32,
+                    ..ModelTurnOutput::default()
+                }),
+            }
+        }
+    }
+
+    struct MockUsageCustomHandler;
+
+    #[async_trait]
+    impl CustomToolHandler for MockUsageCustomHandler {
+        fn extra_tools(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+
+        async fn handle_tool(
+            &self,
+            _call_id: &str,
+            tool_name: &str,
+            args: &Value,
+            _cfg: &AgentTurnConfig,
+        ) -> Result<Option<String>, CoreError> {
+            if tool_name == "GetTokenUsage" {
+                return Ok(Some(
+                    json!({
+                        "ok": true,
+                        "period": args.get("period").and_then(Value::as_str).unwrap_or("30d"),
+                        "summary": { "totalTokens": 4200 }
+                    })
+                    .to_string(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn progressive_disclosure_unlocks_requested_category_on_demand_preserving_prefix() {
+        let model = Arc::new(LazyDisclosureModel {
+            seen_tool_names: Mutex::new(Vec::new()),
+        });
+        let mut agent_loop =
+            NativeAgentLoop::new(model.clone(), Arc::new(crate::sandbox::NoneDriver))
+                .with_custom_tool_handler(Arc::new(MockUsageCustomHandler));
+
+        agent_loop.catalog_mut().register_lazy_category(
+            "workspace_admin",
+            "Manage bots and query workspace token usage.",
+            vec![ToolDescriptor {
+                name: "GetTokenUsage".to_owned(),
+                namespace: "admin".to_owned(),
+                description: "Query real workspace token usage.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "period": { "type": "string" } }
+                }),
+                requires_sandbox: false,
+                untrusted_output: false,
+            }],
+        );
+        agent_loop.catalog_mut().register_lazy_category(
+            "profile_config",
+            "Update bot profile and avatar.",
+            vec![ToolDescriptor {
+                name: "UpdateAvatar".to_owned(),
+                namespace: "profile".to_owned(),
+                description: "Update avatar photo.".to_owned(),
+                parameters: json!({ "type": "object", "properties": {} }),
+                requires_sandbox: false,
+                untrusted_output: false,
+            }],
+        );
+
+        let out = agent_loop
+            .run_turn(
+                &AgentTurnConfig::default(),
+                "Analyze today's token usage",
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("multi-step progressive disclosure turn succeeds");
+        assert_eq!(out.final_text, "Today's total usage is 4200 tokens.");
+        assert_eq!(out.steps_executed, 3);
+
+        let seen = model.seen_tool_names.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        // Step 1: only core tools + DiscoverTools (no GetTokenUsage, no UpdateAvatar, no browser_*)
+        assert!(seen[0].iter().any(|t| t == DISCOVER_TOOLS_NAME));
+        assert!(!seen[0].iter().any(|t| t == "GetTokenUsage"));
+        assert!(!seen[0].iter().any(|t| t == "UpdateAvatar"));
+        assert!(!seen[0].iter().any(|t| t == "browser_navigate"));
+
+        // Step 2: prefix identical for Prompt Cache stability, with GetTokenUsage appended at end
+        assert_eq!(&seen[1][..seen[0].len()], &seen[0][..]);
+        assert!(seen[1].iter().any(|t| t == "GetTokenUsage"));
+        assert!(!seen[1].iter().any(|t| t == "UpdateAvatar"));
+    }
+
+    #[test]
+    fn dynamic_tool_catalog_hides_discover_tools_when_no_lazy_categories_eligible() {
+        let mut catalog = DynamicToolCatalog::with_defaults();
+        // With sandbox disabled, default `browser` lazy category has 0 eligible tools -> no DiscoverTools
+        let no_sandbox = catalog.visible_tools(false);
+        assert!(!no_sandbox.iter().any(|t| t.name == DISCOVER_TOOLS_NAME));
+        assert!(!no_sandbox.iter().any(|t| t.name == "browser_navigate"));
+
+        // With sandbox enabled, `browser` is lazy: Shell/ReadFile stay direct, browser_* stays hidden until discovered
+        let with_sandbox = catalog.visible_tools(true);
+        assert!(with_sandbox.iter().any(|t| t.name == "Shell"));
+        assert!(with_sandbox.iter().any(|t| t.name == DISCOVER_TOOLS_NAME));
+        assert!(!with_sandbox.iter().any(|t| t.name == "browser_navigate"));
+
+        let (unlocked, not_found) =
+            catalog.discover_categories(&["browser".to_owned()], true, None);
+        assert!(not_found.is_empty());
+        assert_eq!(unlocked.len(), 1);
+        assert_eq!(unlocked[0].1.len(), 5);
+        assert!(
+            catalog
+                .visible_tools(true)
+                .iter()
+                .any(|t| t.name == "browser_navigate")
+        );
+
+        // allowed_tools filtering preserves DiscoverTools only when an allowed tool sits in a lazy category
+        let mut allowed_only_shell = BTreeSet::new();
+        allowed_only_shell.insert("Shell".to_owned());
+        let restricted = catalog.visible_tools_filtered(true, Some(&allowed_only_shell));
+        assert_eq!(restricted.len(), 1);
+        assert_eq!(restricted[0].name, "Shell");
     }
 }
