@@ -984,6 +984,52 @@ pub fn render_plain_fallback(markdown: &str) -> String {
     result
 }
 
+/// Returns true when an MCP tool name is a recognized outbound message/notification sender whose
+/// text fields should degrade rich fenced blocks (`Spec 016` §2.3.5). Arbitrary MCP tools are left
+/// completely untouched.
+pub fn is_recognized_outbound_message_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let short = lower.rsplit(':').next().unwrap_or(lower.as_str());
+    matches!(
+        short,
+        "deliver_message"
+            | "send_message"
+            | "deliver_notification"
+            | "send_text"
+            | "send_direct_message"
+            | "post_message"
+            | "reply_message"
+            | "send_reply"
+    )
+}
+
+/// Degrade top-level outbound text fields (`text`, `body`, `content`, `message`) inside a JSON
+/// payload object before sending through an external messaging transport.
+pub fn degrade_outbound_payload(payload: &Value) -> Value {
+    let Some(obj) = payload.as_object() else {
+        return payload.clone();
+    };
+    let mut next = obj.clone();
+    for key in ["text", "body", "content", "message"] {
+        if let Some(raw) = next.get(key).and_then(Value::as_str) {
+            let degraded = render_plain_fallback(raw);
+            if degraded != raw {
+                next.insert(key.to_owned(), Value::String(degraded));
+            }
+        }
+    }
+    Value::Object(next)
+}
+
+/// Degrade text fields ONLY when `tool_name` is a recognized outbound messaging/notification tool;
+/// leaves all other MCP tool arguments verbatim.
+pub fn degrade_recognized_mcp_tool_args(tool_name: &str, args: &Value) -> Value {
+    if !is_recognized_outbound_message_tool(tool_name) {
+        return args.clone();
+    }
+    degrade_outbound_payload(args)
+}
+
 /// Convert a validated `ChartSpec` into a readable "title + label: value" text list.
 pub fn chart_fallback_text(spec: &ChartSpec) -> String {
     let mut lines = Vec::new();
@@ -1561,5 +1607,22 @@ mod tests {
             trailing_count >= 1,
             "expected trailing-comma sample, got {trailing_count}"
         );
+    }
+
+    #[test]
+    fn degrades_recognized_mcp_message_tools_only_and_preserves_arbitrary_tools() {
+        let rich_text = "汇总：\n```chart\n{\"type\":\"hbar\",\"unit\":\"GB\",\"data\":[{\"label\":\"M4\",\"value\":128}]}\n```\n```html-preview\n<div>hi</div>\n```";
+        let args = serde_json::json!({ "text": rich_text, "chatId": "c1" });
+
+        let degraded = degrade_recognized_mcp_tool_args("custom:send_message", &args);
+        let text = degraded["text"].as_str().unwrap();
+        assert!(text.contains("- M4：128 GB"));
+        assert!(text.contains(HTML_PREVIEW_FALLBACK_TEXT));
+        assert!(!text.contains("```chart"));
+        assert!(!text.contains("```html-preview"));
+
+        // Arbitrary non-messaging MCP tool MUST NOT have its arguments altered
+        let untouched = degrade_recognized_mcp_tool_args("fs:write_file", &args);
+        assert_eq!(untouched, args);
     }
 }

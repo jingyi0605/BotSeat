@@ -239,11 +239,9 @@ impl PluginNotificationDispatcher {
                         .and_then(Value::as_str)
                         .unwrap_or("BotSeat Notification")
                         .to_owned(),
-                    body: payload
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    body: botseat_core::chat::render_plain_fallback(
+                        payload.get("body").and_then(Value::as_str).unwrap_or(""),
+                    ),
                     occurred_at: now,
                 },
             };

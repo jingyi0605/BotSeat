@@ -62,6 +62,19 @@ pub fn sanitize_feature_settings_for_space(
     Value::Object(map)
 }
 
+/// Read `features.streamBotReplies` (defaults to `true` when unset).
+pub async fn is_stream_bot_replies_enabled(pool: &sqlx::PgPool) -> bool {
+    let repo = IdentityRepo::new(pool.clone());
+    match repo.get_setting(SettingsNamespace::Features).await {
+        Ok(Some(setting)) => setting
+            .value
+            .get("streamBotReplies")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
 /// `GET /api/v0/feature-settings`
 pub async fn get_feature_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let repo = IdentityRepo::new(state.pool.clone());

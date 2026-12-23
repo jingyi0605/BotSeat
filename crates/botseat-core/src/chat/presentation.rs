@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::chat::rich_content::{
+    ChartSpec, DataTableSpec, StatItem, chart_fallback_text, datatable_fallback_text,
+    parse_chart_spec_value, parse_datatable_spec_value, stat_tiles_fallback_text,
+    validate_stat_items,
+};
 use crate::enums::ChannelKind;
 use crate::error::CoreError;
 
@@ -99,6 +104,15 @@ pub enum PresentationBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         items: Vec<RankedMediaItem>,
+    },
+    Chart {
+        spec: Box<ChartSpec>,
+    },
+    DataTable {
+        spec: Box<DataTableSpec>,
+    },
+    StatTiles {
+        items: Vec<StatItem>,
     },
 }
 
@@ -403,7 +417,7 @@ pub fn resolve_and_validate_presentation(
     }
 
     let mut blocks = Vec::with_capacity(raw_blocks.len());
-    for raw_block in raw_blocks {
+    for (block_idx, raw_block) in raw_blocks.iter().enumerate() {
         let bobj = raw_block.as_object().ok_or_else(|| {
             CoreError::validation("presentation_invalid", "Each block must be a JSON object")
         })?;
@@ -530,6 +544,104 @@ pub fn resolve_and_validate_presentation(
                     title: bobj.get("title").and_then(Value::as_str).map(str::to_owned),
                     items,
                 });
+            }
+            "chart" => {
+                let spec_val = bobj.get("spec").ok_or_else(|| {
+                    CoreError::validation(
+                        "presentation_invalid",
+                        format!("chart block {block_idx}: spec is required"),
+                    )
+                    .with_details(serde_json::json!({
+                        "field": format!("blocks[{block_idx}].spec")
+                    }))
+                })?;
+                let spec = parse_chart_spec_value(spec_val).map_err(|err| {
+                    let sub_field = err
+                        .details()
+                        .and_then(|d| d.get("field"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("spec");
+                    let field_path = if sub_field == "chart" {
+                        format!("blocks[{block_idx}].spec")
+                    } else {
+                        format!("blocks[{block_idx}].spec.{sub_field}")
+                    };
+                    CoreError::validation(
+                        "presentation_invalid",
+                        format!("chart block {block_idx}: {}", err.message()),
+                    )
+                    .with_details(serde_json::json!({ "field": field_path }))
+                })?;
+                blocks.push(PresentationBlock::Chart {
+                    spec: Box::new(spec),
+                });
+            }
+            "data_table" => {
+                let spec_val = bobj.get("spec").ok_or_else(|| {
+                    CoreError::validation(
+                        "presentation_invalid",
+                        format!("data_table block {block_idx}: spec is required"),
+                    )
+                    .with_details(serde_json::json!({
+                        "field": format!("blocks[{block_idx}].spec")
+                    }))
+                })?;
+                let spec = parse_datatable_spec_value(spec_val).map_err(|err| {
+                    let sub_field = err
+                        .details()
+                        .and_then(|d| d.get("field"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("spec");
+                    let field_path = if sub_field == "datatable" {
+                        format!("blocks[{block_idx}].spec")
+                    } else {
+                        format!("blocks[{block_idx}].spec.{sub_field}")
+                    };
+                    CoreError::validation(
+                        "presentation_invalid",
+                        format!("data_table block {block_idx}: {}", err.message()),
+                    )
+                    .with_details(serde_json::json!({ "field": field_path }))
+                })?;
+                blocks.push(PresentationBlock::DataTable {
+                    spec: Box::new(spec),
+                });
+            }
+            "stat_tiles" => {
+                let items_val = bobj.get("items").ok_or_else(|| {
+                    CoreError::validation(
+                        "presentation_invalid",
+                        format!("stat_tiles block {block_idx}: items array is required"),
+                    )
+                    .with_details(serde_json::json!({
+                        "field": format!("blocks[{block_idx}].items")
+                    }))
+                })?;
+                let items: Vec<StatItem> =
+                    serde_json::from_value(items_val.clone()).map_err(|e| {
+                        CoreError::validation(
+                            "presentation_invalid",
+                            format!("stat_tiles block {block_idx}: invalid items: {e}"),
+                        )
+                        .with_details(serde_json::json!({
+                            "field": format!("blocks[{block_idx}].items")
+                        }))
+                    })?;
+                validate_stat_items(&items).map_err(|err| {
+                    let sub_field = err
+                        .details()
+                        .and_then(|d| d.get("field"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("items");
+                    CoreError::validation(
+                        "presentation_invalid",
+                        format!("stat_tiles block {block_idx}: {}", err.message()),
+                    )
+                    .with_details(serde_json::json!({
+                        "field": format!("blocks[{block_idx}].{sub_field}")
+                    }))
+                })?;
+                blocks.push(PresentationBlock::StatTiles { items });
             }
             other => {
                 return Err(CoreError::validation(
@@ -682,6 +794,15 @@ pub fn presentation_fallback_text(payload: &PresentationPayload) -> String {
                 }
                 sections.push(lines.join("\n"));
             }
+            PresentationBlock::Chart { spec } => {
+                sections.push(chart_fallback_text(spec));
+            }
+            PresentationBlock::DataTable { spec } => {
+                sections.push(datatable_fallback_text(spec));
+            }
+            PresentationBlock::StatTiles { items } => {
+                sections.push(stat_tiles_fallback_text(items));
+            }
         }
     }
     sections.join("\n\n")
@@ -755,5 +876,73 @@ mod tests {
         let err =
             resolve_and_validate_presentation(ChannelKind::BotDm, &missing, &index).unwrap_err();
         assert_eq!(err.code(), "presentation_reference_unresolved");
+    }
+
+    #[test]
+    fn validates_and_renders_fallback_for_chart_data_table_and_stat_tiles_blocks() {
+        let index = PlaceReferenceIndex::default();
+        let card = json!({
+            "version": 1,
+            "title": "Q4 Report",
+            "blocks": [
+                {
+                    "type": "chart",
+                    "spec": {
+                        "type": "hbar",
+                        "title": "Memory",
+                        "unit": "GB",
+                        "data": [
+                            { "label": "Mac Studio", "value": 192, "highlight": true },
+                            { "label": "Mac mini", "value": 64 }
+                        ]
+                    }
+                },
+                {
+                    "type": "data_table",
+                    "spec": {
+                        "columns": [
+                            { "key": "k", "label": "Workflow" },
+                            { "key": "p", "label": "Progress", "type": "progress" }
+                        ],
+                        "rows": [{ "k": "Spec 016", "p": 90 }]
+                    }
+                },
+                {
+                    "type": "stat_tiles",
+                    "items": [
+                        { "label": "Active Bots", "value": 6, "delta": 2, "deltaTone": "positive" }
+                    ]
+                }
+            ]
+        });
+
+        let resolved =
+            resolve_and_validate_presentation(ChannelKind::BotDm, &card, &index).unwrap();
+        assert_eq!(resolved.blocks.len(), 3);
+        let fallback = presentation_fallback_text(&resolved);
+        assert!(fallback.contains("Mac Studio：192 GB"));
+        assert!(fallback.contains("| Workflow | Progress |"));
+        assert!(fallback.contains("Active Bots：6（+2）"));
+
+        // Invalid series length returns presentation_invalid with details.field
+        let bad = json!({
+            "version": 1,
+            "blocks": [{
+                "type": "chart",
+                "spec": {
+                    "type": "line",
+                    "categories": ["A", "B"],
+                    "series": [{ "name": "S", "values": [1] }]
+                }
+            }]
+        });
+        let err = resolve_and_validate_presentation(ChannelKind::BotDm, &bad, &index).unwrap_err();
+        assert_eq!(err.code(), "presentation_invalid");
+        assert_eq!(
+            err.details()
+                .and_then(|d| d.get("field"))
+                .and_then(Value::as_str),
+            Some("blocks[0].spec.series[0].values")
+        );
     }
 }

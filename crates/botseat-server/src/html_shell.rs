@@ -62,8 +62,10 @@ html, body {
       "<script>(function(){" +
       "var lastH=0,timerId=0;" +
       "function measure(){" +
-      "var d=document.documentElement,b=document.body;" +
-      "return Math.max(d?d.scrollHeight:0,b?b.scrollHeight:0,80);" +
+      "var b=document.body;" +
+      "if(!b)return 80;" +
+      "var r=b.getBoundingClientRect();" +
+      "return Math.max(Math.ceil(r?r.height:0),b.offsetHeight||0,b.scrollHeight||0,80);" +
       "}" +
       "function sendHeight(){" +
       "timerId=0;var h=measure();" +
@@ -108,7 +110,7 @@ html, body {
 
   function wrapDocument(html, themeCss) {
     var baseStyle =
-      "<style id=\"bs-base\">html,body{margin:0;padding:0;box-sizing:border-box;background:transparent;" +
+      "<style id=\"bs-base\">html,body{margin:0;padding:0;height:auto;box-sizing:border-box;background:transparent;" +
       "font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}" +
       (themeCss ? ":root{" + sanitizeThemeCss(themeCss) + "}" : "") +
       "</style>";

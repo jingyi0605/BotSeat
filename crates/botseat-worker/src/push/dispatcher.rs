@@ -104,6 +104,7 @@ impl PushNotificationDispatcher {
 
             let badge = compute_unread_badge_count(&self.pool).await?;
             let is_badge_sync = parsed.kind == "badge-sync";
+            let plain_body = prepare_push_body(parsed.body.as_deref());
 
             let mut any_transient_error: Option<String> = None;
             let mut any_sent = false;
@@ -130,7 +131,7 @@ impl PushNotificationDispatcher {
                                 ),
                                 topic: device.apns_topic.clone(),
                                 title: parsed.title.clone(),
-                                body: parsed.body.clone(),
+                                body: plain_body.clone(),
                                 badge,
                                 silent_badge_sync: is_badge_sync,
                                 extra: parsed.data.clone(),
@@ -144,7 +145,7 @@ impl PushNotificationDispatcher {
                             fcm.send(&FcmNotification {
                                 device_token: device.token.clone(),
                                 title: parsed.title.clone(),
-                                body: parsed.body.clone(),
+                                body: plain_body.clone(),
                                 badge,
                                 silent_badge_sync: is_badge_sync,
                                 data: parsed.data.clone(),
@@ -473,4 +474,24 @@ pub async fn compute_unread_badge_count(pool: &PgPool) -> Result<i64, DbError> {
     .fetch_one(pool)
     .await?;
     Ok(count)
+}
+
+fn prepare_push_body(body: Option<&str>) -> Option<String> {
+    body.map(botseat_core::chat::render_plain_fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_push_body;
+
+    #[test]
+    fn push_body_degrades_rich_blocks_before_delivery() {
+        let raw = "周报：\n```chart\n{\"type\":\"hbar\",\"title\":\"内存\",\"unit\":\"GB\",\"data\":[{\"label\":\"Mac Studio\",\"value\":192}]}\n```\n```html-preview\n<div>card</div>\n```";
+        let out = prepare_push_body(Some(raw)).expect("push body");
+        assert!(out.contains("Mac Studio：192 GB"), "got: {out}");
+        assert!(out.contains("[HTML 内容，请在 BotSeat 中查看]"));
+        assert!(!out.contains("```chart"));
+        assert!(!out.contains("```html-preview"));
+        assert_eq!(prepare_push_body(None), None);
+    }
 }

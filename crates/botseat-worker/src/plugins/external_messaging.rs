@@ -396,10 +396,16 @@ impl ExternalDeliveryService {
                 .ok_or_else(|| CoreError::not_found("delivery_not_found", "Delivery missing"));
         };
 
+        let degraded_payload = botseat_core::chat::degrade_outbound_payload(&payload);
         // Call transport with hard 60s timeout; timeout or unparseable -> `uncertain` (NEVER resent!)
         let outcome = tokio::time::timeout(
             self.call_timeout,
-            transport.deliver(connection_id, external_chat_id, delivery_key, &payload),
+            transport.deliver(
+                connection_id,
+                external_chat_id,
+                delivery_key,
+                &degraded_payload,
+            ),
         )
         .await;
 

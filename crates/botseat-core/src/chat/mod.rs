@@ -30,10 +30,11 @@ pub use rich_content::{
     DataTableCellType, DataTableColumn, DataTableSpec, DeltaTone, HTML_PREVIEW_FALLBACK_TEXT,
     INVALID_RICH_BLOCK_FALLBACK_TEXT, RadarIndicator, RichBlockKind, RichMarkdownSegment,
     ScatterPoint, SemanticTone, StatItem, StatValue, chart_fallback_text, datatable_fallback_text,
-    parse_chart_spec_str, parse_chart_spec_value, parse_datatable_spec_str,
-    parse_datatable_spec_value, render_plain_fallback, scan_rich_markdown,
-    stat_tiles_fallback_text, strip_trailing_commas, validate_chart_spec, validate_datatable_spec,
-    validate_stat_items,
+    degrade_outbound_payload, degrade_recognized_mcp_tool_args,
+    is_recognized_outbound_message_tool, parse_chart_spec_str, parse_chart_spec_value,
+    parse_datatable_spec_str, parse_datatable_spec_value, render_plain_fallback,
+    scan_rich_markdown, stat_tiles_fallback_text, strip_trailing_commas, validate_chart_spec,
+    validate_datatable_spec, validate_stat_items,
 };
 pub use silent_reply::{
     MAX_REPLY_PREVIEW_CHARS, SilentReplyResult, may_be_silent_reply_prefix,
