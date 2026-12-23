@@ -30,6 +30,17 @@ function formatStatDelta(delta: number | string): string {
   return delta;
 }
 
+const STAT_COLOR_SLOTS = ["blue", "emerald", "violet", "amber", "cyan", "rose"] as const;
+type StatColorSlot = (typeof STAT_COLOR_SLOTS)[number];
+
+function resolveTileColorSlot(
+  idx: number,
+  explicitDeltaTone?: DeltaTone,
+): StatColorSlot {
+  if (explicitDeltaTone === "negative") return "rose";
+  return STAT_COLOR_SLOTS[idx % STAT_COLOR_SLOTS.length]!;
+}
+
 export const StatTiles: React.FC<StatTilesProps> = ({ items, title, subtitle }) => {
   return (
     <section
@@ -47,8 +58,14 @@ export const StatTiles: React.FC<StatTilesProps> = ({ items, title, subtitle }) 
         {items.map((item, idx) => {
           const deltaTone =
             item.delta !== undefined ? resolveDeltaTone(item.delta, item.deltaTone) : null;
+          const colorSlot = resolveTileColorSlot(idx, item.deltaTone);
           return (
-            <div key={`${item.label}-${idx}`} className="bs-stat-tile" data-testid="rich-stat-tile">
+            <div
+              key={`${item.label}-${idx}`}
+              className="bs-stat-tile"
+              data-testid="rich-stat-tile"
+              data-color-slot={colorSlot}
+            >
               <div className="bs-stat-label">{item.label}</div>
               <div className="bs-stat-value-row">
                 <span className="bs-stat-value">{String(item.value)}</span>

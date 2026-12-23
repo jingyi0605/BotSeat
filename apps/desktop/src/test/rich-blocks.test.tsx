@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ChartBlock } from "../features/rich/ChartBlock";
 import { DataTableBlock } from "../features/rich/DataTableBlock";
+import { readChartThemePalette } from "../features/rich/echartsTheme";
 import { StatTiles } from "../features/rich/StatTiles";
 import { RICH_MESSAGES } from "../i18n/rich";
 import { applyThemeToDocument } from "../lib/theme";
@@ -199,5 +200,51 @@ describe("Spec 016 Tasks 3.1 & 3.2 — ChartBlock, DataTableBlock & StatTiles", 
     expect(Object.keys(RICH_MESSAGES["zh-CN"]).sort()).toEqual(
       Object.keys(RICH_MESSAGES["en-US"]).sort(),
     );
+  });
+
+  it("promotes monochrome black UI accent to vivid chart colors and assigns colorful stat tile slots", () => {
+    applyThemeToDocument({
+      appearance: "light",
+      accent: "black",
+      glassDisabled: false,
+      glassBackend: "css-fallback",
+      locale: "zh-CN",
+    });
+    document.documentElement.style.setProperty("--accent", "#171717");
+
+    const lightPalette = readChartThemePalette(document.documentElement);
+    expect(lightPalette.accent).toBe("#2563EB");
+    expect(lightPalette.categorical[0]).toBe("#2563EB");
+    expect(lightPalette.categorical.length).toBeGreaterThanOrEqual(6);
+
+    applyThemeToDocument({
+      appearance: "dark",
+      accent: "black",
+      glassDisabled: false,
+      glassBackend: "css-fallback",
+      locale: "zh-CN",
+    });
+    document.documentElement.style.setProperty("--accent", "#f5f5f5");
+    const darkPalette = readChartThemePalette(document.documentElement);
+    expect(darkPalette.accent).toBe("#60A5FA");
+
+    render(
+      <StatTiles
+        title="今日 Token 用量概览"
+        items={[
+          { label: "总消耗", value: "1.52M", unit: "tokens" },
+          { label: "活跃机器人", value: 11, unit: "个" },
+          { label: "较昨日", value: "+18%", delta: "+18%", deltaTone: "positive" },
+          { label: "超时率", value: "0.8%", delta: "-0.3%", deltaTone: "negative" },
+        ]}
+      />,
+    );
+    const tiles = screen.getAllByTestId("rich-stat-tile");
+    expect(tiles[0]).toHaveAttribute("data-color-slot", "blue");
+    expect(tiles[1]).toHaveAttribute("data-color-slot", "emerald");
+    expect(tiles[2]).toHaveAttribute("data-color-slot", "violet");
+    expect(tiles[3]).toHaveAttribute("data-color-slot", "rose");
+
+    document.documentElement.style.removeProperty("--accent");
   });
 });

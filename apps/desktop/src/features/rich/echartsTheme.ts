@@ -6,9 +6,48 @@ function readVar(styles: CSSStyleDeclaration | null, name: string, fallback: str
 }
 
 /**
+ * Detect pure monochrome/near-gray colors (such as the default `black` UI accent `#171717`
+ * or `#f5f5f5`) so charts never render dull black-and-white bars or series.
+ */
+function isAchromaticColor(color: string): boolean {
+  const trimmed = color.trim().toLowerCase();
+  let r: number;
+  let g: number;
+  let b: number;
+
+  const hex = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
+  if (hex) {
+    const digits = hex[1]!;
+    if (digits.length === 3) {
+      r = parseInt(digits[0]! + digits[0]!, 16);
+      g = parseInt(digits[1]! + digits[1]!, 16);
+      b = parseInt(digits[2]! + digits[2]!, 16);
+    } else {
+      r = parseInt(digits.slice(0, 2), 16);
+      g = parseInt(digits.slice(2, 4), 16);
+      b = parseInt(digits.slice(4, 6), 16);
+    }
+    return Math.max(r, g, b) - Math.min(r, g, b) < 20;
+  }
+
+  const rgb = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (rgb) {
+    r = Number(rgb[1]);
+    g = Number(rgb[2]);
+    b = Number(rgb[3]);
+    return Math.max(r, g, b) - Math.min(r, g, b) < 20;
+  }
+
+  return false;
+}
+
+/**
  * Read active theme and accent colors directly from semantic CSS tokens.
  * Re-read on every theme/accent change and passed into `buildEChartsOption`,
  * avoiding ECharts registered themes or `setTheme()`.
+ *
+ * When the active UI accent is monochrome (`black`), charts automatically promote to a vivid
+ * chromatic primary and 8-color palette so data visualizations stay bright and readable.
  */
 export function readChartThemePalette(target?: HTMLElement | null): ChartThemePalette {
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -17,9 +56,16 @@ export function readChartThemePalette(target?: HTMLElement | null): ChartThemePa
   const el = target ?? document.documentElement;
   const styles = window.getComputedStyle(el);
   const isDark = document.documentElement.dataset.theme === "dark";
+  const accentName = document.documentElement.dataset.accent;
 
-  const accent = readVar(styles, "--accent", DEFAULT_CHART_PALETTE.accent);
-  const neutral = readVar(styles, "--chart-neutral", isDark ? "#3a3d47" : "#d1d5db");
+  const rawAccent = readVar(styles, "--accent", DEFAULT_CHART_PALETTE.accent);
+  const vividDefaultAccent = isDark ? "#60A5FA" : "#2563EB";
+  const accent =
+    !accentName || accentName === "black" || isAchromaticColor(rawAccent)
+      ? vividDefaultAccent
+      : rawAccent;
+
+  const neutral = readVar(styles, "--chart-neutral", isDark ? "#475569" : "#CBD5E1");
   const textPrimary = readVar(styles, "--text-primary", DEFAULT_CHART_PALETTE.textPrimary);
   const textSecondary = readVar(styles, "--text-secondary", DEFAULT_CHART_PALETTE.textSecondary);
   const borderHairline = readVar(styles, "--border-hairline", DEFAULT_CHART_PALETTE.borderHairline);
@@ -30,8 +76,26 @@ export function readChartThemePalette(target?: HTMLElement | null): ChartThemePa
   const statusInfo = readVar(styles, "--status-info-dot", DEFAULT_CHART_PALETTE.statusInfo);
 
   const baseCandidates = isDark
-    ? [accent, statusInfo, statusSuccess, statusWarning, "#a78bfa", "#f472b6", "#22d3ee"]
-    : [accent, statusInfo, statusSuccess, statusWarning, "#7b4fd1", "#db2777", "#0891b2"];
+    ? [
+        accent,
+        "#60A5FA",
+        "#34D399",
+        "#FBBF24",
+        "#A78BFA",
+        "#F472B6",
+        "#22D3EE",
+        "#FB923C",
+      ]
+    : [
+        accent,
+        "#2563EB",
+        "#10B981",
+        "#F59E0B",
+        "#8B5CF6",
+        "#EC4899",
+        "#06B6D4",
+        "#F97316",
+      ];
 
   const categorical: string[] = [];
   for (const color of baseCandidates) {
