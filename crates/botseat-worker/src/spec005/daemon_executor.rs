@@ -324,21 +324,26 @@ impl DaemonBotRunExecutor {
         Arc::new(bridge)
     }
 
+    /// Loads the recent channel transcript as model messages. When `peer_view_bot_id` is set
+    /// (agent-to-agent channels), messages authored by other bots are presented as `user` turns
+    /// prefixed with the sender name, so the running bot does not mistake them for its own words.
     async fn load_recent_channel_history(
         &self,
         channel_id: Uuid,
         limit: i64,
+        peer_view_bot_id: Option<Uuid>,
     ) -> Result<(Vec<AgentTurnMessage>, String), DbError> {
         let rows = sqlx::query(
             r#"
-            SELECT sender_kind, content
+            SELECT recent.sender_kind, recent.sender_bot_id, recent.content, b.name AS sender_name
             FROM (
-                SELECT sequence, sender_kind, content
+                SELECT sequence, sender_kind, sender_bot_id, content
                 FROM channel_messages
                 WHERE channel_id = $1
                 ORDER BY sequence DESC
                 LIMIT $2
             ) recent
+            LEFT JOIN bots b ON b.id = recent.sender_bot_id
             ORDER BY recent.sequence ASC
             "#,
         )
@@ -350,7 +355,21 @@ impl DaemonBotRunExecutor {
         let mut msgs = Vec::with_capacity(rows.len());
         for row in rows {
             let sender: String = row.try_get("sender_kind")?;
+            let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
             let content: String = row.try_get("content")?;
+            let is_peer = sender == "agent"
+                && peer_view_bot_id.is_some()
+                && sender_bot_id.is_some()
+                && sender_bot_id != peer_view_bot_id;
+            if is_peer {
+                let name: Option<String> = row.try_get("sender_name")?;
+                let name = name.unwrap_or_else(|| "Another agent".to_owned());
+                msgs.push(AgentTurnMessage::new(
+                    "user",
+                    format!("[{name}]: {content}"),
+                ));
+                continue;
+            }
             let role = match sender.as_str() {
                 "agent" => "assistant",
                 "system" => "system",
@@ -812,6 +831,14 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         {
             system_parts.push(hint.to_owned());
         }
+        if let Some(hint) = req
+            .payload
+            .get("turnHint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            system_parts.push(hint.to_owned());
+        }
         if is_silent_digest {
             system_parts.push(
                 "This is a silent background voice memory digest. Do NOT address or message the user."
@@ -824,8 +851,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             Some(system_parts.join("\n\n"))
         };
 
-        let (history, latest_user_msg) =
-            self.load_recent_channel_history(req.channel_id, 20).await?;
+        let (history, latest_user_msg) = self
+            .load_recent_channel_history(
+                req.channel_id,
+                20,
+                (channel_kind == Some(ChannelKind::AgentDm)).then_some(req.bot_id),
+            )
+            .await?;
         let user_prompt = if !latest_user_msg.is_empty() {
             latest_user_msg
         } else if let Some(p) = req
@@ -929,7 +961,28 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         // `BotWakeQueueHandler::process_channel_round` handles `stage_addressed_fallback` via
         // `result_summary.lastAgentMessage` so we avoid double-persisting).
         let defer_to_group_voice_fallback = req.origin == "group" && voice_speech;
-        if !is_silent_digest
+        let a2a_reply_to = req
+            .payload
+            .get("a2aReplyToBotId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(peer_bot_id) = a2a_reply_to {
+            // Agent-to-agent reply: deliver the final text back to the peer bot as an A2A message
+            // so it is projected into both bots' home DMs like a `SendToAgent` call.
+            if !is_silent_pass {
+                let _ = Spec005GroupRepo::new(self.pool.clone())
+                    .send_agent_dm_message(
+                        &bot.owner_user_id,
+                        req.bot_id,
+                        peer_bot_id,
+                        Some(req.run_id),
+                        trimmed,
+                        &[],
+                    )
+                    .await?;
+                self.notify_wakeup();
+            }
+        } else if !is_silent_digest
             && !is_silent_pass
             && !sent_flag.load(Ordering::SeqCst)
             && !defer_to_group_voice_fallback

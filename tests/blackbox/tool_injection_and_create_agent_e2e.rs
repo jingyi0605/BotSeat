@@ -202,6 +202,56 @@ fn sse_tool_calls_response(calls: &[(&str, &str, Value)]) -> impl IntoResponse {
     )
 }
 
+const GREETING_HINT_MARKER: &str = "this direct chat with your owner is still empty";
+const A2A_ACK_HINT_MARKER: &str = "has privately briefed you";
+const GREETING_REPLY: &str = "你好！我刚到岗，很高兴认识你。想先交给我哪件事？";
+const A2A_ACK_REPLY: &str = "收到，我明白自己的角色了，这就去和主人打招呼。";
+
+fn system_prompt_text(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .map(|msgs| {
+            msgs.iter()
+                .filter(|m| m["role"] == "system")
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_for_agent_message(
+    client: &reqwest::Client,
+    base: &str,
+    channel_id: &str,
+    content: &str,
+) -> Option<Value> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let ch: Value = client
+            .get(format!("{base}/api/v0/channels/{channel_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(found) = ch["messages"].as_array().and_then(|msgs| {
+            msgs.iter()
+                .find(|m| {
+                    (m["sender_kind"] == "agent" || m["senderKind"] == "agent")
+                        && m["content"] == content
+                        && m["metadata"]["a2a"] != true
+                })
+                .cloned()
+        }) {
+            return Some(found);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    None
+}
+
 async fn start_test_daemon(
     db_url: &str,
     tmp: &TempDir,
@@ -277,10 +327,12 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
 
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let captured_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let intro_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let mock_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let llm_calls_c = Arc::clone(&llm_calls);
     let captured_c = Arc::clone(&captured_requests);
+    let intro_c = Arc::clone(&intro_requests);
     let errors_c = Arc::clone(&mock_errors);
 
     let mock_llm = Router::new().route(
@@ -289,7 +341,19 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
             let calls = Arc::clone(&llm_calls_c);
             let captured = Arc::clone(&captured_c);
             let errs = Arc::clone(&errors_c);
+            let intros = Arc::clone(&intro_c);
             async move {
+                // Proactive introduction turns (owner greeting / creator acknowledgement) are
+                // answered outside the scripted tool-calling sequence.
+                let sys_text = system_prompt_text(&body);
+                if sys_text.contains(GREETING_HINT_MARKER) {
+                    intros.lock().await.push(body.clone());
+                    return sse_text_response(GREETING_REPLY).into_response();
+                }
+                if sys_text.contains(A2A_ACK_HINT_MARKER) {
+                    intros.lock().await.push(body.clone());
+                    return sse_text_response(A2A_ACK_REPLY).into_response();
+                }
                 let step = calls.fetch_add(1, Ordering::SeqCst);
                 captured.lock().await.push(body.clone());
 
@@ -302,7 +366,8 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
                             "name": "写作搭子",
                             "title": "写作伙伴",
                             "description": "擅长文章起草、结构梳理与文字润色的伙伴",
-                            "instructions": "我是写作搭子，说话简洁直接，先给结论再展开。"
+                            "instructions": "我是写作搭子，说话简洁直接，先给结论再展开。",
+                            "briefing": "主人喜欢简洁直接的回复，请先给结论。"
                         }),
                     )])
                     .into_response(),
@@ -469,6 +534,80 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
         llm_calls.load(Ordering::SeqCst)
     );
 
+    // `CreateAgent` briefs the new bot privately; the new bot acknowledges its creator over A2A
+    // and then greets the owner in its own DM.
+    let snow_id = bot_json["bot"]["id"].as_str().unwrap().to_owned();
+    let (writer_id, writer_dm): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT b.id, cm.channel_id FROM bots b JOIN channel_members cm ON cm.bot_id = b.id \
+         JOIN channels c ON c.id = cm.channel_id AND c.kind = 'bot_dm' WHERE b.name = '写作搭子'",
+    )
+    .fetch_one(&_pool)
+    .await
+    .expect("companion bot with home DM");
+    let writer_greeting = wait_for_agent_message(
+        &client,
+        &daemon_base,
+        &writer_dm.to_string(),
+        GREETING_REPLY,
+    )
+    .await;
+    assert!(
+        writer_greeting.is_some(),
+        "Bot created via CreateAgent must greet its owner first in its own DM"
+    );
+    let a2a: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT sender_bot_id, content FROM channel_messages \
+         WHERE conversation_source = 'a2a' ORDER BY sequence ASC",
+    )
+    .fetch_all(&_pool)
+    .await
+    .unwrap();
+    assert!(
+        a2a.iter().any(|(from, content)| from.to_string() == snow_id
+            && content.contains("主人喜欢简洁直接的回复")),
+        "Creator must privately send the briefing to the new bot, got: {a2a:?}"
+    );
+    assert!(
+        a2a.iter()
+            .any(|(from, content)| *from == writer_id && content == A2A_ACK_REPLY),
+        "New bot must reply to its creator's briefing, got: {a2a:?}"
+    );
+    {
+        let intros = intro_requests.lock().await;
+        let writer_greeting_req = intros
+            .iter()
+            .find(|req| {
+                let sys = system_prompt_text(req);
+                sys.contains(GREETING_HINT_MARKER)
+                    && sys.contains("created by your colleague bot \"雪兔\"")
+            })
+            .expect("greeting turn for the CreateAgent bot");
+        let sys = system_prompt_text(writer_greeting_req);
+        assert!(
+            sys.contains("主人喜欢简洁直接的回复") && sys.contains("先给结论再展开"),
+            "Greeting turn must carry the briefing and self-identity, got: {sys}"
+        );
+        assert!(
+            writer_greeting_req["tools"]
+                .as_array()
+                .is_none_or(|t| t.is_empty()),
+            "Greeting turns must not expose tools"
+        );
+        let ack_req = intros
+            .iter()
+            .find(|req| system_prompt_text(req).contains(A2A_ACK_HINT_MARKER))
+            .expect("A2A acknowledgement turn");
+        let last_user = ack_req["messages"]
+            .as_array()
+            .and_then(|m| m.iter().rev().find(|m| m["role"] == "user"))
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            last_user.contains("[雪兔]") && last_user.contains("主人喜欢简洁直接的回复"),
+            "A2A acknowledgement must see the creator's briefing as a peer message, got: {last_user}"
+        );
+    }
 
     // Inspect the ACTUAL first OpenAI HTTP request sent to the LLM
     let reqs = captured_requests.lock().await;
@@ -555,8 +694,96 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
         "CreateAgent schema must mark 'name' as required"
     );
 
+    // 2b. The activity log exposes the DM run with its tool-call steps (tool name, arguments,
+    // output, timings), and message events carry content for sidebar previews.
+    let panel: Value = client
+        .get(format!(
+            "{daemon_base}/api/v0/activity/panel/bots/{snow_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tasks: Vec<Value> = panel["today"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(panel["earlier"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let user_task = tasks
+        .iter()
+        .find(|t| {
+            t["title"]
+                .as_str()
+                .is_some_and(|s| s.contains("帮我新建一个机器人"))
+        })
+        .unwrap_or_else(|| panic!("DM run titled by its user message, got: {panel}"));
+    assert_eq!(user_task["origin"], "user");
+    assert_eq!(user_task["channelId"], dm_id.as_str());
+    assert!(
+        tasks.iter().any(|t| t["origin"] == "greeting"),
+        "Greeting run listed in the activity log, got: {panel}"
+    );
+    let task_id = user_task["id"].as_str().unwrap();
+    let detail: Value = client
+        .get(format!(
+            "{daemon_base}/api/v0/activity/panel/tasks/{task_id}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ops = detail["ops"].as_array().cloned().unwrap_or_default();
+    let tool_names: Vec<&str> = ops.iter().filter_map(|o| o["toolName"].as_str()).collect();
+    assert_eq!(
+        tool_names,
+        vec!["CreateAgent", "ListAgents", "CreateChannel"],
+        "Tool-call steps in order, got: {detail}"
+    );
+    let create_op = &ops[ops
+        .iter()
+        .position(|o| o["toolName"] == "CreateAgent")
+        .unwrap()];
+    assert_eq!(create_op["status"], "completed");
+    assert!(
+        create_op["input"]
+            .as_str()
+            .is_some_and(|s| s.contains("写作搭子")),
+        "CreateAgent step must expose its arguments, got: {create_op}"
+    );
+    assert!(
+        create_op["output"]
+            .as_str()
+            .is_some_and(|s| s.contains("dmChannelId")),
+        "CreateAgent step must expose its output, got: {create_op}"
+    );
+    assert!(
+        create_op["endedAt"].is_string(),
+        "finished step has endedAt"
+    );
+
+    let event_contents: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT payload->>'content' FROM events WHERE topic = 'channel.message.created' \
+         AND payload->>'channelId' = $1",
+    )
+    .bind(&dm_id)
+    .fetch_all(&_pool)
+    .await
+    .unwrap();
+    assert!(
+        event_contents
+            .iter()
+            .flatten()
+            .any(|c| c.contains("写作搭子")),
+        "channel.message.created events must carry message content, got: {event_contents:?}"
+    );
+
     // 3. Verify live HTTP APIs show primary vs secondary bot designations & protection
-    let snow_id = bot_json["bot"]["id"].as_str().unwrap().to_owned();
     let bootstrap: Value = client
         .get(format!("{daemon_base}/api/v0/client-bootstrap"))
         .send()

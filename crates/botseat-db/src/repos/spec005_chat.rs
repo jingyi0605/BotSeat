@@ -75,6 +75,17 @@ pub struct QuestionActionResult {
     pub should_wake_bot: bool,
 }
 
+/// Bounded message text carried in `channel.message.created` events so clients can update
+/// sidebar previews without refetching the transcript.
+fn event_content_preview(content: &str) -> String {
+    const MAX_CHARS: usize = 280;
+    if content.chars().count() <= MAX_CHARS {
+        content.to_owned()
+    } else {
+        content.chars().take(MAX_CHARS).collect()
+    }
+}
+
 impl Spec005ChatRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -913,6 +924,8 @@ impl Spec005ChatRepo {
                     "channelId": channel_id,
                     "messageId": msg.id,
                     "sequence": msg.sequence,
+                    "senderKind": msg.sender_kind,
+                    "content": event_content_preview(&msg.content),
                     "supersededQuestionIds": superseded,
                 }),
             },
@@ -1016,6 +1029,8 @@ impl Spec005ChatRepo {
                     "channelId": channel_id,
                     "messageId": msg.id,
                     "sequence": msg.sequence,
+                    "senderKind": msg.sender_kind,
+                    "content": event_content_preview(&msg.content),
                     "dismissedQuestionIds": dismissed,
                 }),
             },
@@ -1640,7 +1655,9 @@ impl Spec005ChatRepo {
                     "channelId": channel_id,
                     "messageId": msg.id,
                     "sequence": msg.sequence,
+                    "senderKind": msg.sender_kind,
                     "senderBotId": sender_bot_id,
+                    "content": event_content_preview(&msg.content),
                 }),
             },
         )

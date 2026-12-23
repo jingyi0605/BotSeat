@@ -325,7 +325,9 @@ fn tool_create_agent() -> ToolDescriptor {
         "CreateAgent",
         "admin",
         "Create a new bot (AI companion/assistant) owned by the current user, automatically provisioning its DM channel. \
-         Fill description, title and instructions from everything the user said they want (role, tone, language, habits, boundaries).",
+         Fill description, title and instructions from everything the user said they want (role, tone, language, habits, boundaries). \
+         The platform then privately sends your `briefing` to the new bot; it replies to you and greets the user in its own chat by itself, \
+         so do not message it again with the same briefing.",
         json!({
             "type": "object",
             "properties": {
@@ -346,6 +348,10 @@ fn tool_create_agent() -> ToolDescriptor {
                 "instructions": {
                     "type": "string",
                     "description": "The new bot's self-identity: first-person persona and working rules written from the user's preferences (who it is, what it does, tone, language, what to avoid)"
+                },
+                "briefing": {
+                    "type": "string",
+                    "description": "Private message from you to the new bot: why it was created, what the user expects and any preferences or context it should know before greeting the user. Omit to send an automatic summary of its profile."
                 },
                 "icon": {
                     "type": "string",

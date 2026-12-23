@@ -6,6 +6,7 @@ pub mod curation;
 pub mod daemon_executor;
 pub mod executor;
 pub mod internal_tool_bridge;
+pub mod introduction;
 pub mod prompt_context;
 pub mod relay;
 pub mod routines;

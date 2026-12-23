@@ -30,6 +30,62 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
+/// Creator context for a bot created by another bot (`CreateAgent`): the private briefing has
+/// already been posted to the agent DM `agent_channel_id`, and the new bot must acknowledge it
+/// there before greeting its owner.
+pub(crate) struct BotIntroductionSource {
+    pub creator_bot_id: Uuid,
+    pub creator_name: String,
+    pub agent_channel_id: Uuid,
+    pub briefing: String,
+}
+
+/// Enqueue the proactive introduction of a freshly created bot so it opens its home DM itself
+/// instead of waiting for the owner's first message. Without `source` the bot greets directly;
+/// with `source` it first replies to its creator, then greets (see worker `introduction`).
+pub(crate) async fn enqueue_bot_introduction(
+    state: &AppState,
+    bot_id: Uuid,
+    dm_channel_id: Uuid,
+    source: Option<BotIntroductionSource>,
+) -> ApiResult<()> {
+    let job = match source {
+        None => {
+            let mut job = EnqueueJob::new(
+                JobQueueName::BotWake,
+                json!({
+                    "kind": "bot_greeting",
+                    "botId": bot_id,
+                    "channelId": dm_channel_id,
+                }),
+            );
+            job.dedupe_key = Some(format!("bot-greeting:{bot_id}"));
+            job
+        }
+        Some(src) => {
+            let mut job = EnqueueJob::new(
+                JobQueueName::BotWake,
+                json!({
+                    "kind": "bot_a2a_reply",
+                    "botId": bot_id,
+                    "channelId": src.agent_channel_id,
+                    "replyToBotId": src.creator_bot_id,
+                    "creatorName": src.creator_name,
+                    "briefing": src.briefing,
+                    "greetChannelId": dm_channel_id,
+                }),
+            );
+            job.dedupe_key = Some(format!("bot-intro-reply:{bot_id}"));
+            job
+        }
+    };
+    let _ = JobQueueRepo::new(state.pool.clone())
+        .enqueue_deduped(&job)
+        .await?;
+    state.wakeup.notify();
+    Ok(())
+}
+
 /// Enforce single-owner exclusivity, ownership epoch, and active enterprise lifecycle
 /// with sanitized `bot.ownership.denied` security audit logging.
 pub async fn load_owned_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> ApiResult<Bot> {
@@ -140,7 +196,7 @@ pub async fn create_bot(
     let (created, dm_channel_id, hub_registered) =
         crate::enterprise::create_and_register_enterprise_bot(&state, &bot).await?;
 
-    state.wakeup.notify();
+    enqueue_bot_introduction(&state, created.id, dm_channel_id, None).await?;
 
     let mut bot_json = serde_json::to_value(&created).unwrap_or_else(|_| json!({}));
     botseat_core::model_governance::WorkspaceModelGuard::sanitize_bot_view_for_space(
@@ -648,7 +704,7 @@ pub async fn install_bot_template_from_message(
             .await;
     }
 
-    state.wakeup.notify();
+    enqueue_bot_introduction(&state, created.id, dm_channel_id, None).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({

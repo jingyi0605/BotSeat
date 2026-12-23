@@ -13,7 +13,9 @@ use botseat_core::group::BotLeaseScope;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{JobRecord, NewEvent};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
-use botseat_db::{DbError, EventLogRepo, RuntimeRepo, Spec005BotRepo, Spec005GroupRepo};
+use botseat_db::{
+    DbError, EventLogRepo, JobQueueRepo, RuntimeRepo, Spec005BotRepo, Spec005GroupRepo,
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +27,7 @@ use crate::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, SubagentTurnRequest, build_running_run,
     spawn_lease_heartbeat,
 };
+use crate::spec005::introduction;
 use crate::voice::{
     GroupVoiceSettlementNotifier, HttpGroupVoiceSettlementNotifier, HttpVoiceReplyReadyNotifier,
     VoiceReplyReadyNotifier, build_group_voice_prompt_hint, resolve_group_voice_round_context,
@@ -682,6 +685,70 @@ impl BotWakeQueueHandler {
     }
 }
 
+impl BotWakeQueueHandler {
+    /// Runs a proactive introduction turn (`bot_greeting` / `bot_a2a_reply`), see
+    /// [`introduction`] for the payload contract.
+    async fn process_bot_introduction(&self, kind: &str, payload: &Value) -> Result<(), DbError> {
+        let parse_id = |key: &str| {
+            payload
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+        };
+        let (Some(bot_id), Some(channel_id)) = (parse_id("botId"), parse_id("channelId")) else {
+            return Ok(());
+        };
+        let foreground = BotLeaseScope::Foreground.as_scope_key();
+
+        if kind == introduction::KIND_BOT_A2A_REPLY {
+            let Some(peer_id) = parse_id("replyToBotId") else {
+                return Ok(());
+            };
+            let turn_payload = json!({
+                "kind": kind,
+                "allowedTools": [],
+                "turnHint": introduction::a2a_reply_turn_hint(payload),
+                "a2aReplyToBotId": peer_id,
+            });
+            self.process_scoped_bot_turn(bot_id, channel_id, None, foreground, "a2a", turn_payload)
+                .await?;
+            if let Some(job) = introduction::greeting_job_after_a2a(bot_id, payload) {
+                let _ = JobQueueRepo::new(self.pool.clone())
+                    .enqueue_deduped(&job)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        // The owner already started talking: their own message wakes the bot, so skip the opener.
+        let has_conversation: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channel_messages WHERE channel_id = $1 AND sender_kind IN ('user', 'agent'))",
+        )
+        .bind(channel_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if has_conversation {
+            return Ok(());
+        }
+        let turn_payload = json!({
+            "kind": kind,
+            "allowedTools": [],
+            "turnHint": introduction::greeting_turn_hint(payload),
+            "prompt": introduction::GREETING_TURN_PROMPT,
+        });
+        self.process_scoped_bot_turn(
+            bot_id,
+            channel_id,
+            None,
+            foreground,
+            "greeting",
+            turn_payload,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl JobHandler for BotWakeQueueHandler {
     async fn handle(&self, job: &JobRecord) -> Result<(), DbError> {
@@ -735,6 +802,9 @@ impl JobHandler for BotWakeQueueHandler {
                         .process_direct_bot_turn(bid, cid, user_msg_id, job.payload.clone())
                         .await?;
                 }
+            }
+            introduction::KIND_BOT_GREETING | introduction::KIND_BOT_A2A_REPLY => {
+                self.process_bot_introduction(kind, &job.payload).await?;
             }
             "voice_digest_silent" => {
                 // Silent voice memory digest (`P1-2`): enforce `apply_voice_digest_isolation`,

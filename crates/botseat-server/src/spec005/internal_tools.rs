@@ -46,6 +46,32 @@ use crate::error::{ApiError, ApiResult};
 use crate::outcome::chat_tools::{OutcomeToolCall, execute_outcome_tool};
 use crate::state::AppState;
 
+/// Fallback private briefing when `CreateAgent` is called without `briefing`: restates the
+/// profile and self-identity the creator configured for the new bot.
+fn default_create_agent_briefing(created: &Bot) -> String {
+    let mut lines = vec![format!(
+        "你好，{}！我刚按主人的要求创建了你，下面是你的角色设定，请按它和主人协作。",
+        created.name
+    )];
+    if let Some(title) = created.title.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("角色：{title}"));
+    }
+    if let Some(desc) = created
+        .description
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        lines.push(format!("简介：{desc}"));
+    }
+    if !created.instructions.trim().is_empty() {
+        lines.push(format!(
+            "自我认知与工作方式：{}",
+            created.instructions.trim()
+        ));
+    }
+    lines.join("\n")
+}
+
 fn is_background_automation_origin(origin: Option<&str>) -> bool {
     matches!(
         origin,
@@ -306,7 +332,13 @@ pub async fn post_internal_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-
+            let briefing_arg = req
+                .arguments
+                .get("briefing")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
 
             let (resolved_icon, resolved_color) = resolve_bot_look(name, icon, color);
 
@@ -346,6 +378,32 @@ pub async fn post_internal_tool_call(
             let (created, dm_channel_id, hub_registered) =
                 crate::enterprise::create_and_register_enterprise_bot(&state, &new_bot).await?;
 
+            // Brief the new bot privately (A2A) with its role and the owner's preferences, then
+            // let it acknowledge the creator and greet the owner on its own.
+            let briefing = briefing_arg.unwrap_or_else(|| default_create_agent_briefing(&created));
+            let (agent_channel_id, _) = Spec005GroupRepo::new(state.pool.clone())
+                .send_agent_dm_message(
+                    &bot.owner_user_id,
+                    bot.id,
+                    created.id,
+                    req.run_id,
+                    &briefing,
+                    &[],
+                )
+                .await?;
+            crate::spec005::bots::enqueue_bot_introduction(
+                &state,
+                created.id,
+                dm_channel_id,
+                Some(crate::spec005::bots::BotIntroductionSource {
+                    creator_bot_id: bot.id,
+                    creator_name: bot.name.clone(),
+                    agent_channel_id,
+                    briefing,
+                }),
+            )
+            .await?;
+
             Ok(Json(json!({
                 "ok": true,
                 "bot": {
@@ -360,6 +418,8 @@ pub async fn post_internal_tool_call(
                 },
                 "dmChannelId": dm_channel_id,
                 "hubRegistered": hub_registered,
+                "briefingSent": true,
+                "result": "Bot created. Your briefing was delivered to it privately; it will reply to you and greet the owner in its own chat. Do not send a duplicate briefing.",
             })))
         }
 

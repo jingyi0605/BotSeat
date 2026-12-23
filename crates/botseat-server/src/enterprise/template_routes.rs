@@ -483,6 +483,7 @@ pub async fn post_import_bot_template(
 
     let (created, dm_channel_id, hub_registered) =
         crate::enterprise::create_and_register_enterprise_bot(&state, &bot).await?;
+    crate::spec005::bots::enqueue_bot_introduction(&state, created.id, dm_channel_id, None).await?;
 
     // Persist `template_provenance` and any `knowledge_mount` records in `83 enterprise_assets`
     let assets_repo = Spec011AssetsRepo::new(state.pool.clone());

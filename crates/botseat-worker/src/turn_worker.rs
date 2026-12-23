@@ -785,7 +785,8 @@ impl JobHandler for AgentTurnJobHandler {
 /// and Spec 005 (`BotWakeQueueHandler`) without mutual overwrite or dead-lettering:
 /// - Payloads with `runId` + `botId` + `ownerUserId` route to Spec 007 `AgentTurnJobHandler`;
 /// - Payloads with Spec 005 `kind` (`channel_round` / `subagent_run` / `user_turn` /
-///   `question_answered` / `memory_curation`) route to Spec 005 `BotWakeQueueHandler`;
+///   `question_answered` / `memory_curation` / `bot_greeting` / `bot_a2a_reply`) route to Spec 005
+///   `BotWakeQueueHandler`;
 /// - Other pure wake notifications (e.g. `shell_completion`, `panel_approval_rejected`) are
 ///   acknowledged and complete cleanly with `Ok(())`.
 pub struct BotWakeMultiplexHandler {
@@ -843,6 +844,8 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "voice_digest_silent"
                 | "voice_background_task"
                 | "memory_curation"
+                | "bot_greeting"
+                | "bot_a2a_reply"
         ) {
             return self.spec005_handler.handle(job).await;
         }

@@ -712,6 +712,7 @@ impl NativeAgentLoop {
                 }
 
                 let norm_args = normalize_tool_arguments(&call.arguments);
+                let logged_args = run_item_arguments(&norm_args);
                 sequence += 1;
                 // Record the call as `running` first so clients can show live activity
                 // (e.g. "Searching the web") while the tool executes.
@@ -724,6 +725,7 @@ impl NativeAgentLoop {
                         json!({
                             "callId": call.call_id,
                             "toolName": call.tool_name,
+                            "arguments": logged_args,
                         }),
                     )
                     .await;
@@ -768,6 +770,7 @@ impl NativeAgentLoop {
                             json!({
                                 "callId": call.call_id,
                                 "toolName": call.tool_name,
+                                "arguments": logged_args,
                                 "output": fenced,
                             }),
                         )
@@ -799,6 +802,7 @@ impl NativeAgentLoop {
                             json!({
                                 "callId": call.call_id,
                                 "toolName": call.tool_name,
+                                "arguments": logged_args,
                                 "errorCode": err.code(),
                                 "errorMessage": err.message(),
                             }),
@@ -1158,4 +1162,19 @@ impl NativeAgentLoop {
         }
         Ok(outcome)
     }
+}
+
+/// Tool arguments as recorded in `run_items.payload.arguments` for the activity log; very large
+/// argument objects (e.g. whole-file writes) are stored as a truncated JSON string.
+fn run_item_arguments(args: &Value) -> Value {
+    const MAX_LOGGED_ARG_CHARS: usize = 16_000;
+    let text = args.to_string();
+    if text.len() <= MAX_LOGGED_ARG_CHARS {
+        return args.clone();
+    }
+    let mut cut = MAX_LOGGED_ARG_CHARS;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Value::String(format!("{}…", &text[..cut]))
 }

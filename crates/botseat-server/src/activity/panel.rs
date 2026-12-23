@@ -79,6 +79,10 @@ pub struct PanelTaskSummary {
     pub unresolved: bool,
     pub started_at: String,
     pub updated_at: String,
+    /// Run origin (`user`, `group`, `greeting`, `a2a`, `routine`, ...) for client-side labels.
+    pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +105,16 @@ pub struct PanelOp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_count: Option<u32>,
     pub created_at: String,
+    /// Settle time for finished ops (absent while still running).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Masked, bounded tool arguments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_truncated: Option<bool>,
 }
 
 /// Derive a panel task's headline status from run status & active approval presence.
@@ -418,12 +432,14 @@ pub async fn build_panel_bot_detail(
     // Tasks derived from `runs` (split into `today` vs `earlier` in user TZ via PG17; unresolved NEVER sink to `earlier`)
     let run_rows = sqlx::query(
         r#"
-        SELECT id, origin, status, error, result_summary, started_at, created_at, updated_at,
-               ((updated_at AT TIME ZONE $2)::date >= (now() AT TIME ZONE $2)::date) AS is_today
-        FROM runs
-        WHERE bot_id = $1
-          AND COALESCE((result_summary->>'panelDismissed')::boolean, false) = false
-        ORDER BY updated_at DESC
+        SELECT r.id, r.origin, r.status, r.error, r.result_summary, r.started_at, r.created_at,
+               r.updated_at, r.channel_id, m.content AS trigger_text,
+               ((r.updated_at AT TIME ZONE $2)::date >= (now() AT TIME ZONE $2)::date) AS is_today
+        FROM runs r
+        LEFT JOIN channel_messages m ON m.id = r.user_message_id
+        WHERE r.bot_id = $1
+          AND COALESCE((r.result_summary->>'panelDismissed')::boolean, false) = false
+        ORDER BY r.updated_at DESC
         LIMIT 100
         "#,
     )
@@ -447,6 +463,8 @@ pub async fn build_panel_bot_detail(
             .unwrap_or_else(|| r.try_get("created_at").unwrap_or_else(|_| Utc::now()));
         let updated_at: DateTime<Utc> = r.try_get("updated_at")?;
         let is_today: bool = r.try_get("is_today")?;
+        let channel_id: Option<Uuid> = r.try_get("channel_id")?;
+        let trigger_text: Option<String> = r.try_get("trigger_text")?;
 
         let unresolved = matches!(
             status.as_str(),
@@ -459,6 +477,7 @@ pub async fn build_panel_bot_detail(
         let raw_title = result_summary
             .as_ref()
             .and_then(|v| v.get("title").and_then(Value::as_str))
+            .or(trigger_text.as_deref().filter(|t| !t.trim().is_empty()))
             .unwrap_or(&origin);
         let raw_detail = error
             .as_deref()
@@ -478,6 +497,8 @@ pub async fn build_panel_bot_detail(
             unresolved,
             started_at: started_at.to_rfc3339(),
             updated_at: updated_at.to_rfc3339(),
+            origin,
+            channel_id,
         };
 
         if unresolved || is_today {
@@ -581,9 +602,11 @@ pub async fn build_panel_task_detail(
 ) -> ApiResult<Value> {
     let run_row = sqlx::query(
         r#"
-        SELECT id, bot_id, origin, status, error, result_summary, started_at, created_at, updated_at
-        FROM runs
-        WHERE id = $1
+        SELECT r.id, r.bot_id, r.origin, r.status, r.error, r.result_summary, r.started_at,
+               r.created_at, r.updated_at, r.channel_id, m.content AS trigger_text
+        FROM runs r
+        LEFT JOIN channel_messages m ON m.id = r.user_message_id
+        WHERE r.id = $1
         "#,
     )
     .bind(task_id)
@@ -604,10 +627,13 @@ pub async fn build_panel_task_detail(
         .try_get::<Option<DateTime<Utc>>, _>("started_at")?
         .unwrap_or_else(|| run_row.try_get("created_at").unwrap_or_else(|_| Utc::now()));
     let updated_at: DateTime<Utc> = run_row.try_get("updated_at")?;
+    let channel_id: Option<Uuid> = run_row.try_get("channel_id")?;
+    let trigger_text: Option<String> = run_row.try_get("trigger_text")?;
 
     let raw_title = result_summary
         .as_ref()
         .and_then(|v| v.get("title").and_then(Value::as_str))
+        .or(trigger_text.as_deref().filter(|t| !t.trim().is_empty()))
         .unwrap_or(&origin);
     let raw_detail = error
         .as_deref()
@@ -630,11 +656,13 @@ pub async fn build_panel_task_detail(
         ),
         started_at: started_at.to_rfc3339(),
         updated_at: updated_at.to_rfc3339(),
+        origin: origin.clone(),
+        channel_id,
     };
 
     let item_rows = sqlx::query(
         r#"
-        SELECT id, sequence, kind, status, payload, created_at
+        SELECT id, sequence, kind, status, payload, created_at, updated_at
         FROM run_items
         WHERE run_id = $1
         ORDER BY sequence ASC
@@ -653,6 +681,9 @@ pub async fn build_panel_task_detail(
         let item_status: String = r.try_get("status")?;
         let payload: Value = r.try_get("payload")?;
         let created_at: DateTime<Utc> = r.try_get("created_at")?;
+        let item_updated_at: DateTime<Utc> = r.try_get("updated_at")?;
+        let ended_at = (!matches!(item_status.as_str(), "running" | "pending"))
+            .then(|| item_updated_at.to_rfc3339());
 
         if kind == "reasoning"
             && let Some(last) = merged.last_mut()
@@ -661,6 +692,7 @@ pub async fn build_panel_task_detail(
         {
             let prev = last.repeat_count.unwrap_or(1);
             last.repeat_count = Some(prev + 1);
+            last.ended_at = ended_at;
             if let Some(txt) = payload
                 .get("text")
                 .or_else(|| payload.get("detail"))
@@ -682,8 +714,27 @@ pub async fn build_panel_task_detail(
             .or_else(|| payload.get("text"))
             .or_else(|| payload.get("summary"))
             .or_else(|| payload.get("error"))
+            .or_else(|| payload.get("errorMessage"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let tool_name = payload
+            .get("toolName")
+            .or_else(|| payload.get("tool"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (input, input_truncated) =
+            match payload.get("arguments").or_else(|| payload.get("input")) {
+                Some(Value::Null) | None => (None, None),
+                Some(Value::Object(obj)) if obj.is_empty() => (None, None),
+                Some(v) => {
+                    let text = match v {
+                        Value::String(s) => s.clone(),
+                        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                    };
+                    let (m, tr) = mask_bounded(&text, MAX_COMMAND_CHARS, &known);
+                    (Some(m), Some(tr))
+                }
+            };
 
         let (command, command_truncated) = match payload.get("command").and_then(Value::as_str) {
             Some(c) => {
@@ -718,6 +769,10 @@ pub async fn build_panel_task_detail(
             output_truncated,
             repeat_count: if kind == "reasoning" { Some(1) } else { None },
             created_at: created_at.to_rfc3339(),
+            ended_at,
+            tool_name,
+            input,
+            input_truncated,
         });
     }
 
