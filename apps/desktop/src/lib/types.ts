@@ -627,7 +627,6 @@ export interface ForwardLibraryItemResult {
 export type ToolCatalogMode = "auto" | "pin" | "lazy";
 export type ToolApprovalPolicy = "allow" | "ask" | "block";
 
-export interface PluginItem {
 export type OpenApiAuthConfigInput =
   | { type: "none" }
   | { type: "bearer"; token: string }
@@ -778,6 +777,7 @@ export interface InstallOnlineAppInput {
   confirmLocalPackage?: boolean;
 }
 
+export interface PluginItem {
   id: string;
   name: string;
   source: "marketplace" | "mcp" | "pipedream" | "composio" | "openapi" | "enterprise_private";
@@ -830,6 +830,16 @@ export interface PluginSetupField {
   environment?: string | null;
   format?: string | null;
   description?: string | null;
+  /** Neutral example shown inside the empty input. */
+  placeholder?: string | null;
+  /** Per-locale overrides (keyed by `zh-CN`) shipped by the plugin directory's `locales/`. */
+  i18n?: Record<string, PluginSetupFieldText>;
+}
+
+export interface PluginSetupFieldText {
+  label?: string | null;
+  description?: string | null;
+  placeholder?: string | null;
 }
 
 export interface PluginConnectorSummary {
@@ -839,6 +849,7 @@ export interface PluginConnectorSummary {
   endpoint?: string | null;
   setupFields: PluginSetupField[];
   setupInstructions?: string | null;
+  setupInstructionsI18n?: Record<string, string>;
   hasDeviceLink: boolean;
   hasNotifications: boolean;
   notificationsSupportsPriority?: boolean;

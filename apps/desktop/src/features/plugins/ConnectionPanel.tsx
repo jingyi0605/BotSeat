@@ -31,6 +31,7 @@ import { DeviceLinkBlock } from "./DeviceLinkBlock";
 import { NotificationBlock } from "./NotificationBlock";
 import { SetupForm, areRequiredFieldsConfigured } from "./SetupForm";
 import { StorageAccessBlock } from "./StorageAccessBlock";
+import { localizeAccountLabel, localizeSetupInstructions } from "./setupLocale";
 import { useConnections } from "./useConnections";
 
 const FALLBACK_STORAGE_CAPABILITIES: StorageCapabilities = {
@@ -135,7 +136,7 @@ export function ConnectionPanel({
     manifest,
     primaryConnector,
     setupFields,
-    setupInstructions,
+    setupInstructions: baseSetupInstructions,
     isZeroConfig,
     isSkillsOnly,
     connections,
@@ -154,6 +155,11 @@ export function ConnectionPanel({
     active: plugin.installed,
     onChanged,
   });
+  const setupInstructions = localizeSetupInstructions(
+    baseSetupInstructions,
+    primaryConnector?.setupInstructionsI18n,
+    locale,
+  );
 
   const sectionRef = useRef<HTMLElement | null>(null);
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
@@ -420,7 +426,9 @@ export function ConnectionPanel({
     const confirmingDisconnect = confirmDisconnectId === conn.id;
     const confirmingDelete = confirmDeleteId === conn.id;
     const isRenaming = renamingId === conn.id;
-    const displayLabel = conn.accountLabel || `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
+    const displayLabel =
+      localizeAccountLabel(conn.accountLabel, plugin, locale) ||
+      `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
 
     return (
       <section
@@ -903,7 +911,8 @@ export function ConnectionPanel({
             const isBusy = Boolean(busyById[conn.id]);
             const confirmingDelete = confirmDeleteId === conn.id;
             const displayLabel =
-              conn.accountLabel || `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
+              localizeAccountLabel(conn.accountLabel, plugin, locale) ||
+              `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
             const configuredOk = areRequiredFieldsConfigured(
               setupFields,
               conn.values,

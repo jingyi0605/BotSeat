@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { Badge, Banner, Button } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { Locale } from "../../lib/theme";
+import { localizeSetupField } from "./setupLocale";
 import type {
   ConfigureConnectionRequest,
   PluginSecretEdit,
@@ -280,7 +281,7 @@ export function SetupForm({
       <div className="bs-plugin-conn-fields-grid">
       {fields.map((field) => {
         const inputId = `conn-${connectionId}-${field.name}`;
-        const label = field.label || field.name;
+        const { label, description, placeholder } = localizeSetupField(field, locale);
         const err = fieldErrors[field.name];
         if (field.secret) {
           const configured = Boolean(secretsConfigured[field.name]);
@@ -366,8 +367,8 @@ export function SetupForm({
                   }
                 }}
               />
-              {field.description && (
-                <span className="text-micro text-[var(--text-tertiary)]">{field.description}</span>
+              {description && (
+                <span className="text-micro text-[var(--text-tertiary)]">{description}</span>
               )}
               {err && (
                 <span role="alert" className="text-micro text-[var(--status-danger-fg)]">
@@ -411,7 +412,7 @@ export function SetupForm({
               className="bs-plugin-conn-input"
               aria-invalid={Boolean(err)}
               value={val}
-              placeholder={field.description ?? field.name}
+              placeholder={placeholder}
               onChange={(e) => {
                 setDraftValues((prev) => ({ ...prev, [field.name]: e.target.value }));
                 setSavedNotice(false);
@@ -424,8 +425,8 @@ export function SetupForm({
                 }
               }}
             />
-            {field.description && (
-              <span className="text-micro text-[var(--text-tertiary)]">{field.description}</span>
+            {description && (
+              <span className="text-micro text-[var(--text-tertiary)]">{description}</span>
             )}
             {err && (
               <span role="alert" className="text-micro text-[var(--status-danger-fg)]">

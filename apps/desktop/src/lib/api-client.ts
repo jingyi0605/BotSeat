@@ -88,6 +88,7 @@ import type {
   PluginNotificationTestOutcome,
   PluginOAuthExchangeResult,
   PluginSetupField,
+  PluginSetupFieldText,
   PluginSkillInput,
   PluginSkillSummary,
   PluginTestResult,
@@ -3380,7 +3381,32 @@ function normalizeSetupField(raw: unknown): PluginSetupField | null {
     environment: typeof r.environment === "string" ? r.environment : null,
     format: typeof r.format === "string" ? r.format : null,
     description: typeof r.description === "string" ? r.description : null,
+    placeholder: typeof r.placeholder === "string" && r.placeholder ? r.placeholder : null,
+    i18n: normalizeSetupFieldI18n(r.i18n),
   };
+}
+
+function normalizeSetupFieldI18n(raw: unknown): Record<string, PluginSetupFieldText> | undefined {
+  const map = asRecord(raw);
+  const out: Record<string, PluginSetupFieldText> = {};
+  for (const [locale, value] of Object.entries(map)) {
+    const v = asRecord(value);
+    const text: PluginSetupFieldText = {};
+    if (typeof v.label === "string" && v.label.trim()) text.label = v.label;
+    if (typeof v.description === "string" && v.description.trim()) text.description = v.description;
+    if (typeof v.placeholder === "string" && v.placeholder.trim()) text.placeholder = v.placeholder;
+    out[locale] = text;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeInstructionsI18n(raw: unknown): Record<string, string> | undefined {
+  const map = asRecord(raw);
+  const out: Record<string, string> = {};
+  for (const [locale, value] of Object.entries(map)) {
+    if (typeof value === "string" && value.trim()) out[locale] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function normalizeConnectorSummary(raw: unknown): PluginConnectorSummary {
@@ -3412,6 +3438,7 @@ function normalizeConnectorSummary(raw: unknown): PluginConnectorSummary {
     endpoint: typeof r.endpoint === "string" && r.endpoint ? r.endpoint : null,
     setupFields,
     setupInstructions: typeof setup.instructions === "string" ? setup.instructions : null,
+    setupInstructionsI18n: normalizeInstructionsI18n(setup.instructionsI18n),
     hasDeviceLink: Boolean(
       (r.deviceLink && typeof r.deviceLink === "object") ||
         (r.device_link && typeof r.device_link === "object"),
