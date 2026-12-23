@@ -36,6 +36,7 @@ export interface LoginResponse {
 
 export interface BotSummary {
   id: string;
+  dmChannelId?: string | null;
   name: string;
   title?: string | null;
   description?: string | null;
@@ -217,21 +218,93 @@ export interface ToolCallTrace {
   resultPreview?: string;
 }
 
+export interface ExternalDraftContent {
+  from?: string;
+  to: string[];
+  subject?: string;
+  body: string;
+}
+
+export type ExternalDraftCardState =
+  | "pending"
+  | "sending"
+  | "sent"
+  | "failed"
+  | "unknown"
+  | "dismissed";
+
+export interface UserFormFieldSpec {
+  id?: string;
+  key: string;
+  label: string;
+  type?: "text" | "textarea" | "email" | "password" | "number" | "select" | "checkbox" | string;
+  required?: boolean;
+  secret?: boolean;
+  options?: string[];
+  value: string;
+  placeholder?: string;
+}
+
+export interface PresentationPlace {
+  id: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  address?: string;
+  description?: string;
+  notes?: string;
+  icon?: string;
+  rating?: number;
+  imageUrl?: string;
+  url?: string;
+}
+
+export interface RankedMediaItem {
+  title: string;
+  subtitle?: string;
+  description?: string;
+  placeId?: string;
+  rating?: number;
+  imageUrl?: string;
+  url?: string;
+}
+
+export type PresentationBlock =
+  | { type: "markdown"; content: string }
+  | { type: "chart"; spec: Record<string, unknown> }
+  | { type: "data_table"; spec: Record<string, unknown> }
+  | { type: "stat_tiles"; items: Array<Record<string, unknown>> }
+  | { type: "place_map"; title?: string; placeIds: string[]; route?: Record<string, unknown> }
+  | { type: "ranked_media_list"; title?: string; items: RankedMediaItem[] };
+
+export interface PresentationPayload {
+  version: number;
+  title?: string;
+  places?: PresentationPlace[];
+  blocks: PresentationBlock[];
+}
+
 export type ChatInteractiveCard =
   | {
       kind: "question";
       cardId: string;
       prompt: string;
       options: string[];
+      multiSelect?: boolean;
       status: "pending" | "answered" | "dismissed";
-      answer?: string;
+      answer?: string | string[];
+      dismissalReason?: string | null;
     }
   | {
       kind: "user_form";
       cardId: string;
       title: string;
-      fields: Array<{ key: string; label: string; value: string; placeholder?: string }>;
-      status: "pending" | "submitted";
+      instruction?: string;
+      reason?: string;
+      submitAfterFill?: boolean;
+      fields: UserFormFieldSpec[];
+      status: "pending" | "pending_host_fill" | "submitted";
+      receipt?: Record<string, unknown> | null;
     }
   | {
       kind: "secret_input";
@@ -264,12 +337,29 @@ export type ChatInteractiveCard =
   | {
       kind: "external_draft";
       cardId: string;
+      approvalId?: string | null;
+      connectionId?: string | null;
+      cardState?: ExternalDraftCardState;
+      draft?: ExternalDraftContent;
       channelLabel: string;
       toolName: string;
       recipients: string;
       preview: string;
       pausedSteps: number;
-      status: "pending" | "approved_once" | "approved_always" | "rejected";
+      status: "pending" | "sending" | "sent" | "failed" | "unknown" | "dismissed" | "approved_once" | "rejected";
+    }
+  | {
+      kind: "plugin_tool_write";
+      cardId: string;
+      approvalId?: string | null;
+      connectionId?: string | null;
+      pluginKey?: string | null;
+      toolName: string;
+      botId?: string | null;
+      storageSummary?: string | null;
+      argumentsPreview?: string | null;
+      cardState: "pending" | "approved" | "rejected" | "failed";
+      isStorageWrite?: boolean;
     };
 
 export interface ChatMessage {
@@ -288,9 +378,38 @@ export interface ChatMessage {
   thinkingSummary?: string;
   toolCalls?: ToolCallTrace[];
   card?: ChatInteractiveCard;
+  presentation?: PresentationPayload;
   branchId?: string | null;
+  sourceRunId?: string | null;
   /** Raw server metadata (e.g. `toAgent` / `fromAgent` for agent-to-agent projections). */
   metadata?: Record<string, unknown> | null;
+}
+
+export interface ReplyPreviewItem {
+  channelId: string;
+  revision: number;
+  active: boolean;
+  clientId?: string | null;
+  botId: string;
+  runId?: string | null;
+  text: string;
+  retracted: boolean;
+  reason?: string | null;
+  updatedAt: string;
+}
+
+export interface ReplyPreviewSnapshot {
+  channelId: string;
+  revision: number;
+  active: boolean;
+  clientId?: string | null;
+  botId?: string | null;
+  runId?: string | null;
+  text: string;
+  retracted: boolean;
+  reason?: string | null;
+  updatedAt: string;
+  previews?: ReplyPreviewItem[];
 }
 
 /** Newest in-flight run item of an active run (tool names only, never arguments). */
@@ -497,6 +616,321 @@ export interface PluginItem {
   authKind: "oauth" | "qr" | "api_key" | "none";
   enterpriseLocked?: boolean;
   version: string;
+  /** Fixed marketplace category (see `PLUGIN_CATEGORY_IDS`). */
+  category?: PluginCategoryId;
+  featured?: boolean;
+  /** English copy when the server ships localized text; `name`/`description` hold zh-CN. */
+  nameEn?: string;
+  descriptionEn?: string;
+  toolCount?: number;
+  skillCount?: number;
+  connectionCount?: number;
+  /** Aggregate status of the caller's connections; `null` when none exist yet. */
+  connectionStatus?: PluginConnectionState | null;
+  personalModeOnly?: boolean;
+  /** Package-provided icon (`data:image/...` or https URL); built-ins use bundled icons. */
+  logoUrl?: string | null;
+  hasStorage?: boolean;
+  storageCapabilities?: StorageCapabilities | null;
+}
+
+export const PLUGIN_CATEGORY_IDS = [
+  "messaging",
+  "office",
+  "notification",
+  "developer",
+  "storage",
+  "smart_home",
+  "maps",
+  "security",
+  "custom",
+] as const;
+
+export type PluginCategoryId = (typeof PLUGIN_CATEGORY_IDS)[number];
+
+export type PluginConnectionState = "ready" | "needs_auth" | "error" | "revoked" | "disconnected";
+
+export interface PluginSetupField {
+  name: string;
+  label?: string | null;
+  required: boolean;
+  secret: boolean;
+  default?: unknown;
+  environment?: string | null;
+  format?: string | null;
+  description?: string | null;
+}
+
+export interface PluginConnectorSummary {
+  id: string;
+  transport: "http" | "stdio" | "builtin";
+  auth: "none" | "oauth" | "token";
+  endpoint?: string | null;
+  setupFields: PluginSetupField[];
+  setupInstructions?: string | null;
+  hasDeviceLink: boolean;
+  hasNotifications: boolean;
+  notificationsSupportsPriority?: boolean;
+  hasMessaging: boolean;
+  hasStorage?: boolean;
+  storageCapabilities?: StorageCapabilities | null;
+}
+
+export type StorageProviderKind = "cloud_drive" | "nas" | "network_fs" | "photos";
+
+export interface StorageCapabilities {
+  list: boolean;
+  read: boolean;
+  write: boolean;
+  mkdir: boolean;
+  move: boolean;
+  delete: boolean;
+  search: boolean;
+  thumbnails: boolean;
+  multiRoot: boolean;
+  scopedDirectoryGrant: boolean;
+  exportableDocs: boolean;
+}
+
+export interface StorageRoot {
+  id: string;
+  name: string;
+  kind: string;
+  readOnly: boolean;
+}
+
+export interface StorageExportFormat {
+  mimeType: string;
+  extension: string;
+  label: string;
+}
+
+export interface StorageEntry {
+  id: string;
+  rootId: string;
+  parentId?: string | null;
+  name: string;
+  path?: string | null;
+  isDir: boolean;
+  mimeType?: string | null;
+  byteSize?: number | null;
+  modifiedAt?: string | null;
+  hasThumbnail: boolean;
+  exportFormats?: StorageExportFormat[];
+}
+
+export interface StorageListResult {
+  rootId: string;
+  parentId?: string | null;
+  entries: StorageEntry[];
+  nextCursor?: string | null;
+}
+
+export interface StorageScope {
+  rootId: string;
+  folderId?: string | null;
+  path?: string | null;
+  label?: string | null;
+}
+
+export type StoragePermission = "list" | "read" | "write" | "delete";
+
+export interface StorageBotGrant {
+  connectionId: string;
+  botId: string;
+  permissions: StoragePermission[];
+  allowedScopes: StorageScope[];
+  requireWriteApproval: boolean;
+  updatedAt?: string;
+}
+
+export interface StorageBotAccessSnapshot {
+  connectionId: string;
+  pluginKey: string;
+  accountLabel: string;
+  capabilities: StorageCapabilities;
+  enterpriseLocked?: boolean;
+  grants: StorageBotGrant[];
+}
+
+export interface ComposerStorageConnection {
+  connectionId: string;
+  pluginKey: string;
+  pluginName: string;
+  accountLabel: string;
+  providerKind: StorageProviderKind;
+  capabilities: StorageCapabilities;
+  icon?: string | null;
+}
+
+export interface StorageImportRequestItem {
+  clientItemId: string;
+  rootId: string;
+  itemId: string;
+  name?: string;
+  exportMimeType?: string;
+}
+
+export interface StorageImportItemResult {
+  clientItemId: string;
+  rootId: string;
+  itemId: string;
+  ok: boolean;
+  asset?: UploadedAssetMeta;
+  error?: { code: string; message: string };
+}
+
+export interface StorageImportBatchResult {
+  results: StorageImportItemResult[];
+}
+
+export interface PluginManifestSummary {
+  key: string;
+  version: string;
+  setupFields: PluginSetupField[];
+  connectors: PluginConnectorSummary[];
+}
+
+export interface PluginInstallationRecord {
+  id: string;
+  pluginKey: string;
+  version: string;
+  status: string;
+  manifest: PluginManifestSummary;
+}
+
+export interface PluginDeviceLinkState {
+  status?: string;
+  sessionId: string;
+  challengeGeneration?: number;
+  qrCodeDataUrl?: string | null;
+  pairingUrl?: string | null;
+  expiresAt?: string | null;
+  instructions?: string | null;
+}
+
+export interface PluginConnection {
+  id: string;
+  pluginKey: string;
+  accountLabel: string;
+  status: PluginConnectionState;
+  lastError: string | null;
+  values: Record<string, unknown>;
+  secretsConfigured: Record<string, boolean>;
+  deviceLink: PluginDeviceLinkState | null;
+  instructions?: string | null;
+}
+
+export interface PluginManagementSnapshot {
+  installations: PluginInstallationRecord[];
+  connections: PluginConnection[];
+}
+
+export interface PluginConnectionConfiguration {
+  connectionId: string;
+  pluginKey: string;
+  accountLabel: string;
+  status: PluginConnectionState;
+  values: Record<string, unknown>;
+  secretsConfigured: Record<string, boolean>;
+  instructions?: string | null;
+}
+
+export type PluginSecretEditMode = "keep" | "replace" | "clear";
+
+export interface PluginSecretEdit {
+  mode: PluginSecretEditMode;
+  value?: string;
+}
+
+export interface ConfigureConnectionRequest {
+  values: Record<string, unknown>;
+  secrets: Record<string, PluginSecretEdit>;
+  accountLabel?: string;
+}
+
+export interface PluginConnectionStatusItem {
+  id: string;
+  pluginKey: string;
+  accountLabel: string;
+  status: PluginConnectionState;
+  lastError: string | null;
+  deviceLink: PluginDeviceLinkState | null;
+}
+
+export interface PluginTestResult {
+  ok: boolean;
+  message?: string | null;
+  connection?: PluginConnection;
+}
+
+export interface PluginDeviceLinkPollRequest {
+  action: "start" | "poll" | "rotate" | "finish";
+  sessionId?: string;
+  qrCodeDataUrl?: string;
+  ttlSeconds?: number;
+  linked?: boolean;
+}
+
+export interface PluginDeviceLinkPollResult {
+  status: "pending" | "ready" | "expired" | "stale" | "idle";
+  deviceLink: PluginDeviceLinkState | null;
+}
+
+export interface DshPairRequest {
+  mcpUrl: string;
+  pairingCode?: string;
+  apiToken?: string;
+  webhookSecret?: string;
+}
+
+export interface DshPairResult {
+  paired: boolean;
+  connection?: PluginConnection;
+}
+
+export interface StartPluginOAuthRequest {
+  authorizationEndpoint: string;
+  tokenEndpoint?: string;
+  clientId: string;
+  redirectUri: string;
+  scope?: string;
+  state?: string;
+}
+
+export interface StartPluginOAuthResult {
+  authorizationUrl: string;
+  state: string;
+  codeChallengeMethod?: string;
+}
+
+export interface ManualPluginAuthRequest {
+  callbackUrl?: string;
+  accessToken?: string;
+  refreshToken?: string;
+}
+
+export interface PluginOAuthExchangeResult {
+  authenticated: boolean;
+  connection?: PluginConnection;
+}
+
+export type PluginNotificationCategory = "action" | "result" | "todo" | "message";
+export type PluginNotificationMessageLevel = "final_only" | "all";
+
+export interface PluginNotificationSubscription {
+  enabled: boolean;
+  categories: PluginNotificationCategory[];
+  messageLevel: PluginNotificationMessageLevel;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
+}
+
+export interface PluginNotificationTestOutcome {
+  sent: boolean;
+  retryable: boolean;
+  retryAfterSeconds?: number | null;
+  error?: string | null;
 }
 
 export interface LazyToolEntry {
@@ -520,6 +954,16 @@ export interface PluginSkillSummary {
   name: string;
   description?: string | null;
   sourcePluginId?: string | null;
+  body?: string;
+  updatedAt?: string;
+}
+
+export interface PluginSkillInput {
+  name: string;
+  description?: string | null;
+  body: string;
+  /** Only honored on create; `null` makes the skill shared by every Bot. */
+  botId?: string | null;
 }
 
 // ============================================================================
@@ -663,7 +1107,8 @@ export interface ChatAttachmentRef {
 }
 
 export interface StagedAttachmentRef {
-  stagingId: string;
+  storageKind?: "staged" | "preuploaded";
+  stagingId?: string;
   name: string;
   mimeType: string;
   byteSize: number;
@@ -709,6 +1154,8 @@ export interface PreviewDocumentTarget {
   url?: string;
   bytes?: Uint8Array;
   textContent?: string;
+  /** Raw HTML source rendered inside the isolated `/api/v0/html-shell` preview modal. */
+  htmlSource?: string;
 }
 
 // ============================================================================

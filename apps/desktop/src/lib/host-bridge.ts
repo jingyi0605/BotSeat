@@ -607,6 +607,7 @@ export interface HostBridge {
   }>;
   pluginOAuthCancel?(flowId: string): Promise<boolean>;
   subscribePluginOAuthResult?(cb: (event: PluginOAuthCallbackEvent) => void): () => void;
+  openExternalUrl?(url: string): Promise<void>;
   desktopUpdateStatus?(): Promise<DesktopUpdateStatusView & { downloadedVersion?: string | null }>;
   desktopUpdateSetTrack?(track: "stable" | "beta"): Promise<"stable" | "beta">;
   desktopUpdateCheck?(trackOverride?: "stable" | "beta"): Promise<DesktopUpdateCheckView>;
@@ -1325,6 +1326,25 @@ export const hostBridge: HostBridge = {
 
   async pluginOAuthCancel(flowId: string): Promise<boolean> {
     return invoke<boolean>("plugin_oauth_cancel", { flowId });
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return;
+    }
+    if (isTauriDesktop()) {
+      await invoke<void>("open_external_url", { url: parsed.href });
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.open(parsed.href, "_blank", "noopener,noreferrer");
+    }
   },
 
   subscribePluginOAuthResult(cb): () => void {

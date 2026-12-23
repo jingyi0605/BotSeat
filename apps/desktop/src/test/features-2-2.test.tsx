@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { MarkdownText, TooltipProvider } from "../components/ui";
 import { ChatView } from "../features/chat/ChatView";
@@ -52,8 +52,8 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
     await screen.findByText("【W51 修订版】预算已核准，准备发送。");
 
-    fireEvent.click(screen.getByRole("button", { name: "仅本次允许" }));
-    await screen.findByText("已本次允许");
+    fireEvent.click(screen.getByRole("button", { name: "批准并发送" }));
+    await screen.findByText("已发送");
 
     // 2. Submit secret_input: verify real `/secret` payload transmits secretName + value,
     //    and plaintext is wiped immediately without appearing in DOM history
@@ -183,7 +183,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
 
     await screen.findByText(/多 Bot 接力中 · 当前：财务分析师 Ledger/);
     expect(screen.getByText(/本周五前完成星河 ERP 升级终验交付包/)).toBeInTheDocument();
-    expect(screen.getByText(/人工登录接管（Computer Handoff）/)).toBeInTheDocument();
+    expect(await screen.findByText(/人工登录接管（Computer Handoff）/)).toBeInTheDocument();
     expect(screen.getByText(/星河中心 T2 · 18F 作战室/)).toBeInTheDocument();
 
     // Stop active multi-Bot relay branch
@@ -213,7 +213,7 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     );
     await screen.findByText("终验发票开具信息确认");
     fireEvent.click(screen.getByRole("button", { name: "提交表单" }));
-    await screen.findByText("已提交");
+    expect((await screen.findAllByText(/已提交，等待宿主填充/)).length).toBeGreaterThan(0);
   });
 
   it("supports Outcome intake, contract approval, human-action receipt, evidence pre-approval and Decision Inbox", async () => {
@@ -300,33 +300,50 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     await screen.findByText("W48-旧版草稿备份.pdf");
     unmountLib();
 
-    // 3. Plugin Center: Pipedream + Composio + OpenAPI import + LazyToolCatalog
+    // 3. Plugin Center: featured shelf, fixed categories, installed management, skills and custom MCP
     render(
       <TooltipProvider>
         <PluginsView api={api} isEnterprise enterprisePaused={false} />
       </TooltipProvider>,
     );
-    await screen.findByText("飞书协作与消息");
-    expect(screen.getByText("GitHub Issues & PR")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "飞书协作与消息" });
+    expect(screen.getByRole("button", { name: "GitHub Issues & PR" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /即时通讯/ })).toBeInTheDocument();
+    // Built-in plugins show their real bundled brand icon; custom packages fall back to the category mark
+    const githubCard = screen.getByRole("button", { name: "GitHub Issues & PR" });
+    expect(githubCard.querySelector('[data-plugin-icon="github"] img')).not.toBeNull();
+
+    // Featured: an uninstalled plugin can be installed in place
+    const wechatCard = screen.getByRole("button", { name: "微信 iLink 桥接" });
+    fireEvent.click(within(wechatCard).getByRole("button", { name: "安装" }));
+    await waitFor(() => expect(within(wechatCard).queryByRole("button", { name: "安装" })).toBeNull());
+
+    // Installed view lists every installed plugin, enterprise-managed ones stay read-only
+    fireEvent.click(screen.getByRole("button", { name: /已安装/ }));
+    await screen.findByText("星河 ERP 内部 API (OpenAPI 3.1)");
     expect(screen.getByText("Hub 托管只读")).toBeInTheDocument();
 
-    // Switch to LazyToolCatalog tab and verify folding threshold & per-tool controls
-    fireEvent.click(screen.getByRole("radio", { name: /LazyToolCatalog/ }));
-    await screen.findByText("feishu.message.send");
-    expect(screen.getByText(/智能 LazyToolCatalog 折叠阈值与写操作审批/)).toBeInTheDocument();
+    // Detail panel opens from a row
+    fireEvent.click(screen.getByText("GitHub Issues & PR"));
+    const panel = await screen.findByTestId("plugin-detail-panel");
+    expect(within(panel).getByText("开发工具")).toBeInTheDocument();
+    fireEvent.click(within(panel).getByRole("button", { name: "返回" }));
 
-    // Import OpenAPI 3.x connector
-    fireEvent.click(screen.getByRole("button", { name: "导入 MCP / OpenAPI" }));
-    fireEvent.change(screen.getByLabelText("连接器名称"), {
-      target: { value: "ERP 财务审批 OpenAPI" },
+    // Skills: create a shared skill and see plugin-provided ones as read-only
+    fireEvent.click(screen.getByRole("button", { name: /^技能/ }));
+    await screen.findByText("Weekly Report");
+    expect(screen.getByText("由插件提供，只读")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "新建技能" }));
+    fireEvent.change(await screen.findByLabelText("名称"), { target: { value: "周报撰写" } });
+    fireEvent.change(screen.getByLabelText("技能内容（Markdown）"), {
+      target: { value: "# 周报\n汇总进展" },
     });
-    fireEvent.change(screen.getByLabelText(/规格定义/), {
-      target: { value: 'openapi: "3.1.0"' },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "解析并导入" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByText("周报撰写");
 
-    fireEvent.click(await screen.findByRole("radio", { name: /连接器目录/ }));
-    await screen.findByText("ERP 财务审批 OpenAPI");
+    // Search spans plugins and skills
+    fireEvent.change(screen.getByLabelText("搜索插件或技能"), { target: { value: "周报" } });
+    await screen.findByText("匹配的技能");
   });
 
   it("renders Markdown headings, inline styles, code blocks, tables, lists and blocks unsafe javascript links", () => {

@@ -1,6 +1,8 @@
 import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -78,13 +80,17 @@ import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewModal";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
+
+const LazyPresentationView = lazy(() =>
+  import("../features/rich/PresentationView").then((m) => ({ default: m.PresentationView })),
+);
 import { BotActivityLog } from "../features/activity/BotActivityLog";
 import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
 import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
 import { LibraryView } from "../features/workspace/LibraryView";
-import { PluginsView } from "../features/workspace/PluginsView";
+import { PluginCenterModal, type PluginCenterView } from "../features/workspace/PluginsView";
 import { RoutinesView } from "../features/workspace/RoutinesView";
 import { useSidebarLayout } from "../features/workspace/useSidebarLayout";
 import {
@@ -638,7 +644,10 @@ export function WorkspaceShell({
   // pill expansion and hiding the account text, so the two never desync.
   const [connectHover, setConnectHover] = useState(false);
   const [connectFocus, setConnectFocus] = useState(false);
-  const connectExpanded = activeSection === "plugins" || connectHover || connectFocus;
+  const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [pluginsInitialView, setPluginsInitialView] = useState<PluginCenterView>("featured");
+  const [storageComposerRefreshSeq, setStorageComposerRefreshSeq] = useState(0);
+  const connectExpanded = pluginsOpen || connectHover || connectFocus;
   useEffect(() => {
     if (sidebarPresence.shown) return;
     setConnectHover(false);
@@ -1472,7 +1481,7 @@ export function WorkspaceShell({
                     <DropdownMenuItem
                       icon={<Blocks strokeWidth={1.75} />}
                       onSelect={() => {
-                        setActiveSection("plugins");
+                        setPluginsOpen(true);
                         closeSidebarOnMobile();
                       }}
                     >
@@ -1832,7 +1841,7 @@ export function WorkspaceShell({
               data-testid="sidebar-connect-apps"
               data-expanded={connectExpanded ? "true" : undefined}
               aria-label={t("connectAppsBtn")}
-              aria-pressed={activeSection === "plugins"}
+              aria-pressed={pluginsOpen}
               onPointerEnter={(e) => {
                 if (e.pointerType !== "touch") setConnectHover(true);
               }}
@@ -1842,7 +1851,7 @@ export function WorkspaceShell({
               }}
               onBlur={() => setConnectFocus(false)}
               onClick={() => {
-                setActiveSection("plugins");
+                setPluginsOpen(true);
                 closeSidebarOnMobile();
               }}
               className="bs-connect-apps bs-touch-target"
@@ -2072,7 +2081,7 @@ export function WorkspaceShell({
         )}
 
         {/* Section Body */}
-        {activeSection === "chat" || activeSection === "settings" ? (
+        {activeSection === "chat" || activeSection === "settings" || activeSection === "plugins" ? (
           <ChatView
             api={api}
             bridge={bridge}
@@ -2098,14 +2107,29 @@ export function WorkspaceShell({
             queuedPrompt={queuedPrompt}
             onOpenActivity={openBotActivity}
             onActivityRunsChange={reconcileChannelActiveRuns}
+            onOpenStoragePlugins={() => {
+              setPluginsInitialView("category:storage");
+              setPluginsOpen(true);
+            }}
+            storageRefreshSeq={storageComposerRefreshSeq}
             onPreviewAttachment={setPreviewDoc}
-            renderRichContent={(content, compact) => (
+            renderRichContent={(content, compact, options) => (
               <RichMarkdown
                 content={content}
                 locale={locale}
                 appearance={appearance}
                 compact={compact}
+                api={api}
+                bridge={bridge}
+                onPreviewAttachment={setPreviewDoc}
+                richBlocks={options?.richBlocks ?? false}
+                streaming={options?.streaming ?? false}
               />
+            )}
+            renderPresentation={(presentation) => (
+              <Suspense fallback={null}>
+                <LazyPresentationView presentation={presentation} locale={locale} />
+              </Suspense>
             )}
           />
         ) : activeSection === "outcomes" ? (
@@ -2123,16 +2147,7 @@ export function WorkspaceShell({
             refreshSeq={libraryRefreshSeq}
             onPreviewDocument={setPreviewDoc}
           />
-        ) : (
-          <PluginsView
-            api={api}
-            bridge={bridge}
-            authScope={session?.authScope ?? "personal"}
-            locale={locale}
-            isEnterprise={isEnterprise}
-            enterprisePaused={enterprisePaused}
-          />
-        )}
+        ) : null}
       </section>
 
       {/* Right-side Inspector: docked on >=1024px, floating overlay drawer on narrow/mobile viewports */}
@@ -2161,6 +2176,26 @@ export function WorkspaceShell({
           </aside>
         </>
       )}
+
+      {/* Floating Plugin Center */}
+      <PluginCenterModal
+        open={pluginsOpen}
+        onOpenChange={(nextOpen) => {
+          setPluginsOpen(nextOpen);
+          if (!nextOpen) {
+            setPluginsInitialView("featured");
+            setStorageComposerRefreshSeq((s) => s + 1);
+          }
+        }}
+        api={api}
+        bridge={bridge}
+        authScope={session?.authScope ?? "personal"}
+        locale={locale}
+        isEnterprise={isEnterprise}
+        enterprisePaused={enterprisePaused}
+        bots={snapshot?.bots ?? []}
+        initialView={pluginsInitialView}
+      />
 
       {/* Floating Settings Modal */}
       <SettingsModal

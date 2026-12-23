@@ -21,11 +21,16 @@ import type {
   ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
   ConnectInferenceProviderInput,
+  ConfigureConnectionRequest,
   CreateBotInput,
   CreateBotResult,
   DeleteBotResult,
+  DshPairRequest,
+  DshPairResult,
   ExecutionEnvironmentTestResult,
   ExecutionEnvironmentView,
+  ExternalDraftCardState,
+  ExternalDraftContent,
   FeatureSettingsView,
   ForwardLibraryItemResult,
   HostMachinePublicView,
@@ -39,6 +44,7 @@ import type {
   LibraryItem,
   LiveVoiceSession,
   LoginResponse,
+  ManualPluginAuthRequest,
   ModelProviderItem,
   NotificationPreferencesView,
   OutcomeAutoAcceptRuleView,
@@ -47,7 +53,21 @@ import type {
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   PluginCenterSnapshot,
+  PluginConnection,
+  PluginConnectionConfiguration,
+  PluginConnectionState,
+  PluginConnectionStatusItem,
+  PluginDeviceLinkPollRequest,
+  PluginDeviceLinkPollResult,
+  PluginInstallationRecord,
+  PluginManagementSnapshot,
+  PluginManifestSummary,
+  PluginNotificationSubscription,
+  PluginNotificationTestOutcome,
+  PluginOAuthExchangeResult,
+  PluginSkillInput,
   PluginSkillSummary,
+  PluginTestResult,
   PluginWebhookBaseUrlView,
   RoutineRecord,
   SearchResponse,
@@ -55,6 +75,8 @@ import type {
   ServerUpdateView,
   SettingsWorkspaceSnapshot,
   SpaceKind,
+  StartPluginOAuthRequest,
+  StartPluginOAuthResult,
   SystemActivityView,
   SystemVersionView,
   ToolApprovalPolicy,
@@ -90,6 +112,34 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private calendar: CalendarFeedConfig;
   private library: LibraryItem[];
   private pluginCenter: PluginCenterSnapshot;
+  private demoPluginManifests: Record<string, PluginManifestSummary>;
+  private demoPluginConnections: PluginConnection[];
+  private demoPluginSecrets = new Map<string, Record<string, string>>();
+  private demoPluginNotifications = new Map<string, PluginNotificationSubscription>();
+  private demoConnectionSeq = 10;
+  private pluginSkills: PluginSkillSummary[] = [
+    {
+      id: "skill-weekly-report",
+      slug: "weekly-report",
+      name: "Weekly Report",
+      description: "Summarize weekly progress, blockers, and next milestones",
+      body: "# Weekly Report\n\nCollect progress, blockers and next milestones.",
+    },
+    {
+      id: "skill-code-review",
+      slug: "code-review",
+      name: "Code Review",
+      description: "Inspect diffs for correctness, security, and maintainability",
+      body: "# Code Review\n\nReview the diff for correctness first.",
+    },
+    {
+      id: "skill-web-research",
+      slug: "web-research",
+      name: "Web Research",
+      description: "Gather multi-source facts with citations",
+      sourcePluginId: "github",
+    },
+  ];
   private settingsWorkspace: SettingsWorkspaceSnapshot;
   private activeVnc: VncTicketSession | null = null;
   private activeVoice: LiveVoiceSession | null = null;
@@ -516,7 +566,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       lazyThreshold: 20,
       plugins: [
         {
-          id: "plg-feishu",
+          id: "feishu-bot",
           name: "飞书协作与消息",
           source: "pipedream",
           description: "通过 Pipedream Connect 零配置接入飞书群消息、多维表格与日程。",
@@ -524,9 +574,13 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: true,
           authKind: "oauth",
           version: "2.4.0",
+          category: "messaging",
+          featured: true,
+          toolCount: 12,
+          connectionStatus: "ready",
         },
         {
-          id: "plg-github-composio",
+          id: "github",
           name: "GitHub Issues & PR",
           source: "composio",
           description: "Composio 托管连接器，支持代码库检索、Issue 追踪与 PR 审阅。",
@@ -534,6 +588,10 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: true,
           authKind: "oauth",
           version: "1.9.2",
+          category: "developer",
+          featured: true,
+          toolCount: 18,
+          connectionStatus: "ready",
         },
         {
           id: "plg-erp-openapi",
@@ -545,9 +603,12 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           authKind: "api_key",
           enterpriseLocked: isEnterprise,
           version: "3.1.0",
+          category: "custom",
+          toolCount: 6,
+          connectionStatus: "ready",
         },
         {
-          id: "plg-wechat-ilink",
+          id: "wechat",
           name: "微信 iLink 桥接",
           source: "marketplace",
           description: "支持扫码配对与外发消息草稿审阅卡片。",
@@ -555,6 +616,81 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "qr",
           version: "1.3.0",
+          category: "messaging",
+          featured: true,
+          toolCount: 2,
+        },
+        {
+          id: "bark-notify",
+          name: "Bark 推送通知",
+          nameEn: "Bark Notify",
+          source: "marketplace",
+          description: "iOS Bark 单向推送通知，action 类自动提权。",
+          descriptionEn: "One-way iOS Bark push notifications with action priority boost.",
+          installed: false,
+          connected: false,
+          authKind: "api_key",
+          version: "1.0.0",
+          category: "notification",
+          toolCount: 0,
+        },
+        {
+          id: "notion",
+          name: "Notion 知识库",
+          nameEn: "Notion",
+          source: "marketplace",
+          description: "通过标准 Remote HTTP MCP 与 OAuth 2.1 动态注册接入 Notion。",
+          descriptionEn: "Notion Remote MCP with dynamic public OAuth 2.1 PKCE.",
+          installed: false,
+          connected: false,
+          authKind: "oauth",
+          version: "1.0.0",
+          category: "office",
+          featured: true,
+          toolCount: 2,
+        },
+        {
+          id: "email",
+          name: "邮箱（IMAP/SMTP）",
+          nameEn: "Email (IMAP/SMTP)",
+          source: "marketplace",
+          description: "IMAP/SMTP 邮件检索、新邮件事件轮询与经主人审阅的草稿外发。",
+          descriptionEn: "IMAP/SMTP email reader, inbox poller, and reviewed outbound drafts.",
+          installed: false,
+          connected: false,
+          authKind: "api_key",
+          version: "1.0.0",
+          category: "office",
+          featured: true,
+          toolCount: 3,
+        },
+        {
+          id: "dsh-web",
+          name: "DSH-WEB 编码宿主",
+          nameEn: "DSH-WEB",
+          source: "marketplace",
+          description: "Remote HTTP MCP 编码宿主，支持局域网一键配对与工作项同步。",
+          descriptionEn: "Remote HTTP MCP coding host with one-click LAN pairing.",
+          installed: false,
+          connected: false,
+          authKind: "api_key",
+          version: "1.0.0",
+          category: "developer",
+          toolCount: 3,
+        },
+        {
+          id: "openstreetmap",
+          name: "OpenStreetMap 地图",
+          nameEn: "OpenStreetMap",
+          source: "marketplace",
+          description: "免账号、免 Key 的全球地点检索与路线规划。",
+          descriptionEn: "Zero-key global place search and routing via OpenStreetMap.",
+          installed: false,
+          connected: false,
+          authKind: "none",
+          version: "1.0.0",
+          category: "maps",
+          toolCount: 2,
         },
       ],
       tools: [
@@ -564,6 +700,223 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         { name: "mcp.github.list_prs", source: "MCP", access: "read", catalogMode: "auto", approval: "allow" },
       ],
     };
+
+    this.demoPluginManifests = {
+      "feishu-bot": {
+        key: "feishu-bot",
+        version: "2.4.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "feishu-bot",
+            transport: "stdio",
+            auth: "none",
+            setupFields: [
+              { name: "FEISHU_APP_ID", label: "App ID", required: true, secret: false },
+              { name: "FEISHU_APP_SECRET", label: "App Secret", required: true, secret: true },
+            ],
+            setupInstructions: "Create a Feishu custom app and enable long-connection events.",
+            hasDeviceLink: false,
+            hasNotifications: true,
+            hasMessaging: true,
+          },
+        ],
+      },
+      github: {
+        key: "github",
+        version: "1.9.2",
+        setupFields: [],
+        connectors: [
+          {
+            id: "github",
+            transport: "http",
+            auth: "token",
+            endpoint: "https://api.githubcopilot.com/mcp/",
+            setupFields: [
+              { name: "GITHUB_TOKEN", label: "Fine-Grained PAT", required: true, secret: true },
+            ],
+            setupInstructions: "Scope PAT only to required repositories.",
+            hasDeviceLink: false,
+            hasNotifications: false,
+            hasMessaging: false,
+          },
+        ],
+      },
+      "plg-erp-openapi": {
+        key: "plg-erp-openapi",
+        version: "3.1.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "plg-erp-openapi",
+            transport: "http",
+            auth: "token",
+            endpoint: "https://erp.internal.example/api",
+            setupFields: [
+              { name: "ERP_BASE_URL", label: "ERP URL", required: true, secret: false, format: "url" },
+              { name: "ERP_API_KEY", label: "API Key", required: true, secret: true },
+            ],
+            hasDeviceLink: false,
+            hasNotifications: false,
+            hasMessaging: false,
+          },
+        ],
+      },
+      wechat: {
+        key: "wechat",
+        version: "1.3.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "wechat",
+            transport: "stdio",
+            auth: "none",
+            setupFields: [],
+            hasDeviceLink: true,
+            hasNotifications: false,
+            hasMessaging: true,
+          },
+        ],
+      },
+      "bark-notify": {
+        key: "bark-notify",
+        version: "1.0.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "bark-notify",
+            transport: "stdio",
+            auth: "none",
+            setupFields: [
+              {
+                name: "BARK_SERVER_URL",
+                label: "Bark Server URL",
+                required: false,
+                secret: false,
+                default: "https://api.day.app/push",
+                format: "url",
+              },
+              { name: "BARK_DEVICE_KEY", label: "Bark Device Key", required: true, secret: true },
+            ],
+            hasDeviceLink: false,
+            hasNotifications: true,
+            notificationsSupportsPriority: true,
+            hasMessaging: false,
+          },
+        ],
+      },
+      notion: {
+        key: "notion",
+        version: "1.0.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "notion",
+            transport: "http",
+            auth: "oauth",
+            endpoint: "https://mcp.notion.com/mcp",
+            setupFields: [],
+            hasDeviceLink: false,
+            hasNotifications: false,
+            hasMessaging: false,
+          },
+        ],
+      },
+      email: {
+        key: "email",
+        version: "1.0.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "email",
+            transport: "stdio",
+            auth: "none",
+            setupFields: [
+              { name: "EMAIL_ADDRESS", label: "Email Address", required: true, secret: false, format: "email" },
+              { name: "EMAIL_PASSWORD", label: "App Password", required: true, secret: true },
+              { name: "IMAP_SERVER", label: "IMAP Server", required: true, secret: false },
+              { name: "SMTP_SERVER", label: "SMTP Server", required: true, secret: false },
+            ],
+            hasDeviceLink: false,
+            hasNotifications: false,
+            hasMessaging: false,
+          },
+        ],
+      },
+      "dsh-web": {
+        key: "dsh-web",
+        version: "1.0.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "dsh-web",
+            transport: "http",
+            auth: "token",
+            setupFields: [
+              { name: "MCP_URL", label: "MCP URL", required: true, secret: false, format: "url" },
+              { name: "API_TOKEN", label: "API Token", required: true, secret: true },
+              { name: "WEBHOOK_SECRET", label: "Webhook Secret", required: false, secret: true },
+            ],
+            setupInstructions: "Use one-click LAN pairing or supply MCP_URL and API_TOKEN.",
+            hasDeviceLink: false,
+            hasNotifications: false,
+            hasMessaging: false,
+          },
+        ],
+      },
+      openstreetmap: {
+        key: "openstreetmap",
+        version: "1.0.0",
+        setupFields: [],
+        connectors: [
+          {
+            id: "openstreetmap",
+            transport: "stdio",
+            auth: "none",
+            setupFields: [],
+            hasDeviceLink: false,
+            hasNotifications: false,
+            hasMessaging: false,
+          },
+        ],
+      },
+    };
+
+    this.demoPluginConnections = [
+      {
+        id: "conn-feishu-1",
+        pluginKey: "feishu-bot",
+        accountLabel: "飞书协作与消息",
+        status: "ready",
+        lastError: null,
+        values: { FEISHU_APP_ID: "cli_demo_feishu_01" },
+        secretsConfigured: { FEISHU_APP_SECRET: true },
+        deviceLink: null,
+      },
+      {
+        id: "conn-github-1",
+        pluginKey: "github",
+        accountLabel: "GitHub Issues & PR",
+        status: "ready",
+        lastError: null,
+        values: {},
+        secretsConfigured: { GITHUB_TOKEN: true },
+        deviceLink: null,
+      },
+      {
+        id: "conn-erp-1",
+        pluginKey: "plg-erp-openapi",
+        accountLabel: "星河 ERP",
+        status: "ready",
+        lastError: null,
+        values: { ERP_BASE_URL: "https://erp.internal.example/api" },
+        secretsConfigured: { ERP_API_KEY: true },
+        deviceLink: null,
+      },
+    ];
+    this.demoPluginSecrets.set("conn-feishu-1", { FEISHU_APP_SECRET: "demo-feishu-secret" });
+    this.demoPluginSecrets.set("conn-github-1", { GITHUB_TOKEN: "ghp_demo_token" });
+    this.demoPluginSecrets.set("conn-erp-1", { ERP_API_KEY: "erp_demo_key" });
 
     this.settingsWorkspace = {
       // Enterprise spaces MUST NEVER expose or allow editing model providers
@@ -1093,6 +1446,19 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(this.demoRuns[channelId] ?? []);
   }
 
+  getBaseUrl(): string {
+    return typeof window !== "undefined" ? window.location.origin : "";
+  }
+
+  async saveHtmlToLibrary(
+    fileName: string,
+    html: string,
+  ): Promise<{ sha256: string; fileName: string }> {
+    const bytes = new TextEncoder().encode(html);
+    const meta = await this.uploadAsset(fileName, "text/html", bytes);
+    return { sha256: meta.sha256, fileName };
+  }
+
   async cancelRun(runId: string): Promise<ChatStopResult> {
     const channel = Object.keys(this.demoRuns).find((id) =>
       this.demoRuns[id].some((run) => run.runId === runId),
@@ -1131,13 +1497,26 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       if (this.demoRuns[channelId]?.[0]?.runId !== runId) return;
       this.demoRuns[channelId] = [];
       this.cursorSeq += 1;
+      const replyContent =
+        /图表|内存|对比|周报|预算|表格|chart|table/i.test(prompt)
+          ? [
+              "以下是当前对比与周报摘要：",
+              "```chart",
+              '{"type":"hbar","title":"各设备内存容量对比","unit":"GB","data":[{"label":"Mac Studio","value":192,"highlight":true},{"label":"MacBook Pro","value":128},{"label":"Mac mini","value":64}]}',
+              "```",
+              "```datatable",
+              '{"title":"周报摘要","columns":[{"key":"workflow","label":"工作流"},{"key":"progress","label":"进度","type":"progress"},{"key":"budget","label":"已用 / 预算","type":"ratio","currency":"CNY"},{"key":"status","label":"状态","type":"badge"}],"rows":[{"workflow":"对话富文本渲染","progress":92,"budget":[18400,20000],"status":{"text":"正常","tone":"success"}},{"workflow":"算力采购","progress":{"value":38,"tone":"warning"},"budget":[24500,20000],"status":{"text":"超预算","tone":"danger"}}]}',
+              "```",
+            ].join("\n")
+          : `收到：「${prompt.slice(0, 40)}」，我已查阅相关资料，稍后给你完整结论。`;
       this.channels[channelId]?.messages.push({
         id: `msg-${this.cursorSeq}`,
         channelId,
         senderKind: "bot",
         senderBotId: botId,
         senderName: botName,
-        content: `收到：「${prompt.slice(0, 40)}」，我已查阅相关资料，稍后给你完整结论。`,
+        sourceRunId: runId,
+        content: replyContent,
         createdAt: new Date().toISOString(),
       });
     }, 4600);
@@ -1260,48 +1639,77 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     }
   }
 
-  async submitCardAction(
+  async answerQuestion(
     channelId: string,
     messageId: string,
-    action: Record<string, unknown>,
+    value: string | string[],
   ): Promise<ChannelDetailSnapshot> {
     const snap = this.channels[channelId];
-    if (!snap) {
-      return { channelId, messages: [] };
-    }
+    if (!snap) return { channelId, messages: [] };
     const msg = snap.messages.find((m) => m.id === messageId);
-    if (msg?.card) {
-      if (msg.card.kind === "external_draft") {
-        if (typeof action.editedPreview === "string" && action.editedPreview.trim()) {
-          msg.card.preview = action.editedPreview.trim();
-        }
-        if (typeof action.decision === "string") {
-          const decision = action.decision;
-          msg.card.status =
-            decision === "approved_always"
-              ? "approved_always"
-              : decision === "rejected"
-                ? "rejected"
-                : "approved_once";
-        }
-      } else if (msg.card.kind === "question") {
-        if (action.dismiss) {
-          msg.card.status = "dismissed";
-        } else {
-          msg.card.status = "answered";
-          msg.card.answer = String(action.answer ?? "");
-        }
-      } else if (msg.card.kind === "user_form") {
-        msg.card.status = "submitted";
-      } else if (msg.card.kind === "secret_input") {
-        // Security invariant: never retain plaintext secret in message card history
-        msg.card.status = "submitted";
-        msg.card.redactedReceipt = "已加密直交执行引擎（SHA-256 指纹已脱敏归档，历史无明文）";
-      } else if (msg.card.kind === "computer_handoff") {
-        msg.card.status = "resumed";
-      }
+    if (msg?.card?.kind === "question") {
+      msg.card.status = "answered";
+      msg.card.answer = value;
+    } else if (msg?.card?.kind === "computer_handoff") {
+      msg.card.status = "resumed";
     }
     return structuredClone(snap);
+  }
+
+  async dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot> {
+    const snap = this.channels[channelId];
+    if (!snap) return { channelId, messages: [] };
+    const msg = snap.messages.find((m) => m.id === messageId);
+    if (msg?.card?.kind === "question") {
+      msg.card.status = "dismissed";
+    }
+    return structuredClone(snap);
+  }
+
+  async submitUserForm(
+    channelId: string,
+    messageId: string,
+    _values: Record<string, unknown>,
+    driverReceipt?: unknown,
+  ): Promise<ChannelDetailSnapshot> {
+    const snap = this.channels[channelId];
+    if (!snap) return { channelId, messages: [] };
+    const msg = snap.messages.find((m) => m.id === messageId);
+    if (msg?.card?.kind === "user_form") {
+      msg.card.status = driverReceipt ? "submitted" : "pending_host_fill";
+    }
+    return structuredClone(snap);
+  }
+
+  async actOnExternalDraft(
+    channelId: string,
+    messageId: string,
+    action: "save" | "send" | "cancel" | "refresh" | "approval",
+    draft?: ExternalDraftContent,
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: ExternalDraftCardState }> {
+    const snap = this.channels[channelId];
+    if (!snap) return { detail: { channelId, messages: [] } };
+    const msg = snap.messages.find((m) => m.id === messageId);
+    let nextState: ExternalDraftCardState | undefined;
+    if (msg?.card?.kind === "external_draft") {
+      if (action === "save" && draft) {
+        msg.card.draft = draft;
+        msg.card.preview = draft.body;
+        msg.card.recipients = draft.to.join(", ");
+        nextState = "pending";
+      } else if (action === "cancel") {
+        msg.card.cardState = "dismissed";
+        msg.card.status = "dismissed";
+        nextState = "dismissed";
+      } else if (action === "send" || action === "approval") {
+        msg.card.cardState = "sent";
+        msg.card.status = "sent";
+        nextState = "sent";
+      } else if (action === "refresh") {
+        nextState = msg.card.cardState ?? "pending";
+      }
+    }
+    return { detail: structuredClone(snap), cardState: nextState };
   }
 
   async submitChannelSecret(
@@ -1542,35 +1950,424 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async listPluginSkills(): Promise<PluginSkillSummary[]> {
-    return [
-      {
-        id: "skill-weekly-report",
-        slug: "weekly-report",
-        name: "Weekly Report",
-        description: "Summarize weekly progress, blockers, and next milestones",
-      },
-      {
-        id: "skill-code-review",
-        slug: "code-review",
-        name: "Code Review",
-        description: "Inspect diffs for correctness, security, and maintainability",
-      },
-      {
-        id: "skill-web-research",
-        slug: "web-research",
-        name: "Web Research",
-        description: "Gather multi-source facts with citations",
-      },
+    return structuredClone(this.pluginSkills);
+  }
+
+  async createPluginSkill(input: PluginSkillInput): Promise<PluginSkillSummary> {
+    const skill: PluginSkillSummary = {
+      id: `skill-${Date.now()}`,
+      botId: input.botId ?? null,
+      slug: input.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-") || `skill-${Date.now()}`,
+      name: input.name.trim(),
+      description: input.description ?? null,
+      body: input.body,
+    };
+    this.pluginSkills.unshift(skill);
+    return structuredClone(skill);
+  }
+
+  async updatePluginSkill(skillId: string, input: PluginSkillInput): Promise<PluginSkillSummary> {
+    const skill = this.pluginSkills.find((s) => s.id === skillId);
+    if (!skill) throw new Error("Skill not found");
+    skill.name = input.name.trim();
+    skill.description = input.description ?? null;
+    skill.body = input.body;
+    return structuredClone(skill);
+  }
+
+  async deletePluginSkill(skillId: string): Promise<void> {
+    this.pluginSkills = this.pluginSkills.filter((s) => s.id !== skillId);
+  }
+
+  private syncDemoPluginSummary(pluginKey: string): void {
+    const plg = this.pluginCenter.plugins.find((p) => p.id === pluginKey);
+    if (!plg) return;
+    const conns = this.demoPluginConnections.filter((c) => c.pluginKey === pluginKey);
+    plg.connectionCount = conns.length;
+    const priority: PluginConnectionState[] = [
+      "ready",
+      "needs_auth",
+      "error",
+      "revoked",
+      "disconnected",
     ];
+    const agg = priority.find((st) => conns.some((c) => c.status === st)) ?? null;
+    plg.connectionStatus = agg;
+    plg.connected = agg === "ready";
+  }
+
+  private isDemoZeroConfigPlugin(pluginKey: string): boolean {
+    const manifest = this.demoPluginManifests[pluginKey];
+    if (!manifest) return false;
+    const fields = [
+      ...manifest.setupFields,
+      ...manifest.connectors.flatMap((c) => c.setupFields),
+    ];
+    const needsAuth = manifest.connectors.some((c) => c.auth !== "none" || c.hasDeviceLink);
+    return fields.length === 0 && !needsAuth;
   }
 
   async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {
     const plg = this.pluginCenter.plugins.find((p) => p.id === pluginId);
     if (plg && !plg.enterpriseLocked) {
       plg.installed = install;
-      plg.connected = install;
+      if (install) {
+        const existing = this.demoPluginConnections.filter((c) => c.pluginKey === pluginId);
+        if (existing.length === 0) {
+          const id = `conn-${pluginId}-${++this.demoConnectionSeq}`;
+          const zeroConfig = this.isDemoZeroConfigPlugin(pluginId);
+          this.demoPluginConnections.push({
+            id,
+            pluginKey: pluginId,
+            accountLabel: plg.name,
+            status: zeroConfig ? "ready" : "disconnected",
+            lastError: null,
+            values: {},
+            secretsConfigured: {},
+            deviceLink: null,
+          });
+        }
+        this.syncDemoPluginSummary(pluginId);
+      } else {
+        this.demoPluginConnections = this.demoPluginConnections.filter(
+          (c) => c.pluginKey !== pluginId,
+        );
+        plg.connected = false;
+        plg.connectionStatus = null;
+        plg.connectionCount = 0;
+      }
     }
     return structuredClone(this.pluginCenter);
+  }
+
+  async getPluginManagement(): Promise<PluginManagementSnapshot> {
+    const installations: PluginInstallationRecord[] = this.pluginCenter.plugins
+      .filter((p) => p.installed)
+      .map((p) => ({
+        id: `inst-${p.id}`,
+        pluginKey: p.id,
+        version: p.version,
+        status: "installed",
+        manifest:
+          this.demoPluginManifests[p.id] ?? {
+            key: p.id,
+            version: p.version,
+            setupFields: [],
+            connectors: [],
+          },
+      }));
+    return {
+      installations: structuredClone(installations),
+      connections: structuredClone(this.demoPluginConnections),
+    };
+  }
+
+  private requireDemoConnection(connectionId: string): PluginConnection {
+    const found = this.demoPluginConnections.find((c) => c.id === connectionId);
+    if (!found) {
+      throw new BotSeatApiError({
+        code: "plugin_connection_unavailable",
+        message: "Plugin connection not found",
+        status: 404,
+      });
+    }
+    return found;
+  }
+
+  async getPluginConnectionConfiguration(
+    connectionId: string,
+  ): Promise<PluginConnectionConfiguration> {
+    const conn = this.requireDemoConnection(connectionId);
+    return {
+      connectionId: conn.id,
+      pluginKey: conn.pluginKey,
+      accountLabel: conn.accountLabel,
+      status: conn.status,
+      values: structuredClone(conn.values),
+      secretsConfigured: structuredClone(conn.secretsConfigured),
+      instructions: conn.instructions ?? null,
+    };
+  }
+
+  async savePluginConnectionConfiguration(
+    connectionId: string,
+    req: ConfigureConnectionRequest,
+  ): Promise<PluginConnectionConfiguration> {
+    const conn = this.requireDemoConnection(connectionId);
+    const secretStore = { ...(this.demoPluginSecrets.get(connectionId) ?? {}) };
+    for (const [key, edit] of Object.entries(req.secrets ?? {})) {
+      if (edit.mode === "replace") {
+        secretStore[key] = edit.value ?? "";
+      } else if (edit.mode === "clear") {
+        delete secretStore[key];
+      }
+    }
+    this.demoPluginSecrets.set(connectionId, secretStore);
+    const configured: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(secretStore)) {
+      configured[k] = Boolean(v);
+    }
+    conn.values = structuredClone(req.values ?? {});
+    conn.secretsConfigured = configured;
+    if (req.accountLabel && req.accountLabel.trim()) {
+      conn.accountLabel = req.accountLabel.trim();
+    }
+    conn.status = "disconnected";
+    conn.lastError = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    return this.getPluginConnectionConfiguration(connectionId);
+  }
+
+  async connectPluginConnection(connectionId: string): Promise<PluginConnection> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.status = "ready";
+    conn.lastError = null;
+    conn.deviceLink = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    return structuredClone(conn);
+  }
+
+  async disconnectPluginConnection(connectionId: string): Promise<PluginConnection> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.status = "disconnected";
+    conn.lastError = null;
+    conn.deviceLink = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    return structuredClone(conn);
+  }
+
+  async restartPluginConnection(connectionId: string): Promise<PluginConnection> {
+    return this.connectPluginConnection(connectionId);
+  }
+
+  async testPluginConnection(connectionId: string): Promise<PluginTestResult> {
+    const conn = this.requireDemoConnection(connectionId);
+    return {
+      ok: true,
+      message: "Connection test succeeded",
+      connection: structuredClone(conn),
+    };
+  }
+
+  async getPluginConnectionStatuses(
+    connectionIds: string[],
+  ): Promise<PluginConnectionStatusItem[]> {
+    const idSet = new Set(connectionIds);
+    return this.demoPluginConnections
+      .filter((c) => idSet.has(c.id))
+      .map((c) => ({
+        id: c.id,
+        pluginKey: c.pluginKey,
+        accountLabel: c.accountLabel,
+        status: c.status,
+        lastError: c.lastError,
+        deviceLink: structuredClone(c.deviceLink),
+      }));
+  }
+
+  async createPluginConnectionAccount(
+    connectionId: string,
+    accountLabel: string,
+  ): Promise<PluginConnection> {
+    const base = this.requireDemoConnection(connectionId);
+    const created: PluginConnection = {
+      id: `conn-${base.pluginKey}-${++this.demoConnectionSeq}`,
+      pluginKey: base.pluginKey,
+      accountLabel: accountLabel.trim() || `${base.accountLabel} #2`,
+      status: "disconnected",
+      lastError: null,
+      values: {},
+      secretsConfigured: {},
+      deviceLink: null,
+    };
+    this.demoPluginConnections.push(created);
+    this.syncDemoPluginSummary(base.pluginKey);
+    return structuredClone(created);
+  }
+
+  async renamePluginConnectionAccount(
+    connectionId: string,
+    accountLabel: string,
+  ): Promise<PluginConnection> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.accountLabel = accountLabel.trim() || conn.accountLabel;
+    return structuredClone(conn);
+  }
+
+  async deletePluginConnectionAccount(connectionId: string): Promise<void> {
+    const conn = this.requireDemoConnection(connectionId);
+    this.demoPluginConnections = this.demoPluginConnections.filter((c) => c.id !== connectionId);
+    this.demoPluginSecrets.delete(connectionId);
+    this.demoPluginNotifications.delete(connectionId);
+    this.syncDemoPluginSummary(conn.pluginKey);
+  }
+
+  async pollPluginDeviceLink(
+    connectionId: string,
+    req: PluginDeviceLinkPollRequest,
+  ): Promise<PluginDeviceLinkPollResult> {
+    const conn = this.requireDemoConnection(connectionId);
+    const demoQr =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    if (req.action === "start") {
+      const expiresAt = new Date(Date.now() + (req.ttlSeconds ?? 120) * 1000).toISOString();
+      conn.status = "needs_auth";
+      conn.deviceLink = {
+        status: "pending",
+        sessionId: req.sessionId ?? `demo-dl-${++this.demoConnectionSeq}`,
+        challengeGeneration: 1,
+        qrCodeDataUrl: req.qrCodeDataUrl ?? demoQr,
+        expiresAt,
+      };
+      this.syncDemoPluginSummary(conn.pluginKey);
+      return { status: "pending", deviceLink: structuredClone(conn.deviceLink) };
+    }
+    if (!conn.deviceLink) {
+      return { status: "idle", deviceLink: null };
+    }
+    if (req.action === "finish" || req.linked) {
+      conn.status = "ready";
+      conn.deviceLink = null;
+      this.syncDemoPluginSummary(conn.pluginKey);
+      return { status: "ready", deviceLink: null };
+    }
+    if (req.action === "rotate") {
+      conn.deviceLink = {
+        ...conn.deviceLink,
+        challengeGeneration: (conn.deviceLink.challengeGeneration ?? 1) + 1,
+        qrCodeDataUrl: req.qrCodeDataUrl ?? demoQr,
+      };
+      return { status: "pending", deviceLink: structuredClone(conn.deviceLink) };
+    }
+    return { status: "pending", deviceLink: structuredClone(conn.deviceLink) };
+  }
+
+  async cancelPluginDeviceLink(connectionId: string): Promise<void> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.deviceLink = null;
+    conn.status = "disconnected";
+    this.syncDemoPluginSummary(conn.pluginKey);
+  }
+
+  async dshPairPluginConnection(
+    connectionId: string,
+    req: DshPairRequest,
+  ): Promise<DshPairResult> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.values = { ...conn.values, MCP_URL: req.mcpUrl };
+    const secrets = { ...(this.demoPluginSecrets.get(connectionId) ?? {}) };
+    if (req.apiToken || req.pairingCode) {
+      secrets.API_TOKEN = req.apiToken || req.pairingCode || "";
+      conn.secretsConfigured = { ...conn.secretsConfigured, API_TOKEN: true };
+    }
+    if (req.webhookSecret) {
+      secrets.WEBHOOK_SECRET = req.webhookSecret;
+      conn.secretsConfigured = { ...conn.secretsConfigured, WEBHOOK_SECRET: true };
+    }
+    this.demoPluginSecrets.set(connectionId, secrets);
+    conn.status = "ready";
+    conn.lastError = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    return { paired: true, connection: structuredClone(conn) };
+  }
+
+  async startPluginOAuth(
+    connectionId: string,
+    req: StartPluginOAuthRequest,
+  ): Promise<StartPluginOAuthResult> {
+    const conn = this.requireDemoConnection(connectionId);
+    const state = req.state?.trim() || `demo-oauth-state-${++this.demoConnectionSeq}`;
+    conn.status = "needs_auth";
+    conn.lastError = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    const url = new URL(req.authorizationEndpoint || "https://example.com/oauth/authorize");
+    url.searchParams.set("client_id", req.clientId);
+    url.searchParams.set("redirect_uri", req.redirectUri);
+    url.searchParams.set("state", state);
+    if (req.scope) {
+      url.searchParams.set("scope", req.scope);
+    }
+    return {
+      authorizationUrl: url.toString(),
+      state,
+      codeChallengeMethod: "S256",
+    };
+  }
+
+  async completePluginOAuthCallback(
+    connectionId: string,
+    _req: { state: string; code: string },
+  ): Promise<PluginOAuthExchangeResult> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.status = "ready";
+    conn.lastError = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    return { authenticated: true, connection: structuredClone(conn) };
+  }
+
+  async submitPluginManualAuth(
+    connectionId: string,
+    req: ManualPluginAuthRequest,
+  ): Promise<PluginOAuthExchangeResult> {
+    const conn = this.requireDemoConnection(connectionId);
+    if (!req.callbackUrl?.trim() && !req.accessToken?.trim()) {
+      throw new BotSeatApiError({
+        code: "plugin_oauth_callback_invalid",
+        message: "Supply either callbackUrl or accessToken",
+        status: 400,
+      });
+    }
+    conn.status = "ready";
+    conn.lastError = null;
+    this.syncDemoPluginSummary(conn.pluginKey);
+    return { authenticated: true, connection: structuredClone(conn) };
+  }
+
+  async cancelPluginOAuth(connectionId: string): Promise<void> {
+    const conn = this.requireDemoConnection(connectionId);
+    conn.status = "disconnected";
+    this.syncDemoPluginSummary(conn.pluginKey);
+  }
+
+  async getPluginNotificationSubscription(
+    connectionId: string,
+  ): Promise<PluginNotificationSubscription> {
+    this.requireDemoConnection(connectionId);
+    const existing = this.demoPluginNotifications.get(connectionId);
+    if (existing) return structuredClone(existing);
+    return {
+      enabled: false,
+      categories: ["action", "result"],
+      messageLevel: "final_only",
+      lastSuccessAt: null,
+      lastError: null,
+    };
+  }
+
+  async updatePluginNotificationSubscription(
+    connectionId: string,
+    subscription: PluginNotificationSubscription,
+  ): Promise<PluginNotificationSubscription> {
+    this.requireDemoConnection(connectionId);
+    const saved = structuredClone(subscription);
+    this.demoPluginNotifications.set(connectionId, saved);
+    return structuredClone(saved);
+  }
+
+  async testPluginNotification(connectionId: string): Promise<PluginNotificationTestOutcome> {
+    const conn = this.requireDemoConnection(connectionId);
+    const sub = await this.getPluginNotificationSubscription(connectionId);
+    sub.lastSuccessAt = new Date().toISOString();
+    sub.lastError = null;
+    this.demoPluginNotifications.set(connectionId, sub);
+    if (!conn.secretsConfigured || Object.values(conn.secretsConfigured).every((v) => !v)) {
+      return {
+        sent: false,
+        retryable: false,
+        error: "Notification channel credential is not configured",
+      };
+    }
+    return { sent: true, retryable: false, error: null };
   }
 
   async importCustomConnector(

@@ -382,6 +382,16 @@ async fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown().await;
 }
 
+pub fn validate_external_http_url(url: &str) -> DesktopResult<Url> {
+    let target = Url::parse(url).map_err(|_| DesktopError::invalid_input("Invalid URL"))?;
+    if !matches!(target.scheme(), "http" | "https") || !target.has_host() {
+        return Err(DesktopError::invalid_input(
+            "Expected an http:// or https:// URL",
+        ));
+    }
+    Ok(target)
+}
+
 #[tauri::command]
 pub fn open_provider_url(window: WebviewWindow, url: String) -> DesktopResult<()> {
     ensure_main_window(&window, "open_provider_url")?;
@@ -391,6 +401,13 @@ pub fn open_provider_url(window: WebviewWindow, url: String) -> DesktopResult<()
             "Expected an HTTPS provider link",
         ));
     }
+    crate::open_asset::invoke_os_opener(std::path::Path::new(target.as_str()), "open")
+}
+
+#[tauri::command]
+pub fn open_external_url(window: WebviewWindow, url: String) -> DesktopResult<()> {
+    ensure_main_window(&window, "open_external_url")?;
+    let target = validate_external_http_url(&url)?;
     crate::open_asset::invoke_os_opener(std::path::Path::new(target.as_str()), "open")
 }
 
@@ -559,5 +576,15 @@ mod tests {
         assert_eq!(err.code, "oauth_concurrency_limit");
         assert!(mgr.cancel_flow(&f1.flow_id));
         assert!(mgr.cancel_flow(&f2.flow_id));
+    }
+
+    #[test]
+    fn validate_external_http_url_allows_http_and_https_only() {
+        assert!(validate_external_http_url("https://example.com/docs").is_ok());
+        assert!(validate_external_http_url("http://10.255.0.45:28790/test").is_ok());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("file:///etc/passwd").is_err());
+        assert!(validate_external_http_url("data:text/html,hi").is_err());
+        assert!(validate_external_http_url("http://").is_err());
     }
 }

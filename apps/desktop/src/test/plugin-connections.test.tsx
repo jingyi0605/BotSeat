@@ -1,0 +1,1030 @@
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { TooltipProvider } from "../components/ui";
+import { AuthBlock } from "../features/plugins/AuthBlock";
+import { ConnectionPanel } from "../features/plugins/ConnectionPanel";
+import { DeviceLinkBlock } from "../features/plugins/DeviceLinkBlock";
+import { NotificationBlock } from "../features/plugins/NotificationBlock";
+import { SetupForm } from "../features/plugins/SetupForm";
+import { useConnections } from "../features/plugins/useConnections";
+import { PluginsView } from "../features/workspace/PluginsView";
+import {
+  HttpWorkspaceApi,
+  normalizePluginConnection,
+  normalizePluginConnectionConfiguration,
+  normalizePluginConnectionStatus,
+  normalizePluginDeviceLink,
+  normalizePluginManagement,
+  normalizePluginNotificationSubscription,
+} from "../lib/api-client";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
+import type { HostBridge, PluginOAuthCallbackEvent } from "../lib/host-bridge";
+import type { PluginConnection, PluginItem } from "../lib/types";
+
+describe("Spec 010.1 Task 1.2 — Plugin Connection API & Normalization", () => {
+  it("normalizes snake_case and camelCase connection payloads with missing-field fallbacks", () => {
+    const conn = normalizePluginConnection({
+      id: "conn-1",
+      plugin_key: "bark-notify",
+      account_label: "My iPhone",
+      status: "unknown_future_state",
+      last_error: "timeout",
+      config: { values: { BARK_SERVER_URL: "https://api.day.app/push" } },
+      secrets: { BARK_DEVICE_KEY: { configured: true } },
+      device_link_state: {
+        sessionId: "dl-1",
+        qrCodeDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        sessionExpiresAt: "2026-12-23T05:00:00Z",
+        challengeGeneration: 2,
+      },
+    });
+    expect(conn.id).toBe("conn-1");
+    expect(conn.pluginKey).toBe("bark-notify");
+    expect(conn.accountLabel).toBe("My iPhone");
+    expect(conn.status).toBe("disconnected");
+    expect(conn.lastError).toBe("timeout");
+    expect(conn.values).toEqual({ BARK_SERVER_URL: "https://api.day.app/push" });
+    expect(conn.secretsConfigured).toEqual({ BARK_DEVICE_KEY: true });
+    expect(conn.deviceLink).toEqual({
+      status: undefined,
+      sessionId: "dl-1",
+      challengeGeneration: 2,
+      qrCodeDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      pairingUrl: null,
+      expiresAt: "2026-12-23T05:00:00Z",
+      instructions: null,
+    });
+
+    const emptyConn = normalizePluginConnection(null, "fallback-id");
+    expect(emptyConn.id).toBe("fallback-id");
+    expect(emptyConn.status).toBe("disconnected");
+    expect(emptyConn.values).toEqual({});
+    expect(emptyConn.secretsConfigured).toEqual({});
+    expect(emptyConn.deviceLink).toBeNull();
+
+    const dl = normalizePluginDeviceLink({
+      sessionId: "dl-2",
+      qrCodeDataUrl: "javascript:alert(1)",
+      pairingUrl: "javascript:alert(1)",
+    });
+    expect(dl?.qrCodeDataUrl).toBeNull();
+    expect(dl?.pairingUrl).toBeNull();
+
+    const cfg = normalizePluginConnectionConfiguration(
+      {
+        connectionId: "conn-1",
+        pluginKey: "github",
+        status: "ready",
+        values: { ORG: "botseat" },
+        secrets: { GITHUB_TOKEN: { configured: true }, SECRET_PLAIN: "should_not_echo" },
+      },
+      "conn-1",
+    );
+    expect(cfg.secretsConfigured).toEqual({ GITHUB_TOKEN: true });
+    expect(JSON.stringify(cfg)).not.toContain("should_not_echo");
+
+    const mgmt = normalizePluginManagement({
+      installations: [
+        {
+          id: "inst-1",
+          plugin_key: "github",
+          version: "1.0.0",
+          manifest: {
+            key: "github",
+            version: "1.0.0",
+            connections: [
+              {
+                id: "github",
+                transport: "http",
+                auth: "token",
+                setup: {
+                  fields: [{ name: "GITHUB_TOKEN", label: "PAT", required: true, secret: true }],
+                },
+              },
+            ],
+          },
+        },
+      ],
+      connections: [{ id: "c-1", plugin_key: "github", account_label: "Main", status: "ready" }],
+    });
+    expect(mgmt.installations).toHaveLength(1);
+    expect(mgmt.installations[0].manifest.connectors[0].setupFields[0].secret).toBe(true);
+    expect(mgmt.connections[0].status).toBe("ready");
+
+    const statusItem = normalizePluginConnectionStatus({
+      id: "c-1",
+      pluginKey: "wechat",
+      accountLabel: "WX",
+      status: "needs_auth",
+      lastError: null,
+      deviceLinkState: { sessionId: "s-1" },
+    });
+    expect(statusItem.deviceLink?.sessionId).toBe("s-1");
+
+    const defaultSub = normalizePluginNotificationSubscription(undefined);
+    expect(defaultSub.enabled).toBe(false);
+    expect(defaultSub.categories).toEqual(["action", "result"]);
+    expect(defaultSub.messageLevel).toBe("final_only");
+  });
+
+  it("chunks batch status queries at 50 IDs in HttpWorkspaceApi", async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            connections: url
+              .split("id=")[1]
+              .split("%2C")
+              .map((id) => ({ id, pluginKey: "github", accountLabel: id, status: "ready" })),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const api = new HttpWorkspaceApi({
+      baseUrl: "http://127.0.0.1:8787",
+      getToken: () => null,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const ids = Array.from({ length: 55 }, (_, i) => `conn-${i + 1}`);
+    const statuses = await api.getPluginConnectionStatuses(ids);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(statuses).toHaveLength(55);
+  });
+
+  it("supports end-to-end connection lifecycle, secrets keep/replace/clear, and notifications in DemoWorkspaceApi", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("bark-notify", true);
+    const mgmt = await api.getPluginManagement();
+    const conn = mgmt.connections.find((c) => c.pluginKey === "bark-notify");
+    expect(conn).toBeDefined();
+
+    const saved = await api.savePluginConnectionConfiguration(conn!.id, {
+      values: { BARK_SERVER_URL: "https://api.day.app/push" },
+      secrets: { BARK_DEVICE_KEY: { mode: "replace", value: "super-secret-bark-key" } },
+    });
+    expect(saved.secretsConfigured.BARK_DEVICE_KEY).toBe(true);
+    expect(JSON.stringify(saved)).not.toContain("super-secret-bark-key");
+
+    const kept = await api.savePluginConnectionConfiguration(conn!.id, {
+      values: { BARK_SERVER_URL: "https://bark.example.com/push" },
+      secrets: { BARK_DEVICE_KEY: { mode: "keep" } },
+    });
+    expect(kept.secretsConfigured.BARK_DEVICE_KEY).toBe(true);
+
+    const connected = await api.connectPluginConnection(conn!.id);
+    expect(connected.status).toBe("ready");
+    const notifResult = await api.testPluginNotification(conn!.id);
+    expect(notifResult.sent).toBe(true);
+
+    const cleared = await api.savePluginConnectionConfiguration(conn!.id, {
+      values: { BARK_SERVER_URL: "https://bark.example.com/push" },
+      secrets: { BARK_DEVICE_KEY: { mode: "clear" } },
+    });
+    expect(cleared.secretsConfigured.BARK_DEVICE_KEY).toBeUndefined();
+  });
+});
+
+describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () => {
+  it("merges batch status polling into one 2-second timer and stops when leaving needs_auth or unmounting", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new DemoWorkspaceApi("personal");
+      await api.togglePluginInstall("notion", true);
+      const mgmt = await api.getPluginManagement();
+      const firstConn = mgmt.connections.find((c) => c.pluginKey === "notion")!;
+      const secondConn = await api.createPluginConnectionAccount(firstConn.id, "Work Notion");
+      await api.startPluginOAuth(firstConn.id, {
+        authorizationEndpoint: "https://api.notion.com/v1/oauth/authorize",
+        clientId: "cid-1",
+        redirectUri: "http://127.0.0.1/cb",
+      });
+
+      const statusSpy = vi.spyOn(api, "getPluginConnectionStatuses");
+
+      const { result, unmount } = renderHook(() =>
+        useConnections({ api, pluginKey: "notion", active: true }),
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.connections).toHaveLength(2);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(statusSpy).toHaveBeenCalledTimes(0);
+
+      // Advance 2 seconds -> single merged call containing both connection IDs
+      const firstRef = result.current.connections[0];
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+      expect(statusSpy.mock.calls[0][0]).toEqual([firstConn.id, secondConn.id]);
+      // Unchanged status preserves object reference (P0-5)
+      expect(result.current.connections[0]).toBe(firstRef);
+
+      // Transition connection to ready -> polling must stop
+      await api.completePluginOAuthCallback(firstConn.id, { state: "s", code: "c" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(statusSpy).toHaveBeenCalledTimes(2);
+      expect(result.current.connections.every((c) => c.status !== "needs_auth")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(statusSpy).toHaveBeenCalledTimes(2);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("serializes concurrent operations on the same connection in FIFO order", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const { result } = renderHook(() =>
+      useConnections({ api, pluginKey: "github", active: true }),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    const order: string[] = [];
+    let resolveFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      resolveFirst = r;
+    });
+
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    act(() => {
+      p1 = result.current.run("conn-github-1", async () => {
+        order.push("start-1");
+        await firstGate;
+        order.push("end-1");
+      });
+      p2 = result.current.run("conn-github-1", async () => {
+        order.push("start-2");
+        order.push("end-2");
+      });
+    });
+
+    await waitFor(() => expect(order).toEqual(["start-1"]));
+    await act(async () => {
+      resolveFirst();
+      await Promise.all([p1, p2]);
+    });
+    expect(order).toEqual(["start-1", "end-1", "start-2", "end-2"]);
+  });
+
+  it("validates required & format rules and submits secret keep/replace/clear without echoing plaintext", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const fields = [
+      {
+        name: "SERVER_URL",
+        label: "Server URL",
+        required: true,
+        secret: false,
+        default: "https://default.example.com",
+        format: "url",
+      },
+      {
+        name: "OWNER_EMAIL",
+        label: "Owner Email",
+        required: false,
+        secret: false,
+        format: "email",
+      },
+      {
+        name: "API_TOKEN",
+        label: "API Token",
+        required: true,
+        secret: true,
+      },
+    ];
+
+    const { rerender } = render(
+      <SetupForm
+        connectionId="c-1"
+        fields={fields}
+        values={{}}
+        secretsConfigured={{ API_TOKEN: true }}
+        locale="zh-CN"
+        onSave={onSave}
+      />,
+    );
+
+    const urlInput = screen.getByLabelText(/Server URL/) as HTMLInputElement;
+    const emailInput = screen.getByLabelText(/Owner Email/) as HTMLInputElement;
+    const tokenInput = screen.getByLabelText(/API Token/) as HTMLInputElement;
+    expect(urlInput.value).toBe("https://default.example.com");
+    expect(tokenInput.type).toBe("password");
+    expect(tokenInput.value).toBe("");
+    expect(screen.getByText("已配置")).toBeInTheDocument();
+
+    fireEvent.change(urlInput, { target: { value: "not-a-url" } });
+    fireEvent.change(emailInput, { target: { value: "bad-email" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("alert")).toHaveLength(2);
+
+    fireEvent.change(urlInput, { target: { value: "https://api.example.com" } });
+    fireEvent.change(emailInput, { target: { value: "ops@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave).toHaveBeenLastCalledWith({
+      values: { SERVER_URL: "https://api.example.com", OWNER_EMAIL: "ops@example.com" },
+      secrets: { API_TOKEN: { mode: "keep" } },
+    });
+
+    fireEvent.change(tokenInput, { target: { value: "tok_live_secret_999" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+    expect(onSave).toHaveBeenLastCalledWith({
+      values: { SERVER_URL: "https://api.example.com", OWNER_EMAIL: "ops@example.com" },
+      secrets: { API_TOKEN: { mode: "replace", value: "tok_live_secret_999" } },
+    });
+    expect(tokenInput.value).toBe("");
+
+    rerender(
+      <SetupForm
+        connectionId="c-1"
+        fields={[{ name: "OPT_SECRET", label: "Optional Secret", required: false, secret: true }]}
+        values={{}}
+        secretsConfigured={{ OPT_SECRET: true }}
+        locale="zh-CN"
+        onSave={onSave}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "清除" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(3));
+    expect(onSave).toHaveBeenLastCalledWith({
+      values: {},
+      secrets: { OPT_SECRET: { mode: "clear" } },
+    });
+
+    const failingSave = vi.fn().mockRejectedValue(new Error("rejected bad_secret_xyz"));
+    rerender(
+      <SetupForm
+        connectionId="c-2"
+        fields={[
+          { name: "HOST", label: "Host", required: true, secret: false },
+          { name: "KEY", label: "Key", required: true, secret: true },
+        ]}
+        values={{}}
+        secretsConfigured={{}}
+        locale="zh-CN"
+        onSave={failingSave}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/Host/), { target: { value: "https://keep.me" } });
+    fireEvent.change(screen.getByLabelText(/Key/), { target: { value: "bad_secret_xyz" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await screen.findByText(/\[REDACTED\]/);
+    expect((screen.getByLabelText(/Host/) as HTMLInputElement).value).toBe("https://keep.me");
+    expect(screen.queryByText(/bad_secret_xyz/)).not.toBeInTheDocument();
+
+    // P1: TELEGRAM_PROXY_URL without url format restriction accepts socks5:// proxies
+    const tgSave = vi.fn().mockResolvedValue(undefined);
+    rerender(
+      <SetupForm
+        connectionId="c-tg"
+        fields={[
+          { name: "TELEGRAM_CHAT_ID", label: "Chat ID", required: true, secret: false },
+          {
+            name: "TELEGRAM_PROXY_URL",
+            label: "Optional Proxy URL",
+            required: false,
+            secret: false,
+            format: null,
+          },
+        ]}
+        values={{}}
+        secretsConfigured={{}}
+        locale="zh-CN"
+        onSave={tgSave}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/Chat ID/), { target: { value: "123456" } });
+    fireEvent.change(screen.getByLabelText(/Optional Proxy URL/), {
+      target: { value: "socks5://127.0.0.1:1080" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+    await waitFor(() => expect(tgSave).toHaveBeenCalledTimes(1));
+    expect(tgSave).toHaveBeenLastCalledWith({
+      values: { TELEGRAM_CHAT_ID: "123456", TELEGRAM_PROXY_URL: "socks5://127.0.0.1:1080" },
+      secrets: {},
+    });
+  });
+
+  it("keeps saved notice visible and removes configured badge when clearing sole secret inside ConnectionPanel (P0-3 & P0-4)", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const baseMgmt = await api.getPluginManagement();
+    // Override manifest for github so GITHUB_TOKEN is optional, allowing clearing the sole secret
+    vi.spyOn(api, "getPluginManagement").mockResolvedValue({
+      ...baseMgmt,
+      installations: baseMgmt.installations.map((inst) =>
+        inst.pluginKey === "github"
+          ? {
+              ...inst,
+              manifest: {
+                ...inst.manifest,
+                connectors: [
+                  {
+                    ...inst.manifest.connectors[0],
+                    setupFields: [
+                      { name: "GITHUB_ORG", label: "Organization", required: false, secret: false },
+                      { name: "GITHUB_TOKEN", label: "Fine-Grained PAT", required: false, secret: true },
+                    ],
+                  },
+                ],
+              },
+            }
+          : inst,
+      ),
+    });
+
+    const githubPlugin: PluginItem = {
+      id: "github",
+      name: "GitHub Issues & PR",
+      source: "marketplace",
+      description: "GitHub",
+      installed: true,
+      connected: true,
+      authKind: "api_key",
+      version: "1.9.2",
+      connectionStatus: "ready",
+    };
+
+    render(<ConnectionPanel api={api} plugin={githubPlugin} locale="zh-CN" />);
+    const card = await screen.findByTestId("plugin-connection-card-conn-github-1");
+    expect(within(card).getByText("已配置")).toBeInTheDocument();
+
+    // Clear sole secret + save -> savedNotice remains visible AND "已配置" badge disappears!
+    fireEvent.change(within(card).getByLabelText(/Organization/), { target: { value: "botseat" } });
+    fireEvent.click(within(card).getByRole("button", { name: "清除" }));
+    fireEvent.click(within(card).getByRole("button", { name: "保存配置" }));
+
+    await within(card).findByText("配置已保存");
+    await waitFor(() => expect(within(card).queryByText("已配置")).toBeNull());
+  });
+
+  it("renders lifecycle actions, merges test connection status, shows skills-only copy, and enforces enterprise read-only mode (P2-9 & P2-10)", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const onChanged = vi.fn();
+    const githubPlugin: PluginItem = {
+      id: "github",
+      name: "GitHub Issues & PR",
+      source: "marketplace",
+      description: "GitHub",
+      installed: true,
+      connected: true,
+      authKind: "api_key",
+      version: "1.9.2",
+      connectionStatus: "ready",
+    };
+
+    const { rerender } = render(
+      <ConnectionPanel api={api} plugin={githubPlugin} locale="zh-CN" onChanged={onChanged} />,
+    );
+
+    const card = await screen.findByTestId("plugin-connection-card-conn-github-1");
+    expect(within(card).getByText("已连接")).toBeInTheDocument();
+
+    // Two-step disconnect confirmation
+    fireEvent.click(within(card).getByRole("button", { name: "断开" }));
+    fireEvent.click(within(card).getByRole("button", { name: "确认断开" }));
+    await within(card).findByText("未连接");
+
+    // P2-9: test connection returning a ready connection merges status and triggers onChanged
+    vi.spyOn(api, "testPluginConnection").mockResolvedValueOnce({
+      ok: true,
+      message: "Connection test succeeded",
+      connection: {
+        id: "conn-github-1",
+        pluginKey: "github",
+        accountLabel: "GitHub Issues & PR",
+        status: "ready",
+        lastError: null,
+        values: {},
+        secretsConfigured: { GITHUB_TOKEN: true },
+        deviceLink: null,
+      },
+    });
+    const prevChangedCalls = onChanged.mock.calls.length;
+    fireEvent.click(within(card).getByRole("button", { name: "测试连接" }));
+    await screen.findByText("Connection test succeeded");
+    await within(card).findByText("已连接");
+    expect(onChanged.mock.calls.length).toBeGreaterThan(prevChangedCalls);
+
+    // Enterprise-locked plugin hides setup form and lifecycle buttons
+    const lockedPlugin: PluginItem = {
+      id: "plg-erp-openapi",
+      name: "星河 ERP",
+      source: "enterprise_private",
+      description: "ERP",
+      installed: true,
+      connected: true,
+      authKind: "api_key",
+      enterpriseLocked: true,
+      version: "3.1.0",
+      connectionStatus: "ready",
+    };
+    rerender(<ConnectionPanel api={api} plugin={lockedPlugin} locale="zh-CN" />);
+    const lockedCard = await screen.findByTestId("plugin-connection-card-conn-erp-1");
+    expect(screen.getByText(/由企业 Hub 统一管理/)).toBeInTheDocument();
+    expect(within(lockedCard).queryByRole("button", { name: "断开" })).toBeNull();
+    expect(within(lockedCard).queryByRole("button", { name: "保存配置" })).toBeNull();
+
+    // P2-10: Skills-only plugin (connectors: []) shows skills-only copy instead of empty connections
+    vi.spyOn(api, "getPluginManagement").mockResolvedValueOnce({
+      installations: [
+        {
+          id: "inst-dws",
+          pluginKey: "dingtalk-workspace",
+          version: "1.0.0",
+          status: "installed",
+          manifest: {
+            key: "dingtalk-workspace",
+            version: "1.0.0",
+            setupFields: [],
+            connectors: [],
+          },
+        },
+      ],
+      connections: [],
+    });
+    rerender(
+      <ConnectionPanel
+        api={api}
+        plugin={{
+          id: "dingtalk-workspace",
+          name: "钉钉个人工作区",
+          source: "marketplace",
+          description: "Skills only",
+          installed: true,
+          connected: false,
+          authKind: "none",
+          version: "1.0.0",
+        }}
+        locale="zh-CN"
+      />,
+    );
+    await screen.findByText("该插件仅提供技能，无需连接");
+  });
+});
+
+describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account & Entry Guidance", () => {
+  it("runs a single unified 2s timer for QR pairing, preserves rotated QR, handles expiry and cancel (P0-5)", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new DemoWorkspaceApi("personal");
+      await api.togglePluginInstall("wechat", true);
+
+      const qr1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+      const qr2 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC";
+      const qr3 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAD";
+
+      let pollCount = 0;
+      const statusSpy = vi.spyOn(api, "getPluginConnectionStatuses");
+      vi.spyOn(api, "pollPluginDeviceLink").mockImplementation(async (_id, req) => {
+        if (req.action === "start") {
+          return {
+            status: "pending",
+            deviceLink: {
+              sessionId: pollCount === 0 ? "sid-1" : "sid-2",
+              qrCodeDataUrl: pollCount === 0 ? qr1 : qr3,
+              challengeGeneration: 1,
+            },
+          };
+        }
+        pollCount += 1;
+        if (pollCount === 1) {
+          return {
+            status: "pending",
+            deviceLink: { sessionId: "sid-1", qrCodeDataUrl: qr2, challengeGeneration: 2 },
+          };
+        }
+        if (pollCount === 2) {
+          return { status: "expired", deviceLink: null };
+        }
+        return { status: "ready", deviceLink: null };
+      });
+      const cancelSpy = vi.spyOn(api, "cancelPluginDeviceLink");
+
+      const wechatPlugin: PluginItem = {
+        id: "wechat",
+        name: "微信 iLink 桥接",
+        source: "marketplace",
+        description: "WeChat",
+        installed: true,
+        connected: false,
+        authKind: "qr",
+        version: "1.3.0",
+        connectionStatus: "disconnected",
+      };
+
+      render(<ConnectionPanel api={api} plugin={wechatPlugin} locale="zh-CN" />);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Start QR session -> exactly 1 timer active (no duplicate timer!)
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "获取配对二维码" }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      expect((screen.getByAltText("扫码配对") as HTMLImageElement).src).toBe(qr1);
+
+      // Tick #1 -> rotated QR replaces image and is NOT overwritten by /status
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      expect(statusSpy).not.toHaveBeenCalled();
+      expect((screen.getByAltText("扫码配对") as HTMLImageElement).src).toBe(qr2);
+
+      // Tick #2 -> expired auto-restarts new QR
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect((screen.getByAltText("扫码配对") as HTMLImageElement).src).toBe(qr3);
+
+      // Tick #3 -> ready stops polling timer completely
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.getByText("扫码配对成功，连接已就绪")).toBeInTheDocument();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Cancel flow on DeviceLinkBlock directly
+      const mgmt = await api.getPluginManagement();
+      const conn = mgmt.connections.find((c) => c.pluginKey === "wechat")!;
+      render(
+        <DeviceLinkBlock
+          api={api}
+          connection={{
+            ...conn,
+            status: "needs_auth",
+            deviceLink: { sessionId: "sid-cancel", qrCodeDataUrl: qr1 },
+          }}
+          hasDeviceLink
+          locale="zh-CN"
+          run={(_id, fn) => fn()}
+          onConnectionUpdated={vi.fn()}
+          onRefresh={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "取消配对" }));
+        await Promise.resolve();
+      });
+      expect(cancelSpy).toHaveBeenCalledWith(conn.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("supports DSH-WEB one-click LAN pairing and clears pairing secret after submit", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("dsh-web", true);
+    const mgmt = await api.getPluginManagement();
+    const conn = mgmt.connections.find((c) => c.pluginKey === "dsh-web")!;
+    const onUpdated = vi.fn();
+
+    render(
+      <DeviceLinkBlock
+        api={api}
+        connection={conn}
+        hasDeviceLink={false}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const urlInput = screen.getByLabelText("MCP 地址") as HTMLInputElement;
+    const codeInput = screen.getByLabelText("配对码或 API 令牌") as HTMLInputElement;
+    fireEvent.change(urlInput, { target: { value: "http://192.168.1.25:3000/mcp" } });
+    fireEvent.change(codeInput, { target: { value: "lan-pair-secret-88" } });
+    fireEvent.click(screen.getByRole("button", { name: "局域网一键配对" }));
+
+    await screen.findByText("DSH-WEB 配对成功，连接已就绪");
+    expect(codeInput.value).toBe("");
+    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ status: "ready" }));
+  });
+
+  it("unifies desktop OAuth state with Tauri, requires real clientId, supports web postMessage callback, cancel and manual fallback (P0-1 & P0-2)", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("notion", true);
+    const mgmt = await api.getPluginManagement();
+    const conn = mgmt.connections.find((c) => c.pluginKey === "notion")!;
+    const connector = mgmt.installations.find((i) => i.pluginKey === "notion")!.manifest.connectors[0];
+
+    let oauthListener: ((ev: PluginOAuthCallbackEvent) => void) | null = null;
+    const openExternalUrl = vi.fn().mockResolvedValue(undefined);
+    const tauriState = "tauri_generated_state_0123456789abcdef";
+    const mockBridge = {
+      isDesktop: true,
+      isHostedWeb: false,
+      pluginOAuthStart: vi.fn().mockResolvedValue({
+        flowId: "flow-1",
+        connectionId: conn.id,
+        scope: "personal",
+        redirectUri: "http://127.0.0.1:41234/callback",
+        state: tauriState,
+        expiresInSecs: 300,
+      }),
+      pluginOAuthCancel: vi.fn().mockResolvedValue(true),
+      subscribePluginOAuthResult: vi.fn((cb: (ev: PluginOAuthCallbackEvent) => void) => {
+        oauthListener = cb;
+        return () => {
+          oauthListener = null;
+        };
+      }),
+      openExternalUrl,
+    } as unknown as HostBridge;
+
+    const startSpy = vi.spyOn(api, "startPluginOAuth");
+    const callbackSpy = vi.spyOn(api, "completePluginOAuthCallback");
+    const onUpdated = vi.fn();
+
+    const { rerender } = render(
+      <AuthBlock
+        api={api}
+        bridge={mockBridge}
+        connection={conn}
+        connector={connector}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+      />,
+    );
+
+    // P0-2: Without clientId, does NOT fabricate one; opens OAuth params with hint
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(screen.getByText(/填写有效的 OAuth Client ID/)).toBeInTheDocument();
+
+    // Fill real clientId + tokenEndpoint + scope -> passes Tauri state to server (P0-1)
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "real-notion-cid" } });
+    fireEvent.change(screen.getByLabelText(/Token 端点/), {
+      target: { value: "https://api.notion.com/v1/oauth/token" },
+    });
+    fireEvent.change(screen.getByLabelText(/授权范围/), { target: { value: "read write" } });
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    await screen.findByText("等待在浏览器中完成授权...");
+    expect(startSpy).toHaveBeenCalledWith(
+      conn.id,
+      expect.objectContaining({
+        clientId: "real-notion-cid",
+        tokenEndpoint: "https://api.notion.com/v1/oauth/token",
+        scope: "read write",
+        state: tauriState,
+        redirectUri: "http://127.0.0.1:41234/callback",
+      }),
+    );
+    expect(openExternalUrl).toHaveBeenCalledTimes(1);
+
+    // Cancel OAuth
+    const cancelSpy = vi.spyOn(api, "cancelPluginOAuth");
+    fireEvent.click(screen.getByRole("button", { name: "取消授权" }));
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith(conn.id));
+
+    // Re-start and simulate desktop callback completion with matching state
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    await screen.findByText("等待在浏览器中完成授权...");
+    act(() => {
+      oauthListener?.({
+        flowId: "flow-1",
+        connectionId: conn.id,
+        scope: "personal",
+        status: "completed",
+        ok: true,
+        code: "oauth-code-123",
+        state: tauriState,
+      });
+    });
+    await screen.findByText("授权完成，连接已就绪");
+    expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
+      state: tauriState,
+      code: "oauth-code-123",
+    });
+
+    // P2-2: Desktop pluginOAuthStart succeeds then server startPluginOAuth fails -> cancels Tauri flow
+    const pluginOAuthCancelSpy = mockBridge.pluginOAuthCancel as ReturnType<typeof vi.fn>;
+    pluginOAuthCancelSpy.mockClear();
+    startSpy.mockRejectedValueOnce(new Error("server oauth start failed"));
+    rerender(
+      <AuthBlock
+        api={api}
+        bridge={mockBridge}
+        connection={{ ...conn, status: "disconnected" }}
+        connector={connector}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+        onConnectionUpdated={onUpdated}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+    await screen.findByText("server oauth start failed");
+    expect(pluginOAuthCancelSpy).toHaveBeenCalledWith("flow-1");
+
+    // P0: Web mode opens popup WITHOUT noopener/noreferrer so window.opener stays intact for postMessage
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const webOpenExternal = vi.fn().mockResolvedValue(undefined);
+      const webBridge = {
+        isDesktop: false,
+        isHostedWeb: true,
+        openExternalUrl: webOpenExternal,
+      } as unknown as HostBridge;
+      rerender(
+        <AuthBlock
+          api={api}
+          bridge={webBridge}
+          connection={{ ...conn, status: "disconnected" }}
+          connector={connector}
+          locale="zh-CN"
+          run={(_id, fn) => fn()}
+          onConnectionUpdated={onUpdated}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "前往浏览器授权" }));
+      await screen.findByText("等待在浏览器中完成授权...");
+      expect(webOpenExternal).not.toHaveBeenCalled();
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      const [popupUrl, popupTarget, popupFeatures] = openSpy.mock.calls[0];
+      expect(String(popupUrl)).toContain("https://api.notion.com/v1/oauth/authorize");
+      expect(popupTarget).toBe("_blank");
+      expect(String(popupFeatures ?? "")).not.toMatch(/noopener|noreferrer/i);
+
+      const webResult = await startSpy.mock.results[startSpy.mock.results.length - 1].value;
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            origin: window.location.origin,
+            data: {
+              type: "botseat:plugin-oauth-callback",
+              state: webResult.state,
+              code: "web-popup-code",
+            },
+          }),
+        );
+      });
+      await waitFor(() =>
+        expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
+          state: webResult.state,
+          code: "web-popup-code",
+        }),
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+
+    // Manual auth fallback
+    const manualSpy = vi.spyOn(api, "submitPluginManualAuth");
+    fireEvent.click(screen.getByRole("button", { name: /无法自动回调/ }));
+    const manualInput = screen.getByLabelText(/回调链接/) as HTMLInputElement;
+    fireEvent.change(manualInput, {
+      target: { value: "https://cb.example/callback?state=s1&code=c1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "提交授权" }));
+    await waitFor(() =>
+      expect(manualSpy).toHaveBeenCalledWith(conn.id, {
+        callbackUrl: "https://cb.example/callback?state=s1&code=c1",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByLabelText(/回调链接/)).toBeNull());
+  });
+
+  it("disables test notification until configured, toggles subscription, hides test for non-notify bots, and has zero act warnings (P1-7c & P2-11)", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    await api.togglePluginInstall("bark-notify", true);
+    const mgmt = await api.getPluginManagement();
+    const conn = mgmt.connections.find((c) => c.pluginKey === "bark-notify")!;
+
+    const { rerender } = render(
+      <NotificationBlock
+        api={api}
+        connectionId={conn.id}
+        configured={false}
+        supportsTest
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+      />,
+    );
+
+    // Wait for initial subscription fetch to settle cleanly (no act warnings!)
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "启用外发通知推送" })).not.toBeDisabled(),
+    );
+
+    const testBtn = screen.getByRole("button", { name: "发送测试通知" });
+    expect(testBtn).toBeDisabled();
+    expect(screen.getByText(/请先完成上方必填配置并保存/)).toBeInTheDocument();
+
+    await api.savePluginConnectionConfiguration(conn.id, {
+      values: { BARK_SERVER_URL: "https://api.day.app/push" },
+      secrets: { BARK_DEVICE_KEY: { mode: "replace", value: "bark_key_ok" } },
+    });
+    rerender(
+      <NotificationBlock
+        api={api}
+        connectionId={conn.id}
+        configured={true}
+        supportsTest
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+      />,
+    );
+
+    const toggle = screen.getByRole("switch", { name: "启用外发通知推送" });
+    fireEvent.click(toggle);
+    await screen.findByText("通知订阅设置已更新");
+
+    fireEvent.click(screen.getByRole("button", { name: "发送测试通知" }));
+    await screen.findByText(/测试通知已发送/);
+
+    // P1-7(c): Non-`*-notify` plugins (e.g. feishu-bot) hide unsupported test notification button
+    rerender(
+      <NotificationBlock
+        api={api}
+        connectionId={conn.id}
+        configured={true}
+        supportsTest={false}
+        locale="zh-CN"
+        run={(_id, fn) => fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "发送测试通知" })).toBeNull();
+  });
+
+  it("supports multi-account add/delete preserving install state, auto-opens setup after install, and keeps zero-config ready", async () => {
+    const api = new DemoWorkspaceApi("personal");
+
+    render(
+      <TooltipProvider>
+        <PluginsView api={api} isEnterprise={false} enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+
+    // 1. Install zero-config plugin (OpenStreetMap) -> ready directly, does NOT force detail panel open
+    fireEvent.click(await screen.findByRole("button", { name: /地图出行/ }));
+    const osmCard = await screen.findByRole("button", { name: "OpenStreetMap 地图" });
+    fireEvent.click(within(osmCard).getByRole("button", { name: "安装" }));
+    await waitFor(() => expect(within(osmCard).getByText("已连接")).toBeInTheDocument());
+    expect(screen.queryByTestId("plugin-detail-panel")).toBeNull();
+
+    // 2. Install plugin requiring setup (Email) -> auto-opens detail panel & ConnectionPanel
+    fireEvent.click(screen.getByRole("button", { name: /办公协作/ }));
+    const emailCard = await screen.findByRole("button", { name: "邮箱（IMAP/SMTP）" });
+    fireEvent.click(within(emailCard).getByRole("button", { name: "安装" }));
+    const detailPanel = await screen.findByTestId("plugin-detail-panel");
+    const connPanel = await within(detailPanel).findByTestId("plugin-connection-panel");
+
+    // 3. Add a second account
+    fireEvent.click(within(connPanel).getByRole("button", { name: "添加账号" }));
+    fireEvent.change(within(connPanel).getByPlaceholderText(/工作邮箱/), {
+      target: { value: "工作邮箱" },
+    });
+    fireEvent.click(within(connPanel).getByRole("button", { name: "创建账号" }));
+    await within(connPanel).findByText("工作邮箱");
+
+    // 4. Delete both accounts -> plugin remains installed (uninstall button still shown)
+    const deleteButtons1 = within(connPanel).getAllByRole("button", { name: "删除账号" });
+    fireEvent.click(deleteButtons1[0]);
+    fireEvent.click(within(connPanel).getByRole("button", { name: "确认删除" }));
+    await waitFor(() =>
+      expect(within(connPanel).getAllByRole("button", { name: "删除账号" })).toHaveLength(1),
+    );
+
+    fireEvent.click(within(connPanel).getByRole("button", { name: "删除账号" }));
+    fireEvent.click(within(connPanel).getByRole("button", { name: "确认删除" }));
+    await within(connPanel).findByText("暂无连接记录");
+    expect(within(detailPanel).getByRole("button", { name: "卸载" })).toBeInTheDocument();
+
+    // 5. "Needs attention" entry in Installed view opens detail & focuses setup
+    const mgmt = await api.getPluginManagement();
+    const ghConn: PluginConnection | undefined = mgmt.connections.find((c) => c.pluginKey === "github");
+    expect(ghConn).toBeDefined();
+    await api.startPluginOAuth(ghConn!.id, {
+      authorizationEndpoint: "https://example.com/oauth",
+      clientId: "demo-cid",
+      redirectUri: "http://127.0.0.1/cb",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /已安装/ }));
+    const attentionGroup = await screen.findByTestId("plugins-installed-attention");
+    fireEvent.click(within(attentionGroup).getByText("GitHub Issues & PR"));
+    await screen.findByTestId("plugin-connection-panel");
+  });
+});

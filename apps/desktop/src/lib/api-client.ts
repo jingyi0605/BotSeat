@@ -14,18 +14,25 @@ import type {
   ChannelActivityRun,
   ChatStopResult,
   ChannelDetailSnapshot,
+  ChatInteractiveCard,
   ChatMessage,
   ClientBootstrapSnapshot,
   CloudComputerTelemetryItem,
+  ComposerStorageConnection,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
   ConnectInferenceProviderInput,
+  ConfigureConnectionRequest,
   CreateBotInput,
   CreateBotResult,
   DeleteBotResult,
+  DshPairRequest,
+  DshPairResult,
   ExecutionEnvironmentTestResult,
   ExecutionEnvironmentView,
+  ExternalDraftCardState,
+  ExternalDraftContent,
   FeatureSettingsView,
   ForwardLibraryItemResult,
   HostMachinePublicView,
@@ -41,6 +48,7 @@ import type {
   LibraryItem,
   LiveVoiceSession,
   LoginResponse,
+  ManualPluginAuthRequest,
   ModelProviderItem,
   NotificationPreferencesView,
   OutcomeAutoAcceptRuleView,
@@ -49,14 +57,47 @@ import type {
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   PluginCenterSnapshot,
+  PluginCategoryId,
+  PluginConnection,
+  PluginConnectionConfiguration,
+  PluginConnectionState,
+  PluginConnectionStatusItem,
+  PluginConnectorSummary,
+  PluginDeviceLinkPollRequest,
+  PluginDeviceLinkPollResult,
+  PluginDeviceLinkState,
+  PluginInstallationRecord,
+  PresentationPayload,
+  PluginItem,
+  PluginManagementSnapshot,
+  PluginManifestSummary,
+  PluginNotificationCategory,
+  PluginNotificationMessageLevel,
+  PluginNotificationSubscription,
+  PluginNotificationTestOutcome,
+  PluginOAuthExchangeResult,
+  PluginSetupField,
+  PluginSkillInput,
   PluginSkillSummary,
+  PluginTestResult,
   PluginWebhookBaseUrlView,
+  ReplyPreviewSnapshot,
   RoutineRecord,
   SearchHit,
   SearchResponse,
   ServerRuntimeConfig,
   ServerUpdateView,
   SettingsWorkspaceSnapshot,
+  StartPluginOAuthRequest,
+  StartPluginOAuthResult,
+  StorageBotAccessSnapshot,
+  StorageCapabilities,
+  StorageImportBatchResult,
+  StorageImportRequestItem,
+  StorageListResult,
+  StoragePermission,
+  StorageRoot,
+  StorageScope,
   SystemActivityView,
   SidebarLayoutSaved,
   SidebarLayoutWrite,
@@ -66,6 +107,7 @@ import type {
   TranscriptionCheckResult,
   TranscriptionSettingsView,
   UploadedAssetMeta,
+  UserFormFieldSpec,
   UserTimeZoneView,
   VncTicketSession,
   VoiceCheckResultView,
@@ -77,6 +119,226 @@ import type {
   WireProductEvent,
   WorkspaceTokenUsageView,
 } from "./types";
+import { PLUGIN_CATEGORY_IDS } from "./types";
+
+function asOptionalRecord(val: unknown): Record<string, unknown> | null {
+  return val && typeof val === "object" && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Pure mapper from real server `channel_messages.metadata` to `PresentationPayload`
+ * (Spec 016 Task 5.2). Only enabled for bot messages.
+ */
+export function mapMetadataToPresentation(
+  meta: Record<string, unknown> | null,
+  senderKind: ChatMessage["senderKind"],
+): PresentationPayload | undefined {
+  if (senderKind !== "bot" || !meta) return undefined;
+  if (meta.type !== "presentation") return undefined;
+  const pres = asOptionalRecord(meta.presentation);
+  if (!pres || !Array.isArray(pres.blocks) || pres.blocks.length === 0) return undefined;
+  return pres as unknown as PresentationPayload;
+}
+
+/**
+ * Pure mapper from real server `channel_messages.metadata` to `ChatInteractiveCard`
+ * (Spec 016 Task 6.1). Strictly maps `question`, `user-form`, `secret`, and `external-draft`
+ * for bot senders only; ignores `bot-template`, `coordination-*`, unknown types, and user messages.
+ */
+export function mapMetadataToInteractiveCard(
+  meta: Record<string, unknown> | null,
+  messageId: string,
+  senderKind: ChatMessage["senderKind"],
+  senderBotId: string | null,
+): ChatInteractiveCard | undefined {
+  if (senderKind !== "bot" || !meta) return undefined;
+  const metaType =
+    typeof meta.type === "string"
+      ? meta.type
+      : typeof meta.cardType === "string"
+        ? meta.cardType
+        : null;
+  if (!metaType) return undefined;
+
+  if (metaType === "question") {
+    const widget = asOptionalRecord(meta.widget);
+    if (!widget) return undefined;
+    const prompt = typeof widget.prompt === "string" ? widget.prompt : "";
+    const options = Array.isArray(widget.options)
+      ? widget.options.map((o) => String(o))
+      : [];
+    const multiSelect = Boolean(widget.multiSelect);
+    const responded = widget.respondedValue;
+    const dismissalReason =
+      typeof widget.widgetDismissalReason === "string" ? widget.widgetDismissalReason : null;
+    const hasResponse = responded !== undefined && responded !== null;
+    const status: "pending" | "answered" | "dismissed" = hasResponse
+      ? "answered"
+      : dismissalReason
+        ? "dismissed"
+        : "pending";
+    const answer: string | string[] | undefined = !hasResponse
+      ? undefined
+      : Array.isArray(responded)
+        ? responded.map((v) => String(v))
+        : String(responded);
+    return {
+      kind: "question",
+      cardId: messageId,
+      prompt,
+      options,
+      multiSelect,
+      status,
+      answer,
+      dismissalReason,
+    };
+  }
+
+  if (metaType === "user-form") {
+    const form = asOptionalRecord(meta.userForm);
+    if (!form || !Array.isArray(form.fields)) return undefined;
+    const fields: UserFormFieldSpec[] = form.fields
+      .filter((f): f is Record<string, unknown> => Boolean(asOptionalRecord(f)))
+      .map((f, idx) => {
+        const id = typeof f.id === "string" && f.id.trim() ? f.id : `field_${idx}`;
+        const options = Array.isArray(f.options) ? f.options.map((o) => String(o)) : undefined;
+        return {
+          id,
+          key: id,
+          label: typeof f.label === "string" ? f.label : id,
+          type: typeof f.type === "string" ? f.type : "text",
+          required: Boolean(f.required),
+          secret: Boolean(f.secret),
+          options,
+          value: "",
+          placeholder: typeof f.placeholder === "string" ? f.placeholder : undefined,
+        };
+      });
+    const receipt = asOptionalRecord(meta.userFormReceipt);
+    const submittedAt =
+      typeof meta.userFormSubmittedAt === "string" ? meta.userFormSubmittedAt : null;
+    let status: "pending" | "pending_host_fill" | "submitted" = "pending";
+    if (receipt || submittedAt) {
+      const receiptFields = Array.isArray(receipt?.fields) ? receipt.fields : [];
+      const isPendingHostFill =
+        receipt?.submitted === false ||
+        receiptFields.some((rf) => {
+          const r = asOptionalRecord(rf);
+          return r?.status === "pending" || r?.diagnostic === "pending_host_fill";
+        });
+      status = isPendingHostFill ? "pending_host_fill" : "submitted";
+    }
+    return {
+      kind: "user_form",
+      cardId: messageId,
+      title: typeof form.title === "string" ? form.title : "Form",
+      instruction: typeof form.instruction === "string" ? form.instruction : undefined,
+      reason: typeof form.reason === "string" ? form.reason : undefined,
+      submitAfterFill: Boolean(form.submitAfterFill),
+      fields,
+      status,
+      receipt,
+    };
+  }
+
+  if (metaType === "secret") {
+    const req = asOptionalRecord(meta.secretRequest);
+    if (!req) return undefined;
+    const secretName =
+      typeof req.name === "string" && req.name.trim() ? req.name : "SECRET_VALUE";
+    const prompt = typeof req.prompt === "string" ? req.prompt : "";
+    const receipt = asOptionalRecord(meta.secretReceipt);
+    const submitted = Boolean(receipt);
+    const redactedReceipt = receipt
+      ? `${String(receipt.name ?? secretName)} (${receipt.stored ? "stored" : "submitted"})`
+      : undefined;
+    return {
+      kind: "secret_input",
+      cardId: messageId,
+      secretName,
+      botId: senderBotId,
+      protected: true,
+      title: secretName,
+      hint: prompt,
+      fieldLabel: secretName,
+      status: submitted ? "submitted" : "pending",
+      redactedReceipt,
+    };
+  }
+
+  if (metaType === "external-draft") {
+    const rawDraft = asOptionalRecord(meta.draft);
+    const toList = Array.isArray(rawDraft?.to)
+      ? rawDraft.to.map((v) => String(v))
+      : typeof rawDraft?.to === "string"
+        ? [rawDraft.to]
+        : [];
+    const draft: ExternalDraftContent = {
+      ...(typeof rawDraft?.from === "string" ? { from: rawDraft.from } : {}),
+      to: toList,
+      ...(typeof rawDraft?.subject === "string" ? { subject: rawDraft.subject } : {}),
+      body: typeof rawDraft?.body === "string" ? rawDraft.body : "",
+    };
+    const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
+    const validStates: ReadonlySet<string> = new Set([
+      "pending",
+      "sending",
+      "sent",
+      "failed",
+      "unknown",
+      "dismissed",
+    ]);
+    const cardState = (validStates.has(rawState) ? rawState : "pending") as ExternalDraftCardState;
+    return {
+      kind: "external_draft",
+      cardId: messageId,
+      approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
+      connectionId: typeof meta.connectionId === "string" ? meta.connectionId : null,
+      cardState,
+      draft,
+      channelLabel: typeof meta.channelLabel === "string" ? meta.channelLabel : "External",
+      toolName: typeof meta.toolName === "string" ? meta.toolName : "external-draft",
+      recipients: toList.join(", "),
+      preview: draft.body,
+      pausedSteps: 0,
+      status: cardState,
+    };
+  }
+
+  if (metaType === "plugin-tool-write") {
+    const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
+    const cardState =
+      rawState === "approved" || rawState === "rejected" || rawState === "failed"
+        ? rawState
+        : "pending";
+    const argsObj = asOptionalRecord(meta.arguments);
+    const argsPreview =
+      typeof meta.argumentsPreview === "string"
+        ? meta.argumentsPreview
+        : argsObj
+          ? JSON.stringify(argsObj, null, 2)
+          : null;
+    return {
+      kind: "plugin_tool_write",
+      cardId: messageId,
+      approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
+      connectionId: typeof meta.connectionId === "string" ? meta.connectionId : null,
+      pluginKey: typeof meta.pluginKey === "string" ? meta.pluginKey : null,
+      toolName: typeof meta.toolName === "string" ? meta.toolName : "storage_write",
+      botId: typeof meta.botId === "string" ? meta.botId : senderBotId,
+      storageSummary: typeof meta.storageSummary === "string" ? meta.storageSummary : null,
+      argumentsPreview: argsPreview,
+      cardState,
+      isStorageWrite:
+        meta.isStorageWrite === true ||
+        (typeof meta.toolName === "string" && meta.toolName.startsWith("storage_")),
+    };
+  }
+
+  return undefined;
+}
 
 export class BotSeatApiError extends Error {
   readonly code: string;
@@ -100,6 +362,7 @@ export interface ApiClientOptions {
 }
 
 export interface WorkspaceApi {
+  getBaseUrl?(): string;
   // Spec 004 core endpoints
   getAuthConfig(): Promise<AuthConfigResponse>;
   login(username: string, password: string, action?: "login" | "setup"): Promise<LoginResponse>;
@@ -117,6 +380,12 @@ export interface WorkspaceApi {
   getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot>;
   /** Live bot activity (thinking / tool captions) for a channel. */
   getChannelActivity?(channelId: string): Promise<ChannelActivityRun[]>;
+  getReplyPreview?(
+    channelId: string,
+    after?: number,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<ReplyPreviewSnapshot>;
   sendChannelMessage(
     channelId: string,
     content: string,
@@ -131,16 +400,33 @@ export interface WorkspaceApi {
     mimeType: string,
     bytes: Uint8Array,
   ): Promise<UploadedAssetMeta>;
+  saveHtmlToLibrary?(
+    fileName: string,
+    html: string,
+  ): Promise<{ sha256: string; fileName: string }>;
   downloadAsset(sha256OrUrl: string): Promise<Uint8Array>;
   transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }>;
   cancelRun(runId: string): Promise<ChatStopResult>;
   stopChannelRound(channelId: string, expectedRunIds: string[]): Promise<ChatStopResult>;
   stopChannelBranch(channelId: string, branchId: string): Promise<void>;
-  submitCardAction(
+  answerQuestion(
     channelId: string,
     messageId: string,
-    action: Record<string, unknown>,
+    value: string | string[],
   ): Promise<ChannelDetailSnapshot>;
+  dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot>;
+  submitUserForm(
+    channelId: string,
+    messageId: string,
+    values: Record<string, unknown>,
+    driverReceipt?: unknown,
+  ): Promise<ChannelDetailSnapshot>;
+  actOnExternalDraft(
+    channelId: string,
+    messageId: string,
+    action: "save" | "send" | "cancel" | "refresh" | "approval",
+    draft?: ExternalDraftContent,
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: ExternalDraftCardState }>;
   submitChannelSecret(
     channelId: string,
     messageId: string,
@@ -195,6 +481,9 @@ export interface WorkspaceApi {
   materializeLibraryItem?(itemId: string): Promise<LibraryItem>;
   getPluginCenter(): Promise<PluginCenterSnapshot>;
   listPluginSkills?(botId?: string): Promise<PluginSkillSummary[]>;
+  createPluginSkill?(input: PluginSkillInput): Promise<PluginSkillSummary>;
+  updatePluginSkill?(skillId: string, input: PluginSkillInput): Promise<PluginSkillSummary>;
+  deletePluginSkill?(skillId: string): Promise<void>;
   togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot>;
   importCustomConnector(
     kind: "mcp" | "openapi" | "url",
@@ -206,6 +495,105 @@ export interface WorkspaceApi {
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
   ): Promise<PluginCenterSnapshot>;
   updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot>;
+
+  // Spec 010.1 Plugin Connections, Configuration, Pairing, OAuth & Notifications
+  getPluginManagement?(): Promise<PluginManagementSnapshot>;
+  getPluginConnectionConfiguration?(connectionId: string): Promise<PluginConnectionConfiguration>;
+  savePluginConnectionConfiguration?(
+    connectionId: string,
+    req: ConfigureConnectionRequest,
+  ): Promise<PluginConnectionConfiguration>;
+  connectPluginConnection?(connectionId: string): Promise<PluginConnection>;
+  disconnectPluginConnection?(connectionId: string): Promise<PluginConnection>;
+  restartPluginConnection?(connectionId: string): Promise<PluginConnection>;
+  testPluginConnection?(connectionId: string): Promise<PluginTestResult>;
+  getPluginConnectionStatuses?(connectionIds: string[]): Promise<PluginConnectionStatusItem[]>;
+  createPluginConnectionAccount?(
+    connectionId: string,
+    accountLabel: string,
+  ): Promise<PluginConnection>;
+  renamePluginConnectionAccount?(
+    connectionId: string,
+    accountLabel: string,
+  ): Promise<PluginConnection>;
+  deletePluginConnectionAccount?(connectionId: string): Promise<void>;
+  pollPluginDeviceLink?(
+    connectionId: string,
+    req: PluginDeviceLinkPollRequest,
+  ): Promise<PluginDeviceLinkPollResult>;
+  cancelPluginDeviceLink?(connectionId: string): Promise<void>;
+  dshPairPluginConnection?(
+    connectionId: string,
+    req: DshPairRequest,
+  ): Promise<DshPairResult>;
+  startPluginOAuth?(
+    connectionId: string,
+    req: StartPluginOAuthRequest,
+  ): Promise<StartPluginOAuthResult>;
+  completePluginOAuthCallback?(
+    connectionId: string,
+    req: { state: string; code: string },
+  ): Promise<PluginOAuthExchangeResult>;
+  submitPluginManualAuth?(
+    connectionId: string,
+    req: ManualPluginAuthRequest,
+  ): Promise<PluginOAuthExchangeResult>;
+  cancelPluginOAuth?(connectionId: string): Promise<void>;
+  getPluginNotificationSubscription?(
+    connectionId: string,
+  ): Promise<PluginNotificationSubscription>;
+  updatePluginNotificationSubscription?(
+    connectionId: string,
+    subscription: PluginNotificationSubscription,
+  ): Promise<PluginNotificationSubscription>;
+  testPluginNotification?(connectionId: string): Promise<PluginNotificationTestOutcome>;
+
+  // Spec 017 — Storage plugin browsing, import, per-bot access grants & approvals
+  getPluginsComposer?(): Promise<{
+    plugins: unknown[];
+    storageConnections: ComposerStorageConnection[];
+  }>;
+  listStorageRoots?(connectionId: string): Promise<StorageRoot[]>;
+  listStorageEntries?(
+    connectionId: string,
+    params?: {
+      rootId?: string;
+      parentId?: string;
+      cursor?: string;
+      limit?: number;
+      q?: string;
+    },
+  ): Promise<StorageListResult>;
+  getStorageThumbnailUrl?(connectionId: string, itemId: string, rootId?: string): string;
+  importStorageFiles?(
+    connectionId: string,
+    items: StorageImportRequestItem[],
+    signal?: AbortSignal,
+  ): Promise<StorageImportBatchResult>;
+  getStorageBotAccess?(connectionId: string): Promise<StorageBotAccessSnapshot>;
+  replaceStorageBotAccess?(
+    connectionId: string,
+    grants: Array<{
+      botId: string;
+      permissions: StoragePermission[];
+      allowedScopes: StorageScope[];
+      requireWriteApproval: boolean;
+    }>,
+  ): Promise<StorageBotAccessSnapshot>;
+  patchStorageBotAccess?(
+    connectionId: string,
+    botId: string,
+    patch: {
+      permissions: StoragePermission[];
+      allowedScopes: StorageScope[];
+      requireWriteApproval: boolean;
+    },
+  ): Promise<StorageBotAccessSnapshot>;
+  approveApprovalRequest?(
+    approvalId: string,
+    options?: { alwaysAllowTool?: boolean },
+  ): Promise<Record<string, unknown>>;
+  denyApprovalRequest?(approvalId: string): Promise<Record<string, unknown>>;
 
   // Spec 012 Task 2.3 — Settings, VNC One-Time Ticket & Live Voice Opus
   getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot>;
@@ -631,10 +1019,22 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const rawBranchId = rec.branchId ?? rec.branch_id;
     const branchId =
       typeof rawBranchId === "string" && rawBranchId.trim().length > 0 ? rawBranchId : null;
+    const rawSourceRunId = rec.sourceRunId ?? rec.source_run_id;
+    const sourceRunId =
+      typeof rawSourceRunId === "string" && rawSourceRunId.trim().length > 0
+        ? rawSourceRunId
+        : null;
+    const msgId = String(rec.id ?? `msg-${Date.now()}`);
+    const existingCard = (rec as { card?: ChatInteractiveCard }).card;
+    const mappedCard =
+      existingCard ?? mapMetadataToInteractiveCard(meta, msgId, senderKind, senderBotId);
+    const existingPresentation = (rec as { presentation?: PresentationPayload }).presentation;
+    const mappedPresentation =
+      existingPresentation ?? mapMetadataToPresentation(meta, senderKind);
 
     return {
       ...(rec as unknown as ChatMessage),
-      id: String(rec.id ?? `msg-${Date.now()}`),
+      id: msgId,
       channelId: String(rec.channelId ?? rec.channel_id ?? fallbackChannelId),
       senderKind,
       senderBotId,
@@ -652,8 +1052,27 @@ export class HttpWorkspaceApi implements WorkspaceApi {
               ? rec.client_id
               : undefined,
       branchId,
+      sourceRunId,
+      card: mappedCard,
+      presentation: mappedPresentation,
       attachments: attachments.length > 0 ? attachments : undefined,
     };
+  }
+
+  async getReplyPreview(
+    channelId: string,
+    after?: number,
+    timeoutMs = 25_000,
+    signal?: AbortSignal,
+  ): Promise<ReplyPreviewSnapshot> {
+    const params = new URLSearchParams();
+    if (typeof after === "number") params.set("after", String(after));
+    if (typeof timeoutMs === "number") params.set("timeout_ms", String(timeoutMs));
+    const qs = params.toString();
+    return this.request<ReplyPreviewSnapshot>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/reply-preview${qs ? `?${qs}` : ""}`,
+      { method: "GET", signal },
+    );
   }
 
   async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
@@ -721,11 +1140,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     if (options?.attachments && options.attachments.length > 0) {
       metadata.attachments = options.attachments;
     }
-    const effectiveContent =
-      content.trim() ||
-      (options?.attachments?.length
-        ? options.attachments.map((a) => `[${a.fileName}]`).join(" ")
-        : "");
+    const effectiveContent = content.trim();
 
     const raw = await this.request<
       Record<string, unknown> | { message: Record<string, unknown>; duplicate?: boolean }
@@ -785,6 +1200,33 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       ...meta,
       url: meta.url ?? `${this.baseUrl}/api/v0/assets/${encodeURIComponent(meta.sha256)}`,
     };
+  }
+
+  async saveHtmlToLibrary(
+    fileName: string,
+    html: string,
+  ): Promise<{ sha256: string; fileName: string }> {
+    const bytes = new TextEncoder().encode(html);
+    const meta = await this.uploadAsset(fileName, "text/html", bytes);
+    const clientRequestId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `html-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    await this.request<unknown>("/api/v0/library/files", {
+      method: "POST",
+      body: JSON.stringify({
+        clientRequestId,
+        attachments: [
+          {
+            sha256: meta.sha256,
+            fileName: meta.fileName ?? fileName,
+            mimeType: "text/html",
+            byteSize: meta.byteSize,
+          },
+        ],
+      }),
+    });
+    return { sha256: meta.sha256, fileName: meta.fileName ?? fileName };
   }
 
   async downloadAsset(sha256OrUrl: string): Promise<Uint8Array> {
@@ -879,16 +1321,59 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async submitCardAction(
+  async answerQuestion(
     channelId: string,
     messageId: string,
-    action: Record<string, unknown>,
+    value: string | string[],
   ): Promise<ChannelDetailSnapshot> {
     await this.request<unknown>(
       `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-response`,
-      { method: "POST", body: JSON.stringify(action) },
+      { method: "POST", body: JSON.stringify({ value }) },
     );
     return this.getChannelDetail(channelId);
+  }
+
+  async dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot> {
+    await this.request<unknown>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-dismiss`,
+      { method: "POST" },
+    );
+    return this.getChannelDetail(channelId);
+  }
+
+  async submitUserForm(
+    channelId: string,
+    messageId: string,
+    values: Record<string, unknown>,
+    driverReceipt?: unknown,
+  ): Promise<ChannelDetailSnapshot> {
+    const body: Record<string, unknown> = { values };
+    if (driverReceipt !== undefined) {
+      body.driverReceipt = driverReceipt;
+    }
+    await this.request<unknown>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/user-form`,
+      { method: "POST", body: JSON.stringify(body) },
+    );
+    return this.getChannelDetail(channelId);
+  }
+
+  async actOnExternalDraft(
+    channelId: string,
+    messageId: string,
+    action: "save" | "send" | "cancel" | "refresh" | "approval",
+    draft?: ExternalDraftContent,
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: ExternalDraftCardState }> {
+    const body: Record<string, unknown> = { action };
+    if (draft !== undefined) {
+      body.draft = draft;
+    }
+    const resp = await this.request<{ cardState?: ExternalDraftCardState }>(
+      `/api/v0/channel-messages/${encodeURIComponent(messageId)}/external-draft`,
+      { method: "POST", body: JSON.stringify(body) },
+    );
+    const detail = await this.getChannelDetail(channelId);
+    return { detail, cardState: resp?.cardState };
   }
 
   async submitChannelSecret(
@@ -1142,7 +1627,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "GET",
     });
     return {
-      plugins: Array.isArray(raw?.plugins) ? raw.plugins : [],
+      plugins: Array.isArray(raw?.plugins) ? raw.plugins.map(normalizePluginItem) : [],
       lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 16,
       tools: Array.isArray(raw?.tools) ? raw.tools : [],
     };
@@ -1150,18 +1635,60 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async listPluginSkills(botId?: string): Promise<PluginSkillSummary[]> {
     const query = botId ? `?botId=${encodeURIComponent(botId)}` : "";
-    const raw = await this.request<{ skills?: PluginSkillSummary[] }>(
+    const raw = await this.request<{ skills?: unknown[] }>(
       `/api/v0/plugin-skills${query}`,
       { method: "GET" },
     );
-    return Array.isArray(raw?.skills) ? raw.skills : [];
+    return Array.isArray(raw?.skills) ? raw.skills.map(normalizePluginSkill) : [];
+  }
+
+  async createPluginSkill(input: PluginSkillInput): Promise<PluginSkillSummary> {
+    const raw = await this.request<{ skill?: unknown }>("/api/v0/plugin-skills", {
+      method: "POST",
+      body: JSON.stringify({
+        botId: input.botId ?? null,
+        slug: skillSlugFor(input.name),
+        name: input.name,
+        description: input.description ?? null,
+        body: input.body,
+      }),
+    });
+    return normalizePluginSkill(raw?.skill);
+  }
+
+  async updatePluginSkill(skillId: string, input: PluginSkillInput): Promise<PluginSkillSummary> {
+    const raw = await this.request<{ skill?: unknown }>(
+      `/api/v0/plugin-skills/${encodeURIComponent(skillId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          name: input.name,
+          // `null` means "unchanged" server-side, so send "" to clear the description.
+          description: input.description ?? "",
+          body: input.body,
+        }),
+      },
+    );
+    return normalizePluginSkill(raw?.skill);
+  }
+
+  async deletePluginSkill(skillId: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/plugin-skills/${encodeURIComponent(skillId)}`, {
+      method: "DELETE",
+    });
   }
 
   async togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot> {
-    await this.request<unknown>(
-      `/api/v0/plugins/${encodeURIComponent(pluginId)}/${install ? "install" : "uninstall"}`,
-      { method: "POST" },
-    );
+    if (install) {
+      await this.request<unknown>("/api/v0/plugins/install", {
+        method: "POST",
+        body: JSON.stringify({ pluginKey: pluginId }),
+      });
+    } else {
+      await this.request<unknown>(`/api/v0/plugins/${encodeURIComponent(pluginId)}`, {
+        method: "DELETE",
+      });
+    }
     return this.getPluginCenter();
   }
 
@@ -1170,9 +1697,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     name: string,
     spec: string,
   ): Promise<PluginCenterSnapshot> {
-    await this.request<unknown>("/api/v0/plugins/import", {
+    if (kind !== "mcp") {
+      throw new Error(`Importing ${kind} connectors is not supported by this server yet`);
+    }
+    void name;
+    await this.request<unknown>("/api/v0/plugins/custom-mcp", {
       method: "POST",
-      body: JSON.stringify({ kind, name, spec }),
+      body: JSON.stringify({ rawJson: spec, confirmStdioExecution: true }),
     });
     return this.getPluginCenter();
   }
@@ -1194,6 +1725,281 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       body: JSON.stringify({ threshold }),
     });
     return this.getPluginCenter();
+  }
+
+  async getPluginManagement(): Promise<PluginManagementSnapshot> {
+    const raw = await this.request<unknown>("/api/v0/plugin-management", {
+      method: "GET",
+    });
+    return normalizePluginManagement(raw);
+  }
+
+  async getPluginConnectionConfiguration(
+    connectionId: string,
+  ): Promise<PluginConnectionConfiguration> {
+    const raw = await this.request<unknown>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/configuration`,
+      { method: "GET" },
+    );
+    return normalizePluginConnectionConfiguration(raw, connectionId);
+  }
+
+  async savePluginConnectionConfiguration(
+    connectionId: string,
+    req: ConfigureConnectionRequest,
+  ): Promise<PluginConnectionConfiguration> {
+    const raw = await this.request<unknown>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/configuration`,
+      {
+        method: "PUT",
+        body: JSON.stringify(req),
+      },
+    );
+    return normalizePluginConnectionConfiguration(raw, connectionId);
+  }
+
+  async connectPluginConnection(connectionId: string): Promise<PluginConnection> {
+    const raw = await this.request<{ connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/connect`,
+      { method: "POST" },
+    );
+    return normalizePluginConnection(raw?.connection ?? raw, connectionId);
+  }
+
+  async disconnectPluginConnection(connectionId: string): Promise<PluginConnection> {
+    const raw = await this.request<{ connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/disconnect`,
+      { method: "POST" },
+    );
+    return normalizePluginConnection(raw?.connection ?? raw, connectionId);
+  }
+
+  async restartPluginConnection(connectionId: string): Promise<PluginConnection> {
+    const raw = await this.request<{ connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/restart`,
+      { method: "POST" },
+    );
+    return normalizePluginConnection(raw?.connection ?? raw, connectionId);
+  }
+
+  async testPluginConnection(connectionId: string): Promise<PluginTestResult> {
+    const raw = await this.request<{
+      ok?: unknown;
+      message?: unknown;
+      connection?: unknown;
+    }>(`/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/test`, {
+      method: "POST",
+    });
+    return {
+      ok: raw?.ok !== false,
+      message: typeof raw?.message === "string" ? raw.message : null,
+      connection: raw?.connection
+        ? normalizePluginConnection(raw.connection, connectionId)
+        : undefined,
+    };
+  }
+
+  async getPluginConnectionStatuses(
+    connectionIds: string[],
+  ): Promise<PluginConnectionStatusItem[]> {
+    const unique = Array.from(new Set(connectionIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const results: PluginConnectionStatusItem[] = [];
+    for (let i = 0; i < unique.length; i += 50) {
+      const batch = unique.slice(i, i + 50);
+      const raw = await this.request<{ connections?: unknown[] }>(
+        `/api/v0/plugin-connections/status?id=${encodeURIComponent(batch.join(","))}`,
+        { method: "GET" },
+      );
+      if (Array.isArray(raw?.connections)) {
+        for (const item of raw.connections) {
+          results.push(normalizePluginConnectionStatus(item));
+        }
+      }
+    }
+    return results;
+  }
+
+  async createPluginConnectionAccount(
+    connectionId: string,
+    accountLabel: string,
+  ): Promise<PluginConnection> {
+    const raw = await this.request<{ connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/accounts`,
+      {
+        method: "POST",
+        body: JSON.stringify({ accountLabel }),
+      },
+    );
+    return normalizePluginConnection(raw?.connection ?? raw);
+  }
+
+  async renamePluginConnectionAccount(
+    connectionId: string,
+    accountLabel: string,
+  ): Promise<PluginConnection> {
+    const raw = await this.request<{ connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/account`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ accountLabel }),
+      },
+    );
+    return normalizePluginConnection(raw?.connection ?? raw, connectionId);
+  }
+
+  async deletePluginConnectionAccount(connectionId: string): Promise<void> {
+    await this.request<unknown>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/account`,
+      { method: "DELETE" },
+    );
+  }
+
+  async pollPluginDeviceLink(
+    connectionId: string,
+    req: PluginDeviceLinkPollRequest,
+  ): Promise<PluginDeviceLinkPollResult> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/device-link/poll`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return normalizePluginDeviceLinkPollResult(raw);
+  }
+
+  async cancelPluginDeviceLink(connectionId: string): Promise<void> {
+    await this.request<unknown>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/device-link/cancel`,
+      { method: "POST" },
+    );
+  }
+
+  async dshPairPluginConnection(
+    connectionId: string,
+    req: DshPairRequest,
+  ): Promise<DshPairResult> {
+    const raw = await this.request<{ paired?: unknown; connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/dsh-pair`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return {
+      paired: raw?.paired !== false,
+      connection: raw?.connection
+        ? normalizePluginConnection(raw.connection, connectionId)
+        : undefined,
+    };
+  }
+
+  async startPluginOAuth(
+    connectionId: string,
+    req: StartPluginOAuthRequest,
+  ): Promise<StartPluginOAuthResult> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return {
+      authorizationUrl: typeof raw?.authorizationUrl === "string" ? raw.authorizationUrl : "",
+      state: typeof raw?.state === "string" ? raw.state : "",
+      codeChallengeMethod:
+        typeof raw?.codeChallengeMethod === "string" ? raw.codeChallengeMethod : undefined,
+    };
+  }
+
+  async completePluginOAuthCallback(
+    connectionId: string,
+    req: { state: string; code: string },
+  ): Promise<PluginOAuthExchangeResult> {
+    const raw = await this.request<{ authenticated?: unknown; connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/callback`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return {
+      authenticated: raw?.authenticated === true,
+      connection: raw?.connection
+        ? normalizePluginConnection(raw.connection, connectionId)
+        : undefined,
+    };
+  }
+
+  async submitPluginManualAuth(
+    connectionId: string,
+    req: ManualPluginAuthRequest,
+  ): Promise<PluginOAuthExchangeResult> {
+    const raw = await this.request<{ authenticated?: unknown; connection?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/manual`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      },
+    );
+    return {
+      authenticated: raw?.authenticated === true,
+      connection: raw?.connection
+        ? normalizePluginConnection(raw.connection, connectionId)
+        : undefined,
+    };
+  }
+
+  async cancelPluginOAuth(connectionId: string): Promise<void> {
+    await this.request<unknown>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/authenticate/cancel`,
+      { method: "POST" },
+    );
+  }
+
+  async getPluginNotificationSubscription(
+    connectionId: string,
+  ): Promise<PluginNotificationSubscription> {
+    const raw = await this.request<{ subscription?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/notifications`,
+      { method: "GET" },
+    );
+    return normalizePluginNotificationSubscription(raw?.subscription ?? raw);
+  }
+
+  async updatePluginNotificationSubscription(
+    connectionId: string,
+    subscription: PluginNotificationSubscription,
+  ): Promise<PluginNotificationSubscription> {
+    const raw = await this.request<{ subscription?: unknown }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/notifications`,
+      {
+        method: "PUT",
+        body: JSON.stringify(subscription),
+      },
+    );
+    return normalizePluginNotificationSubscription(raw?.subscription ?? raw);
+  }
+
+  async testPluginNotification(connectionId: string): Promise<PluginNotificationTestOutcome> {
+    const raw = await this.request<{ outcome?: Record<string, unknown> }>(
+      `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/notifications/test`,
+      { method: "POST" },
+    );
+    const o = (raw?.outcome ?? raw ?? {}) as Record<string, unknown>;
+    return {
+      sent: o.sent === true,
+      retryable: o.retryable === true,
+      retryAfterSeconds:
+        typeof o.retryAfterSeconds === "number"
+          ? o.retryAfterSeconds
+          : typeof o.retry_after_seconds === "number"
+            ? o.retry_after_seconds
+            : null,
+      error: typeof o.error === "string" && o.error ? o.error : null,
+    };
   }
 
   async getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot> {
@@ -1927,6 +2733,607 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       body: JSON.stringify({ tool, provider }),
     });
   }
+
+  // Spec 017 — Storage plugin browsing, import, per-bot access grants & approvals
+  async getPluginsComposer(): Promise<{
+    plugins: unknown[];
+    storageConnections: ComposerStorageConnection[];
+  }> {
+    const raw = await this.request<{
+      plugins?: unknown[];
+      storageConnections?: unknown[];
+    }>("/api/plugins/composer", { method: "GET" });
+    return {
+      plugins: Array.isArray(raw?.plugins) ? raw.plugins : [],
+      storageConnections: Array.isArray(raw?.storageConnections)
+        ? raw.storageConnections.map(normalizeComposerStorageConnection)
+        : [],
+    };
+  }
+
+  async listStorageRoots(connectionId: string): Promise<StorageRoot[]> {
+    const raw = await this.request<{ roots?: StorageRoot[] }>(
+      `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/roots`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw?.roots) ? raw.roots : [];
+  }
+
+  async listStorageEntries(
+    connectionId: string,
+    params?: {
+      rootId?: string;
+      parentId?: string;
+      cursor?: string;
+      limit?: number;
+      q?: string;
+    },
+  ): Promise<StorageListResult> {
+    const qs = new URLSearchParams();
+    if (params?.rootId) qs.set("rootId", params.rootId);
+    if (params?.parentId) qs.set("parentId", params.parentId);
+    if (params?.cursor) qs.set("cursor", params.cursor);
+    if (typeof params?.limit === "number") qs.set("limit", String(params.limit));
+    if (params?.q) qs.set("q", params.q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/entries${suffix}`,
+      { method: "GET" },
+    );
+    return normalizeStorageListResult(raw, params?.rootId ?? "root");
+  }
+
+  getStorageThumbnailUrl(connectionId: string, itemId: string, rootId?: string): string {
+    const qs = new URLSearchParams({ itemId });
+    if (rootId) qs.set("rootId", rootId);
+    return `${this.baseUrl}/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/thumbnail?${qs.toString()}`;
+  }
+
+  async importStorageFiles(
+    connectionId: string,
+    items: StorageImportRequestItem[],
+    signal?: AbortSignal,
+  ): Promise<StorageImportBatchResult> {
+    return this.request<StorageImportBatchResult>(
+      `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/import`,
+      {
+        method: "POST",
+        body: JSON.stringify({ items }),
+        signal,
+      },
+    );
+  }
+
+  async getStorageBotAccess(connectionId: string): Promise<StorageBotAccessSnapshot> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/bot-access`,
+      { method: "GET" },
+    );
+    return normalizeStorageBotAccess(raw, connectionId);
+  }
+
+  async replaceStorageBotAccess(
+    connectionId: string,
+    grants: Array<{
+      botId: string;
+      permissions: StoragePermission[];
+      allowedScopes: StorageScope[];
+      requireWriteApproval: boolean;
+    }>,
+  ): Promise<StorageBotAccessSnapshot> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/bot-access`,
+      { method: "PUT", body: JSON.stringify({ grants }) },
+    );
+    return normalizeStorageBotAccess(raw, connectionId);
+  }
+
+  async patchStorageBotAccess(
+    connectionId: string,
+    botId: string,
+    patch: {
+      permissions: StoragePermission[];
+      allowedScopes: StorageScope[];
+      requireWriteApproval: boolean;
+    },
+  ): Promise<StorageBotAccessSnapshot> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/bot-access/${encodeURIComponent(botId)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    );
+    return normalizeStorageBotAccess(raw, connectionId);
+  }
+
+  async approveApprovalRequest(
+    approvalId: string,
+    options?: { alwaysAllowTool?: boolean },
+  ): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({ alwaysAllowTool: options?.alwaysAllowTool === true }),
+      },
+    );
+  }
+
+  async denyApprovalRequest(approvalId: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/deny`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+}
+
+const PLUGIN_SOURCES: readonly PluginItem["source"][] = [
+  "marketplace",
+  "mcp",
+  "pipedream",
+  "composio",
+  "openapi",
+  "enterprise_private",
+];
+const PLUGIN_AUTH_KINDS: readonly PluginItem["authKind"][] = ["oauth", "qr", "api_key", "none"];
+
+/** Map the server catalog entry (`key`, localized `name`, `installed`, ...) onto `PluginItem`. */
+function normalizePluginItem(raw: unknown): PluginItem {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  // The server ships `{ en, zhCn }` objects; older/demo payloads use plain strings.
+  const localized = (v: unknown): { zh: string; en: string } => {
+    if (typeof v === "string") return { zh: v, en: v };
+    const o = (v ?? {}) as Record<string, unknown>;
+    const en = str(o.en);
+    return { zh: str(o.zhCn) || en, en };
+  };
+  const id = str(r.id) || str(r.key);
+  const name = localized(r.name);
+  const description = localized(r.description);
+  const source = PLUGIN_SOURCES.includes(r.source as PluginItem["source"])
+    ? (r.source as PluginItem["source"])
+    : "marketplace";
+  const authKind = PLUGIN_AUTH_KINDS.includes(r.authKind as PluginItem["authKind"])
+    ? (r.authKind as PluginItem["authKind"])
+    : "none";
+  const category = (PLUGIN_CATEGORY_IDS as readonly string[]).includes(str(r.category))
+    ? (r.category as PluginCategoryId)
+    : "custom";
+  const connectionStatus = PLUGIN_CONNECTION_STATES.includes(
+    r.connectionStatus as PluginConnectionState,
+  )
+    ? (r.connectionStatus as PluginConnectionState)
+    : null;
+  return {
+    id,
+    name: name.zh || id,
+    nameEn: name.en || undefined,
+    source,
+    description: description.zh,
+    descriptionEn: description.en || undefined,
+    installed: r.installed === true,
+    connected: r.connected === true || connectionStatus === "ready",
+    authKind,
+    enterpriseLocked: r.enterpriseLocked === true ? true : undefined,
+    version: str(r.version),
+    category,
+    featured: r.featured === true,
+    toolCount: num(r.toolCount),
+    skillCount: num(r.skillCount),
+    connectionCount: num(r.connectionCount),
+    connectionStatus,
+    personalModeOnly: r.personalModeOnly === true,
+    logoUrl: safeLogoUrl(r.logoUrl ?? r.iconDataUrl),
+    hasStorage: r.hasStorage === true ? true : undefined,
+    storageCapabilities:
+      r.storageCapabilities && typeof r.storageCapabilities === "object"
+        ? normalizeStorageCapabilities(r.storageCapabilities)
+        : null,
+  };
+}
+
+function normalizeStorageCapabilities(raw: unknown): StorageCapabilities {
+  const r = asRecord(raw);
+  const writable = r.writable === true || r.write === true;
+  return {
+    list: r.list !== false,
+    read: r.read !== false,
+    write: writable,
+    mkdir: r.mkdir === true || writable,
+    move: r.move === true || r.supportsMove === true,
+    delete: r.delete === true || r.supportsDelete === true,
+    search: r.search === true,
+    thumbnails: r.thumbnails === true,
+    multiRoot: r.multiRoot === true,
+    scopedDirectoryGrant: r.scopedDirectoryGrant === true,
+    exportableDocs: r.exportableDocs === true || r.exportFormats === true,
+  };
+}
+
+function normalizeStorageEntry(raw: unknown, fallbackRootId: string): StorageListResult["entries"][number] {
+  const r = asRecord(raw);
+  const isDir = r.isDir === true || r.kind === "folder";
+  const rawSize = r.byteSize ?? r.sizeBytes;
+  return {
+    id: String(r.id ?? ""),
+    rootId: typeof r.rootId === "string" && r.rootId ? r.rootId : fallbackRootId,
+    parentId: typeof r.parentId === "string" ? r.parentId : null,
+    name: String(r.name ?? r.id ?? ""),
+    path: typeof r.path === "string" ? r.path : null,
+    isDir,
+    mimeType: typeof r.mimeType === "string" ? r.mimeType : null,
+    byteSize: typeof rawSize === "number" && Number.isFinite(rawSize) ? rawSize : null,
+    modifiedAt: typeof r.modifiedAt === "string" ? r.modifiedAt : null,
+    hasThumbnail: r.hasThumbnail === true,
+    exportFormats: Array.isArray(r.exportFormats)
+      ? (r.exportFormats as StorageListResult["entries"][number]["exportFormats"])
+      : undefined,
+  };
+}
+
+function normalizeStorageListResult(
+  raw: Record<string, unknown>,
+  fallbackRootId: string,
+): StorageListResult {
+  const rootId = typeof raw.rootId === "string" && raw.rootId ? raw.rootId : fallbackRootId;
+  const entriesRaw = Array.isArray(raw.entries) ? raw.entries : [];
+  return {
+    rootId,
+    parentId: typeof raw.parentId === "string" ? raw.parentId : null,
+    entries: entriesRaw.map((e) => normalizeStorageEntry(e, rootId)),
+    nextCursor: typeof raw.nextCursor === "string" ? raw.nextCursor : null,
+  };
+}
+
+function normalizeComposerStorageConnection(raw: unknown): ComposerStorageConnection {
+  const r = asRecord(raw);
+  return {
+    connectionId: String(r.connectionId ?? ""),
+    pluginKey: String(r.pluginKey ?? ""),
+    pluginName: String(r.pluginName ?? r.pluginKey ?? ""),
+    accountLabel: String(r.accountLabel ?? ""),
+    providerKind: (typeof r.providerKind === "string"
+      ? r.providerKind
+      : "nas") as ComposerStorageConnection["providerKind"],
+    capabilities: normalizeStorageCapabilities(r.capabilities),
+    icon: typeof r.icon === "string" ? r.icon : null,
+  };
+}
+
+function normalizeStorageBotAccess(
+  raw: Record<string, unknown>,
+  fallbackConnectionId: string,
+): StorageBotAccessSnapshot {
+  return {
+    connectionId:
+      typeof raw.connectionId === "string" ? raw.connectionId : fallbackConnectionId,
+    pluginKey: typeof raw.pluginKey === "string" ? raw.pluginKey : "",
+    accountLabel: typeof raw.accountLabel === "string" ? raw.accountLabel : "",
+    capabilities: normalizeStorageCapabilities(raw.capabilities),
+    enterpriseLocked: raw.enterpriseLocked === true ? true : undefined,
+    grants: Array.isArray(raw.grants)
+      ? (raw.grants as StorageBotAccessSnapshot["grants"])
+      : [],
+  };
+}
+
+const PLUGIN_CONNECTION_STATES: readonly PluginConnectionState[] = [
+  "ready",
+  "needs_auth",
+  "error",
+  "revoked",
+  "disconnected",
+];
+
+function asRecord(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+}
+
+export function normalizePluginConnectionState(raw: unknown): PluginConnectionState {
+  return PLUGIN_CONNECTION_STATES.includes(raw as PluginConnectionState)
+    ? (raw as PluginConnectionState)
+    : "disconnected";
+}
+
+function normalizeSetupField(raw: unknown): PluginSetupField | null {
+  const r = asRecord(raw);
+  const name = typeof r.name === "string" ? r.name.trim() : "";
+  if (!name) return null;
+  return {
+    name,
+    label: typeof r.label === "string" && r.label.trim() ? r.label : null,
+    required: r.required === true,
+    secret: r.secret === true,
+    default: r.default,
+    environment: typeof r.environment === "string" ? r.environment : null,
+    format: typeof r.format === "string" ? r.format : null,
+    description: typeof r.description === "string" ? r.description : null,
+  };
+}
+
+function normalizeConnectorSummary(raw: unknown): PluginConnectorSummary {
+  const r = asRecord(raw);
+  const transport =
+    r.transport === "http" || r.transport === "stdio" || r.transport === "builtin"
+      ? r.transport
+      : "stdio";
+  const auth = r.auth === "oauth" || r.auth === "token" || r.auth === "none" ? r.auth : "none";
+  const setup = asRecord(r.setup);
+  const setupFields = Array.isArray(setup.fields)
+    ? setup.fields.map(normalizeSetupField).filter((f): f is PluginSetupField => f !== null)
+    : [];
+  const notifications = asRecord(r.notifications);
+  const hasNotifications = Boolean(r.notifications && typeof r.notifications === "object");
+  const storageRaw =
+    r.storage && typeof r.storage === "object" ? (r.storage as Record<string, unknown>) : null;
+  const storageCapsRaw =
+    storageRaw?.capabilities && typeof storageRaw.capabilities === "object"
+      ? normalizeStorageCapabilities(storageRaw.capabilities)
+      : r.storageCapabilities && typeof r.storageCapabilities === "object"
+        ? normalizeStorageCapabilities(r.storageCapabilities)
+        : null;
+  const hasStorage = Boolean(storageRaw || r.hasStorage === true);
+  return {
+    id: typeof r.id === "string" ? r.id : "",
+    transport,
+    auth,
+    endpoint: typeof r.endpoint === "string" && r.endpoint ? r.endpoint : null,
+    setupFields,
+    setupInstructions: typeof setup.instructions === "string" ? setup.instructions : null,
+    hasDeviceLink: Boolean(
+      (r.deviceLink && typeof r.deviceLink === "object") ||
+        (r.device_link && typeof r.device_link === "object"),
+    ),
+    hasNotifications,
+    notificationsSupportsPriority:
+      hasNotifications &&
+      (notifications.supportsPriority === true || notifications.supports_priority === true),
+    hasMessaging: Boolean(r.messaging && typeof r.messaging === "object"),
+    hasStorage,
+    storageCapabilities: storageCapsRaw,
+  };
+}
+
+function normalizeManifestSummary(raw: unknown, fallbackKey = ""): PluginManifestSummary {
+  const r = asRecord(raw);
+  const rawSetupFields = Array.isArray(r.setupFields)
+    ? r.setupFields
+    : Array.isArray(r.setup_fields)
+      ? r.setup_fields
+      : [];
+  const rawConnectors = Array.isArray(r.connections)
+    ? r.connections
+    : Array.isArray(r.connectors)
+      ? r.connectors
+      : [];
+  return {
+    key: typeof r.key === "string" && r.key ? r.key : fallbackKey,
+    version: typeof r.version === "string" ? r.version : "",
+    setupFields: rawSetupFields
+      .map(normalizeSetupField)
+      .filter((f): f is PluginSetupField => f !== null),
+    connectors: rawConnectors.map(normalizeConnectorSummary),
+  };
+}
+
+export function normalizePluginDeviceLink(raw: unknown): PluginDeviceLinkState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const sessionId =
+    typeof r.sessionId === "string"
+      ? r.sessionId
+      : typeof r.session_id === "string"
+        ? r.session_id
+        : "";
+  if (!sessionId) return null;
+  const rawQr = r.qrCodeDataUrl ?? r.qr_code_data_url;
+  const qrCodeDataUrl =
+    typeof rawQr === "string" && rawQr.startsWith("data:image/") ? rawQr : null;
+  const rawPairingUrl = r.pairingUrl ?? r.pairing_url;
+  const pairingUrl =
+    typeof rawPairingUrl === "string" && /^https?:\/\//i.test(rawPairingUrl)
+      ? rawPairingUrl
+      : null;
+  const rawExpires = r.expiresAt ?? r.sessionExpiresAt ?? r.session_expires_at ?? r.expires_at;
+  const rawGen = r.challengeGeneration ?? r.challenge_generation;
+  return {
+    status: typeof r.status === "string" ? r.status : undefined,
+    sessionId,
+    challengeGeneration:
+      typeof rawGen === "number" && Number.isFinite(rawGen) ? rawGen : undefined,
+    qrCodeDataUrl,
+    pairingUrl,
+    expiresAt: typeof rawExpires === "string" && rawExpires ? rawExpires : null,
+    instructions: typeof r.instructions === "string" && r.instructions ? r.instructions : null,
+  };
+}
+
+function normalizeSecretsConfigured(raw: unknown): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  const map = asRecord(raw);
+  for (const [key, val] of Object.entries(map)) {
+    if (typeof val === "boolean") {
+      out[key] = val;
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      out[key] = (val as Record<string, unknown>).configured === true;
+    }
+  }
+  return out;
+}
+
+export function normalizePluginConnection(raw: unknown, fallbackId = ""): PluginConnection {
+  const r = asRecord(raw);
+  const cfg = asRecord(r.config);
+  const values = asRecord(r.values ?? cfg.values);
+  const secretsConfigured = normalizeSecretsConfigured(r.secretsConfigured ?? r.secrets);
+  const rawLastError = r.lastError ?? r.last_error;
+  const rawInstructions = r.instructions ?? cfg.instructions;
+  return {
+    id: typeof r.id === "string" && r.id ? r.id : fallbackId,
+    pluginKey:
+      typeof r.pluginKey === "string"
+        ? r.pluginKey
+        : typeof r.plugin_key === "string"
+          ? r.plugin_key
+          : "",
+    accountLabel:
+      typeof r.accountLabel === "string"
+        ? r.accountLabel
+        : typeof r.account_label === "string"
+          ? r.account_label
+          : "",
+    status: normalizePluginConnectionState(r.status),
+    lastError: typeof rawLastError === "string" && rawLastError ? rawLastError : null,
+    values,
+    secretsConfigured,
+    deviceLink: normalizePluginDeviceLink(
+      r.deviceLink ?? r.deviceLinkState ?? r.device_link_state,
+    ),
+    instructions: typeof rawInstructions === "string" && rawInstructions ? rawInstructions : null,
+  };
+}
+
+export function normalizePluginConnectionConfiguration(
+  raw: unknown,
+  fallbackId = "",
+): PluginConnectionConfiguration {
+  const r = asRecord(raw);
+  const rawId = r.connectionId ?? r.connection_id ?? r.id;
+  return {
+    connectionId: typeof rawId === "string" && rawId ? rawId : fallbackId,
+    pluginKey:
+      typeof r.pluginKey === "string"
+        ? r.pluginKey
+        : typeof r.plugin_key === "string"
+          ? r.plugin_key
+          : "",
+    accountLabel:
+      typeof r.accountLabel === "string"
+        ? r.accountLabel
+        : typeof r.account_label === "string"
+          ? r.account_label
+          : "",
+    status: normalizePluginConnectionState(r.status),
+    values: asRecord(r.values),
+    secretsConfigured: normalizeSecretsConfigured(r.secretsConfigured ?? r.secrets),
+    instructions: typeof r.instructions === "string" && r.instructions ? r.instructions : null,
+  };
+}
+
+export function normalizePluginConnectionStatus(raw: unknown): PluginConnectionStatusItem {
+  const r = asRecord(raw);
+  const rawLastError = r.lastError ?? r.last_error;
+  return {
+    id: typeof r.id === "string" ? r.id : "",
+    pluginKey:
+      typeof r.pluginKey === "string"
+        ? r.pluginKey
+        : typeof r.plugin_key === "string"
+          ? r.plugin_key
+          : "",
+    accountLabel:
+      typeof r.accountLabel === "string"
+        ? r.accountLabel
+        : typeof r.account_label === "string"
+          ? r.account_label
+          : "",
+    status: normalizePluginConnectionState(r.status),
+    lastError: typeof rawLastError === "string" && rawLastError ? rawLastError : null,
+    deviceLink: normalizePluginDeviceLink(
+      r.deviceLink ?? r.deviceLinkState ?? r.device_link_state,
+    ),
+  };
+}
+
+export function normalizePluginManagement(raw: unknown): PluginManagementSnapshot {
+  const r = asRecord(raw);
+  const installations: PluginInstallationRecord[] = Array.isArray(r.installations)
+    ? r.installations.map((item) => {
+        const rec = asRecord(item);
+        const pluginKey =
+          typeof rec.pluginKey === "string"
+            ? rec.pluginKey
+            : typeof rec.plugin_key === "string"
+              ? rec.plugin_key
+              : "";
+        return {
+          id: typeof rec.id === "string" ? rec.id : pluginKey,
+          pluginKey,
+          version: typeof rec.version === "string" ? rec.version : "",
+          status: typeof rec.status === "string" ? rec.status : "installed",
+          manifest: normalizeManifestSummary(rec.manifest, pluginKey),
+        };
+      })
+    : [];
+  const connections: PluginConnection[] = Array.isArray(r.connections)
+    ? r.connections.map((item) => normalizePluginConnection(item))
+    : [];
+  return { installations, connections };
+}
+
+export function normalizePluginDeviceLinkPollResult(raw: unknown): PluginDeviceLinkPollResult {
+  const r = asRecord(raw);
+  const deviceLink = normalizePluginDeviceLink(r.deviceLink ?? r.device_link);
+  const rawStatus = r.status ?? deviceLink?.status;
+  const status: PluginDeviceLinkPollResult["status"] =
+    rawStatus === "ready" ||
+    rawStatus === "expired" ||
+    rawStatus === "stale" ||
+    rawStatus === "idle" ||
+    rawStatus === "pending"
+      ? rawStatus
+      : deviceLink
+        ? "pending"
+        : "idle";
+  return { status, deviceLink };
+}
+
+const VALID_NOTIFICATION_CATEGORIES: readonly PluginNotificationCategory[] = [
+  "action",
+  "result",
+  "todo",
+  "message",
+];
+
+export function normalizePluginNotificationSubscription(
+  raw: unknown,
+): PluginNotificationSubscription {
+  const r = asRecord(raw);
+  const categories = Array.isArray(r.categories)
+    ? r.categories.filter((c): c is PluginNotificationCategory =>
+        VALID_NOTIFICATION_CATEGORIES.includes(c as PluginNotificationCategory),
+      )
+    : (["action", "result"] as PluginNotificationCategory[]);
+  const rawLevel = r.messageLevel ?? r.message_level;
+  const messageLevel: PluginNotificationMessageLevel =
+    rawLevel === "all" ? "all" : "final_only";
+  const rawLastSuccess = r.lastSuccessAt ?? r.last_success_at;
+  const rawLastError = r.lastError ?? r.last_error;
+  return {
+    enabled: r.enabled === true,
+    categories,
+    messageLevel,
+    lastSuccessAt: typeof rawLastSuccess === "string" && rawLastSuccess ? rawLastSuccess : null,
+    lastError: typeof rawLastError === "string" && rawLastError ? rawLastError : null,
+  };
+}
+
+/** Accept both the server's snake_case `SavedSkill` and camelCase payloads. */
+function normalizePluginSkill(raw: unknown): PluginSkillSummary {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const opt = (v: unknown) => (typeof v === "string" && v ? v : null);
+  return {
+    id: String(r.id ?? ""),
+    botId: opt(r.botId ?? r.bot_id),
+    slug: typeof r.slug === "string" ? r.slug : "",
+    name: typeof r.name === "string" ? r.name : "",
+    description: opt(r.description),
+    sourcePluginId: opt(r.sourcePluginId ?? r.source_plugin_id),
+    body: typeof r.body === "string" ? r.body : undefined,
+    updatedAt: opt(r.updatedAt ?? r.updated_at) ?? undefined,
+  };
 }
 
 interface ServerLibraryEntryRaw {
