@@ -12,6 +12,7 @@ use crate::auth::routes as auth_routes;
 use crate::bootstrap;
 use crate::events::stream as event_stream;
 use crate::health;
+use crate::html_shell;
 use crate::library;
 use crate::middleware::auth::{ApiV0NormalizeLayer, auth_middleware};
 use crate::notifications::routes as notif_routes;
@@ -29,6 +30,7 @@ pub fn build_api_router(state: AppState) -> Router {
         // Health & Version (public)
         .route("/health", get(health::get_health))
         .route("/api/health", get(health::get_health))
+        .route("/api/html-shell", get(html_shell::get_html_shell))
         .route("/api/system/version", get(version::get_system_version))
         // Auth endpoints (public + explicitly disabled direct paths)
         .route("/api/auth/config", get(auth_routes::auth_config))

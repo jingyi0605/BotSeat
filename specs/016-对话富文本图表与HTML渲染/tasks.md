@@ -261,8 +261,8 @@
 
 ## 阶段 4：HTML 块
 
-- [ ] 4.1 预览壳服务端与跨平台原型
-  - 状态：TODO
+- [x] 4.1 预览壳服务端与跨平台原型
+  - 状态：DONE（`spec016_html_shell` PG17 2/2 通过含 `AuthMode::Required` 回归；Chromium 与真实 macOS `WKWebView` 嵌套 `srcdoc` 原型检查项全通，选型结论已回写 `design.md` §2.3.2）
   - 这一步到底做什么：新增公开的 `GET /api/html-shell`（固定页面 + 独立 CSP）；提交最小宿主测试界面与 `tauri.conf.json` 的 `frame-src` 修改；优先验证“嵌套 `srcdoc`”，不行再验证“`document.write`”，选定一种；实现壳与宿主的两跳消息协议（`bs-ready`、`bs-html`、`bs-height`、`bs-link`）与来源校验。
   - 做完你能看到什么：用消息把含 CDN 脚本的 HTML 传入壳，在浏览器、WKWebView、WebView2 中脚本都能运行，且无法读取宿主数据，也无法自动打开外链。
   - 先依赖什么：无（可与阶段 2、3 并行）

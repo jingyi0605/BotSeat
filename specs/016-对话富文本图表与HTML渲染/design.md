@@ -97,6 +97,8 @@ metadata.type(question|user-form|secret|external-draft) ─► normalizeChatMess
 9. 外链打开能力：现有 `open_provider_url`（`plugin_oauth.rs`）只接受 HTTPS，保留不变。新增 Tauri 命令 `open_external_url`（只允许 `http`/`https`，仅主窗口可调用）与 `hostBridge.openExternalUrl`；Web 端用 `window.open(url, "_blank", "noopener,noreferrer")`。
 
 > 备选方案：优先验证嵌套 `srcdoc`；若在 WKWebView 或 WebView2 中不继承壳策略，改用 `document.open/write` 把 HTML 写入壳文档本身（此时模型脚本与桥接脚本同窗口，可以伪造 `bs-link`，所以外链仍必须经宿主确认条）。验证通过一种即可选定，不必实现两套。两种都失败时任务 4.1 标记 `BLOCKED`，不得以“显示源码”视为 HTML 功能验收通过。
+>
+> **任务 4.1 原型选型结论（2026-12-23）**：已选定主方案**嵌套 `srcdoc` + 两跳消息协议**。在真实 Chromium（Blink，对应浏览器与 WebView2 内核）与真实 macOS `WKWebView` 上均通过全部原型检查项（内联脚本、HTTPS CDN Chart.js、两跳高度上报、外链 `window.open`/`<a>` 拦截且零弹窗、`document.cookie`/`localStorage`/`window.parent.document`/`__TAURI_INTERNALS__` 隔离、断网静默渲染静态内容、局域网 `http` 跨源地址、壳加载失败探测）；同时发现 `WKWebView` 在未绘制/后台窗口下 `requestAnimationFrame` 不触发，已改用 `setTimeout(..., 16)` 节流并在 `DOMContentLoaded`/`load` 立即上报高度。打包后的 Windows WebView2 实机复测在 4.2/8.1 跟进。
 
 #### 2.3.3 提示词注入
 

@@ -139,6 +139,7 @@ fn is_public_route(path: &str) -> bool {
         path,
         "/health"
             | "/api/health"
+            | "/api/html-shell"
             | "/api/system/version"
             | "/api/auth/config"
             | "/api/auth/setup"
