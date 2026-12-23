@@ -61,6 +61,8 @@ pub struct ComposioAppInfo {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,51 +102,63 @@ impl ComposioConnector {
         .map_err(|e| e.to_core_error())
     }
 
-    /// List managed apps via Composio REST API (`COMPOSIO_API_KEY`).
+    /// Root of the Composio v3 API derived from the configured base URL. The legacy
+    /// `/api/v2/apps` listing was sunset upstream (HTTP 410), so the catalog always uses v3.
+    fn v3_root(&self) -> String {
+        let base = self.config.api_base_url.trim_end_matches('/');
+        let root = base
+            .strip_suffix("/v2")
+            .or_else(|| base.strip_suffix("/v3"))
+            .unwrap_or(base);
+        format!("{root}/v3")
+    }
+
+    /// List managed apps (toolkits) via the Composio v3 REST API (`COMPOSIO_API_KEY`).
     pub async fn list_managed_apps(&self) -> Result<Vec<ComposioAppInfo>, CoreError> {
-        let url = format!("{}/apps", self.config.api_base_url.trim_end_matches('/'));
-        let resp = self
-            .client
-            .get(&url)
-            .header("x-api-key", &self.config.api_key)
-            .send()
-            .await
-            .map_err(|e| {
+        const PAGE_LIMIT: &str = "100";
+        const MAX_PAGES: usize = 50;
+
+        let url = format!("{}/toolkits", self.v3_root());
+        let mut apps: Vec<ComposioAppInfo> = Vec::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..MAX_PAGES {
+            let mut req = self
+                .client
+                .get(&url)
+                .header("x-api-key", &self.config.api_key)
+                .query(&[("limit", PAGE_LIMIT)]);
+            if let Some(c) = cursor.as_deref() {
+                req = req.query(&[("cursor", c)]);
+            }
+            let resp = req.send().await.map_err(|e| {
                 CoreError::unavailable(
                     "composio_catalog_error",
                     redact_text(&e.to_string(), &[&self.config.api_key]),
                 )
             })?;
-        if !resp.status().is_success() {
-            return Err(CoreError::unavailable(
-                "composio_catalog_error",
-                format!("Composio catalog returned {}", resp.status()),
-            ));
+            if !resp.status().is_success() {
+                return Err(CoreError::unavailable(
+                    "composio_catalog_error",
+                    format!("Composio catalog returned {}", resp.status()),
+                ));
+            }
+            let body: Value = resp.json().await.map_err(|e| {
+                CoreError::unavailable("composio_catalog_error", format!("Invalid JSON: {e}"))
+            })?;
+            apps.extend(parse_composio_toolkits(&body));
+            let next_cursor = body
+                .get("next_cursor")
+                .or_else(|| body.get("nextCursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if next_cursor.is_none() || next_cursor == cursor {
+                break;
+            }
+            cursor = next_cursor;
         }
-        let body: Value = resp.json().await.map_err(|e| {
-            CoreError::unavailable("composio_catalog_error", format!("Invalid JSON: {e}"))
-        })?;
-        let apps = body
-            .get("items")
-            .or_else(|| body.get("data"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let key = item.get("key").or_else(|| item.get("slug"))?.as_str()?;
-                        let name = item.get("name").and_then(Value::as_str).unwrap_or(key);
-                        Some(ComposioAppInfo {
-                            key: key.to_owned(),
-                            name: name.to_owned(),
-                            description: item
-                                .get("description")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         Ok(apps)
     }
 
@@ -313,5 +327,96 @@ impl ComposioConnector {
                 Ok(tools)
             }
         }
+    }
+}
+
+/// Parse a Composio v3 `GET /toolkits` page (`items[]` with `slug`, `name`, `meta.description`,
+/// `meta.logo`); tolerates the older flat `key` / `description` shape.
+fn parse_composio_toolkits(body: &Value) -> Vec<ComposioAppInfo> {
+    body.get("items")
+        .or_else(|| body.get("data"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let key = item
+                        .get("slug")
+                        .or_else(|| item.get("key"))?
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let meta = item.get("meta");
+                    let text = |v: Option<&Value>| {
+                        v.and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
+                    Some(ComposioAppInfo {
+                        key: key.to_owned(),
+                        name: text(item.get("name")).unwrap_or_else(|| key.to_owned()),
+                        description: text(meta.and_then(|m| m.get("description")))
+                            .or_else(|| text(item.get("description"))),
+                        icon_url: text(meta.and_then(|m| m.get("logo")))
+                            .or_else(|| text(item.get("logo"))),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v3_toolkits_with_meta_and_legacy_flat_shapes() {
+        let body = json!({
+            "items": [
+                {
+                    "slug": "notion",
+                    "name": "Notion",
+                    "meta": { "description": "Pages and databases", "logo": "https://logos.composio.dev/notion.svg" }
+                },
+                { "key": "legacy", "name": "Legacy", "description": "Old shape" },
+                { "slug": "  " },
+                { "name": "no slug" }
+            ],
+            "next_cursor": "abc"
+        });
+        let apps = parse_composio_toolkits(&body);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].key, "notion");
+        assert_eq!(apps[0].description.as_deref(), Some("Pages and databases"));
+        assert_eq!(
+            apps[0].icon_url.as_deref(),
+            Some("https://logos.composio.dev/notion.svg")
+        );
+        assert_eq!(apps[1].key, "legacy");
+        assert_eq!(apps[1].name, "Legacy");
+    }
+
+    #[test]
+    fn v3_root_replaces_legacy_v2_base() {
+        let mk = |base: &str| {
+            ComposioConnector::new(ComposioConfig {
+                mode: ComposioMode::ManagedCatalog,
+                api_key: "k".to_owned(),
+                mcp_url: COMPOSIO_PERSONAL_MCP_URL.to_owned(),
+                api_base_url: base.to_owned(),
+            })
+            .unwrap()
+            .v3_root()
+        };
+        assert_eq!(
+            mk("https://backend.composio.dev/api/v2"),
+            "https://backend.composio.dev/api/v3"
+        );
+        assert_eq!(
+            mk("https://backend.composio.dev/api/v3/"),
+            "https://backend.composio.dev/api/v3"
+        );
+        assert_eq!(mk("http://127.0.0.1:9/api"), "http://127.0.0.1:9/api/v3");
     }
 }

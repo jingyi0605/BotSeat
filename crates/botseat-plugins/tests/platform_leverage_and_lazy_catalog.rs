@@ -5,7 +5,7 @@
 //! 4. Intelligent `LazyToolCatalog` (>20 threshold folding, frequency/context auto-selection, Pin/Lazy overrides, 100 KB load budget)
 //! 5. Unified Read/Write `ToolPermissionGate` (Read=Allow, Write=Ask, Allow/Block overrides, email draft enforcement, enterprise block).
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -25,6 +25,7 @@ use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, parse_openapi
 use botseat_plugins::permission_gate::{ToolGateDecision, ToolPermissionGate, ToolPermissionMode};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use tokio::net::TcpListener;
 
 async fn spawn_mock_server(app: Router) -> String {
@@ -97,9 +98,22 @@ async fn pipedream_and_composio_dual_track_rest_and_remote_mcp_e2e() {
             }),
         )
         // Mock Composio Managed REST API
+        // Composio v3 toolkits catalog (two pages to exercise `next_cursor` paging)
         .route(
-            "/api/v2/apps",
-            get(|| async { Json(json!({"items": [{"key": "slack", "name": "Slack"}]})) }),
+            "/api/v3/toolkits",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                if q.get("cursor").map(String::as_str) == Some("page-2") {
+                    Json(json!({
+                        "items": [{"slug": "notion", "name": "Notion", "meta": {"description": "Pages"}}],
+                        "next_cursor": null
+                    }))
+                } else {
+                    Json(json!({
+                        "items": [{"slug": "slack", "name": "Slack", "meta": {"logo": "https://logos.example/slack.svg"}}],
+                        "next_cursor": "page-2"
+                    }))
+                }
+            }),
         )
         .route(
             "/api/v2/actions",
@@ -171,10 +185,19 @@ async fn pipedream_and_composio_dual_track_rest_and_remote_mcp_e2e() {
         api_base_url: format!("{base}/api/v2"),
     })
     .unwrap();
+    let managed_apps = comp_managed.list_managed_apps().await.unwrap();
     assert_eq!(
-        comp_managed.list_managed_apps().await.unwrap()[0].key,
-        "slack"
+        managed_apps.len(),
+        2,
+        "v3 toolkits must follow next_cursor paging"
     );
+    assert_eq!(managed_apps[0].key, "slack");
+    assert_eq!(
+        managed_apps[0].icon_url.as_deref(),
+        Some("https://logos.example/slack.svg")
+    );
+    assert_eq!(managed_apps[1].key, "notion");
+    assert_eq!(managed_apps[1].description.as_deref(), Some("Pages"));
     let managed_tools = comp_managed.discover_tools().await.unwrap();
     assert!(managed_tools[0].is_read_only());
     assert!(!managed_tools[1].is_read_only());
