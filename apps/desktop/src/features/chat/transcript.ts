@@ -95,13 +95,31 @@ export interface MessageEntry {
   message: ChatMessage;
 }
 
-export type TimelineEntry = MessageEntry | A2AActivityEntry;
+export type TimelineEntry = MessageEntry | A2AActivityEntry | {
+  type: "stopped";
+  id: string;
+  createdAt: string;
+};
 
 /** Collapse consecutive A2A messages with the same peer into one activity row. */
-export function collapseA2ATimeline(messages: readonly ChatMessage[]): TimelineEntry[] {
+export function collapseA2ATimeline(
+  messages: readonly ChatMessage[],
+  stoppedAt: readonly string[] = [],
+): TimelineEntry[] {
   const out: TimelineEntry[] = [];
   let active: (A2AActivityEntry & { key: string; lastCreatedAt: string }) | null = null;
+  const stops = [...stoppedAt].sort((a, b) => Date.parse(b) - Date.parse(a));
+  const insertStops = (until: number) => {
+    while (stops.length && Date.parse(stops[stops.length - 1]) < until) {
+      const createdAt = stops.pop()!;
+      if (out.at(-1)?.type !== "stopped") {
+        out.push({ type: "stopped", id: `stop:${createdAt}`, createdAt });
+      }
+      active = null;
+    }
+  };
   for (const message of messages) {
+    insertStops(Date.parse(message.createdAt));
     const projection = a2aProjectionFor(message);
     if (!projection) {
       active = null;
@@ -132,6 +150,7 @@ export function collapseA2ATimeline(messages: readonly ChatMessage[]): TimelineE
     };
     out.push(active);
   }
+  insertStops(Infinity);
   return out.map((entry) => {
     if (entry.type !== "a2a") return entry;
     const { key: _key, lastCreatedAt: _last, ...rest } = entry as A2AActivityEntry & {

@@ -303,6 +303,8 @@ export interface ChannelActivityItem {
 
 /** Live bot run state for one channel (`GET /api/v0/channels/:id/activity`). */
 export interface ChannelActivityRun {
+  origin?: string;
+  routine?: boolean;
   runId: string;
   botId: string;
   status: string;
@@ -336,7 +338,15 @@ export interface GroupGoalSummary {
   tasks: GroupGoalTask[];
 }
 
+export interface ChatStopResult {
+  status?: string;
+  stoppedRunIds?: string[];
+  backgroundWorkPending?: boolean;
+  stale?: boolean;
+}
+
 export interface ChannelDetailSnapshot {
+  stoppedAt?: string[];
   channelId: string;
   messages: ChatMessage[];
   relay?: GroupRelayState | null;

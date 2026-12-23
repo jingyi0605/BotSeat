@@ -9,6 +9,7 @@ import type {
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
   ChannelActivityRun,
+  ChatStopResult,
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
@@ -125,6 +126,8 @@ export interface WorkspaceApi {
   ): Promise<UploadedAssetMeta>;
   downloadAsset(sha256OrUrl: string): Promise<Uint8Array>;
   transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }>;
+  cancelRun(runId: string): Promise<ChatStopResult>;
+  stopChannelRound(channelId: string, expectedRunIds: string[]): Promise<ChatStopResult>;
   stopChannelBranch(channelId: string, branchId: string): Promise<void>;
   submitCardAction(
     channelId: string,
@@ -651,6 +654,8 @@ export class HttpWorkspaceApi implements WorkspaceApi {
             : null;
         return {
           runId: String(r.runId ?? ""),
+          origin: typeof r.origin === "string" ? r.origin : undefined,
+          routine: r.routine === true,
           botId: String(r.botId ?? ""),
           status: String(r.status ?? "running"),
           channelId: typeof r.channelId === "string" ? r.channelId : null,
@@ -823,6 +828,17 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     }
     const data = (await res.json()) as { text?: string };
     return { text: String(data.text ?? "") };
+  }
+
+  async cancelRun(runId: string): Promise<ChatStopResult> {
+    return this.request(`/api/v0/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+  }
+
+  async stopChannelRound(channelId: string, expectedRunIds: string[]): Promise<ChatStopResult> {
+    return this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/round/stop`, {
+      method: "POST",
+      body: JSON.stringify({ expectedRunIds }),
+    });
   }
 
   async stopChannelBranch(channelId: string, branchId: string): Promise<void> {

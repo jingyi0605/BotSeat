@@ -9,6 +9,7 @@ import type {
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
   ChannelActivityRun,
+  ChatStopResult,
   ChannelDetailSnapshot,
   ChatMessage,
   ClientBootstrapSnapshot,
@@ -929,6 +930,21 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(this.demoRuns[channelId] ?? []);
   }
 
+  async cancelRun(runId: string): Promise<ChatStopResult> {
+    const channel = Object.keys(this.demoRuns).find((id) =>
+      this.demoRuns[id].some((run) => run.runId === runId),
+    );
+    if (!channel) return { stale: true };
+    this.demoRuns[channel] = this.demoRuns[channel].filter((run) => run.runId !== runId);
+    (this.channels[channel].stoppedAt ??= []).push(new Date().toISOString());
+    return { status: "cancelled", stoppedRunIds: [runId] };
+  }
+
+  async stopChannelRound(channelId: string, expectedRunIds: string[]): Promise<ChatStopResult> {
+    const current = this.demoRuns[channelId]?.find((run) => expectedRunIds.includes(run.runId));
+    return current ? this.cancelRun(current.runId) : { stale: true };
+  }
+
   /** Walk a fake run through OutcomeGo-style activity phases, then post the bot reply. */
   private simulateBotTurn(channelId: string, prompt: string) {
     const snap = this.channels[channelId];
@@ -940,6 +956,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     const runId = `run-demo-${this.cursorSeq}`;
     const createdAt = new Date().toISOString();
     const setRun = (activity: ChannelActivityRun["activity"], committed: boolean) => {
+      if (activity && this.demoRuns[channelId]?.[0]?.runId !== runId) return;
       this.demoRuns[channelId] = [
         { runId, botId, status: "running", channelId, createdAt, startedAt: createdAt, committed, activity },
       ];
@@ -948,6 +965,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     window.setTimeout(() => setRun({ kind: "tool", status: "running", toolName: "WebSearch" }, true), 1400);
     window.setTimeout(() => setRun({ kind: "tool", status: "running", toolName: "SendToUser" }, true), 3200);
     window.setTimeout(() => {
+      if (this.demoRuns[channelId]?.[0]?.runId !== runId) return;
       this.demoRuns[channelId] = [];
       this.cursorSeq += 1;
       this.channels[channelId]?.messages.push({

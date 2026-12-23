@@ -65,6 +65,7 @@ import {
   useDurableSend,
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
+import { useConversationStop } from "./ConversationStop";
 import { ChatCardRenderer, type SecretSubmissionPayload } from "./ChatCards";
 import {
   A2AActivityRow,
@@ -506,7 +507,10 @@ export function ChatView({
     () => new Map(mainMessages.map((m, i) => [m.id, i])),
     [mainMessages],
   );
-  const timeline = useMemo(() => collapseA2ATimeline(transcriptMessages), [transcriptMessages]);
+  const timeline = useMemo(
+    () => collapseA2ATimeline(transcriptMessages, detail?.stoppedAt),
+    [transcriptMessages, detail?.stoppedAt],
+  );
   const groupActivity = useMemo(
     () => (isGroupChat ? groupChatActivity(activityRuns, botsById, tv) : null),
     [activityRuns, botsById, isGroupChat, tv],
@@ -758,12 +762,14 @@ export function ChatView({
     let cancelled = false;
     let timer: number | undefined;
     let previousActive = 0;
+    let requestId = 0;
     const tick = async () => {
+      const id = ++requestId;
       if (timer !== undefined) window.clearTimeout(timer);
       timer = undefined;
       try {
         const runs = await api.getChannelActivity!(channelId);
-        if (cancelled) return;
+        if (cancelled || id !== requestId) return;
         const active = runs.filter(isActiveRun);
         setActivityRuns((prev) =>
           JSON.stringify(prev) === JSON.stringify(active) ? prev : active,
@@ -773,7 +779,7 @@ export function ChatView({
       } catch {
         // Activity is best-effort; keep the last known state.
       } finally {
-        if (!cancelled) {
+        if (!cancelled && id === requestId) {
           const hidden = typeof document !== "undefined" && document.hidden;
           timer = window.setTimeout(() => void tick(), hidden ? 5_000 : previousActive ? 800 : 1_500);
         }
@@ -787,6 +793,15 @@ export function ChatView({
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [api, channelId, refreshSeq]);
+
+  const stop = useConversationStop({
+    api, channelId, channelKind, runs: activityRuns, disabled: enterprisePaused, t,
+    refresh: (finished) => {
+      setActivityRuns((runs) => runs.filter((run) => !finished.includes(run.runId)));
+      setLocalRefreshSeq((n) => n + 1);
+      pollActivityNowRef.current?.();
+    },
+  });
 
   const handleStopRelay = async () => {
     if (!api || !channelId || !detail?.relay?.active) return;
@@ -1197,7 +1212,11 @@ export function ChatView({
                       })}
                     />
                   )}
-                  {entry.type === "a2a" ? (
+                  {entry.type === "stopped" ? (
+                    <div className="py-2 text-center text-body-sm text-[var(--text-tertiary)]">
+                      {t("chatStoppedByYou")}
+                    </div>
+                  ) : entry.type === "a2a" ? (
                     <A2AActivityRow
                       count={entry.messages.length}
                       direction={entry.direction}
@@ -1381,6 +1400,7 @@ export function ChatView({
         onSubmit={(e) => void handleSend(e)}
         className="bs-chat-composer-dock space-y-2"
       >
+        {stop.notice}
         {attachError && (
           <div className="max-w-[760px] mx-auto pointer-events-auto">
             <Banner tone="danger" icon={<AlertTriangle strokeWidth={1.75} />}>
@@ -1560,16 +1580,18 @@ export function ChatView({
               }
               className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
             />
-            <IconButton
-              type="submit"
-              label={t("sendBtn")}
-              variant="primary"
-              size="md"
-              pill
-              disabled={enterprisePaused || sending || (!draft.trim() && pendingFiles.length === 0)}
-            >
-              <ArrowUp strokeWidth={2} />
-            </IconButton>
+            {!draft.trim() && pendingFiles.length === 0 && stop.button ? stop.button : (
+              <IconButton
+                type="submit"
+                label={t("sendBtn")}
+                variant="primary"
+                size="md"
+                pill
+                disabled={enterprisePaused || sending || (!draft.trim() && pendingFiles.length === 0)}
+              >
+                <ArrowUp strokeWidth={2} />
+              </IconButton>
+            )}
           </div>
         </div>
       </form>
