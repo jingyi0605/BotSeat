@@ -467,6 +467,9 @@ export interface WorkspaceApi {
 
   // Spec 005 Chat & Multi-Bot Relay endpoints
   getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot>;
+  getGroupActivityTasks?(channelId: string): Promise<ActivityLogTask[]>;
+  listGroupRoutines?(channelId: string): Promise<BotRoutine[]>;
+  listGroupLibrary?(channelId: string): Promise<LibraryItem[]>;
   getGroupMemberBotIds?(channelId: string, signal?: AbortSignal): Promise<string[]>;
   /** Live bot activity (thinking / tool captions) for a channel. */
   getChannelActivity?(channelId: string): Promise<ChannelActivityRun[]>;
@@ -1034,9 +1037,17 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async getBotActivityTasks(botId: string): Promise<ActivityLogTask[]> {
+  getBotActivityTasks(botId: string) {
+    return this.activityTasks("bots", botId);
+  }
+
+  getGroupActivityTasks(channelId: string) {
+    return this.activityTasks("groups", channelId);
+  }
+
+  private async activityTasks(scope: "bots" | "groups", id: string): Promise<ActivityLogTask[]> {
     const raw = await this.request<{ today?: unknown[]; earlier?: unknown[] }>(
-      `/api/v0/activity/panel/bots/${encodeURIComponent(botId)}`,
+      `/api/v0/activity/panel/${scope}/${encodeURIComponent(id)}`,
       { method: "GET" },
     );
     return [...(raw?.today ?? []), ...(raw?.earlier ?? [])]
@@ -1696,9 +1707,17 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async listBotRoutines(botId: string): Promise<BotRoutine[]> {
+  listBotRoutines(botId: string) {
+    return this.inspectorRoutines("bots", botId);
+  }
+
+  listGroupRoutines(channelId: string) {
+    return this.inspectorRoutines("channels", channelId);
+  }
+
+  private async inspectorRoutines(scope: "bots" | "channels", id: string): Promise<BotRoutine[]> {
     const raw = await this.request<{ routines?: Array<Record<string, unknown>> }>(
-      `/api/v0/bots/${encodeURIComponent(botId)}/routines`,
+      `/api/v0/${scope}/${encodeURIComponent(id)}/routines`,
       { method: "GET" },
     );
     return (raw?.routines ?? []).map((r) => {
@@ -1736,6 +1755,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       `/api/v0/routines/${encodeURIComponent(routineId)}/test-run`,
       { method: "POST" },
     );
+  }
+
+  async listGroupLibrary(channelId: string): Promise<LibraryItem[]> {
+    const raw = await this.request<{ items: ServerLibraryEntryRaw[] }>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/library`,
+      { method: "GET" },
+    );
+    return raw.items.map(normalizeServerLibraryEntry);
   }
 
   async listLibrary(botId?: string): Promise<LibraryItem[]> {

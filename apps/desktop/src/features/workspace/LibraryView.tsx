@@ -40,8 +40,9 @@ export interface LibraryViewProps {
   onOpenOutcome?: (outcomeId: string) => void;
   onOpenChannel?: (channelId: string, messageId?: string) => void;
   onStartGo?: (entry?: LibraryEntryView) => void;
-  /** Only show files that belong to this bot (right-inspector use). */
+  /** Limit the compact inspector to the selected bot or group. */
   botId?: string;
+  groupId?: string;
   /** Inline layout for narrow side panels: no page chrome, no outer scroller. */
   compact?: boolean;
 }
@@ -75,10 +76,11 @@ export function LibraryView(props: LibraryViewProps) {
     onOpenChannel,
     onStartGo,
     botId,
+    groupId,
     compact = false,
   } = props;
 
-  if (!compact && !botId) {
+  if (!compact && !botId && !groupId) {
     return (
       <LibraryWorkspace
         api={api}
@@ -105,6 +107,7 @@ export function LibraryView(props: LibraryViewProps) {
       refreshSeq={refreshSeq}
       onPreviewDocument={onPreviewDocument}
       botId={botId}
+      groupId={groupId}
     />
   );
 }
@@ -118,6 +121,7 @@ function CompactBotLibraryList({
   refreshSeq = 0,
   onPreviewDocument,
   botId,
+  groupId,
 }: {
   api: WorkspaceApi | null;
   bots?: BotSummary[];
@@ -126,6 +130,7 @@ function CompactBotLibraryList({
   refreshSeq?: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
   botId?: string;
+  groupId?: string;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [items, setItems] = useState<LibraryItem[]>([]);
@@ -151,10 +156,16 @@ function CompactBotLibraryList({
     if (!api) return;
     let cancelled = false;
     setLoading(true);
-    void api
-      .listLibrary(botId)
+    setActionError(null);
+    const request = groupId
+      ? api.listGroupLibrary?.(groupId) ?? Promise.reject(new Error("Group library unavailable"))
+      : api.listLibrary(botId);
+    void request
       .then((list) => {
         if (!cancelled) setItems(botId ? list.filter((it) => it.botId === botId) : list);
+      })
+      .catch(() => {
+        if (!cancelled) setActionError(translate(locale, "libraryLoadFailed"));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -162,7 +173,7 @@ function CompactBotLibraryList({
     return () => {
       cancelled = true;
     };
-  }, [api, refreshSeq, botId]);
+  }, [api, refreshSeq, botId, groupId, locale]);
 
   const updateItem = async (id: string, patch: { pinned?: boolean; trashed?: boolean }) => {
     if (!api) return;
@@ -277,7 +288,7 @@ function CompactBotLibraryList({
 
       {rows.length === 0 ? (
         <p className="py-6 text-center text-caption text-[var(--text-tertiary)]">
-          {t("libraryEmpty")}
+          {!actionError && t("libraryEmpty")}
         </p>
       ) : (
         <ul className="bs-lib-list">

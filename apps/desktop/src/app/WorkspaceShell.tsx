@@ -93,7 +93,7 @@ import {
   type KeyboardShortcutsView,
 } from "../lib/shortcuts";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
-import type { BotSummary, PreviewDocumentTarget } from "../lib/types";
+import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
 import { DurableSendProvider, useDurableSend, type IncomingAttachmentFile } from "../stores/durable-send";
 import {
@@ -123,6 +123,21 @@ const AVATAR_TONES = [
   "var(--avatar-slate)",
   "var(--avatar-teal)",
 ];
+
+function GroupAvatar({ index, large = false }: { index: number; large?: boolean }) {
+  return (
+    <span
+      className="size-full rounded-full inline-flex items-center justify-center"
+      style={{
+        background: AVATAR_TONES[index % AVATAR_TONES.length],
+        color: "var(--avatar-fg)",
+        boxShadow: "var(--avatar-rim)",
+      }}
+    >
+      <Users size={large ? 20 : 16} strokeWidth={1.75} />
+    </span>
+  );
+}
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const binary = atob(b64);
@@ -747,13 +762,23 @@ export function WorkspaceShell({
     snapshot?.spaceContext.spaceType === "enterprise" ||
     Boolean(snapshot?.capabilities.modelSettingsHidden);
 
-  const selectedBot =
-    snapshot?.bots.find((b) => b.id === selectedBotId) ??
-    (selectedChannelId
-      ? snapshot?.bots.find((b) => resolveBotDirectChannelId(b, snapshot) === selectedChannelId) ?? null
-      : snapshot?.bots[0] ?? null);
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
+  // A bootstrap refresh may restore a default bot while the selected channel is still a group.
+  const group = selectedChannel?.kind === "group" && selectedChannel.id === selectedChannelId
+    ? {
+        kind: "group" as const,
+        id: selectedChannel.id,
+        name: selectedChannel.name || selectedChannel.id,
+        updatedAt: selectedChannel.updatedAt,
+      }
+    : null;
+  const selectedBot = group
+    ? null
+    : snapshot?.bots.find((b) => b.id === selectedBotId) ??
+      (selectedChannelId
+        ? snapshot?.bots.find((b) => resolveBotDirectChannelId(b, snapshot) === selectedChannelId) ?? null
+        : snapshot?.bots[0] ?? null);
   const activityBot =
     (activityFocus && snapshot?.bots.find((b) => b.id === activityFocus.botId)) || selectedBot;
 
@@ -901,16 +926,7 @@ export function WorkspaceShell({
                   </span>
                 </BotAvatar>
               ) : (
-                <span
-                  className="w-9 h-9 rounded-full inline-flex items-center justify-center"
-                  style={{
-                    background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
-                    color: "var(--avatar-fg)",
-                    boxShadow: "var(--avatar-rim)",
-                  }}
-                >
-                  <Users className="w-4 h-4" strokeWidth={1.75} />
-                </span>
+                <GroupAvatar index={item.avatarIndex} />
               )}
             </span>
             {item.isWorking && (
@@ -1208,16 +1224,19 @@ export function WorkspaceShell({
 
   const searchShortcutHint = formatBindingForDisplay(shortcuts.bindings.globalSearch);
 
-  const inspectorBody = activityBot ? (
+  const chat: InspectorTarget | null = group ?? selectedBot;
+  const inspector = group ?? activityBot;
+  const inspectorBody = inspector ? (
     <BotInspector
       api={api}
-      bot={activityBot}
+      key={inspector.id}
+      target={inspector}
       bots={snapshot?.bots ?? []}
       locale={locale}
       enterprisePaused={enterprisePaused}
       focusRunId={activityFocus?.runId ?? null}
       focusSeq={activityFocus?.seq ?? 0}
-      libraryRefreshSeq={libraryRefreshSeq}
+      libraryRefreshSeq={libraryRefreshSeq + (group ? channelEventSeq[group.id] ?? 0 : 0)}
       onPreviewDocument={setPreviewDoc}
       onClose={() => setInspectorOpen(false)}
     />
@@ -1444,16 +1463,7 @@ export function WorkspaceShell({
                                   </span>
                                 </BotAvatar>
                               ) : (
-                                <span
-                                  className="w-[52px] h-[52px] rounded-full inline-flex items-center justify-center"
-                                  style={{
-                                    background: AVATAR_TONES[item.avatarIndex % AVATAR_TONES.length],
-                                    color: "var(--avatar-fg)",
-                                    boxShadow: "var(--avatar-rim)",
-                                  }}
-                                >
-                                  <Users className="w-5 h-5" strokeWidth={1.75} />
-                                </span>
+                                <GroupAvatar index={item.avatarIndex} large />
                               )}
                             </span>
                             {item.isWorking && (
@@ -1817,27 +1827,33 @@ export function WorkspaceShell({
                 className="absolute inset-x-0 top-0 h-10 z-[var(--z-sticky)]"
               />
             )}
-            {/* Floating Liquid Glass bot capsule: opens the right-hand bot panel */}
-            {selectedBot && !inspectorOpen && (
+            {/* Floating conversation capsule opens the right-hand inspector */}
+            {chat && !inspectorOpen && (
               <button
                 type="button"
                 data-testid="chat-bot-pill"
-                aria-label={selectedBot.name}
+                aria-label={chat.name}
                 aria-expanded={inspectorOpen}
                 onClick={() => setInspectorOpen(true)}
                 className="bs-chat-bot-pill bs-glass-capsule"
               >
                 <span className="w-[30px] h-[30px] rounded-full overflow-hidden shrink-0 inline-flex">
-                  <BotAvatar
-                    icon={selectedBot.icon}
-                    color={selectedBot.color}
-                    avatarUrl={selectedBot.avatarUrl}
-                    fallbackName={selectedBot.name}
-                    size={30}
-                  />
+                  {chat.kind === "group" ? (
+                    <GroupAvatar
+                      index={rosterItems.find((item) => item.channelId === chat.id)?.avatarIndex ?? 0}
+                    />
+                  ) : (
+                    <BotAvatar
+                      icon={chat.icon}
+                      color={chat.color}
+                      avatarUrl={chat.avatarUrl}
+                      fallbackName={chat.name}
+                      size={30}
+                    />
+                  )}
                 </span>
                 <span className="min-w-0 text-body-sm font-medium text-[var(--text-primary)] truncate">
-                  {selectedBot.name}
+                  {chat.name}
                 </span>
               </button>
             )}

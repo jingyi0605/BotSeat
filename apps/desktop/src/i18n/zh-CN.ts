@@ -566,6 +566,9 @@ export const ZH_CN = {
   settingsUpdatesCheckBtn: "检查更新",
   settingsUpdatesPendingChannel: "自动更新发布源将在阶段 5 接入 tauri-plugin-updater（当前尚未连接线上更新源）。",
 
+  inspectorMembers: "群成员",
+  inspectorYou: "我",
+  inspectorMembersFailed: "群成员加载失败。",
   inspectorActivityTab: "活动",
   inspectorLibraryTab: "资料库",
   vncChecking: "正在检查专用电脑配置…",

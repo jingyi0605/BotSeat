@@ -22,6 +22,7 @@ import type {
   ActivityLogTask,
   ActivityLogTaskDetail,
   BotSummary,
+  InspectorTarget,
 } from "../../lib/types";
 
 /** Last chat focus request already shown, shared across remounts of the log. */
@@ -510,12 +511,14 @@ function TaskModal({
 
 function TaskRow({
   task,
+  botName,
   nowMs,
   locale,
   t,
   onOpen,
 }: {
   task: ActivityLogTask;
+  botName?: string;
   nowMs: number;
   locale: Locale;
   t: Translate;
@@ -534,6 +537,7 @@ function TaskRow({
         <span className="bs-alog-task-title">{title}</span>
         <span className="bs-alog-task-meta">
           {[
+            botName,
             task.status !== "completed" ? t(statusKey(task.status)) : null,
             clockTime(task.startedAt, locale),
           ]
@@ -549,7 +553,8 @@ function TaskRow({
 
 export interface BotActivityLogProps {
   api: WorkspaceApi | null;
-  bot: BotSummary;
+  target: InspectorTarget;
+  bots?: BotSummary[];
   locale: Locale;
   /** Run to expand first (e.g. the one whose status was clicked in chat). */
   focusRunId?: string | null;
@@ -561,7 +566,8 @@ export interface BotActivityLogProps {
 
 export function BotActivityLog({
   api,
-  bot,
+  target,
+  bots,
   locale,
   focusRunId,
   focusSeq = 0,
@@ -591,19 +597,24 @@ export function BotActivityLog({
   const onTasksChangeRef = useRef(onTasksChange);
   onTasksChangeRef.current = onTasksChange;
 
-  // Reset when switching bots.
+  const group = target.kind === "group";
+  const id = target.id;
+  const botName = (botId: string) => bots?.find((bot) => bot.id === botId)?.name;
+
+  // Reset when switching conversations.
   useEffect(() => {
     setTasks(null);
     setDetails({});
     setOpenId(null);
     setDetailFailed({});
     setFailed(false);
-  }, [bot.id]);
+  }, [id]);
 
   const loadTasks = useCallback(async () => {
-    if (!api?.getBotActivityTasks) return;
+    if (!api) return;
     try {
-      const all = await api.getBotActivityTasks(bot.id);
+      const all = await (group ? api.getGroupActivityTasks?.(id) : api.getBotActivityTasks?.(id));
+      if (!all) throw new Error("Activity unavailable");
       onTasksChangeRef.current?.(all);
       setTasks(all);
       setFailed(false);
@@ -611,7 +622,7 @@ export function BotActivityLog({
       setFailed(true);
       setTasks((cur) => cur ?? []);
     }
-  }, [api, bot.id]);
+  }, [api, group, id]);
 
   const loadDetail = useCallback(
     async (taskId: string) => {
@@ -706,6 +717,7 @@ export function BotActivityLog({
             <TaskRow
               key={task.id}
               task={task}
+              botName={group ? botName(task.botId) : undefined}
               nowMs={nowMs}
               locale={locale}
               t={t}
@@ -721,7 +733,7 @@ export function BotActivityLog({
           detail={details[openTask.id]}
           failed={Boolean(detailFailed[openTask.id]) && !details[openTask.id]}
           onRetry={() => void loadDetail(openTask.id)}
-          botName={bot.name}
+          botName={botName(openTask.botId) ?? target.name}
           nowMs={nowMs}
           locale={locale}
           t={t}

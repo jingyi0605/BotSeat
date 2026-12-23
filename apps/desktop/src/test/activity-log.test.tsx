@@ -118,7 +118,7 @@ describe("bot activity log", () => {
   it("opens the focused run in a modal with its steps and the selected step's call", async () => {
     const api = new DemoWorkspaceApi("personal");
     render(
-      <BotActivityLog api={api} bot={bot} locale="zh-CN" focusRunId="demo-task-bot-atlas-1" focusSeq={1} />,
+      <BotActivityLog api={api} target={bot} locale="zh-CN" focusRunId="demo-task-bot-atlas-1" focusSeq={1} />,
     );
     const modal = within(await screen.findByTestId("activity-run-modal"));
     expect(await modal.findByText("读写记忆")).toBeTruthy();

@@ -6,7 +6,7 @@ import { Spinner } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
-import type { ActivityLogTask, BotRoutine, BotSummary } from "../../lib/types";
+import type { ActivityLogTask, BotRoutine, BotSummary, InspectorTarget } from "../../lib/types";
 import { BotActivityLog } from "../activity/BotActivityLog";
 
 const RUN_COUNT_POLL_MS = 15_000;
@@ -72,11 +72,11 @@ export function describeRoutineSchedule(
 
 function RoutineList({
   api,
-  botId,
+  target,
   locale,
 }: {
   api: WorkspaceApi | null;
-  botId: string;
+  target: InspectorTarget;
   locale: Locale;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -84,19 +84,21 @@ function RoutineList({
     (key: AppMessageKey, vars: Vars) => translateVars(locale, key, vars),
     [locale],
   );
+  const group = target.kind === "group";
+  const id = target.id;
   const [routines, setRoutines] = useState<BotRoutine[] | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setRoutines(null);
     setFailed(false);
-    if (!api?.listBotRoutines) {
+    const request = group ? api?.listGroupRoutines?.(id) : api?.listBotRoutines?.(id);
+    if (!request) {
       setRoutines([]);
       return;
     }
     let cancelled = false;
-    api
-      .listBotRoutines(botId)
+    request
       .then((list) => {
         if (!cancelled) setRoutines(list);
       })
@@ -109,7 +111,7 @@ function RoutineList({
     return () => {
       cancelled = true;
     };
-  }, [api, botId]);
+  }, [api, group, id]);
 
   return (
     <section className="pt-5" data-testid="inspector-routines">
@@ -158,7 +160,8 @@ const isLive = (status: string) => status === "running" || status === "queued";
 
 export interface InspectorActivityProps {
   api: WorkspaceApi | null;
-  bot: BotSummary;
+  target: InspectorTarget;
+  bots: BotSummary[];
   locale: Locale;
   focusRunId: string | null;
   focusSeq: number;
@@ -171,7 +174,8 @@ export interface InspectorActivityProps {
 
 export function InspectorActivity({
   api,
-  bot,
+  target,
+  bots,
   locale,
   focusRunId,
   focusSeq,
@@ -180,6 +184,8 @@ export function InspectorActivity({
   revealedSeqRef,
 }: InspectorActivityProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const group = target.kind === "group";
+  const id = target.id;
   const [stats, setStats] = useState<{ total: number; live: number } | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
   const revealPending = useRef(false);
@@ -204,7 +210,7 @@ export function InspectorActivity({
 
   useEffect(() => {
     setStats(null);
-  }, [bot.id]);
+  }, [id]);
 
   // A run clicked in chat opens the log (the inspector flips `logOpen`); scroll to it once.
   useEffect(() => {
@@ -217,12 +223,11 @@ export function InspectorActivity({
 
   // Keep the collapsed row's count fresh; the open log reports its own polls via `onTasks`.
   useEffect(() => {
-    if (!api?.getBotActivityTasks || logOpen) return;
+    if (!api || logOpen) return;
     let cancelled = false;
     const load = () =>
-      api
-        .getBotActivityTasks?.(bot.id)
-        .then((tasks) => {
+      (group ? api.getGroupActivityTasks?.(id) : api.getBotActivityTasks?.(id))
+        ?.then((tasks) => {
           if (!cancelled) onTasks(tasks);
         })
         .catch(() => {
@@ -234,11 +239,11 @@ export function InspectorActivity({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [api, bot.id, logOpen, onTasks]);
+  }, [api, group, id, logOpen, onTasks]);
 
   return (
     <div className="flex flex-1 flex-col">
-      <RoutineList api={api} botId={bot.id} locale={locale} />
+      <RoutineList api={api} target={target} locale={locale} />
 
       <section className="mt-auto pt-4">
         <div className="h-px bg-[var(--border-hairline)]" aria-hidden="true" />
@@ -267,7 +272,8 @@ export function InspectorActivity({
           <div className="pt-2">
             <BotActivityLog
               api={api}
-              bot={bot}
+              target={target}
+              bots={bots}
               locale={locale}
               focusRunId={focusRunId}
               focusSeq={focusSeq}

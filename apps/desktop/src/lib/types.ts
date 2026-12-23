@@ -52,6 +52,10 @@ export interface BotSummary {
   updatedAt: string;
 }
 
+export type InspectorTarget =
+  | (BotSummary & { kind?: "bot" })
+  | { kind: "group"; id: string; name: string; updatedAt: string };
+
 export interface ChannelSummary {
   id: string;
   kind: string;

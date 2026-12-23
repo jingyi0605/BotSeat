@@ -579,6 +579,9 @@ export const EN_US: Record<AppMessageKey, string> = {
   settingsUpdatesCheckBtn: "Check for Updates",
   settingsUpdatesPendingChannel: "Signed release feed via tauri-plugin-updater connects in Phase 5 (no remote feed checked yet).",
 
+  inspectorMembers: "Group members",
+  inspectorYou: "You",
+  inspectorMembersFailed: "Could not load group members.",
   inspectorActivityTab: "Activity",
   inspectorLibraryTab: "Library",
   vncChecking: "Checking dedicated computer settings…",

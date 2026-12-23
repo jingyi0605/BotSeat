@@ -1432,6 +1432,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         id: `demo-task-${botId}-1`,
         botId,
         status: "completed",
+        channelId: botId === "bot-atlas" ? "chan-warroom" : null,
         title: "整理本周项目周报并同步到项目群",
         detail: "",
         origin: "user",
@@ -1647,6 +1648,26 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         createdAt: new Date().toISOString(),
       });
     }, 4600);
+  }
+
+  async getGroupActivityTasks(channelId: string): Promise<ActivityLogTask[]> {
+    const members = await this.getGroupMemberBotIds(channelId);
+    const tasks = await Promise.all(members.map((id) => this.getBotActivityTasks(id)));
+    return tasks.flat().filter((task) => task.channelId === channelId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async listGroupRoutines(channelId: string): Promise<BotRoutine[]> {
+    if (channelId !== "chan-warroom") return [];
+    return [{
+      id: "warroom-daily", name: "同步项目进度", scheduleKind: "cron",
+      cronExpressions: ["0 9 * * 1-5"], intervalSeconds: null, enabled: true, nextRunAt: null,
+    }];
+  }
+
+  async listGroupLibrary(channelId: string): Promise<LibraryItem[]> {
+    return structuredClone(this.library.filter((item) =>
+      this.libraryEntryMeta.get(item.id)?.channelId === channelId));
   }
 
   async getGroupMemberBotIds(channelId: string): Promise<string[]> {
