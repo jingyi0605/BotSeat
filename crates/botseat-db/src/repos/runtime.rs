@@ -1,13 +1,15 @@
 //! Domain 4 repository: runs, bot_run_leases ((bot_id, scope) parallel leases), retired_agents.
 
 use botseat_core::enums::{RunStatus, SideEffectState};
-use botseat_core::models::{BotRunLease, RetiredAgent, Run, RunItem, RunSideEffect};
+use botseat_core::event_topics;
+use botseat_core::models::{BotRunLease, NewEvent, RetiredAgent, Run, RunItem, RunSideEffect};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
-use sqlx::{PgPool, Row};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::DbError;
+use crate::events::EventLogRepo;
 
 /// Authoritative server-side run & subagent context fetched from PG17 for internal tool authorization.
 #[derive(Debug, Clone)]
@@ -33,7 +35,22 @@ impl RuntimeRepo {
     }
 
     pub async fn insert_run(&self, run: &Run) -> Result<(), DbError> {
-        Self::insert_run_on(&mut *self.pool.acquire().await?, run).await
+        let mut tx = self.pool.begin().await?;
+        Self::insert_run_on(&mut tx, run).await?;
+        Self::append_run_state_event_in_tx(
+            &mut tx,
+            run.id,
+            run.bot_id,
+            run.channel_id,
+            &run.origin,
+            run.status.as_str(),
+            run.background_work_pending,
+            run.started_at,
+            run.created_at,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Claim and expose a member run atomically, even if a stop raced the relay snapshot.
@@ -51,8 +68,56 @@ impl RuntimeRepo {
             return Ok(false);
         }
         Self::insert_run_on(&mut tx, run).await?;
+        Self::append_run_state_event_in_tx(
+            &mut tx,
+            run.id,
+            run.bot_id,
+            run.channel_id,
+            &run.origin,
+            run.status.as_str(),
+            run.background_work_pending,
+            run.started_at,
+            run.created_at,
+        )
+        .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_run_state_event_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        run_id: Uuid,
+        bot_id: Uuid,
+        channel_id: Option<Uuid>,
+        origin: &str,
+        status: &str,
+        background_work_pending: bool,
+        started_at: Option<DateTime<Utc>>,
+        created_at: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        EventLogRepo::append_in_tx(
+            tx,
+            &NewEvent {
+                topic: event_topics::BOT_STATE_UPDATED.to_owned(),
+                entity_id: Some(bot_id.to_string()),
+                payload: json!({
+                    "botId": bot_id,
+                    "run": {
+                        "id": run_id,
+                        "botId": bot_id,
+                        "channelId": channel_id,
+                        "origin": origin,
+                        "status": status,
+                        "backgroundWorkPending": background_work_pending,
+                        "startedAt": started_at,
+                        "createdAt": created_at,
+                    },
+                }),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     async fn insert_run_on(conn: &mut sqlx::PgConnection, run: &Run) -> Result<(), DbError> {
@@ -222,7 +287,8 @@ impl RuntimeRepo {
         result_summary: Option<Value>,
         error: Option<&str>,
     ) -> Result<bool, DbError> {
-        let res = sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
             r#"
             UPDATE runs
             SET status = $2,
@@ -232,15 +298,35 @@ impl RuntimeRepo {
                 error = COALESCE($4, error),
                 updated_at = now()
             WHERE id = $1 AND status <> 'cancelled'
+            RETURNING id, bot_id, channel_id, origin, status, background_work_pending, started_at, created_at
             "#,
         )
         .bind(run_id)
         .bind(status)
         .bind(result_summary)
         .bind(error)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(res.rows_affected() == 1)
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let next_status: String = row.try_get("status")?;
+        let origin: String = row.try_get("origin")?;
+        Self::append_run_state_event_in_tx(
+            &mut tx,
+            row.try_get("id")?,
+            row.try_get("bot_id")?,
+            row.try_get("channel_id")?,
+            &origin,
+            &next_status,
+            row.try_get("background_work_pending")?,
+            row.try_get("started_at")?,
+            row.try_get("created_at")?,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Fetch authoritative run + subagent context from PostgreSQL for internal tool gateway checks.

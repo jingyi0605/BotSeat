@@ -889,6 +889,35 @@ async fn idempotency_expiry_reclaim_fail_retry_side_effects_and_better_auth_scry
         SideEffectCheck::DuplicateBlocked(_)
     ));
 
+    // Verify RuntimeRepo::insert_run and update_run_status emit commit-ordered `bot.state.updated`
+    // run lifecycle events without overwriting top-level `status` (which belongs to BotStatus).
+    assert!(
+        runtime
+            .update_run_status(run_id, "completed", Some(json!({"ok": true})), None)
+            .await
+            .unwrap()
+    );
+    let event_rows = sqlx::query(
+        r#"
+        SELECT topic, entity_id, payload
+        FROM events
+        WHERE topic = 'bot.state.updated' AND entity_id = $1
+        ORDER BY sequence ASC
+        "#,
+    )
+    .bind(bot_id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event_rows.len(), 2);
+    let started_payload: serde_json::Value = event_rows[0].try_get("payload").unwrap();
+    let completed_payload: serde_json::Value = event_rows[1].try_get("payload").unwrap();
+    assert!(started_payload.get("status").is_none());
+    assert_eq!(started_payload["run"]["id"], run_id.to_string());
+    assert_eq!(started_payload["run"]["status"], "running");
+    assert_eq!(completed_payload["run"]["id"], run_id.to_string());
+    assert_eq!(completed_payload["run"]["status"], "completed");
+
     let confirmed = side_effects
         .confirm(
             &effect.action_id,
