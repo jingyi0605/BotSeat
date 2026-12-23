@@ -51,6 +51,23 @@ function makeSnap(overrides: Partial<ReplyPreviewSnapshot>): ReplyPreviewSnapsho
 }
 
 describe("Spec 016 Task 2.4 — useReplyPreview state machine", () => {
+  it("keeps a post-file preview until the same run's text arrives, in either arrival order", () => {
+    const file = makeMsg({
+      id: "file",
+      sourceRunId: "run-1",
+      content: "Report attached",
+      attachments: [{ id: "a", name: "report.md", mimeType: "text/markdown", byteSize: 20 }],
+    });
+    let state = reconcilePreviewsWithMessages(createInitialReplyPreviewState(), [file]);
+    state = applyReplyPreviewSnapshot(state, makeSnap({ text: "Updated totals" })).next;
+    expect(state.previews["run-1"]?.text).toBe("Updated totals");
+    state = reconcilePreviewsWithMessages(state, [file]);
+    expect(state.previews["run-1"]?.text).toBe("Updated totals");
+    state = reconcilePreviewsWithMessages(state, [file, makeMsg({ sourceRunId: "run-1" })]);
+    expect(state.previews["run-1"]).toBeUndefined();
+    expect(state.completedRunIds.has("run-1")).toBe(true);
+  });
+
   it("handles persisted-first and delivered-retract-first arrival orders without duplicates", () => {
     // Case A: delivered retract arrives BEFORE persisted message
     let state = createInitialReplyPreviewState();

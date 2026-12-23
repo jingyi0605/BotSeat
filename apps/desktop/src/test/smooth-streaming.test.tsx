@@ -225,9 +225,10 @@ const BOT: BotSummary = {
 };
 
 describe("Spec 016.1 — preview to persisted message hand-off", () => {
-  it.each(["plain", "siblings"] as const)(
+  it.each(["plain", "file", "siblings"] as const)(
     "keeps the preview row when final text arrives (same run also persists: %s)",
     async (extra) => {
+    const withFile = extra === "file";
     const consoleError = vi.spyOn(console, "error");
     const api = new DemoWorkspaceApi("personal");
     const now = new Date().toISOString();
@@ -241,6 +242,19 @@ describe("Spec 016.1 — preview to persisted message hand-off", () => {
     };
     const finalText = "Hello there, this is the final streamed reply.";
     const initialMessages: ChatMessage[] = [userMessage];
+    if (withFile) {
+      initialMessages.push({
+        id: "file-1",
+        channelId: "chan-alpha",
+        senderKind: "bot",
+        senderBotId: "bot-alpha",
+        senderName: "Alpha",
+        content: "report.md",
+        attachments: [{ id: "a", name: "report.md", mimeType: "text/markdown", byteSize: 20 }],
+        createdAt: now,
+        sourceRunId: "run-1",
+      });
+    }
     let persisted = false;
     vi.spyOn(api, "getChannelActivity").mockResolvedValue([]);
     vi.spyOn(api, "getChannelDetail").mockImplementation(async (channelId) => ({
@@ -343,6 +357,7 @@ describe("Spec 016.1 — preview to persisted message hand-off", () => {
     );
 
     const row = await screen.findByTestId("chat-streaming-preview");
+    const file = withFile ? await screen.findByTestId("chat-message-file-1") : null;
     expect(row.querySelector(".bs-stream-content")).toHaveAttribute("data-streaming", "true");
 
     releaseNext!();
@@ -351,6 +366,10 @@ describe("Spec 016.1 — preview to persisted message hand-off", () => {
     releaseNext!();
     await waitFor(() => expect(screen.getByTestId("chat-message-b-1")).toBeInTheDocument());
     expect(screen.getByTestId("chat-message-b-1")).toBe(row);
+    if (file) {
+      expect(screen.getByTestId("chat-message-file-1")).toBe(file);
+      expect(screen.getAllByText("report.md")).toHaveLength(1);
+    }
     expect(screen.queryByTestId("chat-streaming-preview")).toBeNull();
     await waitFor(() =>
       expect(row.querySelector(".bs-stream-content")).not.toHaveAttribute("data-streaming"),

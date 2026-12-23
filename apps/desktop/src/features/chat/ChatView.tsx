@@ -53,7 +53,7 @@ import {
   type ContextMenuItemSpec,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
-import { useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
+import { finalReplyRunId, useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
 import { SmoothStreamContent } from "./SmoothStreamContent";
 import { useStickToBottom } from "./useStickToBottom";
 import { DesktopJobCard } from "./DesktopJobCard";
@@ -789,7 +789,7 @@ export function ChatView({
     () =>
       new Set(
         transcriptMessages
-          .map((msg) => msg.sourceRunId)
+          .map(finalReplyRunId)
           .filter((id): id is string => Boolean(id)),
       ),
     [transcriptMessages],
@@ -804,7 +804,7 @@ export function ChatView({
     const entry = timeline[index];
     if (entry.type !== "message") continue;
     const msg = entry.message;
-    const runId = msg.sourceRunId;
+    const runId = finalReplyRunId(msg);
     if (
       !runId ||
       claimedRuns.has(runId) ||

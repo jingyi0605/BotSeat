@@ -123,11 +123,11 @@ export function applyReplyPreviewSnapshot(
   };
 }
 
-/**
- * Reconcile active preview bubbles against persisted channel messages using `sourceRunId`.
- * Other messages from the same bot (e.g., interactive cards without matching `sourceRunId`)
- * leave the streaming bubble untouched.
- */
+// Files and their captions can precede the final text in the same run.
+export function finalReplyRunId(message: ChatMessage): string | null {
+  return message.attachments?.length ? null : message.sourceRunId ?? null;
+}
+
 export function reconcilePreviewsWithMessages(
   state: ReplyPreviewState,
   messages: ChatMessage[],
@@ -137,7 +137,7 @@ export function reconcilePreviewsWithMessages(
   const nextCompleted = new Set(state.completedRunIds);
 
   for (const msg of messages) {
-    const srcRun = msg.sourceRunId;
+    const srcRun = finalReplyRunId(msg);
     if (!srcRun) continue;
     if (!nextCompleted.has(srcRun)) {
       nextCompleted.add(srcRun);

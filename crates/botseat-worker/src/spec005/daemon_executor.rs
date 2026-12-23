@@ -6,8 +6,8 @@
 //! silent-reply / group-relay / curation-budget guardrails and Spec 009 `apply_voice_digest_isolation`.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -437,6 +437,48 @@ impl DaemonBotRunExecutor {
     }
 }
 
+/// Files are intermediate deliveries. Only explicit messages and cards replace the final reply.
+#[derive(Default)]
+struct TurnDelivery {
+    reply_sent: Arc<AtomicBool>,
+    file_labels: Mutex<Vec<String>>,
+}
+
+impl TurnDelivery {
+    fn record_file(&self, message: &Value) {
+        let mut labels = self.file_labels.lock().unwrap();
+        for label in [
+            &message["metadata"]["attachments"][0]["fileName"],
+            &message["content"],
+        ] {
+            if let Some(text) = label.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                labels.push(text.to_owned());
+            }
+        }
+    }
+
+    fn sent_any(&self) -> bool {
+        self.reply_sent.load(Ordering::SeqCst) || !self.file_labels.lock().unwrap().is_empty()
+    }
+
+    fn has_new_text(&self, text: &str, messages: &[AgentTurnMessage]) -> bool {
+        if text.is_empty() || text == "(pass)" {
+            return false;
+        }
+        let labels = self.file_labels.lock().unwrap();
+        if labels.is_empty() {
+            return true;
+        }
+        // final_text can still contain pre-tool narration if the model stopped after the tool.
+        messages
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty())
+            && !labels
+                .iter()
+                .any(|label| label == text || label == text.trim_matches('`'))
+    }
+}
+
 struct ChannelSendToUserHandler {
     pool: PgPool,
     channel_id: Option<Uuid>,
@@ -446,7 +488,7 @@ struct ChannelSendToUserHandler {
     voice_stream: Option<VoiceSpeechStreamContext>,
     voice_meta: Option<Value>,
     wakeup: Option<WakeupCallback>,
-    sent_flag: Arc<AtomicBool>,
+    delivery: Arc<TurnDelivery>,
     http: reqwest::Client,
     internal_client: Option<InternalToolsHttpClient>,
     internal_ctx: InternalToolTurnContext,
@@ -518,7 +560,11 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                         .unwrap_or(false);
                     let has_delivered_message = parsed.get("message").is_some_and(|v| !v.is_null());
                     if has_delivered_message && !suppressed {
-                        self.sent_flag.store(true, Ordering::SeqCst);
+                        if stype == "file" {
+                            self.delivery.record_file(&parsed["message"]);
+                        } else {
+                            self.delivery.reply_sent.store(true, Ordering::SeqCst);
+                        }
                         if let Some(cb) = &self.wakeup {
                             cb();
                         }
@@ -563,7 +609,7 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 .await
                 .map_err(|e| e.to_core_error())?;
 
-            self.sent_flag.store(true, Ordering::SeqCst);
+            self.delivery.reply_sent.store(true, Ordering::SeqCst);
             if let Some(cb) = &self.wakeup {
                 cb();
             }
@@ -1252,7 +1298,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         } else {
             extract_bot_model_override(&bot)
         };
-        let sent_flag = Arc::new(AtomicBool::new(false));
+        let delivery = Arc::<TurnDelivery>::default();
         let a2a_reply_to = req
             .payload
             .get("a2aReplyToBotId")
@@ -1264,7 +1310,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     client.clone(),
                     internal_ctx.clone(),
                     req.run_id,
-                    Arc::clone(&sent_flag),
+                    Arc::clone(&delivery.reply_sent),
                 )
             })
         } else {
@@ -1293,7 +1339,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: voice_stream.clone(),
             voice_meta: voice_meta.clone(),
             wakeup: self.wakeup.clone(),
-            sent_flag: Arc::clone(&sent_flag),
+            delivery: Arc::clone(&delivery),
             http: reqwest::Client::new(),
             internal_client,
             internal_ctx,
@@ -1364,12 +1410,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         .await;
 
         let trimmed = outcome.final_text.trim();
-        let is_silent_pass = trimmed.is_empty() || trimmed == "(pass)";
+        let is_silent_pass = !delivery.has_new_text(trimmed, &outcome.messages);
 
-        // Persist final assistant text as channel message when NOT silent digest, NOT `(pass)`,
-        // and NOT already sent via `SendToUser` (for group voice turns without `SendToUser`,
-        // `BotWakeQueueHandler::process_channel_round` handles `stage_addressed_fallback` via
-        // `result_summary.lastAgentMessage` so we avoid double-persisting).
+        // Group voice fallback persists the final text via result_summary.lastAgentMessage.
         let defer_to_group_voice_fallback = req.origin == "group" && voice_speech;
         if let Some(peer_bot_id) = a2a_reply_to {
             // Agent-to-agent reply: deliver the final text back to the peer bot as an A2A message
@@ -1389,7 +1432,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             }
         } else if !is_silent_digest
             && !is_silent_pass
-            && !sent_flag.load(Ordering::SeqCst)
+            && !delivery.reply_sent.load(Ordering::SeqCst)
             && !defer_to_group_voice_fallback
         {
             let chat_repo = Spec005ChatRepo::new(self.pool.clone());
@@ -1436,7 +1479,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 "lastAgentMessage": trimmed,
                 "text": trimmed,
                 "stepsExecuted": outcome.steps_executed,
-                "sendToUserCalled": sent_flag.load(Ordering::SeqCst),
+                "sendToUserCalled": delivery.sent_any(),
             })
         };
 
@@ -1512,7 +1555,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: None,
             voice_meta: None,
             wakeup: self.wakeup.clone(),
-            sent_flag: Arc::new(AtomicBool::new(false)),
+            delivery: Arc::default(),
             http: reqwest::Client::new(),
             internal_client,
             internal_ctx,
@@ -1719,7 +1762,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
         let plugin_bridge = self.build_plugin_bridge(&owner_user_id, resolved_bot_id, false);
-        let sent_flag = Arc::new(AtomicBool::new(false));
+        let delivery = Arc::<TurnDelivery>::default();
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge);
@@ -1760,7 +1803,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     "executionId": req.execution_id,
                 })),
                 wakeup: self.wakeup.clone(),
-                sent_flag: Arc::clone(&sent_flag),
+                delivery: Arc::clone(&delivery),
                 http: reqwest::Client::new(),
                 internal_client: self.internal_tools_client(),
                 internal_ctx,
@@ -1790,9 +1833,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let trimmed = outcome.final_text.trim();
         if let Some(cid) = req.channel_id
-            && !sent_flag.load(Ordering::SeqCst)
-            && !trimmed.is_empty()
-            && trimmed != "(pass)"
+            && !delivery.reply_sent.load(Ordering::SeqCst)
+            && delivery.has_new_text(trimmed, &outcome.messages)
         {
             let chat_repo = Spec005ChatRepo::new(self.pool.clone());
             let _ = chat_repo
@@ -1927,5 +1969,33 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         if let Some(client) = self.internal_tools_client() {
             retract_preview_directly(&client, channel_id, bot_id, run_id, origin, reason).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn file_delivery_allows_new_text_but_skips_echoes_and_pre_tool_narration() {
+        let delivery = TurnDelivery::default();
+        assert!(!delivery.sent_any());
+        for name in ["report.md", "report.csv"] {
+            delivery.record_file(&json!({
+                "content": " Updated totals ",
+                "metadata": {"attachments": [{"fileName": name}]}
+            }));
+        }
+        assert!(delivery.sent_any());
+        assert!(!delivery.reply_sent.load(Ordering::SeqCst));
+        for text in ["report.md", "`report.csv`", "Updated totals", "(pass)", ""] {
+            assert!(!delivery.has_new_text(text, &[AgentTurnMessage::new("assistant", text)]));
+        }
+        let detail = "Updated totals include the new July figures.";
+        assert!(delivery.has_new_text(detail, &[AgentTurnMessage::new("assistant", detail)]));
+        assert!(!delivery.has_new_text(
+            "Preparing the report",
+            &[AgentTurnMessage::new("tool", "ok")]
+        ));
     }
 }

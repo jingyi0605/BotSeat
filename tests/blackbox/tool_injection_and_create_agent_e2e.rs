@@ -1820,3 +1820,130 @@ async fn group_creation_runs_owner_announcement_then_each_member_intro_with_cont
 
     shutdown_daemon(child).await;
 }
+
+#[tokio::test]
+async fn spec018_headless_chat_delivers_markdown_once() {
+    const FOLLOW_UP: &str = "报告已更新，新增了前后对比。";
+    let (_pool, db_url) = isolated_db("files18").await;
+    let tmp = TempDir::new().unwrap();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if system_prompt_text(&body).contains(GREETING_HINT_MARKER) {
+                return sse_text_response(GREETING_REPLY).into_response();
+            }
+            if body["messages"]
+                .as_array()
+                .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"))
+            {
+                return sse_text_response(FOLLOW_UP).into_response();
+            }
+            let tools = body["tools"].as_array().unwrap();
+            let send = tools
+                .iter()
+                .find(|t| t["function"]["name"] == "SendToUser")
+                .unwrap();
+            let schema = &send["function"]["parameters"]["properties"];
+            assert!(
+                schema["type"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("file"))
+            );
+            assert!(
+                schema["type"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("desktop_job"))
+            );
+            assert!(!tools.iter().any(|t| t["function"]["name"] == "WriteFile"));
+            sse_tool_calls_response(&[(
+                "call_md_1",
+                "SendToUser",
+                json!({"type":"file","fileName":"对话总结.md","content":"# 对话总结\n测试成功"}),
+            )])
+            .into_response()
+        }),
+    );
+    let llm = start_mock_http(mock).await;
+    let (child, client, base) = start_test_daemon(&db_url, &tmp, &llm).await;
+    let api = format!("{base}/api/v0");
+    let bot: Value = client
+        .post(format!("{api}/bots"))
+        .json(&json!({"name":"FileBot"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dm = bot["dmChannelId"].as_str().unwrap();
+    assert!(
+        wait_for_agent_message(&client, &base, dm, GREETING_REPLY)
+            .await
+            .is_some()
+    );
+    client
+        .post(format!("{api}/channels/{dm}/messages"))
+        .json(&json!({"content":"总结我们的对话内容，以md文件的形式发给我"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let msg = wait_for_agent_message(&client, &base, dm, "对话总结.md")
+        .await
+        .expect("missing file message");
+    let file = &msg["metadata"]["attachments"][0];
+    assert_eq!(file["fileName"], "对话总结.md");
+    let sha = file["sha256"].as_str().unwrap();
+    let text = client
+        .get(format!("{api}/assets/{sha}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(text, "# 对话总结\n测试成功");
+    let follow_up = wait_for_agent_message(&client, &base, dm, FOLLOW_UP).await;
+    let history: Value = client
+        .get(format!("{api}/channels/{dm}/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    shutdown_daemon(child).await;
+    let follow_up = follow_up.expect("model's post-file reply was dropped");
+    assert!(follow_up["sequence"].as_i64().unwrap() > msg["sequence"].as_i64().unwrap());
+    let run = msg["source_run_id"]
+        .as_str()
+        .or_else(|| msg["sourceRunId"].as_str())
+        .unwrap();
+    assert_eq!(
+        follow_up["source_run_id"]
+            .as_str()
+            .or_else(|| follow_up["sourceRunId"].as_str()),
+        Some(run)
+    );
+    let msgs = history["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m["metadata"]["attachments"].is_array())
+            .count(),
+        1
+    );
+    assert_eq!(msgs.iter().filter(|m| m["content"] == FOLLOW_UP).count(), 1);
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m["content"] == "对话总结.md")
+            .count(),
+        1
+    );
+}
