@@ -199,6 +199,7 @@ impl Default for WorkerConfig {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StartupRecoveryReport {
     pub recovered_rounds: u64,
+    pub recovered_orphaned_runs: u64,
     pub recovered_durable_jobs: u64,
     pub recovered_stale_outbox: u64,
     pub recovered_request_progress: u64,
@@ -392,6 +393,38 @@ impl WorkerRuntime {
             .rows_affected();
         report.recovered_rounds = expired_leases;
 
+        // 1b. recover_orphaned_runs: interrupt running runs whose lease expired/disappeared
+        // (or non-lease outcome runs stale past 15 minutes) so stale runs do not stay active forever.
+        report.recovered_orphaned_runs = sqlx::query(
+            r#"
+            UPDATE runs r
+            SET status = 'interrupted',
+                completed_at = COALESCE(completed_at, now()),
+                error = COALESCE(error, 'recovered orphaned running run on worker startup'),
+                updated_at = now()
+            WHERE r.status = 'running'
+              AND r.background_work_pending = false
+              AND r.request_next_check_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM bot_run_leases l
+                  WHERE l.run_id = r.id AND l.expires_at >= now()
+              )
+              AND (
+                  (
+                      r.origin <> 'outcome_work_item'
+                      AND r.updated_at < now() - interval '60 seconds'
+                  )
+                  OR (
+                      r.origin = 'outcome_work_item'
+                      AND r.updated_at < now() - interval '15 minutes'
+                  )
+              )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+
         // 2. recover_durable_work: reset expired running jobs back to queued (or dead_letter)
         let dead_lettered = sqlx::query(
             r#"
@@ -505,7 +538,8 @@ impl WorkerRuntime {
         let drain = self.push_dispatcher.drain().await?;
         report.drained_push_deliveries = drain.claimed;
 
-        if report.recovered_durable_jobs > 0
+        if report.recovered_orphaned_runs > 0
+            || report.recovered_durable_jobs > 0
             || report.recovered_stale_outbox > 0
             || report.recovered_routine_executions > 0
             || report.recovered_outcome_work_items > 0
@@ -517,6 +551,7 @@ impl WorkerRuntime {
                     entity_id: None,
                     payload: json!({
                         "workerId": self.config.worker_id,
+                        "recoveredOrphanedRuns": report.recovered_orphaned_runs,
                         "recoveredDurableJobs": report.recovered_durable_jobs,
                         "recoveredStaleOutbox": report.recovered_stale_outbox,
                         "recoveredRoutineExecutions": report.recovered_routine_executions,

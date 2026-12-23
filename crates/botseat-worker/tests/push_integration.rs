@@ -430,3 +430,77 @@ async fn worker_runtime_only_claims_registered_queues_and_never_drops_unregister
     let wake_after = queue_repo.get(unreg_job.id).await.unwrap().unwrap();
     assert_eq!(wake_after.status.as_str(), "completed");
 }
+
+#[tokio::test]
+async fn startup_recovery_interrupts_orphaned_running_runs_without_live_lease() {
+    let pool = isolated_pool().await;
+    let bot_id = new_uuid_v7();
+    let orphan_run_id = new_uuid_v7();
+    let live_run_id = new_uuid_v7();
+
+    sqlx::query(
+        r#"
+        INSERT INTO bots (id, owner_user_id, name, status)
+        VALUES ($1, 'owner-1', 'RecoveryBot', 'active')
+        "#,
+    )
+    .bind(bot_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Stale orphaned running run with no active lease (e.g. after worker crash)
+    sqlx::query(
+        r#"
+        INSERT INTO runs (id, bot_id, origin, status, started_at, created_at, updated_at)
+        VALUES ($1, $2, 'user', 'running', now() - interval '3 minutes', now() - interval '3 minutes', now() - interval '3 minutes')
+        "#,
+    )
+    .bind(orphan_run_id)
+    .bind(bot_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Active run with a live non-expired lease (must NOT be interrupted)
+    sqlx::query(
+        r#"
+        INSERT INTO runs (id, bot_id, origin, status, started_at, created_at, updated_at)
+        VALUES ($1, $2, 'user', 'running', now() - interval '3 minutes', now() - interval '3 minutes', now() - interval '3 minutes')
+        "#,
+    )
+    .bind(live_run_id)
+    .bind(bot_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO bot_run_leases (bot_id, scope, run_id, lease_token, owner_worker_id, expires_at)
+        VALUES ($1, 'foreground', $2, $3, 'live-worker', now() + interval '60 seconds')
+        "#,
+    )
+    .bind(bot_id)
+    .bind(live_run_id)
+    .bind(new_uuid_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let runtime = WorkerRuntime::new(pool.clone(), WorkerConfig::default(), None, None, None);
+    let report = runtime.run_startup_recovery().await.unwrap();
+    assert_eq!(report.recovered_orphaned_runs, 1);
+
+    let orphan_status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = $1")
+        .bind(orphan_run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let live_status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = $1")
+        .bind(live_run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(orphan_status, "interrupted");
+    assert_eq!(live_status, "running");
+}
