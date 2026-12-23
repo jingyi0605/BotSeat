@@ -445,7 +445,7 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "hub-managed".to_owned()),
                 reasoning: None,
-                max_tokens: Some(input.max_output_tokens),
+                max_tokens: input.max_output_tokens,
                 messages: messages.clone(),
                 tools: tools.clone(),
                 auth: ProviderAuthMaterial {
@@ -706,7 +706,7 @@ impl RoutedModelTurnProvider {
         invocation_id: &str,
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
-        max_output_tokens: u32,
+        max_output_tokens: Option<u32>,
     ) -> Result<(botseat_messaging::InferenceEventStream, String, String), CoreError> {
         let settings_repo = ModelSettingsRepo::new(self.runtime.pool.clone());
         let provider_repo = InferenceProviderRepo::new(self.runtime.pool.clone());
@@ -741,14 +741,26 @@ impl RoutedModelTurnProvider {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| selection.model_id.clone());
         let reasoning = ReasoningLevel::parse(&selection.reasoning).ok();
-        let model_disables_images =
-            provider_model_disables_image_input(&provider.models_json, &model_id);
+        let model_meta = resolve_provider_model_metadata(&provider.models_json, &model_id);
+        let model_disables_images = model_meta.supports_image_input == Some(false);
         let effective_messages = if model_disables_images {
             strip_message_images(&messages)
         } else {
             messages
         };
         let has_images = effective_messages.iter().any(|m| !m.images.is_empty());
+        let effective_context_window = selection
+            .context_window_limit
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .or(model_meta.context_window);
+        let estimated_prompt_tokens = estimate_request_prompt_tokens(&effective_messages, &tools);
+        let effective_max_tokens = resolve_effective_max_output_tokens(
+            max_output_tokens,
+            model_meta.max_tokens,
+            effective_context_window,
+            estimated_prompt_tokens,
+        );
 
         let (mut account_pool, base_auth) =
             load_provider_account_pool(&self.runtime.auth_secret, &provider)?;
@@ -792,7 +804,7 @@ impl RoutedModelTurnProvider {
                 base_url: provider.base_url.clone(),
                 model_id: model_id.clone(),
                 reasoning,
-                max_tokens: Some(max_output_tokens),
+                max_tokens: effective_max_tokens,
                 messages: effective_messages.clone(),
                 tools: tools.clone(),
                 auth,
@@ -917,9 +929,29 @@ fn strip_message_images(messages: &[ChatMessage]) -> Vec<ChatMessage> {
         .collect()
 }
 
-fn provider_model_disables_image_input(models_json: &Value, model_id: &str) -> bool {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ProviderModelMetadata {
+    context_window: Option<u32>,
+    max_tokens: Option<u32>,
+    supports_image_input: Option<bool>,
+}
+
+fn first_positive_u32(candidates: &[Option<&Value>]) -> Option<u32> {
+    candidates
+        .iter()
+        .flatten()
+        .find_map(|v| {
+            v.as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .or_else(|| v.as_i64().and_then(|i| u32::try_from(i).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+        })
+        .filter(|&n| n > 0)
+}
+
+fn resolve_provider_model_metadata(models_json: &Value, model_id: &str) -> ProviderModelMetadata {
     let Some(list) = models_json.as_array() else {
-        return false;
+        return ProviderModelMetadata::default();
     };
     for entry in list {
         let id = entry
@@ -927,16 +959,79 @@ fn provider_model_disables_image_input(models_json: &Value, model_id: &str) -> b
             .or_else(|| entry.get("modelId"))
             .and_then(Value::as_str);
         if id == Some(model_id) {
-            if let Some(flag) = entry
+            let context_window = first_positive_u32(&[
+                entry.get("contextWindow"),
+                entry.get("context_window"),
+                entry.get("context_length"),
+                entry.get("input_token_limit"),
+            ]);
+            let max_tokens = first_positive_u32(&[
+                entry.get("maxTokens"),
+                entry.get("max_tokens"),
+                entry.get("maxOutputTokens"),
+                entry.get("max_output_tokens"),
+                entry.get("maxCompletionTokens"),
+                entry.get("max_completion_tokens"),
+                entry.get("output_token_limit"),
+            ]);
+            let supports_image_input = entry
                 .get("supportsImageInput")
                 .or_else(|| entry.get("supports_image_input"))
-                .and_then(Value::as_bool)
-            {
-                return !flag;
-            }
+                .and_then(Value::as_bool);
+            return ProviderModelMetadata {
+                context_window,
+                max_tokens,
+                supports_image_input,
+            };
         }
     }
-    false
+    ProviderModelMetadata::default()
+}
+
+fn estimate_request_prompt_tokens(messages: &[ChatMessage], tools: &[ToolDefinition]) -> u32 {
+    let mut total_bytes: usize = 0;
+    for msg in messages {
+        total_bytes = total_bytes.saturating_add(msg.content.len());
+        for tc in &msg.tool_calls {
+            total_bytes = total_bytes
+                .saturating_add(tc.name.len())
+                .saturating_add(tc.arguments.len());
+        }
+        // Reserve a conservative estimate per inline image.
+        total_bytes = total_bytes.saturating_add(msg.images.len().saturating_mul(4_096));
+    }
+    for tool in tools {
+        total_bytes = total_bytes
+            .saturating_add(tool.name.len())
+            .saturating_add(tool.description.len())
+            .saturating_add(tool.parameters.to_string().len());
+    }
+    u32::try_from(total_bytes / 3).unwrap_or(u32::MAX)
+}
+
+fn resolve_effective_max_output_tokens(
+    requested: Option<u32>,
+    upstream_max_tokens: Option<u32>,
+    effective_context_window: Option<u32>,
+    estimated_prompt_tokens: u32,
+) -> Option<u32> {
+    let base = match (requested, upstream_max_tokens) {
+        (Some(req), Some(upstream)) => Some(req.min(upstream)),
+        (Some(req), None) => Some(req),
+        (None, Some(upstream)) => Some(upstream),
+        (None, None) => None,
+    }?;
+
+    if let Some(ctx_win) = effective_context_window {
+        let remaining = ctx_win.saturating_sub(estimated_prompt_tokens);
+        if remaining == 0 {
+            return None;
+        }
+        if base > remaining {
+            return Some(remaining);
+        }
+    }
+    Some(base)
 }
 
 fn is_image_unsupported_error(message: &str, category: ModelErrorCategory) -> bool {
@@ -1088,4 +1183,59 @@ fn resolve_slot_auth_material(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod model_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_upstream_max_tokens_and_context_without_hardcoded_8192() {
+        let models_json = json!([
+            {
+                "id": "auto/deepseek-v4.1-flash",
+                "maxTokens": 384000,
+                "contextWindow": 1048576,
+                "supportsImageInput": false
+            },
+            {
+                "id": "opencode/unknown-limits",
+                "supportsImageInput": true
+            },
+            {
+                "id": "equal-limit/model",
+                "maxTokens": 128000,
+                "contextWindow": 128000
+            }
+        ]);
+
+        let ds = resolve_provider_model_metadata(&models_json, "auto/deepseek-v4.1-flash");
+        assert_eq!(ds.max_tokens, Some(384_000));
+        assert_eq!(ds.context_window, Some(1_048_576));
+        assert_eq!(ds.supports_image_input, Some(false));
+        assert_eq!(
+            resolve_effective_max_output_tokens(None, ds.max_tokens, ds.context_window, 45_000),
+            Some(384_000)
+        );
+
+        let unknown = resolve_provider_model_metadata(&models_json, "opencode/unknown-limits");
+        assert_eq!(unknown.max_tokens, None);
+        assert_eq!(unknown.context_window, None);
+        assert_eq!(unknown.supports_image_input, Some(true));
+        assert_eq!(
+            resolve_effective_max_output_tokens(
+                None,
+                unknown.max_tokens,
+                unknown.context_window,
+                10_000
+            ),
+            None
+        );
+
+        let eq = resolve_provider_model_metadata(&models_json, "equal-limit/model");
+        assert_eq!(
+            resolve_effective_max_output_tokens(None, eq.max_tokens, eq.context_window, 20_000),
+            Some(108_000)
+        );
+    }
 }

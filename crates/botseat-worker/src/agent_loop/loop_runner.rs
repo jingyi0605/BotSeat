@@ -673,7 +673,8 @@ pub struct ModelToolCall {
 pub struct ModelTurnInput {
     pub messages: Vec<AgentTurnMessage>,
     pub available_tools: Vec<ToolDescriptor>,
-    pub max_output_tokens: u32,
+    /// Optional explicit output token cap. `None` defers to upstream model metadata / provider default.
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -702,9 +703,11 @@ pub trait WebSearchProvider: Send + Sync {
 pub struct AgentTurnConfig {
     pub run_id: Uuid,
     pub bot_id: String,
-    pub context_window_limit: u32,
+    /// Optional context window limit override. `None` defers to user settings / upstream model metadata.
+    pub context_window_limit: Option<u32>,
     pub compaction_reserve_tokens: u32,
-    pub requested_max_output_tokens: u32,
+    /// Optional explicit output token cap. `None` defers to upstream model metadata / provider default.
+    pub requested_max_output_tokens: Option<u32>,
     pub max_steps: usize,
     /// Optional system prompt prepended ahead of conversation messages.
     pub system_prompt: Option<String>,
@@ -719,9 +722,9 @@ impl Default for AgentTurnConfig {
         Self {
             run_id: new_uuid_v7(),
             bot_id: "bot-default".to_owned(),
-            context_window_limit: 128_000,
+            context_window_limit: None,
             compaction_reserve_tokens: 16_000,
-            requested_max_output_tokens: 8_192,
+            requested_max_output_tokens: None,
             max_steps: 16,
             system_prompt: None,
             initial_messages: Vec::new(),
@@ -853,12 +856,23 @@ impl NativeAgentLoop {
                     .await;
             }
 
-            let max_output_tokens = compute_output_token_budget(
-                cfg.context_window_limit,
-                used_tokens,
-                cfg.compaction_reserve_tokens,
-                cfg.requested_max_output_tokens,
-            );
+            let max_output_tokens =
+                match (cfg.context_window_limit, cfg.requested_max_output_tokens) {
+                    (Some(ctx_limit), Some(req_max)) => Some(compute_output_token_budget(
+                        ctx_limit,
+                        used_tokens,
+                        cfg.compaction_reserve_tokens,
+                        req_max,
+                    )),
+                    (None, Some(req_max)) => Some(req_max),
+                    (Some(ctx_limit), None) => {
+                        let available = ctx_limit
+                            .saturating_sub(used_tokens)
+                            .saturating_sub(cfg.compaction_reserve_tokens);
+                        Some(available.max(256))
+                    }
+                    (None, None) => None,
+                };
             let mut available_tools = self
                 .catalog
                 .visible_tools_filtered(sandbox_enabled, allowed_set.as_ref());
