@@ -14,7 +14,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { Button, Input, Spinner } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
 import type { HostBridge } from "../../lib/host-bridge";
@@ -85,11 +85,13 @@ function Thumbnail({
   load,
   current,
   select,
+  label,
 }: {
   doc: Target;
   load: Load;
   current: boolean;
   select: () => void;
+  label: string;
 }) {
   const resource = useResource(doc, load);
   const ref = useRef<HTMLButtonElement>(null);
@@ -97,10 +99,34 @@ function Thumbnail({
     if (current) ref.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [current]);
   return (
-    <button type="button" ref={ref} aria-current={current} aria-label={doc.name} onClick={select}>
+    <button type="button" ref={ref} aria-current={current} aria-label={label} title={doc.name} onClick={select}>
       {resource?.url ? <img src={resource.url} alt="" /> : <span>…</span>}
     </button>
   );
+}
+
+/** Flags which edges of the filmstrip still have hidden thumbnails so CSS can fade them. */
+function useScrollOverflow(count: number) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const measure = () => {
+      const start = node.scrollLeft > 1;
+      const end = node.scrollLeft + node.clientWidth < node.scrollWidth - 1;
+      setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+    };
+    measure();
+    node.addEventListener("scroll", measure, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(node);
+    return () => {
+      node.removeEventListener("scroll", measure);
+      observer?.disconnect();
+    };
+  }, [count]);
+  return { ref, edges };
 }
 
 function Tool({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
@@ -255,6 +281,7 @@ function Viewer(
   const src = resource?.url;
   const bytes = resource?.bytes;
   const shell = useRef<HTMLDivElement>(null);
+  const strip = useScrollOverflow(gallery.length);
 
   useEffect(() => {
     if (gallery.length < 2) return;
@@ -429,9 +456,20 @@ function Viewer(
             <Tool label={t("previewPreviousImage")} onClick={() => move(-1)}>
               <ChevronLeft />
             </Tool>
-            <div>
+            <div
+              ref={strip.ref}
+              data-overflow-start={strip.edges.start || undefined}
+              data-overflow-end={strip.edges.end || undefined}
+            >
               {gallery.map((item, i) => (
-                <Thumbnail key={i} current={i === index} doc={item} load={load} select={() => select(i)} />
+                <Thumbnail
+                  key={i}
+                  current={i === index}
+                  doc={item}
+                  load={load}
+                  label={translateVars(locale, "previewViewMedia", { index: i + 1, total: gallery.length })}
+                  select={() => select(i)}
+                />
               ))}
             </div>
             <span>
@@ -553,7 +591,7 @@ function Session(props: AttachmentPreviewModalProps & { doc: Target }) {
     <Viewer
       {...props}
       key={index}
-      doc={active === doc ? doc : { ...active, onReply: doc.onReply }}
+      doc={active === doc ? doc : { ...active, onReply: active.onReply ?? doc.onReply }}
       gallery={gallery}
       index={index}
       select={select}
@@ -573,13 +611,6 @@ export function AttachmentPreviewModal(props: AttachmentPreviewModalProps) {
         <Dialog.Content
           className="bs-preview-window"
           aria-describedby={undefined}
-          data-layout={
-            classifyAttachmentKind(doc.name, doc.mimeType) === "image"
-              ? "image"
-              : doc.onReply
-                ? "chat"
-                : "stage"
-          }
           onOpenAutoFocus={(event) => {
             origin.current = document.activeElement as HTMLElement;
             event.preventDefault();

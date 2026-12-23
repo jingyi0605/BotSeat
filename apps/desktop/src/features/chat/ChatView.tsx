@@ -1255,12 +1255,26 @@ export function ChatView({
   };
 
   const previewPendingFile = (file: IncomingAttachmentFile, index: number) => {
+    const toPendingTarget = (
+      item: IncomingAttachmentFile,
+      idx: number,
+    ): PreviewDocumentTarget => ({
+      id: `composer-${idx}-${item.name}`,
+      name: item.name,
+      mimeType: item.mimeType,
+      sizeLabel: formatByteSize(item.kind === "preuploaded" ? item.byteSize : item.bytes.byteLength),
+      ...(item.kind === "preuploaded"
+        ? { assetSha256: item.uploadedAssetSha256 }
+        : { bytes: item.bytes }),
+    });
+    const gallery = isImageAttachment(file.name, file.mimeType)
+      ? pendingFiles.flatMap((item, idx) =>
+          isImageAttachment(item.name, item.mimeType) ? [toPendingTarget(item, idx)] : [],
+        )
+      : undefined;
     onPreviewAttachment?.({
-      id: `composer-${index}-${file.name}`,
-      name: file.name,
-      mimeType: file.mimeType,
-      sizeLabel: formatByteSize(file.kind === "preuploaded" ? file.byteSize : file.bytes.byteLength),
-      ...(file.kind === "preuploaded" ? { assetSha256: file.uploadedAssetSha256 } : { bytes: file.bytes }),
+      ...toPendingTarget(file, index),
+      gallery: gallery && gallery.length > 1 ? gallery : undefined,
     });
   };
 
@@ -1489,6 +1503,8 @@ export function ChatView({
       rowKey?: string;
       /** Render through the streaming bubble content (message of a run streamed in this view). */
       streamed?: boolean;
+      /** Ordered messages in the same conversation/exchange used to build the image gallery. */
+      galleryMessages?: readonly ChatMessage[];
     },
   ) => {
     const isContextMenuOpen = options.interactive && contextMenu?.message.id === msg.id;
@@ -1504,22 +1520,55 @@ export function ChatView({
           labels={attachmentLabels}
           onOpen={
             onPreviewAttachment
-              ? (att) =>
+              ? (att) => {
+                  const isImage = isImageAttachment(att.name, att.mimeType);
+                  if (!isImage) {
+                    onPreviewAttachment({
+                      onReply: options.interactive ? () => handleReplyMessage(msg) : undefined,
+                      id: att.id,
+                      assetSha256: att.sha256,
+                      name: att.name,
+                      mimeType: att.mimeType,
+                      sizeLabel: formatByteSize(att.byteSize),
+                      url: att.url,
+                      bytes: att.bytes,
+                      textContent: att.previewText,
+                    });
+                    return;
+                  }
+                  const toImageTarget = (
+                    sourceMsg: ChatMessage,
+                    file: NonNullable<ChatMessage["attachments"]>[number],
+                    fileIndex: number,
+                  ): PreviewDocumentTarget => ({
+                    id: `${sourceMsg.id}:${fileIndex}:${file.id}`,
+                    assetSha256: file.sha256,
+                    name: file.name,
+                    mimeType: file.mimeType,
+                    sizeLabel: formatByteSize(file.byteSize),
+                    url: file.url,
+                    bytes: file.bytes,
+                    textContent: file.previewText,
+                    onReply: options.interactive ? () => handleReplyMessage(sourceMsg) : undefined,
+                  });
+                  const attIndex = Math.max(0, msg.attachments?.indexOf(att) ?? 0);
+                  const activeTarget = toImageTarget(msg, att, attIndex);
+                  const sourceMessages = options.galleryMessages ?? [msg];
+                  const gallery = sourceMessages.flatMap((sourceMsg) =>
+                    (sourceMsg.attachments ?? []).flatMap((file, fileIndex) =>
+                      isImageAttachment(file.name, file.mimeType)
+                        ? [toImageTarget(sourceMsg, file, fileIndex)]
+                        : [],
+                    ),
+                  );
+                  if (!gallery.some((item) => item.id === activeTarget.id)) {
+                    gallery.push(activeTarget);
+                  }
                   onPreviewAttachment({
-                    onReply: options.interactive ? () => handleReplyMessage(msg) : undefined,
-                    gallery: isImageAttachment(att.name, att.mimeType)
-                      ? msg.attachments?.filter((file) => isImageAttachment(file.name, file.mimeType))
-                          .map((file) => ({ ...file, assetSha256: file.sha256, sizeLabel: formatByteSize(file.byteSize) }))
-                      : undefined,
-                    id: att.id,
-                    assetSha256: att.sha256,
-                    name: att.name,
-                    mimeType: att.mimeType,
-                    sizeLabel: formatByteSize(att.byteSize),
-                    url: att.url,
-                    bytes: att.bytes,
-                    textContent: att.previewText,
-                  })
+                    ...activeTarget,
+                    gallery: gallery.length > 1 ? gallery : undefined,
+                  });
+                }
               : undefined
           }
         />
@@ -1846,6 +1895,7 @@ export function ChatView({
                       ),
                       gutter: isGroupChat ? "group" : null,
                       interactive: true,
+                      galleryMessages: mainMessages,
                       rowKey: streamedRun ? `run-row:${streamedRun}` : undefined,
                       streamed: Boolean(streamedRun),
                       entering:
@@ -2372,6 +2422,7 @@ export function ChatView({
                   position: messageGroupPosition(exchangeMessages, index),
                   gutter: "exchange",
                   interactive: false,
+                  galleryMessages: exchangeMessages,
                 })}
               </Fragment>
             ))}

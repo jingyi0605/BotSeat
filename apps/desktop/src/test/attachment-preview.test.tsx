@@ -1,3 +1,7 @@
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { readFileSync } from "node:fs";
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { resolve } from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import JSZip from "jszip";
@@ -6,6 +10,8 @@ import { AssetActions } from "../features/preview/AssetActions";
 import type { HostBridge } from "../lib/host-bridge";
 import { HttpWorkspaceApi, type WorkspaceApi } from "../lib/api-client";
 import type { PreviewDocumentTarget } from "../lib/types";
+
+declare const __dirname: string;
 
 const original = URL.createObjectURL;
 const revoke = URL.revokeObjectURL;
@@ -239,6 +245,24 @@ describe("Attachment preview", () => {
     expect(onReply).toHaveBeenCalledOnce();
   });
 
+  it("opens chat, library and image previews in the same window without a layout override", async () => {
+    const downloadAsset = vi.fn().mockResolvedValue(new Uint8Array([1]));
+    const api = { downloadAsset } as unknown as WorkspaceApi;
+    const docs: PreviewDocumentTarget[] = [
+      { ...md, onReply: vi.fn() },
+      { ...md, libraryItemId: "lib-1" },
+      { id: "img", name: "pic.png", assetSha256: "i", mimeType: "image/png" },
+    ];
+    for (const doc of docs) {
+      const view = render(<AttachmentPreviewModal {...props} api={api} doc={doc} />);
+      await screen.findByTestId("attachment-preview-modal");
+      const window = document.querySelector(".bs-preview-window")!;
+      expect(window).not.toBeNull();
+      expect(window.hasAttribute("data-layout")).toBe(false);
+      view.unmount();
+    }
+  });
+
   it("uses the library asset returned by materialization and recognizes Markdown MIME", async () => {
     const downloadAsset = vi.fn().mockResolvedValue(bytes);
     const api = {
@@ -257,12 +281,12 @@ describe("Attachment preview", () => {
   });
 
   it("cycles through the image filmstrip, updates actions and releases session URLs", async () => {
-    const gallery: PreviewDocumentTarget[] = ["a", "b"].map((id) => ({
-      id,
-      name: id + ".png",
-      assetSha256: id,
-      mimeType: "image/png",
-    }));
+    const replyA = vi.fn();
+    const replyB = vi.fn();
+    const gallery: PreviewDocumentTarget[] = [
+      { id: "a", name: "a.png", assetSha256: "a", mimeType: "image/png", onReply: replyA },
+      { id: "b", name: "b.png", assetSha256: "b", mimeType: "image/png", onReply: replyB },
+    ];
     const downloadAsset = vi.fn().mockResolvedValue(new Uint8Array([1]));
     const api = { downloadAsset } as unknown as WorkspaceApi;
     const { unmount } = render(
@@ -272,11 +296,22 @@ describe("Attachment preview", () => {
     fireEvent.keyDown(window, { key: "ArrowRight" });
     await screen.findByRole("img", { name: "a.png" });
     expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("download", "a.png");
-    fireEvent.click(screen.getByRole("button", { name: "b.png" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+    expect(replyA).toHaveBeenCalledOnce();
+    expect(replyB).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "View media 2 of 2" }));
     await screen.findByRole("img", { name: "b.png" });
     expect(downloadAsset).toHaveBeenCalledTimes(2);
     unmount();
     await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2));
+  });
+
+  it("enforces a 4:3 landscape aspect ratio on the shared preview window", () => {
+    const previewCss: string = readFileSync(resolve(__dirname, "../features/preview/preview.css"), "utf8");
+    const windowRule = /\.bs-preview-window\s*\{([^}]+)\}/.exec(previewCss)?.[1] ?? "";
+    expect(windowRule).toContain("aspect-ratio: 4 / 3");
+    expect(windowRule).toContain("* 4 / 3");
+    expect(windowRule).toContain("* 3 / 4");
   });
 
   it("formats JSON, retains invalid data and keeps HTML attachments inert", async () => {

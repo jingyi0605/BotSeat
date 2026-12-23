@@ -315,4 +315,62 @@ describe("sent message attachments", () => {
     expect(within(row).queryByRole("img")).toBeNull();
     expect(within(row).getByText("see attached")).toBeVisible();
   });
+
+  it("collects images across separate chat messages into one gallery with distinct ids", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const messages: ChatMessage[] = [
+      {
+        id: "msg-img-1",
+        channelId: "chan-attachments",
+        senderKind: "bot",
+        senderName: "Atlas",
+        content: "image.png",
+        createdAt: new Date(Date.now() - 2000).toISOString(),
+        attachments: [
+          { id: "shared-id", sha256: "1".repeat(64), name: "image.png", mimeType: "image/png", byteSize: 100 },
+        ],
+      },
+      {
+        id: "msg-img-2",
+        channelId: "chan-attachments",
+        senderKind: "bot",
+        senderName: "Atlas",
+        content: "image.png",
+        createdAt: new Date(Date.now() - 1000).toISOString(),
+        attachments: [
+          { id: "shared-id", sha256: "2".repeat(64), name: "image.png", mimeType: "image/png", byteSize: 200 },
+        ],
+      },
+    ];
+    vi.spyOn(api, "getChannelDetail").mockResolvedValue({ channelId: "chan-attachments", messages });
+    vi.spyOn(api, "downloadAsset").mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
+    const previews: PreviewDocumentTarget[] = [];
+    await openChat(api, { onPreviewAttachment: (doc) => previews.push(doc) });
+
+    const secondRow = await screen.findByTestId("chat-message-msg-img-2");
+    await within(secondRow).findByRole("img", { name: "image.png" });
+    fireEvent.click(within(secondRow).getByRole("button", { name: "Open image.png" }));
+
+    expect(previews).toHaveLength(1);
+    expect(previews[0].gallery).toHaveLength(2);
+    expect(previews[0].gallery?.map((item) => item.assetSha256)).toEqual(["1".repeat(64), "2".repeat(64)]);
+    expect(previews[0].gallery?.[0].id).not.toBe(previews[0].gallery?.[1].id);
+    expect(previews[0].id).toBe(previews[0].gallery?.[1].id);
+  });
+
+  it("includes all pending composer images in the preview gallery", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const previews: PreviewDocumentTarget[] = [];
+    const input = await openChat(api, { onPreviewAttachment: (doc) => previews.push(doc) });
+
+    const first = new File([new Uint8Array([1, 2])], "first.png", { type: "image/png" });
+    const second = new File([new Uint8Array([3, 4])], "second.png", { type: "image/png" });
+    fireEvent.paste(input, { clipboardData: clipboardWith([first, second]) });
+
+    const tray = within(await screen.findByTestId("composer-attachment-tray"));
+    fireEvent.click(tray.getByRole("button", { name: "Open second.png" }));
+    expect(previews).toHaveLength(1);
+    expect(previews[0].gallery?.map((item) => item.name)).toEqual(["first.png", "second.png"]);
+    expect(previews[0].id).toBe(previews[0].gallery?.[1].id);
+  });
 });

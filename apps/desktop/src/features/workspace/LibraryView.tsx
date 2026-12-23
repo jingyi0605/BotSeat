@@ -23,6 +23,7 @@ import {
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { classifyAttachmentKind } from "../../lib/attachments";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary, LibraryItem, PreviewDocumentTarget } from "../../lib/types";
 
@@ -312,15 +313,32 @@ export function LibraryView({
                 : item.trashed
                   ? formatPurgeCountdownLabel(item.trashPurgeAt, t)
                   : null;
-              const previewItem = () => onPreviewDocument?.({
-                id: item.id,
-                libraryItemId: item.id,
-                assetSha256: item.assetSha256 ?? undefined,
-                name: item.name,
-                mimeType: item.mimeType || inferDownloadMimeType(item),
-                sizeLabel: item.sizeLabel,
-                sourceLabel: item.sourceLabel,
+              const toPreviewTarget = (row: LibraryItem): PreviewDocumentTarget => ({
+                id: row.id,
+                libraryItemId: row.id,
+                assetSha256: row.assetSha256 ?? undefined,
+                name: row.name,
+                mimeType: row.mimeType || inferDownloadMimeType(row),
+                sizeLabel: row.sizeLabel,
+                sourceLabel: row.sourceLabel,
               });
+              const previewItem = () => {
+                const target = toPreviewTarget(item);
+                const gallery =
+                  classifyAttachmentKind(target.name, target.mimeType) === "image"
+                    ? rows.flatMap((row) => {
+                        if (isArchived(row)) return [];
+                        const rowTarget = toPreviewTarget(row);
+                        return classifyAttachmentKind(rowTarget.name, rowTarget.mimeType) === "image"
+                          ? [rowTarget]
+                          : [];
+                      })
+                    : undefined;
+                onPreviewDocument?.({
+                  ...target,
+                  gallery: gallery && gallery.length > 1 ? gallery : undefined,
+                });
+              };
               if (compact) {
                 const canPreview = Boolean(onPreviewDocument) && !archived;
                 const tip = [item.sourceLabel, item.sizeLabel, item.updatedAt]
