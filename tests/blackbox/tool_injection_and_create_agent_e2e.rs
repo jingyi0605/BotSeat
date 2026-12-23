@@ -202,6 +202,74 @@ fn sse_tool_calls_response(calls: &[(&str, &str, Value)]) -> impl IntoResponse {
     )
 }
 
+async fn start_test_daemon(
+    db_url: &str,
+    tmp: &TempDir,
+    mock_llm_url: &str,
+) -> (Child, reqwest::Client, String) {
+    // Spawn REAL `botseat-daemon --role=all` WITHOUT `BOTSEAT_CONTROL_TOKEN` to verify
+    // ephemeral local control token auto-generation works seamlessly out of the box.
+    let port = pick_free_port().await;
+    let daemon_base = format!("http://127.0.0.1:{port}");
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_botseat-daemon"))
+        .arg("--role=all")
+        .env("DATABASE_URL", db_url)
+        .env("BOTSEAT_SERVER_HOST", "127.0.0.1")
+        .env("BOTSEAT_PORT", port.to_string())
+        .env("BOTSEAT_AUTH_MODE", "disabled")
+        .env("BOTSEAT_SERVER_KIND", "personal")
+        .env("BOTSEAT_SANDBOX_PROVIDER", "none")
+        .env("BOTSEAT_ASSET_DIR", tmp.path().join("assets"))
+        .env(
+            "BOTSEAT_AUTH_SECRET",
+            "tool-injection-e2e-secret-32-bytes!!",
+        )
+        .env_remove("BOTSEAT_CONTROL_TOKEN")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn botseat-daemon");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    wait_daemon_healthy(&daemon_base, &client).await;
+
+    // Configure personal mock LLM provider
+    let add_resp = client
+        .post(format!("{daemon_base}/api/v0/inference-providers"))
+        .json(&json!({
+            "name": "Tool E2E Mock LLM",
+            "apiFormat": "openai-completions",
+            "baseUrl": format!("{mock_llm_url}/v1"),
+            "apiKey": "sk-tool-e2e"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), reqwest::StatusCode::CREATED);
+    let added: Value = add_resp.json().await.unwrap();
+    let provider_id = added["provider"]["id"]
+        .as_str()
+        .or_else(|| added["id"].as_str())
+        .unwrap()
+        .to_owned();
+
+    let save_resp = client
+        .patch(format!("{daemon_base}/api/v0/server-settings/inference"))
+        .json(&json!({
+            "providerId": provider_id,
+            "modelId": "gpt-tool-e2e",
+            "reasoning": "off"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), reqwest::StatusCode::OK);
+
+    (child, client, daemon_base)
+}
+
 #[tokio::test]
 async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_end_to_end() {
     let (_pool, db_url) = isolated_db("create_agent").await;
@@ -327,65 +395,7 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
     );
     let mock_llm_url = start_mock_http(mock_llm).await;
 
-    // Spawn REAL `botseat-daemon --role=all` WITHOUT `BOTSEAT_CONTROL_TOKEN` to verify
-    // ephemeral local control token auto-generation works seamlessly out of the box.
-    let port = pick_free_port().await;
-    let daemon_base = format!("http://127.0.0.1:{port}");
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_botseat-daemon"))
-        .arg("--role=all")
-        .env("DATABASE_URL", &db_url)
-        .env("BOTSEAT_HOST", "127.0.0.1")
-        .env("BOTSEAT_PORT", port.to_string())
-        .env("BOTSEAT_AUTH_MODE", "disabled")
-        .env("BOTSEAT_SERVER_KIND", "personal")
-        .env("BOTSEAT_SANDBOX_PROVIDER", "none")
-        .env("BOTSEAT_ASSET_DIR", tmp.path().join("assets"))
-        .env(
-            "BOTSEAT_AUTH_SECRET",
-            "tool-injection-e2e-secret-32-bytes!!",
-        )
-        .env_remove("BOTSEAT_CONTROL_TOKEN")
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn botseat-daemon");
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap();
-    wait_daemon_healthy(&daemon_base, &client).await;
-
-    // Configure personal mock LLM provider
-    let add_resp = client
-        .post(format!("{daemon_base}/api/v0/inference-providers"))
-        .json(&json!({
-            "name": "Tool E2E Mock LLM",
-            "apiFormat": "openai-completions",
-            "baseUrl": format!("{mock_llm_url}/v1"),
-            "apiKey": "sk-tool-e2e"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(add_resp.status(), reqwest::StatusCode::CREATED);
-    let added: Value = add_resp.json().await.unwrap();
-    let provider_id = added["provider"]["id"]
-        .as_str()
-        .or_else(|| added["id"].as_str())
-        .unwrap()
-        .to_owned();
-
-    let save_resp = client
-        .patch(format!("{daemon_base}/api/v0/server-settings/inference"))
-        .json(&json!({
-            "providerId": provider_id,
-            "modelId": "gpt-tool-e2e",
-            "reasoning": "off"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(save_resp.status(), reqwest::StatusCode::OK);
+    let (child, client, daemon_base) = start_test_daemon(&db_url, &tmp, &mock_llm_url).await;
 
     // Create initial bot "雪兔"
     let bot_resp = client
@@ -614,5 +624,145 @@ async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_e
         "Expected newly created 2-member group '雪兔与写作搭子' in GET /api/v0/groups, got: {groups_resp}"
     );
 
+    shutdown_daemon(child).await;
+}
+
+#[tokio::test]
+async fn conversation_stop_interrupts_native_turns_and_preserves_relay_choice() {
+    let (pool, db_url) = isolated_db("stop").await;
+    let tmp = TempDir::new().unwrap();
+    let (requests, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                if system_prompt_text(&body).contains(GREETING_HINT_MARKER) {
+                    return sse_text_response(GREETING_REPLY).into_response();
+                }
+                let (reply, wait) = tokio::sync::oneshot::channel::<String>();
+                requests.send(reply).unwrap();
+                sse_text_response(&wait.await.unwrap_or_default()).into_response()
+            }
+        }),
+    );
+    let llm = start_mock_http(mock).await;
+    let (child, client, base) = start_test_daemon(&db_url, &tmp, &llm).await;
+    let api = format!("{base}/api/v0");
+    let post_json = async |path: String, body: Value| -> Value {
+        client
+            .post(format!("{api}/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let get_json = async |path: String| -> Value {
+        client
+            .get(format!("{api}/{path}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let mut ids = Vec::new();
+    let mut dm = String::new();
+    for name in ["Alice", "Bob"] {
+        let bot = post_json(
+            "bots".into(),
+            json!({"name":name, "instructions":"Answer briefly."}),
+        )
+        .await;
+        dm = bot["dmChannelId"].as_str().unwrap().to_owned();
+        ids.push(bot["bot"]["id"].clone());
+        assert!(
+            wait_for_agent_message(&client, &base, &dm, GREETING_REPLY)
+                .await
+                .is_some()
+        );
+    }
+    let channel = post_json(
+        "channels".into(),
+        json!({"name":"Team","groupMode":"relay","memberBotIds":ids}),
+    )
+    .await;
+    let group = channel["channel"]["id"].as_str().unwrap();
+    let mut next_reply = async || {
+        tokio::time::timeout(Duration::from_secs(12), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    for (id, action) in [(dm.as_str(), "direct"), (group, "current"), (group, "all")] {
+        let sent = post_json(format!("channels/{id}/messages"), json!({"content":action})).await;
+        let mut delayed = next_reply().await;
+        let activity = get_json(format!("channels/{id}/activity")).await;
+        let active = &activity["runs"][0];
+        assert_eq!(active["status"], "running");
+        assert_eq!(active["routine"], false);
+        let run = active["runId"].as_str().unwrap();
+        if action == "all" {
+            let result = post_json(
+                format!("channels/{id}/round/stop"),
+                json!({"expectedRunIds":[run]}),
+            )
+            .await;
+            assert_eq!(result["stoppedRunIds"], json!([run]));
+        } else {
+            let result = post_json(format!("runs/{run}/cancel"), json!({})).await;
+            assert_eq!(result["status"], "cancelled");
+        }
+        // Verify the in-flight request was actually dropped, before allowing another reply.
+        tokio::time::timeout(Duration::from_secs(3), delayed.closed())
+            .await
+            .expect("model request still running");
+        if action == "direct" {
+            post_json(
+                format!("channels/{id}/messages"),
+                json!({"content":"continue"}),
+            )
+            .await;
+        }
+        if action != "all" {
+            let text = format!("reply after {action}");
+            next_reply().await.send(text.clone()).unwrap();
+            assert!(
+                wait_for_agent_message(&client, &base, id, &text)
+                    .await
+                    .is_some()
+            );
+        } else {
+            let statuses: Vec<String> = sqlx::query_scalar(
+                "SELECT status FROM channel_deliveries WHERE round_id = $1 ORDER BY ordinal",
+            )
+            .bind(Uuid::parse_str(sent["roundId"].as_str().unwrap()).unwrap())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(statuses, ["skipped", "skipped"]);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), next_reply())
+                    .await
+                    .is_err()
+            );
+        }
+        let history = get_json(format!("channels/{id}/history")).await;
+        assert!(!history["stoppedAt"].as_array().unwrap().is_empty());
+        let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = $1")
+            .bind(Uuid::parse_str(run).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+    }
     shutdown_daemon(child).await;
 }
