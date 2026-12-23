@@ -1776,4 +1776,332 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
       globalThis.fetch = origFetch;
     }
   });
+
+  it("keeps Hosted Web personal workspace + cached messages with top warning banner when reloading during backend 500 outage", async () => {
+    const origin = window.location.origin;
+    let storedToken: string | null = "hosted-web-personal-token";
+    let savedProfile: ReturnType<HostBridge["readLastProfile"]> = {
+      serverUrl: origin,
+      connectToEnterprise: false,
+      spaceKind: "personal",
+      mode: "live",
+      authMode: "required",
+      user: { id: "u-web-cache", username: "webuser" },
+    };
+
+    const bridge = createFakeBridge({
+      isDesktop: false,
+      isHostedWeb: true,
+      readLastProfile: () => savedProfile,
+      writeLastProfile: (profile) => {
+        savedProfile = profile;
+      },
+      async readAuthToken() {
+        return storedToken;
+      },
+      async writeAuthToken(_scope, token) {
+        storedToken = token;
+      },
+      async clearAuthToken() {
+        storedToken = null;
+      },
+    });
+
+    let serverOnline = true;
+    const makeBootstrap = (botName: string, cursor: string): ClientBootstrapSnapshot => ({
+      cursor,
+      workspace: { userId: "u-web-cache", username: "webuser", locationEnabled: false },
+      bots: [
+        {
+          id: "bot-web-snow",
+          name: botName,
+          status: "idle",
+          spaceType: "personal",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-23T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "chan-web-snow",
+          name: botName,
+          kind: "direct",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-23T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: false },
+      spaceContext: { spaceType: "personal", serverKind: "personal", policyState: "active" },
+    });
+
+    let bootstrapVersion = 1;
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return {
+          mode: "required" as const,
+          serverKind: "personal" as const,
+          space: { spaceKind: "personal" as const },
+        };
+      }),
+      getClientBootstrap: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return makeBootstrap(bootstrapVersion === 1 ? "网页雪兔" : "恢复后的雪兔", String(bootstrapVersion));
+      }),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getInferenceSettings: vi.fn(async () => ({
+        inference: { providerId: "deepseek-api", modelId: "deepseek-chat", reasoning: "medium" },
+        providers: [],
+        models: [],
+        modelProviderId: "deepseek-api",
+      })),
+      getChannelDetail: vi.fn(async () => {
+        if (!serverOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return {
+          channelId: "chan-web-snow",
+          messages: [
+            {
+              id: "msg-web-cached-1",
+              sequence: "1",
+              channelId: "chan-web-snow",
+              senderKind: "bot" as const,
+              senderBotId: "bot-web-snow",
+              senderName: "网页雪兔",
+              status: "completed" as const,
+              content: "网页端断联刷新后仍可见的本地缓存消息",
+              createdAt: "2026-12-23T00:00:00Z",
+            },
+          ],
+        };
+      }),
+    } as unknown as WorkspaceApi;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      if (!serverOnline) {
+        return new Response(null, { status: 500 });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const renderWebApp = () =>
+        render(
+          <TooltipProvider>
+            <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+              <WorkspaceProvider>
+                <AuthGate
+                  locale="zh-CN"
+                  appearance="light"
+                  accent="black"
+                  glassDisabled={false}
+                  glassBackend="css-fallback"
+                  desktopHost={false}
+                  onChangeLocale={() => {}}
+                  onChangeAppearance={() => {}}
+                  onChangeAccent={() => {}}
+                  onToggleGlassDisabled={() => {}}
+                />
+              </WorkspaceProvider>
+            </AuthProvider>
+          </TooltipProvider>,
+        );
+
+      // 1) Online session populates Hosted Web workspace & message cache
+      const firstMount = renderWebApp();
+      await screen.findByTestId("workspace-viewport");
+      await screen.findByText("网页端断联刷新后仍可见的本地缓存消息");
+      firstMount.unmount();
+
+      // 2) Backend returns 500 and page reloads: stays in workspace with cached data + top banner (never SignInFlow)
+      serverOnline = false;
+      const offlineReload = renderWebApp();
+      await screen.findByTestId("workspace-viewport");
+      await screen.findByText("与服务器的连接已断开");
+      expect(screen.queryByText("连接现有服务")).not.toBeInTheDocument();
+      expect(screen.getAllByText("网页雪兔").length).toBeGreaterThan(0);
+      expect(screen.getByText("网页端断联刷新后仍可见的本地缓存消息")).toBeInTheDocument();
+      expect(storedToken).toBe("hosted-web-personal-token");
+
+      // 3) Backend recovers -> online wakeup syncs latest snapshot and clears disconnect banner
+      bootstrapVersion = 2;
+      serverOnline = true;
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(screen.queryByText("与服务器的连接已断开")).not.toBeInTheDocument();
+        expect(screen.getAllByText("恢复后的雪兔").length).toBeGreaterThan(0);
+      });
+      offlineReload.unmount();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("keeps Hosted Web enterprise space fail-closed on offline reload and auto-recovers when Hub returns", async () => {
+    const origin = window.location.origin;
+    let storedToken: string | null = "hosted-web-enterprise-token";
+    const bridge = createFakeBridge({
+      isDesktop: false,
+      isHostedWeb: true,
+      readLastProfile: () => ({
+        serverUrl: origin,
+        connectToEnterprise: true,
+        spaceKind: "enterprise",
+        enterpriseId: "ent-web-1",
+        enterpriseName: "星河企业版",
+        mode: "live",
+        authMode: "required",
+        user: { id: "eu-web-1", username: "zhou" },
+      }),
+      async readAuthToken() {
+        return storedToken;
+      },
+      async writeAuthToken(_scope, token) {
+        storedToken = token;
+      },
+      async clearAuthToken() {
+        storedToken = null;
+      },
+    });
+
+    let hubOnline = false;
+    const bootstrap: ClientBootstrapSnapshot = {
+      cursor: "9",
+      workspace: { userId: "eu-web-1", username: "zhou", locationEnabled: false },
+      bots: [
+        {
+          id: "ent-web-bot-1",
+          name: "星河网页助理",
+          status: "idle",
+          spaceType: "enterprise",
+          enterpriseLifecycle: "active",
+          ownershipEpoch: 1,
+          notifyLevel: "all",
+          updatedAt: "2026-12-23T00:00:00Z",
+        },
+      ],
+      channels: [
+        {
+          id: "ent-web-chan-1",
+          name: "星河网页助理",
+          kind: "direct",
+          groupMode: "direct",
+          notificationsMuted: false,
+          hiddenFromSidebar: false,
+          updatedAt: "2026-12-23T00:00:00Z",
+        },
+      ],
+      latestMessages: [],
+      activeRuns: [],
+      channelRounds: [],
+      subagents: [],
+      runtime: {},
+      capabilities: { instance: [], modelSettingsHidden: true },
+      spaceContext: {
+        spaceType: "enterprise",
+        serverKind: "enterprise",
+        enterpriseId: "ent-web-1",
+        enterpriseName: "星河企业版",
+        policyState: "active",
+      },
+    };
+
+    const mockApi = {
+      getAuthConfig: vi.fn(async () => {
+        if (!hubOnline) {
+          throw new BotSeatApiError({
+            code: "http_500",
+            message: "Request failed (500)",
+            status: 500,
+          });
+        }
+        return {
+          mode: "required" as const,
+          serverKind: "enterprise" as const,
+          space: {
+            spaceKind: "enterprise" as const,
+            enterpriseId: "ent-web-1",
+            enterpriseName: "星河企业版",
+          },
+        };
+      }),
+      getClientBootstrap: vi.fn(async () => bootstrap),
+      getActivityPanel: vi.fn(async () => ({ runningCount: 0, needsMeCount: 0, items: [] })),
+      getSettingsWorkspace: vi.fn(async () => null),
+      getChannelDetail: vi.fn(async () => ({ channelId: "ent-web-chan-1", messages: [] })),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <TooltipProvider>
+        <AuthProvider bridge={bridge} createHttpApi={() => mockApi}>
+          <WorkspaceProvider>
+            <AuthGate
+              locale="zh-CN"
+              appearance="light"
+              accent="black"
+              glassDisabled={false}
+              glassBackend="css-fallback"
+              desktopHost={false}
+              onChangeLocale={() => {}}
+              onChangeAppearance={() => {}}
+              onChangeAccent={() => {}}
+              onToggleGlassDisabled={() => {}}
+            />
+          </WorkspaceProvider>
+        </AuthProvider>
+      </TooltipProvider>,
+    );
+
+    // Must fail closed on Enterprise paused gate (never enter workspace or show "Switch server")
+    await screen.findByTestId("enterprise-paused-offline-gate");
+    expect(screen.queryByTestId("workspace-viewport")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "切换其他服务器" })).not.toBeInTheDocument();
+    expect(storedToken).toBe("hosted-web-enterprise-token");
+
+    // Hub recovers -> online wakeup automatically restores workspace
+    hubOnline = true;
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await screen.findByTestId("workspace-viewport");
+    expect(screen.getAllByText("星河网页助理").length).toBeGreaterThan(0);
+  });
 });
