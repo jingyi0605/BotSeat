@@ -94,7 +94,7 @@ describe("richSpec shared samples and option snapshots", () => {
   it("grows hbar height with item count without the 640px cap while clamping others", () => {
     const manyItems: ChartSpec = {
       type: "hbar",
-      data: Array.from({ length: 20 }, (_, i) => ({ label: `Item ${i}`, value: i + 1 })),
+      data: Array.from({ length: 28 }, (_, i) => ({ label: `Item ${i}`, value: i + 1 })),
     };
     expect(computeChartHeight(manyItems)).toBeGreaterThan(640);
 

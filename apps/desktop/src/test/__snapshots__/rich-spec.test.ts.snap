@@ -4,17 +4,20 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
 {
   "animationDuration": 300,
   "grid": {
-    "bottom": 36,
+    "bottom": 24,
     "containLabel": true,
-    "left": 12,
-    "right": 16,
-    "top": 54,
+    "left": 8,
+    "right": 12,
+    "top": 40,
   },
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "series": [
@@ -40,7 +43,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       "name": "输入 Token",
       "smooth": true,
       "stack": "total",
-      "symbolSize": 6,
+      "symbolSize": 5,
       "type": "line",
     },
     {
@@ -65,7 +68,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       "name": "输出 Token",
       "smooth": true,
       "stack": "total",
-      "symbolSize": 6,
+      "symbolSize": 5,
       "type": "line",
     },
   ],
@@ -74,15 +77,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "每日 Token 消耗趋势",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -104,7 +108,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "xAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "axisLine": {
       "lineStyle": {
@@ -127,12 +131,13 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "yAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "name": "K",
+    "nameGap": 8,
     "nameTextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "splitLine": {
       "lineStyle": {
@@ -149,22 +154,25 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
 {
   "animationDuration": 300,
   "grid": {
-    "bottom": 36,
+    "bottom": 24,
     "containLabel": true,
-    "left": 12,
-    "right": 16,
-    "top": 54,
+    "left": 8,
+    "right": 12,
+    "top": 40,
   },
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "series": [
     {
-      "barMaxWidth": 32,
+      "barMaxWidth": 24,
       "data": [
         32,
         36,
@@ -190,7 +198,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       "type": "bar",
     },
     {
-      "barMaxWidth": 32,
+      "barMaxWidth": 24,
       "data": [
         14,
         15,
@@ -216,15 +224,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "季度研发与运维支出",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -246,7 +255,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "xAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "axisLine": {
       "lineStyle": {
@@ -268,12 +277,13 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "yAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "name": "万元",
+    "nameGap": 8,
     "nameTextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "splitLine": {
       "lineStyle": {
@@ -290,21 +300,21 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
 {
   "animationDuration": 300,
   "grid": {
-    "bottom": 24,
+    "bottom": 14,
     "containLabel": true,
-    "left": 12,
-    "right": 16,
-    "top": 54,
+    "left": 8,
+    "right": 12,
+    "top": 40,
   },
   "series": [
     {
-      "barMaxWidth": 36,
+      "barMaxWidth": 28,
       "data": [
         {
           "itemStyle": {
             "borderRadius": [
-              6,
-              6,
+              4,
+              4,
               0,
               0,
             ],
@@ -315,8 +325,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         {
           "itemStyle": {
             "borderRadius": [
-              6,
-              6,
+              4,
+              4,
               0,
               0,
             ],
@@ -327,8 +337,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         {
           "itemStyle": {
             "borderRadius": [
-              6,
-              6,
+              4,
+              4,
               0,
               0,
             ],
@@ -339,8 +349,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         {
           "itemStyle": {
             "borderRadius": [
-              6,
-              6,
+              4,
+              4,
               0,
               0,
             ],
@@ -357,15 +367,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "各渠道本周会话量",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -387,7 +398,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "xAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "axisLine": {
       "lineStyle": {
@@ -408,12 +419,13 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "yAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "name": "次",
+    "nameGap": 8,
     "nameTextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "splitLine": {
       "lineStyle": {
@@ -431,16 +443,19 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "animationDuration": 300,
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "series": [
     {
       "center": [
         "50%",
-        "52%",
+        "49%",
       ],
       "data": [
         {
@@ -472,11 +487,11 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       },
       "label": {
         "color": "#0F172A",
-        "fontSize": 12,
+        "fontSize": 11.5,
       },
       "radius": [
-        "48%",
-        "72%",
+        "44%",
+        "68%",
       ],
       "type": "pie",
     },
@@ -486,15 +501,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "工单处理分布",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -519,7 +535,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "animationDuration": 300,
   "series": [
     {
-      "bottom": 16,
+      "bottom": 8,
       "data": [
         {
           "itemStyle": {
@@ -554,18 +570,18 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
           "value": 265,
         },
       ],
-      "gap": 4,
+      "gap": 3,
       "label": {
         "color": "#FFFFFF",
-        "fontSize": 12,
+        "fontSize": 11.5,
         "position": "inside",
         "show": true,
       },
-      "left": "10%",
+      "left": "8%",
       "sort": "descending",
-      "top": 40,
+      "top": 28,
       "type": "funnel",
-      "width": "80%",
+      "width": "84%",
     },
   ],
   "textStyle": {
@@ -573,15 +589,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "用户激活漏斗",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -608,8 +625,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     {
       "axisLabel": {
         "color": "#64748B",
-        "distance": 18,
-        "fontSize": 11,
+        "distance": 15,
+        "fontSize": 10.5,
       },
       "axisLine": {
         "lineStyle": {
@@ -619,7 +636,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
               "#CBD5E1",
             ],
           ],
-          "width": 14,
+          "width": 12,
         },
       },
       "axisTick": {
@@ -637,12 +654,12 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       ],
       "detail": {
         "color": "#0F172A",
-        "fontSize": 22,
+        "fontSize": 19,
         "fontWeight": 600,
         "formatter": "{value}%",
         "offsetCenter": [
           0,
-          "42%",
+          "40%",
         ],
         "valueAnimation": true,
       },
@@ -658,18 +675,18 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
           "color": "#3B82F6",
         },
         "show": true,
-        "width": 14,
+        "width": 12,
       },
-      "radius": "82%",
+      "radius": "84%",
       "splitLine": {
-        "length": 8,
+        "length": 6,
         "lineStyle": {
           "color": "#E2E8F0",
         },
       },
       "title": {
         "color": "#64748B",
-        "fontSize": 12,
+        "fontSize": 11.5,
         "offsetCenter": [
           0,
           "70%",
@@ -683,15 +700,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "本月 SLA 达成率",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -714,22 +732,22 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
 {
   "animationDuration": 300,
   "grid": {
-    "bottom": 8,
+    "bottom": 4,
     "containLabel": true,
-    "left": 8,
+    "left": 4,
     "right": 64,
-    "top": 56,
+    "top": 42,
   },
   "series": [
     {
-      "barMaxWidth": 24,
+      "barMaxWidth": 15,
       "data": [
         {
           "itemStyle": {
             "borderRadius": [
               0,
-              6,
-              6,
+              4,
+              4,
               0,
             ],
             "color": "#3B82F6",
@@ -740,8 +758,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
           "itemStyle": {
             "borderRadius": [
               0,
-              6,
-              6,
+              4,
+              4,
               0,
             ],
             "color": "#CBD5E1",
@@ -752,8 +770,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
           "itemStyle": {
             "borderRadius": [
               0,
-              6,
-              6,
+              4,
+              4,
               0,
             ],
             "color": "#CBD5E1",
@@ -764,8 +782,8 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
           "itemStyle": {
             "borderRadius": [
               0,
-              6,
-              6,
+              4,
+              4,
               0,
             ],
             "color": "#CBD5E1",
@@ -775,7 +793,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       ],
       "label": {
         "color": "#0F172A",
-        "fontSize": 12,
+        "fontSize": 11.5,
         "fontWeight": 500,
         "formatter": "{c} GB",
         "position": "right",
@@ -789,16 +807,17 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtext": "统一内存（GB）",
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "各设备内存容量对比",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -824,7 +843,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "yAxis": {
     "axisLabel": {
       "color": "#0F172A",
-      "fontSize": 13,
+      "fontSize": 12,
     },
     "axisLine": {
       "show": false,
@@ -848,17 +867,20 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
 {
   "animationDuration": 300,
   "grid": {
-    "bottom": 36,
+    "bottom": 24,
     "containLabel": true,
-    "left": 12,
-    "right": 16,
-    "top": 54,
+    "left": 8,
+    "right": 12,
+    "top": 40,
   },
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "series": [
@@ -880,7 +902,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       },
       "name": "首字延迟",
       "smooth": true,
-      "symbolSize": 6,
+      "symbolSize": 5,
       "type": "line",
     },
     {
@@ -901,7 +923,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       },
       "name": "总耗时",
       "smooth": true,
-      "symbolSize": 6,
+      "symbolSize": 5,
       "type": "line",
     },
   ],
@@ -910,15 +932,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "近 6 周平均响应耗时",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -940,7 +963,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "xAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "axisLine": {
       "lineStyle": {
@@ -964,12 +987,13 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "yAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "name": "ms",
+    "nameGap": 8,
     "nameTextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "splitLine": {
       "lineStyle": {
@@ -987,16 +1011,19 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "animationDuration": 300,
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "series": [
     {
       "center": [
         "50%",
-        "52%",
+        "49%",
       ],
       "data": [
         {
@@ -1028,9 +1055,9 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       },
       "label": {
         "color": "#0F172A",
-        "fontSize": 12,
+        "fontSize": 11.5,
       },
-      "radius": "68%",
+      "radius": "64%",
       "type": "pie",
     },
   ],
@@ -1039,15 +1066,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "模型调用占比",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -1072,9 +1100,12 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "animationDuration": 300,
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "radar": {
@@ -1085,11 +1116,11 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     },
     "axisName": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "center": [
       "50%",
-      "52%",
+      "50%",
     ],
     "indicator": [
       {
@@ -1113,7 +1144,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         "name": "易用性",
       },
     ],
-    "radius": "62%",
+    "radius": "60%",
     "splitArea": {
       "show": false,
     },
@@ -1177,15 +1208,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "候选方案多维评估",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -1208,17 +1240,20 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
 {
   "animationDuration": 300,
   "grid": {
-    "bottom": 36,
+    "bottom": 28,
     "containLabel": true,
-    "left": 16,
-    "right": 24,
-    "top": 40,
+    "left": 10,
+    "right": 16,
+    "top": 28,
   },
   "legend": {
     "bottom": 0,
+    "itemGap": 10,
+    "itemHeight": 8,
+    "itemWidth": 10,
     "textStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
   },
   "series": [
@@ -1236,7 +1271,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         },
       ],
       "name": "轻量",
-      "symbolSize": 10,
+      "symbolSize": 8,
       "type": "scatter",
     },
     {
@@ -1253,7 +1288,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         },
       ],
       "name": "均衡",
-      "symbolSize": 10,
+      "symbolSize": 8,
       "type": "scatter",
     },
     {
@@ -1270,7 +1305,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
         },
       ],
       "name": "高精度",
-      "symbolSize": 10,
+      "symbolSize": 8,
       "type": "scatter",
     },
   ],
@@ -1279,15 +1314,16 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
     "fontFamily": "system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif",
   },
   "title": {
+    "itemGap": 3,
     "left": 0,
     "subtextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "text": "延迟与准确率分布",
     "textStyle": {
       "color": "#0F172A",
-      "fontSize": 14,
+      "fontSize": 13,
       "fontWeight": 600,
     },
     "top": 0,
@@ -1306,7 +1342,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "xAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "axisLine": {
       "lineStyle": {
@@ -1314,11 +1350,11 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       },
     },
     "name": "延迟 (ms)",
-    "nameGap": 24,
+    "nameGap": 18,
     "nameLocation": "middle",
     "nameTextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "splitLine": {
       "lineStyle": {
@@ -1331,7 +1367,7 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
   "yAxis": {
     "axisLabel": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "axisLine": {
       "lineStyle": {
@@ -1339,9 +1375,10 @@ exports[`richSpec shared samples and option snapshots > parses all shared chart 
       },
     },
     "name": "准确率 (%)",
+    "nameGap": 8,
     "nameTextStyle": {
       "color": "#64748B",
-      "fontSize": 12,
+      "fontSize": 11.5,
     },
     "splitLine": {
       "lineStyle": {

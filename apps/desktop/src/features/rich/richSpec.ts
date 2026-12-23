@@ -691,24 +691,24 @@ function validateCellValue(
 export function computeChartHeight(spec: ChartSpec): number {
   if (spec.type === "hbar") {
     if (typeof spec.height === "number" && Number.isFinite(spec.height)) {
-      return Math.max(160, Math.round(spec.height));
+      return Math.max(120, Math.round(spec.height));
     }
     const count = spec.data?.length ?? 1;
-    const headerOffset = spec.title ? 52 : 24;
-    return Math.max(180, count * 44 + headerOffset);
+    const headerOffset = spec.title ? (spec.subtitle ? 44 : 30) : 10;
+    return Math.max(120, count * 26 + headerOffset);
   }
 
   const defaultByType: Record<ChartType, number> = {
-    bar: 280,
-    hbar: 240,
-    line: 280,
-    area: 280,
-    pie: 280,
-    donut: 280,
-    scatter: 300,
-    radar: 320,
-    funnel: 280,
-    gauge: 240,
+    bar: 210,
+    hbar: 180,
+    line: 210,
+    area: 210,
+    pie: 220,
+    donut: 220,
+    scatter: 230,
+    radar: 240,
+    funnel: 210,
+    gauge: 195,
     stat: 160,
   };
   const requested = spec.height ?? defaultByType[spec.type];
@@ -759,7 +759,7 @@ export function buildEChartsOption(
     color: palette.textPrimary,
     fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   };
-  const axisLabelStyle = { color: palette.textSecondary, fontSize: 12 };
+  const axisLabelStyle = { color: palette.textSecondary, fontSize: 11.5 };
   const axisLineStyle = { lineStyle: { color: palette.borderHairline } };
   const splitLineStyle = { lineStyle: { color: palette.borderHairline, type: "dashed" } };
 
@@ -771,20 +771,29 @@ export function buildEChartsOption(
     textStyle: { color: palette.textPrimary, fontSize: 12 },
   };
 
+  const compactLegend = {
+    bottom: 0,
+    itemWidth: 10,
+    itemHeight: 8,
+    itemGap: 10,
+    textStyle: { color: palette.textSecondary, fontSize: 11.5 },
+  };
+
   const titleOption = spec.title
     ? {
         text: spec.title,
         ...(spec.subtitle ? { subtext: spec.subtitle } : {}),
         left: 0,
         top: 0,
-        textStyle: { color: palette.textPrimary, fontSize: 14, fontWeight: 600 },
-        subtextStyle: { color: palette.textSecondary, fontSize: 12 },
+        itemGap: 3,
+        textStyle: { color: palette.textPrimary, fontSize: 13, fontWeight: 600 },
+        subtextStyle: { color: palette.textSecondary, fontSize: 11.5 },
       }
     : undefined;
 
-  const topGridOffset = spec.title ? (spec.subtitle ? 56 : 40) : 16;
+  const topGridOffset = spec.title ? (spec.subtitle ? 42 : 28) : 8;
   const cartesianTopOffset =
-    spec.title && spec.unit ? topGridOffset + 14 : topGridOffset;
+    spec.title && spec.unit ? topGridOffset + 12 : topGridOffset;
 
   switch (spec.type) {
     case "hbar": {
@@ -796,10 +805,10 @@ export function buildEChartsOption(
         ...(titleOption ? { title: titleOption } : {}),
         tooltip: { ...baseTooltip, trigger: "axis", axisPointer: { type: "none" } },
         grid: {
-          left: 8,
+          left: 4,
           right: 64,
           top: topGridOffset,
-          bottom: 8,
+          bottom: 4,
           containLabel: true,
         },
         xAxis: {
@@ -812,12 +821,12 @@ export function buildEChartsOption(
           data: data.map((d) => d.label),
           axisLine: { show: false },
           axisTick: { show: false },
-          axisLabel: { color: palette.textPrimary, fontSize: 13 },
+          axisLabel: { color: palette.textPrimary, fontSize: 12 },
         },
         series: [
           {
             type: "bar",
-            barMaxWidth: 24,
+            barMaxWidth: 15,
             data: data.map((d, idx) => ({
               value: d.value,
               itemStyle: {
@@ -826,14 +835,14 @@ export function buildEChartsOption(
                     ? palette.accent
                     : palette.neutral
                   : palette.categorical[idx % palette.categorical.length],
-                borderRadius: [0, 6, 6, 0],
+                borderRadius: [0, 4, 4, 0],
               },
             })),
             label: {
               show: true,
               position: "right",
               color: palette.textPrimary,
-              fontSize: 12,
+              fontSize: 11.5,
               fontWeight: 500,
               formatter: `{c}${unitSuffix}`,
             },
@@ -850,6 +859,7 @@ export function buildEChartsOption(
           axisLineStyle,
           splitLineStyle,
           baseTooltip,
+          compactLegend,
           titleOption,
           topGridOffset: cartesianTopOffset,
         });
@@ -861,7 +871,7 @@ export function buildEChartsOption(
         textStyle: baseTextStyle,
         ...(titleOption ? { title: titleOption } : {}),
         tooltip: { ...baseTooltip, trigger: "axis", axisPointer: { type: "shadow" } },
-        grid: { left: 12, right: 16, top: cartesianTopOffset, bottom: 24, containLabel: true },
+        grid: { left: 8, right: 12, top: cartesianTopOffset, bottom: 14, containLabel: true },
         xAxis: {
           type: "category",
           data: data.map((d) => d.label),
@@ -872,6 +882,7 @@ export function buildEChartsOption(
         yAxis: {
           type: "value",
           name: spec.unit,
+          nameGap: 8,
           nameTextStyle: axisLabelStyle,
           axisLabel: axisLabelStyle,
           splitLine: splitLineStyle,
@@ -879,7 +890,7 @@ export function buildEChartsOption(
         series: [
           {
             type: "bar",
-            barMaxWidth: 36,
+            barMaxWidth: 28,
             data: data.map((d, idx) => ({
               value: d.value,
               itemStyle: {
@@ -888,7 +899,7 @@ export function buildEChartsOption(
                     ? palette.accent
                     : palette.neutral
                   : palette.categorical[idx % palette.categorical.length],
-                borderRadius: [6, 6, 0, 0],
+                borderRadius: [4, 4, 0, 0],
               },
             })),
           },
@@ -904,6 +915,7 @@ export function buildEChartsOption(
         axisLineStyle,
         splitLineStyle,
         baseTooltip,
+        compactLegend,
         titleOption,
         topGridOffset: cartesianTopOffset,
         area: spec.type === "area",
@@ -918,16 +930,13 @@ export function buildEChartsOption(
         textStyle: baseTextStyle,
         ...(titleOption ? { title: titleOption } : {}),
         tooltip: { ...baseTooltip, trigger: "item", formatter: `{b}: {c}${unitSuffix} ({d}%)` },
-        legend: {
-          bottom: 0,
-          textStyle: { color: palette.textSecondary, fontSize: 12 },
-        },
+        legend: compactLegend,
         series: [
           {
             type: "pie",
-            radius: spec.type === "donut" ? ["48%", "72%"] : "68%",
-            center: ["50%", spec.title ? "52%" : "46%"],
-            label: { color: palette.textPrimary, fontSize: 12 },
+            radius: spec.type === "donut" ? ["44%", "68%"] : "64%",
+            center: ["50%", spec.title ? "49%" : "45%"],
+            label: { color: palette.textPrimary, fontSize: 11.5 },
             itemStyle: {
               borderColor: palette.surfaceCard,
               borderWidth: 2,
@@ -965,21 +974,19 @@ export function buildEChartsOption(
         textStyle: baseTextStyle,
         ...(titleOption ? { title: titleOption } : {}),
         tooltip: { ...baseTooltip, trigger: "item" },
-        ...(groupEntries.length > 1
-          ? { legend: { bottom: 0, textStyle: { color: palette.textSecondary, fontSize: 12 } } }
-          : {}),
+        ...(groupEntries.length > 1 ? { legend: compactLegend } : {}),
         grid: {
-          left: 16,
-          right: 24,
+          left: 10,
+          right: 16,
           top: topGridOffset,
-          bottom: groupEntries.length > 1 ? 36 : 24,
+          bottom: groupEntries.length > 1 ? 28 : 18,
           containLabel: true,
         },
         xAxis: {
           type: "value",
           name: spec.xLabel,
           nameLocation: "middle",
-          nameGap: 24,
+          nameGap: 18,
           nameTextStyle: axisLabelStyle,
           axisLine: axisLineStyle,
           axisLabel: axisLabelStyle,
@@ -988,6 +995,7 @@ export function buildEChartsOption(
         yAxis: {
           type: "value",
           name: spec.yLabel,
+          nameGap: 8,
           nameTextStyle: axisLabelStyle,
           axisLine: axisLineStyle,
           axisLabel: axisLabelStyle,
@@ -996,7 +1004,7 @@ export function buildEChartsOption(
         series: groupEntries.map(([groupName, pts], gIdx) => ({
           name: groupName,
           type: "scatter",
-          symbolSize: 10,
+          symbolSize: 8,
           data: pts.map((p) => ({
             name: p.label ?? groupName,
             value: [p.x, p.y],
@@ -1021,15 +1029,12 @@ export function buildEChartsOption(
         textStyle: baseTextStyle,
         ...(titleOption ? { title: titleOption } : {}),
         tooltip: { ...baseTooltip, trigger: "item" },
-        legend: {
-          bottom: 0,
-          textStyle: { color: palette.textSecondary, fontSize: 12 },
-        },
+        legend: compactLegend,
         radar: {
-          center: ["50%", spec.title ? "52%" : "48%"],
-          radius: "62%",
+          center: ["50%", spec.title ? "50%" : "46%"],
+          radius: "60%",
           indicator: indicators.map((ind) => ({ name: ind.name, max: ind.max })),
-          axisName: { color: palette.textSecondary, fontSize: 12 },
+          axisName: { color: palette.textSecondary, fontSize: 11.5 },
           splitLine: { lineStyle: { color: palette.borderHairline } },
           axisLine: { lineStyle: { color: palette.borderHairline } },
           splitArea: { show: false },
@@ -1067,13 +1072,13 @@ export function buildEChartsOption(
         series: [
           {
             type: "funnel",
-            left: "10%",
-            width: "80%",
+            left: "8%",
+            width: "84%",
             top: topGridOffset,
-            bottom: 16,
+            bottom: 8,
             sort: "descending",
-            gap: 4,
-            label: { show: true, position: "inside", color: palette.surfaceCard, fontSize: 12 },
+            gap: 3,
+            label: { show: true, position: "inside", color: palette.surfaceCard, fontSize: 11.5 },
             data: data.map((d, idx) => ({
               name: d.label,
               value: d.value,
@@ -1104,23 +1109,23 @@ export function buildEChartsOption(
           {
             type: "gauge",
             center: ["50%", spec.title ? "62%" : "56%"],
-            radius: "82%",
+            radius: "84%",
             min,
             max,
-            progress: { show: true, width: 14, itemStyle: { color: palette.accent } },
-            axisLine: { lineStyle: { width: 14, color: [[1, palette.neutral]] } },
+            progress: { show: true, width: 12, itemStyle: { color: palette.accent } },
+            axisLine: { lineStyle: { width: 12, color: [[1, palette.neutral]] } },
             axisTick: { show: false },
-            splitLine: { length: 8, lineStyle: { color: palette.borderHairline } },
-            axisLabel: { color: palette.textSecondary, fontSize: 11, distance: 18 },
+            splitLine: { length: 6, lineStyle: { color: palette.borderHairline } },
+            axisLabel: { color: palette.textSecondary, fontSize: 10.5, distance: 15 },
             pointer: { itemStyle: { color: palette.accent } },
-            title: { color: palette.textSecondary, fontSize: 12, offsetCenter: [0, "70%"] },
+            title: { color: palette.textSecondary, fontSize: 11.5, offsetCenter: [0, "70%"] },
             detail: {
               valueAnimation: true,
               color: palette.textPrimary,
-              fontSize: 22,
+              fontSize: 19,
               fontWeight: 600,
               formatter: `{value}${unitSuffix}`,
-              offsetCenter: [0, "42%"],
+              offsetCenter: [0, "40%"],
             },
             data: [{ value, name: spec.label ?? "" }],
           },
@@ -1140,6 +1145,7 @@ function buildMultiSeriesCartesianOption(
     axisLineStyle: Record<string, unknown>;
     splitLineStyle: Record<string, unknown>;
     baseTooltip: Record<string, unknown>;
+    compactLegend: Record<string, unknown>;
     titleOption?: Record<string, unknown>;
     topGridOffset: number;
     area?: boolean;
@@ -1160,15 +1166,12 @@ function buildMultiSeriesCartesianOption(
       trigger: "axis",
       axisPointer: { type: seriesType === "bar" ? "shadow" : "line" },
     },
-    legend: {
-      bottom: 0,
-      textStyle: { color: palette.textSecondary, fontSize: 12 },
-    },
+    legend: shared.compactLegend,
     grid: {
-      left: 12,
-      right: 16,
+      left: 8,
+      right: 12,
       top: shared.topGridOffset,
-      bottom: 36,
+      bottom: 24,
       containLabel: true,
     },
     xAxis: {
@@ -1182,6 +1185,7 @@ function buildMultiSeriesCartesianOption(
     yAxis: {
       type: "value",
       name: spec.unit,
+      nameGap: 8,
       nameTextStyle: shared.axisLabelStyle,
       axisLabel: shared.axisLabelStyle,
       splitLine: shared.splitLineStyle,
@@ -1204,10 +1208,10 @@ function buildMultiSeriesCartesianOption(
         type: seriesType,
         ...(spec.stack ? { stack: "total" } : {}),
         ...(seriesType === "bar"
-          ? { barMaxWidth: 32, itemStyle: { color: baseColor, borderRadius: [4, 4, 0, 0] } }
+          ? { barMaxWidth: 24, itemStyle: { color: baseColor, borderRadius: [4, 4, 0, 0] } }
           : {
               smooth: true,
-              symbolSize: 6,
+              symbolSize: 5,
               itemStyle: { color: baseColor },
               lineStyle: { color: baseColor, width: 2 },
               ...(shared.area ? { areaStyle: { color: baseColor, opacity: 0.18 } } : {}),
