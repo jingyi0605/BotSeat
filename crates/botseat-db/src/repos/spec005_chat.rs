@@ -349,6 +349,170 @@ impl Spec005ChatRepo {
         Ok(msgs)
     }
 
+    /// Live bot activity for a channel: every queued/running run that belongs to the
+    /// channel (for a `bot_dm`, also that bot's agent-to-agent runs), with its newest
+    /// in-flight run item so clients can render "Thinking" / "Searching the web" captions.
+    pub async fn list_channel_activity(&self, channel_id: Uuid) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            WITH dm_bots AS (
+                SELECT cm.bot_id
+                FROM channel_members cm
+                JOIN channels c ON c.id = cm.channel_id
+                WHERE c.id = $1 AND c.kind = 'bot_dm'
+            )
+            SELECT r.id AS run_id, r.bot_id, r.status, r.channel_id, r.created_at, r.started_at,
+                   li.kind AS item_kind, li.status AS item_status,
+                   COALESCE(li.payload->>'toolName', li.payload->>'tool') AS tool_name,
+                   li.created_at AS item_created_at,
+                   EXISTS (
+                       SELECT 1 FROM run_items x
+                       WHERE x.run_id = r.id AND x.kind IN ('tool', 'command', 'file_change')
+                   ) AS committed
+            FROM runs r
+            LEFT JOIN LATERAL (
+                SELECT kind, status, payload, created_at
+                FROM run_items
+                WHERE run_id = r.id AND status IN ('running', 'pending')
+                ORDER BY sequence DESC
+                LIMIT 1
+            ) li ON true
+            WHERE r.status IN ('queued', 'running')
+              AND (
+                  r.channel_id = $1
+                  OR (
+                      r.bot_id IN (SELECT bot_id FROM dm_bots)
+                      AND r.channel_id IN (SELECT id FROM channels WHERE kind = 'agent_dm')
+                  )
+              )
+            ORDER BY r.created_at ASC
+            "#,
+        )
+        .bind(channel_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| -> Result<Value, DbError> {
+                let item_kind: Option<String> = r.try_get("item_kind")?;
+                let activity = match item_kind {
+                    Some(kind) => json!({
+                        "kind": kind,
+                        "status": r.try_get::<Option<String>, _>("item_status")?,
+                        "toolName": r.try_get::<Option<String>, _>("tool_name")?,
+                        "createdAt": r.try_get::<Option<chrono::DateTime<Utc>>, _>("item_created_at")?,
+                    }),
+                    None => Value::Null,
+                };
+                Ok(json!({
+                    "runId": r.try_get::<Uuid, _>("run_id")?,
+                    "botId": r.try_get::<Uuid, _>("bot_id")?,
+                    "status": r.try_get::<String, _>("status")?,
+                    "channelId": r.try_get::<Option<Uuid>, _>("channel_id")?,
+                    "createdAt": r.try_get::<chrono::DateTime<Utc>, _>("created_at")?,
+                    "startedAt": r.try_get::<Option<chrono::DateTime<Utc>>, _>("started_at")?,
+                    "committed": r.try_get::<bool, _>("committed")?,
+                    "activity": activity,
+                }))
+            })
+            .collect()
+    }
+
+    /// `created_at` of the first message at or after `sequence` in a channel (history page boundary).
+    pub async fn message_created_at_from_sequence(
+        &self,
+        channel_id: Uuid,
+        sequence: i64,
+    ) -> Result<Option<chrono::DateTime<Utc>>, DbError> {
+        let at = sqlx::query_scalar(
+            "SELECT created_at FROM channel_messages WHERE channel_id = $1 AND sequence >= $2 ORDER BY sequence ASC LIMIT 1",
+        )
+        .bind(channel_id)
+        .bind(sequence)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(at)
+    }
+
+    /// Agent-to-agent (`agent_dm`) messages involving the bot that owns `bot_dm_channel_id`,
+    /// projected into that DM's timeline with OutcomeGo-style `toAgent` / `fromAgent` metadata.
+    /// Only messages created inside `[after, before)` are returned so they interleave with a
+    /// history page. Returns an empty list for non-`bot_dm` channels.
+    pub async fn list_a2a_projection(
+        &self,
+        bot_dm_channel_id: Uuid,
+        after: Option<chrono::DateTime<Utc>>,
+        before: Option<chrono::DateTime<Utc>>,
+    ) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            WITH dm_bot AS (
+                SELECT cm.bot_id
+                FROM channel_members cm
+                JOIN channels c ON c.id = cm.channel_id
+                WHERE c.id = $1 AND c.kind = 'bot_dm'
+                ORDER BY cm.ordinal ASC
+                LIMIT 1
+            )
+            SELECT m.id, m.sequence, m.channel_id, m.sender_bot_id, m.source_run_id, m.content,
+                   m.metadata, m.created_at, m.updated_at,
+                   d.bot_id AS self_bot_id,
+                   peer.bot_id AS peer_bot_id,
+                   pb.name AS peer_name,
+                   sb.name AS sender_name
+            FROM dm_bot d
+            JOIN channel_members mine ON mine.bot_id = d.bot_id
+            JOIN channels ac ON ac.id = mine.channel_id AND ac.kind = 'agent_dm'
+            JOIN channel_members peer ON peer.channel_id = ac.id AND peer.bot_id <> d.bot_id
+            JOIN bots pb ON pb.id = peer.bot_id
+            JOIN channel_messages m ON m.channel_id = ac.id
+            LEFT JOIN bots sb ON sb.id = m.sender_bot_id
+            WHERE ($2::timestamptz IS NULL OR m.created_at >= $2)
+              AND ($3::timestamptz IS NULL OR m.created_at < $3)
+            ORDER BY m.created_at ASC, m.sequence ASC
+            LIMIT 500
+            "#,
+        )
+        .bind(bot_dm_channel_id)
+        .bind(after)
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| -> Result<Value, DbError> {
+                let self_bot: Uuid = r.try_get("self_bot_id")?;
+                let peer_bot: Uuid = r.try_get("peer_bot_id")?;
+                let peer_name: String = r.try_get("peer_name")?;
+                let sender: Option<Uuid> = r.try_get("sender_bot_id")?;
+                let mut metadata = r
+                    .try_get::<Option<Value>, _>("metadata")?
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let peer = json!({ "id": peer_bot, "name": peer_name, "kind": "agent" });
+                if sender == Some(self_bot) {
+                    metadata["toAgent"] = peer;
+                } else {
+                    metadata["fromAgent"] = peer;
+                }
+                metadata["a2aChannelId"] = json!(r.try_get::<Uuid, _>("channel_id")?);
+                Ok(json!({
+                    "id": r.try_get::<Uuid, _>("id")?,
+                    "sequence": r.try_get::<i64, _>("sequence")?,
+                    "channel_id": bot_dm_channel_id,
+                    "sender_kind": "agent",
+                    "sender_bot_id": sender,
+                    "senderName": r.try_get::<Option<String>, _>("sender_name")?,
+                    "source_run_id": r.try_get::<Option<Uuid>, _>("source_run_id")?,
+                    "conversation_source": "a2a",
+                    "message_status": "completed",
+                    "content": r.try_get::<String, _>("content")?,
+                    "metadata": metadata,
+                    "created_at": r.try_get::<chrono::DateTime<Utc>, _>("created_at")?,
+                    "updated_at": r.try_get::<chrono::DateTime<Utc>, _>("updated_at")?,
+                }))
+            })
+            .collect()
+    }
+
     pub async fn get_message(&self, message_id: Uuid) -> Result<Option<ChannelMessage>, DbError> {
         let row = sqlx::query(
             r#"

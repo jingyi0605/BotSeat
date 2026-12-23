@@ -139,6 +139,10 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             get(channels::get_channel_history),
         )
         .route(
+            "/api/channels/{id}/activity",
+            get(channels::get_channel_activity),
+        )
+        .route(
             "/api/channels/{id}/reply-preview",
             get(channels::get_reply_preview),
         )

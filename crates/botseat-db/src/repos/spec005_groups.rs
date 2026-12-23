@@ -864,6 +864,38 @@ impl Spec005GroupRepo {
         )
         .await?;
 
+        // The exchange is projected into both bots' home DMs; notify those timelines too.
+        let dm_channels: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT cm.channel_id, cm.bot_id
+            FROM channel_members cm
+            JOIN channels c ON c.id = cm.channel_id
+            WHERE c.kind = 'bot_dm' AND c.archived_at IS NULL AND cm.bot_id = ANY($1)
+            "#,
+        )
+        .bind(vec![from_bot_id, to_bot_id])
+        .fetch_all(&mut *tx)
+        .await?;
+        for (dm_channel_id, dm_bot_id) in dm_channels {
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::CHANNEL_MESSAGE_CREATED.to_owned(),
+                    entity_id: Some(dm_channel_id.to_string()),
+                    payload: json!({
+                        "channelId": dm_channel_id,
+                        "messageId": msg_id,
+                        "kind": "bot_dm",
+                        "senderKind": "agent",
+                        "senderBotId": from_bot_id,
+                        "a2a": true,
+                        "direction": if dm_bot_id == from_bot_id { "outgoing" } else { "incoming" },
+                    }),
+                },
+            )
+            .await?;
+        }
+
         tx.commit().await?;
         Ok((channel_id, msg_id))
     }

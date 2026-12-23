@@ -326,14 +326,68 @@ pub async fn get_channel_history(
     let _ = repo
         .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
-    let messages = repo
-        .list_history(channel_id, q.before, q.limit.unwrap_or(100))
-        .await?;
+    let limit = q.limit.unwrap_or(100);
+    let messages = repo.list_history(channel_id, q.before, limit).await?;
     let next_before = messages.first().map(|m| m.sequence);
+
+    // Interleave agent-to-agent exchanges (bot_dm only) inside this page's time window.
+    let page_full = messages.len() as i64 >= limit.clamp(1, 200);
+    let after = if page_full {
+        messages.first().map(|m| m.created_at)
+    } else {
+        None
+    };
+    let before = match q.before {
+        Some(seq) => {
+            repo.message_created_at_from_sequence(channel_id, seq)
+                .await?
+        }
+        None => None,
+    };
+    let projected = repo.list_a2a_projection(channel_id, after, before).await?;
+    let merged: Vec<Value> = if projected.is_empty() {
+        messages
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+            .collect()
+    } else {
+        let mut entries: Vec<(chrono::DateTime<chrono::Utc>, Value)> = messages
+            .iter()
+            .map(|m| (m.created_at, serde_json::to_value(m).unwrap_or(Value::Null)))
+            .collect();
+        for v in projected {
+            let at = v
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .unwrap_or_else(chrono::Utc::now);
+            entries.push((at, v));
+        }
+        entries.sort_by_key(|(at, _)| *at);
+        entries.into_iter().map(|(_, v)| v).collect()
+    };
     Ok(Json(json!({
         "channelId": channel_id,
-        "messages": messages,
+        "messages": merged,
         "nextBefore": next_before,
+    })))
+}
+
+/// `GET /api/channels/{id}/activity` — live bot run activity (thinking / tool captions).
+pub async fn get_channel_activity(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(channel_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec005ChatRepo::new(state.pool.clone());
+    let _ = repo
+        .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
+        .await?;
+    let runs = repo.list_channel_activity(channel_id).await?;
+    Ok(Json(json!({
+        "channelId": channel_id,
+        "runs": runs,
     })))
 }
 
