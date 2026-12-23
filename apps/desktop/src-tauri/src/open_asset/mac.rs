@@ -124,7 +124,7 @@ mod tests {
         let dir = std::env::temp_dir().join("botseat-open-asset-smoke");
         let text = stage_asset_for_open(
             &dir,
-            "BotSeat-019-default.txt",
+            "BotSeat-018.1-default.txt",
             b"BotSeat local preview test",
         )
         .unwrap();
@@ -132,7 +132,8 @@ mod tests {
         image::RgbImage::from_pixel(160, 96, image::Rgb([58, 110, 170]))
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
-        let image = stage_asset_for_open(&dir, "BotSeat-019-selected.png", png.get_ref()).unwrap();
+        let image =
+            stage_asset_for_open(&dir, "BotSeat-018.1-selected.png", png.get_ref()).unwrap();
         let handlers = applications("png", None).unwrap();
         let chosen = handlers
             .iter()
