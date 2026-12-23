@@ -292,12 +292,18 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
         <LibraryView api={api} enterprisePaused={false} />
       </TooltipProvider>,
     );
-    await screen.findByText("Q4-交付验收报告.pdf");
-    fireEvent.click(screen.getByRole("radio", { name: /回收站/ }));
-    await screen.findByText("W48-旧版草稿备份.pdf");
-    fireEvent.click(screen.getByRole("button", { name: "从回收站恢复" }));
-    fireEvent.click(screen.getByRole("radio", { name: /全部资料/ }));
-    await screen.findByText("W48-旧版草稿备份.pdf");
+    const libMain = screen.getByRole("main");
+    await within(libMain).findByText("Q4-交付验收报告.pdf");
+    const libNav = screen.getByLabelText("资料库导航");
+    fireEvent.click(within(libNav).getByRole("button", { name: /回收站/ }));
+    const trashedTitle = await within(libMain).findByText("W48-旧版草稿备份.pdf");
+    const trashedRow = trashedTitle.closest(".library-list-row") as HTMLElement;
+    const moreBtn = within(trashedRow).getByRole("button", { name: "更多操作" });
+    fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    fireEvent.keyDown(moreBtn, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "恢复" }));
+    fireEvent.click(within(libNav).getByRole("button", { name: /全部/ }));
+    await within(libMain).findByText("W48-旧版草稿备份.pdf");
     unmountLib();
 
     // 3. Plugin Center: featured shelf, fixed categories, installed management, skills and custom MCP

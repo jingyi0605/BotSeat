@@ -2007,9 +2007,15 @@ export function WorkspaceShell({
             api={api}
             bots={snapshot?.bots ?? []}
             locale={locale}
+            accountName={accountDisplayName}
             enterprisePaused={enterprisePaused}
             refreshSeq={libraryRefreshSeq}
             onPreviewDocument={setPreviewDoc}
+            onOpenOutcome={() => setActiveSection("outcomes")}
+            onOpenChannel={(channelId) => {
+              selectChannel(channelId);
+              setActiveSection("chat");
+            }}
           />
         ) : null}
       </section>

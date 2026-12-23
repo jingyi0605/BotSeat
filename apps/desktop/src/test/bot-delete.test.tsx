@@ -210,41 +210,53 @@ describe("Bot deletion & primary bot protection flow", () => {
     const libMenuItem = await screen.findByRole("menuitem", { name: /资料空间/ });
     fireEvent.click(libMenuItem);
 
+    const libNav = await screen.findByLabelText("资料库导航");
+    const libMain = screen.getByRole("main");
+
     // Active library still has Atlas's file, NOT Lex's file
-    await screen.findByText("营收汇总与预算核算.xlsx");
-    expect(screen.queryByText("2027-供应商框架协议模板.docx")).toBeNull();
+    await within(libMain).findByText("营收汇总与预算核算.xlsx");
+    expect(within(libMain).queryByText("2027-供应商框架协议模板.docx")).toBeNull();
 
-    // Trash tab does NOT contain Lex's file
-    fireEvent.click(screen.getByRole("radio", { name: /回收站/ }));
-    await screen.findByText("W48-旧版草稿备份.pdf");
-    expect(screen.queryByText("2027-供应商框架协议模板.docx")).toBeNull();
+    // Trash scope does NOT contain Lex's file
+    fireEvent.click(within(libNav).getByRole("button", { name: /回收站/ }));
+    await within(libMain).findByText("W48-旧版草稿备份.pdf");
+    expect(within(libMain).queryByText("2027-供应商框架协议模板.docx")).toBeNull();
 
-    // Archived tab contains Lex's file with ONLY "下载到本地" and "转发给机器人" actions
-    fireEvent.click(screen.getByRole("radio", { name: /已归档/ }));
-    const archivedTitle = await screen.findByText("2027-供应商框架协议模板.docx");
-    const archivedCard = archivedTitle.closest(".bs-card") as HTMLElement;
-    expect(archivedCard).not.toBeNull();
-    expect(within(archivedCard).getByText(/剩余 7 天后自动删除/)).toBeInTheDocument();
-    expect(within(archivedCard).getByRole("button", { name: "下载到本地" })).toBeInTheDocument();
-    expect(within(archivedCard).getByRole("button", { name: "转发给机器人" })).toBeInTheDocument();
-    expect(within(archivedCard).queryByRole("button", { name: "置顶" })).toBeNull();
-    expect(within(archivedCard).queryByRole("button", { name: "移入回收站" })).toBeNull();
-    expect(within(archivedCard).queryByRole("button", { name: "从回收站恢复" })).toBeNull();
-    expect(within(archivedCard).queryByRole("button", { name: "预览" })).toBeNull();
+    // Archived scope contains Lex's file with ONLY "下载到本地" and "转发给机器人" actions
+    fireEvent.click(within(libNav).getByRole("button", { name: /已归档/ }));
+    const archivedTitle = await within(libMain).findByText("2027-供应商框架协议模板.docx");
+    const archivedRow = archivedTitle.closest(".library-list-row") as HTMLElement;
+    expect(archivedRow).not.toBeNull();
+    expect(within(archivedRow).getByText(/剩余 7 天后自动删除/)).toBeInTheDocument();
+
+    const openArchivedMenu = () => {
+      const moreBtn = within(archivedRow).getByRole("button", { name: "更多操作" });
+      fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+      fireEvent.keyDown(moreBtn, { key: "Enter" });
+    };
+
+    openArchivedMenu();
+    expect(await screen.findByRole("menuitem", { name: "下载到本地" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "转发给机器人" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "置顶" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "移入回收站" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "恢复" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "预览资料" })).toBeNull();
 
     // Clicking "下载到本地" works without errors
-    fireEvent.click(within(archivedCard).getByRole("button", { name: "下载到本地" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "下载到本地" }));
 
     // Clicking "转发给机器人" opens forward modal and forwards to Atlas
-    fireEvent.click(within(archivedCard).getByRole("button", { name: "转发给机器人" }));
+    openArchivedMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "转发给机器人" }));
     const fwdDialog = await screen.findByRole("dialog");
     expect(within(fwdDialog).getByText("转发已归档文件")).toBeInTheDocument();
     fireEvent.click(within(fwdDialog).getByRole("button", { name: "确认转发" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await screen.findByText(/已转发给「项目管家 Atlas」/);
+    await within(libMain).findByText(/已转发给「项目管家 Atlas」/);
 
-    // Switch back to All Files -> forwarded active copy is now present!
-    fireEvent.click(screen.getByRole("radio", { name: /全部资料/ }));
-    await screen.findByText("2027-供应商框架协议模板.docx");
+    // Switch back to All -> forwarded active copy is now present!
+    fireEvent.click(within(libNav).getByRole("button", { name: /全部/ }));
+    await within(libMain).findByText("2027-供应商框架协议模板.docx");
   });
 });

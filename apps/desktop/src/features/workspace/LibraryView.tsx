@@ -1,56 +1,49 @@
 import { useEffect, useState } from "react";
 import {
   Download,
-  Eye,
   FileSpreadsheet,
   FileText,
-  FolderOpen,
   Pin,
   RotateCcw,
   Send,
   Trash2,
 } from "lucide-react";
 import {
-  Badge,
   Button,
-  Card,
   IconButton,
   Input,
   Modal,
-  SearchInput,
-  SegmentedControl,
   Spinner,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
 import type { Locale } from "../../lib/theme";
-import type { BotSummary, LibraryItem, PreviewDocumentTarget } from "../../lib/types";
+import type {
+  BotSummary,
+  LibraryEntryView,
+  LibraryItem,
+  LibraryScope,
+  PreviewDocumentTarget,
+} from "../../lib/types";
+import { LibraryWorkspace } from "./library/LibraryWorkspace";
 
 export interface LibraryViewProps {
   api: WorkspaceApi | null;
   bots?: BotSummary[];
   locale?: Locale;
+  accountName?: string;
+  initialScope?: LibraryScope;
   enterprisePaused: boolean;
   refreshSeq?: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
+  onOpenOutcome?: (outcomeId: string) => void;
+  onOpenChannel?: (channelId: string, messageId?: string) => void;
+  onStartGo?: (entry?: LibraryEntryView) => void;
   /** Only show files that belong to this bot (right-inspector use). */
   botId?: string;
   /** Inline layout for narrow side panels: no page chrome, no outer scroller. */
   compact?: boolean;
-}
-
-function formatPurgeCountdownLabel(
-  purgeAt: string | null | undefined,
-  t: (key: AppMessageKey) => string,
-): string | null {
-  if (!purgeAt) return null;
-  const ts = Date.parse(purgeAt);
-  if (!Number.isFinite(ts)) return null;
-  const diffMs = ts - Date.now();
-  if (diffMs <= 0) return t("libraryTrashAutoDeleteSoon");
-  const days = Math.max(1, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
-  return `${t("libraryTrashAutoDeleteDaysPrefix")}${days}${t("libraryTrashAutoDeleteDaysSuffix")}`;
 }
 
 function inferDownloadMimeType(item: LibraryItem): string {
@@ -68,7 +61,56 @@ function inferDownloadMimeType(item: LibraryItem): string {
   }
 }
 
-export function LibraryView({
+export function LibraryView(props: LibraryViewProps) {
+  const {
+    api,
+    bots = [],
+    locale = "zh-CN",
+    accountName,
+    initialScope,
+    enterprisePaused,
+    refreshSeq = 0,
+    onPreviewDocument,
+    onOpenOutcome,
+    onOpenChannel,
+    onStartGo,
+    botId,
+    compact = false,
+  } = props;
+
+  if (!compact && !botId) {
+    return (
+      <LibraryWorkspace
+        api={api}
+        bots={bots}
+        locale={locale}
+        accountName={accountName}
+        initialScope={initialScope}
+        enterprisePaused={enterprisePaused}
+        refreshSeq={refreshSeq}
+        onPreviewDocument={onPreviewDocument}
+        onOpenOutcome={onOpenOutcome}
+        onOpenChannel={onOpenChannel}
+        onStartGo={onStartGo}
+      />
+    );
+  }
+
+  return (
+    <CompactBotLibraryList
+      api={api}
+      bots={bots}
+      locale={locale}
+      enterprisePaused={enterprisePaused}
+      refreshSeq={refreshSeq}
+      onPreviewDocument={onPreviewDocument}
+      botId={botId}
+    />
+  );
+}
+
+/** Streamlined inline file list for the right-side BotInspector panel. */
+function CompactBotLibraryList({
   api,
   bots = [],
   locale = "zh-CN",
@@ -76,13 +118,18 @@ export function LibraryView({
   refreshSeq = 0,
   onPreviewDocument,
   botId,
-  compact = false,
-}: LibraryViewProps) {
+}: {
+  api: WorkspaceApi | null;
+  bots?: BotSummary[];
+  locale?: Locale;
+  enterprisePaused: boolean;
+  refreshSeq?: number;
+  onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
+  botId?: string;
+}) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<"active" | "pinned" | "archived" | "trash">("active");
-  const [query, setQuery] = useState("");
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [forwardTarget, setForwardTarget] = useState<LibraryItem | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>("");
@@ -105,7 +152,7 @@ export function LibraryView({
     let cancelled = false;
     setLoading(true);
     void api
-      .listLibrary()
+      .listLibrary(botId)
       .then((list) => {
         if (!cancelled) setItems(botId ? list.filter((it) => it.botId === botId) : list);
       })
@@ -195,32 +242,13 @@ export function LibraryView({
   };
 
   const isArchived = (item: LibraryItem) => Boolean(item.archived) && !item.trashed;
-
-  const filtered = items.filter((item) => {
-    if (tab === "trash") {
-      if (!item.trashed) return false;
-    } else if (tab === "archived") {
-      if (!isArchived(item)) return false;
-    } else if (tab === "pinned") {
-      if (item.trashed || isArchived(item) || !item.pinned) return false;
-    } else {
-      if (item.trashed || isArchived(item)) return false;
-    }
-    if (!query.trim()) return true;
-    const q = query.trim().toLowerCase();
-    return item.name.toLowerCase().includes(q) || item.sourceLabel.toLowerCase().includes(q);
-  });
-
-  // The side panel is a plain file list: no filters, pinned files first.
-  const rows = compact
-    ? [...filtered].sort((a, b) => Number(b.pinned) - Number(a.pinned))
-    : filtered;
+  const rows = items
+    .filter((item) => !item.trashed && !isArchived(item))
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned));
 
   if (loading && items.length === 0) {
     return (
-      <div
-        className={`flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)] ${compact ? "py-8" : "flex-1"}`}
-      >
+      <div className="flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)] py-8">
         <Spinner size={16} />
         <span>{t("libraryLoading")}</span>
       </div>
@@ -228,324 +256,148 @@ export function LibraryView({
   }
 
   return (
-    <div className={compact ? undefined : "flex-1 min-h-0 overflow-y-auto p-5"}>
-      <div className={compact ? "space-y-3" : "max-w-[920px] mx-auto space-y-4"}>
-        {!compact && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          {!compact && (
-            <div className="flex items-center gap-2">
-              <FolderOpen className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
-              <h2 className="text-h1 text-[var(--text-primary)]">{t("libraryTitle")}</h2>
-            </div>
-          )}
-          <div className={compact ? "w-full overflow-x-auto" : undefined}>
-          <SegmentedControl<"active" | "pinned" | "archived" | "trash">
-            ariaLabel="Library filter"
-            size="xs"
-            value={tab}
-            onChange={setTab}
-            options={[
-              {
-                value: "active",
-                label: compact ? t("libraryAllTab") : `${t("libraryAllTab")} (${items.filter((i) => !i.trashed && !isArchived(i)).length})`,
-              },
-              {
-                value: "pinned",
-                label: compact ? t("libraryPinnedTab") : `${t("libraryPinnedTab")} (${items.filter((i) => !i.trashed && !isArchived(i) && i.pinned).length})`,
-              },
-              {
-                value: "archived",
-                label: compact ? t("libraryArchivedTab") : `${t("libraryArchivedTab")} (${items.filter((i) => isArchived(i)).length})`,
-              },
-              {
-                value: "trash",
-                label: compact ? t("libraryTrashTab") : `${t("libraryTrashTab")} (${items.filter((i) => i.trashed).length})`,
-              },
-            ]}
-          />
-          </div>
+    <div className="space-y-3">
+      {actionNotice && (
+        <div
+          role="status"
+          className="px-3 py-2 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-primary)]"
+        >
+          {actionNotice}
         </div>
-        )}
+      )}
 
-        {!compact && (
-        <SearchInput
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t("librarySearchPlaceholder")}
-          shortcutHint=""
-        />
-        )}
+      {actionError && (
+        <div
+          role="alert"
+          className="px-3 py-2 rounded-[var(--radius-md)] border border-[var(--status-danger-dot)] bg-[var(--status-danger-bg)] text-caption text-[var(--status-danger-fg)]"
+        >
+          {actionError}
+        </div>
+      )}
 
-        {actionNotice && (
-          <div
-            role="status"
-            className="px-3 py-2 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-primary)]"
-          >
-            {actionNotice}
-          </div>
-        )}
-
-        {actionError && (
-          <div
-            role="alert"
-            className="px-3 py-2 rounded-[var(--radius-md)] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-caption text-[var(--status-danger-fg)]"
-          >
-            {actionError}
-          </div>
-        )}
-
-        {rows.length === 0 ? (
-          compact ? (
-            <p className="py-6 text-center text-caption text-[var(--text-tertiary)]">
-              {t("libraryEmpty")}
-            </p>
-          ) : (
-            <Card className="p-8 text-center text-body-sm text-[var(--text-secondary)]">
-              {t("libraryEmpty")}
-            </Card>
-          )
-        ) : (
-          <ul className={compact ? "bs-lib-list" : "space-y-2"}>
-            {rows.map((item) => {
-              const archived = isArchived(item);
-              const purgeLabel = archived
-                ? formatPurgeCountdownLabel(item.archivePurgeAt, t)
-                : item.trashed
-                  ? formatPurgeCountdownLabel(item.trashPurgeAt, t)
-                  : null;
-              const toPreviewTarget = (row: LibraryItem): PreviewDocumentTarget => ({
-                id: row.id,
-                libraryItemId: row.id,
-                assetSha256: row.assetSha256 ?? undefined,
-                name: row.name,
-                mimeType: row.mimeType || inferDownloadMimeType(row),
-                sizeLabel: row.sizeLabel,
-                sourceLabel: row.sourceLabel,
+      {rows.length === 0 ? (
+        <p className="py-6 text-center text-caption text-[var(--text-tertiary)]">
+          {t("libraryEmpty")}
+        </p>
+      ) : (
+        <ul className="bs-lib-list">
+          {rows.map((item) => {
+            const archived = isArchived(item);
+            const canPreview = Boolean(onPreviewDocument) && !archived;
+            const tip = [item.sourceLabel, item.sizeLabel, item.updatedAt]
+              .filter(Boolean)
+              .join(" · ");
+            const toPreviewTarget = (row: LibraryItem): PreviewDocumentTarget => ({
+              id: row.id,
+              libraryItemId: row.id,
+              assetSha256: row.assetSha256 ?? undefined,
+              name: row.name,
+              mimeType: row.mimeType || inferDownloadMimeType(row),
+              sizeLabel: row.sizeLabel,
+              sourceLabel: row.sourceLabel,
+            });
+            const previewItem = () => {
+              const target = toPreviewTarget(item);
+              const gallery =
+                classifyAttachmentKind(target.name, target.mimeType) === "image"
+                  ? rows.flatMap((row) => {
+                      if (isArchived(row)) return [];
+                      const rowTarget = toPreviewTarget(row);
+                      return classifyAttachmentKind(rowTarget.name, rowTarget.mimeType) === "image"
+                        ? [rowTarget]
+                        : [];
+                    })
+                  : undefined;
+              onPreviewDocument?.({
+                ...target,
+                gallery: gallery && gallery.length > 1 ? gallery : undefined,
               });
-              const previewItem = () => {
-                const target = toPreviewTarget(item);
-                const gallery =
-                  classifyAttachmentKind(target.name, target.mimeType) === "image"
-                    ? rows.flatMap((row) => {
-                        if (isArchived(row)) return [];
-                        const rowTarget = toPreviewTarget(row);
-                        return classifyAttachmentKind(rowTarget.name, rowTarget.mimeType) === "image"
-                          ? [rowTarget]
-                          : [];
-                      })
-                    : undefined;
-                onPreviewDocument?.({
-                  ...target,
-                  gallery: gallery && gallery.length > 1 ? gallery : undefined,
-                });
-              };
-              if (compact) {
-                const canPreview = Boolean(onPreviewDocument) && !archived;
-                const tip = [item.sourceLabel, item.sizeLabel, item.updatedAt]
-                  .filter(Boolean)
-                  .join(" · ");
-                return (
-                  <li key={item.id} className="bs-lib-row" title={tip}>
-                    <button
-                      type="button"
-                      className="bs-lib-row-main"
-                      disabled={!canPreview}
-                      onClick={previewItem}
-                    >
-                      <span className="bs-lib-row-icon" data-kind={item.kind} aria-hidden="true">
-                        {item.kind === "spreadsheet" ? (
-                          <FileSpreadsheet strokeWidth={1.7} />
-                        ) : (
-                          <FileText strokeWidth={1.7} />
-                        )}
-                      </span>
-                      <span className="bs-lib-row-name">{item.name}</span>
-                      {item.pinned && !item.trashed && !archived && (
-                        <Pin className="bs-lib-row-pin" strokeWidth={2} aria-label={t("libraryPinnedBadge")} />
-                      )}
-                    </button>
-                    <span className="bs-lib-row-actions">
-                      {archived ? (
-                        <>
-                          <IconButton
-                            label={t("libraryDownloadLocalBtn")}
-                            size="sm"
-                            onClick={() => void handleDownloadLocal(item)}
-                          >
-                            <Download strokeWidth={1.75} />
-                          </IconButton>
-                          <IconButton
-                            label={t("libraryForwardBtn")}
-                            size="sm"
-                            disabled={
-                              enterprisePaused ||
-                              forwardableBots.length === 0 ||
-                              !api?.forwardLibraryItem
-                            }
-                            onClick={() => openForwardModal(item)}
-                          >
-                            <Send strokeWidth={1.75} />
-                          </IconButton>
-                        </>
-                      ) : item.trashed ? (
-                        <IconButton
-                          label={t("libraryRestoreBtn")}
-                          size="sm"
-                          disabled={enterprisePaused}
-                          onClick={() => void updateItem(item.id, { trashed: false })}
-                        >
-                          <RotateCcw strokeWidth={1.75} />
-                        </IconButton>
-                      ) : (
-                        <>
-                          <IconButton
-                            label={item.pinned ? t("libraryUnpinBtn") : t("libraryPinBtn")}
-                            size="sm"
-                            disabled={enterprisePaused}
-                            onClick={() => void updateItem(item.id, { pinned: !item.pinned })}
-                          >
-                            <Pin strokeWidth={1.75} />
-                          </IconButton>
-                          <IconButton
-                            label={t("libraryTrashBtn")}
-                            size="sm"
-                            disabled={enterprisePaused}
-                            onClick={() => void updateItem(item.id, { trashed: true, pinned: false })}
-                          >
-                            <Trash2 strokeWidth={1.75} />
-                          </IconButton>
-                        </>
-                      )}
-                    </span>
-                  </li>
-                );
-              }
-              return (
-                <Card
-                  key={item.id}
-                  className="p-3.5 flex flex-wrap items-center justify-between gap-3"
+            };
+            return (
+              <li key={item.id} className="bs-lib-row" title={tip}>
+                <button
+                  type="button"
+                  className="bs-lib-row-main"
+                  disabled={!canPreview}
+                  onClick={previewItem}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span
-                      className="bs-card-icon"
-                      data-tone={item.kind === "spreadsheet" ? "success" : "info"}
-                    >
-                      {item.kind === "spreadsheet" ? (
-                        <FileSpreadsheet strokeWidth={1.75} />
-                      ) : (
-                        <FileText strokeWidth={1.75} />
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
-                          {item.name}
-                        </span>
-                        {item.pinned && !item.trashed && !archived && (
-                          <Badge tone="accent" size="sm">
-                            {t("libraryPinnedBadge")}
-                          </Badge>
-                        )}
-                        {archived && (
-                          <Badge tone="neutral" size="sm">
-                            {t("libraryArchivedBadge")}
-                          </Badge>
-                        )}
-                        {purgeLabel && (
-                          <Badge tone="warning" size="sm">
-                            {purgeLabel}
-                          </Badge>
-                        )}
-                      </div>
-                      <div className="text-micro text-[var(--text-tertiary)] tabular-nums">
-                        {item.sourceLabel} · {item.sizeLabel} · {item.updatedAt}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {archived ? (
-                      <>
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          loading={downloadingId === item.id}
-                          leftIcon={<Download strokeWidth={1.75} />}
-                          onClick={() => void handleDownloadLocal(item)}
-                        >
-                          {t("libraryDownloadLocalBtn")}
-                        </Button>
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          disabled={
-                            enterprisePaused ||
-                            forwardableBots.length === 0 ||
-                            !api?.forwardLibraryItem
-                          }
-                          leftIcon={<Send strokeWidth={1.75} />}
-                          onClick={() => openForwardModal(item)}
-                        >
-                          {t("libraryForwardBtn")}
-                        </Button>
-                      </>
+                  <span className="bs-lib-row-icon" data-kind={item.kind} aria-hidden="true">
+                    {item.kind === "spreadsheet" ? (
+                      <FileSpreadsheet strokeWidth={1.7} />
                     ) : (
-                      <>
-                        {onPreviewDocument && (
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            leftIcon={<Eye strokeWidth={1.75} />}
-                            onClick={previewItem}
-                          >
-                            {t("previewOpenBtn")}
-                          </Button>
-                        )}
-                        {!item.trashed ? (
-                          <>
-                            <Button
-                              variant="secondary"
-                              size="xs"
-                              disabled={enterprisePaused}
-                              leftIcon={<Pin strokeWidth={1.75} />}
-                              onClick={() => void updateItem(item.id, { pinned: !item.pinned })}
-                            >
-                              {item.pinned ? t("libraryUnpinBtn") : t("libraryPinBtn")}
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={enterprisePaused}
-                              leftIcon={<Trash2 strokeWidth={1.75} />}
-                              onClick={() =>
-                                void updateItem(item.id, { trashed: true, pinned: false })
-                              }
-                            >
-                              {t("libraryTrashBtn")}
-                            </Button>
-                          </>
-                        ) : (
-                          <Button
-                            variant="primary"
-                            size="xs"
-                            disabled={enterprisePaused}
-                            leftIcon={<RotateCcw strokeWidth={1.75} />}
-                            onClick={() => void updateItem(item.id, { trashed: false })}
-                          >
-                            {t("libraryRestoreBtn")}
-                          </Button>
-                        )}
-                      </>
+                      <FileText strokeWidth={1.7} />
                     )}
-                  </div>
-                </Card>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                  </span>
+                  <span className="bs-lib-row-name">{item.name}</span>
+                  {item.pinned && !item.trashed && !archived && (
+                    <Pin
+                      className="bs-lib-row-pin"
+                      strokeWidth={2}
+                      aria-label={t("libraryPinnedBadge")}
+                    />
+                  )}
+                </button>
+                <span className="bs-lib-row-actions">
+                  {archived ? (
+                    <>
+                      <IconButton
+                        label={t("libraryDownloadLocalBtn")}
+                        size="sm"
+                        onClick={() => void handleDownloadLocal(item)}
+                      >
+                        <Download strokeWidth={1.75} />
+                      </IconButton>
+                      <IconButton
+                        label={t("libraryForwardBtn")}
+                        size="sm"
+                        disabled={
+                          enterprisePaused ||
+                          forwardableBots.length === 0 ||
+                          !api?.forwardLibraryItem
+                        }
+                        onClick={() => openForwardModal(item)}
+                      >
+                        <Send strokeWidth={1.75} />
+                      </IconButton>
+                    </>
+                  ) : item.trashed ? (
+                    <IconButton
+                      label={t("libraryRestoreBtn")}
+                      size="sm"
+                      disabled={enterprisePaused}
+                      onClick={() => void updateItem(item.id, { trashed: false })}
+                    >
+                      <RotateCcw strokeWidth={1.75} />
+                    </IconButton>
+                  ) : (
+                    <>
+                      <IconButton
+                        label={item.pinned ? t("libraryUnpinBtn") : t("libraryPinBtn")}
+                        size="sm"
+                        disabled={enterprisePaused}
+                        onClick={() => void updateItem(item.id, { pinned: !item.pinned })}
+                      >
+                        <Pin strokeWidth={1.75} />
+                      </IconButton>
+                      <IconButton
+                        label={t("libraryTrashBtn")}
+                        size="sm"
+                        disabled={enterprisePaused}
+                        onClick={() =>
+                          void updateItem(item.id, { trashed: true, pinned: false })
+                        }
+                      >
+                        <Trash2 strokeWidth={1.75} />
+                      </IconButton>
+                    </>
+                  )}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
-      {/* Forward Archived File to Another Bot Modal */}
       <Modal
         open={Boolean(forwardTarget)}
         onOpenChange={(open) => {
@@ -591,7 +443,9 @@ export function LibraryView({
           )}
 
           {forwardableBots.length === 0 ? (
-            <p className="text-caption text-[var(--text-tertiary)]">{t("libraryForwardNoBots")}</p>
+            <p className="text-caption text-[var(--text-tertiary)]">
+              {t("libraryForwardNoBots")}
+            </p>
           ) : (
             <label className="block space-y-1">
               <span className="text-caption font-medium text-[var(--text-secondary)]">
