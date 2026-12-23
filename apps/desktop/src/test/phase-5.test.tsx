@@ -265,6 +265,7 @@ function createMockBridge(overrides: Partial<HostBridge> = {}): HostBridge {
       fromCache: false,
       byteSize: 128,
     }),
+    assetApplications: vi.fn().mockResolvedValue([]),
     openAsset: vi.fn().mockResolvedValue({ path: "/tmp/open-asset/report.pdf", mode: "default" }),
     ...overrides,
   };
@@ -461,7 +462,8 @@ describe("Phase 5 — Real Spec 003 CLI Contract, Local Services, Updater & FP-1
 
     const bytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
     render(<AssetActions fileName="report.pdf" bytes={bytes} locale="en-US" bridge={bridge} />);
-    fireEvent.click(screen.getByRole("button", { name: /Open With/i }));
+    fireEvent.keyDown(screen.getByRole("button", { name: /Open With/i }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Choose another application/i }));
     await waitFor(() => {
       expect(bridge.openAsset).toHaveBeenCalledWith(
         expect.objectContaining({ fileName: "report.pdf", mode: "open_with" }),

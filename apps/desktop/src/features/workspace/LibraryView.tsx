@@ -312,16 +312,16 @@ export function LibraryView({
                 : item.trashed
                   ? formatPurgeCountdownLabel(item.trashPurgeAt, t)
                   : null;
+              const previewItem = () => onPreviewDocument?.({
+                id: item.id,
+                libraryItemId: item.id,
+                assetSha256: item.assetSha256 ?? undefined,
+                name: item.name,
+                mimeType: item.mimeType || inferDownloadMimeType(item),
+                sizeLabel: item.sizeLabel,
+                sourceLabel: item.sourceLabel,
+              });
               if (compact) {
-                const previewItem = () =>
-                  onPreviewDocument?.({
-                    id: item.id,
-                    assetSha256: item.assetSha256 ?? item.id,
-                    name: item.name,
-                    mimeType: inferDownloadMimeType(item),
-                    sizeLabel: item.sizeLabel,
-                    sourceLabel: item.sourceLabel,
-                  });
                 const canPreview = Boolean(onPreviewDocument) && !archived;
                 const tip = [item.sourceLabel, item.sizeLabel, item.updatedAt]
                   .filter(Boolean)
@@ -478,16 +478,7 @@ export function LibraryView({
                             variant="secondary"
                             size="xs"
                             leftIcon={<Eye strokeWidth={1.75} />}
-                            onClick={() =>
-                              onPreviewDocument({
-                                id: item.id,
-                                assetSha256: item.assetSha256 ?? item.id,
-                                name: item.name,
-                                mimeType: inferDownloadMimeType(item),
-                                sizeLabel: item.sizeLabel,
-                                sourceLabel: item.sourceLabel,
-                              })
-                            }
+                            onClick={previewItem}
                           >
                             {t("previewOpenBtn")}
                           </Button>

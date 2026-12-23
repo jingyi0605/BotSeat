@@ -95,7 +95,7 @@ import {
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import type { BotSummary, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
-import { DurableSendProvider, useDurableSend } from "../stores/durable-send";
+import { DurableSendProvider, useDurableSend, type IncomingAttachmentFile } from "../stores/durable-send";
 import {
   isVisibleActiveRun,
   resolveBotDirectChannelId,
@@ -680,7 +680,9 @@ export function WorkspaceShell({
   const [shortcutRecording, setShortcutRecording] = useState(false);
   const [stopBranchSignal, setStopBranchSignal] = useState(0);
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
-  const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string } | null>(null);
+  useEffect(() => { setPreviewDoc(null); }, [selectedChannelId, session?.authScope]);
+  const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string; file?: IncomingAttachmentFile } | null>(null);
+  const consumePrompt = useCallback(() => setQueuedPrompt(null), []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [featureSettingsSeq, setFeatureSettingsSeq] = useState(0);
   const [deepLinkSettingsTab, setDeepLinkSettingsTab] = useState<SettingsTabId | null>(null);
@@ -1966,6 +1968,7 @@ export function WorkspaceShell({
             }
             stopBranchSignal={stopBranchSignal}
             queuedPrompt={queuedPrompt}
+            onPromptConsumed={consumePrompt}
             onOpenActivity={openBotActivity}
             onActivityRunsChange={reconcileChannelActiveRuns}
             onOpenStoragePlugins={() => {
@@ -2123,7 +2126,15 @@ export function WorkspaceShell({
         bridge={bridge}
         onFollowUp={(doc, question) => {
           setActiveSection("chat");
-          setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}` });
+          doc.onReply?.();
+          let file: IncomingAttachmentFile | undefined;
+          if (doc.libraryItemId && doc.bytes) {
+            const { name, mimeType, bytes, assetSha256 } = doc;
+            file = assetSha256
+              ? { name, mimeType, kind: "preuploaded", uploadedAssetSha256: assetSha256, byteSize: bytes.byteLength }
+              : { name, mimeType, bytes };
+          }
+          setQueuedPrompt({ id: Date.now(), text: `[${doc.name}] ${question}`, file });
         }}
       />
 

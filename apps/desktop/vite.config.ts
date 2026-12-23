@@ -5,6 +5,7 @@ import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
   base: "./",
+  worker: { format: "es" },
   server: {
     host: "0.0.0.0",
     proxy: process.env.VITE_DEV_API_PROXY
@@ -30,6 +31,8 @@ export default defineConfig({
     target: "es2022",
   },
   optimizeDeps: {
+    // Discover worker-only dependencies before the first preview opens.
+    include: ["mammoth/mammoth.browser.js", "xlsx", "jszip", "@xmldom/xmldom"],
     esbuildOptions: {
       target: "es2022",
     },

@@ -104,21 +104,25 @@ function ComposerImageAttachment({
 function ComposerFileAttachment({
   file,
   labels,
+  onOpen,
   onRemove,
 }: {
   file: IncomingAttachmentFile;
   labels: AttachmentLabels;
+  onOpen?: () => void;
   onRemove: () => void;
 }) {
   const size = formatAttachmentSize(getIncomingAttachmentByteSize(file));
   const source = file.kind === "preuploaded" ? file.sourceLabel : undefined;
   return (
     <div className="bs-composer-file group/file" data-composer-file="">
+      <button className="flex items-center gap-2 text-left min-w-0 flex-1" type="button" disabled={!onOpen} onClick={onOpen} aria-label={labels.open(file.name)}>
       <FileGlyph variant={fileGlyphVariant(file.name, file.mimeType)} />
       <div className="flex min-w-0 flex-1 flex-col gap-px">
         <div className="bs-attachment-name">{file.name}</div>
         <div className="bs-attachment-meta">{source ? `${size} · ${source}` : size}</div>
       </div>
+      </button>
       <RemoveAttachmentButton label={labels.remove(file.name)} onClick={onRemove} />
     </div>
   );
@@ -151,6 +155,7 @@ export function ComposerAttachmentTray({
         ) : (
           <ComposerFileAttachment
             file={file}
+            onOpen={onOpen ? () => onOpen(file, index) : undefined}
             key={`${file.name}-${index}`}
             labels={labels}
             onRemove={() => onRemove(index)}

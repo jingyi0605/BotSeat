@@ -6,6 +6,8 @@ export type AttachmentMediaKind =
   | "pdf"
   | "spreadsheet"
   | "docx"
+  | "slides"
+  | "markdown"
   | "image"
   | "audio"
   | "video"
@@ -27,6 +29,9 @@ export interface AttachmentValidationResult {
 export function classifyAttachmentKind(fileName: string, mimeType = ""): AttachmentMediaKind {
   const lowerName = fileName.toLowerCase();
   const lowerMime = mimeType.toLowerCase();
+  const mime = lowerMime.split(";")[0].trim();
+  if (/\.(md|markdown|mdx)$/.test(lowerName) || /^text\/(x-)?markdown$/.test(mime)) return "markdown";
+  if (lowerName.endsWith(".pptx") || mime.endsWith("presentationml.presentation")) return "slides";
 
   if (lowerMime === "application/pdf" || lowerName.endsWith(".pdf")) return "pdf";
   if (
@@ -48,12 +53,13 @@ export function classifyAttachmentKind(fileName: string, mimeType = ""): Attachm
   }
   if (
     lowerMime.startsWith("image/") ||
-    /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/.test(lowerName)
+    /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|tiff?)$/.test(lowerName)
   ) {
     return "image";
   }
   if (
-    /\.(ts|tsx|js|jsx|mjs|cjs|rs|py|go|json|yaml|yml|md|sql|sh|css|html|toml|txt|log|diff|patch|xml|ini|env)$/.test(
+    mime === "application/json" ||
+    /\.(ts|tsx|js|jsx|mjs|cjs|rs|py|go|json|yaml|yml|sql|sh|bash|css|html?|toml|txt|log|diff|patch|xml|ini|env|c|h|cpp|java|swift|rb)$/.test(
       lowerName,
     )
   ) {
@@ -68,10 +74,10 @@ export function classifyAttachmentKind(fileName: string, mimeType = ""): Attachm
   if (/\.(mp3|wav|ogg|m4a|flac|opus|aac)$/.test(lowerName)) {
     return "audio";
   }
-  if (/\.(mp4|webm|mov|mkv|m4v)$/.test(lowerName)) {
+  if (/\.(mp4|webm|mov|mkv|m4v|avi)$/.test(lowerName)) {
     return "video";
   }
-  return "other";
+  return mime.startsWith("text/") ? "code" : "other";
 }
 
 /**

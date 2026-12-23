@@ -155,6 +155,21 @@ describe("attachment visuals", () => {
 });
 
 describe("chat composer attachments", () => {
+  it("appends a library follow-up to the draft once with the referenced attachment", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const { bots } = await api.getClientBootstrap();
+    const props = { api, bots, channelId: "attachments", channelTitle: "Atlas", locale: "en-US", enterprisePaused: false, isEnterprise: false } as const;
+    const queuedPrompt = { id: 123, text: "Explain the file", file: {
+      name: "report.md", mimeType: "text/markdown", kind: "preuploaded" as const, uploadedAssetSha256: "c".repeat(64), byteSize: 20,
+    } };
+    const view = render(<TooltipProvider><ChatView {...props} /></TooltipProvider>);
+    const input = await screen.findByPlaceholderText(/Atlas/);
+    fireEvent.change(input, { target: { value: "Existing draft" } });
+    view.rerender(<TooltipProvider><ChatView {...props} queuedPrompt={queuedPrompt} /></TooltipProvider>);
+    view.rerender(<TooltipProvider><ChatView {...props} queuedPrompt={{ ...queuedPrompt }} /></TooltipProvider>);
+    expect(input).toHaveValue("Existing draft\nExplain the file");
+    expect(within(screen.getByTestId("composer-attachment-tray")).getAllByText("report.md")).toHaveLength(1);
+  });
   it("pastes images and files into the composer as thumbnails and glyph cards", async () => {
     const api = new DemoWorkspaceApi("personal");
     const previews: PreviewDocumentTarget[] = [];

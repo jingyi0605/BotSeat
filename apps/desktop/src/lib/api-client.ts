@@ -482,7 +482,7 @@ export interface WorkspaceApi {
     fileName: string,
     html: string,
   ): Promise<{ sha256: string; fileName: string }>;
-  downloadAsset(sha256OrUrl: string): Promise<Uint8Array>;
+  downloadAsset(sha256OrUrl: string, options?: { refresh?: boolean }): Promise<Uint8Array>;
   transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }>;
   cancelRun(runId: string): Promise<ChatStopResult>;
   stopChannelRound(channelId: string, expectedRunIds: string[]): Promise<ChatStopResult>;
@@ -1080,12 +1080,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const attachments = rawAttachments
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
       .map((a) => {
-        const sha256 =
-          typeof a.sha256 === "string"
-            ? a.sha256
-            : typeof a.assetSha256 === "string"
-              ? a.assetSha256
-              : undefined;
+        const ref = a.assetRef ?? a.asset_ref;
+        const sha256 = [a.sha256, a.assetSha256, a.asset_sha256].find(
+          (value): value is string => typeof value === "string" && value.length > 0,
+        ) ?? (typeof ref === "string" ? /^asset:([a-f0-9]{64})$/.exec(ref)?.[1] : undefined);
         return {
           id: String(a.id ?? sha256 ?? a.fileName ?? a.name ?? "att"),
           sha256,
@@ -1364,19 +1362,27 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return { sha256: meta.sha256, fileName: meta.fileName ?? fileName };
   }
 
-  async downloadAsset(sha256OrUrl: string): Promise<Uint8Array> {
+  async downloadAsset(sha256OrUrl: string, options?: { refresh?: boolean }): Promise<Uint8Array> {
     const url =
       sha256OrUrl.startsWith("http://") || sha256OrUrl.startsWith("https://")
         ? sha256OrUrl
         : sha256OrUrl.startsWith("/")
           ? `${this.baseUrl}${sha256OrUrl}`
           : `${this.baseUrl}/api/v0/assets/${encodeURIComponent(sha256OrUrl)}`;
+    const base = new URL(this.baseUrl || "/", globalThis.location?.href ?? "http://localhost");
+    const target = new URL(url, base);
+    if (target.origin !== base.origin || target.username || target.password) {
+      throw new BotSeatApiError({ status: 403, code: "untrusted_asset_url", message: "Invalid attachment origin" });
+    }
     const headers: Record<string, string> = {};
     const token = this.getToken();
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    const res = await this.fetchImpl(url, { method: "GET", headers });
+    const res = await this.fetchImpl(target.href, {
+      method: "GET", headers, redirect: "error", credentials: "include",
+      ...(options?.refresh ? { cache: "no-store" } : {}),
+    });
     if (res.status === 401) {
       this.onUnauthorized?.();
       throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });

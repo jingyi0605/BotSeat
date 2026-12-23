@@ -239,8 +239,19 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
     await screen.findByTestId("preview-spreadsheet-view");
     expect(downloadSpy).toHaveBeenCalledWith("lib-2");
     const cell = await screen.findByText("186400");
-    fireEvent.click(cell);
-    await screen.findByText(/Cell copied: 186400/);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      fireEvent.click(cell);
+      expect(writeText).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Copy selection" }));
+      await screen.findByText(/Cell copied: 186400/);
+      expect(writeText).toHaveBeenCalledWith("186400");
+    } finally {
+      if (previous) Object.defineProperty(navigator, "clipboard", previous);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
 
     // Preview-side follow-up composer
     fireEvent.change(screen.getByPlaceholderText(/Ask the Bot a follow-up/), {

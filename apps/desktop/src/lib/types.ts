@@ -1331,6 +1331,9 @@ export interface UploadedAssetMeta {
 }
 
 export interface PreviewDocumentTarget {
+  libraryItemId?: string;
+  gallery?: PreviewDocumentTarget[];
+  onReply?: () => void;
   id: string;
   assetSha256?: string;
   name: string;

@@ -86,6 +86,7 @@ import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
 import { conversationTargets, useConversationStop } from "./ConversationStop";
 import {
   ComposerAttachmentTray,
+  isImageAttachment,
   attachmentCaption,
   MessageAttachments,
   PendingMessageAttachments,
@@ -240,7 +241,8 @@ export interface ChatViewProps {
   /** Optional preview opener injected by the shell. */
   onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
   /** Optional follow-up draft pushed from the preview modal. */
-  queuedPrompt?: { id: number; text: string } | null;
+  queuedPrompt?: { id: number; text: string; file?: IncomingAttachmentFile } | null;
+  onPromptConsumed?: () => void;
   /** Opens the inspector's activity log for a bot (clicked from the live status row). */
   onOpenActivity?: (target: { botId: string; runId: string | null }) => void;
   /** Syncs the polled channel activity back to workspace-level activeRuns state. */
@@ -278,6 +280,7 @@ export function ChatView({
   renderPresentation,
   onPreviewAttachment,
   queuedPrompt,
+  onPromptConsumed,
   onOpenActivity,
   onActivityRunsChange,
   onOpenStoragePlugins,
@@ -828,11 +831,21 @@ export function ChatView({
         : undefined;
 
   // Populate composer when preview drawer submits a follow-up question
+  const consumedPrompt = useRef<number | null>(null);
   useEffect(() => {
-    if (queuedPrompt?.text) {
-      setDraft(queuedPrompt.text);
+    if (!queuedPrompt?.text || consumedPrompt.current === queuedPrompt.id) return;
+    consumedPrompt.current = queuedPrompt.id;
+    setDraft(current => current ? current + "\n" + queuedPrompt.text : queuedPrompt.text);
+    const file = queuedPrompt.file;
+    if (file) {
+      const size = file.kind === "preuploaded" ? file.byteSize : file.bytes.byteLength;
+      const result = validateAttachmentBatch(pendingFilesRef.current.length, [{ name: file.name, size, type: file.mimeType }]);
+      if (result.ok) setPendingFiles(current => [...current, file]);
+      else setAttachError(translate(locale, result.errors[0]?.code === "TOO_MANY_ATTACHMENTS" ? "attachLimitTooMany"
+        : result.errors[0]?.code === "VIDEO_TOO_LARGE" ? "attachLimitVideoTooLarge" : "attachLimitFileTooLarge"));
     }
-  }, [queuedPrompt]);
+    onPromptConsumed?.();
+  }, [queuedPrompt, onPromptConsumed, locale]);
 
   useEffect(() => {
     setContextMenu(null);
@@ -1242,13 +1255,12 @@ export function ChatView({
   };
 
   const previewPendingFile = (file: IncomingAttachmentFile, index: number) => {
-    if (file.kind === "preuploaded") return;
     onPreviewAttachment?.({
       id: `composer-${index}-${file.name}`,
       name: file.name,
       mimeType: file.mimeType,
-      sizeLabel: formatByteSize(file.bytes.byteLength),
-      bytes: file.bytes,
+      sizeLabel: formatByteSize(file.kind === "preuploaded" ? file.byteSize : file.bytes.byteLength),
+      ...(file.kind === "preuploaded" ? { assetSha256: file.uploadedAssetSha256 } : { bytes: file.bytes }),
     });
   };
 
@@ -1494,6 +1506,11 @@ export function ChatView({
             onPreviewAttachment
               ? (att) =>
                   onPreviewAttachment({
+                    onReply: options.interactive ? () => handleReplyMessage(msg) : undefined,
+                    gallery: isImageAttachment(att.name, att.mimeType)
+                      ? msg.attachments?.filter((file) => isImageAttachment(file.name, file.mimeType))
+                          .map((file) => ({ ...file, assetSha256: file.sha256, sizeLabel: formatByteSize(file.byteSize) }))
+                      : undefined,
                     id: att.id,
                     assetSha256: att.sha256,
                     name: att.name,

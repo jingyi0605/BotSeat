@@ -1,841 +1,598 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ChevronLeft,
   ChevronRight,
   Download,
-  FileText,
+  Maximize2,
+  Reply,
   RotateCw,
+  RotateCcw,
   Send,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { Badge, Button, Input, Modal, Spinner } from "../../components/ui";
+import { Button, Input, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { classifyAttachmentKind } from "../../lib/attachments";
 import type { HostBridge } from "../../lib/host-bridge";
 import type { AppearanceMode, Locale } from "../../lib/theme";
-import type { PreviewDocumentTarget } from "../../lib/types";
-import { AssetActions } from "./AssetActions";
+import type { PreviewDocumentTarget as Target } from "../../lib/types";
+import { AssetActions, bytesToBase64 } from "./AssetActions";
 import { RichMarkdown } from "./RichMarkdown";
+import { OfficeView } from "./OfficeView";
+import { PdfView } from "./PdfView";
+import "./preview.css";
 
-const LazyHtmlPreviewBlock = lazy(() =>
+export { PDF_WORKER_SRC } from "./PdfView";
+export { sanitizeDocxHtml } from "./docx-html";
+
+const HtmlView = lazy(() =>
   import("../rich/HtmlPreviewBlock").then((m) => ({ default: m.HtmlPreviewBlock })),
 );
 
-const SHEET_PAGE_SIZE = 200;
-
-export const PDF_WORKER_SRC = pdfWorkerUrl;
-
 export interface AttachmentPreviewModalProps {
-  doc: PreviewDocumentTarget | null;
+  doc: Target | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   locale: Locale;
   appearance: AppearanceMode;
   api?: WorkspaceApi | null;
   bridge?: HostBridge;
-  onFollowUp?: (doc: PreviewDocumentTarget, question: string) => void;
+  onFollowUp?: (doc: Target, question: string) => void;
 }
 
-interface ParsedSheet {
-  name: string;
-  headers: string[];
-  rows: string[][];
-  totalRows: number;
+interface Resource {
+  bytes?: Uint8Array;
+  url?: string;
+  failure?: { key: AppMessageKey; status?: number };
+  librarySha?: string;
+}
+type Load = (doc: Target, refresh?: boolean) => Promise<Resource>;
+
+function downloadFailure(error: unknown): Resource {
+  const { status, code } = (error ?? {}) as { status?: number; code?: string };
+  const key = code === "untrusted_asset_url" ? "previewUntrustedUrl"
+    : status === 401 ? "previewSessionExpired"
+    : status === 403 ? "previewAccessDenied"
+    : status === 404 ? "previewAssetMissing"
+    : "previewDownloadFailed";
+  return { failure: { key, status } };
 }
 
-interface PdfDocumentLike {
-  numPages: number;
-  getPage(pageNumber: number): Promise<{
-    getViewport(opts: { scale: number }): { width: number; height: number };
-    render(opts: {
-      canvasContext: CanvasRenderingContext2D;
-      viewport: { width: number; height: number };
-      canvas: HTMLCanvasElement;
-    }): { promise: Promise<void>; cancel?: () => void };
-  }>;
-  destroy?: () => Promise<void> | void;
+function useResource(doc: Target, load: Load, attempt = 0) {
+  const [resource, setResource] = useState<Resource>();
+  const lastAttempt = useRef(0);
+  useEffect(() => {
+    let active = true;
+    const refresh = lastAttempt.current !== attempt;
+    lastAttempt.current = attempt;
+    if (refresh) setResource(undefined);
+    void load(doc, refresh).then((value) => {
+      if (active) setResource(value);
+    });
+    return () => {
+      active = false;
+    };
+  }, [doc, load, attempt]);
+  return resource;
 }
 
-const ALLOWED_DOCX_TAGS = new Set([
-  "p",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "ul",
-  "ol",
-  "li",
-  "strong",
-  "em",
-  "b",
-  "i",
-  "u",
-  "br",
-  "table",
-  "thead",
-  "tbody",
-  "tr",
-  "th",
-  "td",
-  "blockquote",
-  "code",
-  "pre",
-  "a",
-]);
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function isSafeHref(raw: string): boolean {
-  const trimmed = raw.trim();
-  return /^(https?:\/\/|mailto:)/i.test(trimmed);
-}
-
-/**
- * Strict DOM whitelist sanitizer for `mammoth.convertToHtml` output.
- * Preserves structural headings, lists, emphasis, and tables while stripping
- * scripts, styles, iframes, images with arbitrary schemes, and all event handlers.
- */
-export function sanitizeDocxHtml(rawHtml: string): string {
-  if (typeof DOMParser === "undefined") {
-    return `<p>${escapeHtml(rawHtml.replace(/<[^>]+>/g, " ").trim())}</p>`;
-  }
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(rawHtml, "text/html");
-
-  const serializeNode = (node: Node): string => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      return escapeHtml(node.textContent ?? "");
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) {
-      return "";
-    }
-    const el = node as HTMLElement;
-    const tag = el.tagName.toLowerCase();
-    if (tag === "script" || tag === "style" || tag === "iframe" || tag === "object") {
-      return "";
-    }
-    const childrenHtml = Array.from(el.childNodes).map(serializeNode).join("");
-    if (!ALLOWED_DOCX_TAGS.has(tag)) {
-      return childrenHtml;
-    }
-    if (tag === "br") {
-      return "<br />";
-    }
-    if (tag === "a") {
-      const href = el.getAttribute("href") ?? "";
-      if (isSafeHref(href)) {
-        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${childrenHtml}</a>`;
-      }
-      return childrenHtml;
-    }
-    return `<${tag}>${childrenHtml}</${tag}>`;
-  };
-
-  return Array.from(doc.body.childNodes).map(serializeNode).join("");
-}
-
-/**
- * Full-format lazy-loaded document & media preview workbench (Spec 012 Task 3.1):
- * - Fetches remote/authenticated assets via `api.downloadAsset` (Bearer token)
- * - PDF: configures local `pdf.worker.min.mjs`, keeps `<canvas>` mounted permanently,
- *   loads `PDFDocumentProxy` once per document, cancels stale renders, and destroys on unmount
- * - Excel / CSV / TSV: multi-sheet grid via dynamic `xlsx` with UTF-8 `codepage: 65001`,
- *   full column discovery, frozen headers, 200-row pagination, and click-to-copy cell
- * - DOCX: structured HTML via dynamic `mammoth.convertToHtml` + strict DOM whitelist sanitizer
- * - Image: zoom + 90-degree rotation + reset
- * - Audio / Video: native media playback via ObjectURL
- * - Code / Text / Markdown: syntax highlighted via `RichMarkdown`
- */
-export function AttachmentPreviewModal({
+function Thumbnail({
   doc,
-  open,
-  onOpenChange,
+  load,
+  current,
+  select,
+}: {
+  doc: Target;
+  load: Load;
+  current: boolean;
+  select: () => void;
+}) {
+  const resource = useResource(doc, load);
+  const ref = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (current) ref.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [current]);
+  return (
+    <button type="button" ref={ref} aria-current={current} aria-label={doc.name} onClick={select}>
+      {resource?.url ? <img src={resource.url} alt="" /> : <span>…</span>}
+    </button>
+  );
+}
+
+function Tool({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button type="button" className="bs-view-tool" title={label} aria-label={label} onClick={onClick}>
+      {children}
+    </button>
+  );
+}
+
+function ReadText({
+  bytes,
+  doc,
   locale,
   appearance,
-  api = null,
   bridge,
-  onFollowUp,
-}: AttachmentPreviewModalProps) {
+  api,
+}: AttachmentPreviewModalProps & { doc: Target; bytes?: Uint8Array }) {
+  const kind = classifyAttachmentKind(doc.name, doc.mimeType);
+  const value = useMemo(() => {
+    const text = bytes ? new TextDecoder().decode(bytes.subarray(0, 6000004)) : (doc.textContent ?? "");
+    if ((/\.json$/i.test(doc.name) || doc.mimeType.startsWith("application/json")) && text.length <= 200000) {
+      try {
+        return JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        return text;
+      }
+    }
+    return text;
+  }, [bytes, doc]);
+  const content = value.slice(0, 1500000);
+  const source = /\.(ts|tsx|js|jsx|py|rs|go|sql|html?|css|yaml|xml|java|cpp|sh)$/i.exec(doc.name)?.[1];
+  return (
+    <article className="bs-view-paper" data-testid={"preview-" + kind + "-view"}>
+      {value.length > content.length && <p role="status">{translate(locale, "previewClipped")}</p>}
+      {kind === "markdown" ? (
+        <RichMarkdown content={content} locale={locale} appearance={appearance} bridge={bridge} api={api} />
+      ) : source && content.length <= 200000 && !content.includes("```") ? (
+        <RichMarkdown
+          content={"```" + source + "\n" + content + "\n```"}
+          locale={locale}
+          appearance={appearance}
+          bridge={bridge}
+        />
+      ) : (
+        <pre>{content}</pre>
+      )}
+    </article>
+  );
+}
+
+export function imageBounds(
+  width: number,
+  height: number,
+  maxWidth: number,
+  maxHeight: number,
+  rotation: number,
+  zoom: number,
+) {
+  const swap = rotation % 180 !== 0;
+  const w = swap ? height : width;
+  const h = swap ? width : height;
+  const scale = zoom * Math.min(1, maxWidth / w, maxHeight / h);
+  return { boxWidth: w * scale, boxHeight: h * scale, width: width * scale, height: height * scale };
+}
+
+function ZoomImage({
+  name,
+  src,
+  zoom,
+  rotation,
+  toggle,
+  fail,
+}: {
+  name: string;
+  src: string;
+  zoom: number;
+  rotation: number;
+  toggle: () => void;
+  fail: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [view, setView] = useState({ width: 0, height: 0 });
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    const resize = () => setView({ width: node.clientWidth, height: node.clientHeight });
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const dimensions =
+    size.width && view.width
+      ? imageBounds(size.width, size.height, view.width, view.height, rotation, zoom)
+      : undefined;
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    node.scrollLeft = (node.scrollWidth - node.clientWidth) / 2;
+    node.scrollTop = (node.scrollHeight - node.clientHeight) / 2;
+  }, [zoom, rotation, size]);
+  return (
+    <div ref={ref} data-testid="preview-image-view" className="bs-image-fit">
+      <div style={{ width: dimensions?.boxWidth, height: dimensions?.boxHeight }}>
+        <img
+          src={src}
+          alt={name}
+          onError={fail}
+          onDoubleClick={toggle}
+          onLoad={({ currentTarget }) =>
+            setSize({ width: currentTarget.naturalWidth, height: currentTarget.naturalHeight })
+          }
+          style={{
+            width: dimensions?.width,
+            height: dimensions?.height,
+            transform: "translate(-50%, -50%) rotate(" + rotation + "deg)",
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function Viewer(
+  props: AttachmentPreviewModalProps & {
+    doc: Target;
+    load: Load;
+    gallery: Target[];
+    index: number;
+    select: (index: number) => void;
+  },
+) {
+  const { doc, locale, api, bridge, gallery, index, select, onOpenChange, onFollowUp, load } = props;
+  const [attempt, setAttempt] = useState(0);
+  const resource = useResource(doc, load, attempt);
+  const downloadLink = useRef<HTMLAnchorElement>(null);
+  const downloadOnSuccess = useRef(false);
+  useEffect(() => {
+    if (!resource || !downloadOnSuccess.current) return;
+    downloadOnSuccess.current = false;
+    if (resource.url) downloadLink.current?.click();
+  }, [resource]);
   const t = (key: AppMessageKey) => translate(locale, key);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [followUp, setFollowUp] = useState("");
-  const [copiedCell, setCopiedCell] = useState<string | null>(null);
-
-  // Resolved binary & text payloads keyed strictly to the current `doc` reference
-  const [resolvedBytesState, setResolvedBytesState] = useState<{
-    doc: PreviewDocumentTarget;
-    bytes: Uint8Array;
-  } | null>(null);
-  const [resolvedTextState, setResolvedTextState] = useState<{
-    doc: PreviewDocumentTarget;
-    text: string;
-  } | null>(null);
-  const resolvedBytes =
-    doc && resolvedBytesState?.doc === doc ? resolvedBytesState.bytes : (doc?.bytes ?? null);
-  const resolvedText =
-    doc && resolvedTextState?.doc === doc ? resolvedTextState.text : (doc?.textContent ?? null);
-
-  // Image / PDF zoom & rotation state
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [question, setQuestion] = useState("");
+  const [mediaError, setMediaError] = useState(false);
+  const kind = classifyAttachmentKind(doc.name, doc.mimeType);
+  const image = kind === "image";
+  const move = (step: number) => select((index + step + gallery.length) % gallery.length);
+  const close = () => onOpenChange(false);
+  const src = resource?.url;
+  const bytes = resource?.bytes;
+  const shell = useRef<HTMLDivElement>(null);
 
-  // PDF document & pagination state
-  const [pdfDoc, setPdfDoc] = useState<PdfDocumentLike | null>(null);
-  const [pdfPage, setPdfPage] = useState(1);
-  const [pdfPageCount, setPdfPageCount] = useState(1);
-  const [pdfFallbackText, setPdfFallbackText] = useState<string | null>(null);
-  const pdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const activeRenderTaskRef = useRef<{ cancel?: () => void } | null>(null);
-
-  // Spreadsheet multi-sheet + pagination state
-  const [sheets, setSheets] = useState<ParsedSheet[]>([]);
-  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
-  const [sheetPage, setSheetPage] = useState(0);
-
-  // DOCX sanitized structural HTML or text paragraphs
-  const [docxHtml, setDocxHtml] = useState<string | null>(null);
-  const [docxParagraphs, setDocxParagraphs] = useState<string[]>([]);
-
-  // Object URL for binary media preview & download
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
-
-  const mediaKind = useMemo(
-    () => (doc ? classifyAttachmentKind(doc.name, doc.mimeType) : "other"),
-    [doc],
-  );
-
-  // Step 1: Reset view state & resolve authenticated asset bytes when `doc` or `open` changes
   useEffect(() => {
-    setZoom(1);
-    setRotation(0);
-    setPdfDoc(null);
-    setPdfPage(1);
-    setPdfPageCount(1);
-    setPdfFallbackText(null);
-    setSheets([]);
-    setActiveSheetIdx(0);
-    setSheetPage(0);
-    setDocxHtml(null);
-    setDocxParagraphs([]);
-    setFollowUp("");
-    setCopiedCell(null);
-    setLoadError(null);
-    setResolvedBytesState(null);
-    setResolvedTextState(null);
-
-    if (!doc || !open) return;
-
-    // Raw HTML preview target uses `/api/v0/html-shell` directly without downloading assets.
-    if (typeof doc.htmlSource === "string") {
-      return;
-    }
-
-    let cancelled = false;
-    const assetKey =
-      doc.assetSha256 ??
-      (doc.url && !doc.url.startsWith("data:") && !doc.url.startsWith("blob:") ? doc.url : null);
-
-    if (doc.bytes) {
-      setResolvedBytesState({ doc, bytes: doc.bytes });
-      return;
-    }
-
-    if (assetKey && api) {
-      setLoading(true);
-      void api
-        .downloadAsset(assetKey)
-        .then((bytes) => {
-          if (cancelled) return;
-          setResolvedBytesState({ doc, bytes });
-          if (mediaKind === "code" && !doc.textContent) {
-            setResolvedTextState({ doc, text: new TextDecoder().decode(bytes) });
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            if (!doc.textContent && !doc.url) {
-              setLoadError(t("previewLoadFailed"));
-            }
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc, open, api, mediaKind]);
-
-  // Step 2: Manage ObjectURL lifecycle for binary media and downloads
-  useEffect(() => {
-    if (!doc || !open) {
-      setObjectUrl(null);
-      return;
-    }
-    let revokedUrl: string | null = null;
-    if (resolvedBytes && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-      const copy = new Uint8Array(resolvedBytes.byteLength);
-      copy.set(resolvedBytes);
-      revokedUrl = URL.createObjectURL(new Blob([copy], { type: doc.mimeType }));
-      setObjectUrl(revokedUrl);
-    } else if (doc.url && (doc.url.startsWith("data:") || doc.url.startsWith("blob:"))) {
-      setObjectUrl(doc.url);
-    } else {
-      setObjectUrl(null);
-    }
-    return () => {
-      if (revokedUrl) URL.revokeObjectURL(revokedUrl);
-    };
-  }, [doc, open, resolvedBytes]);
-
-  // Step 3: Lazy-load format parsers (Spreadsheet, DOCX, PDF document load — NOT per-page)
-  useEffect(() => {
-    if (!doc || !open) return;
-    let cancelled = false;
-    let loadedPdf: PdfDocumentLike | null = null;
-
-    const loadFormat = async () => {
-      if (mediaKind === "spreadsheet") {
-        if (!resolvedBytes && !resolvedText) return;
-        setLoading(true);
-        try {
-          const XLSX = await import("xlsx");
-          const wb = resolvedBytes
-            ? XLSX.read(resolvedBytes, { type: "array", codepage: 65001 })
-            : XLSX.read(resolvedText ?? "", { type: "string", codepage: 65001 });
-          const parsed: ParsedSheet[] = wb.SheetNames.map((name) => {
-            const sheet = wb.Sheets[name];
-            const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-              header: 1,
-              defval: "",
-            });
-            const rawHeaders = (matrix[0] ?? []).map((cell) => String(cell ?? ""));
-            const allRows = matrix.slice(1).map((row) => row.map((cell) => String(cell ?? "")));
-            const maxCols = Math.max(
-              rawHeaders.length,
-              ...allRows.map((row) => row.length),
-              0,
-            );
-            const headers = Array.from({ length: maxCols }, (_, i) => rawHeaders[i] || `Col ${i + 1}`);
-            return {
-              name,
-              headers,
-              rows: allRows,
-              totalRows: allRows.length,
-            };
-          });
-          if (!cancelled) {
-            setSheets(parsed);
-            setSheetPage(0);
-          }
-        } catch {
-          if (!cancelled) {
-            setSheets([]);
-            setLoadError(t("previewLoadFailed"));
-          }
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
-      } else if (mediaKind === "docx") {
-        if (!resolvedBytes && !resolvedText) return;
-        setLoading(true);
-        try {
-          if (resolvedBytes) {
-            const mammoth = await import("mammoth");
-            const copy = new Uint8Array(resolvedBytes.byteLength);
-            copy.set(resolvedBytes);
-            const result = await mammoth.convertToHtml({ arrayBuffer: copy.buffer });
-            const safeHtml = sanitizeDocxHtml(result.value);
-            if (!cancelled) {
-              setDocxHtml(safeHtml);
-              setDocxParagraphs([]);
-            }
-          } else if (resolvedText) {
-            const lines = resolvedText
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .filter(Boolean);
-            if (!cancelled) {
-              setDocxHtml(null);
-              setDocxParagraphs(lines);
-            }
-          }
-        } catch {
-          if (!cancelled) {
-            if (resolvedText) {
-              setDocxParagraphs(
-                resolvedText
-                  .split(/\r?\n/)
-                  .map((l) => l.trim())
-                  .filter(Boolean),
-              );
-            } else {
-              setLoadError(t("previewLoadFailed"));
-            }
-          }
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
-      } else if (mediaKind === "pdf") {
-        if (!resolvedBytes) {
-          if (resolvedText) {
-            setPdfPageCount(1);
-            setPdfFallbackText(resolvedText);
-          }
-          return;
-        }
-        setLoading(true);
-        try {
-          const pdfjs = await import("pdfjs-dist");
-          if (pdfjs.GlobalWorkerOptions) {
-            pdfjs.GlobalWorkerOptions.workerSrc = PDF_WORKER_SRC;
-          }
-          // Pass a fresh slice so transferring the ArrayBuffer to the PDF worker never detaches `resolvedBytes`
-          const loadingTask = pdfjs.getDocument({ data: resolvedBytes.slice() });
-          const pdf = (await loadingTask.promise) as unknown as PdfDocumentLike;
-          if (cancelled) {
-            void pdf.destroy?.();
-            return;
-          }
-          loadedPdf = pdf;
-          setPdfDoc(pdf);
-          setPdfPageCount(pdf.numPages);
-          setPdfFallbackText(null);
-        } catch {
-          if (!cancelled) {
-            setPdfDoc(null);
-            if (resolvedText) {
-              setPdfFallbackText(resolvedText);
-            } else {
-              setLoadError(t("previewLoadFailed"));
-            }
-          }
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
+    if (gallery.length < 2) return;
+    const keydown = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        (e.target as HTMLElement)?.closest?.("input,textarea,[role=menu]")
+      )
+        return;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        move(e.key === "ArrowLeft" ? -1 : 1);
       }
     };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  });
 
-    void loadFormat();
-    return () => {
-      cancelled = true;
-      if (loadedPdf) {
-        void loadedPdf.destroy?.();
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc, open, mediaKind, resolvedBytes, resolvedText]);
-
-  // Step 4: Render current PDF page onto the always-mounted `<canvas>` with renderTask cancellation
-  useEffect(() => {
-    if (!open || mediaKind !== "pdf" || !pdfDoc) return;
-    let cancelled = false;
-
-    const renderPage = async () => {
-      activeRenderTaskRef.current?.cancel?.();
-      activeRenderTaskRef.current = null;
-      const canvas = pdfCanvasRef.current;
-      if (!canvas) return;
-
-      try {
-        const page = await pdfDoc.getPage(Math.min(pdfPage, pdfDoc.numPages));
-        if (cancelled) return;
-        const viewport = page.getViewport({ scale: zoom });
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        const task = page.render({ canvasContext: ctx, viewport, canvas });
-        activeRenderTaskRef.current = task;
-        await task.promise;
-      } catch (err) {
-        const name = err instanceof Error ? err.name : "";
-        if (!cancelled && name !== "RenderingCancelledException") {
-          setLoadError(t("previewLoadFailed"));
-        }
-      } finally {
-        if (!cancelled) activeRenderTaskRef.current = null;
-      }
-    };
-
-    void renderPage();
-    return () => {
-      cancelled = true;
-      activeRenderTaskRef.current?.cancel?.();
-      activeRenderTaskRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, mediaKind, pdfDoc, pdfPage, zoom]);
-
-  const handleDownload = () => {
-    if (!doc) return;
-    const href = objectUrl ?? doc.url;
-    if (!href) return;
-    const a = document.createElement("a");
-    a.href = href;
-    a.download = doc.name;
-    a.click();
-  };
-
-  const handleFollowUpSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    if (!doc || !followUp.trim()) return;
-    onFollowUp?.(doc, followUp.trim());
-    setFollowUp("");
-    onOpenChange(false);
-  };
-
-  const activeSheet = sheets[activeSheetIdx] ?? null;
-  const sheetPageCount = activeSheet
-    ? Math.max(1, Math.ceil(activeSheet.totalRows / SHEET_PAGE_SIZE))
-    : 1;
-  const visibleSheetRows = activeSheet
-    ? activeSheet.rows.slice(sheetPage * SHEET_PAGE_SIZE, (sheetPage + 1) * SHEET_PAGE_SIZE)
-    : [];
-  const rowWindowStart = activeSheet && activeSheet.totalRows > 0 ? sheetPage * SHEET_PAGE_SIZE + 1 : 0;
-  const rowWindowEnd = activeSheet
-    ? Math.min(activeSheet.totalRows, (sheetPage + 1) * SHEET_PAGE_SIZE)
-    : 0;
+  function body() {
+    if (doc.htmlSource != null)
+      return (
+        <div data-testid="preview-html-shell-view">
+          <Suspense fallback={<Spinner size={18} />}>
+            <HtmlView html={doc.htmlSource} locale={locale} api={api} bridge={bridge} fullscreen />
+          </Suspense>
+        </div>
+      );
+    if (!resource)
+      return (
+        <div className="bs-view-status" data-testid="preview-loading-overlay">
+          <Spinner size={20} />
+          {t("previewLoading")}
+        </div>
+      );
+    if (resource.failure) {
+      const { key, status } = resource.failure;
+      return (
+        <div className="bs-view-status" role="alert">
+          {t(key)}{status ? ` (HTTP ${status})` : ""}
+          <Button size="sm" variant="secondary" onClick={() => setAttempt((n) => n + 1)}>
+            {t("retry")}
+          </Button>
+        </div>
+      );
+    }
+    if (mediaError)
+      return (
+        <div className="bs-view-status" role="alert">
+          {t("previewLoadFailed")}
+        </div>
+      );
+    if (kind === "pdf")
+      return <PdfView bytes={bytes} fallback={doc.textContent} locale={locale} zoom={zoom} />;
+    if (kind === "markdown" || kind === "code") return <ReadText {...props} bytes={bytes} />;
+    if (kind === "docx" && !bytes && doc.textContent)
+      return <article className="bs-view-paper bs-office-word">{doc.textContent}</article>;
+    if ((kind === "docx" || kind === "slides" || kind === "spreadsheet") && bytes)
+      return <OfficeView kind={kind} bytes={bytes} locale={locale} />;
+    if (image && src)
+      return (
+        <ZoomImage
+          name={doc.name}
+          src={src}
+          zoom={zoom}
+          rotation={rotation}
+          toggle={() => setZoom(zoom === 1 ? 2 : 1)}
+          fail={() => setMediaError(true)}
+        />
+      );
+    if (kind === "audio" && src)
+      return (
+        <div className="bs-view-status" data-testid="preview-audio-view">
+          <audio controls preload="metadata" src={src} onError={() => setMediaError(true)} />
+        </div>
+      );
+    if (kind === "video" && src)
+      return (
+        <div className="bs-view-status" data-testid="preview-video-view">
+          <video controls playsInline preload="metadata" src={src} onError={() => setMediaError(true)} />
+        </div>
+      );
+    return <div className="bs-view-status">{t("previewUnsupportedFormat")}</div>;
+  }
 
   return (
-    <Modal
-      open={open}
-      onOpenChange={onOpenChange}
-      title={doc?.name ?? t("previewOpenBtn")}
-      maxWidthClass="max-w-[880px]"
-      fullScreenOnMobile
-    >
-      {doc && (
-        <div className="space-y-4" data-testid="attachment-preview-modal">
-          {/* Top toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-hairline)]">
-            <div className="flex items-center gap-2 text-caption text-[var(--text-secondary)]">
-              <FileText className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-              <Badge tone="neutral" size="sm">
-                {typeof doc.htmlSource === "string" ? "HTML" : mediaKind.toUpperCase()}
-              </Badge>
-              {doc.sizeLabel && <span className="tabular-nums">{doc.sizeLabel}</span>}
-              {doc.sourceLabel && <span>· {doc.sourceLabel}</span>}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(mediaKind === "image" || mediaKind === "pdf") && (
-                <>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    leftIcon={<ZoomOut strokeWidth={1.75} />}
-                    onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
-                  >
-                    {t("previewZoomOut")}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    leftIcon={<ZoomIn strokeWidth={1.75} />}
-                    onClick={() => setZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
-                  >
-                    {t("previewZoomIn")}
-                  </Button>
-                </>
-              )}
-              {mediaKind === "image" && (
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  leftIcon={<RotateCw strokeWidth={1.75} />}
-                  onClick={() => setRotation((r) => (r + 90) % 360)}
-                >
-                  {t("previewRotate")}
-                </Button>
+    <div className="bs-viewer" data-kind={kind} data-testid="attachment-preview-modal" ref={shell}>
+      <header>
+        <Dialog.Title title={doc.name}>{doc.name}</Dialog.Title>
+        {doc.sizeLabel && <small>{doc.sizeLabel}</small>}
+        <div className="bs-view-tools">
+          {(image || kind === "pdf") && (
+            <>
+              <Tool label={t("previewZoomOut")} onClick={() => setZoom(Math.max(0.25, zoom - 0.25))}>
+                <ZoomOut />
+              </Tool>
+              <Tool label={t("previewZoomIn")} onClick={() => setZoom(Math.min(4, zoom + 0.25))}>
+                <ZoomIn />
+              </Tool>
+              {image && (
+                <Tool label={t("previewRotate")} onClick={() => setRotation(rotation + 90)}>
+                  <RotateCw />
+                </Tool>
               )}
               {(zoom !== 1 || rotation !== 0) && (
-                <Button
-                  variant="ghost"
-                  size="xs"
+                <Tool
+                  label={t("previewReset")}
                   onClick={() => {
                     setZoom(1);
                     setRotation(0);
                   }}
                 >
-                  {t("previewReset")}
-                </Button>
+                  <RotateCcw />
+                </Tool>
               )}
-              {(objectUrl || doc.url) && (
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  leftIcon={<Download strokeWidth={1.75} />}
-                  onClick={handleDownload}
-                >
-                  {t("previewDownloadBtn")}
-                </Button>
-              )}
-              <AssetActions fileName={doc.name} bytes={resolvedBytes} locale={locale} />
-            </div>
-          </div>
-
-          {/* Preview Body (loading renders as an overlay so `<canvas>` stays mounted) */}
-          <div className="relative min-h-[260px] max-h-[52vh] overflow-auto rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3">
-            {loading && (
-              <div
-                data-testid="preview-loading-overlay"
-                className="absolute inset-0 z-20 flex items-center justify-center gap-2 bg-[var(--bg-canvas)]/80 backdrop-blur-[2px] text-body-sm text-[var(--text-secondary)]"
-              >
-                <Spinner size={16} />
-                <span>{t("previewLoading")}</span>
-              </div>
-            )}
-
-            {loadError ? (
-              <div className="py-10 text-center text-body-sm text-[var(--text-secondary)]">
-                {loadError}
-              </div>
-            ) : mediaKind === "pdf" ? (
-              <div className="space-y-3" data-testid="preview-pdf-view">
-                <div className="flex items-center justify-between text-caption text-[var(--text-secondary)]">
-                  <span className="tabular-nums">
-                    {t("previewPageLabel")} {pdfPage} / {pdfPageCount} ({Math.round(zoom * 100)}%)
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      disabled={pdfPage <= 1}
-                      leftIcon={<ChevronLeft strokeWidth={1.75} />}
-                      onClick={() => setPdfPage((p) => Math.max(1, p - 1))}
-                    >
-                      {t("previewPrevPage")}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      disabled={pdfPage >= pdfPageCount}
-                      rightIcon={<ChevronRight strokeWidth={1.75} />}
-                      onClick={() => setPdfPage((p) => Math.min(pdfPageCount, p + 1))}
-                    >
-                      {t("previewNextPage")}
-                    </Button>
-                  </div>
-                </div>
-                <canvas
-                  ref={pdfCanvasRef}
-                  data-testid="preview-pdf-canvas"
-                  className={`mx-auto rounded-[var(--radius-sm)] ${pdfDoc ? "block" : "hidden"}`}
-                />
-                {!pdfDoc && pdfFallbackText && (
-                  <div className="p-4 rounded-[var(--radius-sm)] bg-[var(--bg-canvas-elevated)] border border-[var(--border-hairline)] text-body-sm text-[var(--text-primary)] whitespace-pre-wrap">
-                    {pdfFallbackText}
-                  </div>
-                )}
-              </div>
-            ) : mediaKind === "spreadsheet" && activeSheet ? (
-              <div className="space-y-3" data-testid="preview-spreadsheet-view">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-micro text-[var(--text-tertiary)]">
-                      {t("previewSheetLabel")}:
-                    </span>
-                    {sheets.map((s, idx) => (
-                      <Button
-                        key={s.name}
-                        size="xs"
-                        variant={idx === activeSheetIdx ? "primary" : "secondary"}
-                        onClick={() => {
-                          setActiveSheetIdx(idx);
-                          setSheetPage(0);
-                        }}
-                      >
-                        {s.name}
-                      </Button>
-                    ))}
-                  </div>
-                  {copiedCell && (
-                    <Badge tone="success" size="sm">
-                      {t("previewCellCopied")}: {copiedCell}
-                    </Badge>
-                  )}
-                </div>
-
-                {activeSheet.totalRows > SHEET_PAGE_SIZE && (
-                  <div className="flex items-center justify-between gap-2 text-micro text-[var(--text-tertiary)] tabular-nums">
-                    <span>
-                      {t("previewRowsRangeLabel")}: {rowWindowStart}-{rowWindowEnd} /{" "}
-                      {activeSheet.totalRows}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        disabled={sheetPage <= 0}
-                        onClick={() => setSheetPage((p) => Math.max(0, p - 1))}
-                      >
-                        {t("previewPrevPage")}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        disabled={sheetPage + 1 >= sheetPageCount}
-                        onClick={() => setSheetPage((p) => Math.min(sheetPageCount - 1, p + 1))}
-                      >
-                        {t("previewNextPage")}
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="max-h-[340px] overflow-auto rounded-[var(--radius-sm)] border border-[var(--border-subtle)]">
-                  <table className="w-full border-collapse text-body-sm tabular-nums">
-                    <thead className="sticky top-0 z-10 bg-[var(--bg-canvas-elevated)] border-b border-[var(--border-subtle)]">
-                      <tr>
-                        {activeSheet.headers.map((h, hi) => (
-                          <th
-                            key={`h-${hi}`}
-                            className="px-3 py-2 text-left font-medium text-[var(--text-secondary)] whitespace-nowrap"
-                          >
-                            {h}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-hairline)]">
-                      {visibleSheetRows.map((row, ri) => (
-                        <tr key={`r-${ri}`} className="hover:bg-[var(--bg-surface-subtle)]">
-                          {activeSheet.headers.map((_, ci) => {
-                            const val = row[ci] ?? "";
-                            return (
-                              <td
-                                key={`c-${ri}-${ci}`}
-                                onClick={() => {
-                                  void navigator.clipboard?.writeText(val).catch(() => {});
-                                  setCopiedCell(val.slice(0, 32));
-                                }}
-                                className="px-3 py-1.5 text-[var(--text-primary)] whitespace-nowrap cursor-copy"
-                              >
-                                {val}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ) : mediaKind === "docx" ? (
-              <div
-                className="space-y-2.5 p-3 bg-[var(--bg-canvas-elevated)] rounded-[var(--radius-sm)]"
-                data-testid="preview-docx-view"
-              >
-                {docxHtml ? (
-                  <div
-                    className="space-y-2 text-body text-[var(--text-primary)] leading-relaxed [&_h1]:text-h1 [&_h2]:text-h2 [&_h3]:text-h3 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-[var(--border-subtle)] [&_th]:px-2 [&_th]:py-1 [&_td]:border [&_td]:border-[var(--border-hairline)] [&_td]:px-2 [&_td]:py-1"
-                    dangerouslySetInnerHTML={{ __html: docxHtml }}
-                  />
-                ) : (
-                  docxParagraphs.map((para, idx) => (
-                    <p
-                      key={`doc-${idx}`}
-                      className="text-body text-[var(--text-primary)] leading-relaxed"
-                    >
-                      {para}
-                    </p>
-                  ))
-                )}
-              </div>
-            ) : mediaKind === "image" ? (
-              <div
-                className="flex items-center justify-center min-h-[220px] overflow-auto"
-                data-testid="preview-image-view"
-              >
-                {objectUrl ? (
-                  <img
-                    src={objectUrl}
-                    alt={doc.name}
-                    style={{
-                      transform: `scale(${zoom}) rotate(${rotation}deg)`,
-                      transition: "transform 160ms ease",
-                    }}
-                    className="max-w-full max-h-[360px] object-contain rounded-[var(--radius-sm)]"
-                  />
-                ) : (
-                  <span className="text-caption text-[var(--text-tertiary)]">
-                    {t("previewLoadFailed")}
-                  </span>
-                )}
-              </div>
-            ) : mediaKind === "audio" ? (
-              <div className="py-8 flex flex-col items-center gap-3" data-testid="preview-audio-view">
-                <audio controls src={objectUrl ?? undefined} className="w-full max-w-[480px]" />
-              </div>
-            ) : mediaKind === "video" ? (
-              <div className="flex justify-center" data-testid="preview-video-view">
-                <video
-                  controls
-                  src={objectUrl ?? undefined}
-                  className="max-h-[360px] max-w-full rounded-[var(--radius-sm)]"
-                />
-              </div>
-            ) : typeof doc.htmlSource === "string" ? (
-              <div data-testid="preview-html-shell-view">
-                <Suspense fallback={<Spinner size={18} />}>
-                  <LazyHtmlPreviewBlock
-                    html={doc.htmlSource}
-                    locale={locale}
-                    api={api}
-                    bridge={bridge}
-                    fullscreen
-                  />
-                </Suspense>
-              </div>
-            ) : mediaKind === "code" ? (
-              <RichMarkdown
-                content={`\`\`\`${doc.name.split(".").pop() ?? "text"}\n${resolvedText ?? ""}\n\`\`\``}
-                locale={locale}
-                appearance={appearance}
-              />
-            ) : (
-              <div className="py-10 text-center text-body-sm text-[var(--text-secondary)]">
-                {t("previewUnsupportedFormat")}
-              </div>
-            )}
-          </div>
-
-          {/* Preview-side Follow-Up Composer */}
-          {onFollowUp && (
-            <form onSubmit={handleFollowUpSubmit} className="flex items-center gap-2 pt-1">
-              <Input
-                value={followUp}
-                onChange={(e) => setFollowUp(e.target.value)}
-                placeholder={t("previewFollowUpPlaceholder")}
-                className="flex-1"
-              />
-              <Button
-                type="submit"
-                variant="primary"
-                size="md"
-                disabled={!followUp.trim()}
-                leftIcon={<Send strokeWidth={1.75} />}
-              >
-                {t("previewFollowUpSendBtn")}
-              </Button>
-            </form>
+            </>
           )}
+          {doc.onReply && (
+            <Tool
+              label={t("chatMenuReply")}
+              onClick={() => {
+                close();
+                doc.onReply?.();
+              }}
+            >
+              <Reply />
+            </Tool>
+          )}
+          <AssetActions fileName={doc.name} bytes={bytes ?? null} locale={locale} bridge={bridge} />
+          {src && (
+            <a
+              ref={downloadLink}
+              className="bs-view-tool"
+              title={t("previewDownloadBtn")}
+              aria-label={t("previewDownloadBtn")}
+              href={src}
+              download={doc.name}
+            >
+              <Download />
+            </a>
+          )}
+          {resource?.failure && resource.failure.key !== "previewUntrustedUrl" && (
+            <Tool label={t("previewDownloadBtn")} onClick={() => {
+              downloadOnSuccess.current = true;
+              setAttempt((n) => n + 1);
+            }}>
+              <Download />
+            </Tool>
+          )}
+          {(kind === "pdf" || kind === "video") && (
+            <Tool
+              label={t("previewFullScreen")}
+              onClick={() => {
+                if (document.fullscreenElement) void document.exitFullscreen();
+                else void shell.current?.requestFullscreen?.().catch(() => {});
+              }}
+            >
+              <Maximize2 />
+            </Tool>
+          )}
+          <Tool label={t("close")} onClick={close}>
+            <X />
+          </Tool>
         </div>
+      </header>
+      <div className="bs-view-body">{body()}</div>
+      {image && gallery.length > 1 && (
+        <>
+          <div className="bs-filmstrip" data-media-filmstrip="">
+            <Tool label={t("previewPreviousImage")} onClick={() => move(-1)}>
+              <ChevronLeft />
+            </Tool>
+            <div>
+              {gallery.map((item, i) => (
+                <Thumbnail key={i} current={i === index} doc={item} load={load} select={() => select(i)} />
+              ))}
+            </div>
+            <span>
+              {index + 1} / {gallery.length}
+            </span>
+            <Tool label={t("previewNextImage")} onClick={() => move(1)}>
+              <ChevronRight />
+            </Tool>
+          </div>
+        </>
       )}
-    </Modal>
+      {!image && onFollowUp && (
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (question.trim()) {
+              onFollowUp(
+                doc.libraryItemId ? { ...doc, assetSha256: resource?.librarySha, bytes } : doc,
+                question.trim(),
+              );
+              close();
+            }
+          }}
+        >
+          <Input
+            value={question}
+            onChange={(e) => setQuestion(e.target.value)}
+            placeholder={t("previewFollowUpPlaceholder")}
+            className="flex-1"
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            disabled={!question.trim() || Boolean(doc.libraryItemId && !bytes)}
+            leftIcon={<Send />}
+          >
+            {t("previewFollowUpSendBtn")}
+          </Button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function Session(props: AttachmentPreviewModalProps & { doc: Target }) {
+  const { doc, api } = props;
+  const gallery = doc.gallery?.length ? doc.gallery : [doc];
+  const [index, select] = useState(() =>
+    Math.max(
+      0,
+      gallery.findIndex((item) => item.id === doc.id),
+    ),
+  );
+  const active = gallery[index] ?? doc;
+  const cache = useMemo(() => new Map<string, Promise<Resource>>(), [api, doc]);
+  useEffect(
+    () => () => {
+      for (const promise of cache.values())
+        void promise.then(({ url }) => {
+          if (url?.startsWith("blob:") && !gallery.some((item) => item.url === url))
+            URL.revokeObjectURL?.(url);
+        });
+      cache.clear();
+    },
+    [cache],
+  );
+
+  async function resolve(target: Target, refresh: boolean): Promise<Resource> {
+    if (target.htmlSource != null) return {};
+    const direct = target.url && /^(data|blob):/.test(target.url) ? target.url : undefined;
+    let key = target.assetSha256 ?? (direct ? undefined : target.url);
+    if (!key && target.libraryItemId && api) {
+      const materialized = await api.materializeLibraryItem?.(target.libraryItemId).catch(() => null);
+      key = materialized?.assetSha256 ?? target.libraryItemId;
+    }
+    let bytes = target.bytes;
+    if (!bytes && api && key) {
+      try {
+        bytes = refresh ? await api.downloadAsset(key, { refresh: true }) : await api.downloadAsset(key);
+      } catch (error) {
+        if (target.textContent == null) return downloadFailure(error);
+      }
+    }
+    if (
+      !bytes &&
+      target.textContent != null &&
+      ["code", "markdown", "spreadsheet"].includes(classifyAttachmentKind(target.name, target.mimeType))
+    ) {
+      bytes = new TextEncoder().encode(target.textContent);
+    }
+    let url = direct;
+    if (bytes) {
+      try {
+        url = URL.createObjectURL?.(new Blob([new Uint8Array(bytes)], { type: target.mimeType })) ?? direct;
+      } catch {
+        // Byte-based previews can still open when a browser blocks object URLs.
+        url = direct;
+      }
+      if (!url) {
+        const kind = classifyAttachmentKind(target.name, target.mimeType);
+        if (kind === "docx" && bytes.byteLength <= 1024 * 1024) {
+          url = "data:application/octet-stream;base64," + bytesToBase64(bytes);
+        }
+        if (["image", "video", "audio"].includes(kind)) return { failure: { key: "previewLoadFailed" } };
+      }
+    }
+    return { bytes, url, librarySha: target.libraryItemId && key !== target.libraryItemId ? key : undefined };
+  }
+  const load: Load = (item, refresh = false) => {
+    const key = item.assetSha256 ?? item.id;
+    const existing = cache.get(key);
+    if (existing && !refresh) return existing;
+    const pending = resolve(item, refresh).catch(downloadFailure);
+    cache.set(key, pending);
+    return pending;
+  };
+
+  return (
+    <Viewer
+      {...props}
+      key={index}
+      doc={active === doc ? doc : { ...active, onReply: doc.onReply }}
+      gallery={gallery}
+      index={index}
+      select={select}
+      load={load}
+    />
+  );
+}
+
+export function AttachmentPreviewModal(props: AttachmentPreviewModalProps) {
+  const { doc, open, onOpenChange } = props;
+  const origin = useRef<HTMLElement | null>(null);
+  if (!doc || !open) return null;
+  return (
+    <Dialog.Root open onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="bs-preview-shade" />
+        <Dialog.Content
+          className="bs-preview-window"
+          aria-describedby={undefined}
+          data-layout={
+            classifyAttachmentKind(doc.name, doc.mimeType) === "image"
+              ? "image"
+              : doc.onReply
+                ? "chat"
+                : "stage"
+          }
+          onOpenAutoFocus={(event) => {
+            origin.current = document.activeElement as HTMLElement;
+            event.preventDefault();
+            (event.target as HTMLElement)?.focus?.({ preventScroll: true });
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (origin.current?.isConnected) origin.current.focus({ preventScroll: true });
+          }}
+        >
+          <Session {...props} doc={doc} key={doc.id} />
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
