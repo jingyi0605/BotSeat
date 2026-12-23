@@ -12,6 +12,7 @@ pub mod routines;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{any, delete, get, patch, post, put};
 
 use crate::spec005::caldav::CalDavState;
@@ -58,7 +59,10 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/bots/{id}/retry", post(bots::retry_bot))
         .route(
             "/api/bots/{id}/avatar",
-            get(bots::get_bot_avatar).put(bots::put_bot_avatar),
+            get(bots::get_bot_avatar)
+                .put(bots::put_bot_avatar)
+                .delete(bots::delete_bot_avatar)
+                .layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
         .route("/api/bots/{id}/transcript", get(bots::get_bot_transcript))
         .route(
@@ -225,7 +229,8 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
         // Internal Agent Tool Dispatch (`BOTSEAT_CONTROL_TOKEN`)
         .route(
             "/api/internal/tools/call",
-            post(internal_tools::post_internal_tool_call),
+            post(internal_tools::post_internal_tool_call)
+                .layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         // 1.3 Routines & Automation Webhooks (`FP-036`)
         .route(

@@ -5,10 +5,14 @@
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
-    IdentityWriteDecision, IdentityWriteInput, evaluate_identity_write, parse_and_validate_recipe,
+    AvatarCropInput, IdentityWriteDecision, IdentityWriteInput, MAX_AVATAR_BYTES,
+    bot_avatar_url_from_preferences, evaluate_identity_write, parse_and_validate_recipe,
     resolve_bot_look,
 };
 use botseat_core::chat::{
@@ -36,6 +40,7 @@ use botseat_db::{
     AddMemoryInput, BotRepo, RuntimeRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo,
     Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, UpdateBotParams, UpdateRoutineInput,
 };
+use botseat_messaging::{inspect_image_for_vision, process_avatar_image};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1129,6 +1134,264 @@ pub async fn post_internal_tool_call(
                 "ok": true,
                 "result": results.join("; "),
             })))
+        }
+
+        // --------------------------------------------------------------------
+        // Custom Photo Avatar (`UpdateAvatar`)
+        // --------------------------------------------------------------------
+        "UpdateAvatar" => {
+            if effective_is_subagent {
+                return Err(ApiError::forbidden(
+                    "subagent_forbidden",
+                    "Subagents cannot modify bot avatars",
+                ));
+            }
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "background_automation_forbidden",
+                    "UpdateAvatar is only permitted during foreground user turns",
+                ));
+            }
+            let action = req
+                .arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_tool_args",
+                        "UpdateAvatar requires 'action' ('inspect', 'set', or 'clear')",
+                    )
+                })?;
+
+            // Target defaults to the calling bot; optional `botId` may target a sibling bot owned
+            // by the same user.
+            let target_bot = if let Some(raw_bid) = req
+                .arguments
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let target_id = Uuid::parse_str(raw_bid)
+                    .map_err(|_| ApiError::bad_request("invalid_bot_id", "Invalid target botId"))?;
+                let found = bot_repo
+                    .get_bot(target_id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found("bot_not_found", "Target bot not found"))?;
+                if found.owner_user_id != bot.owner_user_id {
+                    return Err(ApiError::forbidden(
+                        "cross_owner_bot_forbidden",
+                        "Cannot update avatar of a bot owned by another user",
+                    ));
+                }
+                found
+            } else {
+                bot.clone()
+            };
+            if target_bot.status != BotStatus::Active {
+                return Err(ApiError::conflict(
+                    "bot_inactive",
+                    "Cannot update the avatar for an inactive bot",
+                ));
+            }
+
+            if action == "clear" {
+                let has_custom = target_bot
+                    .preferences
+                    .get("avatarAssetSha256")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_custom {
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "result": {
+                            "target": "avatar",
+                            "action": "clear",
+                            "botId": target_bot.id,
+                            "cleared": false,
+                            "refused": "Bot already uses the default robot avatar."
+                        }
+                    })));
+                }
+                let mut prefs = target_bot
+                    .preferences
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                prefs.remove("avatarAssetSha256");
+                prefs.remove("avatarMimeType");
+                let _ = bot_repo
+                    .update_bot(
+                        target_bot.id,
+                        &UpdateBotParams {
+                            preferences: Some(Value::Object(prefs)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                state.wakeup.notify();
+                return Ok(Json(json!({
+                    "ok": true,
+                    "result": {
+                        "target": "avatar",
+                        "action": "clear",
+                        "botId": target_bot.id,
+                        "cleared": true,
+                        "avatarUrl": Value::Null,
+                    }
+                })));
+            }
+
+            if action != "inspect" && action != "set" {
+                return Err(ApiError::bad_request(
+                    "invalid_tool_args",
+                    format!("Unsupported UpdateAvatar action '{action}'"),
+                ));
+            }
+
+            // Load candidate image bytes from `imageBase64` (supplied by worker from sandbox/URL)
+            // or `assetSha256` (chat attachment stored in `state.assets`).
+            let raw_bytes: Vec<u8> = if let Some(b64) = req
+                .arguments
+                .get("imageBase64")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let decoded = B64.decode(b64).map_err(|e| {
+                    ApiError::bad_request(
+                        "invalid_avatar",
+                        format!("Invalid base64 image payload: {e}"),
+                    )
+                })?;
+                if decoded.is_empty() || decoded.len() > MAX_AVATAR_BYTES {
+                    return Err(ApiError::bad_request(
+                        "invalid_avatar",
+                        "Avatar image must be non-empty and under 5 MiB",
+                    ));
+                }
+                decoded
+            } else if let Some(sha) = req
+                .arguments
+                .get("assetSha256")
+                .or_else(|| req.arguments.get("asset_sha256"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ApiError::bad_request(
+                        "invalid_asset_sha256",
+                        "assetSha256 must be a 64-character hex string",
+                    ));
+                }
+                let blob_path = state.assets.blob_path(sha);
+                let data = tokio::fs::read(&blob_path).await.map_err(|_| {
+                    ApiError::not_found("asset_not_found", format!("Image asset '{sha}' not found"))
+                })?;
+                if data.is_empty() || data.len() > MAX_AVATAR_BYTES {
+                    return Err(ApiError::bad_request(
+                        "invalid_avatar",
+                        "Avatar image must be non-empty and under 5 MiB",
+                    ));
+                }
+                data
+            } else {
+                return Err(ApiError::bad_request(
+                    "invalid_tool_args",
+                    "UpdateAvatar requires an image source ('path', 'url', 'assetSha256', or 'imageBase64')",
+                ));
+            };
+
+            if action == "inspect" {
+                let info = inspect_image_for_vision(&raw_bytes)?;
+                let mut res = json!({
+                    "target": "avatar",
+                    "action": "inspect",
+                    "botId": target_bot.id,
+                    "mimeType": info.mime_type,
+                    "width": info.width,
+                    "height": info.height,
+                    "bytes": info.byte_len,
+                    "hint": "Inspect the attached image, locate the person's head/face or upper body (or main subject), then call UpdateAvatar(action='set') with a normalized 0.0-1.0 crop box { x, y, width, height } around that region."
+                });
+                if let Some(preview) = info.preview_image {
+                    res["previewBase64"] = json!(preview.data_base64);
+                    res["previewMimeType"] = json!(preview.mime_type);
+                }
+                return Ok(Json(json!({ "ok": true, "result": res })));
+            }
+
+            let crop: Option<AvatarCropInput> = match req.arguments.get("crop") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    serde_json::from_value::<AvatarCropInput>(v.clone()).map_err(|e| {
+                        ApiError::bad_request(
+                            "invalid_crop",
+                            format!("Invalid 'crop' object (expected x, y, width, height): {e}"),
+                        )
+                    })?,
+                ),
+            };
+
+            let processed = process_avatar_image(&raw_bytes, crop)?;
+            let filename = format!("bot-avatar.{}", processed.extension);
+            let byte_len = processed.bytes.len();
+            let stream =
+                futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(processed.bytes))]);
+            let stored = state
+                .assets
+                .store_stream(&state.pool, stream, &processed.mime_type, Some(&filename))
+                .await?;
+
+            let mut prefs = target_bot
+                .preferences
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            prefs.insert("avatarAssetSha256".to_owned(), json!(stored.sha256));
+            prefs.insert(
+                "avatarMimeType".to_owned(),
+                json!(processed.mime_type.clone()),
+            );
+            let updated_prefs = Value::Object(prefs);
+            let avatar_url = bot_avatar_url_from_preferences(target_bot.id, &updated_prefs);
+
+            let _ = bot_repo
+                .update_bot(
+                    target_bot.id,
+                    &UpdateBotParams {
+                        preferences: Some(updated_prefs),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            state.wakeup.notify();
+
+            let mut res = json!({
+                "target": "avatar",
+                "action": "set",
+                "botId": target_bot.id,
+                "updated": true,
+                "sha256": stored.sha256,
+                "avatarUrl": avatar_url,
+                "mimeType": processed.mime_type,
+                "width": processed.width,
+                "height": processed.height,
+                "originalWidth": processed.original_width,
+                "originalHeight": processed.original_height,
+                "cropped": processed.cropped,
+                "bytes": byte_len,
+            });
+            if let Some(rect) = processed.crop_rect {
+                res["cropRect"] = json!(rect);
+            }
+            if let Some(preview) = processed.preview_image {
+                res["previewBase64"] = json!(preview.data_base64);
+                res["previewMimeType"] = json!(preview.mime_type);
+            }
+            Ok(Json(json!({ "ok": true, "result": res })))
         }
 
         // --------------------------------------------------------------------

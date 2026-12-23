@@ -8,8 +8,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
-    IdentityWriteDecision, IdentityWriteInput, default_robot_look, evaluate_identity_write,
-    parse_and_validate_recipe, resolve_owner_bot_look, sanitize_recipe_for_enterprise,
+    IdentityWriteDecision, IdentityWriteInput, MAX_AVATAR_BYTES, default_robot_look,
+    evaluate_identity_write, parse_and_validate_recipe, resolve_owner_bot_look,
+    sanitize_recipe_for_enterprise, sniff_avatar_image,
 };
 use botseat_core::enums::{
     BotStatus, EnterpriseLifecycle, JobQueueName, MemoryScope, MemoryTier, MemoryVisibility,
@@ -499,21 +500,25 @@ pub async fn put_bot_avatar(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let bot = load_owned_bot(&state, &auth, bot_id).await?;
-    if body.is_empty() || body.len() > 5 * 1024 * 1024 {
+    if body.is_empty() || body.len() > MAX_AVATAR_BYTES {
         return Err(ApiError::bad_request(
             "invalid_avatar",
             "Avatar must be between 1 byte and 5 MiB",
         ));
     }
+    let (mime_type, ext) = sniff_avatar_image(&body)
+        .map(|f| (f.mime_type(), f.extension()))
+        .unwrap_or(("image/png", "png"));
+    let filename = format!("bot-avatar.{ext}");
     let stream = futures_util::stream::iter([Ok::<_, std::io::Error>(body)]);
     let stored = state
         .assets
-        .store_stream(&state.pool, stream, "image/png", Some("bot-avatar.png"))
+        .store_stream(&state.pool, stream, mime_type, Some(&filename))
         .await?;
 
     let mut prefs = bot.preferences.as_object().cloned().unwrap_or_default();
     prefs.insert("avatarAssetSha256".to_owned(), json!(stored.sha256));
-    prefs.insert("avatarMimeType".to_owned(), json!("image/png"));
+    prefs.insert("avatarMimeType".to_owned(), json!(mime_type));
 
     let repo = Spec005BotRepo::new(state.pool.clone());
     let updated = repo
@@ -529,6 +534,35 @@ pub async fn put_bot_avatar(
     Ok(Json(json!({
         "ok": true,
         "sha256": stored.sha256,
+        "mimeType": mime_type,
+        "bot": updated,
+    })))
+}
+
+pub async fn delete_bot_avatar(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let bot = load_owned_bot(&state, &auth, bot_id).await?;
+    let mut prefs = bot.preferences.as_object().cloned().unwrap_or_default();
+    prefs.remove("avatarAssetSha256");
+    prefs.remove("avatarMimeType");
+
+    let repo = Spec005BotRepo::new(state.pool.clone());
+    let updated = repo
+        .update_bot(
+            bot_id,
+            &UpdateBotParams {
+                preferences: Some(Value::Object(prefs)),
+                ..Default::default()
+            },
+        )
+        .await?;
+    state.wakeup.notify();
+    Ok(Json(json!({
+        "ok": true,
+        "cleared": true,
         "bot": updated,
     })))
 }

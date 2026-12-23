@@ -982,3 +982,195 @@ async fn stage1_p1_internal_tools_run_context_fail_closed_and_curation_guardrail
     .await;
     assert_eq!(wake2["ok"], false);
 }
+
+#[tokio::test]
+async fn update_avatar_tool_inspects_crops_head_sets_and_clears_bot_avatar() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    let app = personal_app_no_auth().await;
+
+    // Create bot
+    let created = response_json(
+        app.send(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v0/bots")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "铁力" }).to_string()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let bot_id = Uuid::parse_str(created["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_id = Uuid::parse_str(created["dmChannelId"].as_str().unwrap()).unwrap();
+
+    // Build a valid 40x80 portrait PNG (top half red = head/upper body, bottom half blue)
+    let portrait_png = make_test_portrait_png(40, 80);
+    let png_b64 = B64.encode(&portrait_png);
+
+    // 1. Inspect image before setting -> exact dimensions + multimodal preview returned
+    let inspect_res = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "UpdateAvatar",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "runOrigin": "user_turn",
+            "arguments": {
+                "action": "inspect",
+                "imageBase64": png_b64,
+            }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(inspect_res["ok"], true);
+    assert_eq!(inspect_res["result"]["width"], 40);
+    assert_eq!(inspect_res["result"]["height"], 80);
+    assert!(inspect_res["result"]["previewBase64"].as_str().is_some());
+
+    // 2. Set avatar with head/upper-body crop box
+    let set_res = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "UpdateAvatar",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "runOrigin": "user_turn",
+            "arguments": {
+                "action": "set",
+                "imageBase64": png_b64,
+                "crop": { "x": 0.1, "y": 0.0, "width": 0.8, "height": 0.4 }
+            }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(set_res["ok"], true);
+    assert_eq!(set_res["result"]["updated"], true);
+    assert_eq!(set_res["result"]["cropped"], true);
+    assert_eq!(set_res["result"]["width"], 32);
+    assert_eq!(set_res["result"]["height"], 32);
+    let avatar_url = set_res["result"]["avatarUrl"].as_str().unwrap();
+    assert!(avatar_url.starts_with(&format!("/api/v0/bots/{bot_id}/avatar?v=")));
+
+    // 3. GET /api/v0/bots/{id}/avatar serves the cropped PNG with strict safe headers
+    let get_av = app
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v0/bots/{bot_id}/avatar"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(get_av.status(), StatusCode::OK);
+    assert_eq!(
+        get_av.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+
+    // 4. Clear avatar via UpdateAvatar -> restores default robot avatar (GET returns 404)
+    let clear_res = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "UpdateAvatar",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "runOrigin": "user_turn",
+            "arguments": { "action": "clear" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(clear_res["ok"], true);
+    assert_eq!(clear_res["result"]["cleared"], true);
+
+    let get_after_clear = app
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v0/bots/{bot_id}/avatar"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(get_after_clear.status(), StatusCode::NOT_FOUND);
+
+    // 5. Re-set then clear via HTTP DELETE /api/v0/bots/{id}/avatar
+    let _ = app
+        .send(internal_tool_req(json!({
+            "toolName": "UpdateAvatar",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "runOrigin": "user_turn",
+            "arguments": { "action": "set", "imageBase64": png_b64 }
+        })))
+        .await;
+    let del_resp = app
+        .send(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v0/bots/{bot_id}/avatar"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+}
+
+fn make_test_portrait_png(width: u32, height: u32) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(tag);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    }
+
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    write_chunk(&mut out, b"IHDR", &ihdr);
+
+    let mut raw = Vec::with_capacity((height * (1 + width * 3)) as usize);
+    for y in 0..height {
+        raw.push(0); // filter type None
+        let (r, g, b) = if y < height / 2 {
+            (220u8, 40u8, 40u8)
+        } else {
+            (40u8, 40u8, 220u8)
+        };
+        for _ in 0..width {
+            raw.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw).unwrap();
+    let compressed = enc.finish().unwrap();
+    write_chunk(&mut out, b"IDAT", &compressed);
+    write_chunk(&mut out, b"IEND", &[]);
+    out
+}

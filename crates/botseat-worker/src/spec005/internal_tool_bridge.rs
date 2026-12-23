@@ -97,6 +97,7 @@ pub fn build_internal_tool_descriptors(ctx: &InternalToolTurnContext) -> Vec<Too
 
     // Foreground main bot tools (DM or Group)
     tools.push(tool_update_profile());
+    tools.push(tool_update_avatar());
     if ctx.is_primary_bot {
         tools.push(tool_create_agent());
     }
@@ -173,7 +174,7 @@ pub fn render_platform_tool_guidance(
         "<platform_capabilities>".to_owned(),
         "You are running inside BotSeat with real backend tools available in this turn:".to_owned(),
         team_mgmt_line,
-        "- Identity & memory: use `UpdateProfile` to update your own profile/identity (identity edits are permitted in foreground DM), `RecallMemory`/`UpdateMemory`/`RetireMemory`/`ListMemory` for persistent memory, `UpdateSkill` for skills, and `TodoWrite` for internal checklist items.".to_owned(),
+        "- Identity, avatar & memory: use `UpdateProfile` to update your own profile/identity (identity edits are permitted in foreground DM), `UpdateAvatar` to inspect, crop (head/upper body), set, or clear your custom photo avatar (from an image URL, sandbox file, or chat image attachment — always view the image content first before setting it), `RecallMemory`/`UpdateMemory`/`RetireMemory`/`ListMemory` for persistent memory, `UpdateSkill` for skills, and `TodoWrite` for internal checklist items.".to_owned(),
         "- Collaboration & delegation: use `SendToAgent` to message another bot owned by the same user, and `Task`/`CheckSubagent`/`MessageSubagent`/`StopSubagent` to delegate parallel subtasks to subagents.".to_owned(),
         "- Tasks & interactive UI: use `CreateTodo`/`SuggestTodo`/`TrackOutcome`/`CloseOutcome` to track work, and `RequestUserForm` when structured user input is needed.".to_owned(),
     ];
@@ -489,7 +490,7 @@ fn tool_update_profile() -> ToolDescriptor {
     desc(
         "UpdateProfile",
         "profile",
-        "Update this bot's own name, description, or persona instructions (identity edits only permitted in foreground DM)",
+        "Update this bot's own name, description, or persona instructions (identity edits only permitted in foreground DM). For setting or clearing a custom photo avatar, use UpdateAvatar.",
         json!({
             "type": "object",
             "properties": {
@@ -498,6 +499,62 @@ fn tool_update_profile() -> ToolDescriptor {
                 "identity": { "type": "string", "description": "Replace full identity/persona instructions (DM only)" },
                 "identity_append": { "type": "string", "description": "Append text to identity/persona instructions (DM only)" }
             }
+        }),
+    )
+}
+
+fn tool_update_avatar() -> ToolDescriptor {
+    desc(
+        "UpdateAvatar",
+        "profile",
+        "Inspect, set, or clear a bot's custom profile picture (photo avatar). \
+         The picture is rendered as a small circle, so framing is critical: \
+         1) Before calling action='set', ALWAYS view the image content first using `ReadFile` (for a sandbox file), `WebFetch` (for an image URL), or `UpdateAvatar` with action='inspect' (for `path`, `url`, or a chat attachment `assetSha256`) so you can see the image and its dimensions. \
+         2) Inspect where the person/character's head/face or upper body (or the main subject for non-portraits) sits in the frame. \
+         3) Unless the image is already a square cleanly framed on the head/upper body (or main subject), crop a square around the head/upper body: pass `crop: { x, y, width, height }` (normalized 0.0-1.0 box relative to the full image, with (0,0) at top-left) directly to action='set', OR crop it in the sandbox with ImageMagick (`convert`/`magick`) or `ffmpeg`, inspect the cropped file with `ReadFile`, and install the cropped file via `path`. \
+         4) Review the cropped avatar preview returned by action='set'; if the head/upper body is off-center or clipped, adjust `crop` and call action='set' again. If you cannot view images, call action='set' directly (portrait images automatically keep their top square). \
+         5) Use action='clear' to remove the custom photo and restore the default robot avatar.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["inspect", "set", "clear"],
+                    "description": "'inspect' to view a candidate image and its dimensions before cropping, 'set' to crop and install a custom photo avatar, or 'clear' to restore the default robot avatar"
+                },
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Path to a png/jpg/webp/gif/svg image under 5 MiB inside your sandbox workspace (e.g. 'coach.jpg' or '/workspace/coach.jpg')"
+                },
+                "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Direct http:// or https:// image URL (png/jpg/webp/gif/svg under 5 MiB)"
+                },
+                "assetSha256": {
+                    "type": "string",
+                    "minLength": 64,
+                    "maxLength": 64,
+                    "description": "64-hex SHA-256 of an image attachment uploaded in chat"
+                },
+                "crop": {
+                    "type": "object",
+                    "description": "Optional crop box around the head/face or upper body (or main subject). Normalized 0.0-1.0 ratios relative to full image width/height with (0,0) at top-left (or exact pixel coordinates when > 1). Automatically squared around the box center and clamped inside the image.",
+                    "properties": {
+                        "x": { "type": "number", "minimum": 0 },
+                        "y": { "type": "number", "minimum": 0 },
+                        "width": { "type": "number", "exclusiveMinimum": 0 },
+                        "height": { "type": "number", "exclusiveMinimum": 0 }
+                    },
+                    "required": ["x", "y", "width", "height"]
+                },
+                "botId": {
+                    "type": "string",
+                    "description": "Optional UUID of a bot owned by the same user (omit to update your own avatar)"
+                }
+            },
+            "required": ["action"]
         }),
     )
 }
@@ -1096,6 +1153,13 @@ mod tests {
         assert_eq!(create_agent.parameters["type"], "object");
         assert!(create_agent.parameters["properties"]["name"].is_object());
         assert!(tools.iter().any(|t| t.name == "CreateBotShareJson"));
+        let update_avatar = tools
+            .iter()
+            .find(|t| t.name == "UpdateAvatar")
+            .expect("UpdateAvatar must be exposed in foreground DM");
+        assert!(update_avatar.parameters["properties"]["crop"].is_object());
+        assert!(update_avatar.parameters["properties"]["url"].is_object());
+        assert!(update_avatar.parameters["properties"]["path"].is_object());
         assert!(!tools.iter().any(|t| t.name == "ListGroupTasks"));
         assert!(!tools.iter().any(|t| t.name == "DelegateGroupWork"));
 
@@ -1115,6 +1179,7 @@ mod tests {
         let sub_tools = build_internal_tool_descriptors(&sub_ctx);
         assert!(!sub_tools.iter().any(|t| t.name == "CreateAgent"));
         assert!(!sub_tools.iter().any(|t| t.name == "UpdateProfile"));
+        assert!(!sub_tools.iter().any(|t| t.name == "UpdateAvatar"));
         assert!(sub_tools.iter().any(|t| t.name == "RecallMemory"));
 
         let mut zero_ctx = sub_ctx.clone();
@@ -1156,6 +1221,7 @@ mod tests {
 
         let guidance = render_platform_tool_guidance(&sample_dm_ctx(), false, false);
         assert!(guidance.contains("Deleting a bot is strictly a manual action"));
+        assert!(guidance.contains("UpdateAvatar"));
 
         let client = InternalToolsHttpClient::new("http://127.0.0.1:9".to_owned(), None);
         let err = client

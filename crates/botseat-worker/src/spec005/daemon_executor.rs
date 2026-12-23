@@ -10,6 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::{ChannelKind, GroupMode, MemoryScope, MemoryTier, MemoryVisibility};
 use botseat_core::execution_env::{
     BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
@@ -24,6 +27,7 @@ use botseat_db::{
     AddMemoryInput, ComputersRepo, DbError, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo,
     Spec005MemoryRepo,
 };
+use botseat_messaging::{MessageImage, inspect_image_for_vision};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tokio_util::sync::CancellationToken;
@@ -32,7 +36,7 @@ use uuid::Uuid;
 
 use crate::agent_loop::{
     AgentTurnConfig, AgentTurnMessage, CustomToolHandler, NativeAgentLoop, ToolDescriptor,
-    WebSearchProvider,
+    ToolExecutionOutput, WebSearchProvider, read_sandbox_binary_file,
 };
 use crate::model_provider::{
     RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext, post_group_speech_chunk,
@@ -335,9 +339,9 @@ impl DaemonBotRunExecutor {
     ) -> Result<(Vec<AgentTurnMessage>, String), DbError> {
         let rows = sqlx::query(
             r#"
-            SELECT recent.sender_kind, recent.sender_bot_id, recent.content, b.name AS sender_name
+            SELECT recent.sender_kind, recent.sender_bot_id, recent.content, recent.metadata, b.name AS sender_name
             FROM (
-                SELECT sequence, sender_kind, sender_bot_id, content
+                SELECT sequence, sender_kind, sender_bot_id, content, metadata
                 FROM channel_messages
                 WHERE channel_id = $1
                 ORDER BY sequence DESC
@@ -356,7 +360,38 @@ impl DaemonBotRunExecutor {
         for row in rows {
             let sender: String = row.try_get("sender_kind")?;
             let sender_bot_id: Option<Uuid> = row.try_get("sender_bot_id")?;
-            let content: String = row.try_get("content")?;
+            let mut content: String = row.try_get("content")?;
+            let metadata: Value = row.try_get("metadata")?;
+            if let Some(atts) = metadata.get("attachments").and_then(Value::as_array)
+                && !atts.is_empty()
+            {
+                let summaries: Vec<String> = atts
+                    .iter()
+                    .filter_map(|att| {
+                        let sha = att.get("sha256").and_then(Value::as_str).or_else(|| {
+                            att.get("assetRef")
+                                .and_then(Value::as_str)
+                                .and_then(|r| r.strip_prefix("asset:"))
+                        })?;
+                        let name = att
+                            .get("fileName")
+                            .or_else(|| att.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("attachment");
+                        let mime = att
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream");
+                        Some(format!("{name} ({mime}, assetSha256: {sha})"))
+                    })
+                    .collect();
+                if !summaries.is_empty() {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str(&format!("[Attached files: {}]", summaries.join(", ")));
+                }
+            }
             let is_peer = sender == "agent"
                 && peer_view_bot_id.is_some()
                 && sender_bot_id.is_some()
@@ -496,6 +531,271 @@ impl CustomToolHandler for ChannelSendToUserHandler {
         }
 
         Ok(None)
+    }
+
+    async fn handle_tool_rich(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+        sandbox: &dyn SandboxExecutionDriver,
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+    ) -> Result<Option<ToolExecutionOutput>, CoreError> {
+        if tool_name == "UpdateAvatar"
+            && self
+                .internal_descriptors
+                .iter()
+                .any(|t| t.name == "UpdateAvatar")
+        {
+            return self
+                .handle_update_avatar(args, cfg, sandbox, sandbox_handle)
+                .await
+                .map(Some);
+        }
+        self.handle_tool(call_id, tool_name, args, cfg)
+            .await
+            .map(|opt| opt.map(ToolExecutionOutput::text))
+    }
+}
+
+impl ChannelSendToUserHandler {
+    async fn fetch_avatar_url_bytes(&self, raw_url: &str) -> Result<Vec<u8>, CoreError> {
+        let parsed = reqwest::Url::parse(raw_url).map_err(|e| {
+            CoreError::validation(
+                "invalid_url",
+                format!("Invalid avatar URL '{raw_url}': {e}"),
+            )
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::validation(
+                "unsupported_url_scheme",
+                format!(
+                    "Avatar URL must use http or https (got '{}')",
+                    parsed.scheme()
+                ),
+            ));
+        }
+        let mut resp = self
+            .http
+            .get(parsed)
+            .timeout(std::time::Duration::from_secs(20))
+            .header(reqwest::header::USER_AGENT, "BotSeat-Worker/0.1")
+            .header(
+                reqwest::header::ACCEPT,
+                "image/avif,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8",
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::unavailable(
+                    "avatar_download_failed",
+                    format!("Failed downloading image from '{raw_url}': {e}"),
+                )
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::unavailable(
+                "avatar_download_http_error",
+                format!(
+                    "Downloading image from '{raw_url}' returned HTTP {}",
+                    status.as_u16()
+                ),
+            ));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|n| n > MAX_AVATAR_BYTES as u64)
+        {
+            return Err(CoreError::validation(
+                "invalid_avatar",
+                "Image must be non-empty and under 5 MiB",
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            CoreError::unavailable(
+                "avatar_download_read_failed",
+                format!("Failed reading image body from '{raw_url}': {e}"),
+            )
+        })? {
+            if bytes.len() + chunk.len() > MAX_AVATAR_BYTES {
+                return Err(CoreError::validation(
+                    "invalid_avatar",
+                    "Image must be non-empty and under 5 MiB",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(CoreError::validation(
+                "invalid_avatar",
+                "Image must be non-empty and under 5 MiB",
+            ));
+        }
+        if sniff_avatar_image(&bytes).is_none() {
+            return Err(CoreError::validation(
+                "invalid_avatar",
+                format!(
+                    "URL '{raw_url}' did not return a recognized image (png, jpg, webp, gif, or svg). Pass a direct image URL rather than an HTML page."
+                ),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    async fn handle_update_avatar(
+        &self,
+        args: &Value,
+        cfg: &AgentTurnConfig,
+        sandbox: &dyn SandboxExecutionDriver,
+        sandbox_handle: Option<&SandboxInstanceHandle>,
+    ) -> Result<ToolExecutionOutput, CoreError> {
+        let Some(client) = &self.internal_client else {
+            return Err(CoreError::unavailable(
+                "internal_tools_unconfigured",
+                "Internal server URL is not configured to invoke tool 'UpdateAvatar'",
+            ));
+        };
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+
+        if action == "clear" {
+            let out = client
+                .call_tool(&self.internal_ctx, "UpdateAvatar", args)
+                .await?;
+            return Ok(ToolExecutionOutput::text(out));
+        }
+
+        if action != "inspect" && action != "set" {
+            return Err(CoreError::validation(
+                "invalid_tool_args",
+                "UpdateAvatar 'action' must be 'inspect', 'set', or 'clear'",
+            ));
+        }
+
+        let path_opt = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let url_opt = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let asset_sha_opt = args
+            .get("assetSha256")
+            .or_else(|| args.get("asset_sha256"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Resolve raw bytes from sandbox `path` or remote `url` inside worker; `assetSha256`
+        // is loaded directly from `state.assets` inside `botseat-server`.
+        let local_bytes: Option<Vec<u8>> = if let Some(path) = path_opt {
+            let handle = sandbox_handle.ok_or_else(|| {
+                CoreError::validation(
+                    "sandbox_handle_missing",
+                    "Cannot read a sandbox 'path' without an active sandbox; pass 'url' or 'assetSha256' instead",
+                )
+            })?;
+            Some(read_sandbox_binary_file(sandbox, handle, cfg, path).await?)
+        } else if let Some(url) = url_opt {
+            Some(self.fetch_avatar_url_bytes(url).await?)
+        } else {
+            None
+        };
+
+        if action == "inspect" {
+            if let Some(bytes) = local_bytes {
+                let info = inspect_image_for_vision(&bytes)?;
+                let text = json!({
+                    "ok": true,
+                    "result": {
+                        "target": "avatar",
+                        "action": "inspect",
+                        "botId": self.bot_id,
+                        "mimeType": info.mime_type,
+                        "width": info.width,
+                        "height": info.height,
+                        "bytes": info.byte_len,
+                        "hint": "Inspect the attached image, locate the person's head/face or upper body (or main subject), then call UpdateAvatar(action='set') with a normalized 0.0-1.0 crop box { x, y, width, height } around that region."
+                    }
+                })
+                .to_string();
+                return Ok(ToolExecutionOutput {
+                    text,
+                    images: info.preview_image.into_iter().collect(),
+                });
+            }
+            if asset_sha_opt.is_none() {
+                return Err(CoreError::validation(
+                    "invalid_tool_args",
+                    "UpdateAvatar action='inspect' requires 'path', 'url', or 'assetSha256'",
+                ));
+            }
+            let raw = client
+                .call_tool(&self.internal_ctx, "UpdateAvatar", args)
+                .await?;
+            return Ok(extract_preview_image_from_tool_response(raw));
+        }
+
+        // action == "set"
+        let mut forward = args.clone();
+        let Some(obj) = forward.as_object_mut() else {
+            return Err(CoreError::validation(
+                "invalid_tool_args",
+                "UpdateAvatar arguments must be a JSON object",
+            ));
+        };
+        if let Some(bytes) = local_bytes {
+            obj.insert("imageBase64".to_owned(), json!(B64.encode(&bytes)));
+        } else if asset_sha_opt.is_none() {
+            return Err(CoreError::validation(
+                "invalid_tool_args",
+                "UpdateAvatar action='set' requires 'path', 'url', or 'assetSha256'",
+            ));
+        }
+
+        let raw = client
+            .call_tool(&self.internal_ctx, "UpdateAvatar", &forward)
+            .await?;
+        Ok(extract_preview_image_from_tool_response(raw))
+    }
+}
+
+/// Pull optional `previewBase64` / `previewMimeType` out of a server `UpdateAvatar` JSON response
+/// so huge base64 strings never bloat text history or `run_items`, while attaching the preview as
+/// a real multimodal `MessageImage` for the LLM.
+fn extract_preview_image_from_tool_response(raw: String) -> ToolExecutionOutput {
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return ToolExecutionOutput::text(raw);
+    };
+    let mut images = Vec::new();
+    if let Some(res_obj) = val.get_mut("result").and_then(Value::as_object_mut) {
+        let b64 = res_obj
+            .remove("previewBase64")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let mime = res_obj
+            .remove("previewMimeType")
+            .and_then(|v| v.as_str().map(str::to_owned));
+        if let (Some(data_base64), Some(mime_type)) = (b64, mime)
+            && !data_base64.is_empty()
+            && !mime_type.is_empty()
+        {
+            images.push(MessageImage {
+                mime_type,
+                data_base64,
+            });
+        }
+    }
+    ToolExecutionOutput {
+        text: val.to_string(),
+        images,
     }
 }
 
