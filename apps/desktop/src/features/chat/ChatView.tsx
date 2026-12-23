@@ -75,6 +75,7 @@ import {
   MessageBubbleRow,
   useThinkingPresence,
   type A2AExchangePhase,
+  ChatEmptyState,
 } from "./ChatTranscript";
 import {
   appendThinkingIndicatorToGroup,
@@ -195,6 +196,8 @@ export interface ChatViewProps {
   onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
   /** Optional follow-up draft pushed from the preview modal. */
   queuedPrompt?: { id: number; text: string } | null;
+  /** Opens the inspector's activity log for a bot (clicked from the live status row). */
+  onOpenActivity?: (target: { botId: string; runId: string | null }) => void;
 }
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
@@ -222,6 +225,7 @@ export function ChatView({
   renderRichContent,
   onPreviewAttachment,
   queuedPrompt,
+  onOpenActivity,
 }: ChatViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
@@ -540,6 +544,7 @@ export function ChatView({
     ? botsById.get(heldThinking.current.botId)
     : undefined;
   const thinkingMounted = thinkingPhase !== "hidden";
+  const emptyStateBot = defaultBotId ? botsById.get(defaultBotId) : undefined;
 
   // Messages that arrive after the first render of a channel get the bubble entrance animation.
   const seenMessagesRef = useRef<{ channelId: string | null; ids: Set<string> }>({
@@ -1321,14 +1326,46 @@ export function ChatView({
                   groupActivity={
                     groupActivity ? { ...groupActivity, text: heldThinking.current.text } : undefined
                   }
+                  openLabel={t("alogOpenHint")}
+                  onOpen={
+                    onOpenActivity
+                      ? () => {
+                          const run =
+                            activityRuns.find((r) => r.status === "running") ?? activityRuns[0];
+                          const botId = run?.botId ?? heldThinking.current.botId;
+                          if (botId) onOpenActivity({ botId, runId: run?.runId ?? null });
+                        }
+                      : undefined
+                  }
                 />
               )}
             </div>
           ) : (
-            <Card className="p-6 text-center space-y-1.5">
-              <div className="text-h2 text-[var(--text-primary)]">{channelTitle}</div>
-              <p className="text-body-sm text-[var(--text-secondary)]">{t("chatEmptyHint")}</p>
-            </Card>
+            <ChatEmptyState
+              bot={isGroupChat ? null : emptyStateBot}
+              title={isGroupChat ? channelTitle : (emptyStateBot?.name ?? channelTitle)}
+              subtitle={
+                isGroupChat ? null : (emptyStateBot?.title ?? emptyStateBot?.description ?? null)
+              }
+              hint={
+                isGroupChat
+                  ? t("chatEmptyGroupHint")
+                  : tv("chatEmptyDmHint", { name: emptyStateBot?.name ?? channelTitle })
+              }
+              starters={
+                isGroupChat || enterprisePaused
+                  ? []
+                  : [
+                      t("chatEmptyStarterHello"),
+                      t("chatEmptyStarterAbilities"),
+                      t("chatEmptyStarterTask"),
+                    ]
+              }
+              onStarter={(text) => {
+                setDraft(text);
+                window.requestAnimationFrame(() => composerInputRef.current?.focus());
+              }}
+            />
           )}
 
           {/* Offline Durable Send Queue Pending / Retry Banner */}

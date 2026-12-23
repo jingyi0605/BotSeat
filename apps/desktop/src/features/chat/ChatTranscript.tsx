@@ -10,8 +10,9 @@ import {
   type HTMLAttributes,
   type ReactNode,
 } from "react";
-import { ArrowLeftRight, LockKeyhole } from "lucide-react";
+import { ArrowLeftRight, ChevronRight, LockKeyhole, Users } from "lucide-react";
 import { BotAvatar, botToneVar, PrimaryBotCrownBadge } from "../../components/brand/BotAvatar";
+import { robotPalette } from "../../components/brand/robotLooks";
 import { cn } from "../../lib/cn";
 import type { BotSummary } from "../../lib/types";
 import {
@@ -283,6 +284,8 @@ export function BotThinkingSlot({
   group = false,
   groupActivity,
   groupStart = false,
+  onOpen,
+  openLabel,
 }: {
   bot?: BotSummary;
   phase: ThinkingPhase;
@@ -290,8 +293,19 @@ export function BotThinkingSlot({
   group?: boolean;
   groupActivity?: GroupActivity;
   groupStart?: boolean;
+  /** When set, the status row is a button that opens the bot's tool-call log. */
+  onOpen?: () => void;
+  openLabel?: string;
 }) {
   const mounted = phase !== "hidden";
+  const body = groupActivity ? (
+    <GroupActivityContent activity={groupActivity} />
+  ) : (
+    <>
+      <ChatBotAvatar bot={bot} name={bot?.name ?? "B"} size={22} thinking />
+      <ThinkingCaption text={text} />
+    </>
+  );
   return (
     <div
       aria-hidden={!mounted}
@@ -308,13 +322,20 @@ export function BotThinkingSlot({
           data-exiting={phase === "exiting" || undefined}
           role="status"
         >
-          {groupActivity ? (
-            <GroupActivityContent activity={groupActivity} />
+          {onOpen ? (
+            <button
+              type="button"
+              className="bs-bot-thinking-open"
+              aria-label={openLabel ? `${group ? text : `${bot?.name ?? ""}: ${text}`} · ${openLabel}` : undefined}
+              title={openLabel}
+              data-testid="bot-thinking-open"
+              onClick={onOpen}
+            >
+              {body}
+              <ChevronRight className="bs-bot-thinking-open-icon" strokeWidth={1.8} />
+            </button>
           ) : (
-            <>
-              <ChatBotAvatar bot={bot} name={bot?.name ?? "B"} size={22} thinking />
-              <ThinkingCaption text={text} />
-            </>
+            body
           )}
         </div>
       ) : null}
@@ -569,5 +590,63 @@ export function A2AExchangeSheet({
         </div>
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Empty conversation
+// ---------------------------------------------------------------------------
+
+/**
+ * Welcome panel shown when a channel has no messages yet. Direct chats feature the bot's
+ * avatar, role and quick conversation starters; group chats show a neutral group badge.
+ */
+export function ChatEmptyState({
+  bot,
+  title,
+  subtitle,
+  hint,
+  starters = [],
+  onStarter,
+}: {
+  bot?: BotSummary | null;
+  title: string;
+  subtitle?: string | null;
+  hint: string;
+  starters?: string[];
+  onStarter?: (text: string) => void;
+}) {
+  return (
+    <section className="bs-chat-empty" data-testid="chat-empty-state">
+      <div
+        className="bs-chat-empty-avatar"
+        style={{ "--bs-empty-tone": robotPalette(bot?.color)[0] } as CSSProperties}
+      >
+        {bot ? (
+          <ChatBotAvatar bot={bot} name={bot.name || title} size={84} />
+        ) : (
+          <span className="bs-chat-empty-group-badge">
+            <Users strokeWidth={1.6} />
+          </span>
+        )}
+      </div>
+      <h2 className="bs-chat-empty-title">{title}</h2>
+      {subtitle && <p className="bs-chat-empty-subtitle">{subtitle}</p>}
+      <p className="bs-chat-empty-hint">{hint}</p>
+      {starters.length > 0 && onStarter && (
+        <div className="bs-chat-empty-starters">
+          {starters.map((text) => (
+            <button
+              key={text}
+              type="button"
+              className="bs-chat-empty-starter"
+              onClick={() => onStarter(text)}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }

@@ -316,6 +316,45 @@ export interface ChannelActivityRun {
   activity?: ChannelActivityItem | null;
 }
 
+/** One bot run (task) in the activity log, from `GET /api/v0/activity/panel/bots/:botId`. */
+export interface ActivityLogTask {
+  id: string;
+  botId: string;
+  status: string;
+  title: string;
+  detail: string;
+  origin: string;
+  channelId?: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** One step (tool call, command, thinking...) of a run, from `.../tasks/:taskId`. */
+export interface ActivityLogOp {
+  id: string;
+  sequence: number;
+  kind: string;
+  status: string;
+  title: string;
+  detail: string;
+  toolName?: string;
+  input?: string;
+  inputTruncated?: boolean;
+  command?: string;
+  commandTruncated?: boolean;
+  output?: string;
+  outputTruncated?: boolean;
+  repeatCount?: number;
+  createdAt: string;
+  endedAt?: string;
+}
+
+export interface ActivityLogTaskDetail {
+  task: ActivityLogTask | null;
+  ops: ActivityLogOp[];
+  truncated: boolean;
+}
+
 export interface GroupRelayState {
   active: boolean;
   branchId: string;

@@ -1,5 +1,8 @@
 import { BotSeatApiError, type WorkspaceApi } from "./api-client";
 import type {
+  ActivityLogOp,
+  ActivityLogTask,
+  ActivityLogTaskDetail,
   ActivityPanelOverview,
   AuthConfigResponse,
   AutomationWebhookPublicUrlCheck,
@@ -924,6 +927,166 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async pollEvents(): Promise<WireProductEvent[]> {
     return [];
+  }
+
+  async getBotActivityTasks(botId: string): Promise<ActivityLogTask[]> {
+    const now = Date.now();
+    const iso = (offsetSec: number) => new Date(now - offsetSec * 1000).toISOString();
+    const live = Object.values(this.demoRuns)
+      .flat()
+      .filter((run) => run.botId === botId)
+      .map<ActivityLogTask>((run) => ({
+        id: run.runId,
+        botId,
+        status: run.status,
+        title: "",
+        detail: "",
+        origin: "user",
+        channelId: run.channelId ?? null,
+        startedAt: run.startedAt ?? run.createdAt,
+        updatedAt: new Date().toISOString(),
+      }));
+    return [
+      ...live,
+      {
+        id: `demo-task-${botId}-1`,
+        botId,
+        status: "completed",
+        title: "整理本周项目周报并同步到项目群",
+        detail: "",
+        origin: "user",
+        startedAt: iso(1500),
+        updatedAt: iso(1440),
+      },
+      {
+        id: `demo-task-${botId}-2`,
+        botId,
+        status: "failed",
+        title: "每日 9:00 汇总预算消耗",
+        detail: "预算表格链接已失效（403）。",
+        origin: "routine",
+        startedAt: iso(26 * 3600),
+        updatedAt: iso(26 * 3600 - 40),
+      },
+    ];
+  }
+
+  async getActivityTaskDetail(taskId: string): Promise<ActivityLogTaskDetail> {
+    const tasks = await Promise.all(
+      [...new Set(Object.values(this.demoRuns).flat().map((r) => r.botId)), "bot-atlas"].map((id) =>
+        this.getBotActivityTasks(id),
+      ),
+    );
+    const task = tasks.flat().find((t) => t.id === taskId) ?? null;
+    const start = Date.parse(task?.startedAt ?? new Date().toISOString());
+    const at = (sec: number) => new Date(start + sec * 1000).toISOString();
+    const op = (
+      seq: number,
+      fields: Partial<ActivityLogOp> & Pick<ActivityLogOp, "kind" | "status">,
+      from: number,
+      to?: number,
+    ): ActivityLogOp => ({
+      id: `${taskId}-op-${seq}`,
+      sequence: seq,
+      title: fields.toolName ?? fields.kind,
+      detail: "",
+      createdAt: at(from),
+      endedAt: to === undefined ? undefined : at(to),
+      ...fields,
+    });
+    if (task && (task.status === "running" || task.status === "queued")) {
+      const liveRun = Object.values(this.demoRuns)
+        .flat()
+        .find((r) => r.runId === taskId);
+      const ops: ActivityLogOp[] = [
+        op(1, { kind: "reasoning", status: "completed", repeatCount: 2 }, 0, 3),
+        op(
+          2,
+          {
+            kind: "tool",
+            status: "completed",
+            toolName: "WebSearch",
+            input: JSON.stringify({ query: "星河 ERP UAT 验收 进度" }, null, 2),
+            output: "1. 星河 ERP 项目 W51 进度通报 …\n2. UAT 验收清单 v3 …",
+          },
+          3,
+          6,
+        ),
+      ];
+      if (liveRun?.activity?.toolName) {
+        ops.push(
+          op(3, {
+            kind: liveRun.activity.kind,
+            status: "running",
+            toolName: liveRun.activity.toolName,
+            input: JSON.stringify({ url: "https://example.com/erp/w51" }, null, 2),
+          }, 6),
+        );
+      }
+      return { task, ops, truncated: false };
+    }
+    if (task?.status === "failed") {
+      return {
+        task,
+        ops: [
+          op(1, { kind: "reasoning", status: "completed" }, 0, 2),
+          op(
+            2,
+            {
+              kind: "tool",
+              status: "failed",
+              toolName: "WebFetch",
+              input: JSON.stringify({ url: "https://sheets.example.com/budget" }, null, 2),
+              detail: "HTTP 403 Forbidden：预算表格链接已失效。",
+            },
+            2,
+            5,
+          ),
+        ],
+        truncated: false,
+      };
+    }
+    return {
+      task,
+      ops: [
+        op(1, { kind: "reasoning", status: "completed", repeatCount: 3 }, 0, 6),
+        op(
+          2,
+          {
+            kind: "tool",
+            status: "completed",
+            toolName: "RecallMemory",
+            input: JSON.stringify({ query: "周报格式偏好" }, null, 2),
+            output: "主人偏好：先给结论，再列风险，最后附预算表。",
+          },
+          6,
+          8,
+        ),
+        op(
+          3,
+          {
+            kind: "command",
+            status: "completed",
+            command: "python3 build_weekly_report.py --week 51",
+            output: "已生成 W51-周报.md（3 页）",
+          },
+          8,
+          41,
+        ),
+        op(
+          4,
+          {
+            kind: "tool",
+            status: "completed",
+            toolName: "SendToUser",
+            input: JSON.stringify({ content: "W51 周报已生成，整体进度 78%…" }, null, 2),
+          },
+          41,
+          43,
+        ),
+      ],
+      truncated: false,
+    };
   }
 
   async getChannelActivity(channelId: string): Promise<ChannelActivityRun[]> {

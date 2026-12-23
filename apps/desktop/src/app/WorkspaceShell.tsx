@@ -1,6 +1,7 @@
 import { BotAvatar, PrimaryBotCrownBadge } from "../components/brand/BotAvatar";
 import { robotLook } from "../components/brand/robotLooks";
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -77,6 +78,7 @@ import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewModal";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
+import { BotActivityLog } from "../features/activity/BotActivityLog";
 import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
@@ -131,6 +133,20 @@ function decodeBase64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+/**
+ * Sidebar subtitle for a bot row: with unread messages show the latest message, otherwise the
+ * bot's profile line (title, then description); each falls back to the other when empty.
+ */
+export function botRosterPreview(
+  bot: Pick<BotSummary, "title" | "description">,
+  latestContent: string | null | undefined,
+  unread: number,
+): string {
+  const messagePreview = formatMessagePreview(latestContent);
+  const profilePreview = bot.title || bot.description || "";
+  return unread > 0 ? messagePreview || profilePreview : profilePreview || messagePreview;
+}
+
 /** Strips basic markdown syntax and collapses line breaks into a single-line sidebar preview. */
 function formatMessagePreview(raw: string | null | undefined): string {
   if (!raw) return "";
@@ -163,7 +179,33 @@ interface SidebarRosterItem {
   muted: boolean;
   isWorking: boolean;
   updatedAt: string;
+  /** `createdAt` of the conversation's latest message, when there is one. */
+  lastMessageAt: string | null;
   avatarIndex: number;
+}
+
+/**
+ * Sidebar timestamp for the latest message: `HH:mm` today, otherwise a calendar-based relative
+ * age (`3天前`, `2个月前`, `1年前`).
+ */
+export function formatRosterTime(iso: string | null | undefined, locale: Locale, now = new Date()): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((startOf(now) - startOf(d)) / 86_400_000);
+  if (days <= 0) {
+    return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+  const zh = locale === "zh-CN";
+  if (days < 30) return zh ? `${days}天前` : `${days}d ago`;
+  const months = (now.getFullYear() - d.getFullYear()) * 12 + now.getMonth() - d.getMonth();
+  if (months < 12) {
+    const m = Math.max(1, months);
+    return zh ? `${m}个月前` : `${m}mo ago`;
+  }
+  const years = Math.max(1, Math.floor(months / 12));
+  return zh ? `${years}年前` : `${years}y ago`;
 }
 
 /**
@@ -604,6 +646,12 @@ export function WorkspaceShell({
   }, []);
   const [searchQuery, setSearchQuery] = useState("");
   const [inspectorTab, setInspectorTab] = useState<"activity" | "vnc" | "voice">("activity");
+  /** Bot/run the activity log should show, set by clicking a bot's live status in chat. */
+  const [activityFocus, setActivityFocus] = useState<{
+    botId: string;
+    runId: string | null;
+    seq: number;
+  } | null>(null);
   const [shortcuts, setShortcuts] = useState<KeyboardShortcutsView>({
     bindings: { ...DEFAULT_IN_APP_SHORTCUTS },
     screenbotShortcut: "DoubleCommand",
@@ -683,6 +731,22 @@ export function WorkspaceShell({
       : snapshot?.bots[0] ?? null);
   const selectedChannel =
     snapshot?.channels.find((c) => c.id === selectedChannelId) ?? snapshot?.channels[0] ?? null;
+  const activityBot =
+    (activityFocus && snapshot?.bots.find((b) => b.id === activityFocus.botId)) || selectedBot;
+
+  // A focus picked from one conversation should not stick to the next one.
+  useEffect(() => {
+    setActivityFocus(null);
+  }, [selectedChannelId, selectedBotId]);
+
+  const openBotActivity = useCallback(
+    (target: { botId: string; runId: string | null }) => {
+      setActivityFocus((cur) => ({ ...target, seq: (cur?.seq ?? 0) + 1 }));
+      setInspectorTab("activity");
+      setInspectorOpen(true);
+    },
+    [setInspectorOpen],
+  );
 
   const rosterItems = useMemo<SidebarRosterItem[]>(() => {
     if (!snapshot) return [];
@@ -705,11 +769,8 @@ export function WorkspaceShell({
       const channelId = resolveBotDirectChannelId(bot, snapshot);
       const chan = channelById.get(channelId);
       const latest = latestByChannel.get(channelId);
-      const preview =
-        formatMessagePreview(latest?.content) ||
-        bot.title ||
-        bot.description ||
-        "";
+      const unread = unreadByChannel[channelId] ?? 0;
+      const preview = botRosterPreview(bot, latest?.content, unread);
       items.push({
         id: bot.id,
         kind: "bot",
@@ -717,10 +778,11 @@ export function WorkspaceShell({
         bot,
         name: bot.name,
         preview,
-        unread: unreadByChannel[channelId] ?? 0,
+        unread,
         muted: Boolean(chan?.notificationsMuted) || bot.notifyLevel === "mute",
         isWorking: bot.status === "running" || activeBotIds.has(bot.id) || activeChannelIds.has(channelId),
         updatedAt: latest?.createdAt ?? chan?.updatedAt ?? bot.updatedAt,
+        lastMessageAt: latest?.createdAt ?? null,
         avatarIndex: idx,
       });
     });
@@ -740,6 +802,7 @@ export function WorkspaceShell({
           muted: Boolean(chan.notificationsMuted),
           isWorking: activeChannelIds.has(chan.id),
           updatedAt: latest?.createdAt ?? chan.updatedAt,
+          lastMessageAt: latest?.createdAt ?? null,
           avatarIndex: snapshot.bots.length + idx,
         });
       });
@@ -783,6 +846,8 @@ export function WorkspaceShell({
         ? selectedBot?.id === item.bot?.id
         : selectedChannelId === item.channelId);
     const initial = item.name.trim().slice(0, 1).toUpperCase() || "B";
+    const showUnread = item.unread > 0 && !item.muted;
+    const rosterTime = formatRosterTime(item.lastMessageAt, locale);
     return (
       <div
         key={item.id}
@@ -833,15 +898,20 @@ export function WorkspaceShell({
               <span
                 className="bs-working-dot"
                 data-size="md"
-                data-corner={item.bot?.isPrimary ? "bl" : undefined}
+                data-corner={item.bot?.isPrimary || showUnread ? "bl" : undefined}
               />
             )}
-            {item.bot?.isPrimary && (
+            {item.bot?.isPrimary && !showUnread && (
               <PrimaryBotCrownBadge size="md" title={t("primaryBotBadge")} />
+            )}
+            {showUnread && (
+              <span className="bs-avatar-unread" data-size="md">
+                <CountBadge count={item.unread} tone="danger" size="sm" ring />
+              </span>
             )}
           </span>
 
-          <div className="min-w-0 flex-1 pr-5">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
               <span className="flex items-center gap-1.5 min-w-0">
                 <span className="text-[13.5px] leading-[18px] font-medium text-[var(--text-primary)] truncate">
@@ -853,23 +923,27 @@ export function WorkspaceShell({
                   </Badge>
                 )}
               </span>
-              {item.muted && (
-                <BellOff
-                  className="w-3.5 h-3.5 shrink-0 text-[var(--text-tertiary)]"
-                  strokeWidth={1.75}
-                />
-              )}
+              <span className="bs-roster-meta">
+                {item.muted && (
+                  <BellOff
+                    className="w-3.5 h-3.5 shrink-0 text-[var(--text-tertiary)]"
+                    strokeWidth={1.75}
+                  />
+                )}
+                {rosterTime && (
+                  <time className="bs-roster-time" dateTime={item.lastMessageAt ?? undefined}>
+                    {rosterTime}
+                  </time>
+                )}
+              </span>
             </div>
             {item.preview && (
-              <div className="mt-0.5 text-[12.5px] leading-[17px] text-[var(--text-tertiary)] truncate">
+              <div className="mt-0.5 text-[12.5px] leading-[17px] text-[var(--text-tertiary)] truncate group-hover:pr-6 group-focus-within:pr-6">
                 {item.preview}
               </div>
             )}
           </div>
 
-          {item.unread > 0 && !item.muted && (
-            <CountBadge count={item.unread} tone="danger" size="sm" />
-          )}
         </button>
         <button
           type="button"
@@ -1172,6 +1246,14 @@ export function WorkspaceShell({
               {t("emptyBots")}
             </div>
           )
+        ) : activityBot ? (
+          <BotActivityLog
+            api={api}
+            bot={activityBot}
+            locale={locale}
+            focusRunId={activityFocus?.runId ?? null}
+            focusSeq={activityFocus?.seq ?? 0}
+          />
         ) : (
           <>
             <div className="flex items-center gap-1.5">
@@ -1463,15 +1545,17 @@ export function WorkspaceShell({
                               <span
                                 className="bs-working-dot"
                                 data-size="pin"
-                                data-corner={item.bot?.isPrimary ? "bl" : undefined}
+                                data-corner={
+                                  item.bot?.isPrimary || item.unread > 0 ? "bl" : undefined
+                                }
                               />
                             )}
-                            {item.bot?.isPrimary && (
+                            {item.bot?.isPrimary && item.unread === 0 && (
                               <PrimaryBotCrownBadge size="pin" title={t("primaryBotBadge")} />
                             )}
                             {item.unread > 0 && (
-                              <span className="absolute -top-0.5 -right-0.5">
-                                <CountBadge count={item.unread} tone="danger" size="sm" />
+                              <span className="bs-avatar-unread" data-size="pin">
+                                <CountBadge count={item.unread} tone="danger" size="sm" ring />
                               </span>
                             )}
                           </span>
@@ -2009,6 +2093,7 @@ export function WorkspaceShell({
             }
             stopBranchSignal={stopBranchSignal}
             queuedPrompt={queuedPrompt}
+            onOpenActivity={openBotActivity}
             onPreviewAttachment={setPreviewDoc}
             renderRichContent={(content, compact) => (
               <RichMarkdown

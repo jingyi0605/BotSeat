@@ -8,6 +8,9 @@ import type {
   CalendarFeedConfig,
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
+  ActivityLogOp,
+  ActivityLogTask,
+  ActivityLogTaskDetail,
   ChannelActivityRun,
   ChatStopResult,
   ChannelDetailSnapshot,
@@ -103,6 +106,10 @@ export interface WorkspaceApi {
   signOut(): Promise<void>;
   getClientBootstrap(): Promise<ClientBootstrapSnapshot>;
   getActivityPanel(): Promise<ActivityPanelOverview>;
+  /** Recent runs (tasks) of one bot for the activity log. */
+  getBotActivityTasks?(botId: string): Promise<ActivityLogTask[]>;
+  /** Ordered steps (tool calls) of one run. */
+  getActivityTaskDetail?(taskId: string): Promise<ActivityLogTaskDetail>;
   search(query: string): Promise<SearchResponse>;
   pollEvents(after: string, waitMs?: number, signal?: AbortSignal): Promise<WireProductEvent[]>;
 
@@ -506,6 +513,30 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       runningCount: Number(raw.runningCount ?? raw.activeRunsCount ?? 0),
       needsMeCount: Number(raw.needsMeCount ?? raw.pendingApprovalsCount ?? 0),
       items,
+    };
+  }
+
+  async getBotActivityTasks(botId: string): Promise<ActivityLogTask[]> {
+    const raw = await this.request<{ today?: unknown[]; earlier?: unknown[] }>(
+      `/api/v0/activity/panel/bots/${encodeURIComponent(botId)}`,
+      { method: "GET" },
+    );
+    return [...(raw?.today ?? []), ...(raw?.earlier ?? [])]
+      .map(normalizeActivityLogTask)
+      .filter((t): t is ActivityLogTask => t !== null);
+  }
+
+  async getActivityTaskDetail(taskId: string): Promise<ActivityLogTaskDetail> {
+    const raw = await this.request<{ task?: unknown; ops?: unknown[]; truncated?: boolean }>(
+      `/api/v0/activity/panel/tasks/${encodeURIComponent(taskId)}`,
+      { method: "GET" },
+    );
+    return {
+      task: normalizeActivityLogTask(raw?.task),
+      ops: Array.isArray(raw?.ops)
+        ? raw.ops.map(normalizeActivityLogOp).filter((o): o is ActivityLogOp => o !== null)
+        : [],
+      truncated: raw?.truncated === true,
     };
   }
 

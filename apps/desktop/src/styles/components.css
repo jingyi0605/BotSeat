@@ -1662,6 +1662,43 @@
     bottom: 1px;
   }
 
+  /* Unread count pinned to the avatar's bottom-right corner (replaces the crown while unread). */
+  .bs-avatar-unread {
+    position: absolute;
+    z-index: 4;
+    display: inline-flex;
+    pointer-events: none;
+    --count-ring: var(--bs-avatar-ring-bg, var(--bg-window));
+  }
+  .bs-avatar-unread[data-size="md"] {
+    right: -6px;
+    bottom: -4px;
+  }
+  .bs-avatar-unread[data-size="pin"] {
+    right: -4px;
+    bottom: -2px;
+  }
+
+  /* Sidebar row: latest-message time (and mute bell) on the name line, right-aligned. */
+  .bs-roster-meta {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 4px;
+    transition: opacity 120ms ease;
+  }
+  .bs-roster-time {
+    font-size: 10.5px;
+    line-height: 18px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-tertiary);
+    white-space: nowrap;
+  }
+  .group:hover .bs-roster-meta,
+  .group:focus-within .bs-roster-meta {
+    opacity: 0;
+  }
+
   .bs-primary-crown-badge {
     position: absolute;
     z-index: 3;
