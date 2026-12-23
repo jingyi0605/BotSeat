@@ -362,6 +362,12 @@ export type ChatInteractiveCard =
       isStorageWrite?: boolean;
     };
 
+/** Display snapshot of a quoted message (sender + short excerpt). */
+export interface ReplyQuoteSnapshot {
+  senderName: string;
+  excerpt: string;
+}
+
 export interface ChatMessage {
   id: string;
   channelId: string;
@@ -1148,6 +1154,8 @@ export interface DurableSendEntry {
   channelId: string;
   content: string;
   replyToId?: string | null;
+  /** Snapshot of the quoted message persisted with the send so the quote survives delivery. */
+  replyPreview?: ReplyQuoteSnapshot | null;
   attachments: StagedAttachmentRef[];
   status: "queued" | "uploading" | "sending" | "failed" | "permanent_error";
   retryCount: number;

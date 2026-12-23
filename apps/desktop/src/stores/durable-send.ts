@@ -15,6 +15,7 @@ import type {
   ChatMessage,
   DurableSendEntry,
   DurableSendJournal,
+  ReplyQuoteSnapshot,
   StagedAttachmentRef,
 } from "../lib/types";
 
@@ -50,6 +51,7 @@ export interface EnqueueSendParams {
   channelId: string;
   content: string;
   replyToId?: string | null;
+  replyPreview?: ReplyQuoteSnapshot | null;
   attachments?: IncomingAttachmentFile[];
   nonce?: string;
 }
@@ -60,6 +62,7 @@ export interface EnqueuePreStagedParams {
   nonce: string;
   stagedAttachments: StagedAttachmentRef[];
   replyToId?: string | null;
+  replyPreview?: ReplyQuoteSnapshot | null;
 }
 
 export interface DurableSendSchedulerOptions {
@@ -253,6 +256,7 @@ export class DurableSendScheduler {
       channelId: params.channelId,
       content: params.content,
       replyToId: params.replyToId ?? null,
+      replyPreview: params.replyToId ? (params.replyPreview ?? null) : null,
       attachments: stagedRefs,
       status: "queued",
       retryCount: 0,
@@ -298,6 +302,7 @@ export class DurableSendScheduler {
       channelId: params.channelId,
       content: params.content,
       replyToId: params.replyToId ?? null,
+      replyPreview: params.replyToId ? (params.replyPreview ?? null) : null,
       attachments: params.stagedAttachments.map((a) => ({ ...a })),
       status: "queued",
       retryCount: 0,
@@ -410,6 +415,7 @@ export class DurableSendScheduler {
             entry.replyToId ?? null,
             {
               clientId: entry.nonce,
+              replyPreview: entry.replyPreview ?? null,
               attachments: entry.attachments
                 .filter((a) => Boolean(a.uploadedAssetSha256))
                 .map((a) => ({

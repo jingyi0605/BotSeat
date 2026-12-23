@@ -412,6 +412,56 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
     expect(calls[2].url).toBe(`http://127.0.0.1:8787/api/v0/assets/${uploaded.sha256}`);
   });
 
+  it("keeps the quoted message on a sent message after the server round-trip", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const mockFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bodies.push(body);
+      const metadata = body.metadata as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          message: {
+            id: "msg-100",
+            channel_id: "chan-1",
+            sender_kind: "user",
+            sender_id: "Alice",
+            client_id: body.clientId,
+            content: body.content,
+            created_at: "2026-12-23T00:00:00Z",
+            metadata,
+          },
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const httpApi = new HttpWorkspaceApi({
+      baseUrl: "http://127.0.0.1:8787",
+      getToken: () => "tok-live",
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    const withSnapshot = await httpApi.sendChannelMessage("chan-1", "分析文件内容", "msg-7", {
+      clientId: "cid-1",
+      replyPreview: { senderName: "雪兔", excerpt: "grok-bots-analysis.md" },
+    });
+    expect((bodies[0].metadata as Record<string, unknown>).replyPreview).toEqual({
+      senderName: "雪兔",
+      excerpt: "grok-bots-analysis.md",
+    });
+    expect(withSnapshot.replyTo).toEqual({
+      id: "msg-7",
+      senderName: "雪兔",
+      excerpt: "grok-bots-analysis.md",
+    });
+
+    // Messages sent before the snapshot existed still expose the quoted id for transcript lookup.
+    const legacy = await httpApi.sendChannelMessage("chan-1", "旧消息", "msg-8", { clientId: "cid-2" });
+    expect(legacy.replyTo).toEqual({ id: "msg-8", senderName: "", excerpt: "" });
+
+    const plain = await httpApi.sendChannelMessage("chan-1", "无引用", null, { clientId: "cid-3" });
+    expect(plain.replyTo).toBeNull();
+  });
+
   it("enforces strict per-channel FIFO ordering, stops retrying permanent 4xx errors, and skips pruning on read failure", async () => {
     const { bridge, staged, pruneSpy } = createPersistentTestBridge();
     const api = new DemoWorkspaceApi("enterprise");

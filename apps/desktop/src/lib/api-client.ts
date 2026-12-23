@@ -81,6 +81,7 @@ import type {
   PluginTestResult,
   PluginWebhookBaseUrlView,
   ReplyPreviewSnapshot,
+  ReplyQuoteSnapshot,
   RoutineRecord,
   BotRoutine,
   SearchHit,
@@ -127,6 +128,27 @@ function asOptionalRecord(val: unknown): Record<string, unknown> | null {
   return val && typeof val === "object" && !Array.isArray(val)
     ? (val as Record<string, unknown>)
     : null;
+}
+
+/**
+ * Rebuilds the quoted-message header from send-time metadata (`replyToMessageId` + optional
+ * `replyPreview` snapshot). Without a snapshot the names stay empty and the view fills them in
+ * from the loaded transcript.
+ */
+export function mapMetadataToReplyTo(
+  meta: Record<string, unknown> | null,
+): ChatMessage["replyTo"] {
+  const rawId = meta?.replyToMessageId;
+  if (typeof rawId !== "string" || rawId.trim().length === 0) return null;
+  const snapshot =
+    meta?.replyPreview && typeof meta.replyPreview === "object"
+      ? (meta.replyPreview as Partial<ReplyQuoteSnapshot>)
+      : null;
+  return {
+    id: rawId,
+    senderName: typeof snapshot?.senderName === "string" ? snapshot.senderName : "",
+    excerpt: typeof snapshot?.excerpt === "string" ? snapshot.excerpt : "",
+  };
 }
 
 /**
@@ -409,6 +431,7 @@ export interface WorkspaceApi {
     options?: {
       clientId?: string;
       attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
+      replyPreview?: ReplyQuoteSnapshot | null;
     },
   ): Promise<ChatMessage>;
   uploadAsset(
@@ -1041,6 +1064,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         ? rawSourceRunId
         : null;
     const msgId = String(rec.id ?? `msg-${Date.now()}`);
+    const replyTo = (rec as { replyTo?: ChatMessage["replyTo"] }).replyTo ?? mapMetadataToReplyTo(meta);
     const existingCard = (rec as { card?: ChatInteractiveCard }).card;
     const mappedCard =
       existingCard ?? mapMetadataToInteractiveCard(meta, msgId, senderKind, senderBotId);
@@ -1071,6 +1095,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       sourceRunId,
       card: mappedCard,
       presentation: mappedPresentation,
+      replyTo,
       attachments: attachments.length > 0 ? attachments : undefined,
     };
   }
@@ -1156,11 +1181,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     options?: {
       clientId?: string;
       attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>;
+      replyPreview?: ReplyQuoteSnapshot | null;
     },
   ): Promise<ChatMessage> {
     const metadata: Record<string, unknown> = {};
     if (replyToId) {
       metadata.replyToMessageId = replyToId;
+      if (options?.replyPreview) {
+        metadata.replyPreview = {
+          senderName: options.replyPreview.senderName,
+          excerpt: options.replyPreview.excerpt,
+        };
+      }
     }
     if (options?.attachments && options.attachments.length > 0) {
       metadata.attachments = options.attachments;
