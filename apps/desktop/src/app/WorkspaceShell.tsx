@@ -622,6 +622,10 @@ export function WorkspaceShell({
   const [newBotTitle, setNewBotTitle] = useState("");
   const [creatingBot, setCreatingBot] = useState(false);
   const [createBotError, setCreateBotError] = useState<string | null>(null);
+  const [deleteBotTarget, setDeleteBotTarget] = useState<BotSummary | null>(null);
+  const [deletingBot, setDeletingBot] = useState(false);
+  const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
+  const [libraryRefreshSeq, setLibraryRefreshSeq] = useState(0);
   const [contextMenu, setContextMenu] = useState<{
     itemId: string;
     x: number;
@@ -917,6 +921,33 @@ export function WorkspaceShell({
       setCreateBotError(err instanceof Error ? err.message : t("error"));
     } finally {
       setCreatingBot(false);
+    }
+  };
+
+  const handleDeleteBotConfirm = async () => {
+    if (!deleteBotTarget || !api?.deleteBot || deletingBot) return;
+    setDeletingBot(true);
+    setDeleteBotError(null);
+    const targetId = deleteBotTarget.id;
+    try {
+      await api.deleteBot(targetId, { confirm: true });
+      if (pinnedSet.has(targetId)) {
+        togglePinItem(targetId);
+      }
+      if (sectionByChannel[targetId]) {
+        sidebarLayout.moveToSection(targetId, null);
+      }
+      const nextBot = snapshot?.bots.find((b) => b.id !== targetId) ?? null;
+      await refreshSnapshot();
+      setLibraryRefreshSeq((n) => n + 1);
+      if (selectedBot?.id === targetId && nextBot) {
+        selectBot(nextBot.id);
+      }
+      setDeleteBotTarget(null);
+    } catch (err) {
+      setDeleteBotError(err instanceof Error ? err.message : t("error"));
+    } finally {
+      setDeletingBot(false);
     }
   };
 
@@ -1979,8 +2010,10 @@ export function WorkspaceShell({
         ) : activeSection === "library" ? (
           <LibraryView
             api={api}
+            bots={snapshot?.bots ?? []}
             locale={locale}
             enterprisePaused={enterprisePaused}
+            refreshSeq={libraryRefreshSeq}
             onPreviewDocument={setPreviewDoc}
           />
         ) : (
@@ -2172,8 +2205,85 @@ export function WorkspaceShell({
                 <span>{t("sectionRemoveFrom")}</span>
               </button>
             )}
+          {(() => {
+            const targetItem = rosterItems.find((it) => it.id === contextMenu.itemId);
+            if (!targetItem || targetItem.kind !== "bot" || !targetItem.bot) return null;
+            const botToDelete = targetItem.bot;
+            return (
+              <>
+                <div role="separator" className="bs-menu-separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-danger=""
+                  disabled={enterprisePaused}
+                  className="bs-menu-item w-full cursor-pointer hover:bg-[var(--menu-item-highlight)] disabled:opacity-50 disabled:cursor-not-allowed"
+                  onClick={() => {
+                    setDeleteBotError(null);
+                    setDeleteBotTarget(botToDelete);
+                    setContextMenu(null);
+                  }}
+                >
+                  <span className="bs-menu-item-icon">
+                    <Trash2 strokeWidth={1.75} />
+                  </span>
+                  <span>{t("deleteBotMenu")}</span>
+                </button>
+              </>
+            );
+          })()}
         </div>
       )}
+
+      {/* Delete Bot Second-Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteBotTarget)}
+        onOpenChange={(open) => {
+          if (!open && !deletingBot) {
+            setDeleteBotTarget(null);
+            setDeleteBotError(null);
+          }
+        }}
+        size="sm"
+        icon={<AlertTriangle strokeWidth={1.75} />}
+        title={t("deleteBotModalTitle")}
+        description={
+          deleteBotTarget
+            ? `${t("deleteBotModalDescPrefix")}${deleteBotTarget.name}${t("deleteBotModalDescSuffix")}`
+            : undefined
+        }
+        closeLabel={t("close")}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={deletingBot}
+              onClick={() => {
+                setDeleteBotTarget(null);
+                setDeleteBotError(null);
+              }}
+            >
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="danger-solid"
+              size="sm"
+              loading={deletingBot}
+              disabled={deletingBot || enterprisePaused}
+              onClick={() => void handleDeleteBotConfirm()}
+            >
+              {deletingBot ? t("deleteBotDeleting") : t("deleteBotConfirmBtn")}
+            </Button>
+          </>
+        }
+      >
+        {deleteBotError && (
+          <p className="text-caption text-[var(--status-danger-fg)]" role="alert">
+            {deleteBotError}
+          </p>
+        )}
+      </Modal>
 
       {/* Create New Bot Modal */}
       <Modal

@@ -19,9 +19,11 @@ import type {
   ConnectInferenceProviderInput,
   CreateBotInput,
   CreateBotResult,
+  DeleteBotResult,
   ExecutionEnvironmentTestResult,
   ExecutionEnvironmentView,
   FeatureSettingsView,
+  ForwardLibraryItemResult,
   HostMachinePublicView,
   ImageGenerationSettingsView,
   ImageGenerationTestResult,
@@ -175,6 +177,12 @@ export interface WorkspaceApi {
     itemId: string,
     patch: { pinned?: boolean; trashed?: boolean },
   ): Promise<LibraryItem>;
+  forwardLibraryItem?(
+    itemId: string,
+    targetBotId: string,
+    note?: string,
+  ): Promise<ForwardLibraryItemResult>;
+  materializeLibraryItem?(itemId: string): Promise<LibraryItem>;
   getPluginCenter(): Promise<PluginCenterSnapshot>;
   listPluginSkills?(botId?: string): Promise<PluginSkillSummary[]>;
   togglePluginInstall(pluginId: string, install: boolean): Promise<PluginCenterSnapshot>;
@@ -223,6 +231,7 @@ export interface WorkspaceApi {
   selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection>;
   testInference(selection: { providerId: string; modelId: string }, signal?: AbortSignal): Promise<InferenceTestResult>;
   createBot(input: CreateBotInput): Promise<CreateBotResult>;
+  deleteBot?(botId: string, options?: { confirm?: boolean }): Promise<DeleteBotResult>;
 
   // Complete Settings Modal APIs (wired to real botseat-server routes)
   getTimeZone?(): Promise<UserTimeZoneView>;
@@ -992,20 +1001,93 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async listLibrary(): Promise<LibraryItem[]> {
-    const raw = await this.request<{ items?: LibraryItem[] }>("/api/v0/library", {
-      method: "GET",
-    });
-    return raw.items ?? [];
+    const [activeRes, archivedRes, trashRes] = await Promise.all([
+      this.request<{ items?: ServerLibraryEntryRaw[] }>("/api/v0/library/entries?scope=all&limit=100", {
+        method: "GET",
+      }),
+      this.request<{ items?: ServerLibraryEntryRaw[] }>("/api/v0/library/entries?scope=archived&limit=100", {
+        method: "GET",
+      }),
+      this.request<{ items?: ServerLibraryEntryRaw[] }>("/api/v0/library/entries?scope=trash&limit=100", {
+        method: "GET",
+      }),
+    ]);
+    const merged = [
+      ...(activeRes.items ?? []),
+      ...(archivedRes.items ?? []),
+      ...(trashRes.items ?? []),
+    ];
+    const byId = new Map<string, LibraryItem>();
+    for (const raw of merged) {
+      const item = normalizeServerLibraryEntry(raw);
+      byId.set(item.id, item);
+    }
+    return Array.from(byId.values());
   }
 
   async updateLibraryItem(
     itemId: string,
     patch: { pinned?: boolean; trashed?: boolean },
   ): Promise<LibraryItem> {
-    return this.request<LibraryItem>(`/api/v0/library/${encodeURIComponent(itemId)}`, {
-      method: "PATCH",
-      body: JSON.stringify(patch),
+    const encodedId = encodeURIComponent(itemId);
+    let raw: ServerLibraryEntryRaw | null = null;
+    if (patch.trashed === true) {
+      raw = await this.request<ServerLibraryEntryRaw>(
+        `/api/v0/library/entries/${encodedId}/trash`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+    } else if (patch.trashed === false) {
+      raw = await this.request<ServerLibraryEntryRaw>(
+        `/api/v0/library/entries/${encodedId}/restore`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+    }
+    if (typeof patch.pinned === "boolean" && patch.trashed !== true) {
+      raw = await this.request<ServerLibraryEntryRaw>(
+        `/api/v0/library/entries/${encodedId}/pin`,
+        { method: "POST", body: JSON.stringify({ pinned: patch.pinned }) },
+      );
+    }
+    if (!raw) {
+      throw new BotSeatApiError({
+        code: "invalid_request",
+        message: "No library update field supplied",
+        status: 400,
+      });
+    }
+    return normalizeServerLibraryEntry(raw);
+  }
+
+  async forwardLibraryItem(
+    itemId: string,
+    targetBotId: string,
+    note?: string,
+  ): Promise<ForwardLibraryItemResult> {
+    const raw = await this.request<{
+      ok: boolean;
+      channelId: string;
+      messageId: string;
+      targetBotId: string;
+      entry: ServerLibraryEntryRaw;
+    }>(`/api/v0/library/entries/${encodeURIComponent(itemId)}/forward`, {
+      method: "POST",
+      body: JSON.stringify({ targetBotId, note: note?.trim() || undefined }),
     });
+    return {
+      ok: Boolean(raw.ok),
+      channelId: raw.channelId,
+      messageId: raw.messageId,
+      targetBotId: raw.targetBotId,
+      entry: normalizeServerLibraryEntry(raw.entry),
+    };
+  }
+
+  async materializeLibraryItem(itemId: string): Promise<LibraryItem> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(itemId)}/materialize`,
+      { method: "POST" },
+    );
+    return normalizeServerLibraryEntry(raw);
   }
 
   async getPluginCenter(): Promise<PluginCenterSnapshot> {
@@ -1286,6 +1368,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  async deleteBot(botId: string, options?: { confirm?: boolean }): Promise<DeleteBotResult> {
+    const confirmed = options?.confirm === true;
+    const query = confirmed ? "?confirm=true" : "";
+    return this.request<DeleteBotResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}${query}`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ confirm: confirmed }),
+      },
+    );
   }
 
   // ---- Complete Settings Modal APIs ----
@@ -1786,4 +1880,157 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       body: JSON.stringify({ tool, provider }),
     });
   }
+}
+
+interface ServerLibraryEntryRaw {
+  id: string;
+  botId?: string | null;
+  kind?: string;
+  sourceKind?: string;
+  title?: string;
+  fileName?: string | null;
+  mimeType?: string | null;
+  assetSha256?: string | null;
+  pinned?: boolean;
+  systemTags?: string[];
+  trashedAt?: string | null;
+  trashPurgeAt?: string | null;
+  archivedAt?: string | null;
+  archivePurgeAt?: string | null;
+  updatedAt?: string;
+}
+
+function inferLibraryItemKind(raw: ServerLibraryEntryRaw): LibraryItem["kind"] {
+  const tags = raw.systemTags ?? [];
+  const mime = (raw.mimeType ?? "").toLowerCase();
+  const name = (raw.fileName ?? raw.title ?? "").toLowerCase();
+  if (mime.includes("pdf") || name.endsWith(".pdf")) return "pdf";
+  if (
+    tags.includes("sys:sheet") ||
+    mime.includes("spreadsheet") ||
+    mime.includes("csv") ||
+    name.endsWith(".xlsx") ||
+    name.endsWith(".xls") ||
+    name.endsWith(".csv")
+  ) {
+    return "spreadsheet";
+  }
+  if (tags.includes("sys:image") || mime.startsWith("image/")) return "image";
+  if (tags.includes("sys:site_code") || /\.(rs|ts|tsx|js|jsx|py|go|json|yaml|yml|sql|sh)$/.test(name)) {
+    return "code";
+  }
+  return "doc";
+}
+
+function formatLibrarySourceLabel(
+  sourceKind?: string,
+  trashed?: boolean,
+  archived?: boolean,
+): string {
+  if (trashed) return "回收站";
+  if (archived) return "已归档";
+  switch (sourceKind) {
+    case "outcome_output":
+      return "Outcome 产物";
+    case "outcome_attachment":
+      return "Outcome 附件";
+    case "human_receipt":
+      return "人工回执";
+    case "chat_attachment":
+      return "对话附件";
+    case "forwarded_archive":
+      return "归档转发";
+    case "direct_upload":
+      return "手动上传";
+    case "outcome_note":
+      return "笔记";
+    default:
+      return sourceKind || "资料";
+  }
+}
+
+function normalizeServerLibraryEntry(raw: ServerLibraryEntryRaw): LibraryItem {
+  const trashed = Boolean(raw.trashedAt);
+  const archived = Boolean(raw.archivedAt) && !trashed;
+  return {
+    id: String(raw.id ?? ""),
+    name: raw.fileName || raw.title || raw.id,
+    kind: inferLibraryItemKind(raw),
+    sizeLabel: raw.mimeType || raw.kind || "file",
+    sourceLabel: formatLibrarySourceLabel(raw.sourceKind, trashed, archived),
+    pinned: Boolean(raw.pinned),
+    trashed,
+    archived,
+    updatedAt: raw.updatedAt ?? "",
+    botId: raw.botId ?? null,
+    assetSha256: raw.assetSha256 ?? null,
+    mimeType: raw.mimeType ?? null,
+    trashPurgeAt: raw.trashPurgeAt ?? null,
+    archivePurgeAt: raw.archivePurgeAt ?? null,
+  };
+}
+
+/** ASCII slug for a skill name; CJK-only names get a stable-enough generated slug. */
+function skillSlugFor(name: string): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return ascii || `skill-${Date.now().toString(36)}`;
+}
+
+/** Only image data URLs and http(s) URLs are rendered as plugin logos. */
+function safeLogoUrl(v: unknown): string | null {
+  return typeof v === "string" &&
+    /^(?:https?:\/\/|data:image\/(?:png|jpeg|gif|webp|svg\+xml)(?:;base64)?,)/i.test(v)
+    ? v
+    : null;
+}
+
+function optText(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function normalizeActivityLogTask(value: unknown): ActivityLogTask | null {
+  if (!value || typeof value !== "object") return null;
+  const r = value as Record<string, unknown>;
+  const id = optText(r.id);
+  if (!id) return null;
+  const startedAt = optText(r.startedAt) ?? new Date().toISOString();
+  return {
+    id,
+    botId: String(r.botId ?? ""),
+    status: String(r.status ?? "completed"),
+    title: String(r.title ?? ""),
+    detail: String(r.detail ?? ""),
+    origin: String(r.origin ?? ""),
+    channelId: optText(r.channelId) ?? null,
+    startedAt,
+    updatedAt: optText(r.updatedAt) ?? startedAt,
+  };
+}
+
+function normalizeActivityLogOp(value: unknown): ActivityLogOp | null {
+  if (!value || typeof value !== "object") return null;
+  const r = value as Record<string, unknown>;
+  const id = optText(r.id);
+  if (!id) return null;
+  return {
+    id,
+    sequence: typeof r.sequence === "number" ? r.sequence : 0,
+    kind: String(r.kind ?? "tool"),
+    status: String(r.status ?? "completed"),
+    title: String(r.title ?? ""),
+    detail: String(r.detail ?? ""),
+    toolName: optText(r.toolName),
+    input: optText(r.input),
+    inputTruncated: r.inputTruncated === true,
+    command: optText(r.command),
+    commandTruncated: r.commandTruncated === true,
+    output: optText(r.output),
+    outputTruncated: r.outputTruncated === true,
+    repeatCount: typeof r.repeatCount === "number" ? r.repeatCount : undefined,
+    createdAt: optText(r.createdAt) ?? new Date().toISOString(),
+    endedAt: optText(r.endedAt),
+  };
 }

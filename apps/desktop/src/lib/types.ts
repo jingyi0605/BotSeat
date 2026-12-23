@@ -417,7 +417,21 @@ export interface LibraryItem {
   sourceLabel: string;
   pinned: boolean;
   trashed: boolean;
+  archived?: boolean;
   updatedAt: string;
+  botId?: string | null;
+  assetSha256?: string | null;
+  mimeType?: string | null;
+  trashPurgeAt?: string | null;
+  archivePurgeAt?: string | null;
+}
+
+export interface ForwardLibraryItemResult {
+  ok: boolean;
+  channelId: string;
+  messageId: string;
+  targetBotId: string;
+  entry: LibraryItem;
 }
 
 export type ToolCatalogMode = "auto" | "pin" | "lazy";
@@ -759,6 +773,13 @@ export interface CreateBotInput {
 export interface CreateBotResult {
   bot: BotSummary;
   dmChannelId?: string | null;
+}
+
+export interface DeleteBotResult {
+  ok: boolean;
+  botId: string;
+  archivedLibraryFiles: number;
+  archivePurgeAt?: string | null;
 }
 
 // ============================================================================

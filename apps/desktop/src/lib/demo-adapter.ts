@@ -1,4 +1,4 @@
-import type { WorkspaceApi } from "./api-client";
+import { BotSeatApiError, type WorkspaceApi } from "./api-client";
 import type {
   ActivityPanelOverview,
   AuthConfigResponse,
@@ -19,9 +19,11 @@ import type {
   ConnectInferenceProviderInput,
   CreateBotInput,
   CreateBotResult,
+  DeleteBotResult,
   ExecutionEnvironmentTestResult,
   ExecutionEnvironmentView,
   FeatureSettingsView,
+  ForwardLibraryItemResult,
   HostMachinePublicView,
   ImageGenerationSettingsView,
   ImageGenerationTestResult,
@@ -88,6 +90,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private activeVnc: VncTicketSession | null = null;
   private activeVoice: LiveVoiceSession | null = null;
   private uploadedAssets = new Map<string, { meta: UploadedAssetMeta; bytes: Uint8Array }>();
+  private deletedBotIds = new Set<string>();
   /** Simulated live runs per channel (thinking -> tool -> typing -> reply). */
   private demoRuns: Record<string, ChannelActivityRun[]> = {};
 
@@ -480,6 +483,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         pinned: true,
         trashed: false,
         updatedAt: "今天 14:28",
+        botId: "bot-atlas",
       },
       {
         id: "lib-3",
@@ -490,6 +494,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         pinned: false,
         trashed: false,
         updatedAt: "昨天 18:10",
+        botId: "bot-lex",
       },
       {
         id: "lib-4",
@@ -765,7 +770,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           notifyLevel: "all",
           updatedAt: now,
         },
-      ],
+      ].filter((b) => !this.deletedBotIds.has(b.id)),
       channels: [
         {
           id: "chan-atlas",
@@ -797,7 +802,11 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           hiddenFromSidebar: false,
           updatedAt: now,
         },
-      ],
+      ].filter((c) => {
+        if (c.kind === "group") return true;
+        const botKey = `bot-${c.id.replace(/^chan-/, "")}`;
+        return !this.deletedBotIds.has(botKey);
+      }),
       latestMessages: Object.values(this.channels).map((ch) => {
         const last = ch.messages[ch.messages.length - 1];
         return {
@@ -822,7 +831,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           startedAt: now,
           createdAt: now,
         },
-      ],
+      ].filter((r) => !this.deletedBotIds.has(r.botId)),
       channelRounds: [],
       subagents: [],
       runtime: {
@@ -1271,9 +1280,79 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     patch: { pinned?: boolean; trashed?: boolean },
   ): Promise<LibraryItem> {
     const item = this.library.find((i) => i.id === itemId)!;
+    if (item.archived) {
+      throw new BotSeatApiError({
+        code: "library_entry_archived",
+        message: "Archived library entries can only be downloaded or forwarded to another bot",
+        status: 409,
+      });
+    }
     if (typeof patch.pinned === "boolean") item.pinned = patch.pinned;
-    if (typeof patch.trashed === "boolean") item.trashed = patch.trashed;
+    if (typeof patch.trashed === "boolean") {
+      item.trashed = patch.trashed;
+      if (!patch.trashed) {
+        item.trashPurgeAt = null;
+      }
+    }
     return structuredClone(item);
+  }
+
+  async forwardLibraryItem(
+    itemId: string,
+    targetBotId: string,
+    note?: string,
+  ): Promise<ForwardLibraryItemResult> {
+    const source = this.library.find((i) => i.id === itemId);
+    if (!source) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    if (this.deletedBotIds.has(targetBotId)) {
+      throw new BotSeatApiError({
+        code: "bot_not_found",
+        message: "Target bot not found",
+        status: 404,
+      });
+    }
+    const dmKey = `chan-${targetBotId.replace(/^bot-/, "")}`;
+    const msgId = `msg-fwd-${++this.cursorSeq}`;
+    if (this.channels[dmKey]) {
+      this.channels[dmKey].messages.push({
+        id: msgId,
+        channelId: dmKey,
+        senderKind: "user",
+        senderName: this.spaceKind === "enterprise" ? "周明远" : "Jackson",
+        content: note?.trim() || `转发已归档文件：${source.name}`,
+        createdAt: new Date().toISOString(),
+        readReceipt: true,
+      });
+    }
+    const forwardedEntry: LibraryItem = {
+      id: `lib-fwd-${this.cursorSeq}`,
+      name: source.name,
+      kind: source.kind,
+      sizeLabel: source.sizeLabel,
+      sourceLabel: "归档转发",
+      pinned: false,
+      trashed: false,
+      archived: false,
+      updatedAt: "刚刚",
+      botId: targetBotId,
+      assetSha256: source.assetSha256 ?? source.id,
+      trashPurgeAt: null,
+      archivePurgeAt: null,
+    };
+    this.library.unshift(forwardedEntry);
+    return {
+      ok: true,
+      channelId: dmKey,
+      messageId: msgId,
+      targetBotId,
+      entry: structuredClone(forwardedEntry),
+    };
   }
 
   async getPluginCenter(): Promise<PluginCenterSnapshot> {
@@ -1597,6 +1676,40 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         updatedAt: new Date().toISOString(),
       },
       dmChannelId: null,
+    };
+  }
+
+  async deleteBot(botId: string, options?: { confirm?: boolean }): Promise<DeleteBotResult> {
+    if (options?.confirm !== true) {
+      throw new BotSeatApiError({
+        code: "delete_confirmation_required",
+        message: "Deleting a bot requires explicit second confirmation (confirm=true)",
+        status: 400,
+      });
+    }
+    this.deletedBotIds.add(botId);
+    const dmKey = `chan-${botId.replace(/^bot-/, "")}`;
+    delete this.channels[dmKey];
+
+    const purgeAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    let archivedLibraryFiles = 0;
+    for (const item of this.library) {
+      if (item.botId === botId) {
+        item.archived = true;
+        item.trashed = false;
+        item.pinned = false;
+        item.trashPurgeAt = null;
+        item.archivePurgeAt = item.archivePurgeAt ?? purgeAt;
+        item.sourceLabel = "已归档";
+        archivedLibraryFiles += 1;
+      }
+    }
+
+    return {
+      ok: true,
+      botId,
+      archivedLibraryFiles,
+      archivePurgeAt: purgeAt,
     };
   }
 
