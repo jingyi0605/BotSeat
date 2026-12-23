@@ -19,6 +19,7 @@ pub const BASE_PARENT_ONLY_TOOLS: &[&str] = &[
     "UpdateRoutine",
     "UpdateSkill",
     "CreateAgent",
+    "GetTokenUsage",
     "UpdateAgent",
     "CreateChannel",
     "UpdateChannel",

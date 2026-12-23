@@ -37,6 +37,7 @@ const CLAIM_EXEMPT_TOOLS: &[&str] = &[
     "RecallMemory",
     "ListMemory",
     "ListSections",
+    "GetTokenUsage",
     "ReadTranscript",
     "ReadAgentActivity",
     "ChatItems",

@@ -32,13 +32,15 @@ use botseat_core::memory::{
     CurationActionDecision, MemoryCurationGuardState, check_memory_scope_access,
     validate_retire_reason,
 };
+use botseat_core::model_governance::{UsagePeriod, validate_tz_offset_minutes};
 use botseat_core::models::Bot;
 use botseat_core::subagent::{
     build_parent_tool_reminder, normalize_subagent_type, parent_only_tools_for,
 };
 use botseat_db::{
-    AddMemoryInput, BotRepo, RuntimeRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo,
-    Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, UpdateBotParams, UpdateRoutineInput,
+    AddMemoryInput, BotRepo, ModelUsageRepo, RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo,
+    Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo,
+    UpdateBotParams, UpdateRoutineInput,
 };
 use botseat_messaging::{inspect_image_for_vision, process_avatar_image};
 use chrono::{DateTime, Utc};
@@ -847,6 +849,94 @@ pub async fn post_internal_tool_call(
                 "todoCount": todos.len(),
                 "activeMemoryCount": memories.len(),
             })))
+        }
+
+        "GetTokenUsage" => {
+            if !bot.is_primary {
+                return Err(ApiError::forbidden(
+                    "primary_bot_required",
+                    "Only the owner's primary bot can query workspace token usage",
+                ));
+            }
+            if matches!(
+                effective_origin.as_deref(),
+                Some("curation" | "voice_digest_silent")
+            ) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: GetTokenUsage is not allowed during silent/curation background turns",
+                })));
+            }
+
+            let period = UsagePeriod::parse(req.arguments.get("period").and_then(Value::as_str))?;
+
+            if state.config.is_enterprise() {
+                let view = state
+                    .model_gateway
+                    .hub_client
+                    .fetch_employee_token_usage(&state.config, &bot.owner_user_id, period.as_str())
+                    .await;
+                let mut payload = serde_json::to_value(&view).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("ok".to_owned(), json!(true));
+                }
+                return Ok(Json(payload));
+            }
+
+            let explicit_tz_offset = match req.arguments.get("tzOffsetMinutes") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let raw = v.as_i64().ok_or_else(|| {
+                        ApiError::bad_request(
+                            "invalid_usage_timezone",
+                            "tzOffsetMinutes must be an integer between -840 and 840",
+                        )
+                    })?;
+                    let offset = i32::try_from(raw).map_err(|_| {
+                        ApiError::bad_request(
+                            "invalid_usage_timezone",
+                            "tzOffsetMinutes must be an integer between -840 and 840",
+                        )
+                    })?;
+                    Some(validate_tz_offset_minutes(offset)?)
+                }
+            };
+
+            let (tz_offset, resolved_time_zone) = match explicit_tz_offset {
+                Some(offset) => (offset, None),
+                None => {
+                    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+                    let tz_name = cal_repo
+                        .effective_owner_time_zone()
+                        .await
+                        .unwrap_or_else(|_| "UTC".to_owned());
+                    let offset_min: i32 = sqlx::query_scalar(
+                        "SELECT (EXTRACT(EPOCH FROM utc_offset)::bigint / 60)::int FROM pg_timezone_names WHERE name = $1",
+                    )
+                    .bind(&tz_name)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .unwrap_or(0);
+                    (
+                        validate_tz_offset_minutes(offset_min).unwrap_or(0),
+                        Some(tz_name),
+                    )
+                }
+            };
+
+            let repo = ModelUsageRepo::new(state.pool.clone());
+            let space_id = state.config.effective_space_id();
+            let details = repo
+                .query_personal_usage_details(&space_id, period, tz_offset, Utc::now())
+                .await?;
+            let mut payload = serde_json::to_value(&details).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".to_owned(), json!(true));
+                if let Some(tz_name) = resolved_time_zone {
+                    obj.insert("timeZone".to_owned(), json!(tz_name));
+                }
+            }
+            Ok(Json(payload))
         }
 
         "ReactToMessage" => {
