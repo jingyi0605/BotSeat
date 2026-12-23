@@ -8,7 +8,7 @@
 //! - `google-generative-ai` (`POST {base}/models/{id}:streamGenerateContent?alt=sse`, `systemInstruction` & `tools`)
 //! - `google-interactions` (`POST {base}/v1beta/interactions:createPerUserQuota`, RFC 9449 DPoP + `use_dpop_nonce` retry)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -740,7 +740,14 @@ struct SseDecodeState {
     anthropic_input_tokens: Option<i64>,
     anthropic_cache_read: Option<i64>,
     anthropic_cache_write: Option<i64>,
-    responses_item_names: HashMap<String, String>,
+    /// OpenAI Chat Completions: maps streaming `tool_calls[].index` -> canonical `call_id`.
+    openai_tool_ids_by_index: HashMap<i64, String>,
+    /// Anthropic Messages: maps streaming `content_block` `index` -> canonical `tool_use.id`.
+    anthropic_tool_ids_by_index: HashMap<i64, String>,
+    /// OpenAI Responses: maps `item.id` / `item.call_id` -> `(canonical_call_id, tool_name)`.
+    responses_items: HashMap<String, (String, String)>,
+    /// OpenAI Responses: tracks canonical `call_id`s that already received non-empty argument deltas.
+    responses_emitted_args: HashSet<String>,
 }
 
 fn spawn_sse_decoder(
@@ -878,22 +885,31 @@ fn decode_sse_frame(
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                         for tc in tcs {
-                            let id = tc
+                            let idx = tc.get("index").and_then(Value::as_i64).unwrap_or(0);
+                            let explicit_id = tc
                                 .get("id")
                                 .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
-                                    tc.get("index")
-                                        .and_then(Value::as_i64)
-                                        .unwrap_or(0)
-                                        .to_string()
-                                });
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let id = match explicit_id {
+                                Some(eid) => {
+                                    st.openai_tool_ids_by_index.insert(idx, eid.clone());
+                                    eid
+                                }
+                                None => st
+                                    .openai_tool_ids_by_index
+                                    .get(&idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| idx.to_string()),
+                            };
                             let func = tc.get("function");
                             out.push(InferenceStreamEvent::ToolCallDelta {
                                 id,
                                 name: func
                                     .and_then(|f| f.get("name"))
                                     .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
                                     .map(str::to_owned),
                                 arguments_delta: func
                                     .and_then(|f| f.get("arguments"))
@@ -935,19 +951,45 @@ fn decode_sse_frame(
         InferenceApiFormat::OpenaiResponses | InferenceApiFormat::OpenaiCodexResponses => {
             match val.get("type").and_then(Value::as_str) {
                 Some("response.output_item.added") => {
-                    // P1-1: Associate `item.id` / `item.call_id` -> `item.name` for subsequent argument deltas
+                    // Associate `item.id` & `item.call_id` -> `(canonical call_id, name)` and
+                    // register the tool call immediately so zero-arg calls are never dropped.
                     if let Some(item) = val.get("item")
                         && item.get("type").and_then(Value::as_str) == Some("function_call")
-                        && let Some(name) = item.get("name").and_then(Value::as_str)
+                        && let Some(name) = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
                     {
-                        if let Some(id) = item.get("id").and_then(Value::as_str) {
-                            st.responses_item_names
-                                .insert(id.to_owned(), name.to_owned());
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or(item_id)
+                            .unwrap_or("0")
+                            .to_owned();
+                        if let Some(iid) = item_id {
+                            st.responses_items
+                                .insert(iid.to_owned(), (call_id.clone(), name.to_owned()));
                         }
-                        if let Some(cid) = item.get("call_id").and_then(Value::as_str) {
-                            st.responses_item_names
-                                .insert(cid.to_owned(), name.to_owned());
+                        st.responses_items
+                            .insert(call_id.clone(), (call_id.clone(), name.to_owned()));
+                        let initial_args = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if !initial_args.is_empty() {
+                            st.responses_emitted_args.insert(call_id.clone());
                         }
+                        out.push(InferenceStreamEvent::ToolCallDelta {
+                            id: call_id,
+                            name: Some(name.to_owned()),
+                            arguments_delta: initial_args,
+                        });
                     }
                 }
                 Some("response.output_text.delta") => {
@@ -965,26 +1007,114 @@ fn decode_sse_frame(
                     }
                 }
                 Some("response.function_call_arguments.delta") => {
-                    let id = val
-                        .get("item_id")
-                        .or_else(|| val.get("call_id"))
+                    let raw_id = val
+                        .get("call_id")
+                        .or_else(|| val.get("item_id"))
                         .and_then(Value::as_str)
-                        .unwrap_or("0")
-                        .to_owned();
+                        .unwrap_or("0");
+                    let item_id_lookup = val.get("item_id").and_then(Value::as_str);
+                    let resolved = st
+                        .responses_items
+                        .get(raw_id)
+                        .or_else(|| item_id_lookup.and_then(|iid| st.responses_items.get(iid)))
+                        .cloned();
+                    let (id, known_name) = match resolved {
+                        Some((cid, nm)) => (cid, Some(nm)),
+                        None => (raw_id.to_owned(), None),
+                    };
                     let name = val
                         .get("name")
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .or_else(|| st.responses_item_names.get(&id).cloned());
+                        .or(known_name);
+                    let arguments_delta = val
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !arguments_delta.is_empty() {
+                        st.responses_emitted_args.insert(id.clone());
+                    }
                     out.push(InferenceStreamEvent::ToolCallDelta {
                         id,
                         name,
-                        arguments_delta: val
-                            .get("delta")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
+                        arguments_delta,
                     });
+                }
+                Some("response.function_call_arguments.done") => {
+                    let raw_id = val
+                        .get("call_id")
+                        .or_else(|| val.get("item_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("0");
+                    let item_id_lookup = val.get("item_id").and_then(Value::as_str);
+                    let resolved = st
+                        .responses_items
+                        .get(raw_id)
+                        .or_else(|| item_id_lookup.and_then(|iid| st.responses_items.get(iid)))
+                        .cloned();
+                    let (id, known_name) = match resolved {
+                        Some((cid, nm)) => (cid, Some(nm)),
+                        None => (raw_id.to_owned(), None),
+                    };
+                    if !st.responses_emitted_args.contains(&id)
+                        && let Some(full_args) = val
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        st.responses_emitted_args.insert(id.clone());
+                        let name = val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or(known_name);
+                        out.push(InferenceStreamEvent::ToolCallDelta {
+                            id,
+                            name,
+                            arguments_delta: full_args.to_owned(),
+                        });
+                    }
+                }
+                Some("response.output_item.done") => {
+                    if let Some(item) = val.get("item")
+                        && item.get("type").and_then(Value::as_str) == Some("function_call")
+                    {
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or(item_id)
+                            .unwrap_or("0")
+                            .to_owned();
+                        if !st.responses_emitted_args.contains(&call_id)
+                            && let Some(full_args) = item
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        {
+                            st.responses_emitted_args.insert(call_id.clone());
+                            let name = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    st.responses_items.get(&call_id).map(|(_, nm)| nm.clone())
+                                });
+                            out.push(InferenceStreamEvent::ToolCallDelta {
+                                id: call_id,
+                                name,
+                                arguments_delta: full_args.to_owned(),
+                            });
+                        }
+                    }
                 }
                 Some("response.completed") => {
                     let resp_obj = val.get("response");
@@ -1030,12 +1160,16 @@ fn decode_sse_frame(
                 if let Some(cb) = val.get("content_block")
                     && cb.get("type").and_then(Value::as_str) == Some("tool_use")
                 {
+                    let idx = val.get("index").and_then(Value::as_i64).unwrap_or(0);
+                    let tool_id = cb
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| idx.to_string());
+                    st.anthropic_tool_ids_by_index.insert(idx, tool_id.clone());
                     out.push(InferenceStreamEvent::ToolCallDelta {
-                        id: cb
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("0")
-                            .to_owned(),
+                        id: tool_id,
                         name: cb.get("name").and_then(Value::as_str).map(str::to_owned),
                         arguments_delta: String::new(),
                     });
@@ -1059,12 +1193,14 @@ fn decode_sse_frame(
                             }
                         }
                         Some("input_json_delta") => {
+                            let idx = val.get("index").and_then(Value::as_i64).unwrap_or(0);
+                            let tool_id = st
+                                .anthropic_tool_ids_by_index
+                                .get(&idx)
+                                .cloned()
+                                .unwrap_or_else(|| idx.to_string());
                             out.push(InferenceStreamEvent::ToolCallDelta {
-                                id: val
-                                    .get("index")
-                                    .and_then(Value::as_i64)
-                                    .unwrap_or(0)
-                                    .to_string(),
+                                id: tool_id,
                                 name: None,
                                 arguments_delta: delta
                                     .get("partial_json")
@@ -1232,5 +1368,102 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) {
         HeaderValue::from_str(value),
     ) {
         headers.insert(n, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_tool_calls(
+        format: InferenceApiFormat,
+        frames: &[&str],
+    ) -> HashMap<String, (Option<String>, String)> {
+        let mut st = SseDecodeState::default();
+        let mut acc: HashMap<String, (Option<String>, String)> = HashMap::new();
+        for f in frames {
+            for ev in decode_sse_frame(format, f, &mut st, &None) {
+                if let InferenceStreamEvent::ToolCallDelta {
+                    id,
+                    name,
+                    arguments_delta,
+                } = ev
+                {
+                    let entry = acc.entry(id).or_insert((None, String::new()));
+                    if let Some(n) = name.filter(|s| !s.is_empty()) {
+                        entry.0 = Some(n);
+                    }
+                    entry.1.push_str(&arguments_delta);
+                }
+            }
+        }
+        acc
+    }
+
+    #[test]
+    fn openai_completions_reassembles_split_index_only_argument_chunks() {
+        let frames = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_create_1","type":"function","function":{"name":"CreateAgent","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"name\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_list_2","type":"function","function":{"name":"ListAgents","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"arguments":"\"青禾\"}"}}]}}]}"#,
+        ];
+        let calls = collect_tool_calls(InferenceApiFormat::OpenaiCompletions, &frames);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls.get("call_create_1"),
+            Some(&(
+                Some("CreateAgent".to_owned()),
+                r#"{"name":"青禾"}"#.to_owned()
+            ))
+        );
+        assert_eq!(
+            calls.get("call_list_2"),
+            Some(&(Some("ListAgents".to_owned()), "{}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn anthropic_messages_reassembles_input_json_delta_by_block_index() {
+        let frames = [
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01abc","name":"CreateAgent","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"name\":"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"青禾\"}"}}"#,
+        ];
+        let calls = collect_tool_calls(InferenceApiFormat::AnthropicMessages, &frames);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls.get("toolu_01abc"),
+            Some(&(
+                Some("CreateAgent".to_owned()),
+                r#"{"name":"青禾"}"#.to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn openai_responses_maps_item_id_to_canonical_call_id_and_handles_done_fallback() {
+        let frames = [
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_001","call_id":"call_resp_1","name":"CreateAgent","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","item_id":"fc_001","delta":"{\"name\":"}"#,
+            r#"{"type":"response.function_call_arguments.delta","item_id":"fc_001","delta":"\"青禾\"}"}"#,
+            r#"{"type":"response.function_call_arguments.done","item_id":"fc_001","arguments":"{\"name\":\"青禾\"}"}"#,
+            // Second tool call delivered only via done event without deltas
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_002","call_id":"call_resp_2","name":"ListAgents","arguments":""}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_002","call_id":"call_resp_2","name":"ListAgents","arguments":"{}"}}"#,
+        ];
+        let calls = collect_tool_calls(InferenceApiFormat::OpenaiResponses, &frames);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls.get("call_resp_1"),
+            Some(&(
+                Some("CreateAgent".to_owned()),
+                r#"{"name":"青禾"}"#.to_owned()
+            ))
+        );
+        assert_eq!(
+            calls.get("call_resp_2"),
+            Some(&(Some("ListAgents".to_owned()), "{}".to_owned()))
+        );
     }
 }

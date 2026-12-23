@@ -281,7 +281,7 @@ async fn streams_all_four_protocols_with_split_usage_anthropic_budget_and_respon
     assert!(ev2.iter().any(|e| matches!(
         e,
         InferenceStreamEvent::ToolCallDelta { id, name: Some(n), arguments_delta }
-            if id == "fc_item_9" && n == "get_weather" && arguments_delta.contains("SZ")
+            if id == "call_9" && n == "get_weather" && arguments_delta.contains("SZ")
     )));
     assert!(ev2.iter().any(|e| matches!(e, InferenceStreamEvent::Done { usage: Some(u), .. } if u.input_tokens == Some(20) && u.output_tokens == Some(10))));
 

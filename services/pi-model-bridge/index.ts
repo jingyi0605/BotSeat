@@ -284,6 +284,7 @@ async function handleStream(req: Request): Promise<Response> {
         controller.enqueue(encoder.encode(`${JSON.stringify(ev)}\n`));
 
       try {
+        const emittedToolArgs = new Set<number>();
         for await (const ev of eventStream) {
           if (ev.type === "text_delta" && ev.delta) {
             emit({ type: "text_delta", delta: ev.delta });
@@ -298,7 +299,20 @@ async function handleStream(req: Request): Promise<Response> {
             const block = ev.partial.content[ev.contentIndex];
             const id = block && block.type === "toolCall" ? block.id : String(ev.contentIndex);
             const name = block && block.type === "toolCall" ? block.name : undefined;
+            if (ev.delta) {
+              emittedToolArgs.add(ev.contentIndex);
+            }
             emit({ type: "tool_call_delta", id, name, argumentsDelta: ev.delta });
+          } else if (ev.type === "toolcall_end") {
+            if (!emittedToolArgs.has(ev.contentIndex) && ev.toolCall) {
+              emittedToolArgs.add(ev.contentIndex);
+              emit({
+                type: "tool_call_delta",
+                id: ev.toolCall.id,
+                name: ev.toolCall.name,
+                argumentsDelta: JSON.stringify(ev.toolCall.arguments ?? {}),
+              });
+            }
           } else if (ev.type === "done") {
             const u = ev.message.usage;
             emit({
