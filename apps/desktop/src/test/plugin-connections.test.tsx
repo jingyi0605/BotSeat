@@ -1060,3 +1060,34 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
     await screen.findByTestId("plugin-connection-panel");
   });
 });
+
+describe("Online market — empty search result", () => {
+  it("settles on the empty state without refetching in a loop", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const spy = vi.spyOn(api, "getOnlineDirectory");
+
+    render(
+      <TooltipProvider>
+        <PluginsView api={api} isEnterprise={false} enterprisePaused={false} initialView="explore" />
+      </TooltipProvider>,
+    );
+
+    // Initial (empty-query) load.
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+
+    const input = await screen.findByLabelText(/搜索想用的应用/);
+    fireEvent.change(input, { target: { value: "zzz-no-such-app" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await screen.findByText(/没有找到匹配的在线应用/);
+    const callsAfterSearch = spy.mock.calls.length;
+    expect(callsAfterSearch).toBe(2);
+
+    // Give any runaway effect time to fire again; the call count must stay put.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    expect(spy).toHaveBeenCalledTimes(callsAfterSearch);
+    expect(screen.getByText(/没有找到匹配的在线应用/)).toBeInTheDocument();
+  });
+});

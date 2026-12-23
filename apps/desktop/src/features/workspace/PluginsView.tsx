@@ -41,7 +41,7 @@ import {
   Tooltip,
   type BadgeTone,
 } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { cn } from "../../lib/cn";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
@@ -50,6 +50,7 @@ import type {
   BotSummary,
   ConnectComposioInput,
   ConnectPipedreamInput,
+  ManagedCatalogConfigUpdate,
   ManagedCatalogConfigView,
   OnlineDirectoryApp,
   OpenApiAuthConfigInput,
@@ -62,6 +63,13 @@ import type {
 import { PLUGIN_CATEGORIES, categoryMeta } from "../plugins/pluginCategories";
 import { builtinPluginIcon } from "../plugins/pluginIcons";
 import { ConnectionPanel } from "../plugins/ConnectionPanel";
+import { OnlineMarketDesc, useOnlineDirectoryStats } from "../plugins/OnlineMarketStats";
+import {
+  DetailAccordion,
+  DetailInfoCard,
+  DetailSection,
+  DetailSteps,
+} from "../plugins/DetailBlocks";
 
 export type PluginCenterView =
   | "featured"
@@ -138,7 +146,11 @@ export function PluginsView({
   const [onlineError, setOnlineError] = useState<string | null>(null);
   // Set once the first request settles, so an empty result is not mistaken for "never loaded".
   const [onlineLoaded, setOnlineLoaded] = useState(false);
+  // Sources that failed while others still returned results (e.g. registry unreachable).
+  const [onlineFailedSources, setOnlineFailedSources] = useState<string[]>([]);
   const [onlineSelected, setOnlineSelected] = useState<OnlineDirectoryApp | null>(null);
+  // Cached app count of the online market (server refreshes it daily).
+  const onlineStats = useOnlineDirectoryStats(api?.getOnlineDirectoryStats ? api : null);
 
   const loadOnlineDirectory = useCallback(
     async (q: string, cursor?: string, append = false) => {
@@ -158,6 +170,7 @@ export function PluginsView({
         });
         setOnlineNextCursor(page.nextCursor);
         setOnlineHasMore(page.hasMore);
+        setOnlineFailedSources(page.failedSources ?? []);
         setOnlineAppliedQuery(q.trim());
       } catch (err) {
         setOnlineError(err instanceof Error ? err.message : String(err));
@@ -310,7 +323,12 @@ export function PluginsView({
     if (searching) return { title: t("pcResults"), desc: `“${query.trim()}”` };
     if (view === "featured") return { title: t("pcNavFeatured"), desc: t("pcFeaturedDesc") };
     if (view === "all") return { title: t("pcNavAll"), desc: t("pcAllDesc") };
-    if (view === "explore") return { title: t("pcNavExplore"), desc: t("pcExploreDesc") };
+    if (view === "explore") {
+      return {
+        title: t("pcNavExplore"),
+        desc: <OnlineMarketDesc locale={locale} stats={onlineStats} />,
+      };
+    }
     if (view === "installed") return { title: t("pcNavInstalled"), desc: t("pcInstalledDesc") };
     if (view === "skills") return { title: t("pcNavSkills"), desc: t("pcSkillsDesc") };
     const meta = categoryMeta(view.slice("category:".length) as PluginCategoryId);
@@ -491,12 +509,16 @@ export function PluginsView({
     );
   };
 
-  const EXPLORE_SHORTCUTS = ["Notion", "GitHub", "Linear", "Figma", "Stripe", "Slack", "Postgres", "Search"];
+  const EXPLORE_SHORTCUTS =
+    locale === "zh-CN"
+      ? ["Notion", "GitHub", "飞书", "钉钉", "高德", "思源", "微信", "Slack"]
+      : ["Notion", "GitHub", "Linear", "Figma", "Stripe", "Slack", "Postgres", "Search"];
 
   const onlineKindBadge = (kind: OnlineDirectoryApp["installKind"]): { label: string; tone: BadgeTone } => {
     if (kind === "remote_free") return { label: t("pcOnlineKindFree"), tone: "success" };
     if (kind === "remote_key") return { label: t("pcOnlineKindKey"), tone: "neutral" };
     if (kind === "local_package") return { label: t("pcOnlineKindLocal"), tone: "warning" };
+    if (kind === "unsupported") return { label: t("pcOnlineKindUnsupported"), tone: "neutral" };
     return { label: t("pcOnlineKindOAuth"), tone: "accent" };
   };
 
@@ -510,6 +532,7 @@ export function PluginsView({
   const onlineSourceLabel = (source: OnlineDirectoryApp["source"]) => {
     if (source === "pipedream") return "Pipedream";
     if (source === "composio") return "Composio";
+    if (source === "modelscope") return t("pcOnlineSourceModelScope");
     return "MCP Registry";
   };
 
@@ -587,6 +610,15 @@ export function PluginsView({
         </Banner>
       )}
 
+      {!onlineError && onlineFailedSources.length > 0 && (
+        <Banner tone="info" data-testid="online-failed-sources">
+          {t("pcExploreSourcesFailed")}
+          {onlineFailedSources
+            .map((src) => onlineSourceLabel(src as OnlineDirectoryApp["source"]))
+            .join(" / ")}
+        </Banner>
+      )}
+
       {onlineLoading && onlineItems.length === 0 ? (
         <div className="flex justify-center py-16">
           <Spinner size={20} />
@@ -625,8 +657,12 @@ export function PluginsView({
                     </div>
                     <p className="bs-plugin-desc">{desc}</p>
                     <div className="bs-plugin-meta">
-                      <span>{kind.label}</span>
-                      <span aria-hidden="true">·</span>
+                      {!app.needsDetail && (
+                        <>
+                          <span>{kind.label}</span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
                       <span>{onlineSourceLabel(app.source)}</span>
                     </div>
                   </div>
@@ -858,7 +894,9 @@ export function PluginsView({
     >
       <span className="bs-plugin-nav-icon" aria-hidden="true">{icon}</span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      {count !== undefined && count > 0 && <span className="bs-plugin-nav-count">{count}</span>}
+      {count !== undefined && count > 0 && (
+        <span className="bs-plugin-nav-count">{count.toLocaleString(locale)}</span>
+      )}
     </button>
   );
 
@@ -886,7 +924,7 @@ export function PluginsView({
         {navItem("featured", <Sparkles strokeWidth={1.75} />, t("pcNavFeatured"))}
         {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), list.length)}
         {api?.getOnlineDirectory &&
-          navItem("explore", <Globe strokeWidth={1.75} />, t("pcNavExplore"))}
+          navItem("explore", <Globe strokeWidth={1.75} />, t("pcNavExplore"), onlineStats?.total)}
         <div className="bs-plugin-rail-label">{t("pcNavCategories")}</div>
         {PLUGIN_CATEGORIES.filter((c) => c.id !== "custom" || countByCategory.get("custom")).map((c) => {
           const Icon = c.icon;
@@ -932,7 +970,15 @@ export function PluginsView({
                 </Badge>
               )}
             </h2>
-            <p className="mt-0.5 text-caption text-[var(--text-secondary)] truncate">{heading.desc}</p>
+            <p
+              className={cn(
+                "mt-0.5 text-caption text-[var(--text-secondary)]",
+                // The online market subtitle hosts a popover, which `truncate` would clip.
+                !(view === "explore" && !searching) && "truncate",
+              )}
+            >
+              {heading.desc}
+            </p>
           </div>
           {onClose && (
             <IconButton label={t("pcClose")} size="sm" pill onClick={onClose}>
@@ -963,6 +1009,7 @@ export function PluginsView({
             bridge={bridge}
             authScope={authScope}
             plugin={detail}
+            skills={skills.filter((sk) => sk.sourcePluginId === detail.id)}
             bots={bots}
             name={pluginName(detail)}
             description={pluginDesc(detail)}
@@ -1007,16 +1054,19 @@ export function PluginsView({
         locale={locale}
         busy={busy === "online-install"}
         onOpenChange={(open) => !open && setOnlineSelected(null)}
-        onInstall={async (values, confirmLocalPackage) => {
+        onInstall={async (target, values, confirmLocalPackage, platform) => {
           if (!api?.installOnlineApp || !onlineSelected) return;
-          const target = onlineSelected;
-          const ok = await mutate("online-install", () =>
-            api.installOnlineApp!({
+          const ok = await mutate("online-install", async () => {
+            // Pipedream / Composio need the platform account once; save it, then install.
+            if (platform && api.saveManagedCatalogConfig) {
+              await api.saveManagedCatalogConfig(platform);
+            }
+            return api.installOnlineApp!({
               app: target,
               values,
               confirmLocalPackage,
-            }),
-          );
+            });
+          });
           if (ok) {
             setOnlineItems((prev) =>
               prev.map((item) => (item.id === target.id ? { ...item, installed: true } : item)),
@@ -1447,6 +1497,7 @@ function PluginDetailPanel({
   bridge,
   authScope,
   plugin,
+  skills,
   bots,
   name,
   description,
@@ -1463,6 +1514,7 @@ function PluginDetailPanel({
   bridge: HostBridge;
   authScope: string;
   plugin: PluginItem;
+  skills: PluginSkillSummary[];
   bots: BotSummary[];
   name: string;
   description: string;
@@ -1485,11 +1537,24 @@ function PluginDetailPanel({
     setSelectedConnectionId(null);
   }, [plugin.id, plugin.installed]);
 
-  const stats: { label: AppMessageKey; value: string }[] = [
-    { label: "pcStatAuth", value: t(AUTH_LABEL[plugin.authKind]) },
-    { label: "pcStatTools", value: String(plugin.toolCount ?? "—") },
-    { label: "pcStatSkills", value: String(plugin.skillCount ?? "—") },
-    { label: "pcStatVersion", value: plugin.version ? `v${plugin.version}` : "—" },
+  const authStep: Record<PluginItem["authKind"], AppMessageKey> = {
+    qr: "pcStepQr",
+    oauth: "pcStepOauth",
+    api_key: "pcStepApiKey",
+    none: "pcStepNone",
+  };
+  const installSteps = [t("pcStepInstall"), t(authStep[plugin.authKind]), t("pcStepBind")];
+  const infoRows = [
+    { label: t("pcInfoAuthor"), value: plugin.author || "—" },
+    { label: t("pcStatAuth"), value: t(AUTH_LABEL[plugin.authKind]) },
+    { label: t("pcStatCategory"), value: t(meta.label) },
+    { label: t("pcStatTools"), value: String(plugin.toolCount ?? "—") },
+    { label: t("pcStatSkills"), value: String(plugin.skillCount ?? skills.length) },
+    { label: t("pcStatVersion"), value: plugin.version ? `v${plugin.version}` : "—" },
+    { label: "ID", value: plugin.id, mono: true },
+    ...(plugin.installed
+      ? [{ label: t("pcStatConnections"), value: String(plugin.connectionCount ?? 0) }]
+      : []),
   ];
 
   const handleBack = () => {
@@ -1555,18 +1620,18 @@ function PluginDetailPanel({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="truncate text-h2 text-[var(--text-primary)]">{name}</h3>
-                          <Badge size="sm" tone="neutral">
-                            {t(meta.label)}
-                          </Badge>
                           {status && (
                             <Badge size="sm" tone={status.tone} dot>
                               {status.label}
                             </Badge>
                           )}
                         </div>
-                        <p className="mt-1.5 text-body-sm leading-relaxed text-[var(--text-secondary)]">
-                          {description}
-                        </p>
+                        <div className="bs-detail-subline">
+                          {plugin.author && (
+                            <span data-testid="plugin-detail-author">{plugin.author}</span>
+                          )}
+                          <span>{t(meta.label)}</span>
+                        </div>
                       </div>
                     </div>
 
@@ -1600,6 +1665,10 @@ function PluginDetailPanel({
                     </div>
                   </div>
 
+                  <p className="bs-detail-lead" data-testid="plugin-detail-description">
+                    {description}
+                  </p>
+
                   {(plugin.personalModeOnly || plugin.enterpriseLocked) && (
                     <div className="mt-4 space-y-2">
                       {plugin.personalModeOnly && (
@@ -1611,18 +1680,14 @@ function PluginDetailPanel({
                     </div>
                   )}
 
-                  <div className="bs-plugin-stats">
-                    {stats.map((s) => (
-                      <div key={s.label} className="bs-plugin-stat">
-                        <span className="text-micro text-[var(--text-tertiary)]">
-                          {t(s.label)}
-                        </span>
-                        <span className="text-body-sm font-medium text-[var(--text-primary)] truncate">
-                          {s.value}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                  {!plugin.installed && !plugin.enterpriseLocked && (
+                    <DetailSteps
+                      testId="plugin-detail-steps"
+                      summary={t("pcInstallSteps")}
+                      steps={installSteps}
+                      defaultOpen
+                    />
+                  )}
                 </>
               )}
 
@@ -1644,27 +1709,30 @@ function PluginDetailPanel({
               )}
 
               {!selectedConnectionId && (
-                <div className="mt-6">
-                  <h4 className="mb-2 text-caption font-semibold text-[var(--text-secondary)]">
-                    {t("pcDetails")}
-                  </h4>
-                  <div className="bs-settings-group">
-                    <div className="bs-settings-row">
-                      <span className="text-caption text-[var(--text-secondary)]">ID</span>
-                      <span className="font-mono text-micro text-[var(--text-primary)] truncate">
-                        {plugin.id}
-                      </span>
-                    </div>
-                    <div className="bs-settings-row">
-                      <span className="text-caption text-[var(--text-secondary)]">
-                        {t("pcStatConnections")}
-                      </span>
-                      <span className="text-caption text-[var(--text-primary)]">
-                        {plugin.connectionCount ?? 0}
-                      </span>
-                    </div>
-                  </div>
-                </div>
+                <>
+                  {skills.length > 0 && (
+                    <DetailSection title={t("pcStatSkills")}>
+                      <DetailAccordion
+                        testId="plugin-detail-skills"
+                        summary={translateVars(locale, "pcSkillsCount", { count: skills.length })}
+                      >
+                        {[...skills]
+                          .sort((x, y) => x.name.localeCompare(y.name))
+                          .map((skill) => (
+                            <div key={skill.id} className="bs-detail-list-row">
+                              <span className="shrink-0">{skill.name}</span>
+                              <span className="bs-detail-list-row-desc" title={skill.description ?? ""}>
+                                {skill.description}
+                              </span>
+                            </div>
+                          ))}
+                      </DetailAccordion>
+                    </DetailSection>
+                  )}
+                  <DetailSection title={t("pcInformation")}>
+                    <DetailInfoCard testId="plugin-detail-info" rows={infoRows} />
+                  </DetailSection>
+                </>
               )}
             </div>
           </div>
@@ -2692,8 +2760,17 @@ function OnlineAppIcon({
   );
 }
 
+/** Plain defaults (e.g. `127.0.0.1`) the install form starts with; secrets are never prefilled. */
+function onlineFieldDefaults(app: OnlineDirectoryApp): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const field of app.fields) {
+    if (field.defaultValue && !field.secret) out[field.key] = field.defaultValue;
+  }
+  return out;
+}
+
 function OnlineAppInstallModal({
-  app,
+  app: listApp,
   api,
   bridge,
   locale,
@@ -2707,7 +2784,12 @@ function OnlineAppInstallModal({
   locale: Locale;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
-  onInstall: (values: Record<string, string>, confirmLocalPackage: boolean) => void;
+  onInstall: (
+    app: OnlineDirectoryApp,
+    values: Record<string, string>,
+    confirmLocalPackage: boolean,
+    platform?: ManagedCatalogConfigUpdate,
+  ) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [values, setValues] = useState<Record<string, string>>({});
@@ -2715,15 +2797,70 @@ function OnlineAppInstallModal({
   const [oauthBusy, setOauthBusy] = useState(false);
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
+  // ModelScope list cards only carry display data; the install recipe comes from the detail call.
+  const [resolved, setResolved] = useState<OnlineDirectoryApp | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  // Pipedream / Composio account credentials are only asked for once an app is being added.
+  const [platformStatus, setPlatformStatus] = useState<ManagedCatalogConfigView | null>(null);
+  const [platformValues, setPlatformValues] = useState<Record<string, string>>({});
+  const [platformGuideOpen, setPlatformGuideOpen] = useState(false);
 
   useEffect(() => {
-    if (!app) return;
-    setValues({});
     setConfirmLocal(false);
     setOauthNotice(null);
     setOauthError(null);
-  }, [app]);
+    setResolved(null);
+    setDetailError(null);
+    setValues(listApp ? onlineFieldDefaults(listApp) : {});
+    if (!listApp?.needsDetail || !api?.getOnlineDirectoryApp) {
+      setDetailLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDetailLoading(true);
+    api
+      .getOnlineDirectoryApp(listApp.id)
+      .then((detail) => {
+        if (cancelled) return;
+        setResolved(detail);
+        setValues(onlineFieldDefaults(detail));
+      })
+      .catch((err) => {
+        if (!cancelled) setDetailError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [listApp, api]);
 
+  useEffect(() => {
+    setPlatformStatus(null);
+    setPlatformValues({});
+    setPlatformGuideOpen(false);
+    if (
+      !listApp ||
+      (listApp.installKind !== "pipedream_oauth" && listApp.installKind !== "composio_oauth") ||
+      !api?.getManagedCatalogConfig
+    ) {
+      return;
+    }
+    let cancelled = false;
+    api
+      .getManagedCatalogConfig()
+      .then((status) => {
+        if (!cancelled) setPlatformStatus(status);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [listApp, api]);
+
+  const app = resolved ?? listApp;
   if (!app) return null;
 
   const openExternal = (url: string) => {
@@ -2769,133 +2906,341 @@ function OnlineAppInstallModal({
   };
 
   const missingRequired = app.fields.some((f) => f.required && !(values[f.key] ?? "").trim());
+
+  const isPipedream = app.installKind === "pipedream_oauth";
+  const isComposio = app.installKind === "composio_oauth";
+  const platformMissing =
+    (isPipedream && platformStatus !== null && !platformStatus.pipedream.configured) ||
+    (isComposio && platformStatus !== null && !platformStatus.composio.configured);
+  const platformFields: { key: string; label: string; secret: boolean }[] = isPipedream
+    ? [
+        { key: "projectId", label: t("pcPipedreamProjectId"), secret: false },
+        { key: "clientId", label: t("pcPipedreamClientId"), secret: false },
+        { key: "clientSecret", label: t("pcPipedreamClientSecret"), secret: true },
+      ]
+    : [{ key: "apiKey", label: t("pcComposioApiKeyLabel"), secret: true }];
+  const platformFilled = platformFields.every((f) => (platformValues[f.key] ?? "").trim());
+  const platformPayload: ManagedCatalogConfigUpdate | undefined = !platformMissing
+    ? undefined
+    : isPipedream
+      ? {
+          pipedream: {
+            projectId: platformValues.projectId?.trim(),
+            clientId: platformValues.clientId?.trim(),
+            clientSecret: platformValues.clientSecret?.trim(),
+          },
+        }
+      : { composio: { mode: "personal_mcp", apiKey: platformValues.apiKey?.trim() } };
+
   const canInstall =
     !app.installed &&
+    !detailLoading &&
+    !detailError &&
+    app.installKind !== "unsupported" &&
     !missingRequired &&
-    (app.installKind !== "local_package" || confirmLocal);
-
-  const installBtnLabel =
-    app.installKind === "remote_free" ? t("pcOnlineInstallFreeBtn") : t("pcOnlineInstallBtn");
+    (app.installKind !== "local_package" || confirmLocal) &&
+    (!platformMissing || platformFilled);
+  // Setup UI only once the recipe is known (a list card has no fields or install kind yet).
+  const showSetup = !app.installed && !detailLoading && !detailError;
 
   const displayTitle = locale === "zh-CN" ? app.titleZh || app.title : app.title;
   const displayDesc =
     locale === "zh-CN" ? app.descriptionZh || app.description : app.description || app.descriptionZh;
 
+  const sourceLabel =
+    app.source === "pipedream"
+      ? "Pipedream"
+      : app.source === "composio"
+        ? "Composio"
+        : app.source === "modelscope"
+          ? t("pcOnlineSourceModelScope")
+          : "MCP Registry";
+  const kindLabel = t(
+    app.installKind === "remote_free"
+      ? "pcOnlineKindFree"
+      : app.installKind === "remote_key"
+        ? "pcOnlineKindKey"
+        : app.installKind === "local_package"
+          ? "pcOnlineKindLocal"
+          : app.installKind === "unsupported"
+            ? "pcOnlineKindUnsupported"
+            : "pcOnlineKindOAuth",
+  );
+  const stepKeys: AppMessageKey[] =
+    app.installKind === "remote_free"
+      ? ["pcOStepFree1", "pcOStepFree2"]
+      : app.installKind === "remote_key"
+        ? ["pcOStepKey1", "pcOStepKey2", "pcOStepKey3"]
+        : app.installKind === "local_package"
+          ? ["pcOStepLocal1", "pcOStepLocal2", "pcOStepLocal3"]
+          : app.installKind === "unsupported"
+            ? []
+            : ["pcOStepOAuth1", "pcOStepOAuth2", "pcOStepOAuth3"];
+  const needsFields =
+    (app.installKind === "remote_key" || app.installKind === "local_package") &&
+    app.fields.length > 0;
+  const websiteLabel = app.installKind === "remote_key" ? t("pcOnlineGetKeyWebsite") : t("pcWebsite");
+
+  const infoRows = [
+    { label: t("pcInfoSource"), value: sourceLabel },
+    { label: t("pcStatVersion"), value: app.version ? `v${app.version.replace(/^v/i, "")}` : "—" },
+    { label: t("pcInfoInstallMethod"), value: kindLabel },
+    ...(app.endpointUrl
+      ? [{ label: t("pcInfoEndpoint"), value: app.endpointUrl, mono: true }]
+      : []),
+    ...(app.packageCommand
+      ? [
+          {
+            label: t("pcInfoCommand"),
+            value: [app.packageCommand, ...(app.packageArgs ?? [])].join(" "),
+            mono: true,
+          },
+        ]
+      : []),
+    ...(app.repositoryUrl
+      ? [{ label: t("pcRepository"), value: app.repositoryUrl, mono: true }]
+      : []),
+    { label: "ID", value: app.id, mono: true },
+  ];
+
   return (
-    <Modal
-      open={Boolean(app)}
-      onOpenChange={onOpenChange}
-      title={displayTitle}
-      icon={<OnlineAppIcon app={app} size="sm" />}
-      size="md"
-      closeLabel={t("close")}
-      footer={
-        <>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-            {t("cancel")}
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            loading={busy}
-            disabled={!canInstall}
-            onClick={() => onInstall(values, confirmLocal)}
-          >
-            {app.installed ? t("pcOnlineInstalledBadge") : installBtnLabel}
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        {/* App summary + website link */}
-        <div className="space-y-2">
-          {displayDesc && (
-            <p className="text-body-sm text-[var(--text-secondary)]">{displayDesc}</p>
-          )}
-          {app.websiteUrl && (
+    <DialogPrimitive.Root open onOpenChange={onOpenChange}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="bs-dialog-overlay bs-plugin-detail-overlay" />
+        <DialogPrimitive.Content
+          aria-label={displayTitle}
+          data-testid="online-app-detail"
+          className="bs-plugin-detail-modal"
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            (e.currentTarget as HTMLElement | null)?.focus();
+          }}
+        >
+          <DialogPrimitive.Title className="sr-only">{displayTitle}</DialogPrimitive.Title>
+          <DialogPrimitive.Description className="sr-only">{displayDesc}</DialogPrimitive.Description>
+
+          <div className="bs-plugin-detail-topbar">
             <button
               type="button"
-              className="inline-flex items-center gap-1 text-caption text-[var(--accent)] hover:underline focus:outline-none"
-              onClick={() => openExternal(app.websiteUrl!)}
+              className="bs-plugin-detail-back"
+              onClick={() => onOpenChange(false)}
+              data-testid="online-app-back"
             >
-              {app.installKind === "remote_key"
-                ? t("pcOnlineGetKeyWebsite")
-                : t("pcOnlineOpenWebsite")}
-              <ExternalLink className="h-3.5 w-3.5" />
+              <ChevronRight className="w-4 h-4 rotate-180" strokeWidth={1.75} />
+              <span>{t("pcNavExplore")}</span>
             </button>
-          )}
-        </div>
-
-        {oauthError && (
-          <Banner tone="danger" onDismiss={() => setOauthError(null)} dismissLabel={t("close")}>
-            {oauthError}
-          </Banner>
-        )}
-        {oauthNotice && (
-          <Banner tone="info" onDismiss={() => setOauthNotice(null)} dismissLabel={t("close")}>
-            {oauthNotice}
-          </Banner>
-        )}
-
-        {/* Guided setup per app installKind */}
-        {app.installKind === "remote_free" && (
-          <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)] px-3 py-2.5 text-caption text-[var(--text-secondary)]">
-            {t("pcOnlineFreeReadyNote")}
+            <IconButton size="sm" pill label={t("close")} onClick={() => onOpenChange(false)}>
+              <X strokeWidth={1.75} />
+            </IconButton>
           </div>
-        )}
 
-        {(app.installKind === "remote_key" || app.installKind === "local_package") &&
-          app.fields.length > 0 && (
-            <div className="space-y-3">
-              <p className="text-caption text-[var(--text-secondary)]">
-                {t("pcOnlineKeyStepNote")}
-              </p>
-              {app.fields.map((field) => (
-                <div key={field.key} className="space-y-1">
-                  <Input
-                    label={field.required ? `${field.label} *` : field.label}
-                    type={field.secret ? "password" : "text"}
-                    value={values[field.key] ?? ""}
-                    placeholder={field.description ?? ""}
-                    onChange={(e) =>
-                      setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                    }
+          <div className="bs-plugin-detail-scroll">
+            <div className="bs-plugin-detail-inner">
+              <div className="bs-plugin-detail-hero">
+                <div className="flex items-start gap-4 min-w-0 flex-1">
+                  <OnlineAppIcon app={app} size="lg" />
+                  <div className="min-w-0 flex-1">
+                    <h3 className="truncate text-h2 text-[var(--text-primary)]">{displayTitle}</h3>
+                    <div className="bs-detail-subline">
+                      <span>{sourceLabel}</span>
+                      {app.websiteUrl && (
+                        <button
+                          type="button"
+                          className="bs-detail-link"
+                          onClick={() => openExternal(app.websiteUrl!)}
+                        >
+                          {websiteLabel}
+                          <ExternalLink strokeWidth={1.75} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="shrink-0 pt-0.5">
+                  <Button
+                    size="sm"
+                    pill
+                    variant="primary"
+                    leftIcon={app.installed ? undefined : <Plus strokeWidth={1.75} />}
+                    loading={busy}
+                    disabled={!canInstall}
+                    onClick={() => onInstall(app, values, confirmLocal, platformPayload)}
+                  >
+                    {app.installed ? t("pcOnlineInstalledBadge") : t("pcInstall")}
+                  </Button>
+                </div>
+              </div>
+
+              {displayDesc && <p className="bs-detail-lead">{displayDesc}</p>}
+
+              {detailLoading && (
+                <div
+                  className="mt-4 flex items-center gap-2 text-caption text-[var(--text-secondary)]"
+                  data-testid="online-app-detail-loading"
+                >
+                  <Spinner size={14} />
+                  {t("pcOnlineDetailLoading")}
+                </div>
+              )}
+              {detailError && (
+                <div className="mt-4">
+                  <Banner tone="danger" heading={t("pcOnlineDetailFailed")}>
+                    {detailError}
+                  </Banner>
+                </div>
+              )}
+              {!detailLoading && !detailError && app.installKind === "unsupported" && (
+                <div className="mt-4">
+                  <Banner tone="info" data-testid="online-app-unsupported">
+                    {t("pcOnlineUnsupportedNote")}
+                  </Banner>
+                </div>
+              )}
+
+              {oauthError && (
+                <div className="mt-4">
+                  <Banner tone="danger" onDismiss={() => setOauthError(null)} dismissLabel={t("close")}>
+                    {oauthError}
+                  </Banner>
+                </div>
+              )}
+              {oauthNotice && (
+                <div className="mt-4">
+                  <Banner tone="info" onDismiss={() => setOauthNotice(null)} dismissLabel={t("close")}>
+                    {oauthNotice}
+                  </Banner>
+                </div>
+              )}
+
+              {showSetup && stepKeys.length > 0 && (
+                <DetailSteps
+                  testId="online-app-steps"
+                  summary={t("pcInstallSteps")}
+                  steps={stepKeys.map((key) => t(key))}
+                  defaultOpen
+                  intro={app.installKind === "remote_free" ? t("pcOnlineFreeReadyNote") : undefined}
+                />
+              )}
+
+              {showSetup && needsFields && (
+                <div className="bs-detail-form" data-testid="online-app-fields">
+                  <p className="text-caption text-[var(--text-secondary)]">
+                    {t("pcProviderSetup")}
+                  </p>
+                  {app.fields.map((field) => (
+                    <div key={field.key} className="space-y-1">
+                      <Input
+                        label={field.required ? `${field.label} *` : field.label}
+                        type={field.secret ? "password" : "text"}
+                        value={values[field.key] ?? ""}
+                        placeholder={field.description ?? ""}
+                        onChange={(e) =>
+                          setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                        }
+                      />
+                      {field.description && (
+                        <p className="text-micro text-[var(--text-tertiary)]">{field.description}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {showSetup && app.installKind === "local_package" && (
+                <label className="bs-detail-form flex items-center justify-between gap-3 text-caption text-[var(--text-secondary)]">
+                  <span>{t("pcOnlineLocalConfirm")}</span>
+                  <Switch
+                    checked={confirmLocal}
+                    onCheckedChange={setConfirmLocal}
+                    ariaLabel={t("pcOnlineLocalConfirm")}
+                    size="sm"
                   />
-                  {field.description && (
-                    <p className="text-micro text-[var(--text-tertiary)]">{field.description}</p>
+                </label>
+              )}
+
+              {showSetup && platformMissing && (
+                <div className="bs-detail-form" data-testid="online-app-platform">
+                  <p className="text-caption text-[var(--text-secondary)]">
+                    {isPipedream ? t("pcOnlinePlatformPipedream") : t("pcOnlinePlatformComposio")}
+                  </p>
+                  {platformFields.map((field) => (
+                    <Input
+                      key={field.key}
+                      label={`${field.label} *`}
+                      type={field.secret ? "password" : "text"}
+                      value={platformValues[field.key] ?? ""}
+                      onChange={(e) =>
+                        setPlatformValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                      }
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-micro text-[var(--accent)] hover:underline focus:outline-none"
+                    onClick={() => setPlatformGuideOpen((prev) => !prev)}
+                  >
+                    {platformGuideOpen ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" />
+                    )}
+                    {t("pcPipedreamGuideTitle")}
+                  </button>
+                  {platformGuideOpen && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-micro">
+                      {(isPipedream
+                        ? [
+                            [t("pcPipedreamGuideProject"), PIPEDREAM_GUIDE_LINKS.projects],
+                            [t("pcPipedreamGuideOAuth"), PIPEDREAM_GUIDE_LINKS.oauth],
+                            [t("pcPipedreamGuideDocs"), PIPEDREAM_GUIDE_LINKS.docs],
+                          ]
+                        : [
+                            [t("pcComposioGuideConsole"), COMPOSIO_GUIDE_LINKS.settings],
+                            [t("pcComposioGuideDocs"), COMPOSIO_GUIDE_LINKS.docs],
+                          ]
+                      ).map(([label, url]) => (
+                        <button
+                          key={url}
+                          type="button"
+                          className="inline-flex items-center gap-0.5 text-[var(--accent)] hover:underline focus:outline-none"
+                          onClick={() => openExternal(url)}
+                        >
+                          {label}
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
-              ))}
+              )}
+
+              {showSetup &&
+                (app.installKind === "pipedream_oauth" || app.installKind === "composio_oauth") && (
+                  <div className="bs-detail-form">
+                    <p className="text-caption text-[var(--text-secondary)]">
+                      {t("pcOnlineOAuthStep1")}
+                    </p>
+                    <div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={oauthBusy}
+                        leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                        onClick={() => void handleOAuthLogin()}
+                      >
+                        {t("pcOnlineOAuthBtn")}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+              <DetailSection title={t("pcInformation")}>
+                <DetailInfoCard testId="online-app-info" rows={infoRows} />
+              </DetailSection>
             </div>
-          )}
-
-        {app.installKind === "local_package" && (
-          <label className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)] px-3 py-2.5 text-caption text-[var(--text-secondary)]">
-            <span>{t("pcOnlineLocalConfirm")}</span>
-            <Switch
-              checked={confirmLocal}
-              onCheckedChange={setConfirmLocal}
-              ariaLabel={t("pcOnlineLocalConfirm")}
-              size="sm"
-            />
-          </label>
-        )}
-
-        {(app.installKind === "pipedream_oauth" || app.installKind === "composio_oauth") && (
-          <div className="space-y-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)] p-3">
-            <p className="text-caption text-[var(--text-secondary)]">{t("pcOnlineOAuthStep1")}</p>
-            <Button
-              size="sm"
-              variant="secondary"
-              loading={oauthBusy}
-              leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
-              onClick={() => void handleOAuthLogin()}
-            >
-              {t("pcOnlineOAuthBtn")}
-            </Button>
           </div>
-        )}
-      </div>
-    </Modal>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }

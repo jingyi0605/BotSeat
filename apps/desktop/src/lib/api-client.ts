@@ -1,4 +1,5 @@
 import { isHostedWebMode } from "./glass";
+import { LIBRARY_SYSTEM_TAG_KEYS } from "./types";
 import type {
   ActivityPanelOverview,
   ApiErrorPayload,
@@ -51,14 +52,25 @@ import type {
   InferenceSettingsView,
   InferenceTestResult,
   InstallOnlineAppInput,
+  LibraryEntryView,
   LibraryItem,
+  LibraryListParams,
+  LibraryListResponse,
+  LibraryOutcomeSearchItem,
+  LibraryPreferencesView,
+  LibraryRecentResponse,
+  LibraryScopeCounts,
+  LibrarySystemTagKey,
+  LibraryTagFacetView,
   LoginResponse,
   ManagedCatalogConfigUpdate,
   ManagedCatalogConfigView,
   ManualPluginAuthRequest,
   ModelProviderItem,
   NotificationPreferencesView,
+  OnlineDirectoryApp,
   OnlineDirectoryPage,
+  OnlineDirectoryStats,
   OpenApiImportOptions,
   OutcomeAutoAcceptRuleView,
   OutcomeDecision,
@@ -550,6 +562,28 @@ export interface WorkspaceApi {
   toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord>;
   testRunRoutine(routineId: string): Promise<RoutineRecord>;
   listLibrary(): Promise<LibraryItem[]>;
+  listLibraryEntries?(params?: LibraryListParams): Promise<LibraryListResponse>;
+  listLibraryRecent?(limit?: number): Promise<LibraryRecentResponse>;
+  updateLibraryPreferences?(hiddenBotIds: string[]): Promise<LibraryPreferencesView>;
+  markLibraryEntryOpened?(entryId: string): Promise<{ ok: true; lastOpenedAt: string }>;
+  updateLibraryEntryTags?(
+    entryId: string,
+    tags: string[],
+    expectedRevision?: number,
+  ): Promise<LibraryEntryView>;
+  setLibraryEntryPinned?(entryId: string, pinned: boolean): Promise<LibraryEntryView>;
+  trashLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
+  restoreLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
+  deleteLibraryEntryPermanently?(entryId: string): Promise<{ deleted: true }>;
+  addLibraryEntryLink?(entryId: string, outcomeId: string): Promise<LibraryEntryView>;
+  removeLibraryEntryLink?(
+    entryId: string,
+    outcomeId: string,
+  ): Promise<{ removed: boolean; entry: LibraryEntryView }>;
+  materializeLibraryEntry?(entryId: string): Promise<LibraryEntryView>;
+  createLibraryNote?(title: string, description?: string): Promise<{ id: string }>;
+  searchLibraryOutcomes?(query?: string, limit?: number): Promise<LibraryOutcomeSearchItem[]>;
+  downloadLibraryOutputFile?(outputFileUrl: string): Promise<Uint8Array>;
   updateLibraryItem(
     itemId: string,
     patch: { pinned?: boolean; trashed?: boolean },
@@ -579,6 +613,8 @@ export interface WorkspaceApi {
     cursor?: string;
     limit?: number;
   }): Promise<OnlineDirectoryPage>;
+  getOnlineDirectoryApp?(id: string): Promise<OnlineDirectoryApp>;
+  getOnlineDirectoryStats?(): Promise<OnlineDirectoryStats>;
   installOnlineApp?(input: InstallOnlineAppInput): Promise<PluginCenterSnapshot>;
   listPipedreamApps?(query?: string): Promise<PipedreamAppSummary[]>;
   createPipedreamConnectToken?(appSlug?: string): Promise<PipedreamConnectTokenResult>;
@@ -1727,6 +1763,233 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return Array.from(byId.values());
   }
 
+  async listLibraryEntries(params: LibraryListParams = {}): Promise<LibraryListResponse> {
+    const sp = new URLSearchParams();
+    if (params.scope) sp.set("scope", params.scope);
+    if (params.tags && params.tags.length > 0) sp.set("tags", params.tags.join(","));
+    if (params.q && params.q.trim()) sp.set("q", params.q.trim());
+    if (params.botId) sp.set("botId", params.botId);
+    if (params.outcomeId) sp.set("outcomeId", params.outcomeId);
+    if (params.includeChildOutcomes) sp.set("includeChildOutcomes", "true");
+    if (params.sort) sp.set("sort", params.sort);
+    if (params.cursor) sp.set("cursor", params.cursor);
+    if (typeof params.limit === "number") sp.set("limit", String(params.limit));
+    const qs = sp.toString();
+    const raw = await this.request<{
+      items?: ServerLibraryEntryRaw[];
+      nextCursor?: string | null;
+      facets?: Array<{ key?: string; tag?: string; kind?: string; count?: number }>;
+      scopeCounts?: Partial<LibraryScopeCounts> & {
+        user_sent?: number;
+        bot_sent?: number;
+      };
+      hiddenBotIds?: string[];
+    }>(`/api/v0/library/entries${qs ? `?${qs}` : ""}`, {
+      method: "GET",
+      signal: params.signal,
+    });
+    const sc = raw.scopeCounts ?? {};
+    const facets: LibraryTagFacetView[] = (raw.facets ?? [])
+      .map((f) => {
+        const key = String(f.key ?? f.tag ?? "");
+        return {
+          key,
+          kind: (f.kind === "system" || key.startsWith("sys:") ? "system" : "custom") as
+            | "system"
+            | "custom",
+          count: typeof f.count === "number" ? f.count : 0,
+        };
+      })
+      .filter((f) => f.key.length > 0);
+    return {
+      items: (raw.items ?? []).map(normalizeServerLibraryEntryView),
+      nextCursor: raw.nextCursor ?? null,
+      facets,
+      scopeCounts: {
+        all: typeof sc.all === "number" ? sc.all : 0,
+        notes: typeof sc.notes === "number" ? sc.notes : 0,
+        userSent: typeof sc.userSent === "number" ? sc.userSent : (sc.user_sent ?? 0),
+        botSent: typeof sc.botSent === "number" ? sc.botSent : (sc.bot_sent ?? 0),
+        archived: typeof sc.archived === "number" ? sc.archived : 0,
+        trash: typeof sc.trash === "number" ? sc.trash : 0,
+      },
+      hiddenBotIds: Array.isArray(raw.hiddenBotIds) ? raw.hiddenBotIds : undefined,
+    };
+  }
+
+  async listLibraryRecent(limit = 15): Promise<LibraryRecentResponse> {
+    const raw = await this.request<{
+      items?: ServerLibraryEntryRaw[];
+      total?: number;
+    }>(`/api/v0/library/entries/recent?limit=${encodeURIComponent(String(limit))}`, {
+      method: "GET",
+    });
+    const items = (raw.items ?? []).map(normalizeServerLibraryEntryView);
+    return {
+      items,
+      total: typeof raw.total === "number" ? raw.total : items.length,
+    };
+  }
+
+  async updateLibraryPreferences(hiddenBotIds: string[]): Promise<LibraryPreferencesView> {
+    const raw = await this.request<{ hiddenBotIds?: string[] }>("/api/v0/library/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ hiddenBotIds }),
+    });
+    return {
+      hiddenBotIds: Array.isArray(raw.hiddenBotIds) ? raw.hiddenBotIds : [],
+    };
+  }
+
+  async markLibraryEntryOpened(entryId: string): Promise<{ ok: true; lastOpenedAt: string }> {
+    const raw = await this.request<{ ok?: boolean; lastOpenedAt?: string }>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/open`,
+      { method: "POST" },
+    );
+    return {
+      ok: true,
+      lastOpenedAt: raw.lastOpenedAt ?? new Date().toISOString(),
+    };
+  }
+
+  async updateLibraryEntryTags(
+    entryId: string,
+    tags: string[],
+    expectedRevision?: number,
+  ): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          tags,
+          expectedRevision,
+          clientRequestId: `lib-tags-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        }),
+      },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async setLibraryEntryPinned(entryId: string, pinned: boolean): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/pin`,
+      { method: "POST", body: JSON.stringify({ pinned }) },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async trashLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/trash`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          clientRequestId: `lib-trash-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        }),
+      },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async restoreLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/restore`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          clientRequestId: `lib-restore-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        }),
+      },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async deleteLibraryEntryPermanently(entryId: string): Promise<{ deleted: true }> {
+    await this.request<{ deleted?: boolean }>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}`,
+      { method: "DELETE" },
+    );
+    return { deleted: true };
+  }
+
+  async addLibraryEntryLink(entryId: string, outcomeId: string): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/links`,
+      { method: "POST", body: JSON.stringify({ outcomeId }) },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async removeLibraryEntryLink(
+    entryId: string,
+    outcomeId: string,
+  ): Promise<{ removed: boolean; entry: LibraryEntryView }> {
+    const raw = await this.request<{ removed?: boolean; entry: ServerLibraryEntryRaw }>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/links/${encodeURIComponent(outcomeId)}`,
+      { method: "DELETE" },
+    );
+    return {
+      removed: Boolean(raw.removed),
+      entry: normalizeServerLibraryEntryView(raw.entry),
+    };
+  }
+
+  async materializeLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const raw = await this.request<ServerLibraryEntryRaw>(
+      `/api/v0/library/entries/${encodeURIComponent(entryId)}/materialize`,
+      { method: "POST" },
+    );
+    return normalizeServerLibraryEntryView(raw);
+  }
+
+  async createLibraryNote(title: string, description?: string): Promise<{ id: string }> {
+    const raw = await this.request<{ id?: string; outcome?: { id?: string } }>("/api/v0/outcomes", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "note",
+        title: title.trim(),
+        description: description?.trim() || undefined,
+        clientRequestId: `lib-note-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      }),
+    });
+    return { id: String(raw.id ?? raw.outcome?.id ?? "") };
+  }
+
+  async searchLibraryOutcomes(query?: string, limit = 20): Promise<LibraryOutcomeSearchItem[]> {
+    const sp = new URLSearchParams({ limit: String(limit) });
+    if (query && query.trim()) sp.set("q", query.trim());
+    const raw = await this.request<{
+      items?: Array<{ id?: string; title?: string; kind?: string; status?: string }>;
+    }>(`/api/v0/outcomes?${sp.toString()}`, { method: "GET" });
+    return (raw.items ?? [])
+      .filter((o) => Boolean(o.id))
+      .map((o) => ({
+        id: String(o.id),
+        title: String(o.title ?? ""),
+        kind: String(o.kind ?? "standard"),
+        status: String(o.status ?? "active"),
+      }));
+  }
+
+  async downloadLibraryOutputFile(outputFileUrl: string): Promise<Uint8Array> {
+    const separator = outputFileUrl.includes("?") ? "&" : "?";
+    const path = `${outputFileUrl}${separator}download=1`;
+    const url = `${this.baseUrl}${path}`;
+    const headers: Record<string, string> = {};
+    const token = this.getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await this.fetchImpl(url, { method: "GET", headers });
+    if (!resp.ok) {
+      throw new BotSeatApiError({
+        code: "download_failed",
+        message: `Download failed (${resp.status})`,
+        status: resp.status,
+      });
+    }
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
   async updateLibraryItem(
     itemId: string,
     patch: { pinned?: boolean; trashed?: boolean },
@@ -1781,6 +2044,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       messageId: raw.messageId,
       targetBotId: raw.targetBotId,
       entry: normalizeServerLibraryEntry(raw.entry),
+      entryView: normalizeServerLibraryEntryView(raw.entry),
     };
   }
 
@@ -1925,6 +2189,29 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       nextCursor: typeof raw?.nextCursor === "string" ? raw.nextCursor : null,
       hasMore: Boolean(raw?.hasMore && raw?.nextCursor),
       sources: Array.isArray(raw?.sources) ? raw.sources : ["mcp_registry"],
+      failedSources: Array.isArray(raw?.failedSources) ? raw.failedSources : [],
+    };
+  }
+
+  async getOnlineDirectoryApp(id: string): Promise<OnlineDirectoryApp> {
+    const raw = await this.request<{ app?: OnlineDirectoryApp }>(
+      `/api/v0/plugins/online-directory/app?id=${encodeURIComponent(id)}`,
+      { method: "GET" },
+    );
+    if (!raw?.app) throw new Error("Online app detail is unavailable");
+    return raw.app;
+  }
+
+  async getOnlineDirectoryStats(): Promise<OnlineDirectoryStats> {
+    const raw = await this.request<Partial<OnlineDirectoryStats>>(
+      "/api/v0/plugins/online-directory/stats",
+      { method: "GET" },
+    );
+    return {
+      total: typeof raw?.total === "number" ? raw.total : 0,
+      sources: Array.isArray(raw?.sources) ? raw.sources : [],
+      updatedAt: typeof raw?.updatedAt === "string" ? raw.updatedAt : null,
+      refreshing: Boolean(raw?.refreshing),
     };
   }
 
@@ -3238,6 +3525,7 @@ function normalizePluginItem(raw: unknown): PluginItem {
     connectionCount: num(r.connectionCount),
     connectionStatus,
     personalModeOnly: r.personalModeOnly === true,
+    author: typeof r.author === "string" && r.author.trim() ? r.author.trim() : null,
     logoUrl: safeLogoUrl(r.logoUrl ?? r.iconDataUrl),
     hasStorage: r.hasStorage === true ? true : undefined,
     storageCapabilities:
@@ -3698,17 +3986,138 @@ interface ServerLibraryEntryRaw {
   botId?: string | null;
   kind?: string;
   sourceKind?: string;
+  origin?: string;
   title?: string;
+  searchSnippet?: string | null;
   fileName?: string | null;
   mimeType?: string | null;
+  byteSize?: number | null;
   assetSha256?: string | null;
+  assetRef?: string | null;
+  file?: { fileName?: string; mimeType?: string; byteSize?: number } | null;
+  outputFileUrl?: string | null;
+  canMaterialize?: boolean;
+  outcomeId?: string | null;
+  outcomeRevision?: number | null;
+  outcomeStatus?: string | null;
+  canRestore?: boolean;
+  canDeletePermanently?: boolean;
+  channelId?: string | null;
+  channelMessageId?: string | null;
+  channelAvailable?: boolean;
+  bot?: {
+    id: string;
+    name: string;
+    avatarColor?: string;
+    icon?: string | null;
+    avatarUrl?: string | null;
+    hasAvatar?: boolean;
+    updatedAt?: string;
+  } | null;
   pinned?: boolean;
+  pinnedAt?: string | null;
+  lastOpenedAt?: string | null;
   systemTags?: string[];
+  customTags?: string[];
+  tags?: string[];
+  linkedOutcomes?: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    relation: string;
+    removable: boolean;
+  }>;
+  noteChildSummary?: { outcomeCount: number; deliverableCount: number } | null;
   trashedAt?: string | null;
   trashPurgeAt?: string | null;
   archivedAt?: string | null;
   archivePurgeAt?: string | null;
+  createdAt?: string;
   updatedAt?: string;
+}
+
+const VALID_SYSTEM_TAGS = new Set<string>(LIBRARY_SYSTEM_TAG_KEYS);
+
+function normalizeServerLibraryEntryView(raw: ServerLibraryEntryRaw): LibraryEntryView {
+  const kind: "note" | "file" = raw.kind === "note" ? "note" : "file";
+  const origin: "user" | "bot" = raw.origin === "bot" ? "bot" : "user";
+  const assetSha256 = raw.assetSha256 ?? (raw.assetRef?.startsWith("asset:") ? raw.assetRef.slice(6) : null);
+  const assetRef = raw.assetRef ?? (assetSha256 ? `asset:${assetSha256}` : null);
+  const byteSize =
+    typeof raw.file?.byteSize === "number"
+      ? raw.file.byteSize
+      : typeof raw.byteSize === "number"
+        ? raw.byteSize
+        : 0;
+  const fileName = raw.file?.fileName ?? raw.fileName ?? raw.title ?? raw.id;
+  const mimeType = raw.file?.mimeType ?? raw.mimeType ?? "application/octet-stream";
+  const systemTags = (raw.systemTags ?? []).filter((t): t is LibrarySystemTagKey =>
+    VALID_SYSTEM_TAGS.has(t),
+  );
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags
+    : Array.isArray(raw.customTags)
+      ? raw.customTags
+      : [];
+  const linkedOutcomes = (raw.linkedOutcomes ?? []).map((l) => ({
+    id: String(l.id),
+    title: String(l.title ?? ""),
+    kind: String(l.kind ?? "standard"),
+    status: String(l.status ?? "active"),
+    relation: (l.relation ?? "manual") as LibraryEntryView["linkedOutcomes"][number]["relation"],
+    removable: Boolean(l.removable),
+  }));
+  const trashedAt = raw.trashedAt ?? null;
+  const archivedAt = raw.archivedAt ?? null;
+  return {
+    id: String(raw.id ?? ""),
+    kind,
+    sourceKind: String(raw.sourceKind ?? "direct_upload"),
+    origin,
+    title: String(raw.title || raw.fileName || raw.id || ""),
+    searchSnippet: String(raw.searchSnippet ?? ""),
+    assetSha256,
+    assetRef,
+    file: kind === "file" ? { fileName, mimeType, byteSize } : null,
+    outputFileUrl: raw.outputFileUrl ?? null,
+    canMaterialize: Boolean(raw.canMaterialize),
+    outcomeId: raw.outcomeId ?? null,
+    outcomeRevision: typeof raw.outcomeRevision === "number" ? raw.outcomeRevision : null,
+    outcomeStatus: raw.outcomeStatus ?? null,
+    canRestore: typeof raw.canRestore === "boolean" ? raw.canRestore : Boolean(trashedAt && !archivedAt),
+    canDeletePermanently:
+      typeof raw.canDeletePermanently === "boolean"
+        ? raw.canDeletePermanently
+        : Boolean(trashedAt && !archivedAt && raw.sourceKind === "direct_upload"),
+    channelId: raw.channelId ?? null,
+    channelMessageId: raw.channelMessageId ?? null,
+    channelAvailable: Boolean(raw.channelAvailable && raw.channelId),
+    botId: raw.botId ?? raw.bot?.id ?? null,
+    bot: raw.bot
+      ? {
+          id: String(raw.bot.id),
+          name: String(raw.bot.name ?? ""),
+          avatarColor: String(raw.bot.avatarColor ?? ""),
+          icon: raw.bot.icon ?? null,
+          avatarUrl: raw.bot.avatarUrl ?? null,
+          hasAvatar: Boolean(raw.bot.hasAvatar),
+          updatedAt: String(raw.bot.updatedAt ?? ""),
+        }
+      : null,
+    systemTags,
+    tags,
+    linkedOutcomes,
+    noteChildSummary: raw.noteChildSummary ?? null,
+    pinnedAt: raw.pinnedAt ?? (raw.pinned ? (raw.updatedAt ?? new Date().toISOString()) : null),
+    lastOpenedAt: raw.lastOpenedAt ?? null,
+    trashedAt,
+    trashPurgeAt: raw.trashPurgeAt ?? null,
+    archivedAt,
+    archivePurgeAt: raw.archivePurgeAt ?? null,
+    createdAt: raw.createdAt ?? raw.updatedAt ?? new Date().toISOString(),
+    updatedAt: raw.updatedAt ?? new Date().toISOString(),
+  };
 }
 
 function inferLibraryItemKind(raw: ServerLibraryEntryRaw): LibraryItem["kind"] {

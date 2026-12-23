@@ -46,7 +46,16 @@ import type {
   InferenceSettingsView,
   InferenceTestResult,
   InstallOnlineAppInput,
+  LibraryEntryView,
   LibraryItem,
+  LibraryLinkedOutcomeView,
+  LibraryListParams,
+  LibraryListResponse,
+  LibraryOutcomeSearchItem,
+  LibraryPreferencesView,
+  LibraryRecentResponse,
+  LibrarySystemTagKey,
+  LibraryTagFacetView,
   LoginResponse,
   ManagedCatalogConfigUpdate,
   ManagedCatalogConfigView,
@@ -55,6 +64,7 @@ import type {
   NotificationPreferencesView,
   OnlineDirectoryApp,
   OnlineDirectoryPage,
+  OnlineDirectoryStats,
   OutcomeAutoAcceptRuleView,
   OutcomeDecision,
   OutcomeRecord,
@@ -124,6 +134,24 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private routines: RoutineRecord[];
   private calendar: CalendarFeedConfig;
   private library: LibraryItem[];
+  private libraryHiddenBotIds: string[] = [];
+  private libraryEntryMeta = new Map<
+    string,
+    {
+      kind: "note" | "file";
+      sourceKind: string;
+      origin: "user" | "bot";
+      byteSize: number;
+      mimeType: string;
+      tags: string[];
+      linkedOutcomes: LibraryLinkedOutcomeView[];
+      lastOpenedAt: string | null;
+      createdAt: string;
+      updatedAtIso: string;
+      outcomeId?: string | null;
+      channelId?: string | null;
+    }
+  >();
   private pluginCenter: PluginCenterSnapshot;
   private demoPluginManifests: Record<string, PluginManifestSummary>;
   private demoPluginConnections: PluginConnection[];
@@ -554,6 +582,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         pinned: true,
         trashed: false,
         updatedAt: "今天 14:31",
+        botId: "bot-atlas",
       },
       {
         id: "lib-2",
@@ -588,6 +617,68 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         updatedAt: "3 天前",
       },
     ];
+    const nowMs = Date.now();
+    this.libraryEntryMeta.set("lib-1", {
+      kind: "file",
+      sourceKind: "outcome_output",
+      origin: "bot",
+      byteSize: 2_516_582,
+      mimeType: "application/pdf",
+      tags: ["Q4", "交付"],
+      linkedOutcomes: [
+        {
+          id: "out-erp-q4",
+          title: "星河 ERP 升级与 Q4 交付验收",
+          kind: "standard",
+          status: "pending_acceptance",
+          relation: "deliverable",
+          removable: false,
+        },
+      ],
+      lastOpenedAt: new Date(nowMs - 3_600_000).toISOString(),
+      createdAt: new Date(nowMs - 86_400_000).toISOString(),
+      updatedAtIso: new Date(nowMs - 7_200_000).toISOString(),
+      outcomeId: "out-erp-q4",
+      channelId: "chan-atlas",
+    });
+    this.libraryEntryMeta.set("lib-2", {
+      kind: "file",
+      sourceKind: "chat_attachment",
+      origin: "bot",
+      byteSize: 190_464,
+      mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      tags: ["预算"],
+      linkedOutcomes: [],
+      lastOpenedAt: new Date(nowMs - 10_800_000).toISOString(),
+      createdAt: new Date(nowMs - 172_800_000).toISOString(),
+      updatedAtIso: new Date(nowMs - 14_400_000).toISOString(),
+      channelId: "chan-atlas",
+    });
+    this.libraryEntryMeta.set("lib-3", {
+      kind: "file",
+      sourceKind: "chat_attachment",
+      origin: "user",
+      byteSize: 421_888,
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      tags: [],
+      linkedOutcomes: [],
+      lastOpenedAt: null,
+      createdAt: new Date(nowMs - 259_200_000).toISOString(),
+      updatedAtIso: new Date(nowMs - 86_400_000).toISOString(),
+      channelId: "chan-lex",
+    });
+    this.libraryEntryMeta.set("lib-4", {
+      kind: "file",
+      sourceKind: "direct_upload",
+      origin: "user",
+      byteSize: 942_080,
+      mimeType: "application/pdf",
+      tags: [],
+      linkedOutcomes: [],
+      lastOpenedAt: null,
+      createdAt: new Date(nowMs - 432_000_000).toISOString(),
+      updatedAtIso: new Date(nowMs - 259_200_000).toISOString(),
+    });
 
     this.pluginCenter = {
       lazyThreshold: 20,
@@ -601,6 +692,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: true,
           authKind: "oauth",
           version: "2.4.0",
+          author: "BotSeat",
           category: "messaging",
           featured: true,
           toolCount: 12,
@@ -615,6 +707,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: true,
           authKind: "oauth",
           version: "1.9.2",
+          author: "BotSeat",
           category: "developer",
           featured: true,
           toolCount: 18,
@@ -630,6 +723,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           authKind: "api_key",
           enterpriseLocked: isEnterprise,
           version: "3.1.0",
+          author: "BotSeat",
           category: "custom",
           toolCount: 6,
           connectionStatus: "ready",
@@ -643,6 +737,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "qr",
           version: "1.3.0",
+          author: "BotSeat",
           category: "messaging",
           featured: true,
           toolCount: 2,
@@ -658,6 +753,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "api_key",
           version: "1.0.0",
+          author: "BotSeat",
           category: "notification",
           toolCount: 0,
         },
@@ -672,6 +768,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "oauth",
           version: "1.0.0",
+          author: "BotSeat",
           category: "office",
           featured: true,
           toolCount: 2,
@@ -687,6 +784,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "api_key",
           version: "1.0.0",
+          author: "BotSeat",
           category: "office",
           featured: true,
           toolCount: 3,
@@ -702,6 +800,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "api_key",
           version: "1.0.0",
+          author: "BotSeat",
           category: "developer",
           toolCount: 3,
         },
@@ -716,6 +815,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
           connected: false,
           authKind: "none",
           version: "1.0.0",
+          author: "BotSeat",
           category: "maps",
           toolCount: 2,
         },
@@ -1910,8 +2010,369 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(rt);
   }
 
+  private toDemoLibraryEntryView(item: LibraryItem): LibraryEntryView {
+    const meta = this.libraryEntryMeta.get(item.id);
+    const kind = meta?.kind ?? "file";
+    const sourceKind = meta?.sourceKind ?? (item.archived ? "chat_attachment" : "direct_upload");
+    const origin = meta?.origin ?? (item.botId ? "bot" : "user");
+    const mimeType =
+      meta?.mimeType ??
+      item.mimeType ??
+      (item.kind === "pdf"
+        ? "application/pdf"
+        : item.kind === "spreadsheet"
+          ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          : item.kind === "image"
+            ? "image/png"
+            : "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    const byteSize = meta?.byteSize ?? 64_000;
+    const linkedOutcomes = meta?.linkedOutcomes ?? [];
+    const systemTags: LibrarySystemTagKey[] = [];
+    if (kind === "file") {
+      if (item.kind === "spreadsheet") systemTags.push("sys:sheet");
+      else if (item.kind === "image") systemTags.push("sys:image");
+      else if (item.kind === "code") systemTags.push("sys:site_code");
+      else if (/\.zip$/i.test(item.name)) systemTags.push("sys:archive");
+      else systemTags.push("sys:doc");
+    }
+    if (sourceKind === "outcome_output") systemTags.push("sys:deliverable");
+    if (linkedOutcomes.length > 0) systemTags.push("sys:linked");
+    const botNameMap: Record<string, { name: string; color: string }> = {
+      "bot-atlas": { name: "项目管家 Atlas", color: "indigo" },
+      "bot-ledger": { name: "财务分析师 Ledger", color: "amber" },
+      "bot-lex": { name: "合同审阅 Lex", color: "teal" },
+    };
+    const botInfo = item.botId ? botNameMap[item.botId] : undefined;
+    const updatedAt = meta?.updatedAtIso ?? new Date().toISOString();
+    const createdAt = meta?.createdAt ?? updatedAt;
+    return {
+      id: item.id,
+      kind,
+      sourceKind,
+      origin,
+      title: item.name,
+      searchSnippet: item.sourceLabel,
+      assetSha256: item.assetSha256 ?? item.id,
+      assetRef: kind === "file" ? `asset:${item.assetSha256 ?? item.id}` : null,
+      file: kind === "file" ? { fileName: item.name, mimeType, byteSize } : null,
+      outputFileUrl: null,
+      canMaterialize: false,
+      outcomeId: meta?.outcomeId ?? null,
+      outcomeRevision: null,
+      outcomeStatus: null,
+      canRestore: Boolean(item.trashed && !item.archived),
+      canDeletePermanently: Boolean(item.trashed && !item.archived && sourceKind === "direct_upload"),
+      channelId: meta?.channelId ?? null,
+      channelMessageId: null,
+      channelAvailable: Boolean(meta?.channelId),
+      botId: item.botId ?? null,
+      bot: item.botId
+        ? {
+            id: item.botId,
+            name: botInfo?.name ?? item.botId,
+            avatarColor: botInfo?.color ?? "indigo",
+            hasAvatar: false,
+            updatedAt,
+          }
+        : null,
+      systemTags,
+      tags: [...(meta?.tags ?? [])],
+      linkedOutcomes: structuredClone(linkedOutcomes),
+      noteChildSummary: kind === "note" ? { outcomeCount: 0, deliverableCount: 0 } : null,
+      pinnedAt: item.pinned ? updatedAt : null,
+      lastOpenedAt: meta?.lastOpenedAt ?? null,
+      trashedAt: item.trashed ? updatedAt : null,
+      trashPurgeAt: item.trashPurgeAt ?? null,
+      archivedAt: item.archived && !item.trashed ? updatedAt : null,
+      archivePurgeAt: item.archivePurgeAt ?? null,
+      createdAt,
+      updatedAt,
+    };
+  }
+
   async listLibrary(): Promise<LibraryItem[]> {
     return structuredClone(this.library);
+  }
+
+  async listLibraryEntries(params: LibraryListParams = {}): Promise<LibraryListResponse> {
+    const scope = params.scope ?? "all";
+    const sort = params.sort ?? "recent";
+    const hidden =
+      !params.botId && !params.outcomeId ? new Set(this.libraryHiddenBotIds) : new Set<string>();
+    const allViews = this.library
+      .map((item) => this.toDemoLibraryEntryView(item))
+      .filter((entry) => !entry.botId || !hidden.has(entry.botId));
+
+    const scopeCounts = {
+      all: allViews.filter((e) => !e.trashedAt && !e.archivedAt).length,
+      notes: allViews.filter((e) => !e.trashedAt && !e.archivedAt && e.kind === "note").length,
+      userSent: allViews.filter(
+        (e) => !e.trashedAt && !e.archivedAt && e.kind === "file" && e.origin === "user",
+      ).length,
+      botSent: allViews.filter(
+        (e) => !e.trashedAt && !e.archivedAt && e.kind === "file" && e.origin === "bot",
+      ).length,
+      archived: allViews.filter((e) => Boolean(e.archivedAt) && !e.trashedAt).length,
+      trash: allViews.filter((e) => Boolean(e.trashedAt)).length,
+    };
+
+    const matchesBase = allViews.filter((e) => {
+      if (scope === "trash") {
+        if (!e.trashedAt) return false;
+      } else if (scope === "archived") {
+        if (!e.archivedAt || e.trashedAt) return false;
+      } else {
+        if (e.trashedAt || e.archivedAt) return false;
+        if (scope === "notes" && e.kind !== "note") return false;
+        if (scope === "user_sent" && !(e.kind === "file" && e.origin === "user")) return false;
+        if (scope === "bot_sent" && !(e.kind === "file" && e.origin === "bot")) return false;
+      }
+      if (params.botId && e.botId !== params.botId) return false;
+      if (params.outcomeId && !e.linkedOutcomes.some((l) => l.id === params.outcomeId)) {
+        return false;
+      }
+      if (params.q?.trim()) {
+        const q = params.q.trim().toLowerCase();
+        const hit =
+          e.title.toLowerCase().includes(q) ||
+          (e.file?.fileName.toLowerCase().includes(q) ?? false) ||
+          e.searchSnippet.toLowerCase().includes(q) ||
+          (e.bot?.name.toLowerCase().includes(q) ?? false) ||
+          e.tags.some((t) => t.toLowerCase().includes(q));
+        if (!hit) return false;
+      }
+      return true;
+    });
+
+    const facetCounts = new Map<string, number>();
+    for (const e of matchesBase) {
+      for (const tag of new Set([...e.systemTags, ...e.tags])) {
+        facetCounts.set(tag, (facetCounts.get(tag) ?? 0) + 1);
+      }
+    }
+    const facets: LibraryTagFacetView[] = [...facetCounts.entries()]
+      .map(([key, count]) => ({
+        key,
+        kind: (key.startsWith("sys:") ? "system" : "custom") as "system" | "custom",
+        count,
+      }))
+      .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+
+    const selectedTags = params.tags ?? [];
+    const filtered = matchesBase.filter((e) =>
+      selectedTags.every((t) => e.systemTags.includes(t as LibrarySystemTagKey) || e.tags.includes(t)),
+    );
+
+    filtered.sort((a, b) => {
+      if (scope !== "trash" && Boolean(a.pinnedAt) !== Boolean(b.pinnedAt)) {
+        return a.pinnedAt ? -1 : 1;
+      }
+      const keyOf = (e: LibraryEntryView) =>
+        sort === "created" ? e.createdAt : sort === "opened" ? (e.lastOpenedAt ?? "") : e.updatedAt;
+      return keyOf(b).localeCompare(keyOf(a));
+    });
+
+    const limit = params.limit ?? 40;
+    return {
+      items: structuredClone(filtered.slice(0, limit)),
+      nextCursor: null,
+      facets,
+      scopeCounts,
+      hiddenBotIds: [...this.libraryHiddenBotIds],
+    };
+  }
+
+  async listLibraryRecent(limit = 15): Promise<LibraryRecentResponse> {
+    const hidden = new Set(this.libraryHiddenBotIds);
+    const items = this.library
+      .map((item) => this.toDemoLibraryEntryView(item))
+      .filter((e) => !e.trashedAt && !e.archivedAt && e.lastOpenedAt && (!e.botId || !hidden.has(e.botId)))
+      .sort((a, b) => (b.lastOpenedAt ?? "").localeCompare(a.lastOpenedAt ?? ""))
+      .slice(0, limit);
+    return { items: structuredClone(items), total: items.length };
+  }
+
+  async updateLibraryPreferences(hiddenBotIds: string[]): Promise<LibraryPreferencesView> {
+    this.libraryHiddenBotIds = [...new Set(hiddenBotIds)];
+    return { hiddenBotIds: [...this.libraryHiddenBotIds] };
+  }
+
+  async markLibraryEntryOpened(entryId: string): Promise<{ ok: true; lastOpenedAt: string }> {
+    const now = new Date().toISOString();
+    const meta = this.libraryEntryMeta.get(entryId);
+    if (meta) {
+      meta.lastOpenedAt = now;
+    } else {
+      this.libraryEntryMeta.set(entryId, {
+        kind: "file",
+        sourceKind: "direct_upload",
+        origin: "user",
+        byteSize: 64_000,
+        mimeType: "application/octet-stream",
+        tags: [],
+        linkedOutcomes: [],
+        lastOpenedAt: now,
+        createdAt: now,
+        updatedAtIso: now,
+      });
+    }
+    return { ok: true, lastOpenedAt: now };
+  }
+
+  async updateLibraryEntryTags(entryId: string, tags: string[]): Promise<LibraryEntryView> {
+    const item = this.library.find((i) => i.id === entryId);
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    const existing = this.libraryEntryMeta.get(entryId);
+    const now = new Date().toISOString();
+    if (existing) {
+      existing.tags = [...new Set(tags)];
+      existing.updatedAtIso = now;
+    } else {
+      this.libraryEntryMeta.set(entryId, {
+        kind: "file",
+        sourceKind: "direct_upload",
+        origin: item.botId ? "bot" : "user",
+        byteSize: 64_000,
+        mimeType: item.mimeType ?? "application/octet-stream",
+        tags: [...new Set(tags)],
+        linkedOutcomes: [],
+        lastOpenedAt: null,
+        createdAt: now,
+        updatedAtIso: now,
+      });
+    }
+    return this.toDemoLibraryEntryView(item);
+  }
+
+  async setLibraryEntryPinned(entryId: string, pinned: boolean): Promise<LibraryEntryView> {
+    const updated = await this.updateLibraryItem(entryId, { pinned });
+    return this.toDemoLibraryEntryView(updated);
+  }
+
+  async trashLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const updated = await this.updateLibraryItem(entryId, { trashed: true, pinned: false });
+    return this.toDemoLibraryEntryView(updated);
+  }
+
+  async restoreLibraryEntry(entryId: string): Promise<LibraryEntryView> {
+    const updated = await this.updateLibraryItem(entryId, { trashed: false });
+    return this.toDemoLibraryEntryView(updated);
+  }
+
+  async deleteLibraryEntryPermanently(entryId: string): Promise<{ deleted: true }> {
+    this.library = this.library.filter((i) => i.id !== entryId);
+    this.libraryEntryMeta.delete(entryId);
+    return { deleted: true };
+  }
+
+  async addLibraryEntryLink(entryId: string, outcomeId: string): Promise<LibraryEntryView> {
+    const item = this.library.find((i) => i.id === entryId);
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    const outcome = this.outcomes.find((o) => o.id === outcomeId);
+    const now = new Date().toISOString();
+    const meta = this.libraryEntryMeta.get(entryId) ?? {
+      kind: "file" as const,
+      sourceKind: "direct_upload",
+      origin: "user" as const,
+      byteSize: 64_000,
+      mimeType: "application/octet-stream",
+      tags: [],
+      linkedOutcomes: [],
+      lastOpenedAt: null,
+      createdAt: now,
+      updatedAtIso: now,
+    };
+    if (!meta.linkedOutcomes.some((l) => l.id === outcomeId && l.relation === "manual")) {
+      meta.linkedOutcomes.push({
+        id: outcomeId,
+        title: outcome?.title ?? outcomeId,
+        kind: "standard",
+        status: outcome?.status ?? "executing",
+        relation: "manual",
+        removable: true,
+      });
+    }
+    this.libraryEntryMeta.set(entryId, meta);
+    return this.toDemoLibraryEntryView(item);
+  }
+
+  async removeLibraryEntryLink(
+    entryId: string,
+    outcomeId: string,
+  ): Promise<{ removed: boolean; entry: LibraryEntryView }> {
+    const item = this.library.find((i) => i.id === entryId);
+    if (!item) {
+      throw new BotSeatApiError({
+        code: "library_entry_not_found",
+        message: "Library entry not found",
+        status: 404,
+      });
+    }
+    const meta = this.libraryEntryMeta.get(entryId);
+    let removed = false;
+    if (meta) {
+      const before = meta.linkedOutcomes.length;
+      meta.linkedOutcomes = meta.linkedOutcomes.filter(
+        (l) => !(l.id === outcomeId && l.removable),
+      );
+      removed = meta.linkedOutcomes.length < before;
+    }
+    return { removed, entry: this.toDemoLibraryEntryView(item) };
+  }
+
+  async createLibraryNote(title: string, description?: string): Promise<{ id: string }> {
+    const id = `lib-note-${++this.cursorSeq}`;
+    const now = new Date().toISOString();
+    const item: LibraryItem = {
+      id,
+      name: title.trim(),
+      kind: "doc",
+      sizeLabel: "",
+      sourceLabel: description?.trim() || "笔记",
+      pinned: false,
+      trashed: false,
+      updatedAt: "刚刚",
+    };
+    this.library.unshift(item);
+    this.libraryEntryMeta.set(id, {
+      kind: "note",
+      sourceKind: "outcome_note",
+      origin: "user",
+      byteSize: 0,
+      mimeType: "text/markdown",
+      tags: [],
+      linkedOutcomes: [],
+      lastOpenedAt: now,
+      createdAt: now,
+      updatedAtIso: now,
+      outcomeId: id,
+    });
+    return { id };
+  }
+
+  async searchLibraryOutcomes(query?: string, limit = 20): Promise<LibraryOutcomeSearchItem[]> {
+    const q = query?.trim().toLowerCase() ?? "";
+    return this.outcomes
+      .filter((o) => !q || o.title.toLowerCase().includes(q))
+      .slice(0, limit)
+      .map((o) => ({
+        id: o.id,
+        title: o.title,
+        kind: "standard",
+        status: o.status,
+      }));
   }
 
   async updateLibraryItem(
@@ -2595,20 +3056,126 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         installed: installedIds.has("custom-mcp.com-linear-linear"),
       },
     ];
+    // ModelScope list cards: the install recipe is resolved through getOnlineDirectoryApp().
+    const modelscope: OnlineDirectoryApp[] = [
+      {
+        id: "modelscope:ZHiZhi01/SiYuanMCPServer",
+        source: "modelscope",
+        title: "SiYuan MCP",
+        titleZh: "思源笔记 MCP",
+        description: "MCP server for SiYuan notes.",
+        descriptionZh: "让机器人搜索、阅读和写入你的思源笔记。",
+        version: "1.0.0",
+        websiteUrl: "https://www.modelscope.cn/mcp/servers/ZHiZhi01/SiYuanMCPServer",
+        installKind: "local_package",
+        fields: [],
+        installed: installedIds.has("custom-mcp.modelscope-zhizhi01-siyuanmcpserver"),
+        needsDetail: true,
+      },
+      {
+        id: "modelscope:@amap/amap-maps",
+        source: "modelscope",
+        title: "Amap Maps",
+        titleZh: "高德地图",
+        description: "Geocoding, routing and weather from Amap.",
+        descriptionZh: "地理编码、路线规划、天气查询等高德地图能力。",
+        version: "1.0.0",
+        websiteUrl: "https://www.modelscope.cn/mcp/servers/@amap/amap-maps",
+        installKind: "local_package",
+        fields: [],
+        installed: installedIds.has("custom-mcp.modelscope-amap-amap-maps"),
+        needsDetail: true,
+      },
+    ];
+    // Offline Pipedream / Composio style cards: searchable before any account exists.
+    const managedNames = ["Slack", "Notion", "GitHub", "Gmail", "Linear"];
     const q = params?.q?.trim().toLowerCase();
-    const filtered = q
-      ? catalog.filter(
-          (a) =>
-            a.title.toLowerCase().includes(q) ||
-            a.description.toLowerCase().includes(q) ||
-            a.id.toLowerCase().includes(q),
-        )
-      : catalog;
+    const hasCjk = q ? /[\u4e00-\u9fff]/.test(q) : false;
+    const matches = (a: OnlineDirectoryApp) =>
+      !q ||
+      [a.title, a.titleZh, a.description, a.descriptionZh, a.id].some((t) =>
+        (t ?? "").toLowerCase().includes(q),
+      );
+    const managed: OnlineDirectoryApp[] =
+      q && !hasCjk
+        ? managedNames
+            .filter((n) => n.toLowerCase().includes(q))
+            .flatMap((name) =>
+              (["pipedream", "composio"] as const).map((source) => ({
+                id: `${source}:${name.toLowerCase()}`,
+                source,
+                title: name,
+                description: `Connect ${name} through your ${source === "pipedream" ? "Pipedream" : "Composio"} account`,
+                descriptionZh: `通过 ${source === "pipedream" ? "Pipedream" : "Composio"} 账号接入 ${name} 的常用工具与操作。`,
+                version: "1.0.0",
+                websiteUrl:
+                  source === "pipedream"
+                    ? `https://pipedream.com/apps/${name.toLowerCase()}`
+                    : "https://app.composio.dev",
+                installKind: source === "pipedream" ? ("pipedream_oauth" as const) : ("composio_oauth" as const),
+                appSlug: name.toLowerCase(),
+                fields: [],
+                installed: false,
+              })),
+            )
+        : [];
+    const registryItems = hasCjk ? [] : catalog.filter(matches);
+    const items = [...registryItems, ...modelscope.filter(matches), ...managed];
     return {
-      items: filtered,
+      items,
       nextCursor: null,
       hasMore: false,
-      sources: ["mcp_registry"],
+      sources: [
+        ...(hasCjk ? [] : ["mcp_registry"]),
+        "modelscope",
+        ...(managed.length > 0 ? ["pipedream", "composio"] : []),
+      ],
+      failedSources: [],
+    };
+  }
+
+  async getOnlineDirectoryStats(): Promise<OnlineDirectoryStats> {
+    const sources: OnlineDirectoryStats["sources"] = [
+      { source: "mcp_registry", count: 3120 },
+      { source: "modelscope", count: 13623 },
+      { source: "pipedream", count: 3218 },
+      { source: "composio", count: 2315 },
+    ];
+    return {
+      total: sources.reduce((sum, s) => sum + (s.count ?? 0), 0),
+      sources,
+      updatedAt: new Date().toISOString(),
+      refreshing: false,
+    };
+  }
+
+  async getOnlineDirectoryApp(id: string): Promise<OnlineDirectoryApp> {
+    const page = await this.getOnlineDirectory({ q: id.replace(/^modelscope:/, "") });
+    const card = page.items.find((a) => a.id === id);
+    if (!card) throw new Error("Online app not found");
+    if (id.endsWith("SiYuanMCPServer")) {
+      return {
+        ...card,
+        needsDetail: false,
+        installKind: "local_package",
+        packageCommand: "npx",
+        packageArgs: ["-y", "siyuan-mcp@latest"],
+        fields: [
+          { key: "env:SIYUAN_HOST", label: "Siyuan Host", description: "思源内核地址", target: "env", headerName: "SIYUAN_HOST", required: true, secret: false, defaultValue: "127.0.0.1" },
+          { key: "env:SIYUAN_PORT", label: "Siyuan Port", description: "思源内核端口", target: "env", headerName: "SIYUAN_PORT", required: true, secret: false, defaultValue: "6806" },
+          { key: "env:SIYUAN_TOKEN", label: "Siyuan Token", description: "思源「设置 → 关于」里的 API 令牌", target: "env", headerName: "SIYUAN_TOKEN", required: true, secret: true },
+        ],
+      };
+    }
+    return {
+      ...card,
+      needsDetail: false,
+      installKind: "local_package",
+      packageCommand: "npx",
+      packageArgs: ["-y", "@amap/amap-maps-mcp-server"],
+      fields: [
+        { key: "env:AMAP_MAPS_API_KEY", label: "Amap Maps API Key", description: "您在高德官网上申请的 key", target: "env", headerName: "AMAP_MAPS_API_KEY", required: true, secret: true },
+      ],
     };
   }
 

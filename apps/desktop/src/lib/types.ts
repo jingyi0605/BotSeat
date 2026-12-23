@@ -599,6 +599,138 @@ export interface CalendarFeedConfig {
   lastSyncedAt: string;
 }
 
+export const LIBRARY_SCOPES = ["all", "notes", "user_sent", "bot_sent", "archived", "trash"] as const;
+export type LibraryScope = (typeof LIBRARY_SCOPES)[number];
+
+export const LIBRARY_SORTS = ["recent", "created", "opened"] as const;
+export type LibrarySort = (typeof LIBRARY_SORTS)[number];
+
+export const LIBRARY_SYSTEM_TAG_KEYS = [
+  "sys:doc",
+  "sys:slides",
+  "sys:sheet",
+  "sys:image",
+  "sys:site_code",
+  "sys:media",
+  "sys:archive",
+  "sys:deliverable",
+  "sys:linked",
+] as const;
+export type LibrarySystemTagKey = (typeof LIBRARY_SYSTEM_TAG_KEYS)[number];
+
+export interface LibraryEntryBotView {
+  id: string;
+  name: string;
+  avatarColor: string;
+  icon?: string | null;
+  avatarUrl?: string | null;
+  hasAvatar: boolean;
+  updatedAt: string;
+}
+
+export interface LibraryFileMetaView {
+  fileName: string;
+  mimeType: string;
+  byteSize: number;
+}
+
+export interface LibraryLinkedOutcomeView {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+  relation: "self" | "child" | "parent_note" | "attachment" | "deliverable" | "receipt" | "manual";
+  removable: boolean;
+}
+
+export interface LibraryEntryView {
+  id: string;
+  kind: "note" | "file";
+  sourceKind: string;
+  origin: "user" | "bot";
+  title: string;
+  searchSnippet: string;
+  assetSha256: string | null;
+  assetRef: string | null;
+  file: LibraryFileMetaView | null;
+  outputFileUrl: string | null;
+  canMaterialize: boolean;
+  outcomeId: string | null;
+  outcomeRevision: number | null;
+  outcomeStatus: string | null;
+  canRestore: boolean;
+  canDeletePermanently: boolean;
+  channelId: string | null;
+  channelMessageId: string | null;
+  channelAvailable: boolean;
+  botId: string | null;
+  bot: LibraryEntryBotView | null;
+  systemTags: LibrarySystemTagKey[];
+  tags: string[];
+  linkedOutcomes: LibraryLinkedOutcomeView[];
+  noteChildSummary: { outcomeCount: number; deliverableCount: number } | null;
+  pinnedAt: string | null;
+  lastOpenedAt: string | null;
+  trashedAt: string | null;
+  trashPurgeAt: string | null;
+  archivedAt: string | null;
+  archivePurgeAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibraryTagFacetView {
+  key: string;
+  kind: "system" | "custom";
+  count: number;
+}
+
+export interface LibraryScopeCounts {
+  all: number;
+  notes: number;
+  userSent: number;
+  botSent: number;
+  archived: number;
+  trash: number;
+}
+
+export interface LibraryListParams {
+  scope?: LibraryScope;
+  tags?: readonly string[];
+  q?: string;
+  botId?: string;
+  outcomeId?: string;
+  includeChildOutcomes?: boolean;
+  sort?: LibrarySort;
+  cursor?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface LibraryListResponse {
+  items: LibraryEntryView[];
+  nextCursor: string | null;
+  facets: LibraryTagFacetView[];
+  scopeCounts: LibraryScopeCounts;
+  hiddenBotIds?: string[];
+}
+
+export interface LibraryRecentResponse {
+  items: LibraryEntryView[];
+  total: number;
+}
+
+export interface LibraryPreferencesView {
+  hiddenBotIds: string[];
+}
+
+export interface LibraryOutcomeSearchItem {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+}
+
 export interface LibraryItem {
   id: string;
   name: string;
@@ -622,6 +754,7 @@ export interface ForwardLibraryItemResult {
   messageId: string;
   targetBotId: string;
   entry: LibraryItem;
+  entryView?: LibraryEntryView;
 }
 
 export type ToolCatalogMode = "auto" | "pin" | "lazy";
@@ -731,7 +864,9 @@ export type OnlineAppInstallKind =
   | "remote_key"
   | "local_package"
   | "pipedream_oauth"
-  | "composio_oauth";
+  | "composio_oauth"
+  /** No recipe BotSeat can run (other runtimes, docker, hosted-only). */
+  | "unsupported";
 
 export interface OnlineDirectoryField {
   key: string;
@@ -742,11 +877,13 @@ export interface OnlineDirectoryField {
   valueTemplate?: string | null;
   required: boolean;
   secret: boolean;
+  /** Plain (non-secret) value the form is prefilled with, e.g. `127.0.0.1`. */
+  defaultValue?: string | null;
 }
 
 export interface OnlineDirectoryApp {
   id: string;
-  source: "mcp_registry" | "pipedream" | "composio";
+  source: "mcp_registry" | "modelscope" | "pipedream" | "composio";
   title: string;
   titleZh?: string | null;
   description: string;
@@ -762,6 +899,8 @@ export interface OnlineDirectoryApp {
   appSlug?: string | null;
   fields: OnlineDirectoryField[];
   installed: boolean;
+  /** List card only: the install recipe must be fetched via `getOnlineDirectoryApp` first. */
+  needsDetail?: boolean;
 }
 
 export interface OnlineDirectoryPage {
@@ -769,6 +908,25 @@ export interface OnlineDirectoryPage {
   nextCursor: string | null;
   hasMore: boolean;
   sources: string[];
+  /** Sources that errored while others still returned results. */
+  failedSources?: string[];
+}
+
+/** Per-source app count of the online market, cached server-side and refreshed daily. */
+export interface OnlineDirectorySourceCount {
+  source: "mcp_registry" | "modelscope" | "pipedream" | "composio";
+  /** `null` while the source has not been counted yet. */
+  count: number | null;
+}
+
+export interface OnlineDirectoryStats {
+  /** Sum of the known per-source counts (one app can be listed by several sources). */
+  total: number;
+  sources: OnlineDirectorySourceCount[];
+  /** Last time every source was counted successfully; `null` before the first full refresh. */
+  updatedAt: string | null;
+  /** A background recount is running; a later call returns fresher numbers. */
+  refreshing: boolean;
 }
 
 export interface InstallOnlineAppInput {
@@ -799,6 +957,8 @@ export interface PluginItem {
   /** Aggregate status of the caller's connections; `null` when none exist yet. */
   connectionStatus?: PluginConnectionState | null;
   personalModeOnly?: boolean;
+  /** Plugin author / publisher; built-in plugins are authored by "BotSeat". */
+  author?: string | null;
   /** Package-provided icon (`data:image/...` or https URL); built-ins use bundled icons. */
   logoUrl?: string | null;
   hasStorage?: boolean;
