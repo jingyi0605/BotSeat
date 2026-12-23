@@ -245,7 +245,7 @@ pub fn render_rich_output_guidance(
         "- Horizontal comparison example (use `highlight: true` on key items):".to_owned(),
         "```chart\n{\"type\":\"hbar\",\"title\":\"Memory Comparison\",\"unit\":\"GB\",\"data\":[{\"label\":\"Mac Studio\",\"value\":192,\"highlight\":true},{\"label\":\"Mac mini\",\"value\":64}]}\n```".to_owned(),
         "- Multi-series (`bar`/`line`/`area`): `{\"type\":\"line\",\"categories\":[\"W1\",\"W2\"],\"series\":[{\"name\":\"Latency\",\"values\":[420,390],\"highlight\":true}]}` (each `values.length` must equal `categories.length`).".to_owned(),
-        "- KPI cards (`stat`): `{\"type\":\"stat\",\"title\":\"Key Metrics\",\"items\":[{\"label\":\"Completion\",\"value\":92,\"unit\":\"%\",\"delta\":\"+4%\",\"deltaTone\":\"positive\"}]}`.".to_owned(),
+        "- KPI cards (`stat`): `{\"type\":\"stat\",\"title\":\"Key Metrics\",\"items\":[{\"label\":\"Completion\",\"value\":92,\"unit\":\"%\",\"delta\":\"+4%\",\"deltaTone\":\"positive\"}]}` (`deltaTone` is optional: `auto|positive|negative|neutral`).".to_owned(),
         "2. Enhanced data tables (```datatable ... ```, valid JSON, unique `columns[].key`, recommended <= 12 columns / <= 50 rows):".to_owned(),
         "- Cell types: `text`, `number`, `currency` (optional `currency`, default `CNY`), `percent`, `progress` (0-100 or `{value,tone}`), `ratio` (`[used,total]`), `badge` (string or `{text,tone}` where tone is `neutral|success|warning|danger|info`), `delta`.".to_owned(),
         "- Example:".to_owned(),

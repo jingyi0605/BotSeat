@@ -129,6 +129,36 @@ pub enum DeltaTone {
     Neutral,
 }
 
+impl DeltaTone {
+    /// Normalize model-supplied delta tone strings (case-insensitive with common synonyms).
+    /// Unknown values return `None` so stat rendering falls back to auto inference instead of failing.
+    pub fn from_loose_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "positive" | "success" | "good" | "up" | "green" | "increase" | "higher" => {
+                Some(Self::Positive)
+            }
+            "negative" | "danger" | "error" | "warning" | "warn" | "bad" | "down" | "red"
+            | "decrease" | "lower" => Some(Self::Negative),
+            "neutral" | "info" | "muted" | "default" | "flat" | "gray" | "grey" => {
+                Some(Self::Neutral)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn deserialize_loose_delta_tone<'de, D>(deserializer: D) -> Result<Option<DeltaTone>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(DeltaTone::from_loose_str))
+}
+
 /// Metric card item used by both `chart` (`type: "stat"`) and `presentation` (`stat_tiles`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,7 +169,11 @@ pub struct StatItem {
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<StatValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_loose_delta_tone"
+    )]
     pub delta_tone: Option<DeltaTone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -235,6 +269,23 @@ pub enum SemanticTone {
     Danger,
     Info,
     Accent,
+}
+
+impl SemanticTone {
+    /// Normalize model-supplied badge/progress tone strings (case-insensitive with common synonyms).
+    pub fn from_loose_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "neutral" | "muted" | "default" | "gray" | "grey" => Some(Self::Neutral),
+            "success" | "positive" | "ok" | "good" | "green" => Some(Self::Success),
+            "warning" | "warn" | "amber" | "yellow" | "caution" => Some(Self::Warning),
+            "danger" | "negative" | "error" | "err" | "critical" | "fail" | "failed" | "red" => {
+                Some(Self::Danger)
+            }
+            "info" | "primary" | "blue" => Some(Self::Info),
+            "accent" => Some(Self::Accent),
+            _ => None,
+        }
+    }
 }
 
 /// Column definition inside a `DataTableSpec`.
@@ -728,10 +779,10 @@ fn validate_cell_value(
                 if !v.is_finite() {
                     return Err(rich_error(&field, format!("{field}.value must be finite")));
                 }
-                if let Some(tone) = obj.get("tone") {
-                    serde_json::from_value::<SemanticTone>(tone.clone()).map_err(|_| {
-                        rich_error(&field, format!("{field}.tone is not a valid tone"))
-                    })?;
+                if let Some(tone) = obj.get("tone")
+                    && !(tone.is_null() || tone.is_string())
+                {
+                    return Err(rich_error(&field, format!("{field}.tone must be a string")));
                 }
             }
             _ => {
@@ -772,10 +823,10 @@ fn validate_cell_value(
                         format!("{field} badge object requires string text"),
                     ));
                 }
-                if let Some(tone) = obj.get("tone") {
-                    serde_json::from_value::<SemanticTone>(tone.clone()).map_err(|_| {
-                        rich_error(&field, format!("{field}.tone is not a valid tone"))
-                    })?;
+                if let Some(tone) = obj.get("tone")
+                    && !(tone.is_null() || tone.is_string())
+                {
+                    return Err(rich_error(&field, format!("{field}.tone must be a string")));
                 }
             }
             _ => {
@@ -1624,5 +1675,58 @@ mod tests {
         // Arbitrary non-messaging MCP tool MUST NOT have its arguments altered
         let untouched = degrade_recognized_mcp_tool_args("fs:write_file", &args);
         assert_eq!(untouched, args);
+    }
+
+    #[test]
+    fn normalizes_loose_delta_tone_and_datatable_tones_without_failing() {
+        let stat_raw = r#"{
+            "type": "stat",
+            "title": "Token 用量",
+            "items": [
+                {"label": "总 Tokens", "value": 2317000, "delta": "+51.9%", "deltaTone": "warning"},
+                {"label": "调用次数", "value": 95, "delta": "+12", "deltaTone": "up"},
+                {"label": "缓存命中", "value": "42%", "delta": "0", "deltaTone": "info"},
+                {"label": "推理", "value": 14432, "delta": null, "deltaTone": "unexpected"},
+                {"label": "均耗", "value": 24389, "deltaTone": null}
+            ]
+        }"#;
+        let spec = parse_chart_spec_str(stat_raw).expect("loose deltaTone should parse");
+        let tones: Vec<Option<DeltaTone>> = spec
+            .items
+            .unwrap()
+            .into_iter()
+            .map(|it| it.delta_tone)
+            .collect();
+        assert_eq!(
+            tones,
+            vec![
+                Some(DeltaTone::Negative),
+                Some(DeltaTone::Positive),
+                Some(DeltaTone::Neutral),
+                None,
+                None,
+            ]
+        );
+
+        let dt_raw = r#"{
+            "columns": [
+                {"key": "prog", "label": "进度", "type": "progress"},
+                {"key": "status", "label": "状态", "type": "badge"}
+            ],
+            "rows": [
+                {"prog": {"value": 80, "tone": "positive"}, "status": {"text": "异常", "tone": "error"}},
+                {"prog": {"value": 40, "tone": "custom"}, "status": {"text": "待办", "tone": null}}
+            ]
+        }"#;
+        assert!(parse_datatable_spec_str(dt_raw).is_ok());
+        assert_eq!(
+            SemanticTone::from_loose_str("positive"),
+            Some(SemanticTone::Success)
+        );
+        assert_eq!(
+            SemanticTone::from_loose_str("error"),
+            Some(SemanticTone::Danger)
+        );
+        assert_eq!(SemanticTone::from_loose_str("unknown"), None);
     }
 }
