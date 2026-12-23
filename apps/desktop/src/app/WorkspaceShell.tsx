@@ -933,7 +933,11 @@ export function WorkspaceShell({
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
               <span className="flex items-center gap-1.5 min-w-0">
-                <span className="text-[13.5px] leading-[18px] font-medium text-[var(--text-primary)] truncate">
+                <span
+                  className={`text-[13.5px] leading-[18px] font-medium truncate ${
+                    selected ? "text-[var(--accent-text)]" : "text-[var(--text-primary)]"
+                  }`}
+                >
                   {item.name}
                 </span>
                 {item.kind === "group" && (
@@ -1470,7 +1474,11 @@ export function WorkspaceShell({
                               </span>
                             )}
                           </span>
-                          <span className="mt-1.5 w-full truncate text-center text-[12px] leading-[16px] font-medium text-[var(--text-primary)]">
+                          <span
+                            className={`mt-1.5 w-full truncate text-center text-[12px] leading-[16px] font-medium ${
+                              selected ? "text-[var(--accent-text)]" : "text-[var(--text-primary)]"
+                            }`}
+                          >
                             {item.name}
                           </span>
                         </button>

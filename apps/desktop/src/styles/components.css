@@ -1928,8 +1928,8 @@
     color: var(--text-primary);
   }
   .bs-pinned-tile[data-selected="true"] {
-    background: var(--bg-surface-active);
-    color: var(--text-primary);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .bs-pinned-tile:active {
     transform: scale(0.97);
@@ -1957,8 +1957,8 @@
     color: var(--text-primary);
   }
   .bs-bot-row[data-selected="true"] {
-    background: var(--bg-surface-active);
-    color: var(--text-primary);
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
 
   .bs-working-dot {
@@ -2445,8 +2445,8 @@
     color: var(--text-primary);
   }
   .bs-settings-nav-item[aria-current="page"] {
-    background: var(--bg-surface-active);
-    color: var(--text-primary);
+    background: var(--accent-soft);
+    color: var(--accent-text);
     font-weight: 550;
   }
   .bs-settings-nav-item:focus-visible {
@@ -2641,8 +2641,8 @@
     color: var(--text-tertiary);
   }
   .bs-settings-nav-item[aria-current="page"] .bs-plugin-nav-count {
-    color: var(--text-secondary);
-    background: var(--bg-surface-subtle);
+    color: var(--accent-text);
+    background: var(--accent-soft);
   }
   /* Online market total in the header subtitle: clickable number + per-source popover */
   .bs-plugin-stats {
@@ -3600,16 +3600,16 @@
       transform var(--duration-fast) var(--ease-standard);
   }
   .bs-storage-checkbox:hover:not(:disabled) {
-    border-color: var(--accent-primary, var(--accent));
+    border-color: var(--accent);
   }
   .bs-storage-checkbox[data-state="checked"],
   .bs-storage-checkbox[data-state="indeterminate"] {
-    background: var(--accent-primary, var(--accent));
-    border-color: var(--accent-primary, var(--accent));
+    background: var(--accent);
+    border-color: var(--accent);
   }
   .bs-storage-checkbox[data-inherited="true"] {
-    background: color-mix(in srgb, var(--accent-primary, var(--accent)) 45%, transparent);
-    border-color: color-mix(in srgb, var(--accent-primary, var(--accent)) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 45%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     cursor: default;
   }
   .bs-storage-checkbox:disabled {
@@ -3642,7 +3642,7 @@
     color: var(--text-tertiary);
   }
   .bs-plugin-conn-input:focus {
-    border-color: var(--accent-primary, var(--text-primary));
+    border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent-soft, rgba(0, 0, 0, 0.08));
   }
   .bs-plugin-conn-input[aria-invalid="true"] {
