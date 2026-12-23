@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, memo, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { cn } from "../../lib/cn";
 
@@ -10,6 +10,13 @@ export interface MarkdownTextProps {
   copiedLabel?: string;
   /** Optional lazy inline-math renderer (`$...$` / `\(...\)`) injected by `RichMarkdown`. */
   renderInlineMath?: (tex: string, key: string) => ReactNode;
+  /**
+   * Streaming mode: text is emitted as offset-keyed word spans that fade in when they mount, so
+   * words already on screen keep their DOM nodes while new ones animate in.
+   */
+  animate?: boolean;
+  /** Marks this root as the live end of a streaming reply (CSS places the caret after it). */
+  streamTail?: boolean;
 }
 
 type CellAlign = "left" | "center" | "right";
@@ -225,6 +232,41 @@ function isCurrencySnippet(tex: string): boolean {
   return /^\d[\d,.]*(?:\/[^\s]+)?\s/.test(tex) || /^\d[\d,.]*$/.test(tex);
 }
 
+const CJK_SCRIPTS = "\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}";
+/** Whitespace runs, single CJK characters, or runs of other non-space characters (words). */
+const STREAM_TOKEN_RE = new RegExp(`\\s+|[${CJK_SCRIPTS}]|[^\\s${CJK_SCRIPTS}]+`, "gu");
+
+/**
+ * Appends plain text. In streaming mode each word (or CJK character) becomes a span keyed by its
+ * offset within the line, so React keeps the nodes already on screen and only newly revealed
+ * words mount (and play the fade-in). A word that is still growing keeps its key and node.
+ */
+function pushText(
+  nodes: ReactNode[],
+  text: string,
+  offset: number,
+  keyPrefix: string,
+  animate: boolean,
+): void {
+  if (!text) return;
+  if (!animate) {
+    nodes.push(text);
+    return;
+  }
+  for (const match of text.matchAll(STREAM_TOKEN_RE)) {
+    const piece = match[0];
+    if (piece.trim() === "") {
+      nodes.push(piece);
+    } else {
+      nodes.push(
+        <span key={`${keyPrefix}-w${offset + (match.index ?? 0)}`} className="bs-stream-word">
+          {piece}
+        </span>,
+      );
+    }
+  }
+}
+
 /**
  * Parses inline markdown tokens safely into React nodes (never raw HTML).
  * Supports: `code`, optional inline math (`$...$` / `\(...\)`), links, bold, strike, italic.
@@ -233,6 +275,7 @@ function renderInline(
   text: string,
   keyPrefix: string,
   renderInlineMath?: (tex: string, key: string) => ReactNode,
+  animate = false,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   // Order matters: inline code first, then inline math, links, bold, strike, italic (*text* or _text_)
@@ -246,7 +289,7 @@ function renderInline(
 
   while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
+      pushText(nodes, text.slice(lastIndex, match.index), lastIndex, keyPrefix, animate);
     }
 
     const key = `${keyPrefix}-${idx++}`;
@@ -257,7 +300,10 @@ function renderInline(
       nodes.push(
         <code
           key={key}
-          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] font-mono text-[0.9em] text-[var(--text-primary)]"
+          className={cn(
+            "px-1.5 py-0.5 rounded-[var(--radius-xs)] font-mono text-[0.9em] text-[var(--text-primary)]",
+            animate && "bs-stream-fade",
+          )}
           style={{ background: "var(--inline-code-bg)" }}
         >
           {codeText}
@@ -268,7 +314,7 @@ function renderInline(
       if (tex && !isCurrencySnippet(tex)) {
         nodes.push(renderInlineMath(tex, key));
       } else {
-        nodes.push(match[0]);
+        pushText(nodes, match[0], match.index, keyPrefix, animate);
       }
     } else {
       const offset = renderInlineMath ? 4 : 0;
@@ -296,30 +342,30 @@ function renderInline(
               rel="noopener noreferrer"
               className="text-[var(--accent-text)] underline underline-offset-2 decoration-[var(--border-strong)] hover:decoration-current transition-colors"
             >
-              {renderInline(linkLabel, `${key}-a`, renderInlineMath)}
+              {renderInline(linkLabel, `${key}-a`, renderInlineMath, animate)}
             </a>,
           );
         } else {
-          nodes.push(linkLabel);
+          pushText(nodes, linkLabel, match.index + 1, keyPrefix, animate);
         }
       } else if (boldStar || boldUnder) {
         const inner = boldStarInner ?? boldUnderInner ?? "";
         nodes.push(
           <strong key={key} className="font-semibold text-[var(--text-primary)]">
-            {renderInline(inner, `${key}-b`, renderInlineMath)}
+            {renderInline(inner, `${key}-b`, renderInlineMath, animate)}
           </strong>,
         );
       } else if (strikeMatch) {
         nodes.push(
           <del key={key} className="line-through text-[var(--text-tertiary)]">
-            {renderInline(strikeInner, `${key}-s`, renderInlineMath)}
+            {renderInline(strikeInner, `${key}-s`, renderInlineMath, animate)}
           </del>,
         );
       } else if (italicStar || italicUnder) {
         const inner = italicStarInner ?? italicUnderInner ?? "";
         nodes.push(
           <em key={key} className="italic">
-            {renderInline(inner, `${key}-i`, renderInlineMath)}
+            {renderInline(inner, `${key}-i`, renderInlineMath, animate)}
           </em>,
         );
       }
@@ -329,7 +375,7 @@ function renderInline(
   }
 
   if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
+    pushText(nodes, text.slice(lastIndex), lastIndex, keyPrefix, animate);
   }
 
   return nodes;
@@ -340,11 +386,13 @@ function CodeBlock({
   code,
   copyLabel,
   copiedLabel,
+  className,
 }: {
   lang: string;
   code: string;
   copyLabel: string;
   copiedLabel: string;
+  className?: string;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -356,7 +404,10 @@ function CodeBlock({
 
   return (
     <div
-      className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] overflow-hidden"
+      className={cn(
+        "rounded-[var(--radius-md)] border border-[var(--border-subtle)] overflow-hidden",
+        className,
+      )}
       style={{ background: "var(--code-block-bg)" }}
     >
       <div className="px-3 py-1.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 bg-[var(--bg-surface-subtle)]">
@@ -379,17 +430,200 @@ function CodeBlock({
   );
 }
 
+interface MarkdownBlockViewProps {
+  block: Block;
+  blockKey: string;
+  /** Structural signature of `block`; equal signatures skip re-rendering the block. */
+  signature: string;
+  copyLabel: string;
+  copiedLabel: string;
+  renderInlineMath?: (tex: string, key: string) => ReactNode;
+  animate: boolean;
+}
+
+/**
+ * One rendered block. Memoized by content signature so a streaming reply only re-renders the
+ * block that is still growing; finished blocks keep their DOM untouched every frame.
+ */
+const MarkdownBlockView = memo(
+  function MarkdownBlockView({
+    block,
+    blockKey: key,
+    copyLabel,
+    copiedLabel,
+    renderInlineMath,
+    animate,
+  }: MarkdownBlockViewProps) {
+    if (block.type === "heading") {
+      const headingClass =
+        block.level === 1
+          ? "text-h1 pt-1"
+          : block.level === 2
+            ? "text-h2 pt-1"
+            : block.level === 3
+              ? "text-h3 pt-0.5"
+              : "text-body-sm font-semibold pt-0.5";
+      return (
+        <div role="heading" aria-level={block.level} className={headingClass}>
+          {renderInline(block.text, key, renderInlineMath, animate)}
+        </div>
+      );
+    }
+
+    if (block.type === "code") {
+      return (
+        <CodeBlock
+          lang={block.lang}
+          code={block.code}
+          copyLabel={copyLabel}
+          copiedLabel={copiedLabel}
+          className={animate ? "bs-stream-fade" : undefined}
+        />
+      );
+    }
+
+    if (block.type === "hr") {
+      return (
+        <hr
+          className={cn(
+            "border-0 border-t border-[var(--border-hairline)] my-2",
+            animate && "bs-stream-fade",
+          )}
+        />
+      );
+    }
+
+    if (block.type === "blockquote") {
+      return (
+        <blockquote className="pl-3.5 border-l-2 border-[var(--border-strong)] text-[var(--text-secondary)] space-y-1">
+          {block.lines.map((line, li) => (
+            <p key={`${key}-q-${li}`}>
+              {renderInline(line, `${key}-q-${li}`, renderInlineMath, animate)}
+            </p>
+          ))}
+        </blockquote>
+      );
+    }
+
+    if (block.type === "ul") {
+      return (
+        <ul className="space-y-1 pl-5 list-disc marker:text-[var(--text-tertiary)]">
+          {block.items.map((item, ii) => (
+            <li
+              key={`${key}-li-${ii}`}
+              className={item.checked !== undefined ? "list-none -ml-5 flex items-start gap-2" : undefined}
+            >
+              {item.checked !== undefined && (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "mt-1 w-3.5 h-3.5 rounded-[4px] border inline-flex items-center justify-center shrink-0",
+                    item.checked
+                      ? "bg-[var(--accent)] border-transparent text-[var(--accent-fg)]"
+                      : "border-[var(--border-strong)] bg-[var(--bg-input)]",
+                    animate && "bs-stream-fade",
+                  )}
+                >
+                  {item.checked && <Check className="w-2.5 h-2.5" strokeWidth={2.5} />}
+                </span>
+              )}
+              <span>{renderInline(item.text, `${key}-ul-${ii}`, renderInlineMath, animate)}</span>
+            </li>
+          ))}
+        </ul>
+      );
+    }
+
+    if (block.type === "ol") {
+      return (
+        <ol
+          start={block.start}
+          className="space-y-1 pl-5 list-decimal marker:text-[var(--text-tertiary)] marker:tabular-nums"
+        >
+          {block.items.map((item, ii) => (
+            <li key={`${key}-oli-${ii}`}>
+              {renderInline(item, `${key}-ol-${ii}`, renderInlineMath, animate)}
+            </li>
+          ))}
+        </ol>
+      );
+    }
+
+    if (block.type === "table") {
+      return (
+        <div
+          className={cn(
+            "overflow-x-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)]",
+            animate && "bs-stream-fade",
+          )}
+        >
+          <table className="w-full border-collapse text-body-sm tabular-nums">
+            <thead>
+              <tr className="bg-[var(--bg-surface-subtle)] border-b border-[var(--border-subtle)]">
+                {block.headers.map((header, hi) => (
+                  <th
+                    key={`${key}-th-${hi}`}
+                    className="px-3 py-2 font-medium text-[var(--text-secondary)]"
+                    style={{ textAlign: block.aligns[hi] ?? "left" }}
+                  >
+                    {renderInline(header, `${key}-th-${hi}`, renderInlineMath, animate)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {block.rows.map((row, ri) => (
+                <tr key={`${key}-tr-${ri}`} className="hover:bg-[var(--bg-surface-subtle)]">
+                  {block.headers.map((_, ci) => (
+                    <td
+                      key={`${key}-td-${ri}-${ci}`}
+                      className="px-3 py-2 text-[var(--text-primary)]"
+                      style={{ textAlign: block.aligns[ci] ?? "left" }}
+                    >
+                      {renderInline(row[ci] ?? "", `${key}-td-${ri}-${ci}`, renderInlineMath, animate)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+
+    return (
+      <p className="leading-[1.65]">
+        {block.lines.map((line, li) => (
+          <Fragment key={`${key}-p-${li}`}>
+            {li > 0 && <br />}
+            {renderInline(line, `${key}-p-${li}`, renderInlineMath, animate)}
+          </Fragment>
+        ))}
+      </p>
+    );
+  },
+  (prev, next) =>
+    prev.signature === next.signature &&
+    prev.blockKey === next.blockKey &&
+    prev.animate === next.animate &&
+    prev.copyLabel === next.copyLabel &&
+    prev.copiedLabel === next.copiedLabel &&
+    prev.renderInlineMath === next.renderInlineMath,
+);
+
 /**
  * Lightweight, zero-dependency, XSS-safe Markdown renderer tailored to
  * BotSeat's Calm Spatial Liquid Glass editorial typography and semantic tokens.
  */
-export function MarkdownText({
+export const MarkdownText = memo(function MarkdownText({
   content,
   className,
   compact = false,
   copyLabel = "Copy",
   copiedLabel = "Copied",
   renderInlineMath,
+  animate = false,
+  streamTail = false,
 }: MarkdownTextProps) {
   const blocks = parseBlocks(content);
 
@@ -400,152 +634,24 @@ export function MarkdownText({
   return (
     <div
       className={cn(
-        "text-body text-[var(--text-primary)] break-words",
+        "bs-markdown text-body text-[var(--text-primary)] break-words",
         compact ? "space-y-1.5" : "space-y-2.5",
         className,
       )}
+      data-stream-tail={streamTail ? "" : undefined}
     >
-      {blocks.map((block, index) => {
-        const key = `md-${index}`;
-
-        if (block.type === "heading") {
-          const headingClass =
-            block.level === 1
-              ? "text-h1 pt-1"
-              : block.level === 2
-                ? "text-h2 pt-1"
-                : block.level === 3
-                  ? "text-h3 pt-0.5"
-                  : "text-body-sm font-semibold pt-0.5";
-          return (
-            <div key={key} role="heading" aria-level={block.level} className={headingClass}>
-              {renderInline(block.text, key, renderInlineMath)}
-            </div>
-          );
-        }
-
-        if (block.type === "code") {
-          return (
-            <CodeBlock
-              key={key}
-              lang={block.lang}
-              code={block.code}
-              copyLabel={copyLabel}
-              copiedLabel={copiedLabel}
-            />
-          );
-        }
-
-        if (block.type === "hr") {
-          return <hr key={key} className="border-0 border-t border-[var(--border-hairline)] my-2" />;
-        }
-
-        if (block.type === "blockquote") {
-          return (
-            <blockquote
-              key={key}
-              className="pl-3.5 border-l-2 border-[var(--border-strong)] text-[var(--text-secondary)] space-y-1"
-            >
-              {block.lines.map((line, li) => (
-                <p key={`${key}-q-${li}`}>{renderInline(line, `${key}-q-${li}`, renderInlineMath)}</p>
-              ))}
-            </blockquote>
-          );
-        }
-
-        if (block.type === "ul") {
-          return (
-            <ul key={key} className="space-y-1 pl-5 list-disc marker:text-[var(--text-tertiary)]">
-              {block.items.map((item, ii) => (
-                <li
-                  key={`${key}-li-${ii}`}
-                  className={item.checked !== undefined ? "list-none -ml-5 flex items-start gap-2" : undefined}
-                >
-                  {item.checked !== undefined && (
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "mt-1 w-3.5 h-3.5 rounded-[4px] border inline-flex items-center justify-center shrink-0",
-                        item.checked
-                          ? "bg-[var(--accent)] border-transparent text-[var(--accent-fg)]"
-                          : "border-[var(--border-strong)] bg-[var(--bg-input)]",
-                      )}
-                    >
-                      {item.checked && <Check className="w-2.5 h-2.5" strokeWidth={2.5} />}
-                    </span>
-                  )}
-                  <span>{renderInline(item.text, `${key}-ul-${ii}`, renderInlineMath)}</span>
-                </li>
-              ))}
-            </ul>
-          );
-        }
-
-        if (block.type === "ol") {
-          return (
-            <ol
-              key={key}
-              start={block.start}
-              className="space-y-1 pl-5 list-decimal marker:text-[var(--text-tertiary)] marker:tabular-nums"
-            >
-              {block.items.map((item, ii) => (
-                <li key={`${key}-oli-${ii}`}>{renderInline(item, `${key}-ol-${ii}`, renderInlineMath)}</li>
-              ))}
-            </ol>
-          );
-        }
-
-        if (block.type === "table") {
-          return (
-            <div
-              key={key}
-              className="overflow-x-auto rounded-[var(--radius-md)] border border-[var(--border-subtle)]"
-            >
-              <table className="w-full border-collapse text-body-sm tabular-nums">
-                <thead>
-                  <tr className="bg-[var(--bg-surface-subtle)] border-b border-[var(--border-subtle)]">
-                    {block.headers.map((header, hi) => (
-                      <th
-                        key={`${key}-th-${hi}`}
-                        className="px-3 py-2 font-medium text-[var(--text-secondary)]"
-                        style={{ textAlign: block.aligns[hi] ?? "left" }}
-                      >
-                        {renderInline(header, `${key}-th-${hi}`, renderInlineMath)}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {block.rows.map((row, ri) => (
-                    <tr key={`${key}-tr-${ri}`} className="hover:bg-[var(--bg-surface-subtle)]">
-                      {block.headers.map((_, ci) => (
-                        <td
-                          key={`${key}-td-${ri}-${ci}`}
-                          className="px-3 py-2 text-[var(--text-primary)]"
-                          style={{ textAlign: block.aligns[ci] ?? "left" }}
-                        >
-                          {renderInline(row[ci] ?? "", `${key}-td-${ri}-${ci}`, renderInlineMath)}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          );
-        }
-
-        return (
-          <p key={key} className="leading-[1.65]">
-            {block.lines.map((line, li) => (
-              <Fragment key={`${key}-p-${li}`}>
-                {li > 0 && <br />}
-                {renderInline(line, `${key}-p-${li}`, renderInlineMath)}
-              </Fragment>
-            ))}
-          </p>
-        );
-      })}
+      {blocks.map((block, index) => (
+        <MarkdownBlockView
+          key={`md-${index}`}
+          blockKey={`md-${index}`}
+          block={block}
+          signature={JSON.stringify(block)}
+          copyLabel={copyLabel}
+          copiedLabel={copiedLabel}
+          renderInlineMath={renderInlineMath}
+          animate={animate}
+        />
+      ))}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Check, Copy, ExternalLink, Globe, ZoomIn, ZoomOut } from "lucide-react";
 import { Button, MarkdownText } from "../../components/ui";
@@ -118,7 +118,7 @@ function LinkFaviconChips({ urls, bridge }: { urls: string[]; bridge: HostBridge
 
 export type RichSegment =
   | { kind: "markdown"; text: string }
-  | { kind: "math"; tex: string }
+  | { kind: "math"; tex: string; closed: boolean }
   | { kind: "mermaid"; chart: string; closed: boolean }
   | { kind: "code"; lang: string; code: string; closed: boolean }
   | { kind: "rich"; richKind: RichSkeletonKind; code: string; closed: boolean };
@@ -148,6 +148,34 @@ function isClosingFence(line: string, char: string, minLen: number): boolean {
 
 // Serialize Mermaid `initialize` + `render` calls globally to avoid theme races
 let mermaidRenderChain: Promise<unknown> = Promise.resolve();
+
+/**
+ * Small LRU caches for rendered KaTeX / Mermaid / Shiki output. A block that remounts with the
+ * same source (streaming bubble replaced by its persisted message, reopening a conversation)
+ * paints its final output on the first frame instead of flashing raw source first.
+ */
+const RENDER_CACHE_LIMIT = 200;
+const mathHtmlCache = new Map<string, string>();
+const mermaidSvgCache = new Map<string, string>();
+const shikiHtmlCache = new Map<string, string>();
+
+function cacheGet(cache: Map<string, string>, key: string): string | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function cacheSet(cache: Map<string, string>, key: string, value: string): void {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > RENDER_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
 
 function useResolvedDark(appearance: AppearanceMode): boolean {
   const [systemDark, setSystemDark] = useState<boolean>(() => {
@@ -207,7 +235,7 @@ export function splitRichSegments(source: string): RichSegment[] {
       const closeDelim = isBracket ? "\\]" : "$$";
       if (trimmed.length > openDelim.length + closeDelim.length && trimmed.endsWith(closeDelim)) {
         const inner = trimmed.slice(openDelim.length, trimmed.length - closeDelim.length).trim();
-        segments.push({ kind: "math", tex: inner });
+        segments.push({ kind: "math", tex: inner, closed: true });
         i += 1;
         continue;
       }
@@ -217,8 +245,9 @@ export function splitRichSegments(source: string): RichSegment[] {
         texLines.push(lines[i]!);
         i += 1;
       }
-      if (i < lines.length) i += 1;
-      segments.push({ kind: "math", tex: texLines.join("\n").trim() });
+      const closed = i < lines.length;
+      if (closed) i += 1;
+      segments.push({ kind: "math", tex: texLines.join("\n").trim(), closed });
       continue;
     }
 
@@ -271,10 +300,28 @@ export function splitRichSegments(source: string): RichSegment[] {
   return segments;
 }
 
-function LazyMath({ tex, displayMode }: { tex: string; displayMode: boolean }) {
-  const [renderedHtml, setRenderedHtml] = useState<string | null>(null);
+function LazyMath({
+  tex,
+  displayMode,
+  pending = false,
+}: {
+  tex: string;
+  displayMode: boolean;
+  /** Block math still streaming: show its source instead of rendering half a formula in red. */
+  pending?: boolean;
+}) {
+  const cacheKey = `${displayMode ? "block" : "inline"}\u0000${tex}`;
+  const [renderedHtml, setRenderedHtml] = useState<string | null>(
+    () => cacheGet(mathHtmlCache, cacheKey) ?? null,
+  );
 
   useEffect(() => {
+    if (pending) return;
+    const cached = cacheGet(mathHtmlCache, cacheKey);
+    if (cached !== undefined) {
+      setRenderedHtml(cached);
+      return;
+    }
     let cancelled = false;
     void Promise.all([import("katex"), import("katex/dist/katex.min.css")])
       .then(([katexMod]) => {
@@ -285,6 +332,7 @@ function LazyMath({ tex, displayMode }: { tex: string; displayMode: boolean }) {
           throwOnError: false,
           strict: false,
         });
+        cacheSet(mathHtmlCache, cacheKey, html);
         setRenderedHtml(html);
       })
       .catch(() => {
@@ -293,7 +341,7 @@ function LazyMath({ tex, displayMode }: { tex: string; displayMode: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [tex, displayMode]);
+  }, [cacheKey, tex, displayMode, pending]);
 
   if (!displayMode) {
     return (
@@ -312,7 +360,7 @@ function LazyMath({ tex, displayMode }: { tex: string; displayMode: boolean }) {
       data-testid="rich-katex-block"
       className="my-2 px-4 py-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] overflow-x-auto text-center"
     >
-      {renderedHtml ? (
+      {renderedHtml && !pending ? (
         <div dangerouslySetInnerHTML={{ __html: renderedHtml }} />
       ) : (
         <code className="font-mono text-body-sm text-[var(--text-primary)]">{tex}</code>
@@ -325,16 +373,25 @@ function LazyMermaidBlock({
   chart,
   isDark,
   locale,
+  streaming = false,
 }: {
   chart: string;
   isDark: boolean;
   locale: Locale;
+  /** While the diagram source is still streaming, a failed partial render keeps the last good SVG. */
+  streaming?: boolean;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const [svg, setSvg] = useState<string | null>(null);
+  const cacheKey = `${isDark ? "dark" : "light"}\u0000${chart}`;
+  const [svg, setSvg] = useState<string | null>(() => cacheGet(mermaidSvgCache, cacheKey) ?? null);
   const [zoom, setZoom] = useState(1);
 
   useEffect(() => {
+    const cached = cacheGet(mermaidSvgCache, cacheKey);
+    if (cached !== undefined) {
+      setSvg(cached);
+      return;
+    }
     let cancelled = false;
     const timer = setTimeout(() => {
       mermaidRenderChain = mermaidRenderChain
@@ -351,16 +408,17 @@ function LazyMermaidBlock({
           const id = `bs-mermaid-${Math.random().toString(36).slice(2, 9)}`;
           try {
             const out = await mermaid.render(id, chart);
+            cacheSet(mermaidSvgCache, cacheKey, out.svg);
             if (!cancelled) setSvg(out.svg);
           } catch {
-            if (!cancelled) setSvg(null);
+            if (!cancelled && !streaming) setSvg(null);
           } finally {
             document.getElementById(`d${id}`)?.remove();
             document.getElementById(id)?.remove();
           }
         })
         .catch(() => {
-          if (!cancelled) setSvg(null);
+          if (!cancelled && !streaming) setSvg(null);
         });
     }, 180);
 
@@ -368,7 +426,7 @@ function LazyMermaidBlock({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [chart, isDark]);
+  }, [cacheKey, chart, isDark, streaming]);
 
   return (
     <div
@@ -415,48 +473,106 @@ function LazyMermaidBlock({
   );
 }
 
+type ShikiHighlight = { source: string; html: string; theme: string; lang: string };
+
 function LazyShikiCodeBlock({
   lang,
   code,
   isDark,
   locale,
+  streaming = false,
 }: {
   lang: string;
   code: string;
   isDark: boolean;
   locale: Locale;
+  /** Code still arriving: highlight completed lines only; the growing last line stays plain. */
+  streaming?: boolean;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
+  const theme = isDark ? "github-dark" : "github-light";
+  const source = streaming ? code.slice(0, Math.max(0, code.lastIndexOf("\n"))) : code;
+  const cacheKey = `${theme}\u0000${lang}\u0000${source}`;
+  const [highlight, setHighlight] = useState<ShikiHighlight | null>(() => {
+    const html = cacheGet(shikiHtmlCache, cacheKey);
+    return html === undefined ? null : { source, html, theme, lang };
+  });
   const [copied, setCopied] = useState(false);
+  const mountedRef = useRef(true);
+  const lastHighlightAtRef = useRef(0);
 
   useEffect(() => {
-    let cancelled = false;
-    void import("shiki/bundle/web")
-      .then(async (shiki) => {
-        if (cancelled) return;
-        const theme = isDark ? "github-dark" : "github-light";
-        const supported = new Set(Object.keys(shiki.bundledLanguages));
-        const resolvedLang = supported.has(lang) ? lang : "text";
-        const html = await shiki.codeToHtml(code, {
-          lang: resolvedLang,
-          theme,
-        });
-        if (!cancelled) setHighlightedHtml(html);
-      })
-      .catch(() => {
-        if (!cancelled) setHighlightedHtml(null);
-      });
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
     };
-  }, [lang, code, isDark]);
+  }, []);
+
+  useEffect(() => {
+    if (!source) return;
+    // Results may land out of order while lines stream in; never regress to a shorter prefix.
+    const accept = (html: string) =>
+      setHighlight((prev) =>
+        prev &&
+        prev.theme === theme &&
+        prev.lang === lang &&
+        prev.source.length > source.length &&
+        prev.source.startsWith(source)
+          ? prev
+          : { source, html, theme, lang },
+      );
+    const cached = cacheGet(shikiHtmlCache, cacheKey);
+    if (cached !== undefined) {
+      accept(cached);
+      return;
+    }
+    const run = () => {
+      lastHighlightAtRef.current = performance.now();
+      void import("shiki/bundle/web")
+        .then(async (shiki) => {
+          const supported = new Set(Object.keys(shiki.bundledLanguages));
+          const resolvedLang = supported.has(lang) ? lang : "text";
+          const html = await shiki.codeToHtml(source, {
+            lang: resolvedLang,
+            theme,
+          });
+          // Intermediate streaming prefixes are never requested again; keep them out of the LRU.
+          if (!streaming) cacheSet(shikiHtmlCache, cacheKey, html);
+          if (mountedRef.current) accept(html);
+        })
+        .catch(() => {});
+    };
+    if (!streaming) {
+      run();
+      return;
+    }
+    // Re-highlighting the whole prefix costs O(length): throttle by size so long code streams
+    // stay within the frame budget. The trailing timer always highlights the newest prefix.
+    const interval = Math.min(1000, 100 + source.length / 10);
+    const wait = lastHighlightAtRef.current + interval - performance.now();
+    if (wait <= 0) {
+      run();
+      return;
+    }
+    const timer = window.setTimeout(run, wait);
+    return () => window.clearTimeout(timer);
+  }, [cacheKey, source, lang, theme, streaming]);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(code).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
+
+  const usable =
+    highlight &&
+    highlight.theme === theme &&
+    highlight.lang === lang &&
+    code.startsWith(highlight.source) &&
+    (code.length === highlight.source.length || code[highlight.source.length] === "\n")
+      ? highlight
+      : null;
+  const rest = usable ? code.slice(usable.source.length + 1) : code;
 
   return (
     <div
@@ -479,11 +595,15 @@ function LazyShikiCodeBlock({
           {copied ? t("copied") : t("copy")}
         </button>
       </div>
-      {highlightedHtml ? (
-        <div
-          className="p-3 overflow-x-auto text-code [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0"
-          dangerouslySetInnerHTML={{ __html: highlightedHtml }}
-        />
+      {usable ? (
+        <div className="p-3 overflow-x-auto text-code [&_pre]:!bg-transparent [&_pre]:!m-0 [&_pre]:!p-0">
+          <div dangerouslySetInnerHTML={{ __html: usable.html }} />
+          {rest && (
+            <pre className="text-[var(--text-primary)]" data-streaming-tail="">
+              <code>{rest}</code>
+            </pre>
+          )}
+        </div>
       ) : (
         <pre className="p-3 overflow-x-auto text-code text-[var(--text-primary)]">
           <code>{code}</code>
@@ -493,10 +613,18 @@ function LazyShikiCodeBlock({
   );
 }
 
+/** Drops the last whitespace-delimited token (linear scan; runs every streaming frame). */
+function withoutTrailingToken(source: string): string {
+  let end = source.length;
+  while (end > 0 && !/\s/.test(source[end - 1])) end -= 1;
+  return source.slice(0, end);
+}
+
 /**
- * Full rich-media streaming Markdown renderer (Spec 012 Task 3.1 + Spec 016).
- * Fast-paths ordinary Markdown directly to lightweight `MarkdownText`,
- * and dynamically imports KaTeX, Mermaid, Shiki, and ECharts strictly on demand.
+ * Full rich-media streaming Markdown renderer (Spec 012 Task 3.1 + Spec 016 + Spec 016.1).
+ * Renders ordinary Markdown through lightweight `MarkdownText` and dynamically imports KaTeX,
+ * Mermaid, Shiki, and ECharts strictly on demand. Plain and rich content share one segment
+ * structure so a fence that starts mid-stream never remounts the text above it.
  */
 export function RichMarkdown({
   content,
@@ -514,39 +642,46 @@ export function RichMarkdown({
   const isDark = useResolvedDark(appearance);
   const segments = useMemo(() => splitRichSegments(content), [content]);
   // Exclude URLs inside rich/code blocks from external favicon scanning (Spec 016 §3.1).
-  const publicUrls = useMemo(() => {
-    const mdText = segments
-      .filter((s): s is Extract<RichSegment, { kind: "markdown" }> => s.kind === "markdown")
-      .map((s) => s.text)
-      .join("\n");
-    return extractUniquePublicUrls(mdText);
-  }, [segments]);
+  const markdownSource = useMemo(
+    () =>
+      segments
+        .filter((s): s is Extract<RichSegment, { kind: "markdown" }> => s.kind === "markdown")
+        .map((s) => s.text)
+        .join("\n"),
+    [segments],
+  );
+  // While streaming, the trailing token may be a URL that is still arriving: only complete URLs
+  // get chips, and the list keeps its identity until it really changes (no per-frame refetch).
+  const urlsKey = useMemo(
+    () =>
+      extractUniquePublicUrls(
+        streaming ? withoutTrailingToken(markdownSource) : markdownSource,
+      ).join("\n"),
+    [markdownSource, streaming],
+  );
+  const publicUrls = useMemo(() => (urlsKey ? urlsKey.split("\n") : []), [urlsKey]);
 
-  const renderInlineMath = (tex: string, key: string) => (
-    <LazyMath key={key} tex={tex} displayMode={false} />
+  const renderInlineMath = useCallback(
+    (tex: string, key: string) => <LazyMath key={key} tex={tex} displayMode={false} />,
+    [],
   );
 
   const hasRichSegment = segments.some((seg) => seg.kind !== "markdown");
-  if (!hasRichSegment) {
-    return (
-      <div className={className ? `space-y-1.5 ${className}` : "space-y-1.5"}>
-        <MarkdownText
-          content={content}
-          compact={compact}
-          copyLabel={t("copy")}
-          copiedLabel={t("copied")}
-          renderInlineMath={renderInlineMath}
-        />
-        <LinkFaviconChips urls={publicUrls} bridge={bridge} />
-      </div>
-    );
-  }
+  const spacing = hasRichSegment ? "space-y-2" : "space-y-1.5";
+  const lastIndex = segments.length - 1;
 
   return (
-    <div className={className ? `space-y-2 ${className}` : "space-y-2"}>
+    <div className={className ? `${spacing} ${className}` : spacing}>
       {segments.map((seg, idx) => {
         if (seg.kind === "math") {
-          return <LazyMath key={`math-${idx}`} tex={seg.tex} displayMode />;
+          return (
+            <LazyMath
+              key={`math-${idx}`}
+              tex={seg.tex}
+              displayMode
+              pending={streaming && !seg.closed}
+            />
+          );
         }
         if (seg.kind === "mermaid") {
           return (
@@ -555,6 +690,7 @@ export function RichMarkdown({
               chart={seg.chart}
               isDark={isDark}
               locale={locale}
+              streaming={streaming && !seg.closed}
             />
           );
         }
@@ -648,6 +784,7 @@ export function RichMarkdown({
               code={seg.code}
               isDark={isDark}
               locale={locale}
+              streaming={streaming && !seg.closed}
             />
           );
         }
@@ -659,6 +796,8 @@ export function RichMarkdown({
             copyLabel={t("copy")}
             copiedLabel={t("copied")}
             renderInlineMath={renderInlineMath}
+            animate={streaming}
+            streamTail={streaming && idx === lastIndex}
           />
         );
       })}

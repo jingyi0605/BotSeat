@@ -1,4 +1,7 @@
+import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { MarkdownText } from "../components/ui";
+import { RichMarkdown } from "../features/preview/RichMarkdown";
 import { StreamPacer, revealBoundary, skipHiddenSyntax } from "../lib/stream-pacer";
 import { healStreamingMarkdown } from "../lib/streaming-markdown";
 
@@ -164,5 +167,42 @@ describe("Spec 016.1 — healStreamingMarkdown", () => {
     expect(healStreamingMarkdown("```python\nprint(1)\n``")).toBe("```python\nprint(1)");
     expect(healStreamingMarkdown("```js\nconst a = **b")).toBe("```js\nconst a = **b");
     expect(healStreamingMarkdown("$$\n\\frac{a}{")).toBe("$$\n\\frac{a}{");
+  });
+});
+
+describe("Spec 016.1 — streaming Markdown keeps DOM stable", () => {
+  it("keeps already revealed word nodes when more text arrives", () => {
+    const { container, rerender } = render(<MarkdownText content="Hello wor" animate streamTail />);
+    const hello = screen.getByText("Hello");
+    expect(hello).toHaveClass("bs-stream-word");
+    rerender(<MarkdownText content={"Hello world, again\n\nNext 段落"} animate streamTail />);
+    expect(screen.getByText("Hello")).toBe(hello);
+    expect(screen.getByText("world,")).toHaveClass("bs-stream-word");
+    expect(screen.getByText("段")).toHaveClass("bs-stream-word");
+    expect(container.querySelector("[data-stream-tail]")).not.toBeNull();
+  });
+
+  it("does not remount text above a fence that starts mid-stream", () => {
+    const { rerender } = render(
+      <RichMarkdown content="Intro text" locale="en-US" appearance="light" richBlocks streaming />,
+    );
+    const intro = screen.getByText("Intro");
+    rerender(
+      <RichMarkdown
+        content={"Intro text\n```js\nconst a = 1"}
+        locale="en-US"
+        appearance="light"
+        richBlocks
+        streaming
+      />,
+    );
+    expect(screen.getByText("Intro")).toBe(intro);
+    expect(screen.getByTestId("rich-shiki-block")).toBeInTheDocument();
+  });
+
+  it("renders plain text without word spans once the reply is final", () => {
+    const { container } = render(<MarkdownText content="Final reply" />);
+    expect(container.querySelector(".bs-stream-word")).toBeNull();
+    expect(screen.getByText("Final reply")).toBeInTheDocument();
   });
 });
