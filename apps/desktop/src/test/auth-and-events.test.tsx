@@ -228,6 +228,117 @@ describe("Spec 012 Task 2.1 — HostBridge, EventStream, Auth & Enterprise Guard
     await waitFor(() => expect(onSnapshotRequired).toHaveBeenCalledWith("cursor_expired"));
   });
 
+  it("keeps probing SSE directly across transient 5xx/network outages instead of falling into 25s long-poll waits", async () => {
+    const encoder = new TextEncoder();
+    const requestedUrls: string[] = [];
+    const transports: string[] = [];
+    let attempt = 0;
+    let client: EventStreamClient | null = null;
+
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      attempt += 1;
+      if (attempt <= 3) {
+        throw new Error("ECONNREFUSED");
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(": connected\n\n"));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    client = new EventStreamClient({
+      baseUrl: "http://127.0.0.1:8787",
+      initialCursor: "10",
+      getToken: () => "tok-fast",
+      fetchImpl: fakeFetch as unknown as typeof fetch,
+      initialBackoffMs: 10,
+      maxBackoffMs: 20,
+      callbacks: {
+        onEvents: () => {},
+        onSnapshotRequired: async () => "10",
+        onTransportChange: (t) => {
+          transports.push(t);
+          if (t === "sse") {
+            client?.stop();
+          }
+        },
+      },
+    });
+
+    client.start();
+    await waitFor(() => expect(transports).toContain("sse"));
+    expect(requestedUrls.length).toBe(4);
+    expect(requestedUrls.every((u) => u.includes("/api/v0/events?after="))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes("/api/v0/events/poll"))).toBe(false);
+  });
+
+  it("uses waitMs=0 on initial long-poll recovery probe when SSE is unsupported and interrupts stalled attempts on nudgeReconnect", async () => {
+    const pollUrls: string[] = [];
+    const transports: string[] = [];
+    let sseCalls = 0;
+    let pollCalls = 0;
+    let client: EventStreamClient | null = null;
+
+    const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/v0/events?")) {
+        sseCalls += 1;
+        return new Response("not implemented", { status: 501 });
+      }
+      pollUrls.push(url);
+      pollCalls += 1;
+      if (pollCalls === 1) {
+        // Simulate a hung attempt that gets aborted by nudgeReconnect()
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+      if (pollCalls >= 3) {
+        client?.stop();
+      }
+      return new Response(JSON.stringify({ events: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    client = new EventStreamClient({
+      baseUrl: "http://127.0.0.1:8787",
+      initialCursor: "10",
+      getToken: () => "tok-poll",
+      fetchImpl: fakeFetch as unknown as typeof fetch,
+      pollWaitMs: 25_000,
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      connectTimeoutMs: 5_000,
+      callbacks: {
+        onEvents: () => {},
+        onSnapshotRequired: async () => "10",
+        onTransportChange: (t) => transports.push(t),
+      },
+    });
+
+    client.start();
+    await waitFor(() => expect(pollCalls).toBe(1));
+    expect(sseCalls).toBe(2);
+    expect(pollUrls[0]).toContain("waitMs=0");
+
+    // Nudge aborts the stalled attempt and resets back to probing cleanly
+    client.nudgeReconnect();
+    await waitFor(() => expect(transports).toContain("poll"));
+    // First successful recovery poll uses waitMs=0, subsequent steady-state poll uses 25000
+    expect(pollUrls.some((u) => u.includes("waitMs=0"))).toBe(true);
+    expect(pollUrls.some((u) => u.includes("waitMs=25000"))).toBe(true);
+    client.stop();
+  });
+
   it("blocks space mismatch when enterprise checkbox does not match probed personal server", async () => {
     const mockApi: WorkspaceApi = {
       getAuthConfig: vi.fn(async () => ({
