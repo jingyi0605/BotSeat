@@ -108,8 +108,9 @@ pub async fn list_bots(
     Extension(auth): Extension<AuthContext>,
 ) -> ApiResult<Json<Value>> {
     let repo = BotRepo::new(state.pool.clone());
-    let bots = repo.list_bots_by_owner(&auth.user_id).await?;
-    Ok(Json(json!({ "bots": bots })))
+    let bots = repo.list_active_bots_by_owner(&auth.user_id).await?;
+    let active_count = bots.len();
+    Ok(Json(json!({ "bots": bots, "activeCount": active_count })))
 }
 
 #[derive(Debug, Deserialize)]

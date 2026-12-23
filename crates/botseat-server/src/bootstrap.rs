@@ -135,6 +135,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
                    ownership_epoch, icon, color, notify_level, preferences, updated_at
             FROM bots
             WHERE archived_at IS NULL
+              AND status <> 'archived'
               AND owner_user_id = $1
               AND enterprise_lifecycle = 'active'
             ORDER BY is_primary DESC, created_at ASC, id ASC
@@ -150,6 +151,7 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
                    ownership_epoch, icon, color, notify_level, preferences, updated_at
             FROM bots
             WHERE archived_at IS NULL
+              AND status <> 'archived'
             ORDER BY is_primary DESC, created_at ASC, id ASC
             "#,
         )

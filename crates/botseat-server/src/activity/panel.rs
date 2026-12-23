@@ -192,6 +192,7 @@ pub async fn build_panel_overview(state: &AppState, auth: &AuthContext) -> ApiRe
             SELECT id, name, updated_at
             FROM bots
             WHERE archived_at IS NULL
+              AND status <> 'archived'
               AND owner_user_id = $1
               AND enterprise_lifecycle = 'active'
             ORDER BY created_at ASC
@@ -206,6 +207,7 @@ pub async fn build_panel_overview(state: &AppState, auth: &AuthContext) -> ApiRe
             SELECT id, name, updated_at
             FROM bots
             WHERE archived_at IS NULL
+              AND status <> 'archived'
             ORDER BY created_at ASC
             "#,
         )

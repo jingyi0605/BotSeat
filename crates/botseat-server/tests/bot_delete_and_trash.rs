@@ -583,3 +583,178 @@ async fn bot_delete_requires_confirmation_forbids_tool_calls_and_trashes_files_f
         "Forwarded asset must remain preserved after original archived entry expires"
     );
 }
+
+#[tokio::test]
+async fn active_bot_count_excludes_deleted_archived_and_frozen_bots_and_cleans_agent_dm() {
+    let app = personal_app_no_auth().await;
+
+    // 1. Create primary bot ("雪兔")
+    let resp_primary = app
+        .send(json_req("POST", "/api/v0/bots", json!({ "name": "雪兔" })))
+        .await;
+    assert_eq!(resp_primary.status(), StatusCode::CREATED);
+    let primary_id = Uuid::parse_str(
+        response_json(resp_primary).await["bot"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Primary bot creates 3 companions via `CreateAgent` (each provisions an `agent_dm` briefing channel)
+    let create_1 = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "CreateAgent",
+            "botId": primary_id,
+            "arguments": { "name": "青禾", "title": "AI 伙伴" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(create_1["ok"], true);
+    assert_eq!(create_1["activeBotCount"], 2);
+    assert_eq!(create_1["activeBots"].as_array().unwrap().len(), 2);
+
+    let create_2 = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "CreateAgent",
+            "botId": primary_id,
+            "arguments": { "name": "票小满", "title": "发票助理" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(create_2["ok"], true);
+    assert_eq!(create_2["activeBotCount"], 3);
+    let deleted_target_id = Uuid::parse_str(create_2["bot"]["id"].as_str().unwrap()).unwrap();
+
+    let create_3 = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "CreateAgent",
+            "botId": primary_id,
+            "arguments": { "name": "归档测试", "title": "归档伙伴" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(create_3["ok"], true);
+    assert_eq!(create_3["activeBotCount"], 4);
+    let archived_target_id = Uuid::parse_str(create_3["bot"]["id"].as_str().unwrap()).unwrap();
+
+    let create_4 = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "CreateAgent",
+            "botId": primary_id,
+            "arguments": { "name": "冻结测试", "title": "冻结伙伴" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(create_4["ok"], true);
+    assert_eq!(create_4["activeBotCount"], 5);
+    let frozen_target_id = Uuid::parse_str(create_4["bot"]["id"].as_str().unwrap()).unwrap();
+
+    // 3. Manually delete "票小满", archive "归档测试", and freeze "冻结测试"
+    let del_resp = app
+        .send(json_req(
+            "DELETE",
+            &format!("/api/v0/bots/{deleted_target_id}"),
+            json!({ "confirm": true }),
+        ))
+        .await;
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    // Deleting a bot must also remove its orphaned `agent_dm` channel
+    let remaining_deleted_agent_dm: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM channels WHERE kind = 'agent_dm' AND direct_key LIKE '%' || $1 || '%'",
+    )
+    .bind(deleted_target_id.to_string())
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining_deleted_agent_dm, 0);
+
+    let archive_resp = app
+        .send(empty_req(
+            "POST",
+            &format!("/api/v0/bots/{archived_target_id}/archive"),
+        ))
+        .await;
+    assert_eq!(archive_resp.status(), StatusCode::OK);
+
+    sqlx::query("UPDATE bots SET enterprise_lifecycle = 'frozen' WHERE id = $1")
+        .bind(frozen_target_id)
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+
+    // 4. Verify `GET /api/v0/bots`, `ListAgents`, `ListSections`, and next `CreateAgent` all report only active bots
+    let list_http = response_json(app.send(empty_req("GET", "/api/v0/bots")).await).await;
+    assert_eq!(list_http["activeCount"], 2);
+    let http_names: Vec<&str> = list_http["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert_eq!(http_names, vec!["雪兔", "青禾"]);
+
+    let list_agents = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "ListAgents",
+            "botId": primary_id,
+            "arguments": {}
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(list_agents["ok"], true);
+    assert_eq!(list_agents["activeCount"], 2);
+    let agent_names: Vec<&str> = list_agents["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert_eq!(agent_names, vec!["雪兔", "青禾"]);
+
+    let list_sections = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "ListSections",
+            "botId": primary_id,
+            "arguments": {}
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(list_sections["ok"], true);
+    assert_eq!(list_sections["activeBotCount"], 2);
+    assert_eq!(list_sections["bots"].as_array().unwrap().len(), 2);
+    // Archived bot's `bot_dm` and `agent_dm` channels must not leak into `ListSections.channels`
+    let section_channels = list_sections["channels"].as_array().unwrap();
+    assert!(
+        section_channels
+            .iter()
+            .all(|c| c["name"].as_str() != Some("归档测试")),
+        "Archived bot DM channel must be excluded from ListSections: {section_channels:?}"
+    );
+
+    // Creating a new bot after deleting/archiving/freezing must report exact live count (3, not 6)
+    let create_after = response_json(
+        app.send(internal_tool_req(json!({
+            "toolName": "CreateAgent",
+            "botId": primary_id,
+            "arguments": { "name": "寻风", "title": "搜索助理" }
+        })))
+        .await,
+    )
+    .await;
+    assert_eq!(create_after["ok"], true);
+    assert_eq!(create_after["activeBotCount"], 3);
+    let after_names: Vec<&str> = create_after["activeBots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert_eq!(after_names, vec!["雪兔", "青禾", "寻风"]);
+}

@@ -404,6 +404,23 @@ pub async fn post_internal_tool_call(
             )
             .await?;
 
+            let active_bots = BotRepo::new(state.pool.clone())
+                .list_active_bots_by_owner(&bot.owner_user_id)
+                .await?;
+            let active_bot_summaries: Vec<Value> = active_bots
+                .iter()
+                .map(|b| {
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "title": b.title,
+                        "isPrimary": b.is_primary,
+                        "status": b.status.as_str(),
+                        "isSelf": b.id == bot.id,
+                    })
+                })
+                .collect();
+
             Ok(Json(json!({
                 "ok": true,
                 "bot": {
@@ -419,7 +436,9 @@ pub async fn post_internal_tool_call(
                 "dmChannelId": dm_channel_id,
                 "hubRegistered": hub_registered,
                 "briefingSent": true,
-                "result": "Bot created. Your briefing was delivered to it privately; it will reply to you and greet the owner in its own chat. Do not send a duplicate briefing.",
+                "activeBotCount": active_bot_summaries.len(),
+                "activeBots": active_bot_summaries,
+                "result": "Bot created. Your briefing was delivered to it privately; it will reply to you and greet the owner in its own chat. Do not send a duplicate briefing. Use activeBotCount/activeBots above for the exact live list of active bots.",
             })))
         }
 
@@ -539,10 +558,9 @@ pub async fn post_internal_tool_call(
 
         "ListAgents" => {
             let repo = BotRepo::new(state.pool.clone());
-            let bots = repo.list_bots_by_owner(&bot.owner_user_id).await?;
+            let bots = repo.list_active_bots_by_owner(&bot.owner_user_id).await?;
             let items: Vec<Value> = bots
                 .into_iter()
-                .filter(|b| b.archived_at.is_none())
                 .map(|b| {
                     json!({
                         "id": b.id,
@@ -555,7 +573,12 @@ pub async fn post_internal_tool_call(
                     })
                 })
                 .collect();
-            Ok(Json(json!({ "ok": true, "bots": items })))
+            let active_count = items.len();
+            Ok(Json(json!({
+                "ok": true,
+                "activeCount": active_count,
+                "bots": items,
+            })))
         }
 
         "CreateChannel" => {
@@ -777,8 +800,8 @@ pub async fn post_internal_tool_call(
         }
 
         "ListSections" => {
-            let all_bots = BotRepo::new(state.pool.clone())
-                .list_bots_by_owner(&bot.owner_user_id)
+            let active_bots = BotRepo::new(state.pool.clone())
+                .list_active_bots_by_owner(&bot.owner_user_id)
                 .await?;
             let todos = bot_repo.list_bot_todos(bot.id).await?;
             let channels = chat_repo
@@ -786,6 +809,7 @@ pub async fn post_internal_tool_call(
                 .await?;
             let mem_repo = Spec005MemoryRepo::new(state.pool.clone());
             let memories = mem_repo.list_bot_memories(bot.id, false, 50, 0).await?;
+            let active_bot_count = active_bots.len();
             Ok(Json(json!({
                 "ok": true,
                 "self": {
@@ -794,10 +818,13 @@ pub async fn post_internal_tool_call(
                     "title": bot.title,
                     "description": bot.description,
                 },
-                "bots": all_bots.into_iter().filter(|b| b.archived_at.is_none()).map(|b| json!({
+                "activeBotCount": active_bot_count,
+                "bots": active_bots.into_iter().map(|b| json!({
                     "id": b.id,
                     "name": b.name,
+                    "title": b.title,
                     "description": b.description,
+                    "isPrimary": b.is_primary,
                 })).collect::<Vec<_>>(),
                 "channels": channels.into_iter().map(|c| json!({
                     "id": c.id,
