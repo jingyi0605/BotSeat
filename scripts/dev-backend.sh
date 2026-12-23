@@ -9,5 +9,4 @@ export BOTSEAT_SANDBOX_PROVIDER="${BOTSEAT_SANDBOX_PROVIDER:-none}"
 export BOTSEAT_ASSET_DIR="${BOTSEAT_ASSET_DIR:-$PWD/data/dev-assets}"
 export BOTSEAT_PI_BRIDGE_SOCKET="${BOTSEAT_PI_BRIDGE_SOCKET:-$BOTSEAT_ASSET_DIR/pi.sock}"
 
-exec node --watch-preserve-output --watch-path=crates --watch-path=Cargo.toml \
-  --watch-path=Cargo.lock scripts/run-daemon.mjs
+exec node scripts/run-daemon.mjs
