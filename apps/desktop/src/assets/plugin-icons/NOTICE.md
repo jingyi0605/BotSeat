@@ -2,8 +2,9 @@
 
 `<plugin-key>.png` marks are copied from the BotSeat TypeScript implementation
 (`OutcomeGo/packages/plugins/<plugin-key>/assets/icon.png`) and downscaled to 128px.
-`webdav-nas.svg` and the storage connector `.svg` icons (`google-drive`, `onedrive`,
-`synology-nas`, `fnos-nas`, `smb-nas`, `nfs-nas`, `baidu-netdisk`, `aliyun-drive`,
-`dropbox`, `box-drive`, `alist-drive`, `nextcloud-nas`, `s3-storage`) are clean vector
-marks authored in this repository. Product names and logos are trademarks of their owners
-and appear only to identify the connected service.
+`webdav-nas.svg` is ours. Official storage connector brand marks (`google-drive.svg`,
+`onedrive.svg`, `synology-nas.svg`, `fnos-nas.svg`, `smb-nas.svg`, `nfs-nas.svg`,
+`dropbox.svg`, `box-drive.svg`, `alist-drive.svg`, `nextcloud-nas.svg`, `s3-storage.svg`,
+`baidu-netdisk.png`, `aliyun-drive.png`) are fetched from official brand repositories,
+App Store official app icons, Wikimedia Commons, and open-source icon sets. Product names
+and logos are trademarks of their owners and appear only to identify the connected service.
