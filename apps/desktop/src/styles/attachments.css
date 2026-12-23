@@ -200,11 +200,13 @@
   .bs-message-attachments[data-role="user"] {
     align-items: flex-end;
   }
-  .bs-message-attachments + .bs-message-bubble {
+  .bs-message-attachments + .bs-message-bubble,
+  .bs-message-attachments + .bs-message-bubble-anchor {
     width: fit-content;
-    margin-top: 6px;
+    margin-top: 10px;
   }
-  .bs-message-attachments[data-role="user"] + .bs-message-bubble {
+  .bs-message-attachments[data-role="user"] + .bs-message-bubble,
+  .bs-message-attachments[data-role="user"] + .bs-message-bubble-anchor {
     margin-left: auto;
   }
   .bs-message-attachment-stack {
@@ -212,7 +214,7 @@
     max-width: 100%;
     flex-direction: column;
     align-items: inherit;
-    gap: 6px;
+    gap: 8px;
   }
   .bs-message-image-row {
     display: flex;
@@ -236,9 +238,10 @@
   .bs-message-file-card {
     width: 354px;
     max-width: 100%;
-    border-radius: 22px;
+    border-radius: 16px;
     background: var(--attachment-card-bg);
     box-shadow: var(--attachment-card-shadow);
+    transition: filter var(--duration-fast) var(--ease-standard);
   }
   .bs-message-file-card-body {
     display: flex;
@@ -246,8 +249,8 @@
     min-width: 0;
     align-items: center;
     gap: 10px;
-    border-radius: 22px;
-    padding: 16px;
+    border-radius: 16px;
+    padding: 12px 14px;
     text-align: left;
   }
   button.bs-message-file-card-body {

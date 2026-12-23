@@ -439,10 +439,39 @@ export function MessageBubbleRow({
   }, [entering]);
   const startsGroup = groupPosition === "single" || groupPosition === "first";
   const endsGroup = groupPosition === "single" || groupPosition === "last";
+  const hasBubbleContent =
+    (bubble !== null && bubble !== undefined && bubble !== false && bubble !== "") ||
+    (!attachments && !footer);
+  const hasBodyContent = Boolean(attachments || hasBubbleContent);
+  const isAttachmentOnly = !hasBubbleContent && Boolean(attachments);
+  const anchorOnBubble = Boolean(attachments && hasBubbleContent);
+  const statusEl = status ? (
+    <div className="bs-message-status" data-role={from}>
+      {status}
+    </div>
+  ) : null;
+  const actionsEl = actions ? (
+    <div className="bs-message-actions" data-role={from}>
+      {actions}
+    </div>
+  ) : null;
+  const bubbleEl = hasBubbleContent ? (
+    <div
+      data-testid={bubbleTestId}
+      className={cn("bs-message-bubble", bubbleClassName)}
+      data-role={from}
+      data-group-position={groupPosition}
+      {...bubbleProps}
+    >
+      {bubble}
+    </div>
+  ) : null;
   return (
     <div
       className={cn("bs-message-row group/message", className)}
       data-role={from}
+      data-group-start={startsGroup ? "true" : undefined}
+      data-attachment-only={isAttachmentOnly ? "true" : undefined}
       data-group-author={gutter ? "" : undefined}
       data-enter={enter ? "new" : undefined}
       onAnimationEnd={(event: AnimationEvent<HTMLDivElement>) => {
@@ -453,46 +482,39 @@ export function MessageBubbleRow({
       <div className="bs-message-row-content" data-role={from}>
         {gutter && startsGroup && <TranscriptSenderName {...gutter} />}
         {header}
-        <div className={cn("bs-message-body", from === "user" ? "justify-end" : "justify-start")}>
-          {gutter && (
-            <div className="bs-message-gutter" data-message-agent-gutter="">
-              {gutter.kind === "exchange" && endsGroup && (
-                <ChatBotAvatar bot={gutter.bot} name={gutter.name} size={22} />
-              )}
-            </div>
-          )}
-          <div className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}>
-            <div className="bs-message-with-actions" data-role={from} data-group-position={groupPosition}>
-              {attachments && (
-                <div className="bs-message-attachments" data-role={from}>
-                  {attachments}
-                </div>
-              )}
-              {(bubble !== null && bubble !== undefined && bubble !== false && bubble !== "") ||
-              (!attachments && !footer) ? (
-                <div
-                  data-testid={bubbleTestId}
-                  className={cn("bs-message-bubble", bubbleClassName)}
-                  data-role={from}
-                  data-group-position={groupPosition}
-                  {...bubbleProps}
-                >
-                  {bubble}
-                </div>
-              ) : null}
-              {status && (
-                <div className="bs-message-status" data-role={from}>
-                  {status}
-                </div>
-              )}
-              {actions && (
-                <div className="bs-message-actions" data-role={from}>
-                  {actions}
-                </div>
-              )}
+        {hasBodyContent && (
+          <div className={cn("bs-message-body", from === "user" ? "justify-end" : "justify-start")}>
+            {gutter && (
+              <div className="bs-message-gutter" data-message-agent-gutter="">
+                {gutter.kind === "exchange" && endsGroup && (
+                  <ChatBotAvatar bot={gutter.bot} name={gutter.name} size={22} />
+                )}
+              </div>
+            )}
+            <div className={cn("flex min-w-0 flex-1", from === "user" ? "justify-end" : "justify-start")}>
+              <div className="bs-message-with-actions" data-role={from} data-group-position={groupPosition}>
+                {attachments && (
+                  <div className="bs-message-attachments" data-role={from}>
+                    {attachments}
+                  </div>
+                )}
+                {anchorOnBubble ? (
+                  <div className="bs-message-bubble-anchor">
+                    {bubbleEl}
+                    {statusEl}
+                    {actionsEl}
+                  </div>
+                ) : (
+                  <>
+                    {bubbleEl}
+                    {statusEl}
+                    {actionsEl}
+                  </>
+                )}
+              </div>
             </div>
           </div>
-        </div>
+        )}
         {footer && <div className="bs-message-footer">{footer}</div>}
       </div>
     </div>

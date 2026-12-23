@@ -1,3 +1,7 @@
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { readFileSync } from "node:fs";
+// @ts-expect-error -- Node built-ins are provided by the Vitest runtime without @types/node
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
@@ -17,6 +21,8 @@ import {
   pastedFileName,
 } from "../lib/file-drop";
 import type { ChatMessage, PreviewDocumentTarget } from "../lib/types";
+
+declare const __dirname: string;
 
 const originalCreateObjectURL = URL.createObjectURL;
 it("hides only redundant file, image and video captions", () => {
@@ -372,5 +378,97 @@ describe("sent message attachments", () => {
     expect(previews).toHaveLength(1);
     expect(previews[0].gallery?.map((item) => item.name)).toEqual(["first.png", "second.png"]);
     expect(previews[0].id).toBe(previews[0].gallery?.[1].id);
+  });
+
+  it("omits empty footers and empty bodies, marks group/attachment rows, and anchors actions to text bubbles", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const messages: ChatMessage[] = [
+      {
+        id: "msg-user",
+        channelId: "chan-attachments",
+        senderKind: "user",
+        senderName: "You",
+        content: "生成报告",
+        createdAt: new Date(Date.now() - 4000).toISOString(),
+      },
+      {
+        id: "msg-job-only",
+        channelId: "chan-attachments",
+        senderKind: "bot",
+        senderName: "Atlas",
+        content: "python · report.docx",
+        createdAt: new Date(Date.now() - 3000).toISOString(),
+        metadata: {
+          desktopJob: {
+            engine: "python",
+            fileName: "report.docx",
+            script: "print(1)",
+            inputs: [],
+            state: "completed",
+            webApproval: false,
+          },
+        },
+      },
+      {
+        id: "msg-file-only",
+        channelId: "chan-attachments",
+        senderKind: "bot",
+        senderName: "Atlas",
+        content: "report.docx",
+        createdAt: new Date(Date.now() - 2000).toISOString(),
+        attachments: [
+          { id: "f1", sha256: "a".repeat(64), name: "report.docx", mimeType: "application/octet-stream", byteSize: 4096 },
+        ],
+      },
+      {
+        id: "msg-file-and-text",
+        channelId: "chan-attachments",
+        senderKind: "bot",
+        senderName: "Atlas",
+        content: "报告已生成，请查收。",
+        createdAt: new Date(Date.now() - 1000).toISOString(),
+        attachments: [
+          { id: "f2", sha256: "b".repeat(64), name: "summary.pdf", mimeType: "application/pdf", byteSize: 2048 },
+        ],
+      },
+    ];
+    vi.spyOn(api, "getChannelDetail").mockResolvedValue({ channelId: "chan-attachments", messages });
+    await openChat(api);
+
+    const userRow = await screen.findByTestId("chat-message-msg-user");
+    const jobRow = await screen.findByTestId("chat-message-msg-job-only");
+    const fileOnlyRow = await screen.findByTestId("chat-message-msg-file-only");
+    const combinedRow = await screen.findByTestId("chat-message-msg-file-and-text");
+
+    expect(userRow).toHaveAttribute("data-group-start", "true");
+    expect(userRow.querySelector(".bs-message-footer")).toBeNull();
+
+    // Footer-only desktop job row omits empty .bs-message-body
+    expect(jobRow).toHaveAttribute("data-group-start", "true");
+    expect(jobRow.querySelector(".bs-message-body")).toBeNull();
+    expect(jobRow.querySelector(".bs-message-footer")).not.toBeNull();
+
+    // Attachment-only continuation row is tagged and omits empty footer
+    expect(fileOnlyRow).not.toHaveAttribute("data-group-start");
+    expect(fileOnlyRow).toHaveAttribute("data-attachment-only", "true");
+    expect(fileOnlyRow.querySelector(".bs-message-footer")).toBeNull();
+
+    // Combined file + text row anchors hover actions inside .bs-message-bubble-anchor beside the bubble
+    expect(combinedRow.querySelector(".bs-message-footer")).toBeNull();
+    const anchor = combinedRow.querySelector(".bs-message-bubble-anchor");
+    expect(anchor).not.toBeNull();
+    expect(anchor?.querySelector(".bs-message-bubble")).not.toBeNull();
+    expect(anchor?.querySelector(".bs-message-actions")).not.toBeNull();
+    expect(anchor?.querySelector(".bs-message-file-card")).toBeNull();
+  });
+
+  it("keeps assistant text bubbles transparent by default and highlights them only when context menu is open", () => {
+    const css: string = readFileSync(resolve(__dirname, "../styles/chat-transcript.css"), "utf8");
+    const assistantRule = /\.bs-message-bubble\[data-role="assistant"\]\s*\{([^}]+)\}/.exec(css)?.[1] ?? "";
+    expect(assistantRule).toContain("background: transparent");
+    expect(assistantRule).toContain("box-shadow: none");
+    expect(css).toContain('[data-context-menu-open="true"] .bs-message-bubble[data-role="assistant"]');
+    expect(css).toContain("background-color: var(--chat-bot-context-bg)");
+    expect(css).toContain('.bs-message-row + .bs-message-row[data-group-start="true"]');
   });
 });

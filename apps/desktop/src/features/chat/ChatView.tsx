@@ -1581,6 +1581,10 @@ export function ChatView({
     );
     const caption = attachmentCaption(msg.content, msg.attachments);
     const hasBubble = hasPresentation || (!showDesktopJob && Boolean(caption));
+    const hasDesktopJobFooter = Boolean(showDesktopJob && api && msg.metadata?.desktopJob != null);
+    const hasCardFooter = Boolean(msg.card);
+    const hasReadReceiptFooter = Boolean(msg.senderKind === "user" && msg.readReceipt);
+    const hasFooter = hasDesktopJobFooter || hasCardFooter || hasReadReceiptFooter;
     return (
       <MessageBubbleRow
         key={options.rowKey ?? msg.id}
@@ -1653,47 +1657,49 @@ export function ChatView({
           ) : null
         }
         footer={
-          <>
-            {showDesktopJob && api && msg.metadata?.desktopJob != null && (
-              <div className="w-full pt-1.5" style={{ maxWidth: "min(100%, 640px)" }}>
-                <DesktopJobCard
-                  request={msg.metadata.desktopJob}
-                  sequence={msg.sequence}
-                  messageId={msg.id}
-                  locale={locale}
-                  api={api}
-                  refresh={() => setLocalRefreshSeq((n) => n + 1)}
-                />
-              </div>
-            )}
-            {msg.card && (
-              <div className="w-full pt-1.5" style={{ maxWidth: "min(100%, 640px)" }}>
-                <Suspense fallback={null}>
-                  <LazyChatCardRenderer
-                    card={msg.card}
+          hasFooter ? (
+            <>
+              {hasDesktopJobFooter && api && msg.metadata?.desktopJob != null && (
+                <div className="w-full" style={{ maxWidth: "min(100%, 640px)" }}>
+                  <DesktopJobCard
+                    request={msg.metadata.desktopJob}
+                    sequence={msg.sequence}
+                    messageId={msg.id}
                     locale={locale}
-                    disabled={enterprisePaused || !options.interactive}
-                    onAnswerQuestion={(value) => handleAnswerQuestion(msg.id, value)}
-                    onDismissQuestion={() => handleDismissQuestion(msg.id)}
-                    onSubmitUserForm={(values) => handleSubmitUserForm(msg.id, values)}
-                    onActOnExternalDraft={(action, draft) =>
-                      handleActOnExternalDraft(msg.id, action, draft)
-                    }
-                    onActOnPluginWrite={(action, approvalId) =>
-                      handleActOnPluginWrite(action, approvalId)
-                    }
-                    onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
-                    onRefreshCard={handleRefreshChannel}
+                    api={api}
+                    refresh={() => setLocalRefreshSeq((n) => n + 1)}
                   />
-                </Suspense>
-              </div>
-            )}
-            {msg.senderKind === "user" && msg.readReceipt && (
-              <div className="flex items-center gap-1 pr-2.5 text-micro text-[var(--text-tertiary)]">
-                <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
-              </div>
-            )}
-          </>
+                </div>
+              )}
+              {hasCardFooter && msg.card && (
+                <div className="w-full" style={{ maxWidth: "min(100%, 640px)" }}>
+                  <Suspense fallback={null}>
+                    <LazyChatCardRenderer
+                      card={msg.card}
+                      locale={locale}
+                      disabled={enterprisePaused || !options.interactive}
+                      onAnswerQuestion={(value) => handleAnswerQuestion(msg.id, value)}
+                      onDismissQuestion={() => handleDismissQuestion(msg.id)}
+                      onSubmitUserForm={(values) => handleSubmitUserForm(msg.id, values)}
+                      onActOnExternalDraft={(action, draft) =>
+                        handleActOnExternalDraft(msg.id, action, draft)
+                      }
+                      onActOnPluginWrite={(action, approvalId) =>
+                        handleActOnPluginWrite(action, approvalId)
+                      }
+                      onSubmitSecret={(payload) => handleSubmitSecret(msg.id, payload)}
+                      onRefreshCard={handleRefreshChannel}
+                    />
+                  </Suspense>
+                </div>
+              )}
+              {hasReadReceiptFooter && (
+                <div className="flex items-center gap-1 pr-2.5 text-micro text-[var(--text-tertiary)]">
+                  <CheckCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </div>
+              )}
+            </>
+          ) : null
         }
       />
     );
