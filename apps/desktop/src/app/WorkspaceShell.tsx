@@ -16,9 +16,7 @@ import calendarLogo from "../assets/apps/google-calendar.svg?url";
 import notionLogo from "../assets/apps/notion.svg?url";
 import slackLogo from "../assets/apps/slack.svg?url";
 import {
-  Activity,
   AlertTriangle,
-  AudioLines,
   BellOff,
   Blocks,
   Bot,
@@ -33,12 +31,9 @@ import {
   FolderPlus,
   Inbox,
   LogOut,
-  Monitor,
   MoreHorizontal,
   PanelLeft,
-  PanelRight,
   Pencil,
-  Phone,
   Pin,
   PinOff,
   Plus,
@@ -53,7 +48,6 @@ import {
   Users,
   Wifi,
   WifiOff,
-  X,
 } from "lucide-react";
 import {
   Badge,
@@ -70,7 +64,6 @@ import {
   Input,
   Modal,
   SearchInput,
-  SegmentedControl,
   StatusDot,
   Tooltip,
 } from "../components/ui";
@@ -84,9 +77,8 @@ import { RichMarkdown } from "../features/preview/RichMarkdown";
 const LazyPresentationView = lazy(() =>
   import("../features/rich/PresentationView").then((m) => ({ default: m.PresentationView })),
 );
-import { BotActivityLog } from "../features/activity/BotActivityLog";
-import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
-import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
+import { nextActivityFocusSeq } from "../features/activity/BotActivityLog";
+import { BotInspector } from "../features/workspace/BotInspector";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
 import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
 import { LibraryView } from "../features/workspace/LibraryView";
@@ -611,7 +603,6 @@ export function WorkspaceShell({
     cursor,
     transport,
     reconnectSeq,
-    recentEvents,
     activeSection,
     selectedBotId,
     selectedChannelId,
@@ -640,6 +631,21 @@ export function WorkspaceShell({
   });
   const sidebarPresence = usePresence(!sidebarCollapsed, 340);
   const inspectorPresence = usePresence(inspectorOpen, 340);
+  // The inspector is docked on wide viewports and a drawer on narrow ones. Mount only one of
+  // them so the bot's computer never opens two VNC connections.
+  const [inspectorNarrow, setInspectorNarrow] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 1023px)").matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia("(max-width: 1023px)");
+    const onChange = () => setInspectorNarrow(query.matches);
+    onChange();
+    query.addEventListener?.("change", onChange);
+    return () => query.removeEventListener?.("change", onChange);
+  }, []);
   // Single source of truth for the footer "Connect apps" pill: drives both the
   // pill expansion and hiding the account text, so the two never desync.
   const [connectHover, setConnectHover] = useState(false);
@@ -659,7 +665,6 @@ export function WorkspaceShell({
     return () => window.removeEventListener("blur", reset);
   }, []);
   const [searchQuery, setSearchQuery] = useState("");
-  const [inspectorTab, setInspectorTab] = useState<"activity" | "vnc" | "voice">("activity");
   /** Bot/run the activity log should show, set by clicking a bot's live status in chat. */
   const [activityFocus, setActivityFocus] = useState<{
     botId: string;
@@ -756,8 +761,9 @@ export function WorkspaceShell({
 
   const openBotActivity = useCallback(
     (target: { botId: string; runId: string | null }) => {
-      setActivityFocus((cur) => ({ ...target, seq: (cur?.seq ?? 0) + 1 }));
-      setInspectorTab("activity");
+      // Monotonic for the whole page lifetime (module-level), so "already shown" checks in the
+      // run log never see a reset after conversation switches or workspace remounts.
+      setActivityFocus({ ...target, seq: nextActivityFocusSeq() });
       setInspectorOpen(true);
     },
     [setInspectorOpen],
@@ -1126,10 +1132,6 @@ export function WorkspaceShell({
       } else if (matchesShortcutBinding(event, b.stopActiveBranch)) {
         event.preventDefault();
         setStopBranchSignal((n) => n + 1);
-      } else if (matchesShortcutBinding(event, b.dictation)) {
-        event.preventDefault();
-        setInspectorTab("voice");
-        setInspectorOpen(true);
       } else if (
         matchesShortcutBinding(event, b.prevBot) ||
         matchesShortcutBinding(event, b.nextBot)
@@ -1199,134 +1201,20 @@ export function WorkspaceShell({
 
   const searchShortcutHint = formatBindingForDisplay(shortcuts.bindings.globalSearch);
 
-  const inspectorBody = (
-    <>
-      <div className="h-[54px] pt-[6px] px-3 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
-        <SegmentedControl<"activity" | "vnc" | "voice">
-          ariaLabel={t("activityPanelTitle")}
-          size="xs"
-          value={inspectorTab}
-          onChange={setInspectorTab}
-          options={[
-            {
-              value: "activity",
-              label: t("activityPanelTitle"),
-              icon: <Activity strokeWidth={1.75} />,
-            },
-            { value: "vnc", label: t("navVnc"), icon: <Monitor strokeWidth={1.75} /> },
-            { value: "voice", label: t("navLiveVoice"), icon: <AudioLines strokeWidth={1.75} /> },
-          ]}
-        />
-        <IconButton
-          label={t("close")}
-          size="sm"
-          onClick={() => setInspectorOpen(false)}
-        >
-          <X strokeWidth={1.75} />
-        </IconButton>
-      </div>
-
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
-        {inspectorTab === "vnc" ? (
-          selectedBot ? (
-            <VncTakeoverView
-              api={api}
-              botId={selectedBot.id}
-              botName={selectedBot.name}
-              locale={locale}
-              enterprisePaused={enterprisePaused}
-              compact
-            />
-          ) : (
-            <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
-              {t("emptyBots")}
-            </div>
-          )
-        ) : inspectorTab === "voice" ? (
-          selectedChannel ? (
-            <LiveVoicePanel
-              api={api}
-              channelId={selectedChannel.id}
-              locale={locale}
-              enterprisePaused={enterprisePaused}
-              compact
-            />
-          ) : (
-            <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
-              {t("emptyBots")}
-            </div>
-          )
-        ) : activityBot ? (
-          <BotActivityLog
-            api={api}
-            bot={activityBot}
-            locale={locale}
-            focusRunId={activityFocus?.runId ?? null}
-            focusSeq={activityFocus?.seq ?? 0}
-          />
-        ) : (
-          <>
-            <div className="flex items-center gap-1.5">
-              <Badge tone="success" size="sm">
-                {t("runningTasksLabel")}{" "}
-                {snapshot
-                  ? snapshot.activeRuns.filter(isVisibleActiveRun).length
-                  : (activity?.runningCount ?? 0)}
-              </Badge>
-              <Badge tone="warning" size="sm">
-                {t("needsMeLabel")} {activity?.needsMeCount ?? 0}
-              </Badge>
-            </div>
-
-            {activity && activity.items.length > 0 ? (
-              <div className="space-y-2">
-                {activity.items.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-caption font-medium text-[var(--text-primary)] truncate">
-                        {item.botName || t("appName")}
-                      </span>
-                      <Badge
-                        tone={item.status === "needs_approval" ? "warning" : "info"}
-                        size="sm"
-                        dot
-                      >
-                        {item.status}
-                      </Badge>
-                    </div>
-                    <p className="text-body-sm text-[var(--text-secondary)]">{item.title}</p>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="p-4 text-center text-caption text-[var(--text-tertiary)]">
-                {t("noActiveTasks")}
-              </div>
-            )}
-
-            {recentEvents.length > 0 && (
-              <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
-                <div className="text-micro text-[var(--text-tertiary)] uppercase">
-                  {t("syncStreamLabel")}
-                </div>
-                {recentEvents.slice(0, 6).map((ev) => (
-                  <div
-                    key={`${ev.sequence}-${ev.topic}`}
-                    className="text-caption font-mono text-[var(--text-secondary)] truncate tabular-nums"
-                  >
-                    #{ev.sequence} {ev.topic}
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    </>
-  );
+  const inspectorBody = activityBot ? (
+    <BotInspector
+      api={api}
+      bot={activityBot}
+      bots={snapshot?.bots ?? []}
+      locale={locale}
+      enterprisePaused={enterprisePaused}
+      focusRunId={activityFocus?.runId ?? null}
+      focusSeq={activityFocus?.seq ?? 0}
+      libraryRefreshSeq={libraryRefreshSeq}
+      onPreviewDocument={setPreviewDoc}
+      onClose={() => setInspectorOpen(false)}
+    />
+  ) : null;
 
   return (
     <DurableSendProvider scope={session?.authScope ?? "default"} api={api} bridge={bridge}>
@@ -1911,60 +1799,30 @@ export function WorkspaceShell({
                 className="absolute inset-x-0 top-0 h-10 z-[var(--z-sticky)]"
               />
             )}
-            {/* Floating Liquid Glass action capsule in top-right (Live Voice + Computer only) */}
-            <div
-              data-testid="chat-floating-actions"
-              className="bs-chat-floating-pill bs-glass-capsule"
-            >
-              <Tooltip content={t("chatLiveVoiceBtn")}>
-                <IconButton
-                  label={t("chatLiveVoiceBtn")}
-                  size="sm"
-                  pill
-                  nativeTitle={false}
-                  aria-pressed={inspectorOpen && inspectorTab === "voice"}
-                  className={
-                    inspectorOpen && inspectorTab === "voice"
-                      ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
-                      : undefined
-                  }
-                  onClick={() => {
-                    if (inspectorOpen && inspectorTab === "voice") {
-                      setInspectorOpen(false);
-                    } else {
-                      setInspectorTab("voice");
-                      setInspectorOpen(true);
-                    }
-                  }}
-                >
-                  <Phone strokeWidth={1.75} />
-                </IconButton>
-              </Tooltip>
-              <Tooltip content={t("chatComputerBtn")}>
-                <IconButton
-                  label={t("chatComputerBtn")}
-                  size="sm"
-                  pill
-                  nativeTitle={false}
-                  aria-pressed={inspectorOpen && inspectorTab === "vnc"}
-                  className={
-                    inspectorOpen && inspectorTab === "vnc"
-                      ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
-                      : undefined
-                  }
-                  onClick={() => {
-                    if (inspectorOpen && inspectorTab === "vnc") {
-                      setInspectorOpen(false);
-                    } else {
-                      setInspectorTab("vnc");
-                      setInspectorOpen(true);
-                    }
-                  }}
-                >
-                  <Monitor strokeWidth={1.75} />
-                </IconButton>
-              </Tooltip>
-            </div>
+            {/* Floating Liquid Glass bot capsule: opens the right-hand bot panel */}
+            {selectedBot && !inspectorOpen && (
+              <button
+                type="button"
+                data-testid="chat-bot-pill"
+                aria-label={selectedBot.name}
+                aria-expanded={inspectorOpen}
+                onClick={() => setInspectorOpen(true)}
+                className="bs-chat-bot-pill bs-glass-capsule"
+              >
+                <span className="w-[30px] h-[30px] rounded-full overflow-hidden shrink-0 inline-flex">
+                  <BotAvatar
+                    icon={selectedBot.icon}
+                    color={selectedBot.color}
+                    avatarUrl={selectedBot.avatarUrl}
+                    fallbackName={selectedBot.name}
+                    size={30}
+                  />
+                </span>
+                <span className="min-w-0 text-body-sm font-medium text-[var(--text-primary)] truncate">
+                  {selectedBot.name}
+                </span>
+              </button>
+            )}
           </>
         ) : (
           /* Non-chat views keep a lightweight section header */
@@ -1989,15 +1847,6 @@ export function WorkspaceShell({
               >
                 {t("syncStreamLabel")}: {enterprisePaused ? t("disconnected") : transport.toUpperCase()} · #{cursor}
               </Badge>
-              <IconButton
-                label={t("activityPanelTitle")}
-                size="sm"
-                aria-pressed={inspectorOpen}
-                className={inspectorOpen ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]" : undefined}
-                onClick={() => setInspectorOpen(!inspectorOpen)}
-              >
-                <PanelRight strokeWidth={1.75} />
-              </IconButton>
             </div>
           </header>
         )}
@@ -2155,29 +2004,32 @@ export function WorkspaceShell({
       </section>
 
       {/* Right-side Inspector: docked on >=1024px, floating overlay drawer on narrow/mobile viewports */}
-      {inspectorPresence.mounted && (
+      {inspectorPresence.mounted && activeSection === "chat" && inspectorBody && (
         <>
-          <aside
-            data-testid="workspace-inspector"
-            data-state={inspectorPresence.shown ? "open" : "closed"}
-            aria-hidden={!inspectorOpen || undefined}
-            className="bs-inspector-shell hidden lg:block"
-          >
-            <div
+          {inspectorNarrow ? (
+            <aside
+              data-testid="inspector-mobile-drawer"
               data-state={inspectorPresence.shown ? "open" : "closed"}
-              className="bs-inspector-panel flex flex-col"
+              aria-hidden={!inspectorOpen || undefined}
+              className="bs-inspector-drawer fixed inset-y-2 right-2 z-[var(--z-drawer)] w-[min(360px,calc(100vw-16px))] bs-canvas-card flex flex-col shadow-xl"
             >
               {inspectorBody}
-            </div>
-          </aside>
-          <aside
-            data-testid="inspector-mobile-drawer"
-            data-state={inspectorPresence.shown ? "open" : "closed"}
-            aria-hidden={!inspectorOpen || undefined}
-            className="bs-inspector-drawer lg:hidden fixed inset-y-2 right-2 z-[var(--z-drawer)] w-[min(360px,calc(100vw-16px))] bs-canvas-card flex flex-col shadow-xl"
-          >
-            {inspectorBody}
-          </aside>
+            </aside>
+          ) : (
+            <aside
+              data-testid="workspace-inspector"
+              data-state={inspectorPresence.shown ? "open" : "closed"}
+              aria-hidden={!inspectorOpen || undefined}
+              className="bs-inspector-shell"
+            >
+              <div
+                data-state={inspectorPresence.shown ? "open" : "closed"}
+                className="bs-inspector-panel flex flex-col"
+              >
+                {inspectorBody}
+              </div>
+            </aside>
+          )}
         </>
       )}
 

@@ -1,0 +1,281 @@
+// Inspector "Activity" tab: the bot's scheduled tasks up front, its run log folded into a
+// disclosure row at the bottom (opened automatically when a run is focused from chat).
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CalendarClock, ChevronRight } from "lucide-react";
+import { Spinner } from "../../components/ui";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
+import type { ActivityLogTask, BotRoutine, BotSummary } from "../../lib/types";
+import { BotActivityLog } from "../activity/BotActivityLog";
+
+const RUN_COUNT_POLL_MS = 15_000;
+
+type Vars = Record<string, string | number>;
+
+function weekdayName(day: number, locale: Locale): string {
+  // 2023-01-01 is a Sunday, matching cron's 0 = Sunday.
+  return new Date(2023, 0, 1 + (day % 7)).toLocaleDateString(locale, { weekday: "short" });
+}
+
+/** Human description of a 5/6-field cron expression; unusual shapes fall back to the raw text. */
+export function describeCron(
+  expr: string,
+  locale: Locale,
+  tv: (key: AppMessageKey, vars: Vars) => string,
+): string {
+  const parts = expr.trim().split(/\s+/);
+  const fields = parts.length === 6 ? parts.slice(1) : parts;
+  if (fields.length !== 5) return expr;
+  const [min, hour, dom, mon, dow] = fields as [string, string, string, string, string];
+  if (!/^\d+$/.test(min) || !/^\d+$/.test(hour) || mon !== "*") return expr;
+  const time = new Date(2000, 0, 1, Number(hour), Number(min)).toLocaleTimeString(locale, {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  const anyDom = dom === "*" || dom === "?";
+  const anyDow = dow === "*" || dow === "?";
+  if (anyDom && anyDow) return tv("routineDaily", { time });
+  if (anyDom) {
+    const upper = dow.toUpperCase();
+    if (upper === "1-5" || upper === "MON-FRI") return tv("routineWeekdays", { time });
+    if (["0,6", "6,0", "6,7", "SAT,SUN", "SUN,SAT"].includes(upper)) {
+      return tv("routineWeekends", { time });
+    }
+    if (/^[0-7](,[0-7])*$/.test(dow)) {
+      const days = dow
+        .split(",")
+        .map((d) => weekdayName(Number(d), locale))
+        .join(locale === "zh-CN" ? "、" : ", ");
+      return tv("routineWeekly", { days, time });
+    }
+    return expr;
+  }
+  if (/^\d+$/.test(dom) && anyDow) return tv("routineMonthly", { day: dom, time });
+  return expr;
+}
+
+export function describeRoutineSchedule(
+  routine: BotRoutine,
+  locale: Locale,
+  tv: (key: AppMessageKey, vars: Vars) => string,
+): string {
+  if (routine.scheduleKind === "event") return tv("routineEvent", {});
+  if (routine.scheduleKind === "interval") {
+    const secs = routine.intervalSeconds ?? 0;
+    if (secs > 0 && secs % 86_400 === 0) return tv("routineEveryDays", { n: secs / 86_400 });
+    if (secs > 0 && secs % 3_600 === 0) return tv("routineEveryHours", { n: secs / 3_600 });
+    return tv("routineEveryMinutes", { n: Math.max(1, Math.round(secs / 60)) });
+  }
+  return routine.cronExpressions.map((expr) => describeCron(expr, locale, tv)).join(" · ");
+}
+
+function RoutineList({
+  api,
+  botId,
+  locale,
+}: {
+  api: WorkspaceApi | null;
+  botId: string;
+  locale: Locale;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const tv = useCallback(
+    (key: AppMessageKey, vars: Vars) => translateVars(locale, key, vars),
+    [locale],
+  );
+  const [routines, setRoutines] = useState<BotRoutine[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setRoutines(null);
+    setFailed(false);
+    if (!api?.listBotRoutines) {
+      setRoutines([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listBotRoutines(botId)
+      .then((list) => {
+        if (!cancelled) setRoutines(list);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFailed(true);
+          setRoutines([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, botId]);
+
+  return (
+    <section className="pt-5" data-testid="inspector-routines">
+      <h3 className="bs-inspector-section-title">{t("inspectorRoutinesTitle")}</h3>
+      {routines === null ? (
+        <div className="flex justify-center py-4 text-[var(--text-tertiary)]">
+          <Spinner size={14} />
+        </div>
+      ) : routines.length === 0 ? (
+        <p className="py-2 text-caption leading-relaxed text-[var(--text-tertiary)]">
+          {failed ? t("inspectorRoutinesLoadFailed") : t("inspectorRoutinesEmpty")}
+        </p>
+      ) : (
+        <ul className="space-y-0.5">
+          {routines.map((routine) => (
+            <li
+              key={routine.id}
+              className="bs-inspector-routine"
+              data-paused={routine.enabled ? undefined : ""}
+            >
+              <span className="bs-inspector-routine-icon" aria-hidden="true">
+                <CalendarClock strokeWidth={1.8} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-body-sm font-medium text-[var(--text-primary)]">
+                  {routine.name}
+                </span>
+                <span className="block truncate text-caption text-[var(--text-tertiary)]">
+                  {[
+                    describeRoutineSchedule(routine, locale, tv),
+                    routine.enabled ? null : t("routinePaused"),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+const isLive = (status: string) => status === "running" || status === "queued";
+
+export interface InspectorActivityProps {
+  api: WorkspaceApi | null;
+  bot: BotSummary;
+  locale: Locale;
+  focusRunId: string | null;
+  focusSeq: number;
+  /** Run log disclosure state, owned by the inspector so it survives tab switches. */
+  logOpen: boolean;
+  onLogOpenChange: (open: boolean) => void;
+  /** Last focus request already scrolled into view (shared across remounts). */
+  revealedSeqRef: { current: number };
+}
+
+export function InspectorActivity({
+  api,
+  bot,
+  locale,
+  focusRunId,
+  focusSeq,
+  logOpen,
+  onLogOpenChange,
+  revealedSeqRef,
+}: InspectorActivityProps) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const [stats, setStats] = useState<{ total: number; live: number } | null>(null);
+  const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const revealPending = useRef(false);
+
+  const scrollToLog = () =>
+    toggleRef.current?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+
+  const onTasks = useCallback((tasks: ActivityLogTask[]) => {
+    setStats({ total: tasks.length, live: tasks.filter((x) => isLive(x.status)).length });
+    if (revealPending.current) {
+      // The log only gains height once its runs (and the expanded run's steps) arrive.
+      revealPending.current = false;
+      window.setTimeout(scrollToLog, 150);
+    }
+  }, []);
+
+  /** Scroll the run log under the fold into view once it has loaded. */
+  const revealLog = () => {
+    revealPending.current = true;
+    window.requestAnimationFrame(scrollToLog);
+  };
+
+  useEffect(() => {
+    setStats(null);
+  }, [bot.id]);
+
+  // A run clicked in chat opens the log (the inspector flips `logOpen`); scroll to it once.
+  useEffect(() => {
+    if (focusSeq > 0 && revealedSeqRef.current !== focusSeq) {
+      revealedSeqRef.current = focusSeq;
+      revealLog();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusSeq]);
+
+  // Keep the collapsed row's count fresh; the open log reports its own polls via `onTasks`.
+  useEffect(() => {
+    if (!api?.getBotActivityTasks || logOpen) return;
+    let cancelled = false;
+    const load = () =>
+      api
+        .getBotActivityTasks?.(bot.id)
+        .then((tasks) => {
+          if (!cancelled) onTasks(tasks);
+        })
+        .catch(() => {
+          /* keep the last count */
+        });
+    void load();
+    const timer = window.setInterval(() => void load(), RUN_COUNT_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [api, bot.id, logOpen, onTasks]);
+
+  return (
+    <div className="flex flex-1 flex-col">
+      <RoutineList api={api} botId={bot.id} locale={locale} />
+
+      <section className="mt-auto pt-4">
+        <div className="h-px bg-[var(--border-hairline)]" aria-hidden="true" />
+        <button
+          ref={toggleRef}
+          type="button"
+          className="bs-inspector-disclosure"
+          aria-expanded={logOpen}
+          data-testid="inspector-run-log-toggle"
+          onClick={() => {
+            const next = !logOpen;
+            onLogOpenChange(next);
+            if (next) revealLog();
+          }}
+        >
+          <span className="text-[12.5px]">{t("inspectorRunLog")}</span>
+          {stats && stats.live > 0 && (
+            <span className="bs-inspector-live-dot" aria-label={t("alogStatusRunning")} />
+          )}
+          <span className="ml-auto text-caption tabular-nums text-[var(--text-tertiary)]">
+            {stats ? stats.total : ""}
+          </span>
+          <ChevronRight className="bs-inspector-disclosure-chevron" strokeWidth={1.8} />
+        </button>
+        {logOpen && (
+          <div className="pt-2">
+            <BotActivityLog
+              api={api}
+              bot={bot}
+              locale={locale}
+              focusRunId={focusRunId}
+              focusSeq={focusSeq}
+              onTasksChange={onTasks}
+            />
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

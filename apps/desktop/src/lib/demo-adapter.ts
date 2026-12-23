@@ -42,7 +42,6 @@ import type {
   InferenceSettingsView,
   InferenceTestResult,
   LibraryItem,
-  LiveVoiceSession,
   LoginResponse,
   ManualPluginAuthRequest,
   ModelProviderItem,
@@ -70,6 +69,7 @@ import type {
   PluginTestResult,
   PluginWebhookBaseUrlView,
   RoutineRecord,
+  BotRoutine,
   SearchResponse,
   ServerRuntimeConfig,
   ServerUpdateView,
@@ -85,7 +85,9 @@ import type {
   TranscriptionSettingsView,
   UploadedAssetMeta,
   UserTimeZoneView,
-  VncTicketSession,
+  ScreenVncTicket,
+  ScreenTakeoverInput,
+  ScreenTakeoverResult,
   VoiceCheckResultView,
   VoiceLocalModelItem,
   VoiceSettingsFullView,
@@ -141,8 +143,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     },
   ];
   private settingsWorkspace: SettingsWorkspaceSnapshot;
-  private activeVnc: VncTicketSession | null = null;
-  private activeVoice: LiveVoiceSession | null = null;
+  private demoScreenGeneration = 0;
   private uploadedAssets = new Map<string, { meta: UploadedAssetMeta; bytes: Uint8Array }>();
   private deletedBotIds = new Set<string>();
   /** Simulated live runs per channel (thinking -> tool -> typing -> reply). */
@@ -471,9 +472,22 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
     this.routines = [
       {
+        id: "rt-0",
+        name: "工作日早间项目汇总",
+        botName: "项目管家 Atlas",
+        botId: "bot-atlas",
+        triggerKind: "cron",
+        scheduleExpr: "30 8 * * 1-5",
+        enabled: true,
+        lastRunAt: "2026-12-23 08:30",
+        lastStatus: "success",
+        history: [],
+      },
+      {
         id: "rt-1",
         name: "每周五项目进度与预算周报",
         botName: "项目管家 Atlas",
+        botId: "bot-atlas",
         triggerKind: "cron",
         scheduleExpr: "0 16 * * 5",
         enabled: true,
@@ -488,6 +502,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         id: "rt-2",
         name: "每 4 小时巡检专用电脑与回款异常",
         botName: "财务分析师 Ledger",
+        botId: "bot-ledger",
         triggerKind: "interval",
         scheduleExpr: "every 4h",
         enabled: true,
@@ -501,6 +516,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         id: "rt-3",
         name: "新合同上传自动触发法务初筛",
         botName: "合同审阅 Lex",
+        botId: "bot-lex",
         triggerKind: "event",
         scheduleExpr: "on library.upload (*.pdf)",
         enabled: false,
@@ -1846,6 +1862,23 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
   }
 
+  async listBotRoutines(botId: string): Promise<BotRoutine[]> {
+    return this.routines
+      .filter((rt) => rt.botId === botId)
+      .map((rt) => {
+        const hours = /^every (\d+)h$/.exec(rt.scheduleExpr);
+        return {
+          id: rt.id,
+          name: rt.name,
+          scheduleKind: rt.triggerKind,
+          cronExpressions: rt.triggerKind === "cron" ? [rt.scheduleExpr] : [],
+          intervalSeconds: hours ? Number(hours[1]) * 3600 : null,
+          enabled: rt.enabled,
+          nextRunAt: null,
+        };
+      });
+  }
+
   async toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord> {
     const rt = this.routines.find((r) => r.id === routineId)!;
     rt.enabled = enabled;
@@ -2480,102 +2513,29 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(this.settingsWorkspace);
   }
 
-  async issueVncTicket(botId: string): Promise<VncTicketSession> {
-    const ticketId = `vnc-tkt-${Date.now().toString(36)}`;
-    this.activeVnc = {
-      ticketId,
-      wsUrl: `wss://computer.demo.local/ws/vnc?ticket=${ticketId}`,
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      botId,
-      botName: botId === "bot-ledger" ? "财务分析师 Ledger" : "项目管家 Atlas",
-      resolution: this.settingsWorkspace.serverRuntime.cloudDesktopResolution,
-      fps: 30,
-      latencyMs: 36,
-      state: "observing",
-      activeAppTitle: "Chromium · 星河 ERP W51 看板",
-      currentStepLabel: "4 / 5 · 等待你批准发送周报或人工接管网银对账",
+  async issueVncTicket(botId: string): Promise<ScreenVncTicket> {
+    // Demo workspaces have no computer; the `/demo/` path makes the panel render a simulated desktop.
+    return {
+      path: `/demo/bots/${botId}/screen/vnc`,
+      protocols: ["botseat-vnc", "ticket.demo"],
+      password: "",
+      expiresInMs: 30_000,
     };
-    return structuredClone(this.activeVnc);
   }
 
-  async setVncControlMode(
-    ticketId: string,
-    mode: "observe" | "take_over" | "release",
-  ): Promise<VncTicketSession> {
-    if (!this.activeVnc || this.activeVnc.ticketId !== ticketId) {
-      await this.issueVncTicket("bot-atlas");
-    }
-    if (this.activeVnc) {
-      this.activeVnc.state = mode === "take_over" ? "controlling" : "observing";
-      this.activeVnc.currentStepLabel =
-        mode === "take_over"
-          ? "人工已接管键鼠输入 · Bot 自动操作已暂停"
-          : "只读观察中 · 已释放控制权交回 Bot 继续执行";
-    }
-    return structuredClone(this.activeVnc!);
-  }
-
-  async startLiveVoice(
-    channelId: string,
-    mode: "direct" | "group",
-    mimeType: string,
-  ): Promise<LiveVoiceSession> {
-    const sessionId = `voice-${Date.now().toString(36)}`;
-    const codec = mimeType.includes("mp4") ? "aac" : "opus";
-    this.activeVoice = {
-      sessionId,
-      channelId,
-      mode,
-      state: "live",
-      codec,
-      mimeType,
-      wsUrl: `wss://voice.demo.local/ws/live/${sessionId}`,
-      cascadeScreenHudActive: false,
-      activeSpeaker: mode === "group" ? "项目管家 Atlas" : "项目管家 Atlas",
-      transcripts: [
-        {
-          id: "tr-1",
-          speaker: "bot",
-          speakerName: "项目管家 Atlas",
-          text:
-            mode === "group"
-              ? "群聊实时语音已连通，Atlas、Ledger、Lex 已进入接力语音通道。"
-              : "实时 Opus 语音已连通，你可以随时开口或点击「打断 Bot」。",
-          timestamp: "15:08:02",
-        },
-      ],
+  async setScreenTakeover(
+    _botId: string,
+    input: ScreenTakeoverInput,
+  ): Promise<ScreenTakeoverResult> {
+    this.demoScreenGeneration += 1;
+    return {
+      controlSession: {
+        id: input.active ? input.controlId : null,
+        generation: this.demoScreenGeneration,
+        active: input.active,
+      },
+      ignored: false,
     };
-    return structuredClone(this.activeVoice);
-  }
-
-  async interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession> {
-    if (!this.activeVoice || this.activeVoice.sessionId !== sessionId) {
-      throw new Error("VOICE_SESSION_NOT_FOUND");
-    }
-    this.activeVoice.state = "interrupted";
-    this.activeVoice.transcripts.push({
-      id: `tr-${Date.now()}`,
-      speaker: "user",
-      speakerName: this.spaceKind === "enterprise" ? "周明远" : "Jackson",
-      text: "（已发起语音打断，Bot 播报已停止，正在倾听你的新指令）",
-      timestamp: "15:08:15",
-      interrupted: true,
-    });
-    return structuredClone(this.activeVoice);
-  }
-
-  async toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession> {
-    if (!this.activeVoice || this.activeVoice.sessionId !== sessionId) {
-      throw new Error("VOICE_SESSION_NOT_FOUND");
-    }
-    this.activeVoice.cascadeScreenHudActive = active;
-    return structuredClone(this.activeVoice);
-  }
-
-  async stopLiveVoice(sessionId: string): Promise<void> {
-    if (this.activeVoice?.sessionId === sessionId) {
-      this.activeVoice = null;
-    }
   }
 
   // ---- First-run onboarding (in-memory, personal space only) ----

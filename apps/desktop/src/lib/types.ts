@@ -563,12 +563,26 @@ export interface RoutineRecord {
   id: string;
   name: string;
   botName: string;
+  /** Owning bot, when known (demo data). */
+  botId?: string;
   triggerKind: "cron" | "interval" | "event";
   scheduleExpr: string;
   enabled: boolean;
   lastRunAt: string;
   lastStatus: "success" | "running" | "failed";
   history: Array<{ id: string; ranAt: string; status: "success" | "failed"; summary: string }>;
+}
+
+/** One routine owned by a bot, as shown in the inspector's scheduled-task list. */
+export interface BotRoutine {
+  id: string;
+  name: string;
+  scheduleKind: "cron" | "interval" | "event";
+  /** Cron expressions (one routine may fire on several schedules). */
+  cronExpressions: string[];
+  intervalSeconds: number | null;
+  enabled: boolean;
+  nextRunAt: string | null;
 }
 
 export interface CalendarFeedConfig {
@@ -1052,42 +1066,36 @@ export interface SettingsWorkspaceSnapshot {
   };
 }
 
-export type VncControlState = "disconnected" | "observing" | "taking_over" | "controlling";
-
-export interface VncTicketSession {
-  ticketId: string;
-  wsUrl: string;
-  expiresAt: string;
-  botId: string;
-  botName: string;
-  resolution: string;
-  fps: number;
-  latencyMs: number;
-  state: VncControlState;
-  activeAppTitle: string;
-  currentStepLabel: string;
+/** One-time VNC grant issued by `POST /api/bots/{botId}/screen/vnc-ticket`. */
+export interface ScreenVncTicket {
+  /** Server-relative WebSocket path, e.g. `/api/v0/bots/{botId}/screen/vnc`. */
+  path: string;
+  /** WebSocket subprotocols carrying the single-use ticket (`botseat-vnc`, `ticket.<token>`). */
+  protocols: string[];
+  /** RFB password for the live session. */
+  password: string;
+  expiresInMs: number;
 }
 
-export interface LiveVoiceTranscriptLine {
-  id: string;
-  speaker: "user" | "bot";
-  speakerName: string;
-  text: string;
-  timestamp: string;
-  interrupted?: boolean;
+/** Control lease returned by `POST /api/bots/{botId}/screen/takeover`. */
+export interface ScreenControlSession {
+  id: string | null;
+  generation: number;
+  active: boolean;
+  controlPending?: boolean;
 }
 
-export interface LiveVoiceSession {
-  sessionId: string;
-  channelId: string;
-  mode: "direct" | "group";
-  state: "idle" | "connecting" | "live" | "muted" | "interrupted";
-  codec: "opus" | "aac";
-  mimeType: string;
-  wsUrl: string;
-  cascadeScreenHudActive: boolean;
-  activeSpeaker?: string | null;
-  transcripts: LiveVoiceTranscriptLine[];
+export interface ScreenTakeoverResult {
+  controlSession: ScreenControlSession;
+  ignored: boolean;
+}
+
+export interface ScreenTakeoverInput {
+  active: boolean;
+  controlId: string;
+  generation?: number;
+  renew?: boolean;
+  force?: boolean;
 }
 
 export interface NotificationRequestPayload {

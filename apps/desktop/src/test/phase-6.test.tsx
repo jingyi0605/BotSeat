@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import indexHtmlRaw from "../../index.html?raw";
 import mobileCssRaw from "../styles/mobile.css?raw";
@@ -7,10 +7,9 @@ import tokensCssRaw from "../styles/tokens.css?raw";
 import { WorkspaceShell } from "../app/WorkspaceShell";
 import { Modal } from "../components/ui/Dialog";
 import { TooltipProvider } from "../components/ui/Tooltip";
-import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { getVisibleSettingsTabs } from "../features/settings/SettingsView";
 import { isHostedWebMode } from "../lib/glass";
-import { isInsecureHttpContext, resolveRuntimeApiBaseUrl } from "../lib/runtime-url";
+import { resolveRuntimeApiBaseUrl } from "../lib/runtime-url";
 import { installScrollbarHoverObserver } from "../lib/scrollbar-hover";
 import { generateUuidV4, installCryptoRandomUuidPolyfill } from "../lib/uuid-polyfill";
 import { syncMobileViewportMetrics } from "../lib/viewport";
@@ -89,30 +88,6 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
     } finally {
       unsub();
       clearWebAuthToken();
-    }
-  });
-
-  it("shows HTTPS guidance banner in LiveVoicePanel under insecure HTTP context", () => {
-    const origSecure = Object.getOwnPropertyDescriptor(window, "isSecureContext");
-    try {
-      Object.defineProperty(window, "isSecureContext", {
-        value: false,
-        configurable: true,
-      });
-      expect(isInsecureHttpContext()).toBe(true);
-      render(
-        <LiveVoicePanel
-          api={null}
-          channelId="ch-1"
-          locale="en-US"
-          enterprisePaused={false}
-        />,
-      );
-      expect(screen.getByText(/Microphone unavailable over plain HTTP/i)).toBeTruthy();
-    } finally {
-      if (origSecure) {
-        Object.defineProperty(window, "isSecureContext", origSecure);
-      }
     }
   });
 
@@ -312,13 +287,10 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       const accountTrigger = screen.getByTestId("sidebar-account-trigger");
       expect(accountTrigger.getAttribute("aria-haspopup")).toBe("menu");
 
-      // Chat view removes top title bar and renders only the floating Liquid Glass capsule with Live Voice + Computer
+      // Chat view removes top title bar and renders only the floating Liquid Glass bot capsule
       expect(container.querySelector("header.bs-workspace-header")).toBeNull();
-      const floatingPill = screen.getByTestId("chat-floating-actions");
-      expect(floatingPill.className).toContain("bs-glass-capsule");
-      expect(floatingPill.querySelectorAll("button").length).toBe(2);
-      expect(screen.getByRole("button", { name: "Live Voice" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Computer" })).toBeTruthy();
+      // Without a bot conversation there is no capsule (it appears for 1:1 bot chats)
+      expect(screen.queryByTestId("chat-bot-pill")).toBeNull();
 
       // Sidebar toggle sits anchored right of macOS traffic lights
       const toggleAnchor = container.querySelector(".bs-sidebar-toggle-anchor");
@@ -345,21 +317,6 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
       await waitFor(() => {
         expect(screen.getByTestId("workspace-sidebar").getAttribute("data-state")).toBe("open");
-      });
-
-      // Toggle right inspector open via floating Computer button -> mounts and transitions to open, then toggles closed
-      const computerToggle = screen.getByRole("button", { name: "Computer" });
-      expect(computerToggle.getAttribute("aria-pressed")).toBe("false");
-      fireEvent.click(computerToggle);
-      expect(computerToggle.getAttribute("aria-pressed")).toBe("true");
-      await waitFor(() => {
-        expect(screen.getByTestId("workspace-inspector").getAttribute("data-state")).toBe("open");
-      });
-
-      fireEvent.click(computerToggle);
-      expect(screen.getByTestId("workspace-inspector").getAttribute("data-state")).toBe("closed");
-      await waitFor(() => {
-        expect(screen.queryByTestId("workspace-inspector")).toBeNull();
       });
 
       // Clicking "Connect apps" expands the pill and navigates to Plugins
@@ -443,6 +400,34 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
         el.textContent?.includes("项目管家 Atlas"),
       );
       expect(atlasMentions.length).toBe(1);
+
+      // Open the first bot: its glass capsule opens the inspector (computer + Activity/Library tabs)
+      fireEvent.click(botList.querySelector("button.bs-bot-row") as HTMLButtonElement);
+      fireEvent.click(await screen.findByTestId("chat-bot-pill"));
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-inspector").getAttribute("data-state")).toBe("open");
+      });
+      expect(screen.queryByTestId("chat-bot-pill")).toBeNull();
+      expect(screen.getByTestId("vnc-takeover-panel")).toBeTruthy();
+      expect(screen.getByRole("radio", { name: "活动" })).toBeTruthy();
+      expect(screen.getByRole("radio", { name: "资料库" })).toBeTruthy();
+      // Activity tab: the bot's scheduled tasks first, the run log folded behind a disclosure row.
+      const routines = await screen.findByTestId("inspector-routines");
+      expect(await within(routines).findByText("新合同上传自动触发法务初筛")).toBeTruthy();
+      expect(within(routines).getByText("事件触发 · 已暂停")).toBeTruthy();
+      const runLogToggle = screen.getByTestId("inspector-run-log-toggle");
+      expect(runLogToggle.getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByTestId("bot-activity-log")).toBeNull();
+      fireEvent.click(runLogToggle);
+      expect(runLogToggle.getAttribute("aria-expanded")).toBe("true");
+      expect(await screen.findByTestId("bot-activity-log")).toBeTruthy();
+      fireEvent.click(runLogToggle);
+      expect(screen.queryByTestId("bot-activity-log")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+      await waitFor(() => {
+        expect(screen.queryByTestId("workspace-inspector")).toBeNull();
+      });
+      expect(screen.getByTestId("chat-bot-pill")).toBeTruthy();
 
       // Pin the first bot -> appears in sidebar-pinned-grid and leaves sidebar-bot-list
       const pinButtons = screen.getAllByRole("button", { name: "置顶" });

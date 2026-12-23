@@ -12,3 +12,14 @@ export type { AppMessageKey };
 export function translate(locale: Locale, key: AppMessageKey): string {
   return APP_MESSAGES[locale][key];
 }
+
+/** `translate` with `{name}` placeholders filled from `vars`; unknown placeholders stay as-is. */
+export function translateVars(
+  locale: Locale,
+  key: AppMessageKey,
+  vars: Record<string, string | number>,
+): string {
+  return translate(locale, key).replace(/\{(\w+)\}/g, (match, name: string) =>
+    name in vars ? String(vars[name]) : match,
+  );
+}

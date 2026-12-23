@@ -1457,6 +1457,38 @@
     padding: 3px;
   }
 
+  /* Floating Liquid Glass bot capsule (avatar + name), top-center of the chat canvas */
+  .bs-chat-bot-pill {
+    position: absolute;
+    top: 13px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: calc(var(--z-sticky) + 1);
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    height: 36px;
+    max-width: min(280px, calc(100% - 200px));
+    padding: 3px 15px 3px 3px;
+    cursor: pointer;
+    transition:
+      transform var(--duration-normal) var(--ease-spring),
+      background-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-normal) var(--ease-standard);
+  }
+  .bs-chat-bot-pill:hover {
+    transform: translateX(-50%) translateY(-1px);
+    background-color: color-mix(in srgb, var(--bg-glass-floating), var(--text-primary) 5%);
+  }
+  .bs-chat-bot-pill:active {
+    transform: translateX(-50%) scale(0.97);
+    transition-duration: var(--duration-fast);
+  }
+  .bs-chat-bot-pill:focus-visible {
+    outline: 2px solid var(--accent-ring);
+    outline-offset: 2px;
+  }
+
   /* Top workspace banners (disconnect / outage / tray notice): match & clear floating chat controls */
   .bs-workspace-banner-slot {
     position: relative;
@@ -1561,6 +1593,305 @@
     transition:
       transform 280ms var(--ease-spring),
       opacity 170ms var(--ease-exit);
+  }
+
+  /* Right inspector content: centered bot header, scroll body with edge feathering */
+  .bs-inspector-head {
+    position: relative;
+    display: flex;
+    flex-shrink: 0;
+    flex-direction: column;
+    align-items: center;
+    padding: 30px 20px 18px;
+    text-align: center;
+  }
+  .bs-inspector-head-close {
+    position: absolute;
+    top: 16px;
+    right: 12px;
+  }
+  .bs-inspector-avatar {
+    display: inline-flex;
+    width: 60px;
+    height: 60px;
+    margin-bottom: 12px;
+    overflow: hidden;
+    border-radius: 999px;
+    flex-shrink: 0;
+    box-shadow:
+      0 0 0 3px var(--bg-canvas-elevated),
+      0 0 0 4px var(--border-subtle),
+      0 8px 20px -8px rgba(0, 0, 0, 0.32);
+  }
+  .bs-inspector-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    --bs-fade-top: 0px;
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      black var(--bs-fade-top),
+      black 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      black var(--bs-fade-top),
+      black 100%
+    );
+  }
+  .bs-inspector-scroll[data-scrolled="true"] {
+    --bs-fade-top: 14px;
+  }
+  .bs-inspector-section-title {
+    margin-bottom: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--text-secondary);
+  }
+  .bs-inspector-routine {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 0;
+  }
+  .bs-inspector-routine-icon {
+    display: grid;
+    width: 28px;
+    height: 28px;
+    flex-shrink: 0;
+    place-items: center;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .bs-inspector-routine-icon svg {
+    width: 15px;
+    height: 15px;
+  }
+  .bs-inspector-routine[data-paused] .bs-inspector-routine-icon {
+    background: var(--bg-surface-subtle);
+    color: var(--text-tertiary);
+  }
+  /* Collapsed run-log row: same 33px height as the sidebar account bar, no chrome. */
+  .bs-inspector-disclosure {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 8px;
+    height: 33px;
+    margin: 0;
+    padding: 0 2px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: color var(--duration-fast) var(--ease-standard);
+  }
+  .bs-inspector-disclosure:hover {
+    color: var(--text-primary);
+  }
+  .bs-inspector-disclosure:focus-visible {
+    outline: none;
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-focus);
+  }
+  .bs-inspector-disclosure-chevron {
+    width: 14px;
+    height: 14px;
+    color: var(--text-tertiary);
+    transition: transform var(--duration-normal) var(--ease-spring);
+  }
+  .bs-inspector-disclosure[aria-expanded="true"] .bs-inspector-disclosure-chevron {
+    transform: rotate(90deg);
+  }
+  .bs-inspector-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--status-success-dot);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-success-dot) 22%, transparent);
+  }
+
+  /* Bot computer: inline read-only preview; a click layer opens the full viewer */
+  .bs-vnc-preview {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+    border-radius: var(--radius-md);
+    box-shadow:
+      0 0 0 1px var(--border-subtle),
+      0 1px 2px rgba(0, 0, 0, 0.06),
+      0 10px 24px -14px rgba(0, 0, 0, 0.35);
+    transition: box-shadow var(--duration-normal) var(--ease-standard);
+  }
+  .bs-vnc-preview::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow:
+      inset 0 0 0 1px rgba(255, 255, 255, 0.06),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .bs-vnc-preview:hover {
+    box-shadow:
+      0 0 0 1px var(--border-strong),
+      0 1px 2px rgba(0, 0, 0, 0.08),
+      0 14px 28px -14px rgba(0, 0, 0, 0.42);
+  }
+  .bs-vnc-preview[data-controlling] {
+    box-shadow:
+      0 0 0 1.5px var(--status-warning-fg),
+      0 10px 24px -14px rgba(0, 0, 0, 0.35);
+  }
+  .bs-vnc-preview-hit {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding-bottom: 12px;
+    cursor: pointer;
+    outline: none;
+    background: linear-gradient(180deg, transparent 45%, rgba(0, 0, 0, 0.42) 100%);
+    opacity: 0;
+    transition: opacity var(--duration-normal) var(--ease-standard);
+  }
+  .bs-vnc-preview-hit:hover,
+  .bs-vnc-preview-hit:focus-visible {
+    opacity: 1;
+  }
+  .bs-vnc-preview-hit:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--accent-ring);
+    border-radius: inherit;
+  }
+  .bs-vnc-preview-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: rgba(18, 20, 24, 0.58);
+    backdrop-filter: blur(12px) saturate(160%);
+    -webkit-backdrop-filter: blur(12px) saturate(160%);
+    box-shadow:
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.2),
+      0 4px 14px rgba(0, 0, 0, 0.28);
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transform: translateY(3px);
+    transition: transform var(--duration-normal) var(--ease-spring);
+  }
+  .bs-vnc-preview-hint svg {
+    width: 12px;
+    height: 12px;
+  }
+  .bs-vnc-preview-hit:hover .bs-vnc-preview-hint,
+  .bs-vnc-preview-hit:focus-visible .bs-vnc-preview-hint {
+    transform: translateY(0);
+  }
+  .bs-vnc-preview-hit:active .bs-vnc-preview-hint {
+    transform: scale(0.97);
+  }
+  .bs-vnc-preview-tag {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: rgba(245, 165, 36, 0.92);
+    color: #2a1d05;
+    font-size: 11px;
+    font-weight: 600;
+    pointer-events: none;
+  }
+  .bs-vnc-preview-tag svg {
+    width: 11px;
+    height: 11px;
+  }
+
+  /* Bot computer: full-window viewer (take over / hand back live here) */
+  .bs-vnc-viewer {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    animation: bs-vnc-viewer-in 180ms var(--ease-standard);
+  }
+  .bs-vnc-viewer-bar {
+    display: flex;
+    min-height: 56px;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px 8px 16px;
+    border-bottom: 1px solid var(--border-hairline);
+    background: var(--bg-canvas-elevated);
+  }
+  /* Clear the macOS traffic lights, which float above the full-window viewer */
+  html[data-host-mode="desktop"][data-platform="macos"] .bs-vnc-viewer-bar {
+    padding-left: var(--macos-traffic-lights-inset);
+  }
+  [data-theme="dark"] .bs-vnc-preview:not([data-controlling]) {
+    box-shadow:
+      0 0 0 1px var(--border-strong),
+      0 10px 24px -14px rgba(0, 0, 0, 0.6);
+  }
+  [data-theme="dark"] .bs-vnc-preview:not([data-controlling]):hover {
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--text-primary) 28%, transparent),
+      0 14px 28px -14px rgba(0, 0, 0, 0.7);
+  }
+  .bs-vnc-viewer-error {
+    margin: 10px 16px 0;
+    font-size: 12px;
+    color: var(--status-danger-fg);
+  }
+  .bs-vnc-viewer-screen {
+    position: relative;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+    border-radius: var(--radius-md);
+    box-shadow:
+      0 0 0 1px var(--border-subtle),
+      0 18px 48px -18px rgba(0, 0, 0, 0.45);
+    transition: box-shadow var(--duration-normal) var(--ease-standard);
+  }
+  .bs-vnc-viewer-screen[data-controlling] {
+    box-shadow:
+      0 0 0 1.5px var(--status-warning-fg),
+      0 18px 48px -18px rgba(0, 0, 0, 0.45);
+  }
+  @keyframes bs-vnc-viewer-in {
+    from {
+      opacity: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bs-vnc-viewer {
+      animation: none;
+    }
+    .bs-vnc-preview-hint,
+    .bs-inspector-disclosure-chevron {
+      transition: none;
+    }
   }
 
   /* ==========================================================================

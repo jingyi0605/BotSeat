@@ -46,7 +46,6 @@ import type {
   InferenceSettingsView,
   InferenceTestResult,
   LibraryItem,
-  LiveVoiceSession,
   LoginResponse,
   ManualPluginAuthRequest,
   ModelProviderItem,
@@ -83,6 +82,7 @@ import type {
   PluginWebhookBaseUrlView,
   ReplyPreviewSnapshot,
   RoutineRecord,
+  BotRoutine,
   SearchHit,
   SearchResponse,
   ServerRuntimeConfig,
@@ -109,7 +109,9 @@ import type {
   UploadedAssetMeta,
   UserFormFieldSpec,
   UserTimeZoneView,
-  VncTicketSession,
+  ScreenVncTicket,
+  ScreenTakeoverInput,
+  ScreenTakeoverResult,
   VoiceCheckResultView,
   VoiceLocalModelItem,
   VoiceSettingsFullView,
@@ -480,6 +482,8 @@ export interface WorkspaceApi {
 
   // Spec 005/006/010 Routines, Library & Plugin Center endpoints
   listRoutines(): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }>;
+  /** Routines owned by one bot (inspector scheduled-task list). */
+  listBotRoutines?(botId: string): Promise<BotRoutine[]>;
   toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord>;
   testRunRoutine(routineId: string): Promise<RoutineRecord>;
   listLibrary(): Promise<LibraryItem[]>;
@@ -624,19 +628,11 @@ export interface WorkspaceApi {
   updateNotificationPrefs(
     patch: Partial<SettingsWorkspaceSnapshot["notifications"]>,
   ): Promise<SettingsWorkspaceSnapshot>;
-  issueVncTicket(botId: string): Promise<VncTicketSession>;
-  setVncControlMode(
-    ticketId: string,
-    mode: "observe" | "take_over" | "release",
-  ): Promise<VncTicketSession>;
-  startLiveVoice(
-    channelId: string,
-    mode: "direct" | "group",
-    mimeType: string,
-  ): Promise<LiveVoiceSession>;
-  interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession>;
-  toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession>;
-  stopLiveVoice(sessionId: string): Promise<void>;
+  issueVncTicket(
+    botId: string,
+    grant?: { controlId: string; generation: number },
+  ): Promise<ScreenVncTicket>;
+  setScreenTakeover(botId: string, input: ScreenTakeoverInput): Promise<ScreenTakeoverResult>;
 
   // First-run onboarding: inference provider setup & first bot creation
   listInferencePresets(): Promise<InferenceProviderPreset[]>;
@@ -1547,6 +1543,34 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
+  async listBotRoutines(botId: string): Promise<BotRoutine[]> {
+    const raw = await this.request<{ routines?: Array<Record<string, unknown>> }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/routines`,
+      { method: "GET" },
+    );
+    return (raw?.routines ?? []).map((r) => {
+      const config = (r.trigger_config ?? {}) as { schedules?: unknown };
+      const schedules = Array.isArray(config.schedules)
+        ? config.schedules.filter((x): x is string => typeof x === "string")
+        : [];
+      const kind = String(r.schedule_kind ?? "cron");
+      return {
+        id: String(r.id),
+        name: String(r.name ?? ""),
+        scheduleKind: kind === "interval" || kind === "event" ? kind : "cron",
+        cronExpressions:
+          schedules.length > 0
+            ? schedules
+            : typeof r.cron_expression === "string"
+              ? [r.cron_expression]
+              : [],
+        intervalSeconds: typeof r.interval_seconds === "number" ? r.interval_seconds : null,
+        enabled: r.enabled !== false,
+        nextRunAt: typeof r.next_run_at === "string" ? r.next_run_at : null,
+      };
+    });
+  }
+
   async toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord> {
     return this.request<RoutineRecord>(`/api/v0/routines/${encodeURIComponent(routineId)}`, {
       method: "PATCH",
@@ -2115,51 +2139,24 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
-  async issueVncTicket(botId: string): Promise<VncTicketSession> {
-    return this.request<VncTicketSession>(`/api/v0/computer/${encodeURIComponent(botId)}/vnc-ticket`, {
-      method: "POST",
-    });
-  }
-
-  async setVncControlMode(
-    ticketId: string,
-    mode: "observe" | "take_over" | "release",
-  ): Promise<VncTicketSession> {
-    return this.request<VncTicketSession>(`/api/v0/computer/vnc/${encodeURIComponent(ticketId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ mode }),
-    });
-  }
-
-  async startLiveVoice(
-    channelId: string,
-    mode: "direct" | "group",
-    mimeType: string,
-  ): Promise<LiveVoiceSession> {
-    return this.request<LiveVoiceSession>("/api/v0/voice/live/start", {
-      method: "POST",
-      body: JSON.stringify({ channelId, mode, mimeType }),
-    });
-  }
-
-  async interruptLiveVoice(sessionId: string): Promise<LiveVoiceSession> {
-    return this.request<LiveVoiceSession>(
-      `/api/v0/voice/live/${encodeURIComponent(sessionId)}/interrupt`,
-      { method: "POST" },
+  async issueVncTicket(
+    botId: string,
+    grant?: { controlId: string; generation: number },
+  ): Promise<ScreenVncTicket> {
+    return this.request<ScreenVncTicket>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/screen/vnc-ticket`,
+      { method: "POST", body: JSON.stringify(grant ?? {}) },
     );
   }
 
-  async toggleLiveVoiceCascadeHud(sessionId: string, active: boolean): Promise<LiveVoiceSession> {
-    return this.request<LiveVoiceSession>(
-      `/api/v0/voice/live/${encodeURIComponent(sessionId)}/cascade-hud`,
-      { method: "PATCH", body: JSON.stringify({ active }) },
+  async setScreenTakeover(
+    botId: string,
+    input: ScreenTakeoverInput,
+  ): Promise<ScreenTakeoverResult> {
+    return this.request<ScreenTakeoverResult>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/screen/takeover`,
+      { method: "POST", body: JSON.stringify(input) },
     );
-  }
-
-  async stopLiveVoice(sessionId: string): Promise<void> {
-    await this.request<unknown>(`/api/v0/voice/live/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-    });
   }
 
   async listInferencePresets(): Promise<InferenceProviderPreset[]> {

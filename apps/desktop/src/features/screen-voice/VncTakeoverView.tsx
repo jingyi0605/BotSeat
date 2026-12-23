@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Hand, Monitor, ShieldCheck, Undo2 } from "lucide-react";
-import { Badge, Banner, Button, Card, SegmentedControl, Spinner } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
-import type { WorkspaceApi } from "../../lib/api-client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Hand, Maximize2, Minimize2, Monitor, RefreshCw, Undo2 } from "lucide-react";
+import { Badge, Button, IconButton, Spinner } from "../../components/ui";
+import { Tooltip } from "../../components/ui/Tooltip";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import { BotSeatApiError, type WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
-import type { VncTicketSession } from "../../lib/types";
 
 export interface VncTakeoverViewProps {
   api: WorkspaceApi | null;
@@ -15,20 +16,194 @@ export interface VncTakeoverViewProps {
   compact?: boolean;
 }
 
-type ResolutionOption = "1280x800" | "1440x900" | "1920x1080";
+/** Control lease held by the human viewer; bound to the VNC ticket so input is accepted. */
+interface ControlGrant {
+  controlId: string;
+  generation: number;
+}
 
-interface MinimalRfbHandle {
-  viewOnly: boolean;
-  scaleViewport: boolean;
-  resizeSession: boolean;
-  disconnect(): void;
-  addEventListener(type: string, listener: EventListener): void;
+type CanvasState =
+  | "checking"
+  | "notConfigured"
+  | "unassigned"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "unavailable";
+
+const SCREEN_BG = "#1b1d1f";
+
+function newControlId(): string {
+  return `human-${crypto.randomUUID()}`;
+}
+
+function toSocketUrl(base: string, path: string): string {
+  const origin = base || window.location.origin;
+  const url = new URL(path, origin.endsWith("/") ? origin : `${origin}/`);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.toString();
 }
 
 /**
- * One-time ticket VNC cloud desktop view supporting Observe -> Take Over -> Release.
- * Lazily code-splits `@novnc/novnc` via dynamic `import()` so initial bundle size
- * stays unaffected while live servers render a genuine RFB WebSocket canvas.
+ * Live noVNC canvas. Each (re)connection issues a fresh single-use ticket; passing a
+ * `grant` binds the ticket to the human control lease so the proxy forwards input.
+ * Retries with backoff while mounted, so a short network blip never needs a manual action.
+ */
+function VncCanvas({
+  api,
+  botId,
+  botName,
+  grant,
+  locale,
+  onState,
+}: {
+  api: WorkspaceApi;
+  botId: string;
+  botName: string;
+  grant: ControlGrant | null;
+  locale: Locale;
+  onState: (state: CanvasState, detail?: string) => void;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const onStateRef = useRef(onState);
+  onStateRef.current = onState;
+  const [demo, setDemo] = useState(false);
+  const controlId = grant?.controlId;
+  const generation = grant?.generation;
+
+  useEffect(() => {
+    let stopped = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+    let connection: { disconnect(): void } | null = null;
+    let delay = 500;
+    let established = false;
+
+    const retry = () => {
+      if (stopped || retryTimer) return;
+      onStateRef.current(established ? "reconnecting" : "connecting");
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void connect();
+      }, delay);
+      delay = Math.min(delay * 2, 5000);
+    };
+
+    const connect = async () => {
+      try {
+        const ticket = await api.issueVncTicket(
+          botId,
+          controlId !== undefined && generation !== undefined
+            ? { controlId, generation }
+            : undefined,
+        );
+        if (stopped) return;
+        if (ticket.path.startsWith("/demo/")) {
+          setDemo(true);
+          onStateRef.current("connected");
+          return;
+        }
+        setDemo(false);
+        if (!established) onStateRef.current("connecting");
+        const { default: RFB } = await import("@novnc/novnc");
+        if (stopped || !hostRef.current) return;
+        const url = toSocketUrl(api.getBaseUrl?.() ?? "", ticket.path);
+        const rfb = new RFB(hostRef.current, url, {
+          credentials: { password: ticket.password },
+          wsProtocols: ticket.protocols,
+        });
+        connection = rfb;
+        rfb.viewOnly = controlId === undefined;
+        rfb.scaleViewport = true;
+        rfb.resizeSession = false;
+        rfb.focusOnClick = true;
+        rfb.showDotCursor = false;
+        rfb.background = SCREEN_BG;
+        rfb.qualityLevel = 6;
+        rfb.compressionLevel = 2;
+        handshakeTimer = setTimeout(() => rfb.disconnect(), 12_000);
+        rfb.addEventListener("connect", () => {
+          if (stopped || connection !== rfb) return;
+          clearTimeout(handshakeTimer);
+          established = true;
+          delay = 500;
+          onStateRef.current("connected");
+          if (controlId !== undefined) rfb.focus();
+        });
+        rfb.addEventListener("disconnect", () => {
+          if (stopped || connection !== rfb) return;
+          clearTimeout(handshakeTimer);
+          connection = null;
+          retry();
+        });
+      } catch (cause) {
+        if (stopped) return;
+        if (cause instanceof BotSeatApiError) {
+          if (cause.code === "computer_not_configured") {
+            onStateRef.current("notConfigured");
+            return;
+          }
+          if (cause.code === "computer_not_assigned" || cause.code === "computer_not_found") {
+            onStateRef.current("unassigned");
+            return;
+          }
+        }
+        const status =
+          cause && typeof cause === "object" && "status" in cause
+            ? (cause as { status?: number }).status
+            : undefined;
+        // The computer is offline or not provisioned for this bot: retrying cannot help.
+        if (status === 401 || status === 403 || status === 404 || status === 503) {
+          onStateRef.current(
+            "unavailable",
+            cause instanceof Error ? cause.message : undefined,
+          );
+          return;
+        }
+        retry();
+      }
+    };
+
+    onStateRef.current("checking");
+    void connect();
+    return () => {
+      stopped = true;
+      clearTimeout(retryTimer);
+      clearTimeout(handshakeTimer);
+      connection?.disconnect();
+    };
+  }, [api, botId, controlId, generation]);
+
+  if (demo) {
+    return (
+      <div
+        className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center px-4"
+        style={{ background: SCREEN_BG }}
+        data-testid="vnc-demo-desktop"
+      >
+        <Monitor className="w-6 h-6 text-white/50" strokeWidth={1.5} />
+        <span className="text-micro text-white/60">{t("vncDemoDesktop")}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={hostRef}
+      data-testid="vnc-rfb-canvas"
+      className="absolute inset-0"
+      style={{ background: SCREEN_BG }}
+      role="application"
+      aria-label={botName}
+    />
+  );
+}
+
+/**
+ * Bot computer panel for the right inspector. Shows a read-only live preview as soon as it opens;
+ * clicking the preview opens the full-window viewer, where the owner can take control (bot
+ * pauses) or hand it back.
  */
 export function VncTakeoverView({
   api,
@@ -36,265 +211,327 @@ export function VncTakeoverView({
   botName,
   locale,
   enterprisePaused,
-  compact = false,
 }: VncTakeoverViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const [session, setSession] = useState<VncTicketSession | null>(null);
-  const [resolution, setResolution] = useState<ResolutionOption>("1440x900");
-  const [busy, setBusy] = useState(false);
-  const [rfbState, setRfbState] = useState<"idle" | "demo" | "connected" | "disconnected">("idle");
+  const [grant, setGrant] = useState<ControlGrant | null>(null);
+  const [canvasState, setCanvasState] = useState<CanvasState>("checking");
+  const [detail, setDetail] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const grantRef = useRef<ControlGrant | null>(null);
+  grantRef.current = grant;
+  const controlIdRef = useRef(newControlId());
+  /** Bumped whenever the bot changes, so late takeover responses can be recognised as stale. */
+  const epochRef = useRef(0);
 
-  const canvasHostRef = useRef<HTMLDivElement | null>(null);
-  const rfbRef = useRef<MinimalRfbHandle | null>(null);
+  const handleState = useCallback((state: CanvasState, info?: string) => {
+    setCanvasState(state);
+    setDetail(state === "unavailable" ? (info ?? null) : null);
+  }, []);
 
-  const isControlling = session?.state === "controlling";
-  const isDemoEndpoint = Boolean(session?.wsUrl.includes(".demo.local"));
+  const release = useCallback(
+    async (current: ControlGrant | null) => {
+      if (!api || !current) return;
+      await api
+        .setScreenTakeover(botId, {
+          active: false,
+          controlId: current.controlId,
+          generation: current.generation,
+        })
+        .catch(() => {
+          /* The proxy re-checks the lease; a stale release is ignored server-side. */
+        });
+    },
+    [api, botId],
+  );
 
-  // Lazily mount `@novnc/novnc` RFB canvas for real non-demo WebSocket tickets
+  // Closing the window also returns control (best effort; the page is going away).
   useEffect(() => {
-    rfbRef.current?.disconnect();
-    rfbRef.current = null;
+    const onHide = () => void release(grantRef.current);
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+  }, [release]);
 
-    if (!session) {
-      setRfbState("idle");
-      return;
+  // Leaving the full-screen viewer hands control back, as in OutcomeGo: the inline preview is
+  // read-only and the bot must not stay paused with no visible way to resume it.
+  const exitFullscreen = useCallback(() => {
+    // A takeover still in flight must be released when it lands (see `changeControl`).
+    epochRef.current += 1;
+    setFullscreen(false);
+    const current = grantRef.current;
+    if (current) {
+      setGrant(null);
+      void release(current);
     }
+  }, [release]);
 
-    if (isDemoEndpoint) {
-      setRfbState("demo");
-      return;
-    }
-
-    const hostEl = canvasHostRef.current;
-    if (!hostEl) return;
-
-    let cancelled = false;
-    void import("@novnc/novnc")
-      .then((mod) => {
-        if (cancelled || !canvasHostRef.current) return;
-        const RFBCtor = mod.default;
-        const rfb = new RFBCtor(canvasHostRef.current, session.wsUrl);
-        rfb.scaleViewport = true;
-        rfb.resizeSession = true;
-        rfb.viewOnly = session.state !== "controlling";
-        rfb.addEventListener("connect", () => {
-          if (!cancelled) setRfbState("connected");
-        });
-        rfb.addEventListener("disconnect", () => {
-          if (!cancelled) setRfbState("disconnected");
-        });
-        rfbRef.current = rfb;
-      })
-      .catch(() => {
-        if (!cancelled) setRfbState("disconnected");
-      });
-
+  // Switching bots or closing the panel hands control back to the bot.
+  useEffect(() => {
+    controlIdRef.current = newControlId();
+    epochRef.current += 1;
+    setPending(false);
+    setCanvasState("checking");
+    setGrant(null);
+    setError(null);
+    setFullscreen(false);
     return () => {
-      cancelled = true;
-      rfbRef.current?.disconnect();
-      rfbRef.current = null;
+      epochRef.current += 1;
+      void release(grantRef.current);
     };
-  }, [session?.ticketId, session?.wsUrl, isDemoEndpoint]);
+  }, [botId, release]);
 
-  // Synchronize RFB interactive pointer/keyboard permission with observe/controlling state
+  const missing = canvasState === "notConfigured" || canvasState === "unassigned";
   useEffect(() => {
-    if (rfbRef.current) {
-      rfbRef.current.viewOnly = !isControlling;
+    if (!missing) return;
+    setFullscreen(false);
+    if (grant) {
+      void release(grant);
+      setGrant(null);
     }
-  }, [isControlling]);
+  }, [missing, grant, release]);
 
-  const handleIssueTicket = async () => {
-    if (!api || enterprisePaused) return;
-    setBusy(true);
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") exitFullscreen();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreen, exitFullscreen]);
+
+  if (missing) {
+    return (
+      <p role="status" className="text-center text-caption text-[var(--text-tertiary)]">
+        {t(canvasState === "notConfigured" ? "vncNotConfigured" : "vncUnassigned")}
+      </p>
+    );
+  }
+
+  const checking = canvasState === "checking" && !fullscreen;
+  const controlling = grant !== null;
+  const ready = canvasState === "connected";
+
+  const changeControl = async () => {
+    if (!api || enterprisePaused || pending) return;
+    setPending(true);
+    setError(null);
+    const epoch = epochRef.current;
     try {
-      const issued = await api.issueVncTicket(botId);
-      setSession(issued);
-      if (
-        issued.resolution === "1280x800" ||
-        issued.resolution === "1440x900" ||
-        issued.resolution === "1920x1080"
-      ) {
-        setResolution(issued.resolution);
+      if (grant) {
+        // A failed release must not look like control was returned.
+        await api.setScreenTakeover(botId, {
+          active: false,
+          controlId: grant.controlId,
+          generation: grant.generation,
+        });
+        setGrant(null);
+      } else {
+        const controlId = controlIdRef.current;
+        const result = await api.setScreenTakeover(botId, {
+          active: true,
+          controlId,
+          force: true,
+        });
+        const taken = { controlId, generation: result.controlSession.generation };
+        if (epochRef.current !== epoch) {
+          // The bot changed (or the panel closed) while the request was in flight.
+          void api
+            .setScreenTakeover(botId, { active: false, ...taken })
+            .catch(() => undefined);
+          return;
+        }
+        setGrant(taken);
       }
+    } catch (cause) {
+      setError(cause instanceof Error && cause.message ? cause.message : t("vncTakeoverFailed"));
     } finally {
-      setBusy(false);
+      setPending(false);
     }
   };
 
-  const handleSwitchMode = async (mode: "take_over" | "release") => {
-    if (!api || !session || enterprisePaused) return;
-    setBusy(true);
-    try {
-      const next = await api.setVncControlMode(session.ticketId, mode);
-      setSession(next);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const statusBadge = (
+    <Badge
+      tone={canvasState === "unavailable" ? "danger" : controlling ? "warning" : "success"}
+      dot
+      pulse={ready}
+    >
+      {canvasState === "unavailable"
+        ? t("vncUnavailable")
+        : controlling
+          ? t("vncYouControl")
+          : t("vncWatching")}
+    </Badge>
+  );
 
-  const handleResolutionChange = async (nextRes: ResolutionOption) => {
-    setResolution(nextRes);
-    if (!api || enterprisePaused) return;
-    await api.updateServerRuntime({ cloudDesktopResolution: nextRes }).catch(() => {});
-    setSession((prev) => (prev ? { ...prev, resolution: nextRes } : prev));
+  const overlay =
+    canvasState === "connected" ? null : (
+      <div
+        className={`absolute inset-0 z-[2] flex flex-col items-center justify-center gap-2.5 px-4 text-center bg-[#1b1d1f]/85 text-white/70 ${
+          canvasState === "unavailable" ? "" : "pointer-events-none"
+        }`}
+      >
+        {canvasState === "unavailable" ? (
+          <>
+            <Monitor className="w-5 h-5 text-white/50" strokeWidth={1.5} />
+            <span className="text-caption text-white/80">{t("vncStreamDisconnectedTitle")}</span>
+            {detail && <span className="text-micro text-white/50 line-clamp-2">{detail}</span>}
+            <Button
+              variant="glass"
+              size="xs"
+              leftIcon={<RefreshCw strokeWidth={1.75} />}
+              onClick={() => setAttempt((n) => n + 1)}
+            >
+              {t("retry")}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Spinner size={18} />
+            <span className="text-micro">
+              {canvasState === "reconnecting" ? t("vncReconnecting") : t("vncConnecting")}
+            </span>
+          </>
+        )}
+      </div>
+    );
+
+  const controlButton = (
+    <Button
+      variant={controlling ? "secondary" : "primary"}
+      size="sm"
+      loading={pending}
+      disabled={enterprisePaused || (!controlling && !ready)}
+      leftIcon={controlling ? <Undo2 strokeWidth={1.75} /> : <Hand strokeWidth={1.75} />}
+      onClick={() => void changeControl()}
+    >
+      {controlling ? t("vncReleaseBtn") : t("vncTakeOverBtn")}
+    </Button>
+  );
+
+  const canvas = api ? (
+    <VncCanvas
+      key={`${botId}:${attempt}`}
+      api={api}
+      botId={botId}
+      botName={botName}
+      grant={grant}
+      locale={locale}
+      onState={handleState}
+    />
+  ) : null;
+
+  const openViewer = () => {
+    if (api) setFullscreen(true);
   };
 
   return (
-    <div
-      className={compact ? "space-y-3" : "flex-1 min-h-0 overflow-y-auto p-5"}
-      data-testid="vnc-takeover-panel"
-    >
-      <div className={compact ? "space-y-3" : "max-w-[920px] mx-auto space-y-4"}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Monitor className="w-4 h-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.75} />
-            <span className="text-h3 text-[var(--text-primary)] truncate">
-              {t("vncTitle")} · {session?.botName || botName}
-            </span>
+    <div className="flex flex-col gap-2" data-testid="vnc-takeover-panel">
+      {checking && (
+        <p role="status" className="text-center text-caption text-[var(--text-tertiary)]">
+          {t("vncChecking")}
+        </p>
+      )}
+      <div
+        hidden={checking}
+        className="bs-vnc-preview"
+        data-controlling={controlling || undefined}
+        style={{ background: SCREEN_BG }}
+      >
+        {fullscreen ? (
+          <div className="absolute inset-0 grid place-items-center text-micro text-white/60">
+            {t("vncInFullscreen")}
           </div>
-          {session && (
-            <Badge tone={isControlling ? "warning" : "success"} dot pulse>
-              {isControlling ? t("vncControllingMode") : t("vncObserveMode")}
-            </Badge>
-          )}
-        </div>
-
-        {rfbState === "disconnected" && session && (
-          <Banner
-            tone="danger"
-            heading={t("vncStreamDisconnectedTitle")}
-            icon={<AlertTriangle strokeWidth={1.75} />}
-            action={
-              <Button variant="secondary" size="xs" onClick={() => void handleIssueTicket()}>
-                {t("retry")}
-              </Button>
-            }
-          >
-            {t("vncStreamDisconnectedDesc")}
-          </Banner>
-        )}
-
-        {!session ? (
-          <Card className="p-5 text-center space-y-3">
-            <p className="text-body-sm text-[var(--text-secondary)]">{t("vncDisconnectedHint")}</p>
-            <Button
-              variant="primary"
-              size="sm"
-              loading={busy}
-              disabled={enterprisePaused}
-              leftIcon={<ShieldCheck strokeWidth={1.75} />}
-              onClick={() => void handleIssueTicket()}
-            >
-              {t("vncRequestTicketBtn")}
-            </Button>
-          </Card>
         ) : (
-          <Card className="p-3.5 space-y-3">
-            {/* Resolution switcher */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-micro text-[var(--text-tertiary)]">
-                {t("vncResolutionLabel")}
-              </span>
-              <SegmentedControl<ResolutionOption>
-                ariaLabel={t("vncResolutionLabel")}
-                size="xs"
-                value={resolution}
-                onChange={(val) => void handleResolutionChange(val)}
-                options={[
-                  { value: "1280x800", label: "1280×800" },
-                  { value: "1440x900", label: "1440×900" },
-                  { value: "1920x1080", label: "1920×1080" },
-                ]}
-              />
-            </div>
-
-            {/* Real `@novnc/novnc` RFB canvas host (or Demo preview surface) */}
-            <div
-              className={`rounded-[var(--radius-md)] border overflow-hidden transition-colors ${
-                isControlling
-                  ? "border-[var(--status-warning-fg)]"
-                  : "border-[var(--border-subtle)]"
-              }`}
-              style={{ background: "var(--code-block-bg)" }}
-            >
-              <div className="px-3 py-1.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 text-micro text-[var(--text-secondary)]">
-                <span className="truncate font-mono">{session.activeAppTitle}</span>
-                <span className="tabular-nums shrink-0">
-                  {session.resolution} · {session.fps} fps · {session.latencyMs} ms
-                </span>
-              </div>
-
-              {!isDemoEndpoint ? (
-                <div
-                  ref={canvasHostRef}
-                  data-testid="vnc-rfb-canvas"
-                  className={`${compact ? "h-[180px]" : "h-[360px]"} w-full bg-[var(--bg-canvas)] relative`}
-                />
-              ) : (
-                <div
-                  className={`${compact ? "h-[168px]" : "h-[320px]"} p-4 flex flex-col justify-between bg-[var(--bg-canvas)]`}
-                >
-                  <div className="flex items-center justify-between text-caption text-[var(--text-secondary)]">
-                    <span className="font-mono">Ticket: {session.ticketId}</span>
-                    <Badge tone={isControlling ? "warning" : "info"} size="sm">
-                      {isControlling ? t("vncInteractiveModeBadge") : t("vncViewOnlyModeBadge")}
-                    </Badge>
-                  </div>
-
-                  <div className="rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] p-3 text-body-sm text-[var(--text-primary)] space-y-1">
-                    <div className="font-medium">{session.currentStepLabel}</div>
-                    <div className="text-micro font-mono text-[var(--text-tertiary)] truncate">
-                      WS: {session.wsUrl}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between text-micro text-[var(--text-tertiary)]">
-                    <span>{t("vncCanvasDemoHint")}</span>
-                    {busy && <Spinner size={12} />}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {isControlling ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={busy}
-                  disabled={enterprisePaused}
-                  leftIcon={<Undo2 strokeWidth={1.75} />}
-                  onClick={() => void handleSwitchMode("release")}
-                >
-                  {t("vncReleaseBtn")}
-                </Button>
-              ) : (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={busy}
-                  disabled={enterprisePaused}
-                  leftIcon={<Hand strokeWidth={1.75} />}
-                  onClick={() => void handleSwitchMode("take_over")}
-                >
-                  {t("vncTakeOverBtn")}
-                </Button>
-              )}
-
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => {
-                  rfbRef.current?.disconnect();
-                  setSession(null);
+          <>
+            {canvas}
+            {api && canvasState !== "unavailable" && (
+              // Takes the click before noVNC does: the inline preview is always read-only.
+              <div
+                role="button"
+                tabIndex={0}
+                aria-label={t("vncOpenViewer")}
+                data-testid="vnc-preview-open"
+                className="bs-vnc-preview-hit"
+                onClick={openViewer}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    openViewer();
+                  }
                 }}
               >
-                {t("close")}
-              </Button>
-            </div>
-          </Card>
+                <span className="bs-vnc-preview-hint">
+                  <Maximize2 strokeWidth={1.9} />
+                  {t("vncOpenViewer")}
+                </span>
+              </div>
+            )}
+            {overlay}
+            {controlling && (
+              <span className="bs-vnc-preview-tag">
+                <Hand strokeWidth={2} />
+                {t("vncYouControl")}
+              </span>
+            )}
+          </>
         )}
       </div>
+
+      <p hidden={checking} className="text-micro text-[var(--text-tertiary)] text-center truncate">
+        {translateVars(locale, "vncCaption", { name: botName })}
+      </p>
+
+      {fullscreen &&
+        createPortal(
+          <div className="bs-vnc-viewer" data-testid="vnc-fullscreen">
+            <header className="bs-vnc-viewer-bar" data-tauri-drag-region="">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <Monitor
+                  className="w-4 h-4 shrink-0 text-[var(--text-secondary)]"
+                  strokeWidth={1.75}
+                />
+                <div className="min-w-0">
+                  <div className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+                    {translateVars(locale, "vncCaption", { name: botName })}
+                  </div>
+                  <div className="hidden sm:block truncate text-micro text-[var(--text-tertiary)]">
+                    {t("vncControlHint")}
+                  </div>
+                </div>
+              </div>
+              {statusBadge}
+              {controlButton}
+              <Tooltip content={t("vncExitFullscreen")}>
+                <IconButton
+                  label={t("vncExitFullscreen")}
+                  size="sm"
+                  nativeTitle={false}
+                  onClick={exitFullscreen}
+                >
+                  <Minimize2 strokeWidth={1.75} />
+                </IconButton>
+              </Tooltip>
+            </header>
+            {error && (
+              <p role="alert" className="bs-vnc-viewer-error">
+                {error}
+              </p>
+            )}
+            <main className="flex min-h-0 flex-1 items-center justify-center p-3 sm:p-5 [container-type:size]">
+              <div
+                className="bs-vnc-viewer-screen"
+                data-controlling={controlling || undefined}
+                style={{ width: "min(100cqw, 160cqh)", background: SCREEN_BG }}
+              >
+                {canvas}
+                {overlay}
+              </div>
+            </main>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

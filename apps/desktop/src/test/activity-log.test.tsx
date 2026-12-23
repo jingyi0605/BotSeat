@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import { botRosterPreview, formatRosterTime } from "../app/WorkspaceShell";
 import { BotActivityLog, defaultOpId, opLabelKey } from "../features/activity/BotActivityLog";
 import { BotThinkingSlot } from "../features/chat/ChatTranscript";
+import { describeRoutineSchedule } from "../features/workspace/InspectorActivity";
+import { translateVars } from "../i18n";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import type { ActivityLogOp, BotSummary, ClientBootstrapSnapshot } from "../lib/types";
 import { applyEventsToSnapshot } from "../stores/workspace";
@@ -128,11 +130,11 @@ describe("bot activity log", () => {
     expect(await modal.findByText("RecallMemory")).toBeTruthy();
     expect(modal.queryByText(/W51 周报已生成/)).toBeNull();
 
-    fireEvent.click(screen.getByText("每日 9:00 汇总预算消耗"));
-    expect(await screen.findByText(/HTTP 403 Forbidden/)).toBeTruthy();
     // Close, then open a failed run: its failing step is selected first.
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("activity-run-modal")).toBeNull());
+    fireEvent.click(screen.getByText("每日 9:00 汇总预算消耗"));
+    expect(await screen.findByText(/HTTP 403 Forbidden/)).toBeTruthy();
   });
 
   it("makes the chat status row open the activity log", () => {
@@ -148,5 +150,43 @@ describe("bot activity log", () => {
     );
     fireEvent.click(screen.getByTestId("bot-thinking-open"));
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("inspector scheduled tasks", () => {
+  const zh = (key: Parameters<typeof translateVars>[1], vars: Record<string, string | number>) =>
+    translateVars("zh-CN", key, vars);
+  const en = (key: Parameters<typeof translateVars>[1], vars: Record<string, string | number>) =>
+    translateVars("en-US", key, vars);
+  const cron = (...cronExpressions: string[]) => ({
+    id: "r",
+    name: "r",
+    scheduleKind: "cron" as const,
+    cronExpressions,
+    intervalSeconds: null,
+    enabled: true,
+    nextRunAt: null,
+  });
+
+  it("describes common schedules in plain words and keeps unusual cron text", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const atlas = await api.listBotRoutines("bot-atlas");
+    expect(atlas.map((r) => describeRoutineSchedule(r, "zh-CN", zh))).toEqual([
+      "工作日 8:30",
+      "每周五 16:00",
+    ]);
+    expect(describeRoutineSchedule(cron("30 8 * * 1-5"), "en-US", en)).toBe("On weekdays at 8:30 AM");
+    expect(describeRoutineSchedule(cron("0 9 * * *", "0 18 * * 0,6"), "zh-CN", zh)).toBe(
+      "每天 9:00 · 周末 18:00",
+    );
+    expect(describeRoutineSchedule(cron("0 10 1 * *"), "zh-CN", zh)).toBe("每月 1 日 10:00");
+    expect(describeRoutineSchedule(cron("*/15 * * * *"), "zh-CN", zh)).toBe("*/15 * * * *");
+    expect(
+      describeRoutineSchedule(
+        { ...cron(), scheduleKind: "interval", intervalSeconds: 14_400 },
+        "zh-CN",
+        zh,
+      ),
+    ).toBe("每 4 小时");
   });
 });

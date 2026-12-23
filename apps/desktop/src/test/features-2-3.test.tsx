@@ -1,10 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
-import { LiveVoicePanel } from "../features/screen-voice/LiveVoicePanel";
 import { VncTakeoverView } from "../features/screen-voice/VncTakeoverView";
 import { getVisibleSettingsTabs, SettingsModal, SettingsView } from "../features/settings/SettingsView";
 import { APP_MESSAGES } from "../i18n";
+import { BotSeatApiError, HttpWorkspaceApi } from "../lib/api-client";
 import { detectPreferredAudioFormat } from "../lib/audio-recorder";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { DEFAULT_HOST_PREFS, type HostBridge } from "../lib/host-bridge";
@@ -373,7 +373,135 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     expect(legacyWebKit.fallbackReason).toBe("legacy-webkit-mp4-fallback");
   });
 
-  it("drives VNC one-time ticket Observe -> Take Over -> Release and Live Voice + Cascade HUD", async () => {
+  it("distinguishes missing computers from connection errors when switching bots", async () => {
+    const failure = (status: number, code: string) =>
+      Response.json({ error: { code, message: "Raw server detail" } }, { status });
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(failure(503, "computer_not_configured"))
+      .mockResolvedValueOnce(failure(404, "computer_not_assigned"))
+      .mockResolvedValueOnce(failure(404, "computer_not_found"))
+      .mockResolvedValueOnce(failure(503, "computer_unreachable"))
+      .mockResolvedValueOnce(Response.json({ path: "/demo/desktop" }));
+    const api = new HttpWorkspaceApi({ baseUrl: window.location.origin, getToken: () => null, fetchImpl });
+    const panel = (id: string) => (
+      <VncTakeoverView api={api} botId={id} botName={id} locale="zh-CN" enterprisePaused={false} />
+    );
+    const { rerender } = render(panel("empty"));
+    expect(screen.getByTestId("vnc-rfb-canvas")).not.toBeVisible();
+    for (const [id, hint] of [
+      ["empty", "尚未配置专用电脑"],
+      ["unassigned", "此机器人尚未分配专用电脑"],
+      ["deleted", "此机器人尚未分配专用电脑"],
+    ]) {
+      rerender(panel(id));
+      expect(await screen.findByText(hint)).toBeVisible();
+      expect(screen.queryByTestId("vnc-rfb-canvas")).toBeNull();
+      expect(screen.queryByTestId("vnc-preview-open")).toBeNull();
+      expect(screen.queryByText("VNC 画面连接已断开")).toBeNull();
+      expect(screen.queryByText("Raw server detail")).toBeNull();
+      expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    }
+    rerender(panel("offline"));
+    expect(await screen.findByText("VNC 画面连接已断开")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByTestId("vnc-demo-desktop")).toBeVisible();
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
+  it("closes the viewer and releases control if the bot loses its assignment", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const takeover = vi.spyOn(api, "setScreenTakeover");
+    render(
+      <TooltipProvider>
+        <VncTakeoverView api={api} botId="atlas" botName="Atlas" locale="en-US" enterprisePaused={false} />
+      </TooltipProvider>,
+    );
+    await screen.findByTestId("vnc-demo-desktop");
+    fireEvent.click(screen.getByTestId("vnc-preview-open"));
+    const viewer = await screen.findByTestId("vnc-fullscreen");
+    await within(viewer).findByTestId("vnc-demo-desktop");
+    vi.spyOn(api, "issueVncTicket").mockRejectedValueOnce(
+      new BotSeatApiError({ status: 404, code: "computer_not_assigned", message: "Unassigned" }),
+    );
+    fireEvent.click(within(viewer).getByRole("button", { name: "Take Over" }));
+    expect(await screen.findByText("No dedicated computer is assigned to this bot.")).toBeVisible();
+    expect(screen.queryByTestId("vnc-fullscreen")).toBeNull();
+    expect(takeover).toHaveBeenLastCalledWith("atlas", expect.objectContaining({ active: false }));
+  });
+
+  it("returns control to the bot when the viewer closes or the panel unmounts while controlling", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const takeover = vi.spyOn(api, "setScreenTakeover");
+    const { unmount } = render(
+      <TooltipProvider>
+        <VncTakeoverView
+          api={api}
+          botId="bot-atlas"
+          botName="项目管家 Atlas"
+          locale="zh-CN"
+          enterprisePaused={false}
+        />
+      </TooltipProvider>,
+    );
+    await screen.findByTestId("vnc-demo-desktop");
+    fireEvent.click(screen.getByRole("button", { name: "点击放大查看，可接管控制" }));
+    const viewer = await screen.findByTestId("vnc-fullscreen");
+    fireEvent.click(within(viewer).getByRole("button", { name: "接管控制" }));
+    await within(viewer).findByText("你正在控制");
+
+    // Escape closes the viewer and must release the lease.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(takeover).toHaveBeenLastCalledWith("bot-atlas", expect.objectContaining({ active: false })),
+    );
+    await waitFor(() => expect(screen.queryByTestId("vnc-fullscreen")).toBeNull());
+
+    // Take over again, then unmount: the cleanup releases too.
+    fireEvent.click(await screen.findByRole("button", { name: "点击放大查看，可接管控制" }));
+    fireEvent.click(within(await screen.findByTestId("vnc-fullscreen")).getByRole("button", { name: "接管控制" }));
+    await screen.findByText("你正在控制");
+    takeover.mockClear();
+    unmount();
+    expect(takeover).toHaveBeenCalledWith("bot-atlas", expect.objectContaining({ active: false }));
+  });
+
+  it("releases a takeover that lands after the viewer was already closed", async () => {
+    const api = new DemoWorkspaceApi("enterprise");
+    const real = api.setScreenTakeover.bind(api);
+    let resolveTakeover: (() => void) | undefined;
+    const takeover = vi
+      .spyOn(api, "setScreenTakeover")
+      .mockImplementationOnce(
+        (botId, input) =>
+          new Promise((resolve) => {
+            resolveTakeover = () => resolve(real(botId, input));
+          }),
+      );
+    render(
+      <TooltipProvider>
+        <VncTakeoverView
+          api={api}
+          botId="bot-atlas"
+          botName="项目管家 Atlas"
+          locale="zh-CN"
+          enterprisePaused={false}
+        />
+      </TooltipProvider>,
+    );
+    await screen.findByTestId("vnc-demo-desktop");
+    fireEvent.click(screen.getByRole("button", { name: "点击放大查看，可接管控制" }));
+    const viewer = await screen.findByTestId("vnc-fullscreen");
+    fireEvent.click(within(viewer).getByRole("button", { name: "接管控制" }));
+    // Escape before the server answers, then let the takeover land.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("vnc-fullscreen")).toBeNull());
+    resolveTakeover?.();
+    await waitFor(() =>
+      expect(takeover).toHaveBeenLastCalledWith("bot-atlas", expect.objectContaining({ active: false })),
+    );
+  });
+
+  it("drives the bot computer panel Preview click -> Viewer -> Take Over -> Release", async () => {
     const api = new DemoWorkspaceApi("enterprise");
 
     const { unmount } = render(
@@ -388,34 +516,34 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       </TooltipProvider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "签发一次性 Ticket" }));
-    await screen.findByText("只读观察中");
+    // The panel connects on open (read-only); the demo adapter renders a simulated desktop.
+    await screen.findByTestId("vnc-demo-desktop");
+    expect(screen.getByText("项目管家 Atlas的专用电脑")).toBeTruthy();
+    // Inline controls are gone: take over / full screen only live in the viewer.
+    expect(screen.queryByRole("button", { name: "接管控制" })).toBeNull();
+    expect(screen.queryByText("仅观看")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "接管控制" }));
-    await screen.findByText("人工接管中");
+    // Keyboard activation of the preview opens the full viewer; the inline canvas unmounts.
+    const preview = screen.getByRole("button", { name: "点击放大查看，可接管控制" });
+    fireEvent.keyDown(preview, { key: "Enter" });
+    const viewer = await screen.findByTestId("vnc-fullscreen");
+    expect(screen.getByText("已在全屏窗口中查看")).toBeTruthy();
+    expect(screen.getAllByTestId("vnc-demo-desktop")).toHaveLength(1);
+    await within(viewer).findByText("仅观看");
 
-    fireEvent.click(screen.getByRole("button", { name: "释放交回 Bot" }));
-    await screen.findByText("只读观察中");
+    fireEvent.click(within(viewer).getByRole("button", { name: "接管控制" }));
+    await within(viewer).findByText("你正在控制");
+
+    fireEvent.click(within(viewer).getByRole("button", { name: "释放交回 Bot" }));
+    await within(viewer).findByText("仅观看");
+
+    // Leaving the viewer restores the inline preview, which a click reopens.
+    fireEvent.click(within(viewer).getByRole("button", { name: "退出全屏" }));
+    await waitFor(() => expect(screen.queryByTestId("vnc-fullscreen")).toBeNull());
+    await screen.findByTestId("vnc-demo-desktop");
+    fireEvent.click(screen.getByRole("button", { name: "点击放大查看，可接管控制" }));
+    await screen.findByTestId("vnc-fullscreen");
     unmount();
-
-    render(
-      <TooltipProvider>
-        <LiveVoicePanel api={api} channelId="chan-warroom" locale="zh-CN" enterprisePaused={false} />
-      </TooltipProvider>,
-    );
-
-    fireEvent.click(screen.getByRole("radio", { name: "群聊接力语音" }));
-    fireEvent.click(screen.getByRole("button", { name: "开启实时语音" }));
-    await screen.findByText(/群聊实时语音已连通/);
-
-    fireEvent.click(screen.getByRole("button", { name: "打断 Bot" }));
-    await screen.findByText(/已发起语音打断/);
-
-    fireEvent.click(screen.getByRole("switch", { name: "级联流式控屏 HUD" }));
-    await screen.findByTestId("cascade-screen-hud");
-
-    fireEvent.click(screen.getByRole("button", { name: "结束通话" }));
-    await screen.findByRole("button", { name: "开启实时语音" });
   });
 
   it("enforces 100% zh-CN / en-US i18n key symmetry, zero hardcoded CJK in UI/features, and zero cross-feature imports", () => {
