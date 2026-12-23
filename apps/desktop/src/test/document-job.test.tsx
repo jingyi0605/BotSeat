@@ -67,7 +67,7 @@ describe("Sandboxed desktop document processing", () => {
     const f = fixture();
     f.desktopJob.mockResolvedValueOnce({ devices: [] });
     render(f.card({ ...job, webApproval: true }));
-    await screen.findByText(/No online computers/);
+    await screen.findByText(/No online desktop computers/);
     expect(screen.getByRole("button", { name: "Allow" })).toBeDisabled();
     fireEvent.click(screen.getByText("Decline"));
     await screen.findByText("Declined");
@@ -75,22 +75,31 @@ describe("Sandboxed desktop document processing", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("does not offer web approval on a desktop with control off", async () => {
+  it("advertises an online desktop even with auto-run off and executes only web-approved jobs", async () => {
     const f = fixture();
     f.readPrefs.mockResolvedValue({ localComputerControl: {} });
-    f.api.desktopRunner = vi.fn();
-    render(<DocumentJobProvider api={f.api} bridge={f.bridge} scope="scope" channelEvents={0}>
+    vi.mocked(invoke).mockResolvedValueOnce("Studio Mac").mockResolvedValueOnce(output);
+    const runner = vi.fn().mockResolvedValue({ ids: ["ignored-local"], assigned: ["mid"] });
+    f.api.desktopRunner = runner;
+    f.desktopJob.mockResolvedValueOnce({ receipt: "valid", job: { ...job, webApproval: true, state: "approved" } });
+    const view = render(<DocumentJobProvider api={f.api} bridge={f.bridge} scope="scope" channelEvents={0}>
       {f.card({ ...job, webApproval: true })}
     </DocumentJobProvider>);
     await screen.findByText("Awaiting confirmation on the web");
     expect(screen.queryByRole("button")).toBeNull();
-    expect(f.api.desktopRunner).not.toHaveBeenCalled();
-    expect(invoke).not.toHaveBeenCalled();
+    await waitFor(() => expect(f.desktopJob).toHaveBeenLastCalledWith("mid", "complete", "valid", output));
+    const key = runner.mock.calls[0][0].key;
+    expect(runner).toHaveBeenCalledWith({ key, name: "Studio Mac" });
+    expect(f.desktopJob).toHaveBeenCalledWith("mid", "assigned", { runnerKey: key });
+    expect(f.desktopJob).not.toHaveBeenCalledWith("ignored-local", "auto");
+    expect(invoke).toHaveBeenCalledWith("run_document_job", expect.objectContaining({ automaticScope: null }));
+    view.unmount();
+    expect(runner).toHaveBeenLastCalledWith({ key });
   });
 
   it("advertises the enabled computer and runs a web assignment without a local prompt", async () => {
     const f = fixture();
-    vi.mocked(invoke).mockResolvedValueOnce("Studio Mac");
+    vi.mocked(invoke).mockResolvedValueOnce("Studio Mac").mockResolvedValueOnce(output);
     const runner = vi.fn().mockResolvedValue({ ids: [], assigned: ["mid"] });
     f.api.desktopRunner = runner;
     f.desktopJob.mockResolvedValueOnce({ receipt: "valid", job: { ...job, webApproval: true, state: "approved" } });
@@ -101,7 +110,7 @@ describe("Sandboxed desktop document processing", () => {
     const key = runner.mock.calls[0][0].key;
     expect(runner).toHaveBeenCalledWith({ key, name: "Studio Mac", after: 5 });
     expect(f.desktopJob).toHaveBeenCalledWith("mid", "assigned", { runnerKey: key });
-    expect(invoke).toHaveBeenCalledWith("run_document_job", expect.objectContaining({ automaticScope: "scope" }));
+    expect(invoke).toHaveBeenCalledWith("run_document_job", expect.objectContaining({ automaticScope: null }));
     expect(screen.queryByRole("button")).toBeNull();
     view.unmount();
     expect(runner).toHaveBeenLastCalledWith({ key });

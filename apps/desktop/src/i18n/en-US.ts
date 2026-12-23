@@ -18,7 +18,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   documentWebConfirm: "Use “{device}” to perform this action?",
   documentWebWaiting: "Awaiting confirmation on the web",
   documentSearching: "Finding online computers…",
-  documentNotOnline: "No online computers have local control enabled. Available computers will appear automatically.",
+  documentNotOnline: "No online desktop computers found. Sign in to the Windows or macOS desktop app and it will appear automatically.",
   documentUnavailable: "Device unavailable. Select an online computer again.",
   documentSelectDevice: "Select an online computer",
   documentApproved: "Approved. Waiting for “{device}” to pick up the job",

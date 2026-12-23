@@ -16,7 +16,7 @@ export const ZH_CN = {
   documentWebConfirm: "是否使用「{device}」执行此操作？",
   documentWebWaiting: "等待在 Web 端确认",
   documentSearching: "正在查找在线电脑…",
-  documentNotOnline: "没有已开启本地电脑控制的在线电脑。电脑上线后会自动显示。",
+  documentNotOnline: "没有可用的在线电脑。登录 Windows 或 macOS 桌面客户端后会自动显示。",
   documentUnavailable: "设备不可用，请重新选择在线电脑。",
   documentSelectDevice: "选择在线电脑",
   documentApproved: "已允许，等待「{device}」领取任务",

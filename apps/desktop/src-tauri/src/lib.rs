@@ -142,6 +142,8 @@ pub fn run() {
             screenbot::macos_tap::start_macos_chord_listener(app.handle().clone());
             botdock::macos_drag::start_global_drag_monitor(app.handle().clone());
             botdock::windows_drag::start_windows_drag_monitor(app.handle().clone());
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            document_job::start_runner_ticker(app.handle().clone());
 
             // Low-overhead 30s housekeeper: wakes snoozed BotDock and destroys idle ScreenBot overlay (>2 min)
             let app_handle = app.handle().clone();

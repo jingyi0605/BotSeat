@@ -7,7 +7,7 @@ mod sandbox;
 mod sandbox;
 use crate::{
     error::{DesktopError, DesktopResult},
-    window::ensure_main_window,
+    window::{MAIN_WINDOW_LABEL, ensure_main_window},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -17,7 +17,26 @@ use std::{
     process::Stdio,
     time::Duration,
 };
+use tauri::{Emitter, Manager};
 use tokio::{fs, process::Command};
+
+pub const RUNNER_TICK_EVENT: &str = "desktop-job-tick";
+
+/// Drives periodic desktop runner heartbeats from the native Tokio runtime so
+/// macOS WKWebView background/occluded timer clamping cannot drop online presence.
+pub fn start_runner_ticker(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Some(win) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                let _ = win.emit(RUNNER_TICK_EVENT, ());
+            }
+        }
+    });
+}
 
 const LIMIT: usize = 32 * 1024 * 1024;
 

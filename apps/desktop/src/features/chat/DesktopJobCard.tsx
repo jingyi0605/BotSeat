@@ -43,7 +43,7 @@ interface Control {
 export const LocalControl = createContext<Control>({ ready: true, outcomes: {} });
 
 async function execute(
-  api: WorkspaceApi, id: string, automatic?: { scope: string; after: number; active: () => boolean; runnerKey?: string },
+  api: WorkspaceApi, id: string, automatic?: { scope: string; after?: number; active: () => boolean; runnerKey?: string },
 ): Promise<Outcome> {
   if (!api.desktopJob) return { state: "failed" };
   let receipt: string | undefined;
@@ -54,7 +54,7 @@ async function execute(
     receipt = claim.receipt;
     const job = claim.job;
     if (!receipt || !isJob(job) || !!job.webApproval !== !!automatic?.runnerKey ||
-        (automatic && !job.webApproval && !(Number(claim.sequence) > automatic.after))) {
+        (automatic && !job.webApproval && (automatic.after == null || !(Number(claim.sequence) > automatic.after)))) {
       throw new Error("Invalid desktop job");
     }
     const inputs = await Promise.all(job.inputs.map(async (file) => ({
@@ -64,7 +64,7 @@ async function execute(
     if (automatic && !automatic.active()) throw new Error("Local computer control is disabled");
     const bytes = await invoke<ArrayBuffer>("run_document_job", {
       job: { ...job, inputs },
-      automaticScope: automatic?.scope ?? null,
+      automaticScope: automatic && !automatic.runnerKey ? automatic.scope : null,
     });
     await api.desktopJob(id, "complete", receipt, bytes);
     return { state: "completed" };
@@ -85,11 +85,14 @@ interface ProviderProps {
   children: ReactNode;
 }
 
-// Keep the runner at workspace level so it also receives jobs from inactive chats.
+// Keep the runner at workspace level so online desktops always advertise to Web
+// and also receive jobs from inactive chats when auto-execution is enabled.
 export function DocumentJobProvider({ api, bridge, scope, channelEvents, children }: ProviderProps) {
   const available = !!scope && supported() && !!api?.pendingDesktopJobs;
   const [ready, setReady] = useState(!available);
   const [after, setAfter] = useState<number>();
+  const afterRef = useRef<number | undefined>(after);
+  afterRef.current = after;
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
   const wake = useRef<() => void>(() => {});
 
@@ -113,11 +116,12 @@ export function DocumentJobProvider({ api, bridge, scope, channelEvents, childre
       delete scopes[scope];
     }
     await bridge.writePrefs({ localComputerControl: scopes });
+    afterRef.current = scopes[scope];
     setAfter(scopes[scope]);
   }
 
   useEffect(() => {
-    if (!available || !scope || after == null || !api?.pendingDesktopJobs) return;
+    if (!available || !ready || !scope || !api?.pendingDesktopJobs) return;
     const key = crypto.randomUUID();
     let name: string | undefined;
     let stopped = false;
@@ -133,45 +137,83 @@ export function DocumentJobProvider({ api, bridge, scope, channelEvents, childre
       try {
         do {
           again = false;
+          const currentAfter = afterRef.current;
           let result: { ids: string[]; assigned?: string[] };
           if (api.desktopRunner) {
             name ??= await invoke<string>("document_device_name");
             if (!active()) return;
             try {
-              result = await api.desktopRunner({ key, name, after });
+              result = await api.desktopRunner({
+                key,
+                name,
+                ...(currentAfter != null ? { after: currentAfter } : {}),
+              });
             } catch (error) {
               // Servers predating Web approval only support local discovery.
               if ((error as { status?: number }).status !== 404) throw error;
-              result = await api.pendingDesktopJobs!(after);
+              result = currentAfter != null ? await api.pendingDesktopJobs!(currentAfter) : { ids: [] };
             }
+          } else if (currentAfter != null) {
+            result = await api.pendingDesktopJobs!(currentAfter);
           } else {
-            result = await api.pendingDesktopJobs!(after);
+            result = { ids: [] };
           }
-          const assigned = new Set(result.assigned);
-          for (const id of [...assigned, ...result.ids]) {
+          for (const id of result.assigned ?? []) {
             if (!active()) return;
             update(id, { state: "running" });
-            const outcome = await execute(api, id, { scope, after, active, runnerKey: assigned.has(id) ? key : undefined });
+            const outcome = await execute(api, id, { scope, active, runnerKey: key });
             update(id, outcome);
           }
+          if (currentAfter != null) {
+            for (const id of result.ids) {
+              if (!active() || afterRef.current !== currentAfter) return;
+              update(id, { state: "running" });
+              const outcome = await execute(api, id, {
+                scope,
+                after: currentAfter,
+                active: () => !stopped && afterRef.current === currentAfter,
+              });
+              update(id, outcome);
+            }
+          }
         } while (again && active());
-      } catch {
+      } catch (err) {
         // Offline clients retry discovery on reconnect without replaying claimed jobs.
+        console.warn("[desktop-job] runner heartbeat failed:", err);
       } finally {
         busy = false;
       }
     };
-    wake.current = () => { void drain(); };
-    const timer = setInterval(wake.current, 5000);
+    const trigger = () => { void drain(); };
+    wake.current = trigger;
+    const timer = setInterval(trigger, 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") trigger();
+    };
+    window.addEventListener("online", trigger);
+    window.addEventListener("focus", trigger);
+    document.addEventListener("visibilitychange", onVisibility);
+    let unlistenNativeTick: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => listen("desktop-job-tick", trigger))
+      .then((unlisten) => {
+        if (stopped) unlisten();
+        else unlistenNativeTick = unlisten;
+      })
+      .catch(() => {});
     return () => {
       stopped = true;
       wake.current = () => {};
       clearInterval(timer);
+      window.removeEventListener("online", trigger);
+      window.removeEventListener("focus", trigger);
+      document.removeEventListener("visibilitychange", onVisibility);
+      unlistenNativeTick?.();
       void api.desktopRunner?.({ key }).catch(() => {});
     };
-  }, [available, api, scope, after]);
+  }, [available, ready, api, scope]);
 
-  useEffect(() => { wake.current(); }, [channelEvents, available, api, scope, after]);
+  useEffect(() => { wake.current(); }, [channelEvents, available, ready, api, scope, after]);
   return (
     <LocalControl.Provider value={{ ready, after, outcomes, setEnabled: available ? setEnabled : undefined }}>
       {children}
