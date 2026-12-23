@@ -17,10 +17,14 @@ import type {
   ChatMessage,
   ClientBootstrapSnapshot,
   CloudComputerTelemetryItem,
+  ComposioAppSummary,
+  ComposioInitiateResult,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
+  ConnectComposioInput,
   ConnectInferenceProviderInput,
+  ConnectPipedreamInput,
   ConfigureConnectionRequest,
   CreateBotInput,
   CreateBotResult,
@@ -41,16 +45,23 @@ import type {
   InferenceSelection,
   InferenceSettingsView,
   InferenceTestResult,
+  InstallOnlineAppInput,
   LibraryItem,
   LoginResponse,
+  ManagedCatalogConfigUpdate,
+  ManagedCatalogConfigView,
   ManualPluginAuthRequest,
   ModelProviderItem,
   NotificationPreferencesView,
+  OnlineDirectoryApp,
+  OnlineDirectoryPage,
   OutcomeAutoAcceptRuleView,
   OutcomeDecision,
   OutcomeRecord,
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
+  PipedreamAppSummary,
+  PipedreamConnectTokenResult,
   PluginCenterSnapshot,
   PluginConnection,
   PluginConnectionConfiguration,
@@ -2430,6 +2441,292 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     this.pluginCenter.tools.unshift({
       name: `${kind}.${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "_")}.call`,
       source: kind === "openapi" ? "OpenAPI" : "MCP",
+      access: "write",
+      catalogMode: "auto",
+      approval: "ask",
+    });
+    return structuredClone(this.pluginCenter);
+  }
+
+  private managedCatalogConfig: ManagedCatalogConfigView = {
+    pipedream: {
+      configured: false,
+      source: "none",
+      projectId: "",
+      clientId: "",
+      hasClientSecret: false,
+      environment: "production",
+      apiBaseUrl: "https://api.pipedream.com",
+      remoteMcpUrl: "https://remote.mcp.pipedream.net/v3",
+    },
+    composio: {
+      configured: false,
+      source: "none",
+      mode: "personal_mcp",
+      hasApiKey: false,
+      mcpUrl: "https://connect.composio.dev/mcp",
+      apiBaseUrl: "https://backend.composio.dev/api/v2",
+    },
+  };
+
+  async getManagedCatalogConfig(): Promise<ManagedCatalogConfigView> {
+    return structuredClone(this.managedCatalogConfig);
+  }
+
+  async saveManagedCatalogConfig(
+    patch: ManagedCatalogConfigUpdate,
+  ): Promise<ManagedCatalogConfigView> {
+    if (patch.pipedream) {
+      if (patch.pipedream.clear) {
+        this.managedCatalogConfig.pipedream = {
+          configured: false,
+          source: "none",
+          projectId: "",
+          clientId: "",
+          hasClientSecret: false,
+          environment: "production",
+          apiBaseUrl: "https://api.pipedream.com",
+          remoteMcpUrl: "https://remote.mcp.pipedream.net/v3",
+        };
+      } else {
+        this.managedCatalogConfig.pipedream = {
+          ...this.managedCatalogConfig.pipedream,
+          configured: true,
+          source: "saved",
+          projectId: patch.pipedream.projectId ?? this.managedCatalogConfig.pipedream.projectId,
+          clientId: patch.pipedream.clientId ?? this.managedCatalogConfig.pipedream.clientId,
+          hasClientSecret:
+            Boolean(patch.pipedream.clientSecret) ||
+            this.managedCatalogConfig.pipedream.hasClientSecret,
+          environment:
+            patch.pipedream.environment ?? this.managedCatalogConfig.pipedream.environment,
+        };
+      }
+    }
+    if (patch.composio) {
+      if (patch.composio.clear) {
+        this.managedCatalogConfig.composio = {
+          configured: false,
+          source: "none",
+          mode: "personal_mcp",
+          hasApiKey: false,
+          mcpUrl: "https://connect.composio.dev/mcp",
+          apiBaseUrl: "https://backend.composio.dev/api/v2",
+        };
+      } else {
+        this.managedCatalogConfig.composio = {
+          ...this.managedCatalogConfig.composio,
+          configured: true,
+          source: "saved",
+          mode: patch.composio.mode ?? this.managedCatalogConfig.composio.mode,
+          hasApiKey:
+            Boolean(patch.composio.apiKey) || this.managedCatalogConfig.composio.hasApiKey,
+          mcpUrl: patch.composio.mcpUrl ?? this.managedCatalogConfig.composio.mcpUrl,
+          apiBaseUrl: patch.composio.apiBaseUrl ?? this.managedCatalogConfig.composio.apiBaseUrl,
+        };
+      }
+    }
+    return structuredClone(this.managedCatalogConfig);
+  }
+
+  async getOnlineDirectory(params?: {
+    q?: string;
+    cursor?: string;
+    limit?: number;
+  }): Promise<OnlineDirectoryPage> {
+    const installedIds = new Set(this.pluginCenter.plugins.map((p) => p.id));
+    const catalog: OnlineDirectoryApp[] = [
+      {
+        id: "mcp-registry:com.notion/mcp",
+        source: "mcp_registry",
+        title: "Notion",
+        description: "搜索、阅读和整理你的 Notion 笔记与知识库页面。",
+        version: "1.0.0",
+        websiteUrl: "https://www.notion.so/profile/integrations",
+        installKind: "remote_key",
+        endpointUrl: "https://mcp.notion.com/mcp",
+        fields: [
+          {
+            key: "header:Authorization",
+            label: "Notion API Key",
+            description: "在 Notion Integrations 页面创建的密钥",
+            target: "header",
+            headerName: "Authorization",
+            valueTemplate: "Bearer {notion_api_key}",
+            required: true,
+            secret: true,
+          },
+        ],
+        installed: installedIds.has("custom-mcp.com-notion-mcp"),
+      },
+      {
+        id: "mcp-registry:ai.context7/docs",
+        source: "mcp_registry",
+        title: "Context7 Docs",
+        description: "免密钥实时查询主流开源框架与 SDK 的最新官方文档。",
+        version: "1.0.0",
+        websiteUrl: "https://context7.com",
+        installKind: "remote_free",
+        endpointUrl: "https://mcp.context7.com/mcp",
+        fields: [],
+        installed: installedIds.has("custom-mcp.ai-context7-docs"),
+      },
+      {
+        id: "mcp-registry:com.linear/linear",
+        source: "mcp_registry",
+        title: "Linear",
+        description: "查看、创建和更新团队需求、缺陷与迭代进度。",
+        version: "1.0.0",
+        websiteUrl: "https://linear.app/settings/api",
+        installKind: "remote_key",
+        endpointUrl: "https://mcp.linear.app/mcp",
+        fields: [
+          {
+            key: "header:Authorization",
+            label: "Linear API Key",
+            description: "在 Linear 设置 → API 中生成的 Personal API Key",
+            target: "header",
+            headerName: "Authorization",
+            valueTemplate: "Bearer {linear_api_key}",
+            required: true,
+            secret: true,
+          },
+        ],
+        installed: installedIds.has("custom-mcp.com-linear-linear"),
+      },
+    ];
+    const q = params?.q?.trim().toLowerCase();
+    const filtered = q
+      ? catalog.filter(
+          (a) =>
+            a.title.toLowerCase().includes(q) ||
+            a.description.toLowerCase().includes(q) ||
+            a.id.toLowerCase().includes(q),
+        )
+      : catalog;
+    return {
+      items: filtered,
+      nextCursor: null,
+      hasMore: false,
+      sources: ["mcp_registry"],
+    };
+  }
+
+  async installOnlineApp(input: InstallOnlineAppInput): Promise<PluginCenterSnapshot> {
+    const slug = input.app.id
+      .replace(/^mcp-registry:/, "")
+      .replace(/[^a-z0-9]+/gi, "-")
+      .toLowerCase();
+    const id = `custom-mcp.${slug}`;
+    if (!this.pluginCenter.plugins.some((p) => p.id === id)) {
+      this.pluginCenter.plugins.unshift({
+        id,
+        name: input.app.title,
+        source: input.app.source === "pipedream" ? "pipedream" : input.app.source === "composio" ? "composio" : "mcp",
+        description: input.app.description,
+        installed: true,
+        connected: true,
+        authKind: input.app.fields.length > 0 ? "api_key" : "none",
+        category: "custom",
+        connectionStatus: "ready",
+        logoUrl: input.app.iconUrl ?? null,
+        toolCount: 3,
+        version: input.app.version,
+      });
+    }
+    return structuredClone(this.pluginCenter);
+  }
+
+  async listPipedreamApps(query?: string): Promise<PipedreamAppSummary[]> {
+    const demo: PipedreamAppSummary[] = [
+      { nameSlug: "slack", name: "Slack", description: "Team messaging & channels", authType: "oauth" },
+      { nameSlug: "notion", name: "Notion", description: "Docs, wikis & databases", authType: "oauth" },
+      { nameSlug: "github", name: "GitHub", description: "Repositories, issues & PRs", authType: "oauth" },
+      { nameSlug: "linear", name: "Linear", description: "Issue tracking & projects", authType: "oauth" },
+      { nameSlug: "gmail", name: "Gmail", description: "Email read & draft actions", authType: "oauth" },
+      { nameSlug: "google_sheets", name: "Google Sheets", description: "Spreadsheets & rows", authType: "oauth" },
+    ];
+    const q = query?.trim().toLowerCase();
+    return q
+      ? demo.filter(
+          (a) =>
+            a.nameSlug.includes(q) ||
+            a.name.toLowerCase().includes(q) ||
+            (a.description ?? "").toLowerCase().includes(q),
+        )
+      : demo;
+  }
+
+  async createPipedreamConnectToken(appSlug?: string): Promise<PipedreamConnectTokenResult> {
+    return {
+      token: "demo_pd_token",
+      connectLinkUrl: `https://pipedream.com/_static/connect.html?token=demo${appSlug ? `&app=${encodeURIComponent(appSlug)}` : ""}`,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+    };
+  }
+
+  async listComposioApps(query?: string): Promise<ComposioAppSummary[]> {
+    const demo: ComposioAppSummary[] = [
+      { key: "GITHUB", name: "GitHub", description: "Repos, issues and pull requests" },
+      { key: "NOTION", name: "Notion", description: "Pages and databases" },
+      { key: "SLACK", name: "Slack", description: "Messages and channels" },
+      { key: "LINEAR", name: "Linear", description: "Issues and cycles" },
+    ];
+    const q = query?.trim().toLowerCase();
+    return q
+      ? demo.filter(
+          (a) => a.key.toLowerCase().includes(q) || a.name.toLowerCase().includes(q),
+        )
+      : demo;
+  }
+
+  async initiateComposioConnection(appKey: string): Promise<ComposioInitiateResult> {
+    return { redirectUrl: `https://app.composio.dev/apps/${encodeURIComponent(appKey)}` };
+  }
+
+  async connectPipedream(input: ConnectPipedreamInput): Promise<PluginCenterSnapshot> {
+    const slug = input.appSlug.trim() || "app";
+    this.pluginCenter.plugins.unshift({
+      id: `pipedream.${slug}`,
+      name: `Pipedream: ${slug}`,
+      source: "pipedream",
+      description: `Pipedream Connect 远程 MCP 连接器（${slug}）。`,
+      installed: true,
+      connected: true,
+      authKind: "api_key",
+      category: "custom",
+      connectionStatus: "ready",
+      toolCount: 1,
+      version: "1.0.0",
+    });
+    this.pluginCenter.tools.unshift({
+      name: `pipedream.${slug}:run`,
+      source: "Pipedream",
+      access: "write",
+      catalogMode: "auto",
+      approval: "ask",
+    });
+    return structuredClone(this.pluginCenter);
+  }
+
+  async connectComposio(input: ConnectComposioInput): Promise<PluginCenterSnapshot> {
+    const mode = input.mode ?? this.managedCatalogConfig.composio.mode;
+    this.pluginCenter.plugins.unshift({
+      id: "composio",
+      name: "Composio",
+      source: "composio",
+      description: `Composio 托管连接器目录（${mode}）。`,
+      installed: true,
+      connected: true,
+      authKind: "api_key",
+      category: "custom",
+      connectionStatus: "ready",
+      toolCount: 1,
+      version: "1.0.0",
+    });
+    this.pluginCenter.tools.unshift({
+      name: "composio:action",
+      source: "Composio",
       access: "write",
       catalogMode: "auto",
       approval: "ask",

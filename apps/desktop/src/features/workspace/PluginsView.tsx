@@ -10,12 +10,17 @@ import {
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import {
   Blocks,
+  ChevronDown,
   ChevronRight,
+  ExternalLink,
+  Globe,
+  HelpCircle,
   LayoutGrid,
   Lock,
   PackageCheck,
   Pencil,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   Wand2,
@@ -33,6 +38,7 @@ import {
   Spinner,
   Switch,
   Textarea,
+  Tooltip,
   type BadgeTone,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -42,6 +48,13 @@ import { hostBridge, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type {
   BotSummary,
+  ConnectComposioInput,
+  ConnectPipedreamInput,
+  ManagedCatalogConfigView,
+  OnlineDirectoryApp,
+  OpenApiAuthConfigInput,
+  OpenApiImportOptions,
+  PipedreamAppSummary,
   PluginCategoryId,
   PluginItem,
   PluginSkillSummary,
@@ -53,6 +66,7 @@ import { ConnectionPanel } from "../plugins/ConnectionPanel";
 export type PluginCenterView =
   | "featured"
   | "all"
+  | "explore"
   | "installed"
   | "skills"
   | `category:${PluginCategoryId}`;
@@ -113,6 +127,55 @@ export function PluginsView({
   const [focusSetup, setFocusSetup] = useState(false);
   const [skillEditor, setSkillEditor] = useState<PluginSkillSummary | "new" | null>(null);
   const [customMcpOpen, setCustomMcpOpen] = useState(false);
+
+  // App-first Online Market state
+  const [onlineQuery, setOnlineQuery] = useState("");
+  const [onlineAppliedQuery, setOnlineAppliedQuery] = useState("");
+  const [onlineItems, setOnlineItems] = useState<OnlineDirectoryApp[]>([]);
+  const [onlineNextCursor, setOnlineNextCursor] = useState<string | null>(null);
+  const [onlineHasMore, setOnlineHasMore] = useState(false);
+  const [onlineLoading, setOnlineLoading] = useState(false);
+  const [onlineError, setOnlineError] = useState<string | null>(null);
+  // Set once the first request settles, so an empty result is not mistaken for "never loaded".
+  const [onlineLoaded, setOnlineLoaded] = useState(false);
+  const [onlineSelected, setOnlineSelected] = useState<OnlineDirectoryApp | null>(null);
+
+  const loadOnlineDirectory = useCallback(
+    async (q: string, cursor?: string, append = false) => {
+      if (!api?.getOnlineDirectory) return;
+      setOnlineLoading(true);
+      setOnlineError(null);
+      try {
+        const page = await api.getOnlineDirectory({
+          q: q.trim() || undefined,
+          cursor,
+          limit: 24,
+        });
+        setOnlineItems((prev) => {
+          if (!append) return page.items;
+          const seen = new Set(prev.map((i) => i.id));
+          return [...prev, ...page.items.filter((i) => !seen.has(i.id))];
+        });
+        setOnlineNextCursor(page.nextCursor);
+        setOnlineHasMore(page.hasMore);
+        setOnlineAppliedQuery(q.trim());
+      } catch (err) {
+        setOnlineError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setOnlineLoading(false);
+        setOnlineLoaded(true);
+      }
+    },
+    [api],
+  );
+
+  // Initial load only. Gating on `onlineItems.length === 0` alone would refetch forever
+  // whenever a search legitimately returns no results.
+  useEffect(() => {
+    if (view === "explore" && !onlineLoaded && !onlineLoading) {
+      void loadOnlineDirectory(onlineQuery);
+    }
+  }, [view, onlineLoaded, onlineLoading, onlineQuery, loadOnlineDirectory]);
 
   const reload = useCallback(async () => {
     if (!api) return;
@@ -247,6 +310,7 @@ export function PluginsView({
     if (searching) return { title: t("pcResults"), desc: `“${query.trim()}”` };
     if (view === "featured") return { title: t("pcNavFeatured"), desc: t("pcFeaturedDesc") };
     if (view === "all") return { title: t("pcNavAll"), desc: t("pcAllDesc") };
+    if (view === "explore") return { title: t("pcNavExplore"), desc: t("pcExploreDesc") };
     if (view === "installed") return { title: t("pcNavInstalled"), desc: t("pcInstalledDesc") };
     if (view === "skills") return { title: t("pcNavSkills"), desc: t("pcSkillsDesc") };
     const meta = categoryMeta(view.slice("category:".length) as PluginCategoryId);
@@ -307,12 +371,46 @@ export function PluginsView({
         matches(p.name, p.nameEn, p.description, p.descriptionEn, p.id),
       );
       const foundSkills = skills.filter((s) => matches(s.name, s.slug, s.description));
+      const trimmedQ = query.trim();
+      const jumpToOnlineSearch = () => {
+        setView("explore");
+        setQuery("");
+        setOnlineQuery(trimmedQ);
+        void loadOnlineDirectory(trimmedQ);
+      };
       return (
         <>
           {found.length ? (
             <div className="bs-plugin-grid">{found.map(renderCard)}</div>
           ) : (
-            <EmptyState icon={<Blocks strokeWidth={1.6} />} title={t("pcEmptySearch")} />
+            <EmptyState
+              icon={<Blocks strokeWidth={1.6} />}
+              title={t("pcEmptySearch")}
+              action={
+                api?.getOnlineDirectory ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    leftIcon={<Globe className="h-3.5 w-3.5" />}
+                    onClick={jumpToOnlineSearch}
+                  >
+                    {t("pcExploreSearchOnlineCta")} “{trimmedQ}”
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
+          {found.length > 0 && api?.getOnlineDirectory && (
+            <div className="mt-4 flex justify-center">
+              <Button
+                size="sm"
+                variant="secondary"
+                leftIcon={<Globe className="h-3.5 w-3.5" />}
+                onClick={jumpToOnlineSearch}
+              >
+                {t("pcExploreSearchOnlineCta")} “{trimmedQ}”
+              </Button>
+            </div>
           )}
           {foundSkills.length > 0 && (
             <section className="bs-plugin-section">
@@ -382,6 +480,7 @@ export function PluginsView({
       );
     }
 
+    if (view === "explore") return renderExplore();
     if (view === "installed") return renderInstalled();
     if (view === "skills") return renderSkills();
 
@@ -391,6 +490,182 @@ export function PluginsView({
       "pcEmptyCategory",
     );
   };
+
+  const EXPLORE_SHORTCUTS = ["Notion", "GitHub", "Linear", "Figma", "Stripe", "Slack", "Postgres", "Search"];
+
+  const onlineKindBadge = (kind: OnlineDirectoryApp["installKind"]): { label: string; tone: BadgeTone } => {
+    if (kind === "remote_free") return { label: t("pcOnlineKindFree"), tone: "success" };
+    if (kind === "remote_key") return { label: t("pcOnlineKindKey"), tone: "neutral" };
+    if (kind === "local_package") return { label: t("pcOnlineKindLocal"), tone: "warning" };
+    return { label: t("pcOnlineKindOAuth"), tone: "accent" };
+  };
+
+  const onlineAppTitle = (app: OnlineDirectoryApp) =>
+    locale === "zh-CN" ? app.titleZh || app.title : app.title;
+  const onlineAppDesc = (app: OnlineDirectoryApp) =>
+    locale === "zh-CN"
+      ? app.descriptionZh || app.description || app.websiteUrl || app.id
+      : app.description || app.descriptionZh || app.websiteUrl || app.id;
+
+  const onlineSourceLabel = (source: OnlineDirectoryApp["source"]) => {
+    if (source === "pipedream") return "Pipedream";
+    if (source === "composio") return "Composio";
+    return "MCP Registry";
+  };
+
+  const renderExplore = () => (
+    <div className="space-y-4">
+      <div className="space-y-2.5">
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <SearchInput
+              aria-label={t("pcExploreSearchPlaceholder")}
+              placeholder={t("pcExploreSearchPlaceholder")}
+              shortcutHint=""
+              value={onlineQuery}
+              onChange={(e) => setOnlineQuery(e.target.value)}
+              onClear={() => {
+                setOnlineQuery("");
+                void loadOnlineDirectory("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void loadOnlineDirectory(onlineQuery);
+                }
+              }}
+            />
+          </div>
+          <Button
+            size="sm"
+            variant="primary"
+            loading={onlineLoading && onlineItems.length === 0}
+            leftIcon={<Search className="h-3.5 w-3.5" />}
+            onClick={() => void loadOnlineDirectory(onlineQuery)}
+          >
+            {t("pcExploreSearchBtn")}
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {EXPLORE_SHORTCUTS.map((kw) => {
+            const active = onlineAppliedQuery.toLowerCase() === kw.toLowerCase();
+            return (
+              <button
+                key={kw}
+                type="button"
+                className={cn(
+                  "rounded-full border px-2.5 py-0.5 text-micro transition-colors focus:outline-none",
+                  active
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                    : "border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]",
+                )}
+                onClick={() => {
+                  const next = active ? "" : kw;
+                  setOnlineQuery(next);
+                  void loadOnlineDirectory(next);
+                }}
+              >
+                {kw}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {onlineError && (
+        <Banner
+          tone="danger"
+          heading={t("pcExploreLoadFailed")}
+          action={
+            <Button size="xs" variant="ghost" onClick={() => void loadOnlineDirectory(onlineQuery)}>
+              {t("retry")}
+            </Button>
+          }
+        >
+          {onlineError}
+        </Banner>
+      )}
+
+      {onlineLoading && onlineItems.length === 0 ? (
+        <div className="flex justify-center py-16">
+          <Spinner size={20} />
+        </div>
+      ) : onlineItems.length === 0 ? (
+        <EmptyState icon={<Globe strokeWidth={1.6} />} title={t("pcExploreEmpty")} />
+      ) : (
+        <>
+          <div className="bs-plugin-grid">
+            {onlineItems.map((app) => {
+              const kind = onlineKindBadge(app.installKind);
+              const title = onlineAppTitle(app);
+              const desc = onlineAppDesc(app);
+              return (
+                <div
+                  key={app.id}
+                  className="bs-plugin-card"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={title}
+                  onClick={() => setOnlineSelected(app)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setOnlineSelected(app);
+                    }
+                  }}
+                >
+                  <OnlineAppIcon app={app} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+                        {title}
+                      </span>
+                    </div>
+                    <p className="bs-plugin-desc">{desc}</p>
+                    <div className="bs-plugin-meta">
+                      <span>{kind.label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{onlineSourceLabel(app.source)}</span>
+                    </div>
+                  </div>
+                  <div className="shrink-0 self-center">
+                    <Button
+                      size="xs"
+                      variant={app.installed ? "ghost" : "secondary"}
+                      disabled={enterprisePaused || app.installed}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOnlineSelected(app);
+                      }}
+                    >
+                      {app.installed ? t("pcOnlineInstalledBadge") : t("pcInstall")}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {onlineHasMore && onlineNextCursor && (
+            <div className="flex justify-center pt-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={onlineLoading}
+                onClick={() =>
+                  void loadOnlineDirectory(onlineAppliedQuery, onlineNextCursor, true)
+                }
+              >
+                {t("pcExploreLoadMore")}
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
 
   const renderInstalled = () => {
     if (!installedList.length) {
@@ -610,6 +885,8 @@ export function PluginsView({
         <div className="bs-plugin-rail-label">{t("pcNavBrowse")}</div>
         {navItem("featured", <Sparkles strokeWidth={1.75} />, t("pcNavFeatured"))}
         {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), list.length)}
+        {api?.getOnlineDirectory &&
+          navItem("explore", <Globe strokeWidth={1.75} />, t("pcNavExplore"))}
         <div className="bs-plugin-rail-label">{t("pcNavCategories")}</div>
         {PLUGIN_CATEGORIES.filter((c) => c.id !== "custom" || countByCategory.get("custom")).map((c) => {
           const Icon = c.icon;
@@ -723,14 +1000,95 @@ export function PluginsView({
         }}
       />
 
-      <CustomMcpModal
+      <OnlineAppInstallModal
+        app={onlineSelected}
+        api={api}
+        bridge={bridge}
+        locale={locale}
+        busy={busy === "online-install"}
+        onOpenChange={(open) => !open && setOnlineSelected(null)}
+        onInstall={async (values, confirmLocalPackage) => {
+          if (!api?.installOnlineApp || !onlineSelected) return;
+          const target = onlineSelected;
+          const ok = await mutate("online-install", () =>
+            api.installOnlineApp!({
+              app: target,
+              values,
+              confirmLocalPackage,
+            }),
+          );
+          if (ok) {
+            setOnlineItems((prev) =>
+              prev.map((item) => (item.id === target.id ? { ...item, installed: true } : item)),
+            );
+            setOnlineSelected(null);
+            go("installed");
+          }
+        }}
+      />
+
+      <CustomConnectorModal
         open={customMcpOpen}
+        api={api}
+        bridge={bridge}
         locale={locale}
         busy={busy === "custom-mcp"}
         onOpenChange={setCustomMcpOpen}
-        onSubmit={async (rawJson) => {
+        onSubmitMcp={async (rawJson) => {
           if (!api) return;
           const ok = await mutate("custom-mcp", () => api.importCustomConnector("mcp", "", rawJson));
+          if (ok) {
+            setCustomMcpOpen(false);
+            go("category:custom");
+          }
+        }}
+        onSubmitOpenApi={async (name, specText, options) => {
+          if (!api) return;
+          const ok = await mutate("custom-mcp", () =>
+            api.importCustomConnector("openapi", name, specText, options),
+          );
+          if (ok) {
+            setCustomMcpOpen(false);
+            go("category:custom");
+          }
+        }}
+        onSubmitPipedream={async (input) => {
+          if (!api?.connectPipedream) return;
+          const ok = await mutate("custom-mcp", async () => {
+            if (
+              api.saveManagedCatalogConfig &&
+              input.projectId &&
+              input.clientId &&
+              input.clientSecret
+            ) {
+              await api.saveManagedCatalogConfig({
+                pipedream: {
+                  projectId: input.projectId,
+                  clientId: input.clientId,
+                  clientSecret: input.clientSecret,
+                },
+              });
+            }
+            return api.connectPipedream!(input);
+          });
+          if (ok) {
+            setCustomMcpOpen(false);
+            go("category:custom");
+          }
+        }}
+        onSubmitComposio={async (input) => {
+          if (!api?.connectComposio) return;
+          const ok = await mutate("custom-mcp", async () => {
+            if (api.saveManagedCatalogConfig && input.apiKey) {
+              await api.saveManagedCatalogConfig({
+                composio: {
+                  mode: input.mode ?? "personal_mcp",
+                  apiKey: input.apiKey,
+                },
+              });
+            }
+            return api.connectComposio!(input);
+          });
           if (ok) {
             setCustomMcpOpen(false);
             go("category:custom");
@@ -1454,37 +1812,340 @@ function SkillEditorModal({
   );
 }
 
-function CustomMcpModal({
+type ConnectorTab = "mcp" | "openapi" | "pipedream" | "composio";
+type OpenApiAuthTab = "none" | "bearer" | "api_key_header";
+
+const PIPEDREAM_GUIDE_LINKS = {
+  projects: "https://pipedream.com/projects",
+  oauth: "https://pipedream.com/settings/api",
+  docs: "https://pipedream.com/docs/connect/api-reference/authentication",
+};
+
+const COMPOSIO_GUIDE_LINKS = {
+  settings: "https://app.composio.dev/settings",
+  docs: "https://docs.composio.dev/docs/mcp-overview",
+};
+
+function CustomConnectorModal({
   open,
+  api,
+  bridge,
   locale,
   busy,
   onOpenChange,
-  onSubmit,
+  onSubmitMcp,
+  onSubmitOpenApi,
+  onSubmitPipedream,
+  onSubmitComposio,
 }: {
   open: boolean;
+  api: WorkspaceApi | null;
+  bridge?: HostBridge;
   locale: Locale;
   busy: boolean;
   onOpenChange: (open: boolean) => void;
-  onSubmit: (rawJson: string) => void;
+  onSubmitMcp: (rawJson: string) => void;
+  onSubmitOpenApi: (name: string, specText: string, options: OpenApiImportOptions) => void;
+  onSubmitPipedream: (input: ConnectPipedreamInput) => void;
+  onSubmitComposio: (input: ConnectComposioInput) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const [tab, setTab] = useState<ConnectorTab>("mcp");
+
+  // MCP fields (simple Name + URL by default; JSON mode optional)
+  const [mcpJsonMode, setMcpJsonMode] = useState(false);
+  const [mcpName, setMcpName] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
   const [raw, setRaw] = useState("");
   const [allowStdio, setAllowStdio] = useState(false);
-  useEffect(() => {
-    if (open) {
-      setRaw("");
-      setAllowStdio(false);
+
+  // OpenAPI 3.x fields
+  const [oaName, setOaName] = useState("");
+  const [oaSpec, setOaSpec] = useState("");
+  const [oaOptionalOpen, setOaOptionalOpen] = useState(false);
+  const [oaBaseUrl, setOaBaseUrl] = useState("");
+  const [oaAuthType, setOaAuthType] = useState<OpenApiAuthTab>("none");
+  const [oaHeaderName, setOaHeaderName] = useState("X-API-Key");
+  const [oaSecret, setOaSecret] = useState("");
+  const [oaAllowPrivate, setOaAllowPrivate] = useState(false);
+
+  // Managed catalog config (.env auto-read + saved UI credentials)
+  const [managedCfg, setManagedCfg] = useState<ManagedCatalogConfigView | null>(null);
+  const [credSaving, setCredSaving] = useState(false);
+  const [credNotice, setCredNotice] = useState<string | null>(null);
+  const [credError, setCredError] = useState<string | null>(null);
+
+  // Pipedream fields (credentials & guide default collapsed)
+  const [pdCredOpen, setPdCredOpen] = useState(false);
+  const [pdGuideOpen, setPdGuideOpen] = useState(false);
+  const [pdAppSlug, setPdAppSlug] = useState("");
+  const [pdProjectId, setPdProjectId] = useState("");
+  const [pdClientId, setPdClientId] = useState("");
+  const [pdClientSecret, setPdClientSecret] = useState("");
+  const [pdSearchOpen, setPdSearchOpen] = useState(false);
+  const [pdSearch, setPdSearch] = useState("");
+  const [pdApps, setPdApps] = useState<PipedreamAppSummary[]>([]);
+  const [pdSearching, setPdSearching] = useState(false);
+  const [pdAuthBusy, setPdAuthBusy] = useState(false);
+
+  // Composio fields (credentials & guide default collapsed)
+  const [compCredOpen, setCompCredOpen] = useState(false);
+  const [compGuideOpen, setCompGuideOpen] = useState(false);
+  const [compMode, setCompMode] = useState<"personal_mcp" | "managed_catalog">("personal_mcp");
+  const [compApiKey, setCompApiKey] = useState("");
+
+  const openExternal = (url: string) => {
+    if (bridge?.openExternalUrl) {
+      void bridge.openExternalUrl(url);
+      return;
     }
-  }, [open]);
-  const usesStdio = /"command"\s*:/.test(raw);
+    if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const applyManagedConfig = useCallback((cfg: ManagedCatalogConfigView) => {
+    setManagedCfg(cfg);
+    setPdProjectId(cfg.pipedream.projectId || "");
+    setPdClientId(cfg.pipedream.clientId || "");
+    setPdClientSecret("");
+    setCompMode(cfg.composio.mode === "managed_catalog" ? "managed_catalog" : "personal_mcp");
+    setCompApiKey("");
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab("mcp");
+    setMcpJsonMode(false);
+    setMcpName("");
+    setMcpUrl("");
+    setRaw("");
+    setAllowStdio(false);
+    setOaName("");
+    setOaSpec("");
+    setOaOptionalOpen(false);
+    setOaBaseUrl("");
+    setOaAuthType("none");
+    setOaHeaderName("X-API-Key");
+    setOaSecret("");
+    setOaAllowPrivate(false);
+    setCredNotice(null);
+    setCredError(null);
+    setPdCredOpen(false);
+    setPdGuideOpen(false);
+    setPdAppSlug("");
+    setPdSearchOpen(false);
+    setPdSearch("");
+    setPdApps([]);
+    setCompCredOpen(false);
+    setCompGuideOpen(false);
+
+    let cancelled = false;
+    if (api?.getManagedCatalogConfig) {
+      void api
+        .getManagedCatalogConfig()
+        .then((cfg) => {
+          if (!cancelled) applyManagedConfig(cfg);
+        })
+        .catch(() => {
+          // Keep manual fallback if server doesn't support config endpoint yet
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [open, api, applyManagedConfig]);
+
+  const pdConfigured = Boolean(managedCfg?.pipedream.configured);
+  const compConfigured = Boolean(managedCfg?.composio.configured);
+
+  const handleClearPipedreamCreds = async () => {
+    if (!api?.saveManagedCatalogConfig) return;
+    setCredSaving(true);
+    setCredError(null);
+    setCredNotice(null);
+    try {
+      const next = await api.saveManagedCatalogConfig({ pipedream: { clear: true } });
+      applyManagedConfig(next);
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCredSaving(false);
+    }
+  };
+
+  const handleSearchPipedreamApps = async () => {
+    if (!api?.listPipedreamApps) return;
+    setPdSearching(true);
+    setCredError(null);
+    try {
+      const apps = await api.listPipedreamApps(pdSearch);
+      setPdApps(apps);
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPdSearching(false);
+    }
+  };
+
+  const handlePipedreamBrowserAuth = async () => {
+    if (!api?.createPipedreamConnectToken) return;
+    setPdAuthBusy(true);
+    setCredError(null);
+    setCredNotice(null);
+    try {
+      const res = await api.createPipedreamConnectToken(pdAppSlug.trim() || undefined);
+      if (res.connectLinkUrl) {
+        openExternal(res.connectLinkUrl);
+        setCredNotice(t("pcPipedreamAuthOpened"));
+      }
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPdAuthBusy(false);
+    }
+  };
+
+  const handleClearComposioCreds = async () => {
+    if (!api?.saveManagedCatalogConfig) return;
+    setCredSaving(true);
+    setCredError(null);
+    setCredNotice(null);
+    try {
+      const next = await api.saveManagedCatalogConfig({ composio: { clear: true } });
+      applyManagedConfig(next);
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCredSaving(false);
+    }
+  };
+
+  const usesStdio = mcpJsonMode && /"command"\s*:/.test(raw);
+
+  const canSubmit = (() => {
+    if (tab === "mcp") {
+      if (mcpJsonMode) return Boolean(raw.trim()) && (!usesStdio || allowStdio);
+      return Boolean(mcpName.trim() && mcpUrl.trim());
+    }
+    if (tab === "openapi") {
+      if (!oaName.trim() || !oaSpec.trim()) return false;
+      if (oaAuthType === "bearer" && !oaSecret.trim()) return false;
+      if (oaAuthType === "api_key_header" && (!oaHeaderName.trim() || !oaSecret.trim())) {
+        return false;
+      }
+      return true;
+    }
+    if (tab === "pipedream") {
+      if (!pdAppSlug.trim()) return false;
+      return (
+        pdConfigured ||
+        Boolean(pdProjectId.trim() && pdClientId.trim() && pdClientSecret.trim())
+      );
+    }
+    return compConfigured || Boolean(compApiKey.trim());
+  })();
+
+  const handleSubmit = () => {
+    if (tab === "mcp") {
+      const payload = mcpJsonMode
+        ? raw
+        : JSON.stringify(
+            { mcpServers: { [mcpName.trim()]: { url: mcpUrl.trim() } } },
+            null,
+            2,
+          );
+      onSubmitMcp(payload);
+      return;
+    }
+    if (tab === "openapi") {
+      const auth: OpenApiAuthConfigInput =
+        oaAuthType === "bearer"
+          ? { type: "bearer", token: oaSecret.trim() }
+          : oaAuthType === "api_key_header"
+            ? {
+                type: "api_key_header",
+                header_name: oaHeaderName.trim(),
+                value: oaSecret.trim(),
+              }
+            : { type: "none" };
+      onSubmitOpenApi(oaName.trim(), oaSpec, {
+        baseUrlOverride: oaBaseUrl.trim() || undefined,
+        auth,
+        allowPrivateEndpoint: oaAllowPrivate,
+      });
+      return;
+    }
+    if (tab === "pipedream") {
+      onSubmitPipedream({
+        appSlug: pdAppSlug.trim(),
+        projectId: pdProjectId.trim() || undefined,
+        clientId: pdClientId.trim() || undefined,
+        clientSecret: pdClientSecret || undefined,
+      });
+      return;
+    }
+    onSubmitComposio({
+      mode: compMode,
+      apiKey: compApiKey || undefined,
+    });
+  };
+
+  const submitLabel = (() => {
+    if (tab === "composio") {
+      return compConfigured && !compApiKey.trim()
+        ? t("pcConnectorQuickConnect")
+        : t("pcConnectorSaveAndConnect");
+    }
+    if (tab === "pipedream") {
+      return !pdConfigured && pdClientSecret.trim()
+        ? t("pcConnectorSaveAndConnect")
+        : t("pcConnectorConnectSubmit");
+    }
+    return t("pcCustomMcpSubmit");
+  })();
+
+  const tabTipText = (() => {
+    if (tab === "mcp") return t("pcMcpTip");
+    if (tab === "openapi") return t("pcOpenApiTip");
+    if (tab === "pipedream") {
+      return managedCfg?.pipedream.source === "env"
+        ? `${t("pcPipedreamHint")} ${t("pcCredEnvHint")}`
+        : t("pcPipedreamHint");
+    }
+    const base = compConfigured ? t("pcComposioReadyHint") : t("pcComposioHint");
+    return managedCfg?.composio.source === "env" ? `${base} ${t("pcCredEnvHint")}` : base;
+  })();
+
+  const sourceBadge = (source: "saved" | "env" | "none" | undefined) => {
+    if (source === "saved") {
+      return (
+        <Badge size="sm" tone="success">
+          {t("pcCredSourceSaved")}
+        </Badge>
+      );
+    }
+    if (source === "env") {
+      return (
+        <Badge size="sm" tone="accent">
+          {t("pcCredSourceEnv")}
+        </Badge>
+      );
+    }
+    return (
+      <Badge size="sm" tone="warning">
+        {t("pcCredSourceNone")}
+      </Badge>
+    );
+  };
+
   return (
     <Modal
       open={open}
       onOpenChange={onOpenChange}
       title={t("pcAddCustomMcp")}
-      description={t("pcCustomMcpDesc")}
       icon={<Blocks strokeWidth={1.75} />}
-      size="lg"
+      size="md"
       closeLabel={t("close")}
       footer={
         <>
@@ -1495,33 +2156,744 @@ function CustomMcpModal({
             variant="primary"
             size="sm"
             loading={busy}
-            disabled={!raw.trim() || (usesStdio && !allowStdio)}
-            onClick={() => onSubmit(raw)}
+            disabled={!canSubmit}
+            onClick={handleSubmit}
           >
-            {t("pcCustomMcpSubmit")}
+            {submitLabel}
           </Button>
         </>
       }
     >
-      <div className="space-y-3">
-        <Textarea
-          label={t("pcCustomMcpLabel")}
-          value={raw}
-          rows={10}
-          fieldClassName="font-mono text-caption"
-          placeholder={'{\n  "mcpServers": {\n    "my-server": { "url": "https://example.com/mcp" }\n  }\n}'}
-          onChange={(e) => setRaw(e.target.value)}
-        />
-        {usesStdio && (
-          <label className={cn("flex items-center justify-between gap-3 text-caption text-[var(--text-secondary)]")}>
-            {t("pcCustomMcpStdioConfirm")}
+      <div className="space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <SegmentedControl<ConnectorTab>
+            ariaLabel={t("pcAddCustomMcp")}
+            size="xs"
+            value={tab}
+            onChange={(next) => {
+              setTab(next);
+              setCredError(null);
+              setCredNotice(null);
+            }}
+            options={[
+              { value: "mcp", label: t("pcConnectorTabMcp") },
+              { value: "openapi", label: t("pcConnectorTabOpenApi") },
+              { value: "pipedream", label: t("pcConnectorTabPipedream") },
+              { value: "composio", label: t("pcConnectorTabComposio") },
+            ]}
+          />
+          <Tooltip content={tabTipText} side="left">
+            <button
+              type="button"
+              aria-label={tabTipText}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent)]"
+            >
+              <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          </Tooltip>
+        </div>
+
+        {credError && (
+          <Banner tone="danger" onDismiss={() => setCredError(null)} dismissLabel={t("close")}>
+            {credError}
+          </Banner>
+        )}
+        {credNotice && (
+          <Banner tone="info" onDismiss={() => setCredNotice(null)} dismissLabel={t("close")}>
+            {credNotice}
+          </Banner>
+        )}
+
+        {tab === "mcp" && (
+          <div className="space-y-3">
+            {!mcpJsonMode ? (
+              <>
+                <Input
+                  label={t("pcMcpNameLabel")}
+                  value={mcpName}
+                  placeholder={t("pcMcpNamePlaceholder")}
+                  onChange={(e) => setMcpName(e.target.value)}
+                />
+                <Input
+                  label={t("pcMcpUrlLabel")}
+                  value={mcpUrl}
+                  placeholder={t("pcMcpUrlPlaceholder")}
+                  onChange={(e) => setMcpUrl(e.target.value)}
+                />
+              </>
+            ) : (
+              <>
+                <Textarea
+                  label={t("pcCustomMcpLabel")}
+                  value={raw}
+                  rows={8}
+                  fieldClassName="font-mono text-caption"
+                  placeholder={
+                    '{\n  "mcpServers": {\n    "my-server": { "url": "https://example.com/mcp" }\n  }\n}'
+                  }
+                  onChange={(e) => setRaw(e.target.value)}
+                />
+                {usesStdio && (
+                  <label
+                    className={cn(
+                      "flex items-center justify-between gap-3 text-caption text-[var(--text-secondary)]",
+                    )}
+                  >
+                    {t("pcCustomMcpStdioConfirm")}
+                    <Switch
+                      checked={allowStdio}
+                      onCheckedChange={setAllowStdio}
+                      ariaLabel={t("pcCustomMcpStdioConfirm")}
+                      size="sm"
+                    />
+                  </label>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              className="text-micro text-[var(--text-tertiary)] hover:text-[var(--accent)] focus:outline-none"
+              onClick={() => setMcpJsonMode((prev) => !prev)}
+            >
+              {mcpJsonMode ? t("pcMcpSwitchToSimple") : t("pcMcpSwitchToJson")}
+            </button>
+          </div>
+        )}
+
+        {tab === "openapi" && (
+          <div className="space-y-3">
+            <Input
+              label={t("pcOpenApiNameLabel")}
+              value={oaName}
+              placeholder={t("pcOpenApiNamePlaceholder")}
+              onChange={(e) => setOaName(e.target.value)}
+            />
+
+            <Textarea
+              label={t("pcOpenApiSpecLabel")}
+              value={oaSpec}
+              rows={7}
+              fieldClassName="font-mono text-caption"
+              placeholder={
+                'openapi: 3.1.0\ninfo:\n  title: Internal API\n  version: 1.0.0\nservers:\n  - url: https://api.example.com\npaths:\n  /orders:\n    get:\n      operationId: listOrders'
+              }
+              onChange={(e) => setOaSpec(e.target.value)}
+            />
+
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)]">
+              <button
+                type="button"
+                className="flex w-full items-center justify-between px-3 py-2 text-caption font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] focus:outline-none"
+                onClick={() => setOaOptionalOpen((prev) => !prev)}
+              >
+                <span>{t("pcOpenApiOptionalToggle")}</span>
+                {oaOptionalOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {oaOptionalOpen && (
+                <div className="space-y-3 border-t border-[var(--border-subtle)] p-3">
+                  <Input
+                    label={t("pcOpenApiBaseUrlLabel")}
+                    value={oaBaseUrl}
+                    placeholder={t("pcOpenApiBaseUrlPlaceholder")}
+                    onChange={(e) => setOaBaseUrl(e.target.value)}
+                  />
+                  <div className="space-y-2">
+                    <span className="block text-caption font-medium text-[var(--text-secondary)]">
+                      {t("pcOpenApiAuthLabel")}
+                    </span>
+                    <SegmentedControl<OpenApiAuthTab>
+                      ariaLabel={t("pcOpenApiAuthLabel")}
+                      size="xs"
+                      value={oaAuthType}
+                      onChange={setOaAuthType}
+                      options={[
+                        { value: "none", label: t("pcOpenApiAuthNone") },
+                        { value: "bearer", label: t("pcOpenApiAuthBearer") },
+                        { value: "api_key_header", label: t("pcOpenApiAuthApiKeyHeader") },
+                      ]}
+                    />
+                    {oaAuthType === "bearer" && (
+                      <Input
+                        label={t("pcOpenApiAuthSecretLabel")}
+                        type="password"
+                        value={oaSecret}
+                        onChange={(e) => setOaSecret(e.target.value)}
+                      />
+                    )}
+                    {oaAuthType === "api_key_header" && (
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <Input
+                          label={t("pcOpenApiAuthHeaderName")}
+                          value={oaHeaderName}
+                          onChange={(e) => setOaHeaderName(e.target.value)}
+                        />
+                        <Input
+                          label={t("pcOpenApiAuthSecretLabel")}
+                          type="password"
+                          value={oaSecret}
+                          onChange={(e) => setOaSecret(e.target.value)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <label className="flex items-center justify-between gap-3 text-caption text-[var(--text-secondary)]">
+                    {t("pcOpenApiAllowPrivate")}
+                    <Switch
+                      checked={oaAllowPrivate}
+                      onCheckedChange={setOaAllowPrivate}
+                      ariaLabel={t("pcOpenApiAllowPrivate")}
+                      size="sm"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === "pipedream" && (
+          <div className="space-y-3">
+            {/* Collapsible Platform Keys (default collapsed; auto-saved on Connect) */}
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)]">
+              <div className="flex items-center justify-between gap-2 px-3 py-2">
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none"
+                  onClick={() => setPdCredOpen((prev) => !prev)}
+                >
+                  {pdCredOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                  )}
+                  <span className="text-caption font-medium text-[var(--text-primary)]">
+                    {t("pcCredCardTitle")}
+                  </span>
+                  {sourceBadge(managedCfg?.pipedream.source)}
+                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {managedCfg?.pipedream.source === "saved" && api?.saveManagedCatalogConfig && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={credSaving}
+                      onClick={() => void handleClearPipedreamCreds()}
+                    >
+                      {t("pcCredClearBtn")}
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    className="text-micro text-[var(--accent)] hover:underline focus:outline-none"
+                    onClick={() => setPdCredOpen((prev) => !prev)}
+                  >
+                    {pdCredOpen
+                      ? t("close")
+                      : pdConfigured
+                        ? t("pcCredEditBtn")
+                        : t("pcCredConfigureBtn")}
+                  </button>
+                </div>
+              </div>
+
+              {pdCredOpen && (
+                <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-3">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <Input
+                      label={t("pcPipedreamProjectId")}
+                      value={pdProjectId}
+                      placeholder="proj_xxxxxxx"
+                      onChange={(e) => setPdProjectId(e.target.value)}
+                    />
+                    <Input
+                      label={t("pcPipedreamClientId")}
+                      value={pdClientId}
+                      onChange={(e) => setPdClientId(e.target.value)}
+                    />
+                  </div>
+                  <Input
+                    label={t("pcPipedreamClientSecret")}
+                    type="password"
+                    value={pdClientSecret}
+                    placeholder={
+                      managedCfg?.pipedream.hasClientSecret ? t("pcCredSecretKeepHint") : ""
+                    }
+                    onChange={(e) => setPdClientSecret(e.target.value)}
+                  />
+
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-micro text-[var(--accent)] hover:underline focus:outline-none"
+                    onClick={() => setPdGuideOpen((prev) => !prev)}
+                  >
+                    {pdGuideOpen ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" />
+                    )}
+                    {t("pcPipedreamGuideTitle")}
+                  </button>
+
+                  {pdGuideOpen && (
+                    <div className="space-y-1.5 rounded-[var(--radius-sm)] bg-[var(--surface-card)] px-2.5 py-2 text-micro text-[var(--text-secondary)]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{t("pcPipedreamGuideStep1")}</span>
+                        <button
+                          type="button"
+                          className="inline-flex shrink-0 items-center gap-0.5 text-[var(--accent)] hover:underline focus:outline-none"
+                          onClick={() => openExternal(PIPEDREAM_GUIDE_LINKS.projects)}
+                        >
+                          {t("pcPipedreamGuideProject")}
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{t("pcPipedreamGuideStep2")}</span>
+                        <button
+                          type="button"
+                          className="inline-flex shrink-0 items-center gap-0.5 text-[var(--accent)] hover:underline focus:outline-none"
+                          onClick={() => openExternal(PIPEDREAM_GUIDE_LINKS.oauth)}
+                        >
+                          {t("pcPipedreamGuideOAuth")}
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Required App input + compact optional search & browser sign-in */}
+            <div className="space-y-2.5">
+              <div className="flex items-end gap-2">
+                <div className="min-w-0 flex-1">
+                  <Input
+                    label={t("pcPipedreamAppSlug")}
+                    value={pdAppSlug}
+                    placeholder={t("pcPipedreamAppSlugPlaceholder")}
+                    onChange={(e) => setPdAppSlug(e.target.value)}
+                  />
+                </div>
+                {pdConfigured && api?.listPipedreamApps && (
+                  <Tooltip content={t("pcPipedreamSearchBtn")} side="top">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={t("pcPipedreamSearchBtn")}
+                      onClick={() => setPdSearchOpen((prev) => !prev)}
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                    </Button>
+                  </Tooltip>
+                )}
+                {pdConfigured && api?.createPipedreamConnectToken && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={pdAuthBusy}
+                    leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+                    onClick={() => void handlePipedreamBrowserAuth()}
+                  >
+                    {t("pcPipedreamAuthBtn")}
+                  </Button>
+                )}
+              </div>
+
+              {pdConfigured && pdSearchOpen && api?.listPipedreamApps && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={pdSearch}
+                      placeholder={t("pcPipedreamSearchPlaceholder")}
+                      onChange={(e) => setPdSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSearchPipedreamApps();
+                        }
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={pdSearching}
+                      onClick={() => void handleSearchPipedreamApps()}
+                    >
+                      {t("pcPipedreamSearchBtn")}
+                    </Button>
+                  </div>
+                  {pdApps.length > 0 && (
+                    <div className="max-h-32 overflow-y-auto rounded-[var(--radius-sm)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)]">
+                      {pdApps.slice(0, 20).map((app) => (
+                        <button
+                          key={app.nameSlug}
+                          type="button"
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-caption hover:bg-[var(--surface-hover)] focus:outline-none",
+                            pdAppSlug === app.nameSlug && "bg-[var(--surface-hover)]",
+                          )}
+                          onClick={() => {
+                            setPdAppSlug(app.nameSlug);
+                            setPdSearchOpen(false);
+                          }}
+                        >
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            {app.name}
+                          </span>
+                          <span className="shrink-0 font-mono text-micro text-[var(--text-tertiary)]">
+                            {app.nameSlug}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === "composio" && (
+          <div className="space-y-3">
+            {/* Collapsible Platform Keys (default collapsed; single Save & Connect button below) */}
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)]">
+              <div className="flex items-center justify-between gap-2 px-3 py-2">
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left focus:outline-none"
+                  onClick={() => setCompCredOpen((prev) => !prev)}
+                >
+                  {compCredOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                  )}
+                  <span className="text-caption font-medium text-[var(--text-primary)]">
+                    {t("pcCredCardTitle")}
+                  </span>
+                  {sourceBadge(managedCfg?.composio.source)}
+                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {managedCfg?.composio.source === "saved" && api?.saveManagedCatalogConfig && (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={credSaving}
+                      onClick={() => void handleClearComposioCreds()}
+                    >
+                      {t("pcCredClearBtn")}
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    className="text-micro text-[var(--accent)] hover:underline focus:outline-none"
+                    onClick={() => setCompCredOpen((prev) => !prev)}
+                  >
+                    {compCredOpen
+                      ? t("close")
+                      : compConfigured
+                        ? t("pcCredEditBtn")
+                        : t("pcCredConfigureBtn")}
+                  </button>
+                </div>
+              </div>
+
+              {compCredOpen && (
+                <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-3">
+                  <Input
+                    label={t("pcComposioApiKeyLabel")}
+                    type="password"
+                    value={compApiKey}
+                    placeholder={
+                      managedCfg?.composio.hasApiKey
+                        ? t("pcCredSecretKeepHint")
+                        : t("pcComposioApiKeyPlaceholder")
+                    }
+                    onChange={(e) => setCompApiKey(e.target.value)}
+                  />
+
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-micro text-[var(--accent)] hover:underline focus:outline-none"
+                    onClick={() => setCompGuideOpen((prev) => !prev)}
+                  >
+                    {compGuideOpen ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" />
+                    )}
+                    {t("pcComposioGuideTitle")}
+                  </button>
+
+                  {compGuideOpen && (
+                    <div className="space-y-1.5 rounded-[var(--radius-sm)] bg-[var(--surface-card)] px-2.5 py-2 text-micro text-[var(--text-secondary)]">
+                      <div>{t("pcComposioGuideStep1")}</div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{t("pcComposioGuideStep2")}</span>
+                        <button
+                          type="button"
+                          className="inline-flex shrink-0 items-center gap-0.5 text-[var(--accent)] hover:underline focus:outline-none"
+                          onClick={() => openExternal(COMPOSIO_GUIDE_LINKS.settings)}
+                        >
+                          {t("pcComposioGuideConsole")}
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+function onlineAppHue(id: string): number {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) % 360;
+  }
+  return hash;
+}
+
+function OnlineAppIcon({
+  app,
+  size = "md",
+}: {
+  app: OnlineDirectoryApp;
+  size?: "sm" | "md" | "lg";
+}) {
+  const [failed, setFailed] = useState(false);
+  if (app.iconUrl && !failed) {
+    return (
+      <span className="bs-plugin-mark" data-size={size} data-logo="true" aria-hidden="true">
+        <img src={app.iconUrl} alt="" draggable={false} onError={() => setFailed(true)} />
+      </span>
+    );
+  }
+  const initial = (app.title.trim()[0] || "A").toUpperCase();
+  return (
+    <span
+      className="bs-plugin-mark text-body-sm font-semibold"
+      data-size={size}
+      style={markStyle(onlineAppHue(app.id), 68)}
+      aria-hidden="true"
+    >
+      {initial}
+    </span>
+  );
+}
+
+function OnlineAppInstallModal({
+  app,
+  api,
+  bridge,
+  locale,
+  busy,
+  onOpenChange,
+  onInstall,
+}: {
+  app: OnlineDirectoryApp | null;
+  api: WorkspaceApi | null;
+  bridge?: HostBridge;
+  locale: Locale;
+  busy: boolean;
+  onOpenChange: (open: boolean) => void;
+  onInstall: (values: Record<string, string>, confirmLocalPackage: boolean) => void;
+}) {
+  const t = (key: AppMessageKey) => translate(locale, key);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [confirmLocal, setConfirmLocal] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [oauthNotice, setOauthNotice] = useState<string | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!app) return;
+    setValues({});
+    setConfirmLocal(false);
+    setOauthNotice(null);
+    setOauthError(null);
+  }, [app]);
+
+  if (!app) return null;
+
+  const openExternal = (url: string) => {
+    if (bridge?.openExternalUrl) {
+      void bridge.openExternalUrl(url);
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const handleOAuthLogin = async () => {
+    setOauthBusy(true);
+    setOauthError(null);
+    setOauthNotice(null);
+    try {
+      if (app.installKind === "pipedream_oauth" && api?.createPipedreamConnectToken) {
+        const res = await api.createPipedreamConnectToken(app.appSlug ?? undefined);
+        if (res.connectLinkUrl) {
+          openExternal(res.connectLinkUrl);
+          setOauthNotice(t("pcOnlineOAuthOpened"));
+        }
+      } else if (
+        app.installKind === "composio_oauth" &&
+        api?.initiateComposioConnection &&
+        app.appSlug
+      ) {
+        const res = await api.initiateComposioConnection(app.appSlug);
+        if (res.redirectUrl) {
+          openExternal(res.redirectUrl);
+          setOauthNotice(t("pcOnlineOAuthOpened"));
+        }
+      } else if (app.websiteUrl) {
+        openExternal(app.websiteUrl);
+        setOauthNotice(t("pcOnlineOAuthOpened"));
+      }
+    } catch (err) {
+      setOauthError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOauthBusy(false);
+    }
+  };
+
+  const missingRequired = app.fields.some((f) => f.required && !(values[f.key] ?? "").trim());
+  const canInstall =
+    !app.installed &&
+    !missingRequired &&
+    (app.installKind !== "local_package" || confirmLocal);
+
+  const installBtnLabel =
+    app.installKind === "remote_free" ? t("pcOnlineInstallFreeBtn") : t("pcOnlineInstallBtn");
+
+  const displayTitle = locale === "zh-CN" ? app.titleZh || app.title : app.title;
+  const displayDesc =
+    locale === "zh-CN" ? app.descriptionZh || app.description : app.description || app.descriptionZh;
+
+  return (
+    <Modal
+      open={Boolean(app)}
+      onOpenChange={onOpenChange}
+      title={displayTitle}
+      icon={<OnlineAppIcon app={app} size="sm" />}
+      size="md"
+      closeLabel={t("close")}
+      footer={
+        <>
+          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            {t("cancel")}
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={busy}
+            disabled={!canInstall}
+            onClick={() => onInstall(values, confirmLocal)}
+          >
+            {app.installed ? t("pcOnlineInstalledBadge") : installBtnLabel}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {/* App summary + website link */}
+        <div className="space-y-2">
+          {displayDesc && (
+            <p className="text-body-sm text-[var(--text-secondary)]">{displayDesc}</p>
+          )}
+          {app.websiteUrl && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-caption text-[var(--accent)] hover:underline focus:outline-none"
+              onClick={() => openExternal(app.websiteUrl!)}
+            >
+              {app.installKind === "remote_key"
+                ? t("pcOnlineGetKeyWebsite")
+                : t("pcOnlineOpenWebsite")}
+              <ExternalLink className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {oauthError && (
+          <Banner tone="danger" onDismiss={() => setOauthError(null)} dismissLabel={t("close")}>
+            {oauthError}
+          </Banner>
+        )}
+        {oauthNotice && (
+          <Banner tone="info" onDismiss={() => setOauthNotice(null)} dismissLabel={t("close")}>
+            {oauthNotice}
+          </Banner>
+        )}
+
+        {/* Guided setup per app installKind */}
+        {app.installKind === "remote_free" && (
+          <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)] px-3 py-2.5 text-caption text-[var(--text-secondary)]">
+            {t("pcOnlineFreeReadyNote")}
+          </div>
+        )}
+
+        {(app.installKind === "remote_key" || app.installKind === "local_package") &&
+          app.fields.length > 0 && (
+            <div className="space-y-3">
+              <p className="text-caption text-[var(--text-secondary)]">
+                {t("pcOnlineKeyStepNote")}
+              </p>
+              {app.fields.map((field) => (
+                <div key={field.key} className="space-y-1">
+                  <Input
+                    label={field.required ? `${field.label} *` : field.label}
+                    type={field.secret ? "password" : "text"}
+                    value={values[field.key] ?? ""}
+                    placeholder={field.description ?? ""}
+                    onChange={(e) =>
+                      setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                    }
+                  />
+                  {field.description && (
+                    <p className="text-micro text-[var(--text-tertiary)]">{field.description}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+        {app.installKind === "local_package" && (
+          <label className="flex items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)] px-3 py-2.5 text-caption text-[var(--text-secondary)]">
+            <span>{t("pcOnlineLocalConfirm")}</span>
             <Switch
-              checked={allowStdio}
-              onCheckedChange={setAllowStdio}
-              ariaLabel={t("pcCustomMcpStdioConfirm")}
+              checked={confirmLocal}
+              onCheckedChange={setConfirmLocal}
+              ariaLabel={t("pcOnlineLocalConfirm")}
               size="sm"
             />
           </label>
+        )}
+
+        {(app.installKind === "pipedream_oauth" || app.installKind === "composio_oauth") && (
+          <div className="space-y-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-sunken)] p-3">
+            <p className="text-caption text-[var(--text-secondary)]">{t("pcOnlineOAuthStep1")}</p>
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={oauthBusy}
+              leftIcon={<ExternalLink className="h-3.5 w-3.5" />}
+              onClick={() => void handleOAuthLogin()}
+            >
+              {t("pcOnlineOAuthBtn")}
+            </Button>
+          </div>
         )}
       </div>
     </Modal>

@@ -19,10 +19,14 @@ import type {
   ClientBootstrapSnapshot,
   CloudComputerTelemetryItem,
   ComposerStorageConnection,
+  ComposioAppSummary,
+  ComposioInitiateResult,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
+  ConnectComposioInput,
   ConnectInferenceProviderInput,
+  ConnectPipedreamInput,
   ConfigureConnectionRequest,
   CreateBotInput,
   CreateBotResult,
@@ -45,16 +49,23 @@ import type {
   InferenceSelection,
   InferenceSettingsView,
   InferenceTestResult,
+  InstallOnlineAppInput,
   LibraryItem,
   LoginResponse,
+  ManagedCatalogConfigUpdate,
+  ManagedCatalogConfigView,
   ManualPluginAuthRequest,
   ModelProviderItem,
   NotificationPreferencesView,
+  OnlineDirectoryPage,
+  OpenApiImportOptions,
   OutcomeAutoAcceptRuleView,
   OutcomeDecision,
   OutcomeRecord,
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
+  PipedreamAppSummary,
+  PipedreamConnectTokenResult,
   PluginCenterSnapshot,
   PluginCategoryId,
   PluginConnection,
@@ -530,7 +541,22 @@ export interface WorkspaceApi {
     kind: "mcp" | "openapi" | "url",
     name: string,
     spec: string,
+    options?: OpenApiImportOptions,
   ): Promise<PluginCenterSnapshot>;
+  getManagedCatalogConfig?(): Promise<ManagedCatalogConfigView>;
+  saveManagedCatalogConfig?(patch: ManagedCatalogConfigUpdate): Promise<ManagedCatalogConfigView>;
+  getOnlineDirectory?(params?: {
+    q?: string;
+    cursor?: string;
+    limit?: number;
+  }): Promise<OnlineDirectoryPage>;
+  installOnlineApp?(input: InstallOnlineAppInput): Promise<PluginCenterSnapshot>;
+  listPipedreamApps?(query?: string): Promise<PipedreamAppSummary[]>;
+  createPipedreamConnectToken?(appSlug?: string): Promise<PipedreamConnectTokenResult>;
+  listComposioApps?(query?: string): Promise<ComposioAppSummary[]>;
+  initiateComposioConnection?(appKey: string, redirectUri?: string): Promise<ComposioInitiateResult>;
+  connectPipedream?(input: ConnectPipedreamInput): Promise<PluginCenterSnapshot>;
+  connectComposio?(input: ConnectComposioInput): Promise<PluginCenterSnapshot>;
   updateLazyToolPolicy(
     toolName: string,
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
@@ -1713,7 +1739,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
     return {
       plugins: Array.isArray(raw?.plugins) ? raw.plugins.map(normalizePluginItem) : [],
-      lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 16,
+      lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 20,
       tools: Array.isArray(raw?.tools) ? raw.tools : [],
     };
   }
@@ -1781,14 +1807,155 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     kind: "mcp" | "openapi" | "url",
     name: string,
     spec: string,
+    options?: OpenApiImportOptions,
   ): Promise<PluginCenterSnapshot> {
-    if (kind !== "mcp") {
-      throw new Error(`Importing ${kind} connectors is not supported by this server yet`);
+    if (kind === "mcp") {
+      await this.request<unknown>("/api/v0/plugins/custom-mcp", {
+        method: "POST",
+        body: JSON.stringify({ rawJson: spec, confirmStdioExecution: true }),
+      });
+      return this.getPluginCenter();
     }
-    void name;
-    await this.request<unknown>("/api/v0/plugins/custom-mcp", {
+    if (kind === "openapi") {
+      await this.request<unknown>("/api/v0/plugins/openapi/import", {
+        method: "POST",
+        body: JSON.stringify({
+          name: name.trim() || "OpenAPI",
+          specText: spec,
+          baseUrlOverride: options?.baseUrlOverride?.trim() || undefined,
+          auth: options?.auth,
+          allowPrivateEndpoint: options?.allowPrivateEndpoint ?? false,
+        }),
+      });
+      return this.getPluginCenter();
+    }
+    throw new Error(`Importing ${kind} connectors is not supported by this server yet`);
+  }
+
+  async getManagedCatalogConfig(): Promise<ManagedCatalogConfigView> {
+    return this.request<ManagedCatalogConfigView>("/api/v0/plugins/managed-catalog/config", {
+      method: "GET",
+    });
+  }
+
+  async saveManagedCatalogConfig(
+    patch: ManagedCatalogConfigUpdate,
+  ): Promise<ManagedCatalogConfigView> {
+    return this.request<ManagedCatalogConfigView>("/api/v0/plugins/managed-catalog/config", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async getOnlineDirectory(params?: {
+    q?: string;
+    cursor?: string;
+    limit?: number;
+  }): Promise<OnlineDirectoryPage> {
+    const qs = new URLSearchParams();
+    if (params?.q?.trim()) qs.set("q", params.q.trim());
+    if (params?.cursor?.trim()) qs.set("cursor", params.cursor.trim());
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const raw = await this.request<Partial<OnlineDirectoryPage>>(
+      `/api/v0/plugins/online-directory${suffix}`,
+      { method: "GET" },
+    );
+    return {
+      items: Array.isArray(raw?.items) ? raw.items : [],
+      nextCursor: typeof raw?.nextCursor === "string" ? raw.nextCursor : null,
+      hasMore: Boolean(raw?.hasMore && raw?.nextCursor),
+      sources: Array.isArray(raw?.sources) ? raw.sources : ["mcp_registry"],
+    };
+  }
+
+  async installOnlineApp(input: InstallOnlineAppInput): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/online-directory/install", {
       method: "POST",
-      body: JSON.stringify({ rawJson: spec, confirmStdioExecution: true }),
+      body: JSON.stringify({
+        app: input.app,
+        values: input.values ?? {},
+        confirmLocalPackage: input.confirmLocalPackage ?? false,
+      }),
+    });
+    return this.getPluginCenter();
+  }
+
+  async listPipedreamApps(query?: string): Promise<PipedreamAppSummary[]> {
+    const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
+    const raw = await this.request<{ apps?: PipedreamAppSummary[] }>(
+      `/api/v0/plugins/managed-catalog/pipedream/apps${qs}`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw?.apps) ? raw.apps : [];
+  }
+
+  async createPipedreamConnectToken(appSlug?: string): Promise<PipedreamConnectTokenResult> {
+    return this.request<PipedreamConnectTokenResult>(
+      "/api/v0/plugins/managed-catalog/pipedream/connect-token",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          appSlug: appSlug?.trim() || undefined,
+          allowedOrigins:
+            typeof window !== "undefined" && window.location?.origin
+              ? [window.location.origin]
+              : [],
+        }),
+      },
+    );
+  }
+
+  async listComposioApps(query?: string): Promise<ComposioAppSummary[]> {
+    const qs = query?.trim() ? `?q=${encodeURIComponent(query.trim())}` : "";
+    const raw = await this.request<{ apps?: ComposioAppSummary[] }>(
+      `/api/v0/plugins/managed-catalog/composio/apps${qs}`,
+      { method: "GET" },
+    );
+    return Array.isArray(raw?.apps) ? raw.apps : [];
+  }
+
+  async initiateComposioConnection(
+    appKey: string,
+    redirectUri?: string,
+  ): Promise<ComposioInitiateResult> {
+    return this.request<ComposioInitiateResult>(
+      "/api/v0/plugins/managed-catalog/composio/initiate",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          appKey: appKey.trim(),
+          redirectUri: redirectUri?.trim() || undefined,
+        }),
+      },
+    );
+  }
+
+  async connectPipedream(input: ConnectPipedreamInput): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/managed-catalog/pipedream/connect", {
+      method: "POST",
+      body: JSON.stringify({
+        appSlug: input.appSlug.trim(),
+        clientId: input.clientId?.trim() || undefined,
+        clientSecret: input.clientSecret || undefined,
+        projectId: input.projectId?.trim() || undefined,
+        environment: input.environment?.trim() || undefined,
+        apiBaseUrl: input.apiBaseUrl?.trim() || undefined,
+        remoteMcpUrl: input.remoteMcpUrl?.trim() || undefined,
+      }),
+    });
+    return this.getPluginCenter();
+  }
+
+  async connectComposio(input: ConnectComposioInput): Promise<PluginCenterSnapshot> {
+    await this.request<unknown>("/api/v0/plugins/managed-catalog/composio/connect", {
+      method: "POST",
+      body: JSON.stringify({
+        mode: input.mode || undefined,
+        apiKey: input.apiKey || undefined,
+        mcpUrl: input.mcpUrl?.trim() || undefined,
+        apiBaseUrl: input.apiBaseUrl?.trim() || undefined,
+      }),
     });
     return this.getPluginCenter();
   }
@@ -1797,16 +1964,24 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     toolName: string,
     patch: { catalogMode?: ToolCatalogMode; approval?: ToolApprovalPolicy },
   ): Promise<PluginCenterSnapshot> {
-    await this.request<unknown>("/api/v0/plugins/lazy-catalog/tools", {
-      method: "PATCH",
-      body: JSON.stringify({ toolName, ...patch }),
-    });
+    if (patch.catalogMode) {
+      await this.request<unknown>("/api/v0/plugins/tool-catalog/pin", {
+        method: "PUT",
+        body: JSON.stringify({ toolId: toolName, mode: patch.catalogMode }),
+      });
+    }
+    if (patch.approval) {
+      await this.request<unknown>("/api/v0/plugins/tool-catalog/permission", {
+        method: "PUT",
+        body: JSON.stringify({ toolId: toolName, mode: patch.approval }),
+      });
+    }
     return this.getPluginCenter();
   }
 
   async updateLazyThreshold(threshold: number): Promise<PluginCenterSnapshot> {
-    await this.request<unknown>("/api/v0/plugins/lazy-catalog/threshold", {
-      method: "PATCH",
+    await this.request<unknown>("/api/v0/plugins/tool-catalog/threshold", {
+      method: "PUT",
       body: JSON.stringify({ threshold }),
     });
     return this.getPluginCenter();

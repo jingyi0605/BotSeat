@@ -627,6 +627,156 @@ export type ToolCatalogMode = "auto" | "pin" | "lazy";
 export type ToolApprovalPolicy = "allow" | "ask" | "block";
 
 export interface PluginItem {
+export type OpenApiAuthConfigInput =
+  | { type: "none" }
+  | { type: "bearer"; token: string }
+  | { type: "api_key_header"; header_name: string; value: string }
+  | { type: "api_key_query"; param_name: string; value: string }
+  | { type: "oauth2"; access_token: string };
+
+export interface OpenApiImportOptions {
+  baseUrlOverride?: string;
+  auth?: OpenApiAuthConfigInput;
+  allowPrivateEndpoint?: boolean;
+}
+
+export interface ConnectPipedreamInput {
+  appSlug: string;
+  clientId?: string;
+  clientSecret?: string;
+  projectId?: string;
+  environment?: string;
+  apiBaseUrl?: string;
+  remoteMcpUrl?: string;
+}
+
+export interface ConnectComposioInput {
+  mode?: "personal_mcp" | "managed_catalog";
+  apiKey?: string;
+  mcpUrl?: string;
+  apiBaseUrl?: string;
+}
+
+export type ManagedCatalogCredentialSource = "saved" | "env" | "none";
+
+export interface ManagedCatalogPipedreamStatus {
+  configured: boolean;
+  source: ManagedCatalogCredentialSource;
+  projectId: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  environment: string;
+  apiBaseUrl: string;
+  remoteMcpUrl: string;
+}
+
+export interface ManagedCatalogComposioStatus {
+  configured: boolean;
+  source: ManagedCatalogCredentialSource;
+  mode: "personal_mcp" | "managed_catalog";
+  hasApiKey: boolean;
+  mcpUrl: string;
+  apiBaseUrl: string;
+}
+
+export interface ManagedCatalogConfigView {
+  pipedream: ManagedCatalogPipedreamStatus;
+  composio: ManagedCatalogComposioStatus;
+}
+
+export interface ManagedCatalogConfigUpdate {
+  pipedream?: {
+    clientId?: string;
+    clientSecret?: string;
+    projectId?: string;
+    environment?: string;
+    apiBaseUrl?: string;
+    remoteMcpUrl?: string;
+    clear?: boolean;
+  };
+  composio?: {
+    mode?: "personal_mcp" | "managed_catalog";
+    apiKey?: string;
+    mcpUrl?: string;
+    apiBaseUrl?: string;
+    clear?: boolean;
+  };
+}
+
+export interface PipedreamAppSummary {
+  nameSlug: string;
+  name: string;
+  description?: string | null;
+  authType?: string | null;
+}
+
+export interface PipedreamConnectTokenResult {
+  token: string;
+  connectLinkUrl: string;
+  expiresAt: string;
+}
+
+export interface ComposioAppSummary {
+  key: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface ComposioInitiateResult {
+  redirectUrl: string | null;
+}
+
+export type OnlineAppInstallKind =
+  | "remote_free"
+  | "remote_key"
+  | "local_package"
+  | "pipedream_oauth"
+  | "composio_oauth";
+
+export interface OnlineDirectoryField {
+  key: string;
+  label: string;
+  description?: string | null;
+  target: "header" | "env";
+  headerName?: string | null;
+  valueTemplate?: string | null;
+  required: boolean;
+  secret: boolean;
+}
+
+export interface OnlineDirectoryApp {
+  id: string;
+  source: "mcp_registry" | "pipedream" | "composio";
+  title: string;
+  titleZh?: string | null;
+  description: string;
+  descriptionZh?: string | null;
+  version: string;
+  iconUrl?: string | null;
+  websiteUrl?: string | null;
+  repositoryUrl?: string | null;
+  installKind: OnlineAppInstallKind;
+  endpointUrl?: string | null;
+  packageCommand?: string | null;
+  packageArgs?: string[];
+  appSlug?: string | null;
+  fields: OnlineDirectoryField[];
+  installed: boolean;
+}
+
+export interface OnlineDirectoryPage {
+  items: OnlineDirectoryApp[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  sources: string[];
+}
+
+export interface InstallOnlineAppInput {
+  app: OnlineDirectoryApp;
+  values?: Record<string, string>;
+  confirmLocalPackage?: boolean;
+}
+
   id: string;
   name: string;
   source: "marketplace" | "mcp" | "pipedream" | "composio" | "openapi" | "enterprise_private";
