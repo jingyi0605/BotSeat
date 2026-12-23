@@ -65,6 +65,6 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     // Let `?raw` imports of the design-system stylesheets resolve to real source
     // for WCAG contrast and GPU performance guard tests.
-    css: { include: [/styles\/(tokens|glass|components|mobile)\.css/] },
+    css: { include: [/styles\/(tokens|glass|components|chat-transcript|mobile)\.css/] },
   },
 });

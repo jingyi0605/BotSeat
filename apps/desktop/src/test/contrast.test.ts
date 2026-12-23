@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import chatTranscriptCss from "../styles/chat-transcript.css?raw";
+import componentsCss from "../styles/components.css?raw";
 import tokensCss from "../styles/tokens.css?raw";
 
 type Rgba = [number, number, number, number];
@@ -23,13 +25,13 @@ function declarations(body: string): Vars {
   return vars;
 }
 
-function themeVars(theme: "light" | "dark", accent: string): Vars {
+function themeVars(theme: "light" | "dark", accent: string, css = tokensCss): Vars {
   const wanted = new Set([
     ":root",
     `[data-theme="${theme}"]`,
     `[data-theme="${theme}"][data-accent="${accent}"]`,
   ]);
-  const all = blocks(tokensCss);
+  const all = blocks(css);
   const vars: Vars = {};
   // Pass 1: base light root; pass 2: requested theme; pass 3: accent.
   for (const b of all) if (b.selectors.includes(":root")) Object.assign(vars, declarations(b.body));
@@ -55,8 +57,15 @@ function parseColor(value: string): Rgba {
   }
   const rgba = /^rgba?\(([^)]+)\)$/i.exec(v);
   if (rgba) {
-    const [r, g, b, a = "1"] = rgba[1].split(",").map((s) => s.trim());
-    return [Number(r), Number(g), Number(b), Number(a)];
+    const raw = rgba[1].trim();
+    if (raw.includes(",")) {
+      const [r, g, b, a = "1"] = raw.split(",").map((s) => s.trim());
+      return [Number(r), Number(g), Number(b), Number(a)];
+    }
+    const [rgbPart, alphaPart] = raw.split("/").map((s) => s.trim());
+    const [r, g, b] = rgbPart.split(/\s+/).map(Number);
+    const a = alphaPart ? (alphaPart.endsWith("%") ? parseFloat(alphaPart) / 100 : Number(alphaPart)) : 1;
+    return [r, g, b, a];
   }
   throw new Error(`Unsupported colour ${value}`);
 }
@@ -98,9 +107,21 @@ describe("WCAG contrast across all 8 theme combinations", () => {
             check(`${text} on ${surface}`, color(text), bg);
           }
           check(`--accent-text on ${surface}`, color("--accent-text"), bg);
+          check(`--accent-text on --accent-soft (${surface})`, color("--accent-text"), over(color("--accent-soft"), bg));
         }
         check("--accent-fg on --accent", color("--accent-fg"), color("--accent"));
         check("--accent-fg on --accent-hover", color("--accent-fg"), color("--accent-hover"));
+
+        const transcriptVars = themeVars(theme, accent, `${tokensCss}\n${chatTranscriptCss}`);
+        const transcriptColor = (name: string) => parseColor(resolve(transcriptVars, name));
+        const userBubbleBg = over(transcriptColor("--message-user"), color("--bg-canvas"));
+        check("--message-user-foreground on --message-user", transcriptColor("--message-user-foreground"), userBubbleBg);
+        check(
+          "--message-user-selection-fg on --message-user-selection-bg",
+          transcriptColor("--message-user-selection-fg"),
+          transcriptColor("--message-user-selection-bg"),
+        );
+
         check("danger solid", color("--status-danger-solid-fg"), color("--status-danger-solid"));
         check("danger solid hover", color("--status-danger-solid-fg"), color("--status-danger-solid-hover"));
 
@@ -116,4 +137,18 @@ describe("WCAG contrast across all 8 theme combinations", () => {
       });
     }
   }
+
+  it("links user bubbles and active navigation states to non-black accent tokens", () => {
+    for (const theme of ["light", "dark"] as const) {
+      const blackBubble = resolve(themeVars(theme, "black", `${tokensCss}\n${chatTranscriptCss}`), "--message-user");
+      for (const accent of ["blue", "purple", "green"] as const) {
+        const bubble = resolve(themeVars(theme, accent, `${tokensCss}\n${chatTranscriptCss}`), "--message-user");
+        expect(bubble).not.toBe(blackBubble);
+      }
+    }
+    expect(componentsCss).toMatch(/\.bs-settings-nav-item\[aria-current="page"\]\s*\{[^}]*var\(--accent-soft\)/);
+    expect(componentsCss).toMatch(/\.bs-pinned-tile\[data-selected="true"\]\s*\{[^}]*var\(--accent-soft\)/);
+    expect(componentsCss).toMatch(/\.bs-bot-row\[data-selected="true"\]\s*\{[^}]*var\(--accent-soft\)/);
+    expect(componentsCss).not.toContain("--accent-primary");
+  });
 });
