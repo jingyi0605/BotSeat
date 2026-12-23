@@ -58,7 +58,10 @@ pub use spec005_calendar::{
     CalDavWriteBackPrecondition, MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER, ScheduleFilter,
     Spec005CalendarRepo,
 };
-pub use spec005_chat::{QuestionActionResult, SendMessageResult, Spec005ChatRepo};
+pub use spec005_chat::{
+    CancelledChannelRun, ClearChannelHistoryOutcome, QuestionActionResult, SendMessageResult,
+    Spec005ChatRepo,
+};
 pub use spec005_groups::{DelegationBatchResult, ReportWorkOutcome, Spec005GroupRepo};
 pub use spec005_memory::{AddMemoryInput, Spec005MemoryRepo, memory_revision_scope};
 pub use spec005_routines::{CreateRoutineInput, Spec005RoutineRepo, UpdateRoutineInput};

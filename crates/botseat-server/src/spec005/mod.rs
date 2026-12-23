@@ -66,6 +66,10 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
                 .delete(bots::delete_bot),
         )
         .route("/api/bots/{id}/archive", post(bots::archive_bot))
+        .route(
+            "/api/bots/{id}/clear-history",
+            post(bots::clear_bot_history),
+        )
         .route("/api/bots/{id}/retry", post(bots::retry_bot))
         .route(
             "/api/bots/{id}/avatar",

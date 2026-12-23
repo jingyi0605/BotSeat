@@ -432,6 +432,90 @@ pub async fn delete_bot(
     })))
 }
 
+pub async fn clear_bot_history(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let _bot = load_owned_bot(&state, &auth, bot_id).await?;
+    let bot_repo = Spec005BotRepo::new(state.pool.clone());
+    let Some(channel_id) = bot_repo.find_primary_dm_channel(bot_id).await? else {
+        return Ok(Json(json!({
+            "ok": true,
+            "botId": bot_id,
+            "channelId": Value::Null,
+            "deletedMessages": 0,
+            "cancelledRuns": 0,
+            "resetContextSessions": 0,
+        })));
+    };
+
+    let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+    let Some(outcome) = chat_repo
+        .clear_channel_history(channel_id, Some(bot_id))
+        .await?
+    else {
+        return Ok(Json(json!({
+            "ok": true,
+            "botId": bot_id,
+            "channelId": Value::Null,
+            "deletedMessages": 0,
+            "cancelledRuns": 0,
+            "resetContextSessions": 0,
+        })));
+    };
+
+    // Immediately retract any active streaming preview in this channel.
+    let _ = state
+        .spec005
+        .reply_preview
+        .retract(channel_id, bot_id, None, Some("channel_cleared"));
+
+    // Best-effort remote cancellation for active runs and nested subagents so an offline
+    // sandbox never blocks clearing conversation history.
+    let cancelled_run_ids: Vec<Uuid> = outcome.cancelled_runs.iter().map(|r| r.run_id).collect();
+    for cancelled in &outcome.cancelled_runs {
+        if !cancelled.was_running {
+            continue;
+        }
+        if let Some(url) = crate::stop::resolve_computer_base_url(
+            &state,
+            cancelled.target_computer_id,
+            cancelled.bot_id,
+        )
+        .await
+        {
+            let cancel_outcome = state.computer.cancel_turn(&url, cancelled.run_id).await;
+            let _ = state
+                .computer
+                .stop_background_shells(&url, cancelled.bot_id, &[cancelled.run_id])
+                .await;
+            if !matches!(
+                cancel_outcome,
+                crate::computer_client::TurnCancelOutcome::TransportError(_)
+            ) {
+                let _ = crate::stop::clear_run_cancel_pending(&state.pool, cancelled.run_id).await;
+            }
+        } else {
+            let _ = crate::stop::clear_run_cancel_pending(&state.pool, cancelled.run_id).await;
+        }
+    }
+    if !cancelled_run_ids.is_empty() {
+        let _ = crate::stop::stop_subagents_recursive(&state, &cancelled_run_ids).await;
+    }
+
+    state.wakeup.notify();
+
+    Ok(Json(json!({
+        "ok": true,
+        "botId": bot_id,
+        "channelId": outcome.channel_id,
+        "deletedMessages": outcome.deleted_messages,
+        "cancelledRuns": outcome.cancelled_runs.len(),
+        "resetContextSessions": outcome.reset_context_sessions,
+    })))
+}
+
 pub async fn retry_bot(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,

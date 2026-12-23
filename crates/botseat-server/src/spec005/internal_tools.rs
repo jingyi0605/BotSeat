@@ -187,73 +187,79 @@ pub async fn post_internal_tool_call(
 
     // P1-1: When `runId` is supplied, resolve authoritative run & subagent context from PG17
     // and reject any request that tampers with botId, origin, channelId, isSubagent, or subagentType.
-    let (effective_origin, effective_channel_id, effective_is_subagent, effective_subagent_type) =
-        if let Some(rid) = req.run_id {
-            let runtime_repo = RuntimeRepo::new(state.pool.clone());
-            let auth_run = runtime_repo
-                .get_authoritative_run_context(rid)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::forbidden("invalid_run_context", "Referenced runId does not exist")
-                })?;
-            if auth_run.bot_id != req.bot_id {
-                return Err(ApiError::forbidden(
-                    "run_context_mismatch",
-                    "runId does not belong to botId",
-                ));
-            }
-            if let Some(ref claimed_origin) = req.run_origin
-                && claimed_origin != &auth_run.origin
-            {
-                return Err(ApiError::forbidden(
-                    "run_context_mismatch",
-                    format!(
-                        "Claimed runOrigin '{}' mismatches authoritative run origin '{}'",
-                        claimed_origin, auth_run.origin
-                    ),
-                ));
-            }
-            if let (Some(auth_cid), Some(claimed_cid)) = (auth_run.channel_id, req.channel_id)
-                && auth_cid != claimed_cid
-            {
-                return Err(ApiError::forbidden(
-                    "run_context_mismatch",
-                    "Claimed channelId mismatches authoritative run channelId",
-                ));
-            }
-            if auth_run.is_subagent && !req.is_subagent {
-                return Err(ApiError::forbidden(
-                    "run_context_mismatch",
-                    "Subagent run cannot claim isSubagent=false",
-                ));
-            }
-            if auth_run.is_subagent
-                && let (Some(auth_st), Some(claimed_st)) = (
-                    auth_run.subagent_type.as_deref(),
-                    req.subagent_type.as_deref(),
-                )
-                && normalize_subagent_type(Some(auth_st))
-                    != normalize_subagent_type(Some(claimed_st))
-            {
-                return Err(ApiError::forbidden(
-                    "run_context_mismatch",
-                    "Claimed subagentType mismatches authoritative subagent type",
-                ));
-            }
-            (
-                Some(auth_run.origin),
-                auth_run.channel_id.or(req.channel_id),
-                auth_run.is_subagent || req.is_subagent,
-                auth_run.subagent_type.or(req.subagent_type.clone()),
+    let (
+        effective_origin,
+        effective_channel_id,
+        effective_is_subagent,
+        effective_subagent_type,
+        effective_run_status,
+    ) = if let Some(rid) = req.run_id {
+        let runtime_repo = RuntimeRepo::new(state.pool.clone());
+        let auth_run = runtime_repo
+            .get_authoritative_run_context(rid)
+            .await?
+            .ok_or_else(|| {
+                ApiError::forbidden("invalid_run_context", "Referenced runId does not exist")
+            })?;
+        if auth_run.bot_id != req.bot_id {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "runId does not belong to botId",
+            ));
+        }
+        if let Some(ref claimed_origin) = req.run_origin
+            && claimed_origin != &auth_run.origin
+        {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                format!(
+                    "Claimed runOrigin '{}' mismatches authoritative run origin '{}'",
+                    claimed_origin, auth_run.origin
+                ),
+            ));
+        }
+        if let (Some(auth_cid), Some(claimed_cid)) = (auth_run.channel_id, req.channel_id)
+            && auth_cid != claimed_cid
+        {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "Claimed channelId mismatches authoritative run channelId",
+            ));
+        }
+        if auth_run.is_subagent && !req.is_subagent {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "Subagent run cannot claim isSubagent=false",
+            ));
+        }
+        if auth_run.is_subagent
+            && let (Some(auth_st), Some(claimed_st)) = (
+                auth_run.subagent_type.as_deref(),
+                req.subagent_type.as_deref(),
             )
-        } else {
-            (
-                req.run_origin.clone(),
-                req.channel_id,
-                req.is_subagent,
-                req.subagent_type.clone(),
-            )
-        };
+            && normalize_subagent_type(Some(auth_st)) != normalize_subagent_type(Some(claimed_st))
+        {
+            return Err(ApiError::forbidden(
+                "run_context_mismatch",
+                "Claimed subagentType mismatches authoritative subagent type",
+            ));
+        }
+        (
+            Some(auth_run.origin),
+            auth_run.channel_id.or(req.channel_id),
+            auth_run.is_subagent || req.is_subagent,
+            auth_run.subagent_type.or(req.subagent_type.clone()),
+            Some(auth_run.status),
+        )
+    } else {
+        (
+            req.run_origin.clone(),
+            req.channel_id,
+            req.is_subagent,
+            req.subagent_type.clone(),
+            None,
+        )
+    };
 
     // Hard server-side subagent tool isolation (`Spec 005` §10.2)
     if effective_is_subagent {
@@ -1954,6 +1960,16 @@ pub async fn post_internal_tool_call(
                         .reply_preview
                         .retract(cid, bot.id, Some(assistant_id), reason);
                 return Ok(Json(json!({ "ok": true, "preview": snap })));
+            }
+            // Drop late in-flight deltas from runs already cancelled/finished (e.g. after clear-history or stop).
+            if let Some(status) = effective_run_status.as_deref()
+                && !matches!(status, "queued" | "running")
+            {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "heldBack": true,
+                    "preview": Value::Null,
+                })));
             }
             if !crate::settings::features::is_stream_bot_replies_enabled(&state.pool).await {
                 return Ok(Json(json!({

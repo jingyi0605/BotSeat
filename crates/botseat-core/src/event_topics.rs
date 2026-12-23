@@ -26,10 +26,11 @@ pub const BOT_BOOTSTRAP_CANCEL_REQUESTED: &str = "bot.bootstrap.cancel_requested
 pub const BOT_BOOTSTRAP_SKIPPED: &str = "bot.bootstrap.skipped";
 pub const AGENT_PROFILE_UPDATED_BY_AGENT: &str = "agent.profile_updated_by_agent";
 
-// 2. Channels, messages & group collaboration (25)
+// 2. Channels, messages & group collaboration (26)
 pub const CHANNEL_CREATED: &str = "channel.created";
 pub const CHANNEL_CREATED_BY_AGENT: &str = "channel.created_by_agent";
 pub const CHANNEL_DELETED: &str = "channel.deleted";
+pub const CHANNEL_CLEARED: &str = "channel.cleared";
 pub const CHANNEL_RENAMED: &str = "channel.renamed";
 pub const CHANNEL_PROFILE_UPDATED: &str = "channel.profile.updated";
 pub const CHANNEL_AVATAR_UPDATED: &str = "channel.avatar.updated";
@@ -178,7 +179,7 @@ pub const OUTCOME_SCHEDULE_CHANGED: &str = "outcome.schedule.changed";
 pub const OUTCOME_CALENDAR_SYNC_WRITE: &str = "outcome.calendar_sync.write";
 pub const OUTCOME_OWNER_REASSIGNED: &str = "outcome.owner.reassigned";
 
-/// All 124 public stream topics (including `group_goal.*` and `snapshot.required`).
+/// All 125 public stream topics (including `group_goal.*` and `snapshot.required`).
 pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     // 1. Bot (17)
     BOT_CREATED,
@@ -198,10 +199,11 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     BOT_BOOTSTRAP_CANCEL_REQUESTED,
     BOT_BOOTSTRAP_SKIPPED,
     AGENT_PROFILE_UPDATED_BY_AGENT,
-    // 2. Channels & Messages (25)
+    // 2. Channels & Messages (26)
     CHANNEL_CREATED,
     CHANNEL_CREATED_BY_AGENT,
     CHANNEL_DELETED,
+    CHANNEL_CLEARED,
     CHANNEL_RENAMED,
     CHANNEL_PROFILE_UPDATED,
     CHANNEL_AVATAR_UPDATED,
@@ -363,7 +365,7 @@ mod tests {
 
         assert_eq!(public_set.len(), ALL_PUBLIC_EVENT_TOPICS.len());
         assert_eq!(internal_set.len(), ALL_INTERNAL_OUTCOME_TOPICS.len());
-        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 124);
+        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 125);
         assert_eq!(ALL_INTERNAL_OUTCOME_TOPICS.len(), 24);
 
         for topic in ALL_PUBLIC_EVENT_TOPICS {

@@ -75,6 +75,23 @@ pub struct QuestionActionResult {
     pub should_wake_bot: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct CancelledChannelRun {
+    pub run_id: Uuid,
+    pub bot_id: Uuid,
+    pub target_computer_id: Option<Uuid>,
+    pub was_running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClearChannelHistoryOutcome {
+    pub channel_id: Uuid,
+    pub bot_id: Option<Uuid>,
+    pub deleted_messages: u64,
+    pub reset_context_sessions: u64,
+    pub cancelled_runs: Vec<CancelledChannelRun>,
+}
+
 /// Bounded message text carried in `channel.message.created` events so clients can update
 /// sidebar previews without refetching the transcript.
 fn event_content_preview(content: &str) -> String {
@@ -234,6 +251,219 @@ impl Spec005ChatRepo {
 
         tx.commit().await?;
         row_to_context_session(&updated)
+    }
+
+    /// Atomically clear all conversation messages, rounds, notifications, read cursors, active
+    /// runs/jobs, and reset context sessions for a channel while preserving the channel itself,
+    /// long-term memory facts, todos, skills, routines, and library files.
+    pub async fn clear_channel_history(
+        &self,
+        channel_id: Uuid,
+        bot_id: Option<Uuid>,
+    ) -> Result<Option<ClearChannelHistoryOutcome>, DbError> {
+        let mut tx = self.pool.begin().await?;
+
+        // Serialize against concurrent message sends and stop operations on this channel.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+            .bind(CHANNEL_ADVISORY_LOCK_NS)
+            .bind(channel_lock_key(channel_id))
+            .execute(&mut *tx)
+            .await?;
+
+        let channel_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM channels WHERE id = $1 FOR UPDATE")
+                .bind(channel_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if channel_exists.is_none() {
+            return Ok(None);
+        }
+
+        let now = Utc::now();
+
+        // 1. Fence queued/running runs tied to this channel so in-flight agent writes are rejected.
+        let active_run_rows = sqlx::query(
+            r#"
+            SELECT id, bot_id, target_computer_id, status
+            FROM runs
+            WHERE channel_id = $1
+              AND status IN ('queued', 'running')
+            FOR UPDATE
+            "#,
+        )
+        .bind(channel_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut cancelled_runs = Vec::with_capacity(active_run_rows.len());
+        let mut cancelled_run_ids = Vec::with_capacity(active_run_rows.len());
+        let mut cancelled_run_id_strs = Vec::with_capacity(active_run_rows.len());
+        for row in active_run_rows {
+            let run_id: Uuid = row.try_get("id")?;
+            let run_bot_id: Uuid = row.try_get("bot_id")?;
+            let target_computer_id: Option<Uuid> = row.try_get("target_computer_id")?;
+            let status: String = row.try_get("status")?;
+            cancelled_run_ids.push(run_id);
+            cancelled_run_id_strs.push(run_id.to_string());
+            cancelled_runs.push(CancelledChannelRun {
+                run_id,
+                bot_id: run_bot_id,
+                target_computer_id,
+                was_running: status == "running",
+            });
+        }
+
+        if !cancelled_run_ids.is_empty() {
+            sqlx::query(
+                r#"
+                UPDATE runs
+                SET status = 'cancelled',
+                    error = 'cleared_by_user',
+                    result_summary = jsonb_set(
+                        COALESCE(result_summary, '{}'::jsonb),
+                        '{cancelTransportPending}',
+                        to_jsonb(status = 'running')
+                    ),
+                    request_next_check_at = NULL,
+                    completed_at = $2,
+                    updated_at = $2
+                WHERE id = ANY($1)
+                  AND status IN ('queued', 'running')
+                "#,
+            )
+            .bind(&cancelled_run_ids)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query("DELETE FROM bot_run_leases WHERE run_id = ANY($1)")
+                .bind(&cancelled_run_ids)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // 2. Cancel queued/running jobs in job_queue targeting this channel or cancelled runs.
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = $3
+            WHERE status IN ('queued', 'running')
+              AND (
+                  payload->>'channelId' = $1
+                  OR (cardinality($2::text[]) > 0 AND payload->>'runId' = ANY($2))
+              )
+            "#,
+        )
+        .bind(channel_id.to_string())
+        .bind(&cancelled_run_id_strs)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        // 3. Delete rounds first (`channel_rounds.trigger_message_id` references `channel_messages`),
+        //    which cascades to `channel_deliveries`, then delete messages, notifications, and read state.
+        sqlx::query("DELETE FROM channel_rounds WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let deleted_messages = sqlx::query("DELETE FROM channel_messages WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        sqlx::query("DELETE FROM channel_notifications WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM channel_read_states WHERE channel_id = $1")
+            .bind(channel_id)
+            .execute(&mut *tx)
+            .await?;
+
+        // 4. Reset persisted context sessions in place so historical `runs.context_session_id`
+        //    foreign keys remain valid while model continuity, runtime session IDs, compaction
+        //    summaries, and file states start fresh on the next turn.
+        let scope_id = channel_id.to_string();
+        let scope_prefix = format!("{scope_id}:%");
+        let reset_context_sessions = sqlx::query(
+            r#"
+            UPDATE context_sessions
+            SET continuity = 'empty',
+                runtime_session_id = NULL,
+                runtime_session_path = NULL,
+                compaction_epoch = compaction_epoch + 1,
+                last_archive_id = NULL,
+                prompt_snapshot = '{}'::jsonb,
+                compactions = '[]'::jsonb,
+                file_states = '{}'::jsonb,
+                updated_at = $3
+            WHERE (scope_id = $1 OR scope_id LIKE $2)
+              AND ($4::uuid IS NULL OR bot_id = $4)
+            "#,
+        )
+        .bind(&scope_id)
+        .bind(&scope_prefix)
+        .bind(now)
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        sqlx::query("UPDATE channels SET updated_at = $2 WHERE id = $1")
+            .bind(channel_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+        // 5. Emit commit-ordered events for cancelled runs and channel clearance.
+        for cancelled in &cancelled_runs {
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::RUN_CANCELLED.to_owned(),
+                    entity_id: Some(cancelled.run_id.to_string()),
+                    payload: json!({
+                        "runId": cancelled.run_id,
+                        "botId": cancelled.bot_id,
+                        "channelId": channel_id,
+                        "reason": "cleared_by_user",
+                    }),
+                },
+            )
+            .await?;
+        }
+
+        EventLogRepo::append_in_tx(
+            &mut tx,
+            &NewEvent {
+                topic: event_topics::CHANNEL_CLEARED.to_owned(),
+                entity_id: Some(channel_id.to_string()),
+                payload: json!({
+                    "channelId": channel_id,
+                    "botId": bot_id,
+                    "deletedMessages": deleted_messages,
+                    "cancelledRunIds": cancelled_run_ids,
+                }),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(Some(ClearChannelHistoryOutcome {
+            channel_id,
+            bot_id,
+            deleted_messages,
+            reset_context_sessions,
+            cancelled_runs,
+        }))
     }
 
     // ------------------------------------------------------------------------
@@ -863,8 +1093,8 @@ impl Spec005ChatRepo {
         client_id: Option<&str>,
     ) -> Result<(ChannelMessage, Vec<Uuid>), DbError> {
         let mut tx = self.pool.begin().await?;
-        check_source_run(&mut tx, source_run_id).await?;
         lock_channel_in_tx(&mut tx, channel_id).await?;
+        check_source_run(&mut tx, source_run_id).await?;
 
         let superseded = settle_open_questions_in_scope_tx(
             &mut tx,
@@ -1604,8 +1834,8 @@ impl Spec005ChatRepo {
         client_id: Option<&str>,
         metadata: Value,
     ) -> Result<(ChannelMessage, bool), DbError> {
-        check_source_run(tx, source_run_id).await?;
         lock_channel_in_tx(tx, channel_id).await?;
+        check_source_run(tx, source_run_id).await?;
 
         let clean_cid = client_id.map(str::trim).filter(|s| !s.is_empty());
         if let Some(cid) = clean_cid
