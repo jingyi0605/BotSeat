@@ -158,4 +158,72 @@ describe("richSpec shared samples and option snapshots", () => {
     const raw = '{"a": "hello, }", "b": [1, 2,],}';
     expect(JSON.parse(stripTrailingCommas(raw))).toEqual({ a: "hello, }", b: [1, 2] });
   });
+
+  it("normalizes synonym and unknown deltaTone/badge/progress tones instead of failing", () => {
+    const statRes = parseChartSpec({
+      type: "stat",
+      title: "今日 Token 用量",
+      items: [
+        { label: "总 Tokens", value: 2317000, delta: "+51.9%", deltaTone: "warning" },
+        { label: "调用次数", value: 95, delta: "+12", deltaTone: "up" },
+        { label: "缓存命中", value: "42%", delta: "0", deltaTone: "info" },
+        { label: "推理", value: 14432, delta: null, deltaTone: "custom-unknown" },
+        { label: "均耗", value: 24389, deltaTone: null },
+      ],
+    });
+    expect(statRes.ok).toBe(true);
+    if (!statRes.ok) return;
+    expect(statRes.spec.items?.map((it) => it.deltaTone)).toEqual([
+      "negative",
+      "positive",
+      "neutral",
+      undefined,
+      undefined,
+    ]);
+
+    const dtRes = parseDataTableSpec({
+      columns: [
+        { key: "name", label: "名称" },
+        { key: "prog", label: "进度", type: "progress" },
+        { key: "status", label: "状态", type: "badge" },
+      ],
+      rows: [
+        {
+          name: "A",
+          prog: { value: 90, tone: "positive" },
+          status: { text: "异常", tone: "error" },
+        },
+        {
+          name: "B",
+          prog: { value: 40, tone: "unknown-color" },
+          status: { text: "提醒", tone: "warn" },
+        },
+      ],
+    });
+    expect(dtRes.ok).toBe(true);
+    if (!dtRes.ok) return;
+    expect(dtRes.spec.rows[0]).toEqual({
+      name: "A",
+      prog: { value: 90, tone: "success" },
+      status: { text: "异常", tone: "danger" },
+    });
+    expect(dtRes.spec.rows[1]).toEqual({
+      name: "B",
+      prog: { value: 40 },
+      status: { text: "提醒", tone: "warning" },
+    });
+  });
+
+  it("expands hbar right grid padding for long value+unit labels", () => {
+    const option = buildEChartsOption(
+      {
+        type: "hbar",
+        unit: "K tokens",
+        data: [{ label: "雪兔", value: 772.2, highlight: true }],
+      },
+      DEFAULT_CHART_PALETTE,
+    );
+    const grid = option.grid as { right: number };
+    expect(grid.right).toBeGreaterThanOrEqual(105);
+  });
 });

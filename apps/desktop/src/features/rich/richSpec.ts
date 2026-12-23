@@ -118,21 +118,83 @@ export const VALID_CELL_TYPES: ReadonlySet<DataTableCellType> = new Set<DataTabl
 export type ColumnAlign = "left" | "center" | "right";
 export type SemanticTone = "neutral" | "success" | "warning" | "danger" | "info" | "accent";
 
-const VALID_TONES: ReadonlySet<string> = new Set<SemanticTone>([
-  "neutral",
-  "success",
-  "warning",
-  "danger",
-  "info",
-  "accent",
-]);
+export function normalizeDeltaTone(raw: unknown): DeltaTone | undefined {
+  if (typeof raw !== "string") return undefined;
+  switch (raw.trim().toLowerCase()) {
+    case "auto":
+      return "auto";
+    case "positive":
+    case "success":
+    case "good":
+    case "up":
+    case "green":
+    case "increase":
+    case "higher":
+      return "positive";
+    case "negative":
+    case "danger":
+    case "error":
+    case "warning":
+    case "warn":
+    case "bad":
+    case "down":
+    case "red":
+    case "decrease":
+    case "lower":
+      return "negative";
+    case "neutral":
+    case "info":
+    case "muted":
+    case "default":
+    case "flat":
+    case "gray":
+    case "grey":
+      return "neutral";
+    default:
+      return undefined;
+  }
+}
 
-const VALID_DELTA_TONES: ReadonlySet<string> = new Set<DeltaTone>([
-  "auto",
-  "positive",
-  "negative",
-  "neutral",
-]);
+export function normalizeSemanticTone(raw: unknown): SemanticTone | undefined {
+  if (typeof raw !== "string") return undefined;
+  switch (raw.trim().toLowerCase()) {
+    case "neutral":
+    case "muted":
+    case "default":
+    case "gray":
+    case "grey":
+      return "neutral";
+    case "success":
+    case "positive":
+    case "ok":
+    case "good":
+    case "green":
+      return "success";
+    case "warning":
+    case "warn":
+    case "amber":
+    case "yellow":
+    case "caution":
+      return "warning";
+    case "danger":
+    case "negative":
+    case "error":
+    case "err":
+    case "critical":
+    case "fail":
+    case "failed":
+    case "red":
+      return "danger";
+    case "info":
+    case "primary":
+    case "blue":
+      return "info";
+    case "accent":
+      return "accent";
+    default:
+      return undefined;
+  }
+}
 
 export interface DataTableColumn {
   key: string;
@@ -429,20 +491,14 @@ export function parseStatItems(raw: unknown): RichParseOutcome<StatItem[]> {
       return fail(`items[${i}].value must be a string or finite number`, `items[${i}].value`);
     }
     let delta: number | string | undefined;
-    if (item.delta !== undefined) {
+    if (item.delta !== undefined && item.delta !== null) {
       if (typeof item.delta === "string" || isFiniteNumber(item.delta)) {
         delta = item.delta;
       } else {
         return fail(`items[${i}].delta must be a string or finite number`, `items[${i}].delta`);
       }
     }
-    let deltaTone: DeltaTone | undefined;
-    if (item.deltaTone !== undefined) {
-      if (typeof item.deltaTone !== "string" || !VALID_DELTA_TONES.has(item.deltaTone)) {
-        return fail(`items[${i}].deltaTone is invalid`, `items[${i}].deltaTone`);
-      }
-      deltaTone = item.deltaTone as DeltaTone;
-    }
+    const deltaTone = normalizeDeltaTone(item.deltaTone);
     items.push({
       label: item.label,
       value: item.value as string | number,
@@ -616,13 +672,20 @@ export function parseDataTableSpec(raw: string | unknown): RichParseOutcome<Data
     if (!isRecord(row)) {
       return fail(`rows[${rIdx}] must be an object`, `rows[${rIdx}]`);
     }
+    const normalizedRow: Record<string, unknown> = { ...row };
     for (const col of columns) {
       const val = row[col.key];
       if (val === undefined || val === null) continue;
-      const cellErr = validateCellValue(col.type ?? "text", val, rIdx, col.key);
+      const cellErr = validateAndNormalizeCellValue(
+        col.type ?? "text",
+        val,
+        rIdx,
+        col.key,
+        normalizedRow,
+      );
       if (cellErr) return cellErr;
     }
-    rows.push(row);
+    rows.push(normalizedRow);
   }
 
   const spec: DataTableSpec = {
@@ -636,11 +699,12 @@ export function parseDataTableSpec(raw: string | unknown): RichParseOutcome<Data
   return { ok: true, spec };
 }
 
-function validateCellValue(
+function validateAndNormalizeCellValue(
   colType: DataTableCellType,
   val: unknown,
   rowIdx: number,
   colKey: string,
+  targetRow: Record<string, unknown>,
 ): ParseError | null {
   const field = `rows[${rowIdx}].${colKey}`;
   switch (colType) {
@@ -660,9 +724,8 @@ function validateCellValue(
     case "progress":
       if (isFiniteNumber(val)) return null;
       if (isRecord(val) && isFiniteNumber(val.value)) {
-        if (val.tone !== undefined && (typeof val.tone !== "string" || !VALID_TONES.has(val.tone))) {
-          return fail(`${field}.tone is not a valid tone`, field);
-        }
+        const tone = normalizeSemanticTone(val.tone);
+        targetRow[colKey] = tone ? { value: val.value, tone } : { value: val.value };
         return null;
       }
       return fail(`${field} progress must be a number or {value, tone?} object`, field);
@@ -674,9 +737,8 @@ function validateCellValue(
     case "badge":
       if (typeof val === "string") return null;
       if (isRecord(val) && typeof val.text === "string") {
-        if (val.tone !== undefined && (typeof val.tone !== "string" || !VALID_TONES.has(val.tone))) {
-          return fail(`${field}.tone is not a valid tone`, field);
-        }
+        const tone = normalizeSemanticTone(val.tone);
+        targetRow[colKey] = tone ? { text: val.text, tone } : { text: val.text };
         return null;
       }
       return fail(`${field} badge must be a string or {text, tone?} object`, field);
@@ -799,6 +861,11 @@ export function buildEChartsOption(
     case "hbar": {
       const data = spec.data ?? [];
       const hasHighlight = data.some((d) => d.highlight === true);
+      const maxLabelLen = data.reduce(
+        (acc, d) => Math.max(acc, `${d.value}${unitSuffix}`.length),
+        0,
+      );
+      const rightPad = Math.max(64, Math.min(140, Math.ceil(maxLabelLen * 7.2) + 12));
       return {
         animationDuration: 300,
         textStyle: baseTextStyle,
@@ -806,7 +873,7 @@ export function buildEChartsOption(
         tooltip: { ...baseTooltip, trigger: "axis", axisPointer: { type: "none" } },
         grid: {
           left: 4,
-          right: 64,
+          right: rightPad,
           top: topGridOffset,
           bottom: 4,
           containLabel: true,

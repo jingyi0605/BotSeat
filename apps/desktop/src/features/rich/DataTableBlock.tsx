@@ -4,6 +4,7 @@ import { translateRich } from "../../i18n/rich";
 import type { Locale } from "../../lib/theme";
 import { RichBlockErrorBoundary } from "./RichBlockErrorBoundary";
 import {
+  normalizeSemanticTone,
   parseDataTableSpec,
   type ColumnAlign,
   type DataTableColumn,
@@ -101,9 +102,9 @@ function renderCell(col: DataTableColumn, raw: unknown, locale: Locale): React.R
       if (typeof raw === "number") {
         value = raw;
       } else if (typeof raw === "object" && raw !== null) {
-        const obj = raw as { value: number; tone?: SemanticTone };
+        const obj = raw as { value: number; tone?: unknown };
         value = obj.value;
-        tone = obj.tone;
+        tone = normalizeSemanticTone(obj.tone);
       }
       const clamped = Math.max(0, Math.min(100, value));
       const resolvedTone = resolveProgressTone(value, tone);
@@ -157,9 +158,9 @@ function renderCell(col: DataTableColumn, raw: unknown, locale: Locale): React.R
       if (typeof raw === "string") {
         text = raw;
       } else if (typeof raw === "object" && raw !== null) {
-        const obj = raw as { text: string; tone?: SemanticTone };
+        const obj = raw as { text: string; tone?: unknown };
         text = obj.text;
-        tone = (obj.tone ?? "neutral") as BadgeTone;
+        tone = (normalizeSemanticTone(obj.tone) ?? "neutral") as BadgeTone;
       }
       return (
         <Badge tone={tone} size="sm">
