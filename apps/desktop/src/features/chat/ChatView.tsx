@@ -53,7 +53,9 @@ import {
   type ContextMenuItemSpec,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
-import { useReplyPreview } from "./useReplyPreview";
+import { useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
+import { SmoothStreamContent } from "./SmoothStreamContent";
+import { useStickToBottom } from "./useStickToBottom";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { fileDragContainsFiles, filesFromClipboard, pastedFileName } from "../../lib/file-drop";
@@ -106,6 +108,7 @@ import {
 import {
   appendThinkingIndicatorToGroup,
   collapseA2ATimeline,
+  continuesMessageGroup,
   formatIdleGapTimestamp,
   groupChatActivity,
   isActiveRun,
@@ -732,27 +735,13 @@ export function ChatView({
     seenMessagesRef.current = { channelId, ids };
   }, [channelId, activeDetail, queuedEntries]);
 
-  // Stick-to-bottom scrolling: follow new content while the reader is at the bottom,
-  // and always jump to the bottom after the user sends a message.
-  const streamRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  const scrollStreamToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
-    const el = streamRef.current;
-    if (!el) return;
-    if (typeof el.scrollTo === "function") {
-      el.scrollTo({ top: el.scrollHeight, behavior });
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, []);
-  const handleStreamScroll = useCallback(() => {
-    const el = streamRef.current;
-    if (!el) return;
-    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-  }, []);
-
-  useEffect(() => {
-    stickToBottomRef.current = true;
+  // Stick-to-bottom scrolling: glide after new content while the reader is at the bottom
+  // (streamed text grows every frame), and jump to the bottom after the user sends a message
+  // or switches conversations.
+  const stickToBottom = useStickToBottom();
+  const channelSwitchedRef = useRef(true);
+  useLayoutEffect(() => {
+    channelSwitchedRef.current = true;
   }, [channelId]);
 
   const handleRefreshHistoryFromPreview = useCallback(() => {
@@ -774,11 +763,66 @@ export function ChatView({
   const streamPreviewKey = streamPreviews.map((p) => `${p.runId}:${p.text.length}`).join("|");
   const streamContentKey = `${activeDetail?.channelId ?? ""}:${activeDetail?.messages.length ?? 0}:${lastMessage?.id ?? ""}:${lastMessage?.content.length ?? 0}:${queuedEntries.length}:${thinkingMounted}:${streamPreviewKey}`;
   useLayoutEffect(() => {
-    if (!forceScrollRef.current && !stickToBottomRef.current) return;
-    forceScrollRef.current = false;
-    stickToBottomRef.current = true;
-    scrollStreamToBottom();
-  }, [streamContentKey, composerDockHeight, scrollStreamToBottom]);
+    if (forceScrollRef.current || channelSwitchedRef.current) {
+      forceScrollRef.current = false;
+      channelSwitchedRef.current = false;
+      stickToBottom.scrollToBottom(true);
+      return;
+    }
+    stickToBottom.follow();
+  }, [streamContentKey, composerDockHeight, stickToBottom]);
+
+  // Runs whose live preview was shown here. Their persisted message takes over the preview's row
+  // (same React key and bubble component), so the reveal finishes in place and the hand-off from
+  // preview to final message neither remounts rich blocks nor replays the entrance animation.
+  const streamedRunsRef = useRef<{ channelId: string | null; runs: Set<string> }>({
+    channelId,
+    runs: new Set(),
+  });
+  if (streamedRunsRef.current.channelId !== channelId) {
+    streamedRunsRef.current = { channelId, runs: new Set() };
+  }
+  for (const preview of streamPreviews) streamedRunsRef.current.runs.add(preview.runId);
+  const persistedRunIds = useMemo(
+    () =>
+      new Set(
+        transcriptMessages
+          .map((msg) => msg.sourceRunId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    [transcriptMessages],
+  );
+  // A persisted message replaces its preview in the same render it arrives.
+  const visiblePreviews = streamPreviews.filter((p) => !persistedRunIds.has(p.runId));
+  // A run may persist several messages (e.g. a question card plus the text reply). Only the
+  // latest plain bot reply of a streamed run takes over the preview row, so keys stay unique.
+  const streamedRunByMessageId = new Map<string, string>();
+  const claimedRuns = new Set<string>();
+  for (let index = timeline.length - 1; index >= 0; index -= 1) {
+    const entry = timeline[index];
+    if (entry.type !== "message") continue;
+    const msg = entry.message;
+    const runId = msg.sourceRunId;
+    if (
+      !runId ||
+      claimedRuns.has(runId) ||
+      !streamedRunsRef.current.runs.has(runId) ||
+      msg.senderKind !== "bot" ||
+      msg.presentation ||
+      msg.card
+    ) {
+      continue;
+    }
+    claimedRuns.add(runId);
+    streamedRunByMessageId.set(msg.id, runId);
+  }
+  const streamedRunOf = (msg: ChatMessage): string | null => streamedRunByMessageId.get(msg.id) ?? null;
+  const previewBotFor = (preview: ActiveReplyPreview): BotSummary | undefined =>
+    preview.botId
+      ? botsById.get(preview.botId)
+      : defaultBotId
+        ? botsById.get(defaultBotId)
+        : undefined;
 
   // Populate composer when preview drawer submits a follow-up question
   useEffect(() => {
@@ -980,6 +1024,30 @@ export function ChatView({
     () => channelQueue.filter((entry) => !isInFlight(entry)),
     [channelQueue],
   );
+
+  // The leading preview is laid out exactly as its persisted message will be (bubble grouping,
+  // idle-gap timestamp) so nothing shifts when the message takes over the row.
+  const lastMainMessage = mainMessages.at(-1);
+  const leadingPreview = inFlightQueue.length === 0 ? visiblePreviews[0] : undefined;
+  const leadingPreviewAsMessage: ChatMessage | null = leadingPreview
+    ? {
+        id: `preview:${leadingPreview.runId}`,
+        channelId: channelId ?? "",
+        senderKind: "bot",
+        senderBotId: previewBotFor(leadingPreview)?.id ?? leadingPreview.botId ?? null,
+        senderName: previewBotFor(leadingPreview)?.name ?? channelTitle,
+        content: leadingPreview.text,
+        createdAt: new Date().toISOString(),
+      }
+    : null;
+  const previewSeam = Boolean(
+    leadingPreviewAsMessage && continuesMessageGroup(lastMainMessage, leadingPreviewAsMessage),
+  );
+  const previewGapTimestamp =
+    leadingPreviewAsMessage &&
+    shouldShowIdleGapTimestamp(timeline.at(-1)?.createdAt, leadingPreviewAsMessage.createdAt)
+      ? leadingPreviewAsMessage.createdAt
+      : null;
 
   const latestBotMessageId = useMemo(() => {
     for (let i = transcriptMessages.length - 1; i >= 0; i -= 1) {
@@ -1364,9 +1432,22 @@ export function ChatView({
         compact={compact}
         copyLabel={t("copy")}
         copiedLabel={t("copied")}
+        animate={options?.streaming}
+        streamTail={options?.streaming}
       />
     );
   };
+
+  // Live previews and the persisted messages that take them over share this bubble content.
+  const renderStreamContent = (text: string, live: boolean) => (
+    <SmoothStreamContent
+      text={text}
+      live={live}
+      render={(content, streaming) =>
+        renderMarkdown(content, false, { richBlocks: true, streaming })
+      }
+    />
+  );
 
   // Older messages only carry the quoted message id; fill the header from the loaded transcript.
   const resolveQuotedReply = (msg: ChatMessage): ChatMessage["replyTo"] => {
@@ -1389,6 +1470,10 @@ export function ChatView({
       gutter: "group" | "exchange" | null;
       interactive: boolean;
       entering?: boolean;
+      /** React key override so a persisted message can take over its live preview's row. */
+      rowKey?: string;
+      /** Render through the streaming bubble content (message of a run streamed in this view). */
+      streamed?: boolean;
     },
   ) => {
     const isContextMenuOpen = options.interactive && contextMenu?.message.id === msg.id;
@@ -1425,7 +1510,7 @@ export function ChatView({
     const hasBubble = hasPresentation || Boolean(msg.content);
     return (
       <MessageBubbleRow
-        key={msg.id}
+        key={options.rowKey ?? msg.id}
         from={from}
         groupPosition={options.position}
         gutter={
@@ -1458,6 +1543,8 @@ export function ChatView({
           <>
             {msg.senderKind === "bot" && msg.presentation && renderPresentation ? (
               renderPresentation(msg.presentation)
+            ) : options.streamed ? (
+              renderStreamContent(msg.content, false)
             ) : (
               msg.content &&
               renderMarkdown(msg.content, msg.senderKind === "user", {
@@ -1593,16 +1680,16 @@ export function ChatView({
 
       {/* Message Stream (full-bleed to bottom so text glides directly under floating liquid-glass composer) */}
       <div
-        ref={streamRef}
+        ref={stickToBottom.scrollRef}
         data-testid="chat-message-stream"
         className="flex-1 min-h-0 overflow-y-auto px-5 pt-14 pb-28 bs-scroll-fade-top"
         style={composerDockHeight ? { paddingBottom: composerDockHeight + 24 } : undefined}
         onScroll={() => {
-          handleStreamScroll();
+          stickToBottom.onScroll();
           if (contextMenu) setContextMenu(null);
         }}
       >
-        <div className="max-w-[760px] mx-auto space-y-5">
+        <div ref={stickToBottom.contentRef} className="max-w-[760px] mx-auto space-y-5">
           {/* Group Goal & Group Tasks Board */}
           {activeDetail?.groupGoal && (
             <Card accentStripe="info" className="p-4 space-y-3" data-testid="group-goal-board">
@@ -1666,8 +1753,11 @@ export function ChatView({
             <ChatLoadingState label={t("chatLoading")} />
           ) : timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 || streamPreviews.length > 0 ? (
             <div className="bs-transcript" data-testid="chat-transcript">
-              {timeline.map((entry, index) => (
-                <Fragment key={entry.id}>
+              {[
+              ...timeline.map((entry, index) => {
+                const streamedRun = entry.type === "message" ? streamedRunOf(entry.message) : null;
+                return (
+                <Fragment key={streamedRun ? `run:${streamedRun}` : entry.id}>
                   {shouldShowIdleGapTimestamp(timeline[index - 1]?.createdAt, entry.createdAt) && (
                     <IdleGapTimestamp
                       createdAt={entry.createdAt}
@@ -1709,17 +1799,21 @@ export function ChatView({
                     renderMessageRow(entry.message, {
                       position: appendThinkingIndicatorToGroup(
                         messageGroupPosition(mainMessages, mainIndexById.get(entry.message.id) ?? -1),
-                        !isGroupChat &&
+                        (!isGroupChat &&
                           thinkingMounted &&
                           index === timeline.length - 1 &&
                           entry.message.senderKind === "bot" &&
                           (!entry.message.senderBotId ||
                             !thinkingBot ||
-                            entry.message.senderBotId === thinkingBot.id),
+                            entry.message.senderBotId === thinkingBot.id)) ||
+                          (previewSeam && entry.message.id === lastMainMessage?.id),
                       ),
                       gutter: isGroupChat ? "group" : null,
                       interactive: true,
+                      rowKey: streamedRun ? `run-row:${streamedRun}` : undefined,
+                      streamed: Boolean(streamedRun),
                       entering:
+                        !streamedRun &&
                         seenMessagesRef.current.channelId === channelId &&
                         !seenMessagesRef.current.ids.has(entry.message.id) &&
                         !(
@@ -1729,8 +1823,9 @@ export function ChatView({
                     })
                   )}
                 </Fragment>
-              ))}
-              {inFlightQueue.map((entry) => (
+                );
+              }),
+              ...inFlightQueue.map((entry) => (
                 <MessageBubbleRow
                   key={`pending-${entry.nonce}`}
                   from="user"
@@ -1762,34 +1857,51 @@ export function ChatView({
                     </span>
                   }
                 />
-              ))}
-              {streamPreviews.map((preview) => {
-                const previewBot = preview.botId
-                  ? botsById.get(preview.botId)
-                  : defaultBotId
-                    ? botsById.get(defaultBotId)
-                    : undefined;
+              )),
+              ...visiblePreviews.map((preview, previewIndex) => {
+                const previewBot = previewBotFor(preview);
+                const leading = previewIndex === 0 && inFlightQueue.length === 0;
                 return (
-                  <MessageBubbleRow
-                    key={`stream-${preview.runId}`}
-                    from="assistant"
-                    groupPosition="single"
-                    gutter={
-                      isGroupChat
-                        ? { bot: previewBot, name: previewBot?.name ?? channelTitle }
-                        : null
-                    }
-                    data-testid="chat-streaming-preview"
-                    data-run-id={preview.runId}
-                    data-streaming="true"
-                    className="bs-chat-bot-message"
-                    bubble={renderMarkdown(preview.text, false, {
-                      richBlocks: true,
-                      streaming: true,
-                    })}
-                  />
+                  <Fragment key={`run:${preview.runId}`}>
+                    {leading && previewGapTimestamp && (
+                      <IdleGapTimestamp
+                        createdAt={previewGapTimestamp}
+                        first={timeline.length === 0}
+                        label={formatIdleGapTimestamp(previewGapTimestamp, locale, {
+                          today: t("timestampToday"),
+                          yesterday: t("timestampYesterday"),
+                        })}
+                      />
+                    )}
+                    <MessageBubbleRow
+                      key={`run-row:${preview.runId}`}
+                      from="assistant"
+                      groupPosition={leading && previewSeam ? "last" : "single"}
+                      gutter={
+                        isGroupChat
+                          ? {
+                              kind: "group",
+                              bot: previewBot,
+                              name: previewBot?.name ?? channelTitle,
+                            }
+                          : null
+                      }
+                      entering
+                      data-testid="chat-streaming-preview"
+                      data-run-id={preview.runId}
+                      data-streaming="true"
+                      className="bs-chat-bot-message"
+                      bubble={
+                        <>
+                          {renderStreamContent(preview.text, !preview.awaitingDelivery)}
+                          {null}
+                        </>
+                      }
+                    />
+                  </Fragment>
                 );
-              })}
+              }),
+              ]}
               {thinkingMounted &&
                 !(thinkingBot?.id && streamingBotIds.has(thinkingBot.id)) &&
                 !(streamPreviews.length > 0 && !isGroupChat) && (

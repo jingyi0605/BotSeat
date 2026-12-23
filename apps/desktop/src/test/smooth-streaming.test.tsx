@@ -1,9 +1,13 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { MarkdownText } from "../components/ui";
+import { render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { MarkdownText, TooltipProvider } from "../components/ui";
+import { ChatView } from "../features/chat/ChatView";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
+import type { WorkspaceApi } from "../lib/api-client";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { StreamPacer, revealBoundary, skipHiddenSyntax } from "../lib/stream-pacer";
 import { healStreamingMarkdown } from "../lib/streaming-markdown";
+import type { BotSummary, ChatMessage, ReplyPreviewSnapshot } from "../lib/types";
 
 const FRAME = 16;
 
@@ -205,4 +209,161 @@ describe("Spec 016.1 — streaming Markdown keeps DOM stable", () => {
     expect(container.querySelector(".bs-stream-word")).toBeNull();
     expect(screen.getByText("Final reply")).toBeInTheDocument();
   });
+});
+
+const BOT: BotSummary = {
+  id: "bot-alpha",
+  dmChannelId: "chan-alpha",
+  name: "Alpha",
+  title: "Assistant Alpha",
+  status: "idle",
+  spaceType: "personal",
+  enterpriseLifecycle: "active",
+  ownershipEpoch: 1,
+  notifyLevel: "every_message",
+  updatedAt: "2026-12-23T00:00:00Z",
+};
+
+describe("Spec 016.1 — preview to persisted message hand-off", () => {
+  it.each(["plain", "siblings"] as const)(
+    "keeps the preview row when final text arrives (same run also persists: %s)",
+    async (extra) => {
+    const consoleError = vi.spyOn(console, "error");
+    const api = new DemoWorkspaceApi("personal");
+    const now = new Date().toISOString();
+    const userMessage: ChatMessage = {
+      id: "u-1",
+      channelId: "chan-alpha",
+      senderKind: "user",
+      senderName: "Me",
+      content: "Say hi",
+      createdAt: now,
+    };
+    const finalText = "Hello there, this is the final streamed reply.";
+    const initialMessages: ChatMessage[] = [userMessage];
+    let persisted = false;
+    vi.spyOn(api, "getChannelActivity").mockResolvedValue([]);
+    vi.spyOn(api, "getChannelDetail").mockImplementation(async (channelId) => ({
+      channelId,
+      messages: persisted
+        ? [
+            ...initialMessages,
+            {
+              id: "b-1",
+              channelId: "chan-alpha",
+              senderKind: "bot",
+              senderBotId: "bot-alpha",
+              senderName: "Alpha",
+              content: finalText,
+              createdAt: now,
+              sourceRunId: "run-1",
+            },
+          ]
+        : initialMessages,
+    }));
+    if (extra === "siblings") {
+      // The same run also persisted an earlier text message and a question card.
+      const sibling = (id: string, extraFields: Partial<ChatMessage>): ChatMessage => ({
+        id,
+        channelId: "chan-alpha",
+        senderKind: "bot",
+        senderBotId: "bot-alpha",
+        senderName: "Alpha",
+        content: "",
+        createdAt: now,
+        sourceRunId: "run-1",
+        ...extraFields,
+      });
+      const siblings = [
+        sibling("b-0", { content: "Let me check that first." }),
+        sibling("card-1", {
+          content: "Pick one",
+          card: { kind: "question", cardId: "q-1", prompt: "Pick one", options: ["A", "B"], status: "pending" },
+        }),
+      ];
+      const inner = vi.mocked(api.getChannelDetail).getMockImplementation()!;
+      vi.mocked(api.getChannelDetail).mockImplementation(async (...args) => {
+        const detail = await inner(...args);
+        if (!persisted) return detail;
+        const [user, ...rest] = detail.messages;
+        return { ...detail, messages: [user!, ...siblings, ...rest] };
+      });
+    }
+    const snapshot = (overrides: Partial<ReplyPreviewSnapshot>): ReplyPreviewSnapshot => ({
+      channelId: "chan-alpha",
+      revision: 1,
+      active: true,
+      clientId: "text:run-1",
+      botId: "bot-alpha",
+      runId: "run-1",
+      text: "",
+      retracted: false,
+      reason: null,
+      updatedAt: now,
+      ...overrides,
+    });
+    const script = [
+      snapshot({ revision: 1, text: "Hello there," }),
+      snapshot({ revision: 2, text: finalText }),
+      snapshot({ revision: 3, active: false, retracted: true, reason: "delivered", text: "" }),
+    ];
+    let served = 0;
+    let releaseNext: (() => void) | null = null;
+    const gate = () => new Promise<void>((resolve) => (releaseNext = resolve));
+    (api as DemoWorkspaceApi & Pick<WorkspaceApi, "getReplyPreview">).getReplyPreview = vi.fn(
+      async (_channelId: string, _after: number, _timeout: number, signal?: AbortSignal) => {
+        if (served >= script.length) {
+          return new Promise<ReplyPreviewSnapshot>((_, reject) =>
+            signal?.addEventListener("abort", () => reject(new Error("aborted"))),
+          );
+        }
+        if (served > 0) await gate();
+        const snap = script[served]!;
+        served += 1;
+        if (snap.reason === "delivered") persisted = true;
+        return snap;
+      },
+    );
+
+    render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          authScope={`test-smooth-streaming-${extra}`}
+          channelId="chan-alpha"
+          channelTitle="Alpha"
+          defaultBotId="bot-alpha"
+          bots={[BOT]}
+          locale="en-US"
+          enterprisePaused={false}
+          isEnterprise={false}
+          refreshSeq={0}
+        />
+      </TooltipProvider>,
+    );
+
+    const row = await screen.findByTestId("chat-streaming-preview");
+    expect(row.querySelector(".bs-stream-content")).toHaveAttribute("data-streaming", "true");
+
+    releaseNext!();
+    await waitFor(() => expect(row.textContent).toContain(finalText));
+
+    releaseNext!();
+    await waitFor(() => expect(screen.getByTestId("chat-message-b-1")).toBeInTheDocument());
+    expect(screen.getByTestId("chat-message-b-1")).toBe(row);
+    expect(screen.queryByTestId("chat-streaming-preview")).toBeNull();
+    await waitFor(() =>
+      expect(row.querySelector(".bs-stream-content")).not.toHaveAttribute("data-streaming"),
+    );
+    expect(row.querySelector(".bs-stream-word")).toBeNull();
+    expect(row.textContent).toContain(finalText);
+    if (extra === "siblings") {
+      expect(screen.getByTestId("chat-message-b-0")).not.toBe(row);
+      expect(screen.getByTestId("chat-message-b-0").querySelector(".bs-stream-content")).toBeNull();
+      expect(screen.getAllByText("Let me check that first.")).toHaveLength(1);
+    }
+    expect(consoleError.mock.calls.some((args) => String(args[0]).includes("same key"))).toBe(false);
+    consoleError.mockRestore();
+    },
+  );
 });

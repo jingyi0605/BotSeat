@@ -181,6 +181,14 @@ function sameAuthor(previous: ChatMessage | undefined, next: ChatMessage | undef
   return !shouldShowIdleGapTimestamp(previous.createdAt, next.createdAt);
 }
 
+/** Whether `next` (e.g. a live reply preview) continues `previous`'s bubble group. */
+export function continuesMessageGroup(
+  previous: ChatMessage | undefined,
+  next: ChatMessage,
+): boolean {
+  return sameAuthor(previous, next);
+}
+
 export function messageGroupPosition(
   messages: readonly ChatMessage[],
   index: number,
