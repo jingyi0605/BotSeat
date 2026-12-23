@@ -433,42 +433,84 @@ fn parse_catalog_item(
         .unwrap_or(raw_id)
         .to_owned();
 
-    let context_window = item
-        .get("context_length")
-        .or_else(|| item.get("context_window"))
-        .or_else(|| item.get("input_token_limit"))
-        .and_then(Value::as_i64);
+    let context_window = first_positive_i64(&[
+        item.get("context_length"),
+        item.get("context_window"),
+        item.get("contextWindow"),
+        item.get("input_token_limit"),
+        item.get("inputTokenLimit"),
+        item.get("max_input_tokens"),
+        item.get("maxInputTokens"),
+        item.get("top_provider")
+            .and_then(|t| t.get("context_length")),
+    ]);
 
-    let max_tokens = item
-        .get("max_output_tokens")
-        .or_else(|| {
-            item.get("top_provider")
-                .and_then(|t| t.get("max_completion_tokens"))
-        })
-        .and_then(Value::as_i64);
+    let max_tokens = first_positive_i64(&[
+        item.get("max_output_tokens"),
+        item.get("maxOutputTokens"),
+        item.get("max_completion_tokens"),
+        item.get("maxCompletionTokens"),
+        item.get("max_tokens"),
+        item.get("maxTokens"),
+        item.get("output_token_limit"),
+        item.get("outputTokenLimit"),
+        item.get("top_provider")
+            .and_then(|t| t.get("max_completion_tokens")),
+        item.get("top_provider")
+            .and_then(|t| t.get("max_output_tokens")),
+        item.get("top_provider").and_then(|t| t.get("max_tokens")),
+    ]);
 
     let supports_image_input = item
-        .get("architecture")
-        .and_then(|a| a.get("input_modalities"))
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some("image")))
-        || raw_id.contains("vision")
-        || raw_id.contains("gpt-4")
-        || raw_id.contains("gpt-5")
-        || raw_id.contains("claude-3")
-        || raw_id.contains("claude-4")
-        || raw_id.contains("gemini");
+        .get("supports_image_input")
+        .or_else(|| item.get("supportsImageInput"))
+        .or_else(|| item.get("vision"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.get("architecture")
+                .and_then(|a| a.get("input_modalities"))
+                .or_else(|| item.get("input_modalities"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|m| m.as_str() == Some("image")))
+        })
+        .unwrap_or_else(|| {
+            raw_id.contains("vision")
+                || raw_id.contains("gpt-4")
+                || raw_id.contains("gpt-5")
+                || raw_id.contains("claude-3")
+                || raw_id.contains("claude-4")
+                || raw_id.contains("gemini")
+        });
 
-    let reasoning_levels = infer_reasoning_levels(raw_id, borrowed_catalog);
+    let supports_tools = item
+        .get("supports_tools")
+        .or_else(|| item.get("supportsTools"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let reasoning_levels = parse_upstream_reasoning_levels(item)
+        .unwrap_or_else(|| infer_reasoning_levels(raw_id, borrowed_catalog));
 
     let cost_per_million_input = item
         .get("pricing")
         .and_then(|p| parse_price_per_token(p.get("prompt")))
-        .map(|p| p * 1_000_000.0);
+        .map(|p| p * 1_000_000.0)
+        .or_else(|| {
+            parse_price_per_token(
+                item.get("costPerMillionInput")
+                    .or_else(|| item.get("cost_per_million_input")),
+            )
+        });
     let cost_per_million_output = item
         .get("pricing")
         .and_then(|p| parse_price_per_token(p.get("completion")))
-        .map(|p| p * 1_000_000.0);
+        .map(|p| p * 1_000_000.0)
+        .or_else(|| {
+            parse_price_per_token(
+                item.get("costPerMillionOutput")
+                    .or_else(|| item.get("cost_per_million_output")),
+            )
+        });
 
     Some(DiscoveredModel {
         id: raw_id.to_owned(),
@@ -477,11 +519,36 @@ fn parse_catalog_item(
         max_tokens,
         reasoning_levels,
         supports_image_input,
-        supports_tools: true,
+        supports_tools,
         cost_per_million_input,
         cost_per_million_output,
         powered_by: None,
     })
+}
+
+fn first_positive_i64(candidates: &[Option<&Value>]) -> Option<i64> {
+    candidates
+        .iter()
+        .flatten()
+        .find_map(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .filter(|&n| n > 0)
+}
+
+fn parse_upstream_reasoning_levels(item: &Value) -> Option<Vec<ReasoningLevel>> {
+    let arr = item
+        .get("reasoning_levels")
+        .or_else(|| item.get("reasoningLevels"))
+        .and_then(Value::as_array)?;
+    let parsed: Vec<ReasoningLevel> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|s| ReasoningLevel::parse(s).ok())
+        .collect();
+    Some(parsed)
 }
 
 /// Filter out non-chat models (embeddings, STT, TTS, image generation, moderation, rerank).
@@ -578,5 +645,37 @@ fn insert_hdr(headers: &mut HeaderMap, name: &str, value: &str) {
         HeaderValue::from_str(value),
     ) {
         headers.insert(n, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_upstream_model_metadata_fields_directly() {
+        let item = json!({
+            "id": "auto/deepseek-v4.1-flash",
+            "name": "Deepseek-V4.1-Flash-Auto",
+            "contextWindow": 1048576,
+            "maxTokens": 384000,
+            "supportsImageInput": false,
+            "supportsTools": true,
+            "reasoningLevels": ["off", "high"],
+            "costPerMillionInput": 0.15,
+            "costPerMillionOutput": 0.6
+        });
+        let parsed = parse_catalog_item("magpie-local", None, &item).expect("parsed model");
+        assert_eq!(parsed.context_window, Some(1_048_576));
+        assert_eq!(parsed.max_tokens, Some(384_000));
+        assert!(!parsed.supports_image_input);
+        assert!(parsed.supports_tools);
+        assert_eq!(
+            parsed.reasoning_levels,
+            vec![ReasoningLevel::Off, ReasoningLevel::High]
+        );
+        assert_eq!(parsed.cost_per_million_input, Some(0.15));
+        assert_eq!(parsed.cost_per_million_output, Some(0.6));
     }
 }
