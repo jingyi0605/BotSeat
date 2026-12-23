@@ -13,12 +13,18 @@ use botseat_core::chat::{
     UserFormReceiptStatus, UserFormSpec, parse_user_form_receipt, validate_process_secret_name,
     validate_user_form_spec,
 };
-use botseat_core::enums::{ChannelKind, GroupMode, GroupTaskStatus};
+use botseat_core::enums::{
+    ChannelKind, GroupMode, GroupTaskStatus, LibraryEntryKind, LibraryOrigin,
+};
 use botseat_core::group::{
     GroupGoalStatus, GroupTaskAction, WakePolicy, resolve_coordinated_responder_ids,
     resolve_relay_responder_ids,
 };
-use botseat_db::{Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::library::derive_library_system_tags;
+use botseat_core::models::LibraryEntry;
+use botseat_db::{LibraryRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -506,6 +512,7 @@ pub async fn post_channel_message(
         .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
         .await?;
 
+    let attachments_meta = req.metadata.clone();
     let send_res = chat_repo
         .send_user_message_atomic(
             channel_id,
@@ -515,6 +522,98 @@ pub async fn post_channel_message(
             req.metadata,
         )
         .await?;
+
+    // Index `bot_dm` message attachments into `library_entries` bound to this bot
+    if !send_res.was_duplicate
+        && channel.kind == ChannelKind::BotDm
+        && let Some(atts) = attachments_meta
+            .as_ref()
+            .and_then(|m| m.get("attachments"))
+            .and_then(Value::as_array)
+        && !atts.is_empty()
+    {
+        let dm_bot_id = channel
+            .metadata
+            .get("botId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if let Some(bot_id) = dm_bot_id {
+            let mut tx = state.pool.begin().await?;
+            let now = Utc::now();
+            for att in atts {
+                let sha = att.get("sha256").and_then(Value::as_str).or_else(|| {
+                    att.get("assetRef")
+                        .and_then(Value::as_str)
+                        .and_then(|r| r.strip_prefix("asset:"))
+                });
+                let Some(sha256) = sha else {
+                    continue;
+                };
+                if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let asset_row =
+                    sqlx::query("SELECT original_name, mime_type FROM assets WHERE sha256 = $1")
+                        .bind(sha256)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                let Some(asset_row) = asset_row else {
+                    continue;
+                };
+                let orig_name: Option<String> = asset_row.try_get("original_name")?;
+                let db_mime: String = asset_row.try_get("mime_type")?;
+                let file_name = att
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or(orig_name);
+                let mime_type = att
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or(db_mime);
+                let title = file_name
+                    .clone()
+                    .unwrap_or_else(|| format!("File {}", &sha256[..8]));
+                let sys_tags = derive_library_system_tags(
+                    Some(&mime_type),
+                    file_name.as_deref(),
+                    "chat_attachment",
+                    false,
+                );
+                let _ = LibraryRepo::upsert_or_merge_in_tx(
+                    &mut tx,
+                    &LibraryEntry {
+                        id: new_uuid_v7(),
+                        owner_id: auth.user_id.clone(),
+                        bot_id: Some(bot_id),
+                        kind: LibraryEntryKind::File,
+                        source_kind: "chat_attachment".to_owned(),
+                        origin: LibraryOrigin::User,
+                        dedupe_key: None,
+                        title,
+                        search_snippet: None,
+                        asset_sha256: Some(sha256.to_owned()),
+                        file_name,
+                        mime_type: Some(mime_type),
+                        pinned: false,
+                        last_opened_at: None,
+                        system_tags: sys_tags,
+                        custom_tags: Vec::new(),
+                        outcome_links: json!([]),
+                        trashed_at: None,
+                        trash_purge_at: None,
+                        archived_at: None,
+                        archive_purge_at: None,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                )
+                .await?;
+            }
+            tx.commit().await?;
+        }
+    }
 
     let mut round_id = None;
     let mut responder_ids = Vec::new();

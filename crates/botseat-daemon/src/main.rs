@@ -471,6 +471,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 enterprise_owner_user_id: config.enterprise_owner_user_id.clone(),
                 enterprise_usage_flush_interval,
                 auth_secret: config.auth_secret.clone(),
+                asset_root: Some(config.asset_root.clone()),
                 ..WorkerConfig::default()
             };
             let worker_id = worker_cfg.worker_id.clone();

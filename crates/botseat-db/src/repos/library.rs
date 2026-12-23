@@ -46,6 +46,7 @@ pub struct LibraryScopeCounts {
     pub notes: i64,
     pub user_sent: i64,
     pub bot_sent: i64,
+    pub archived: i64,
     pub trash: i64,
 }
 
@@ -65,6 +66,13 @@ pub struct LibraryListPage {
     pub scope_counts: LibraryScopeCounts,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeTrashedLibraryReport {
+    pub deleted_entries: u64,
+    pub deleted_asset_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LibraryRepo {
     pool: PgPool,
@@ -78,9 +86,10 @@ impl LibraryRepo {
     pub async fn get_entry(&self, entry_id: Uuid) -> Result<Option<LibraryEntry>, DbError> {
         let row = sqlx::query(
             r#"
-            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                    asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                   archived_at, archive_purge_at, created_at, updated_at
             FROM library_entries
             WHERE id = $1
             "#,
@@ -97,9 +106,10 @@ impl LibraryRepo {
     ) -> Result<Option<LibraryEntry>, DbError> {
         let row = sqlx::query(
             r#"
-            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                    asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                   archived_at, archive_purge_at, created_at, updated_at
             FROM library_entries
             WHERE dedupe_key = $1
             "#,
@@ -122,9 +132,10 @@ impl LibraryRepo {
         let existing_row = if let Some(ref dk) = entry.dedupe_key {
             sqlx::query(
                 r#"
-                SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                        asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                       system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                       system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                       archived_at, archive_purge_at, created_at, updated_at
                 FROM library_entries
                 WHERE dedupe_key = $1
                 FOR UPDATE
@@ -135,17 +146,20 @@ impl LibraryRepo {
             .await?
         } else if entry.kind == LibraryEntryKind::File
             && entry.source_kind != "direct_upload"
+            && entry.source_kind != "forwarded_archive"
             && entry.asset_sha256.is_some()
         {
             sqlx::query(
                 r#"
-                SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                        asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                       system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                       system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                       archived_at, archive_purge_at, created_at, updated_at
                 FROM library_entries
                 WHERE owner_id = $1
                   AND asset_sha256 = $2
                   AND source_kind <> 'direct_upload'
+                  AND archived_at IS NULL
                 ORDER BY created_at ASC
                 LIMIT 1
                 FOR UPDATE
@@ -192,11 +206,16 @@ impl LibraryRepo {
                     system_tags = $7,
                     outcome_links = $8,
                     trashed_at = $9,
+                    trash_purge_at = CASE WHEN $9::timestamptz IS NULL THEN NULL ELSE COALESCE($10, trash_purge_at) END,
+                    bot_id = COALESCE(bot_id, $11),
+                    archived_at = CASE WHEN $12::timestamptz IS NOT NULL THEN COALESCE(archived_at, $12) ELSE archived_at END,
+                    archive_purge_at = CASE WHEN $12::timestamptz IS NOT NULL THEN COALESCE(archive_purge_at, $13) ELSE archive_purge_at END,
                     updated_at = now()
                 WHERE id = $1
-                RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                           asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                          system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                          system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                          archived_at, archive_purge_at, created_at, updated_at
                 "#,
             )
             .bind(existing.id)
@@ -208,6 +227,10 @@ impl LibraryRepo {
             .bind(&merged_sys)
             .bind(&merged_links)
             .bind(entry.trashed_at)
+            .bind(entry.trash_purge_at)
+            .bind(entry.bot_id)
+            .bind(entry.archived_at)
+            .bind(entry.archive_purge_at)
             .fetch_one(&mut **tx)
             .await?;
             return row_to_entry(&updated_row);
@@ -216,22 +239,26 @@ impl LibraryRepo {
         let row = sqlx::query(
             r#"
             INSERT INTO library_entries (
-                id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                 asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                archived_at, archive_purge_at, created_at, updated_at
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8,
-                $9, $10, $11, $12, $13,
-                $14, $15, $16, $17, $18, $19
+                $1, $2, $3, $4, $5, $6, $7, $8, $9,
+                $10, $11, $12, $13, $14,
+                $15, $16, $17, $18, $19,
+                $20, $21, $22, $23
             )
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry.id)
         .bind(&entry.owner_id)
+        .bind(entry.bot_id)
         .bind(entry.kind.as_str())
         .bind(&entry.source_kind)
         .bind(entry.origin.as_str())
@@ -247,6 +274,9 @@ impl LibraryRepo {
         .bind(&entry.custom_tags)
         .bind(&entry.outcome_links)
         .bind(entry.trashed_at)
+        .bind(entry.trash_purge_at)
+        .bind(entry.archived_at)
+        .bind(entry.archive_purge_at)
         .bind(entry.created_at)
         .bind(entry.updated_at)
         .fetch_one(&mut **tx)
@@ -258,6 +288,7 @@ impl LibraryRepo {
     pub async fn list_entries(&self, query: &LibraryQuery) -> Result<LibraryListPage, DbError> {
         let limit = query.limit.clamp(1, 100);
         let is_trash = query.scope == "trash";
+        let is_archived = query.scope == "archived";
 
         // Expand child outcomes if requested
         let mut target_outcome_ids: Vec<Uuid> = Vec::new();
@@ -317,17 +348,19 @@ impl LibraryRepo {
 
         let sql = format!(
             r#"
-            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                    asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                   archived_at, archive_purge_at, created_at, updated_at
             FROM library_entries le
             WHERE le.owner_id = $1
               AND (
                   ($2 = true AND le.trashed_at IS NOT NULL)
-                  OR ($2 = false AND le.trashed_at IS NULL)
+                  OR ($13 = true AND le.archived_at IS NOT NULL AND le.trashed_at IS NULL)
+                  OR ($2 = false AND $13 = false AND le.trashed_at IS NULL AND le.archived_at IS NULL)
               )
               AND (
-                  $3 = 'all' OR $3 = 'trash'
+                  $3 = 'all' OR $3 = 'trash' OR $3 = 'archived'
                   OR ($3 = 'notes' AND le.kind = 'note')
                   OR ($3 = 'user_sent' AND le.kind = 'file' AND le.origin = 'user')
                   OR ($3 = 'bot_sent' AND le.kind = 'file' AND le.origin = 'bot')
@@ -350,6 +383,7 @@ impl LibraryRepo {
               )
               AND (
                   $8::uuid IS NULL
+                  OR le.bot_id = $8
                   OR EXISTS (
                       SELECT 1
                       FROM jsonb_array_elements(le.outcome_links) AS lnk
@@ -381,6 +415,7 @@ impl LibraryRepo {
             .bind(cur_ts)
             .bind(cur_id)
             .bind(limit + 1)
+            .bind(is_archived)
             .fetch_all(&self.pool)
             .await?;
 
@@ -417,10 +452,11 @@ impl LibraryRepo {
         let sc_row = sqlx::query(
             r#"
             SELECT
-                COUNT(*) FILTER (WHERE trashed_at IS NULL)::bigint AS all_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND kind = 'note')::bigint AS notes_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND kind = 'file' AND origin = 'user')::bigint AS user_sent_cnt,
-                COUNT(*) FILTER (WHERE trashed_at IS NULL AND kind = 'file' AND origin = 'bot')::bigint AS bot_sent_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL)::bigint AS all_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL AND kind = 'note')::bigint AS notes_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL AND kind = 'file' AND origin = 'user')::bigint AS user_sent_cnt,
+                COUNT(*) FILTER (WHERE trashed_at IS NULL AND archived_at IS NULL AND kind = 'file' AND origin = 'bot')::bigint AS bot_sent_cnt,
+                COUNT(*) FILTER (WHERE archived_at IS NOT NULL AND trashed_at IS NULL)::bigint AS archived_cnt,
                 COUNT(*) FILTER (WHERE trashed_at IS NOT NULL)::bigint AS trash_cnt
             FROM library_entries
             WHERE owner_id = $1
@@ -435,10 +471,11 @@ impl LibraryRepo {
             notes: sc_row.try_get("notes_cnt")?,
             user_sent: sc_row.try_get("user_sent_cnt")?,
             bot_sent: sc_row.try_get("bot_sent_cnt")?,
+            archived: sc_row.try_get("archived_cnt")?,
             trash: sc_row.try_get("trash_cnt")?,
         };
 
-        // Tag facets over active (or trashed) entries
+        // Tag facets over active (or archived/trashed) entries
         let facet_rows = sqlx::query(
             r#"
             SELECT tag, COUNT(*)::bigint AS cnt
@@ -446,7 +483,11 @@ impl LibraryRepo {
                 SELECT unnest(system_tags || custom_tags) AS tag
                 FROM library_entries
                 WHERE owner_id = $1
-                  AND (($2 = true AND trashed_at IS NOT NULL) OR ($2 = false AND trashed_at IS NULL))
+                  AND (
+                      ($2 = true AND trashed_at IS NOT NULL)
+                      OR ($3 = true AND archived_at IS NOT NULL AND trashed_at IS NULL)
+                      OR ($2 = false AND $3 = false AND trashed_at IS NULL AND archived_at IS NULL)
+                  )
             ) t
             GROUP BY tag
             ORDER BY cnt DESC, tag ASC
@@ -455,6 +496,7 @@ impl LibraryRepo {
         )
         .bind(&query.owner_id)
         .bind(is_trash)
+        .bind(is_archived)
         .fetch_all(&self.pool)
         .await?;
 
@@ -484,12 +526,14 @@ impl LibraryRepo {
         let clamped = limit.clamp(1, 50);
         let rows = sqlx::query(
             r#"
-            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                    asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                   archived_at, archive_purge_at, created_at, updated_at
             FROM library_entries
             WHERE owner_id = $1
               AND trashed_at IS NULL
+              AND archived_at IS NULL
             ORDER BY COALESCE(last_opened_at, updated_at) DESC, id DESC
             LIMIT $2
             "#,
@@ -512,9 +556,10 @@ impl LibraryRepo {
             SET custom_tags = $2,
                 updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry_id)
@@ -531,9 +576,10 @@ impl LibraryRepo {
             SET pinned = $2,
                 updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry_id)
@@ -561,13 +607,15 @@ impl LibraryRepo {
         let row = sqlx::query(
             r#"
             UPDATE library_entries
-            SET trashed_at = CASE WHEN $2 THEN now() ELSE NULL END,
+            SET trashed_at = CASE WHEN $2 THEN COALESCE(trashed_at, now()) ELSE NULL END,
+                trash_purge_at = CASE WHEN $2 THEN trash_purge_at ELSE NULL END,
                 pinned = CASE WHEN $2 THEN false ELSE pinned END,
                 updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry_id)
@@ -575,6 +623,141 @@ impl LibraryRepo {
         .fetch_one(&mut **tx)
         .await?;
         row_to_entry(&row)
+    }
+
+    /// Synchronously move all library files belonging to a deleted bot into the "Archived" bucket
+    /// and schedule automatic permanent deletion at `purge_at` (7 days after deletion).
+    /// Files also linked to another active bot's outcome are preserved untouched.
+    pub async fn archive_bot_files_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        owner_id: &str,
+        bot_id: Uuid,
+        now: DateTime<Utc>,
+        purge_at: DateTime<Utc>,
+    ) -> Result<i64, DbError> {
+        let rows = sqlx::query(
+            r#"
+            UPDATE library_entries le
+            SET archived_at = COALESCE(le.archived_at, $3),
+                archive_purge_at = COALESCE(le.archive_purge_at, $4),
+                trashed_at = NULL,
+                trash_purge_at = NULL,
+                pinned = false,
+                updated_at = $3
+            WHERE le.owner_id = $1
+              AND le.kind = 'file'
+              AND (
+                  le.bot_id = $2
+                  OR EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(le.outcome_links) AS lnk
+                      INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId'
+                      WHERE o.lead_bot_id = $2
+                  )
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(le.outcome_links) AS lnk
+                  INNER JOIN outcomes o ON o.id::text = lnk->>'outcomeId'
+                  WHERE o.lead_bot_id IS NOT NULL
+                    AND o.lead_bot_id <> $2
+              )
+            "#,
+        )
+        .bind(owner_id)
+        .bind(bot_id)
+        .bind(now)
+        .bind(purge_at)
+        .execute(&mut **tx)
+        .await?;
+        Ok(rows.rows_affected() as i64)
+    }
+
+    /// Permanently delete expired trashed OR archived library entries past their 7-day deadline,
+    /// decrementing `assets.ref_count` and removing any resulting unreferenced `assets` rows.
+    pub async fn purge_expired_trashed_entries(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<PurgeTrashedLibraryReport, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let deleted_rows = sqlx::query(
+            r#"
+            DELETE FROM library_entries
+            WHERE (
+                trashed_at IS NOT NULL
+                AND trash_purge_at IS NOT NULL
+                AND trash_purge_at <= $1
+            )
+            OR (
+                archived_at IS NOT NULL
+                AND archive_purge_at IS NOT NULL
+                AND archive_purge_at <= $1
+            )
+            RETURNING asset_sha256
+            "#,
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let deleted_entries = deleted_rows.len() as u64;
+        if deleted_entries == 0 {
+            tx.commit().await?;
+            return Ok(PurgeTrashedLibraryReport::default());
+        }
+
+        let mut sha_counts: BTreeMap<String, i32> = BTreeMap::new();
+        for row in deleted_rows {
+            if let Some(sha) = row.try_get::<Option<String>, _>("asset_sha256")? {
+                *sha_counts.entry(sha).or_insert(0) += 1;
+            }
+        }
+
+        let mut deleted_asset_paths = Vec::new();
+        for (sha, dec) in sha_counts {
+            sqlx::query(
+                "UPDATE assets SET ref_count = GREATEST(ref_count - $2, 0) WHERE sha256 = $1",
+            )
+            .bind(&sha)
+            .bind(dec)
+            .execute(&mut *tx)
+            .await?;
+
+            if let Some(storage_path) = sqlx::query_scalar::<_, String>(
+                r#"
+                DELETE FROM assets a
+                WHERE a.sha256 = $1
+                  AND NOT EXISTS (SELECT 1 FROM library_entries le WHERE le.asset_sha256 = a.sha256)
+                  AND NOT EXISTS (SELECT 1 FROM outcome_outputs oo WHERE oo.asset_sha256 = a.sha256)
+                  AND NOT EXISTS (SELECT 1 FROM channels ch WHERE ch.avatar_path = a.sha256)
+                  AND NOT EXISTS (SELECT 1 FROM bots b WHERE b.preferences->>'avatarAssetSha256' = a.sha256)
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM channel_messages cm
+                      WHERE cm.metadata ? 'attachments'
+                        AND EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements(cm.metadata->'attachments') att
+                            WHERE att->>'sha256' = a.sha256
+                               OR att->>'assetRef' = ('asset:' || a.sha256)
+                        )
+                  )
+                RETURNING a.storage_path
+                "#,
+            )
+            .bind(&sha)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                deleted_asset_paths.push(storage_path);
+            }
+        }
+
+        tx.commit().await?;
+        Ok(PurgeTrashedLibraryReport {
+            deleted_entries,
+            deleted_asset_paths,
+        })
     }
 
     /// Permanently delete ONLY a trashed `direct_upload` entry (`FP-045` Req 8.5).
@@ -589,6 +772,9 @@ impl LibraryRepo {
             .ok_or_else(|| DbError::Core(OutcomeErrors::library_entry_not_found()))?;
         if entry.owner_id != owner_id {
             return Err(DbError::Core(OutcomeErrors::library_entry_not_found()));
+        }
+        if entry.archived_at.is_some() {
+            return Err(DbError::Core(OutcomeErrors::library_entry_archived()));
         }
         if entry.source_kind != "direct_upload" || entry.trashed_at.is_none() {
             return Err(DbError::Core(OutcomeErrors::library_delete_not_allowed()));
@@ -618,9 +804,10 @@ impl LibraryRepo {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
-            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                    asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                   archived_at, archive_purge_at, created_at, updated_at
             FROM library_entries
             WHERE id = $1
             FOR UPDATE
@@ -650,9 +837,10 @@ impl LibraryRepo {
                 system_tags = $3,
                 updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry_id)
@@ -673,9 +861,10 @@ impl LibraryRepo {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
-            SELECT id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            SELECT id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                    asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                   system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                   system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                   archived_at, archive_purge_at, created_at, updated_at
             FROM library_entries
             WHERE id = $1
             FOR UPDATE
@@ -718,9 +907,10 @@ impl LibraryRepo {
                 system_tags = $3,
                 updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry_id)
@@ -743,9 +933,10 @@ impl LibraryRepo {
             SET asset_sha256 = $2,
                 updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+            RETURNING id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                       asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                      system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                      system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                      archived_at, archive_purge_at, created_at, updated_at
             "#,
         )
         .bind(entry_id)
@@ -774,6 +965,7 @@ fn row_to_entry(r: &sqlx::postgres::PgRow) -> Result<LibraryEntry, DbError> {
     Ok(LibraryEntry {
         id: r.try_get("id")?,
         owner_id: r.try_get("owner_id")?,
+        bot_id: r.try_get("bot_id")?,
         kind: r.try_get::<String, _>("kind")?.parse()?,
         source_kind: r.try_get("source_kind")?,
         origin: r.try_get::<String, _>("origin")?.parse()?,
@@ -789,6 +981,9 @@ fn row_to_entry(r: &sqlx::postgres::PgRow) -> Result<LibraryEntry, DbError> {
         custom_tags: r.try_get("custom_tags")?,
         outcome_links: r.try_get("outcome_links")?,
         trashed_at: r.try_get("trashed_at")?,
+        trash_purge_at: r.try_get("trash_purge_at")?,
+        archived_at: r.try_get("archived_at")?,
+        archive_purge_at: r.try_get("archive_purge_at")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })

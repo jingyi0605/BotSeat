@@ -172,6 +172,7 @@ pub async fn sync_note_library_in_tx(
     let entry = LibraryEntry {
         id: new_uuid_v7(),
         owner_id: outcome.owner_id.clone(),
+        bot_id: outcome.lead_bot_id,
         kind: LibraryEntryKind::Note,
         source_kind: "outcome_note".to_owned(),
         origin: LibraryOrigin::User,
@@ -187,6 +188,9 @@ pub async fn sync_note_library_in_tx(
         custom_tags,
         outcome_links: links,
         trashed_at,
+        trash_purge_at: None,
+        archived_at: None,
+        archive_purge_at: None,
         created_at: outcome.created_at,
         updated_at: now,
     };
@@ -254,6 +258,7 @@ pub async fn sync_outcome_attachments_library_in_tx(
         let entry = LibraryEntry {
             id: new_uuid_v7(),
             owner_id: outcome.owner_id.clone(),
+            bot_id: outcome.lead_bot_id,
             kind: LibraryEntryKind::File,
             source_kind: "outcome_attachment".to_owned(),
             origin: LibraryOrigin::User,
@@ -269,6 +274,9 @@ pub async fn sync_outcome_attachments_library_in_tx(
             custom_tags: Vec::new(),
             outcome_links: links,
             trashed_at: None,
+            trash_purge_at: None,
+            archived_at: None,
+            archive_purge_at: None,
             created_at: now,
             updated_at: now,
         };

@@ -218,6 +218,13 @@ impl OutcomeErrors {
         )
     }
 
+    pub fn library_entry_archived() -> CoreError {
+        CoreError::conflict(
+            "library_entry_archived",
+            "Archived library entries can only be downloaded or forwarded to another bot",
+        )
+    }
+
     pub fn library_materialize_not_allowed() -> CoreError {
         CoreError::conflict(
             "library_materialize_not_allowed",

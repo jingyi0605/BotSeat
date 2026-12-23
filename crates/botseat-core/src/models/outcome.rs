@@ -251,6 +251,8 @@ pub struct OutcomeAutoAcceptRule {
 pub struct LibraryEntry {
     pub id: Uuid,
     pub owner_id: UserId,
+    #[serde(default)]
+    pub bot_id: Option<Uuid>,
     pub kind: LibraryEntryKind,
     pub source_kind: String,
     pub origin: LibraryOrigin,
@@ -266,6 +268,12 @@ pub struct LibraryEntry {
     pub custom_tags: Vec<String>,
     pub outcome_links: Value,
     pub trashed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub trash_purge_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub archive_purge_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

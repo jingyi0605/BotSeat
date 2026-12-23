@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use botseat_core::enums::{LibraryEntryKind, LibraryOrigin, SettingsNamespace};
+use botseat_core::enums::{BotStatus, LibraryEntryKind, LibraryOrigin, SettingsNamespace};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::library::{
     LibraryCursor, LibraryOutcomeLink, OutcomeLinkRelation, derive_library_system_tags,
@@ -15,7 +15,9 @@ use botseat_core::library::{
 };
 use botseat_core::models::LibraryEntry;
 use botseat_core::outcome::OutcomeErrors;
-use botseat_db::{IdentityRepo, LibraryQuery, LibraryRepo, OutcomeRepo};
+use botseat_db::{
+    IdentityRepo, LibraryQuery, LibraryRepo, OutcomeRepo, Spec005BotRepo, Spec005ChatRepo,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,6 +77,8 @@ pub struct LibraryUploadAttachment {
 pub struct LibraryUploadRequest {
     pub attachments: Vec<LibraryUploadAttachment>,
     #[serde(default)]
+    pub bot_id: Option<Uuid>,
+    #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub link_outcome_ids: Vec<Uuid>,
@@ -105,6 +109,13 @@ pub struct LibraryMutationRequest {
 #[serde(rename_all = "camelCase")]
 pub struct LibraryAddLinkRequest {
     pub outcome_id: Uuid,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryForwardRequest {
+    pub target_bot_id: Uuid,
+    pub note: Option<String>,
 }
 
 // ============================================================================
@@ -157,6 +168,7 @@ fn entry_to_json(e: &LibraryEntry) -> Value {
     json!({
         "id": e.id,
         "ownerId": e.owner_id,
+        "botId": e.bot_id,
         "kind": e.kind.as_str(),
         "sourceKind": e.source_kind,
         "origin": e.origin.as_str(),
@@ -173,6 +185,9 @@ fn entry_to_json(e: &LibraryEntry) -> Value {
         "customTags": e.custom_tags,
         "outcomeLinks": e.outcome_links,
         "trashedAt": e.trashed_at,
+        "trashPurgeAt": e.trash_purge_at,
+        "archivedAt": e.archived_at,
+        "archivePurgeAt": e.archive_purge_at,
         "createdAt": e.created_at,
         "updatedAt": e.updated_at,
     })
@@ -191,10 +206,10 @@ pub async fn list_library_entries_handler(
     let scope = q.scope.unwrap_or_else(|| "all".to_owned());
     if !matches!(
         scope.as_str(),
-        "all" | "notes" | "user_sent" | "bot_sent" | "trash"
+        "all" | "notes" | "user_sent" | "bot_sent" | "archived" | "trash"
     ) {
         return Err(ApiError::from(OutcomeErrors::invalid_request(
-            "scope must be one of all, notes, user_sent, bot_sent, trash",
+            "scope must be one of all, notes, user_sent, bot_sent, archived, trash",
         )));
     }
     let sort = q.sort.unwrap_or_else(|| "recent".to_owned());
@@ -426,6 +441,7 @@ pub async fn upload_library_files_handler(
                     &LibraryEntry {
                         id: entry_id,
                         owner_id: auth.user_id.clone(),
+                        bot_id: req.bot_id,
                         kind: LibraryEntryKind::File,
                         source_kind: "direct_upload".to_owned(),
                         origin: LibraryOrigin::User,
@@ -442,6 +458,9 @@ pub async fn upload_library_files_handler(
                         custom_tags: custom_tags.clone(),
                         outcome_links: links_json.clone(),
                         trashed_at: None,
+                        trash_purge_at: None,
+                        archived_at: None,
+                        archive_purge_at: None,
                         created_at: now,
                         updated_at: now,
                     },
@@ -457,7 +476,7 @@ pub async fn upload_library_files_handler(
     .await
 }
 
-/// `PATCH /api/v0/library/entries/:eid` — update custom tags (rejects `sys:` and trashed entries).
+/// `PATCH /api/v0/library/entries/:eid` — update custom tags (rejects `sys:`, archived, and trashed entries).
 pub async fn patch_library_entry_handler(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -465,6 +484,9 @@ pub async fn patch_library_entry_handler(
     Json(req): Json<LibraryUpdateTagsRequest>,
 ) -> ApiResult<Response> {
     let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     if entry.trashed_at.is_some() {
         return Err(ApiError::from(OutcomeErrors::library_entry_trashed()));
     }
@@ -526,6 +548,9 @@ pub async fn pin_library_entry_handler(
     Json(req): Json<LibraryPinRequest>,
 ) -> ApiResult<Response> {
     let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     if entry.trashed_at.is_some() {
         return Err(ApiError::from(OutcomeErrors::library_entry_trashed()));
     }
@@ -540,7 +565,10 @@ pub async fn open_library_entry_handler(
     Extension(auth): Extension<AuthContext>,
     Path(eid): Path<Uuid>,
 ) -> ApiResult<Response> {
-    let _ = require_library_entry_owner(&state, &auth, eid).await?;
+    let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     let repo = LibraryRepo::new(state.pool.clone());
     let last_opened = repo.record_open(eid).await?;
     Ok((
@@ -558,6 +586,9 @@ pub async fn trash_library_entry_handler(
     _body: Option<Json<LibraryMutationRequest>>,
 ) -> ApiResult<Response> {
     let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     let mut tx = state.pool.begin().await?;
 
     let updated = if entry.kind == LibraryEntryKind::Note
@@ -592,6 +623,9 @@ pub async fn restore_library_entry_handler(
     _body: Option<Json<LibraryMutationRequest>>,
 ) -> ApiResult<Response> {
     let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     let mut tx = state.pool.begin().await?;
 
     let updated = if entry.kind == LibraryEntryKind::Note
@@ -619,6 +653,171 @@ pub async fn restore_library_entry_handler(
     Ok((StatusCode::OK, Json(entry_to_json(&updated))).into_response())
 }
 
+/// `POST /api/v0/library/entries/:eid/forward` — forward a library file (including archived files)
+/// to another active owned bot's DM channel and create an independent active copy in that bot's library.
+pub async fn forward_library_entry_handler(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(eid): Path<Uuid>,
+    Json(req): Json<LibraryForwardRequest>,
+) -> ApiResult<Response> {
+    let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.trashed_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_trashed()));
+    }
+    if entry.kind != LibraryEntryKind::File {
+        return Err(ApiError::from(OutcomeErrors::invalid_request(
+            "Only file library entries can be forwarded to another bot",
+        )));
+    }
+
+    // Materialize unmaterialized `outcome_output` files on demand so archived deliverables
+    // can always be forwarded without failing on NULL `asset_sha256`.
+    let sha256 = if let Some(sha) = entry.asset_sha256.clone() {
+        sha
+    } else if entry.source_kind == "outcome_output" {
+        let output_id = entry
+            .dedupe_key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("output:"))
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| ApiError::from(OutcomeErrors::output_not_found()))?;
+        let o_repo = OutcomeRepo::new(state.pool.clone());
+        let output = o_repo
+            .get_output(output_id)
+            .await?
+            .ok_or_else(|| ApiError::from(OutcomeErrors::output_not_found()))?;
+        let sha = materialize_output_into_asset(&state, &auth.user_id, &output).await?;
+        let lib_repo = LibraryRepo::new(state.pool.clone());
+        let _ = lib_repo.set_entry_asset_sha256(eid, &sha).await?;
+        sha
+    } else {
+        return Err(ApiError::from(OutcomeErrors::invalid_request(
+            "Library file has no materialized asset to forward",
+        )));
+    };
+
+    let target_bot = crate::spec005::bots::load_owned_bot(&state, &auth, req.target_bot_id).await?;
+    if target_bot.status == BotStatus::Archived || target_bot.archived_at.is_some() {
+        return Err(ApiError::conflict(
+            "target_bot_archived",
+            "Cannot forward files to an archived bot",
+        ));
+    }
+
+    let bot_repo = Spec005BotRepo::new(state.pool.clone());
+    let dm_channel_id = bot_repo
+        .find_primary_dm_channel(target_bot.id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found("bot_dm_not_found", "Target bot direct channel not found")
+        })?;
+
+    // Step 1: Lock and retain the asset + create the independent active target library entry
+    // BEFORE sending the DM message so a concurrent 7-day purge cannot race and leave a dangling attachment.
+    let now = Utc::now();
+    let new_entry_id = new_uuid_v7();
+    let mut tx = state.pool.begin().await?;
+    OutcomeRepo::lock_and_retain_assets_in_tx(&mut tx, std::slice::from_ref(&sha256)).await?;
+    let asset_row =
+        sqlx::query("SELECT byte_size, mime_type, original_name FROM assets WHERE sha256 = $1")
+            .bind(&sha256)
+            .fetch_one(&mut *tx)
+            .await?;
+    let byte_size: i64 = asset_row.try_get("byte_size")?;
+    let db_mime: String = asset_row.try_get("mime_type")?;
+    let orig_name: Option<String> = asset_row.try_get("original_name")?;
+
+    let file_name = entry
+        .file_name
+        .clone()
+        .or(orig_name)
+        .unwrap_or_else(|| entry.title.clone());
+    let mime_type = entry.mime_type.clone().unwrap_or(db_mime);
+    let sys_tags = derive_library_system_tags(
+        Some(&mime_type),
+        Some(&file_name),
+        "forwarded_archive",
+        false,
+    );
+
+    let forwarded_entry = LibraryRepo::upsert_or_merge_in_tx(
+        &mut tx,
+        &LibraryEntry {
+            id: new_entry_id,
+            owner_id: auth.user_id.clone(),
+            bot_id: Some(target_bot.id),
+            kind: LibraryEntryKind::File,
+            source_kind: "forwarded_archive".to_owned(),
+            origin: LibraryOrigin::User,
+            dedupe_key: Some(format!(
+                "forward:{}:{}:{}",
+                entry.id, target_bot.id, new_entry_id
+            )),
+            title: file_name.clone(),
+            search_snippet: None,
+            asset_sha256: Some(sha256.clone()),
+            file_name: Some(file_name.clone()),
+            mime_type: Some(mime_type.clone()),
+            pinned: false,
+            last_opened_at: None,
+            system_tags: sys_tags,
+            custom_tags: Vec::new(),
+            outcome_links: json!([]),
+            trashed_at: None,
+            trash_purge_at: None,
+            archived_at: None,
+            archive_purge_at: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    // Step 2: Deliver the message + attachment to the target bot's DM channel
+    let content = req
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("转发已归档文件：{file_name}"));
+
+    let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+    let forward_client_id = format!("forward-{}-{}", eid, new_entry_id);
+    let send_res = chat_repo
+        .send_user_message_atomic(
+            dm_channel_id,
+            &content,
+            Some(&forward_client_id),
+            None,
+            Some(json!({
+                "forwardedFromLibraryEntryId": entry.id,
+                "attachments": [{
+                    "sha256": sha256,
+                    "fileName": file_name,
+                    "mimeType": mime_type,
+                    "byteSize": byte_size,
+                }],
+            })),
+        )
+        .await?;
+
+    state.wakeup.notify();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "channelId": dm_channel_id,
+            "messageId": send_res.message.id,
+            "targetBotId": target_bot.id,
+            "entry": entry_to_json(&forwarded_entry),
+        })),
+    )
+        .into_response())
+}
+
 /// `DELETE /api/v0/library/entries/:eid` — strictly allows ONLY trashed `direct_upload` files.
 pub async fn delete_library_entry_handler(
     State(state): State<AppState>,
@@ -638,7 +837,10 @@ pub async fn add_library_entry_link_handler(
     Path(eid): Path<Uuid>,
     Json(req): Json<LibraryAddLinkRequest>,
 ) -> ApiResult<Response> {
-    let _ = require_library_entry_owner(&state, &auth, eid).await?;
+    let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     let _ = require_outcome_owner(&state, &auth, req.outcome_id).await?;
     let repo = LibraryRepo::new(state.pool.clone());
     let updated = repo.add_manual_link(eid, req.outcome_id).await?;
@@ -651,7 +853,10 @@ pub async fn delete_library_entry_link_handler(
     Extension(auth): Extension<AuthContext>,
     Path((eid, oid)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Response> {
-    let _ = require_library_entry_owner(&state, &auth, eid).await?;
+    let entry = require_library_entry_owner(&state, &auth, eid).await?;
+    if entry.archived_at.is_some() {
+        return Err(ApiError::from(OutcomeErrors::library_entry_archived()));
+    }
     let repo = LibraryRepo::new(state.pool.clone());
     let updated = repo.remove_manual_link(eid, oid).await?;
     Ok((

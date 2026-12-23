@@ -10,12 +10,15 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::enums::{LibraryEntryKind, LibraryOrigin, OutcomeOutputKind};
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::library::{LibraryOutcomeLink, OutcomeLinkRelation, derive_library_system_tags};
+use botseat_core::library::{
+    BOT_DELETE_TRASH_RETENTION_DAYS, LibraryOutcomeLink, OutcomeLinkRelation,
+    derive_library_system_tags,
+};
 use botseat_core::models::{LibraryEntry, OutcomeOutput};
 use botseat_core::outcome::OutcomeErrors;
-use botseat_db::{LibraryRepo, OutcomeRepo};
+use botseat_db::{LibraryRepo, OutcomeRepo, Spec005BotRepo};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use futures_util::stream;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -123,16 +126,52 @@ pub async fn materialize_output_into_asset(
     }])
     .unwrap_or_else(|_| json!([]));
 
+    let lead_bot_id = OutcomeRepo::new(state.pool.clone())
+        .get_outcome(output.outcome_id)
+        .await?
+        .and_then(|o| o.lead_bot_id);
+    let dedupe_key = format!("output:{}", output.id);
+    let existing_entry = LibraryRepo::new(state.pool.clone())
+        .get_entry_by_dedupe_key(&dedupe_key)
+        .await?;
+    let (trashed_at, trash_purge_at, archived_at, archive_purge_at) =
+        if let Some(ref existing) = existing_entry {
+            (
+                existing.trashed_at,
+                existing.trash_purge_at,
+                existing.archived_at,
+                existing.archive_purge_at,
+            )
+        } else if let Some(bid) = lead_bot_id {
+            let bot_exists = Spec005BotRepo::new(state.pool.clone())
+                .get_bot(bid)
+                .await?
+                .is_some();
+            if bot_exists {
+                (None, None, None, None)
+            } else {
+                (
+                    None,
+                    None,
+                    Some(now),
+                    Some(now + Duration::days(BOT_DELETE_TRASH_RETENTION_DAYS)),
+                )
+            }
+        } else {
+            (None, None, None, None)
+        };
+
     let mut tx = state.pool.begin().await?;
     let _ = LibraryRepo::upsert_or_merge_in_tx(
         &mut tx,
         &LibraryEntry {
             id: new_uuid_v7(),
             owner_id: owner_id.to_owned(),
+            bot_id: lead_bot_id,
             kind: LibraryEntryKind::File,
             source_kind: "outcome_output".to_owned(),
             origin: LibraryOrigin::Bot,
-            dedupe_key: Some(format!("output:{}", output.id)),
+            dedupe_key: Some(dedupe_key),
             title: output.title.clone().unwrap_or_else(|| file_name.clone()),
             search_snippet: None,
             asset_sha256: Some(sha256.clone()),
@@ -143,7 +182,10 @@ pub async fn materialize_output_into_asset(
             system_tags: sys_tags,
             custom_tags: Vec::new(),
             outcome_links: links,
-            trashed_at: None,
+            trashed_at,
+            trash_purge_at,
+            archived_at,
+            archive_purge_at,
             created_at: now,
             updated_at: now,
         },

@@ -53,6 +53,10 @@ pub fn mount_library_routes(router: Router<AppState>) -> Router<AppState> {
             post(routes::restore_library_entry_handler),
         )
         .route(
+            "/api/library/entries/{eid}/forward",
+            post(routes::forward_library_entry_handler),
+        )
+        .route(
             "/api/library/entries/{eid}/links",
             post(routes::add_library_entry_link_handler),
         )

@@ -37,6 +37,30 @@ pub const ALL_SYSTEM_TAGS: &[&str] = &[
 pub const MAX_CUSTOM_TAGS: usize = 50;
 pub const MAX_CUSTOM_TAG_CHARS: usize = 40;
 
+/// Retention window (days) before trashed files from a deleted bot are automatically purged.
+pub const BOT_DELETE_TRASH_RETENTION_DAYS: i64 = 7;
+
+/// Returns `true` if `tool_name` attempts to delete or archive a bot via an agent tool call.
+/// Bots may only be deleted manually by the owner, never through bot tool calls.
+pub fn is_forbidden_bot_delete_tool_name(tool_name: &str) -> bool {
+    let normalized: String = tool_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "deleteagent"
+            | "deletebot"
+            | "removeagent"
+            | "removebot"
+            | "archiveagent"
+            | "archivebot"
+            | "destroyagent"
+            | "destroybot"
+    )
+}
+
 /// Seven supported Outcome link relation kinds stored in `library_entries.outcome_links`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

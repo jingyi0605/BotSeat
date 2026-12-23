@@ -4,6 +4,7 @@
 //! 5 periodic maintenance/scheduling loops, and graceful `CancellationToken` drain.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +13,9 @@ use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_core::enums::JobQueueName;
 use botseat_core::event_topics;
 use botseat_core::models::{JobRecord, NewEvent};
-use botseat_db::{DbError, EventLogRepo, JobQueueRepo};
+use botseat_db::{DbError, EventLogRepo, JobQueueRepo, LibraryRepo};
 use botseat_plugins::EnterprisePluginPolicyService;
+use chrono::Utc;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::task::JoinSet;
@@ -55,6 +57,7 @@ struct MaintenanceQueueHandler {
     pool: PgPool,
     event_log: EventLogRepo,
     keep_latest: i64,
+    asset_root: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -66,8 +69,34 @@ impl JobHandler for MaintenanceQueueHandler {
         )
         .execute(&self.pool)
         .await?;
+        let _ =
+            purge_expired_trashed_library_entries(&self.pool, self.asset_root.as_deref()).await?;
         Ok(())
     }
+}
+
+/// Permanently delete trashed library entries past their scheduled 7-day auto-purge deadline
+/// and clean up any resulting orphan blob files from `asset_root`.
+pub async fn purge_expired_trashed_library_entries(
+    pool: &PgPool,
+    asset_root: Option<&Path>,
+) -> Result<u64, DbError> {
+    let repo = LibraryRepo::new(pool.clone());
+    let report = repo.purge_expired_trashed_entries(Utc::now()).await?;
+    if report.deleted_entries > 0 {
+        if let Some(root) = asset_root {
+            for rel_path in &report.deleted_asset_paths {
+                let candidate = root.join(rel_path);
+                let _ = tokio::fs::remove_file(&candidate).await;
+            }
+        }
+        info!(
+            deleted_entries = report.deleted_entries,
+            deleted_assets = report.deleted_asset_paths.len(),
+            "Automatically purged expired trashed library entries"
+        );
+    }
+    Ok(report.deleted_entries)
 }
 
 struct UsageReportedQueueHandler {
@@ -114,6 +143,8 @@ pub struct WorkerConfig {
     pub auth_secret: Vec<u8>,
     /// Periodic sweep interval for Spec 010 plugin notifications, event polling, external messaging, and work sync.
     pub plugin_poll_interval: Duration,
+    /// Optional content-addressed asset root for removing orphaned blob files when expired trashed library entries are purged.
+    pub asset_root: Option<PathBuf>,
 }
 
 impl Default for WorkerConfig {
@@ -141,6 +172,10 @@ impl Default for WorkerConfig {
         let auth_secret = std::env::var("BOTSEAT_AUTH_SECRET")
             .unwrap_or_else(|_| "dev-insecure-botseat-auth-secret-32b!".to_owned())
             .into_bytes();
+        let asset_root = std::env::var("BOTSEAT_ASSET_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
         Self {
             worker_id: format!("worker-{}", botseat_core::new_uuid_v7()),
             bot_wake_concurrency: concurrency,
@@ -155,6 +190,7 @@ impl Default for WorkerConfig {
             enterprise_usage_flush_interval: Duration::from_secs(5),
             auth_secret,
             plugin_poll_interval: Duration::from_secs(5),
+            asset_root,
         }
     }
 }
@@ -257,6 +293,7 @@ impl WorkerRuntime {
                     pool: pool.clone(),
                     event_log: event_log.clone(),
                     keep_latest: config.event_retention_keep_latest,
+                    asset_root: config.asset_root.clone(),
                 }),
             ),
         );
@@ -777,6 +814,9 @@ impl WorkerRuntime {
             .recover_stale_delivering(OUTBOX_DELIVERING_STALE_SECS)
             .await?;
         self.cleanup_expired_presences().await?;
+        let _ =
+            purge_expired_trashed_library_entries(&self.pool, self.config.asset_root.as_deref())
+                .await?;
         let _ = self
             .event_log
             .prune_events(self.config.event_retention_keep_latest)

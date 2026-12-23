@@ -771,19 +771,22 @@ impl OutcomeRepo {
         sqlx::query(
             r#"
             INSERT INTO library_entries (
-                id, owner_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
+                id, owner_id, bot_id, kind, source_kind, origin, dedupe_key, title, search_snippet,
                 asset_sha256, file_name, mime_type, pinned, last_opened_at,
-                system_tags, custom_tags, outcome_links, trashed_at, created_at, updated_at
+                system_tags, custom_tags, outcome_links, trashed_at, trash_purge_at,
+                archived_at, archive_purge_at, created_at, updated_at
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8,
-                $9, $10, $11, $12, $13,
-                $14, $15, $16, $17, $18, $19
+                $1, $2, $3, $4, $5, $6, $7, $8, $9,
+                $10, $11, $12, $13, $14,
+                $15, $16, $17, $18, $19,
+                $20, $21, $22, $23
             )
             "#,
         )
         .bind(entry.id)
         .bind(&entry.owner_id)
+        .bind(entry.bot_id)
         .bind(entry.kind.as_str())
         .bind(&entry.source_kind)
         .bind(entry.origin.as_str())
@@ -799,6 +802,9 @@ impl OutcomeRepo {
         .bind(&entry.custom_tags)
         .bind(&entry.outcome_links)
         .bind(entry.trashed_at)
+        .bind(entry.trash_purge_at)
+        .bind(entry.archived_at)
+        .bind(entry.archive_purge_at)
         .bind(entry.created_at)
         .bind(entry.updated_at)
         .execute(&self.pool)

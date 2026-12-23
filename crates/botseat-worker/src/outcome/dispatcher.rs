@@ -18,7 +18,10 @@ use botseat_core::enums::{
 };
 use botseat_core::event_topics;
 use botseat_core::ids::{new_uuid_v7, sha256_hex};
-use botseat_core::library::{LibraryOutcomeLink, OutcomeLinkRelation, derive_library_system_tags};
+use botseat_core::library::{
+    BOT_DELETE_TRASH_RETENTION_DAYS, LibraryOutcomeLink, OutcomeLinkRelation,
+    derive_library_system_tags,
+};
 use botseat_core::models::{
     Asset, EnqueueJob, LibraryEntry, OutcomeDecision, OutcomeOutput, OutcomeWorkItem,
 };
@@ -860,7 +863,9 @@ pub async fn materialize_pending_file_outputs(
 ) -> Result<usize, DbError> {
     let rows = sqlx::query(
         r#"
-        SELECT oo.id, oo.outcome_id, oo.title, oo.content, oo.content_ref, oo.file_meta, o.owner_id
+        SELECT oo.id, oo.outcome_id, oo.title, oo.content, oo.content_ref, oo.file_meta,
+               o.owner_id, o.lead_bot_id,
+               EXISTS (SELECT 1 FROM bots b WHERE b.id = o.lead_bot_id) AS lead_bot_exists
         FROM outcome_outputs oo
         INNER JOIN outcomes o ON o.id = oo.outcome_id
         WHERE oo.kind = 'file'
@@ -880,6 +885,8 @@ pub async fn materialize_pending_file_outputs(
         let output_id: Uuid = r.try_get("id")?;
         let outcome_id: Uuid = r.try_get("outcome_id")?;
         let owner_id: String = r.try_get("owner_id")?;
+        let lead_bot_id: Option<Uuid> = r.try_get("lead_bot_id")?;
+        let lead_bot_exists: bool = r.try_get("lead_bot_exists")?;
         let title: Option<String> = r.try_get("title")?;
         let content: Option<String> = r.try_get("content")?;
         let content_ref: Option<String> = r.try_get("content_ref")?;
@@ -944,12 +951,22 @@ pub async fn materialize_pending_file_outputs(
         }])
         .unwrap_or_else(|_| json!([]));
 
+        let (archived_at, archive_purge_at) = if lead_bot_id.is_some() && !lead_bot_exists {
+            (
+                Some(now),
+                Some(now + chrono::Duration::days(BOT_DELETE_TRASH_RETENTION_DAYS)),
+            )
+        } else {
+            (None, None)
+        };
+
         let mut tx = pool.begin().await?;
         let _ = LibraryRepo::upsert_or_merge_in_tx(
             &mut tx,
             &LibraryEntry {
                 id: new_uuid_v7(),
                 owner_id,
+                bot_id: lead_bot_id,
                 kind: LibraryEntryKind::File,
                 source_kind: "outcome_output".to_owned(),
                 origin: LibraryOrigin::Bot,
@@ -965,6 +982,9 @@ pub async fn materialize_pending_file_outputs(
                 custom_tags: Vec::new(),
                 outcome_links: links,
                 trashed_at: None,
+                trash_purge_at: None,
+                archived_at,
+                archive_purge_at,
                 created_at: now,
                 updated_at: now,
             },

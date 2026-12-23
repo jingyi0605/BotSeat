@@ -638,6 +638,7 @@ async fn library_entries_10k_scale_p95_under_150ms_and_dedupe_merge() {
         &LibraryEntry {
             id: new_uuid_v7(),
             owner_id: owner.to_owned(),
+            bot_id: None,
             kind: LibraryEntryKind::File,
             source_kind: "outcome_attachment".to_owned(),
             origin: LibraryOrigin::User,
@@ -657,6 +658,9 @@ async fn library_entries_10k_scale_p95_under_150ms_and_dedupe_merge() {
             }])
             .unwrap(),
             trashed_at: None,
+            trash_purge_at: None,
+            archived_at: None,
+            archive_purge_at: None,
             created_at: now,
             updated_at: now,
         },
@@ -668,6 +672,7 @@ async fn library_entries_10k_scale_p95_under_150ms_and_dedupe_merge() {
         &LibraryEntry {
             id: new_uuid_v7(),
             owner_id: owner.to_owned(),
+            bot_id: None,
             kind: LibraryEntryKind::File,
             source_kind: "outcome_output".to_owned(),
             origin: LibraryOrigin::Bot,
@@ -687,6 +692,9 @@ async fn library_entries_10k_scale_p95_under_150ms_and_dedupe_merge() {
             }])
             .unwrap(),
             trashed_at: None,
+            trash_purge_at: None,
+            archived_at: None,
+            archive_purge_at: None,
             created_at: now,
             updated_at: now,
         },

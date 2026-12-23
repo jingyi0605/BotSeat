@@ -41,6 +41,7 @@ pub use identity::IdentityRepo;
 pub use inference_providers::InferenceProviderRepo;
 pub use library::{
     LibraryListPage, LibraryQuery, LibraryRepo, LibraryScopeCounts, LibraryTagFacet,
+    PurgeTrashedLibraryReport,
 };
 pub use model_usage::{ModelUsageRepo, PersonalUsageSummaryView};
 pub use outcome::{

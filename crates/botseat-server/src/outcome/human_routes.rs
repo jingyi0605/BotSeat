@@ -91,6 +91,7 @@ impl HumanKnowledgeProvider for DefaultReadOnlyKnowledgeProvider {
             FROM library_entries
             WHERE owner_id = $1
               AND trashed_at IS NULL
+              AND archived_at IS NULL
               AND (
                   LOWER(title) LIKE $2
                   OR LOWER(COALESCE(search_snippet, '')) LIKE $2
@@ -873,6 +874,7 @@ pub async fn submit_human_receipt_handler(
                     &LibraryEntry {
                         id: new_uuid_v7(),
                         owner_id: outcome.owner_id.clone(),
+                        bot_id: outcome.lead_bot_id,
                         kind: LibraryEntryKind::File,
                         source_kind: "human_receipt".to_owned(),
                         origin: LibraryOrigin::User,
@@ -888,6 +890,9 @@ pub async fn submit_human_receipt_handler(
                         custom_tags: Vec::new(),
                         outcome_links: links,
                         trashed_at: None,
+                        trash_purge_at: None,
+                        archived_at: None,
+                        archive_purge_at: None,
                         created_at: now,
                         updated_at: now,
                     },
