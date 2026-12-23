@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui";
+import { ChatView } from "../features/chat/ChatView";
 import {
   AttachmentPreviewModal,
   PDF_WORKER_SRC,
@@ -462,6 +463,7 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
     });
     await fifoScheduler.enqueue({ channelId: "chan-atlas", content: "first" });
     await fifoScheduler.enqueue({ channelId: "chan-atlas", content: "second" });
+    await fifoScheduler.flush();
     // Neither should have leapfrogged
     expect(sentOrder).toEqual([]);
 
@@ -471,11 +473,13 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
 
     // 3. 401 expired session stays retryable (`failed`), while 400 marks `permanent_error`
     await fifoScheduler.enqueue({ channelId: "chan-auth", content: "expired-auth" });
+    await fifoScheduler.flush();
     expect(fifoScheduler.getItems().find((i) => i.channelId === "chan-auth")?.status).toBe(
       "failed",
     );
 
     await fifoScheduler.enqueue({ channelId: "chan-atlas", content: "bad-request" });
+    await fifoScheduler.flush();
     const badEntry = fifoScheduler.getItems().find((i) => i.channelId === "chan-atlas");
     expect(badEntry?.status).toBe("permanent_error");
 
@@ -514,6 +518,7 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
       content: "Offline report with attachment",
       attachments: [{ name: "offline.png", mimeType: "image/png", bytes: payloadBytes }],
     });
+    await scheduler1.flush();
 
     expect(journals.get(scope)?.items).toHaveLength(1);
     expect(staged.has(`${scope}::${entry.attachments[0].stagingId}`)).toBe(true);
@@ -552,6 +557,64 @@ describe("Spec 012 Phase 3 — Lazy Rich-Media Preview & Durable Send Queue (FP-
     expect(matches[0].attachments?.[0]?.name).toBe("offline.png");
 
     scheduler2.dispose();
+  });
+
+  it("clears the chat composer immediately on submit and shows a spinning indicator beside the in-flight bubble", async () => {
+    const { bridge } = createPersistentTestBridge();
+    const api = new DemoWorkspaceApi("personal");
+    const realSend = api.sendChannelMessage.bind(api);
+
+    let resolveSend: (() => void) | null = null;
+    vi.spyOn(api, "sendChannelMessage").mockImplementation(
+      (channelId, content, replyToId, options) =>
+        new Promise((resolve, reject) => {
+          resolveSend = () => {
+            realSend(channelId, content, replyToId, options).then(resolve, reject);
+          };
+        }),
+    );
+
+    const { container } = render(
+      <TooltipProvider>
+        <ChatView
+          api={api}
+          bridge={bridge}
+          authScope="personal|test"
+          channelId="chan-atlas"
+          channelTitle="Atlas"
+          bots={[]}
+          locale="en-US"
+          enterprisePaused={false}
+          isEnterprise={false}
+        />
+      </TooltipProvider>,
+    );
+
+    const textarea = (await screen.findByRole("textbox")) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Find an avatar for me" } });
+    expect(textarea.value).toBe("Find an avatar for me");
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    // Composer clears immediately without waiting for sendChannelMessage to resolve.
+    expect(textarea.value).toBe("");
+
+    // Optimistic bubble appears with a rotating spinner beside it while in flight.
+    await waitFor(() => {
+      const pendingBubble = container.querySelector("[data-pending]");
+      expect(pendingBubble).toBeTruthy();
+      expect(pendingBubble?.textContent).toContain("Find an avatar for me");
+      expect(pendingBubble?.querySelector(".bs-delivery-sending .bs-spinner")).toBeTruthy();
+    });
+
+    // Resolve the network request; the pending spinner disappears and the delivered bubble stays.
+    expect(resolveSend).not.toBeNull();
+    resolveSend!();
+
+    await waitFor(() => {
+      expect(container.querySelector("[data-pending]")).toBeNull();
+    });
+    expect(screen.getByText("Find an avatar for me")).toBeTruthy();
   });
 
   it("keeps preview feature isolated with zero cross-feature imports and zero hardcoded CJK", () => {

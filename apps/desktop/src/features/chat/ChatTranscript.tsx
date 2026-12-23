@@ -388,6 +388,8 @@ export interface MessageBubbleRowProps extends Omit<HTMLAttributes<HTMLDivElemen
   bubble: ReactNode;
   /** Hover actions placed beside the bubble. */
   actions?: ReactNode;
+  /** Persistent status indicator placed beside the bubble (e.g. in-flight spinner). */
+  status?: ReactNode;
   /** Content rendered above the bubble (reply preview). */
   header?: ReactNode;
   /** Content rendered below the bubble (cards, attachments, receipts). */
@@ -404,6 +406,7 @@ export function MessageBubbleRow({
   gutter,
   bubble,
   actions,
+  status,
   header,
   footer,
   bubbleTestId,
@@ -450,6 +453,11 @@ export function MessageBubbleRow({
               >
                 {bubble}
               </div>
+              {status && (
+                <div className="bs-message-status" data-role={from}>
+                  {status}
+                </div>
+              )}
               {actions && (
                 <div className="bs-message-actions" data-role={from}>
                   {actions}

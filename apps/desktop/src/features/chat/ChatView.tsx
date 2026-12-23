@@ -505,7 +505,11 @@ export function ChatView({
   };
 
   const appendDeliveredMessage = (delivered: ChatMessage) => {
-    if (delivered.senderKind === "user") forceScrollRef.current = true;
+    if (delivered.senderKind === "user") {
+      forceScrollRef.current = true;
+      // A new turn usually starts right away once delivered; show its thinking row without waiting a poll cycle.
+      window.setTimeout(() => pollActivityNowRef.current?.(), 250);
+    }
     setLoadedDetail((prev) => {
       const currentScope = authScopeRef.current;
       if (!prev || prev.authScope !== currentScope || prev.snapshot.channelId !== delivered.channelId) {
@@ -968,50 +972,62 @@ export function ChatView({
 
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
+    const trimmed = draft.trim();
     if (
       !api ||
       !channelId ||
-      (!draft.trim() && pendingFiles.length === 0) ||
+      (!trimmed && pendingFiles.length === 0) ||
       enterprisePaused ||
       sending
     ) {
       return;
     }
+    const targetChannelId = channelId;
+    const filesToSend = pendingFiles;
+    const replyTarget = replyTo;
     setSending(true);
     setAttachError(null);
     forceScrollRef.current = true;
+    // Clear the composer immediately so the outgoing text never lingers while persisting or sending.
+    setDraft("");
+    setReplyTo(null);
+    setPendingFiles([]);
+    setMentionQuery(null);
     try {
       if (sharedDurableSend) {
         await sharedDurableSend.enqueue({
-          channelId,
-          content: draft.trim(),
-          replyToId: replyTo?.id ?? null,
-          attachments: pendingFiles,
+          channelId: targetChannelId,
+          content: trimmed,
+          replyToId: replyTarget?.id ?? null,
+          attachments: filesToSend,
         });
       } else if (localSchedulerRef.current) {
         await localSchedulerRef.current.enqueue({
-          channelId,
-          content: draft.trim(),
-          replyToId: replyTo?.id ?? null,
-          attachments: pendingFiles,
+          channelId: targetChannelId,
+          content: trimmed,
+          replyToId: replyTarget?.id ?? null,
+          attachments: filesToSend,
         });
       } else {
-        const created = await api.sendChannelMessage(channelId, draft.trim(), replyTo?.id ?? null);
+        const created = await api.sendChannelMessage(targetChannelId, trimmed, replyTarget?.id ?? null);
         setLoadedDetail((prev) => ({
           authScope,
           snapshot:
-            prev && prev.authScope === authScope && prev.snapshot.channelId === channelId
+            prev && prev.authScope === authScope && prev.snapshot.channelId === targetChannelId
               ? { ...prev.snapshot, messages: [...prev.snapshot.messages, created] }
-              : { channelId, messages: [created] },
+              : { channelId: targetChannelId, messages: [created] },
         }));
+        window.setTimeout(() => pollActivityNowRef.current?.(), 250);
       }
-      setDraft("");
-      setReplyTo(null);
-      setPendingFiles([]);
-      setMentionQuery(null);
-      // A new turn usually starts right away; show its thinking row without waiting a poll cycle.
-      window.setTimeout(() => pollActivityNowRef.current?.(), 250);
     } catch {
+      // Restore the draft if local enqueue failed and the user has not typed a new message.
+      setDraft((current) => (current === "" ? trimmed : current));
+      if (filesToSend.length > 0) {
+        setPendingFiles((current) => (current.length === 0 ? filesToSend : current));
+      }
+      if (replyTarget) {
+        setReplyTo((current) => (current === null ? replyTarget : current));
+      }
       setAttachError(t("durableQueueEnqueueFailed"));
     } finally {
       setSending(false);
@@ -1374,7 +1390,7 @@ export function ChatView({
                   )}
                 </Fragment>
               ))}
-              {inFlightQueue.map((entry, index) => (
+              {inFlightQueue.map((entry) => (
                 <MessageBubbleRow
                   key={`pending-${entry.nonce}`}
                   from="user"
@@ -1402,20 +1418,20 @@ export function ChatView({
                       )}
                     </>
                   }
-                  footer={
-                    index === inFlightQueue.length - 1 ? (
-                      <span
-                        className="bs-delivery-sending"
-                        role="status"
-                        aria-label={
+                  status={
+                    <span
+                      className="bs-delivery-sending"
+                      data-testid={`chat-pending-spinner-${entry.nonce}`}
+                    >
+                      <Spinner
+                        size={14}
+                        label={
                           entry.status === "uploading"
                             ? t("durableQueueUploading")
                             : t("durableQueueSending")
                         }
-                      >
-                        <span />
-                      </span>
-                    ) : null
+                      />
+                    </span>
                   }
                 />
               ))}

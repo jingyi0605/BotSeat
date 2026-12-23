@@ -257,36 +257,39 @@
   }
 
   /* ----- Optimistic in-flight send ------------------------------------------ */
+  .bs-message-status {
+    position: absolute;
+    top: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-tertiary);
+    pointer-events: none;
+    transform: translateY(-50%);
+  }
+  .bs-message-status[data-role="user"] {
+    right: 100%;
+    margin-right: 8px;
+  }
+  .bs-message-status[data-role="assistant"],
+  .bs-message-status[data-role="system"] {
+    left: 100%;
+    margin-left: 8px;
+  }
   .bs-message-pending .bs-message-bubble {
-    opacity: 0.72;
+    opacity: 0.82;
   }
   .bs-delivery-sending {
-    display: block;
-    width: 24px;
-    height: 2px;
-    margin: 4px 8px 0 0;
-    overflow: hidden;
-    border-radius: 1px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     color: var(--text-tertiary);
-    background: color-mix(in srgb, currentColor 15%, transparent);
     opacity: 0;
-    /* Fast deliveries finish before the indicator ever appears. */
-    animation: bs-delivery-reveal 160ms ease-out 600ms forwards;
-  }
-  .bs-delivery-sending > span {
-    display: block;
-    width: 8px;
-    height: 2px;
-    border-radius: inherit;
-    background: currentColor;
-    animation: bs-delivery-sweep 1.2s cubic-bezier(0.42, 0, 0.58, 1) infinite;
+    /* Avoid a 1-frame flash on instant local echoes while appearing promptly on real sends. */
+    animation: bs-delivery-reveal 140ms ease-out 120ms forwards;
   }
   @keyframes bs-delivery-reveal {
     to { opacity: 1; }
-  }
-  @keyframes bs-delivery-sweep {
-    from { transform: translateX(-8px); }
-    to { transform: translateX(24px); }
   }
 
   /* ----- Entrance --------------------------------------------------------- */
@@ -876,6 +879,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .bs-message-row[data-enter="new"] > .bs-message-row-content,
+    .bs-delivery-sending,
     .bs-bot-thinking-content,
     .bs-a2a-exchange-sheet[data-state],
     .bs-chat-loading,

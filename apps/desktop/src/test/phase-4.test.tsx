@@ -278,6 +278,7 @@ describe("Spec 012 Phase 4 — ScreenBot & BotDock Native Collaboration Surfaces
         },
       ],
     });
+    await scheduler.flush();
 
     expect(delivered).toHaveLength(1);
     expect(staged.size).toBe(0);
