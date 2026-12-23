@@ -51,7 +51,9 @@ pub use outcome::{
 };
 pub use plugin::PluginRepo;
 pub use runtime::{AuthoritativeRunContext, RuntimeRepo};
-pub use spec005_bots::{Spec005BotRepo, UpdateBotParams, release_bot_group_tasks_in_tx};
+pub use spec005_bots::{
+    DeleteBotOutcome, Spec005BotRepo, UpdateBotParams, release_bot_group_tasks_in_tx,
+};
 pub use spec005_calendar::{
     CalDavWriteBackPrecondition, MAX_CALDAV_SYNC_ACCOUNTS_PER_OWNER, ScheduleFilter,
     Spec005CalendarRepo,

@@ -138,6 +138,14 @@ pub async fn post_internal_tool_call(
     State(state): State<AppState>,
     Json(req): Json<InternalToolCallRequest>,
 ) -> ApiResult<Json<Value>> {
+    // Bots may only be deleted manually by the owner, never through bot tool calls.
+    if botseat_core::library::is_forbidden_bot_delete_tool_name(&req.tool_name) {
+        return Err(ApiError::forbidden(
+            "bot_delete_tool_forbidden",
+            "Bots can only be deleted manually by the owner and cannot be deleted via bot tool calls",
+        ));
+    }
+
     let bot_repo = Spec005BotRepo::new(state.pool.clone());
     let bot = bot_repo
         .get_bot(req.bot_id)

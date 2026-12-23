@@ -325,19 +325,40 @@ pub async fn archive_bot(
     Ok(Json(json!({ "bot": archived })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteBotConfirm {
+    pub confirm: Option<bool>,
+}
+
 pub async fn delete_bot(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(bot_id): Path<Uuid>,
+    Query(query): Query<DeleteBotConfirm>,
+    body: Option<Json<DeleteBotConfirm>>,
 ) -> ApiResult<Json<Value>> {
+    let confirmed = query.confirm.unwrap_or(false)
+        || body.as_ref().and_then(|Json(b)| b.confirm).unwrap_or(false);
+    if !confirmed {
+        return Err(ApiError::bad_request(
+            "delete_confirmation_required",
+            "Deleting a bot requires explicit second confirmation (confirm=true)",
+        ));
+    }
+
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005BotRepo::new(state.pool.clone());
-    let deleted = repo.delete_bot(bot_id).await?;
-    if !deleted {
+    let Some(outcome) = repo.delete_bot(bot_id).await? else {
         return Err(ApiError::not_found("bot_not_found", "Bot not found"));
-    }
+    };
     state.wakeup.notify();
-    Ok(Json(json!({ "ok": true, "botId": bot_id })))
+    Ok(Json(json!({
+        "ok": true,
+        "botId": outcome.bot_id,
+        "archivedLibraryFiles": outcome.archived_library_files,
+        "archivePurgeAt": outcome.archive_purge_at,
+    })))
 }
 
 pub async fn retry_bot(

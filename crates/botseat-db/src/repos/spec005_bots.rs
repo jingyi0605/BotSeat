@@ -1,11 +1,15 @@
 //! Spec 005 Bot lifecycle, ownership/epoch verification, avatar, todos, and retry repository (`FP-026`).
 
 use botseat_core::bot::{bot_avatar_url_from_preferences, default_robot_look};
-use botseat_core::enums::{BotStatus, BotTodoStatus, EnterpriseLifecycle, JobQueueName, SpaceType};
+use botseat_core::enums::{
+    BotStatus, BotTodoStatus, EnterpriseLifecycle, JobQueueName, LibraryEntryKind, LibraryOrigin,
+    SpaceType,
+};
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::models::{Bot, BotTodoItem, EnqueueJob, NewEvent};
-use chrono::{DateTime, Utc};
+use botseat_core::library::{BOT_DELETE_TRASH_RETENTION_DAYS, derive_library_system_tags};
+use botseat_core::models::{Bot, BotTodoItem, EnqueueJob, LibraryEntry, NewEvent};
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -13,10 +17,18 @@ use uuid::Uuid;
 use crate::error::DbError;
 use crate::events::EventLogRepo;
 use crate::queue::JobQueueRepo;
+use crate::repos::library::LibraryRepo;
 
 #[derive(Debug, Clone)]
 pub struct Spec005BotRepo {
     pool: PgPool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteBotOutcome {
+    pub bot_id: Uuid,
+    pub archived_library_files: i64,
+    pub archive_purge_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -381,16 +393,193 @@ impl Spec005BotRepo {
         Ok(Some(archived))
     }
 
-    /// Permanently delete a bot after stopping runs and releasing unclosed group tasks.
-    pub async fn delete_bot(&self, bot_id: Uuid) -> Result<bool, DbError> {
+    /// Permanently delete a bot after stopping runs, releasing unclosed group tasks,
+    /// and synchronously moving the bot's library files into the trash with a 7-day auto-purge deadline.
+    pub async fn delete_bot(&self, bot_id: Uuid) -> Result<Option<DeleteBotOutcome>, DbError> {
         let mut tx = self.pool.begin().await?;
-        let Some(_) = self.get_bot_in_tx(&mut tx, bot_id).await? else {
-            return Ok(false);
+        let Some(bot) = self.get_bot_in_tx(&mut tx, bot_id).await? else {
+            return Ok(None);
         };
+
+        let now = Utc::now();
+        let purge_at = now + Duration::days(BOT_DELETE_TRASH_RETENTION_DAYS);
+
+        // Stop active runs and leases
+        sqlx::query(
+            "UPDATE runs SET status = 'cancelled', completed_at = $2, updated_at = $2 WHERE bot_id = $1 AND status IN ('queued', 'running')",
+        )
+        .bind(bot_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM bot_run_leases WHERE bot_id = $1")
+            .bind(bot_id)
+            .execute(&mut *tx)
+            .await?;
 
         let released_channels = release_bot_group_tasks_in_tx(&mut tx, bot_id).await?;
 
-        // Clean dependent FK rows referencing bots without ON DELETE CASCADE
+        // Find the bot's dedicated `bot_dm` channel(s) and backfill any unindexed chat attachments
+        // into `library_entries` before moving the bot's files into the trash.
+        let dm_direct_key = format!("bot_dm:{}:{}", bot.owner_user_id, bot_id);
+        let dm_channel_ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM channels
+            WHERE kind = 'bot_dm'
+              AND (direct_key = $1 OR metadata->>'botId' = $2)
+            "#,
+        )
+        .bind(&dm_direct_key)
+        .bind(bot_id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if !dm_channel_ids.is_empty() {
+            let msg_rows = sqlx::query(
+                r#"
+                SELECT sender_kind, metadata->'attachments' AS attachments
+                FROM channel_messages
+                WHERE channel_id = ANY($1)
+                  AND metadata ? 'attachments'
+                "#,
+            )
+            .bind(&dm_channel_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            for row in msg_rows {
+                let sender_kind: String = row.try_get("sender_kind")?;
+                let origin = if sender_kind == "agent" {
+                    LibraryOrigin::Bot
+                } else {
+                    LibraryOrigin::User
+                };
+                let Some(atts_val) = row.try_get::<Option<Value>, _>("attachments")? else {
+                    continue;
+                };
+                let Some(atts) = atts_val.as_array() else {
+                    continue;
+                };
+                for att in atts {
+                    let sha = att.get("sha256").and_then(Value::as_str).or_else(|| {
+                        att.get("assetRef")
+                            .and_then(Value::as_str)
+                            .and_then(|r| r.strip_prefix("asset:"))
+                    });
+                    let Some(sha256) = sha else {
+                        continue;
+                    };
+                    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    // If a non-direct_upload entry already exists for this owner & sha256,
+                    // never overwrite its trashed_at/trash_purge_at; only backfill bot_id if NULL.
+                    let existing_entry = sqlx::query(
+                        r#"
+                        SELECT id, bot_id
+                        FROM library_entries
+                        WHERE owner_id = $1
+                          AND asset_sha256 = $2
+                          AND source_kind <> 'direct_upload'
+                        ORDER BY created_at ASC
+                        LIMIT 1
+                        FOR UPDATE
+                        "#,
+                    )
+                    .bind(&bot.owner_user_id)
+                    .bind(sha256)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(existing) = existing_entry {
+                        let existing_id: Uuid = existing.try_get("id")?;
+                        let existing_bot_id: Option<Uuid> = existing.try_get("bot_id")?;
+                        if existing_bot_id.is_none() {
+                            sqlx::query(
+                                "UPDATE library_entries SET bot_id = $2 WHERE id = $1 AND bot_id IS NULL",
+                            )
+                            .bind(existing_id)
+                            .bind(bot_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                        continue;
+                    }
+
+                    let asset_row = sqlx::query(
+                        "SELECT original_name, mime_type FROM assets WHERE sha256 = $1",
+                    )
+                    .bind(sha256)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let Some(asset_row) = asset_row else {
+                        continue;
+                    };
+                    let orig_name: Option<String> = asset_row.try_get("original_name")?;
+                    let db_mime: String = asset_row.try_get("mime_type")?;
+                    let file_name = att
+                        .get("fileName")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(orig_name);
+                    let mime_type = att
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or(db_mime);
+                    let title = file_name
+                        .clone()
+                        .unwrap_or_else(|| format!("File {}", &sha256[..8]));
+                    let sys_tags = derive_library_system_tags(
+                        Some(&mime_type),
+                        file_name.as_deref(),
+                        "chat_attachment",
+                        false,
+                    );
+                    let _ = LibraryRepo::upsert_or_merge_in_tx(
+                        &mut tx,
+                        &LibraryEntry {
+                            id: new_uuid_v7(),
+                            owner_id: bot.owner_user_id.clone(),
+                            bot_id: Some(bot_id),
+                            kind: LibraryEntryKind::File,
+                            source_kind: "chat_attachment".to_owned(),
+                            origin,
+                            dedupe_key: None,
+                            title,
+                            search_snippet: None,
+                            asset_sha256: Some(sha256.to_owned()),
+                            file_name,
+                            mime_type: Some(mime_type),
+                            pinned: false,
+                            last_opened_at: None,
+                            system_tags: sys_tags,
+                            custom_tags: Vec::new(),
+                            outcome_links: json!([]),
+                            trashed_at: None,
+                            trash_purge_at: None,
+                            archived_at: Some(now),
+                            archive_purge_at: Some(purge_at),
+                            created_at: now,
+                            updated_at: now,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        // Synchronously move all library files belonging to this bot into "Archived" (7-day auto-purge)
+        let archived_library_files = LibraryRepo::archive_bot_files_in_tx(
+            &mut tx,
+            &bot.owner_user_id,
+            bot_id,
+            now,
+            purge_at,
+        )
+        .await?;
+
+        // Clean dependent FK rows referencing bots & dedicated DM channels without ON DELETE CASCADE
         sqlx::query("DELETE FROM channel_deliveries WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
@@ -399,22 +588,55 @@ impl Spec005BotRepo {
             .bind(bot_id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            r#"
+            DELETE FROM routine_executions
+            WHERE routine_id IN (
+                SELECT id FROM routines WHERE bot_id = $1 OR channel_id = ANY($2)
+            )
+            "#,
+        )
+        .bind(bot_id)
+        .bind(&dm_channel_ids)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM runs WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM routines WHERE bot_id = $1")
+        sqlx::query("DELETE FROM routines WHERE bot_id = $1 OR channel_id = ANY($2)")
             .bind(bot_id)
+            .bind(&dm_channel_ids)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM external_channel_mappings WHERE bot_id = $1")
-            .bind(bot_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM external_channel_mappings WHERE bot_id = $1 OR channel_id = ANY($2)",
+        )
+        .bind(bot_id)
+        .bind(&dm_channel_ids)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("UPDATE outcome_threads SET bot_id = NULL WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
             .await?;
+
+        if !dm_channel_ids.is_empty() {
+            sqlx::query("DELETE FROM voice_sessions WHERE channel_id = ANY($1)")
+                .bind(&dm_channel_ids)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE runs SET channel_id = NULL, group_task_id = NULL WHERE channel_id = ANY($1)",
+            )
+            .bind(&dm_channel_ids)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM channels WHERE id = ANY($1)")
+                .bind(&dm_channel_ids)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         let deleted = sqlx::query("DELETE FROM bots WHERE id = $1")
             .bind(bot_id)
@@ -439,20 +661,45 @@ impl Spec005BotRepo {
             .await?;
         }
 
+        for dm_id in &dm_channel_ids {
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::CHANNEL_DELETED.to_owned(),
+                    entity_id: Some(dm_id.to_string()),
+                    payload: json!({
+                        "channelId": dm_id,
+                        "botId": bot_id,
+                        "reason": "bot_deleted",
+                    }),
+                },
+            )
+            .await?;
+        }
+
         if deleted {
             EventLogRepo::append_in_tx(
                 &mut tx,
                 &NewEvent {
                     topic: event_topics::BOT_ARCHIVED.to_owned(),
                     entity_id: Some(bot_id.to_string()),
-                    payload: json!({ "botId": bot_id, "deleted": true }),
+                    payload: json!({
+                        "botId": bot_id,
+                        "deleted": true,
+                        "archivedLibraryFiles": archived_library_files,
+                        "archivePurgeAt": purge_at,
+                    }),
                 },
             )
             .await?;
         }
 
         tx.commit().await?;
-        Ok(deleted)
+        Ok(deleted.then_some(DeleteBotOutcome {
+            bot_id,
+            archived_library_files,
+            archive_purge_at: purge_at,
+        }))
     }
 
     /// Retry provisioning for a failed (or provisioning) bot, returning `202` async job ID.
