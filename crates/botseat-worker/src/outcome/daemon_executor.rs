@@ -120,6 +120,72 @@ fn resolve_role_and_mode(plan_mode: &str) -> (OutcomeThreadRole, OutcomeThreadTu
     }
 }
 
+fn outcome_thread_tool_schema(name: &str) -> Value {
+    match name {
+        "GetOutcome" | "ListOutcomes" => json!({ "type": "object", "properties": {} }),
+        "SaveOutcomeContract" => json!({
+            "type": "object",
+            "properties": {
+                "goalStatement": { "type": "string" },
+                "deliverables": { "type": "array", "items": { "type": "object" } },
+                "criteria": { "type": "array", "items": { "type": "object" } },
+                "tasks": { "type": "array", "items": { "type": "object" } }
+            },
+            "required": ["goalStatement"]
+        }),
+        "SavePlan" => json!({
+            "type": "object",
+            "properties": {
+                "tasks": { "type": "array", "items": { "type": "object" } }
+            },
+            "required": ["tasks"]
+        }),
+        "ClassifyOutcome" => json!({
+            "type": "object",
+            "properties": {
+                "strategy": { "type": "string", "enum": ["single_convert", "split_from_note"] },
+                "targetKind": { "type": "string", "enum": ["todo", "standard", "tracked", "scheduled_once", "explore_idea", "note"] },
+                "title": { "type": "string" },
+                "description": { "type": "string" },
+                "botId": { "type": "string" },
+                "splitItems": { "type": "array", "items": { "type": "object" } }
+            },
+            "required": ["strategy"]
+        }),
+        "SavePlanAdvice" => json!({
+            "type": "object",
+            "properties": {
+                "advice": { "type": "string" },
+                "risks": { "type": "array", "items": { "type": "string" } },
+                "recommendations": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["advice"]
+        }),
+        "ReviewTaskResult" => json!({
+            "type": "object",
+            "properties": {
+                "workItemId": { "type": "string" },
+                "verdict": { "type": "string", "enum": ["pass", "reject"] },
+                "findings": { "type": "array", "items": { "type": "string" } },
+                "note": { "type": "string" }
+            },
+            "required": ["workItemId", "verdict"]
+        }),
+        "SubmitPrereview" => json!({
+            "type": "object",
+            "properties": {
+                "report": { "type": "object" }
+            },
+            "required": ["report"]
+        }),
+        _ => json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
+        }),
+    }
+}
+
 struct PlanTurnToolHandler {
     pool: PgPool,
     outcome_id: Uuid,
@@ -140,6 +206,7 @@ impl CustomToolHandler for PlanTurnToolHandler {
                 name: (*name).to_owned(),
                 namespace: "outcome".to_owned(),
                 description: format!("Outcome thread tool {name}"),
+                parameters: outcome_thread_tool_schema(name),
                 requires_sandbox: false,
                 untrusted_output: false,
             })
@@ -1374,6 +1441,14 @@ impl CustomToolHandler for WorkItemToolHandler {
                 name: "ReportOutcomeProgress".to_owned(),
                 namespace: "outcome".to_owned(),
                 description: "Update progress (0-100) for the active Outcome work item".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "progress": { "type": "integer", "minimum": 0, "maximum": 100 },
+                        "stage": { "type": "string", "description": "Short description of current stage" }
+                    },
+                    "required": ["progress"]
+                }),
                 requires_sandbox: false,
                 untrusted_output: false,
             },
@@ -1383,6 +1458,15 @@ impl CustomToolHandler for WorkItemToolHandler {
                 description:
                     "Record a deliverable output (text/markdown/json/file) for this work item"
                         .to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Output title" },
+                        "kind": { "type": "string", "enum": ["markdown", "text", "json", "file"] },
+                        "content": { "type": "string", "description": "Output content body" }
+                    },
+                    "required": ["title", "content"]
+                }),
                 requires_sandbox: false,
                 untrusted_output: false,
             },
@@ -1391,6 +1475,51 @@ impl CustomToolHandler for WorkItemToolHandler {
                 namespace: "outcome".to_owned(),
                 description: "Suspend the work item and ask the owner to choose from 1-4 options"
                     .to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "reasonCode": {
+                            "type": "string",
+                            "enum": [
+                                "ambiguous_requirement",
+                                "scope_exceeded",
+                                "credential_access_required",
+                                "missed_schedule",
+                                "external_result_unknown",
+                                "blocked_dependency"
+                            ]
+                        },
+                        "problemSummary": { "type": "string" },
+                        "recommendation": { "type": "string" },
+                        "options": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "optionId": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "description": { "type": "string" },
+                                    "resolutionEffect": {
+                                        "type": "string",
+                                        "enum": [
+                                            "plan_only",
+                                            "scope_change",
+                                            "acceptance_change",
+                                            "cancel_branch",
+                                            "manual_action"
+                                        ]
+                                    },
+                                    "contractSnapshot": { "type": "object" },
+                                    "manualActionSnapshot": { "type": "object" }
+                                },
+                                "required": ["optionId", "label", "resolutionEffect"]
+                            }
+                        }
+                    },
+                    "required": ["reasonCode", "options"]
+                }),
                 requires_sandbox: false,
                 untrusted_output: false,
             },

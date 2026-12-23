@@ -24,12 +24,12 @@ use botseat_server::{
 };
 use botseat_worker::{
     AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BotWakeMultiplexHandler,
-    DaemonBotRunExecutor, DaemonOutcomeTurnExecutor, DockerComputerConfig, DockerComputerDriver,
-    EnterpriseSyncConfig, FcmClient, FcmConfig, LocalVmConfig, LocalVmDriver, OutcomeQueueHandler,
-    RoutedModelRuntime, RoutedModelRuntimeConfig, SandboxBillingWatchdog, SandboxDriverRegistry,
-    SandboxExecutionDriver, WorkerConfig, WorkerRuntime, build_driver_from_computer,
-    enforce_startup_ownership_reconciliation_fail_closed, spawn_outcome_scheduler,
-    sync_builtin_plugin_catalog_best_effort,
+    DaemonBotRunExecutor, DaemonOutcomeTurnExecutor, DbWebSearchProvider, DockerComputerConfig,
+    DockerComputerDriver, EnterpriseSyncConfig, FcmClient, FcmConfig, LocalVmConfig, LocalVmDriver,
+    OutcomeQueueHandler, RoutedModelRuntime, RoutedModelRuntimeConfig, SandboxBillingWatchdog,
+    SandboxDriverRegistry, SandboxExecutionDriver, WebSearchProvider, WorkerConfig, WorkerRuntime,
+    build_driver_from_computer, enforce_startup_ownership_reconciliation_fail_closed,
+    spawn_outcome_scheduler, sync_builtin_plugin_catalog_best_effort,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use pi_bridge::{PiModelBridgeConfig, PiModelBridgeSupervisor};
@@ -213,7 +213,13 @@ async fn run_owner_credentials_cmd() -> Result<(), String> {
 }
 
 async fn run_daemon(role: DaemonRole) -> Result<(), String> {
-    let config = ServerConfig::from_env().map_err(|e| format!("Invalid configuration: {e}"))?;
+    let mut config = ServerConfig::from_env().map_err(|e| format!("Invalid configuration: {e}"))?;
+    if config.control_token.is_none() && role == DaemonRole::All {
+        config.control_token = Some(format!(
+            "botseat-local-{}",
+            botseat_core::ids::new_uuid_v7().simple()
+        ));
+    }
     let db_url = config
         .space_env
         .database_url
@@ -333,10 +339,26 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         })
     };
 
+    let web_search_provider: Arc<dyn WebSearchProvider> = Arc::new(DbWebSearchProvider::new(
+        pool.clone(),
+        config.auth_secret.clone(),
+        config.is_enterprise(),
+        Some(internal_server_url.clone()),
+        config.control_token.clone(),
+    ));
+
     let daemon_bot_executor: Arc<dyn botseat_worker::spec005::BotRunExecutor> = Arc::new(
         DaemonBotRunExecutor::new(pool.clone(), Arc::clone(&model_runtime))
             .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
             .with_internal_voice_callback(internal_server_url.clone(), config.control_token.clone())
+            .with_sandbox_runtime(
+                config.space_env.sandbox_provider,
+                Arc::clone(&sandbox_registry),
+                Arc::clone(&home_store),
+                config.asset_root.join("workspace-staging"),
+                Arc::clone(&billing_watchdog),
+            )
+            .with_web_search_provider(Arc::clone(&web_search_provider))
             .with_wakeup(Arc::clone(&wakeup_cb_shared)),
     );
     let daemon_outcome_executor: Arc<dyn botseat_worker::OutcomeTurnExecutor> = Arc::new(
@@ -505,6 +527,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                     Arc::clone(&billing_watchdog),
                 )
                 .with_model_runtime(Arc::clone(&model_runtime))
+                .with_web_search_provider(Arc::clone(&web_search_provider))
                 .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
                 .with_voice_callback_target(
                     internal_server_url.clone(),

@@ -854,14 +854,21 @@ fn convert_turn_messages(messages: &[AgentTurnMessage]) -> Vec<ChatMessage> {
 fn convert_tool_descriptors(tools: &[ToolDescriptor]) -> Vec<ToolDefinition> {
     tools
         .iter()
-        .map(|t| ToolDefinition {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            parameters: json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": true
-            }),
+        .map(|t| {
+            let parameters = if t.parameters.is_object() {
+                t.parameters.clone()
+            } else {
+                json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": true
+                })
+            };
+            ToolDefinition {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters,
+            }
         })
         .collect()
 }

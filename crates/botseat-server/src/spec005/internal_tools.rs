@@ -15,31 +15,42 @@ use botseat_core::chat::{
     sanitize_silent_reply_text, validate_user_form_remap, validate_user_form_spec,
 };
 use botseat_core::enums::{
-    BotTodoStatus, ChannelKind, GroupMode, GroupTaskStatus, MemoryScope, MemoryTier,
-    MemoryVisibility, SpaceType,
+    BotStatus, BotTodoStatus, ChannelKind, EnterpriseLifecycle, GroupMode, GroupTaskStatus,
+    MemoryScope, MemoryTier, MemoryVisibility, SpaceType,
 };
 use botseat_core::group::{
     DelegationAssignmentInput, GroupGoalReviewDecision, GroupGoalStatus, GroupTaskAction,
-    is_coordinator_only_tool, requires_group_task_claim,
+    WakePolicy, is_coordinator_only_tool, requires_group_task_claim,
 };
+use botseat_core::ids::new_uuid_v7;
 use botseat_core::memory::{
     CurationActionDecision, MemoryCurationGuardState, check_memory_scope_access,
     validate_retire_reason,
 };
+use botseat_core::models::Bot;
 use botseat_core::subagent::{
     build_parent_tool_reminder, normalize_subagent_type, parent_only_tools_for,
 };
 use botseat_db::{
-    AddMemoryInput, RuntimeRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo,
+    AddMemoryInput, BotRepo, RuntimeRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo,
     Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, UpdateBotParams, UpdateRoutineInput,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ApiResult};
+use crate::outcome::chat_tools::{OutcomeToolCall, execute_outcome_tool};
 use crate::state::AppState;
+
+fn is_background_automation_origin(origin: Option<&str>) -> bool {
+    matches!(
+        origin,
+        Some("routine" | "curation" | "automation" | "voice_digest_silent")
+    )
+}
 
 /// Atomically load (or initialize from live active count), evaluate, and persist
 /// `MemoryCurationGuardState` inside `runs.result_summary->'curationGuard'` under row lock (`P1-2`).
@@ -222,6 +233,717 @@ pub async fn post_internal_tool_call(
     let channel_kind = channel.as_ref().map(|c| c.kind);
 
     match req.tool_name.as_str() {
+        // --------------------------------------------------------------------
+        // Bot & Channel Administration (`CreateAgent`, `UpdateAgent`, `ListAgents`,
+        // `CreateChannel`, `UpdateChannel`, `DisconnectChannel`, `ListSections`, `ReactToMessage`)
+        // --------------------------------------------------------------------
+        "CreateAgent" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: CreateAgent is not allowed during background automation turns",
+                })));
+            }
+            let name = req
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if name.is_empty() || name.chars().count() > 120 {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "CreateAgent requires 'name' (1..=120 characters)",
+                ));
+            }
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let description = req
+                .arguments
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let instructions = req
+                .arguments
+                .get("instructions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let icon = req
+                .arguments
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let color = req
+                .arguments
+                .get("color")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+
+            let now = Utc::now();
+            let new_bot = Bot {
+                id: new_uuid_v7(),
+                owner_user_id: bot.owner_user_id.clone(),
+                name: name.to_owned(),
+                title,
+                description,
+                instructions,
+                voice: None,
+                icon,
+                color,
+                named_by: Some("agent".to_owned()),
+                status: BotStatus::Active,
+                onboarding_status: "ready".to_owned(),
+                space_type: bot.space_type,
+                enterprise_lifecycle: EnterpriseLifecycle::Active,
+                freeze_reason: None,
+                ownership_epoch: 1,
+                environment_mode: "box".to_owned(),
+                target_computer_id: None,
+                required_isolation_rank: 0,
+                default_working_directory: None,
+                inference_config: None,
+                drafting_policy: json!({}),
+                template_recipe: None,
+                notify_level: "every_message".to_owned(),
+                preferences: json!({}),
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            };
+
+            let (created, dm_channel_id, hub_registered) =
+                crate::enterprise::create_and_register_enterprise_bot(&state, &new_bot).await?;
+
+            Ok(Json(json!({
+                "ok": true,
+                "bot": {
+                    "id": created.id,
+                    "name": created.name,
+                    "title": created.title,
+                    "description": created.description,
+                    "icon": created.icon,
+                    "color": created.color,
+                    "status": created.status.as_str(),
+                },
+                "dmChannelId": dm_channel_id,
+                "hubRegistered": hub_registered,
+            })))
+        }
+
+        "UpdateAgent" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: UpdateAgent is not allowed during background automation turns",
+                })));
+            }
+            let attempts_delete_or_archive = req
+                .arguments
+                .get("delete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || req
+                    .arguments
+                    .get("archive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || req
+                    .arguments
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("archived") || s.eq_ignore_ascii_case("deleted")
+                    });
+            if attempts_delete_or_archive {
+                return Err(ApiError::forbidden(
+                    "bot_delete_tool_forbidden",
+                    "Bots can only be deleted manually by the owner and cannot be deleted or archived via UpdateAgent",
+                ));
+            }
+            let target_id = req
+                .arguments
+                .get("botId")
+                .or_else(|| req.arguments.get("agentId"))
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "botId required"))?;
+
+            let target = bot_repo
+                .get_bot(target_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("bot_not_found", "Target bot not found"))?;
+            if target.owner_user_id != bot.owner_user_id {
+                return Err(ApiError::forbidden(
+                    "bot_ownership_forbidden",
+                    "Cannot update a bot owned by another user",
+                ));
+            }
+            if target.id != bot.id
+                && (req.arguments.get("identity").is_some()
+                    || req.arguments.get("instructions").is_some())
+            {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: UpdateAgent cannot modify another bot's identity or instructions",
+                })));
+            }
+
+            let name = req
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.trim().to_owned()));
+            let description = req
+                .arguments
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.trim().to_owned()));
+            let icon = req
+                .arguments
+                .get("icon")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.trim().to_owned()));
+            let color = req
+                .arguments
+                .get("color")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.trim().to_owned()));
+
+            let updated = bot_repo
+                .update_bot(
+                    target.id,
+                    &UpdateBotParams {
+                        name,
+                        title,
+                        description,
+                        icon,
+                        color,
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .ok_or_else(|| ApiError::not_found("bot_not_found", "Target bot not found"))?;
+            state.wakeup.notify();
+
+            Ok(Json(json!({
+                "ok": true,
+                "bot": {
+                    "id": updated.id,
+                    "name": updated.name,
+                    "title": updated.title,
+                    "description": updated.description,
+                    "status": updated.status.as_str(),
+                },
+            })))
+        }
+
+        "ListAgents" => {
+            let repo = BotRepo::new(state.pool.clone());
+            let bots = repo.list_bots_by_owner(&bot.owner_user_id).await?;
+            let items: Vec<Value> = bots
+                .into_iter()
+                .filter(|b| b.archived_at.is_none())
+                .map(|b| {
+                    json!({
+                        "id": b.id,
+                        "name": b.name,
+                        "title": b.title,
+                        "description": b.description,
+                            "status": b.status.as_str(),
+                        "isSelf": b.id == bot.id,
+                    })
+                })
+                .collect();
+            Ok(Json(json!({ "ok": true, "bots": items })))
+        }
+
+        "CreateChannel" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: CreateChannel is not allowed during background automation turns",
+                })));
+            }
+            let name = req
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if name.is_empty() {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "CreateChannel requires non-empty 'name'",
+                ));
+            }
+            let description = req.arguments.get("description").and_then(Value::as_str);
+            let mode: GroupMode = req
+                .arguments
+                .get("groupMode")
+                .and_then(Value::as_str)
+                .unwrap_or("relay")
+                .parse()?;
+            let wake_policy = match req.arguments.get("wakePolicy").and_then(Value::as_str) {
+                Some(wp) => WakePolicy::parse(wp)?,
+                None => WakePolicy::ChiefFirst,
+            };
+            let mut member_bot_ids: Vec<Uuid> = req
+                .arguments
+                .get("memberBotIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(|s| Uuid::parse_str(s).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if member_bot_ids.is_empty() {
+                member_bot_ids.push(bot.id);
+            }
+            let coordinator_bot_id = req
+                .arguments
+                .get("coordinatorBotId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let group_repo = Spec005GroupRepo::new(state.pool.clone());
+            let (created_ch, members) = group_repo
+                .create_group_channel(
+                    &bot.owner_user_id,
+                    name,
+                    description,
+                    mode,
+                    &member_bot_ids,
+                    coordinator_bot_id,
+                    wake_policy,
+                )
+                .await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "channel": {
+                    "id": created_ch.id,
+                    "name": created_ch.name,
+                    "description": created_ch.description,
+                    "groupMode": created_ch.group_mode.as_str(),
+                },
+                "members": members.into_iter().map(|m| json!({
+                    "botId": m.bot_id,
+                    "name": m.name,
+                    "ordinal": m.ordinal,
+                })).collect::<Vec<_>>(),
+            })))
+        }
+
+        "UpdateChannel" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: UpdateChannel is not allowed during background automation turns",
+                })));
+            }
+            let target_cid = req
+                .arguments
+                .get("channelId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .or(effective_channel_id)
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "channelId required"))?;
+            let existing_ch = chat_repo
+                .verify_channel_owner(target_cid, &bot.owner_user_id)
+                .await?;
+            let name = req
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let description = req
+                .arguments
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.trim()));
+            let mut updated_ch = existing_ch;
+            if (name.is_some() || description.is_some())
+                && let Some(ch) = chat_repo
+                    .update_channel_name_or_profile(target_cid, name, description, None)
+                    .await?
+            {
+                updated_ch = ch;
+            }
+            let mut updated_members = None;
+            let new_coord = req
+                .arguments
+                .get("coordinatorBotId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            if let Some(arr) = req.arguments.get("memberBotIds").and_then(Value::as_array) {
+                if updated_ch.kind != ChannelKind::Group {
+                    return Err(ApiError::bad_request(
+                        "invalid_request",
+                        "Cannot update memberBotIds on a non-group channel",
+                    ));
+                }
+                let ids: Vec<Uuid> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|s| Uuid::parse_str(s).ok())
+                    .collect();
+                let group_repo = Spec005GroupRepo::new(state.pool.clone());
+                let (ch, members) = group_repo
+                    .update_group_members(target_cid, &bot.owner_user_id, &ids, new_coord)
+                    .await?;
+                updated_ch = ch;
+                updated_members = Some(members);
+            } else if let Some(coord_id) = new_coord {
+                if updated_ch.kind != ChannelKind::Group {
+                    return Err(ApiError::bad_request(
+                        "invalid_request",
+                        "Cannot update coordinatorBotId on a non-group channel",
+                    ));
+                }
+                let group_repo = Spec005GroupRepo::new(state.pool.clone());
+                let current_ids: Vec<Uuid> = group_repo
+                    .list_channel_members(target_cid)
+                    .await?
+                    .into_iter()
+                    .map(|m| m.bot_id)
+                    .collect();
+                let (ch, members) = group_repo
+                    .update_group_members(
+                        target_cid,
+                        &bot.owner_user_id,
+                        &current_ids,
+                        Some(coord_id),
+                    )
+                    .await?;
+                updated_ch = ch;
+                updated_members = Some(members);
+            }
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "channel": {
+                    "id": updated_ch.id,
+                    "name": updated_ch.name,
+                    "description": updated_ch.description,
+                },
+                "members": updated_members.map(|ms| ms.into_iter().map(|m| json!({
+                    "botId": m.bot_id,
+                    "name": m.name,
+                    "ordinal": m.ordinal,
+                })).collect::<Vec<_>>()),
+            })))
+        }
+
+        "DisconnectChannel" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: DisconnectChannel is not allowed during background automation turns",
+                })));
+            }
+            let target_cid = req
+                .arguments
+                .get("channelId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .or(effective_channel_id)
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "channelId required"))?;
+            let target_ch = chat_repo
+                .verify_channel_owner(target_cid, &bot.owner_user_id)
+                .await?;
+            if target_ch.kind == ChannelKind::Group {
+                let group_repo = Spec005GroupRepo::new(state.pool.clone());
+                let members = group_repo.list_channel_members(target_cid).await?;
+                let remaining: Vec<Uuid> = members
+                    .into_iter()
+                    .filter(|m| m.bot_id != bot.id)
+                    .map(|m| m.bot_id)
+                    .collect();
+                if remaining.is_empty() {
+                    let _ = chat_repo.set_channel_hidden(target_cid, true).await?;
+                } else {
+                    let _ = group_repo
+                        .update_group_members(target_cid, &bot.owner_user_id, &remaining, None)
+                        .await?;
+                }
+            } else {
+                let _ = chat_repo.set_channel_hidden(target_cid, true).await?;
+            }
+            state.wakeup.notify();
+            Ok(Json(json!({ "ok": true, "channelId": target_cid })))
+        }
+
+        "ListSections" => {
+            let all_bots = BotRepo::new(state.pool.clone())
+                .list_bots_by_owner(&bot.owner_user_id)
+                .await?;
+            let todos = bot_repo.list_bot_todos(bot.id).await?;
+            let channels = chat_repo
+                .list_channels_for_owner(&bot.owner_user_id)
+                .await?;
+            let mem_repo = Spec005MemoryRepo::new(state.pool.clone());
+            let memories = mem_repo.list_bot_memories(bot.id, false, 50, 0).await?;
+            Ok(Json(json!({
+                "ok": true,
+                "self": {
+                    "id": bot.id,
+                    "name": bot.name,
+                    "title": bot.title,
+                    "description": bot.description,
+                },
+                "bots": all_bots.into_iter().filter(|b| b.archived_at.is_none()).map(|b| json!({
+                    "id": b.id,
+                    "name": b.name,
+                    "description": b.description,
+                })).collect::<Vec<_>>(),
+                "channels": channels.into_iter().map(|c| json!({
+                    "id": c.id,
+                    "kind": c.kind.as_str(),
+                    "name": c.name,
+                    "groupMode": c.group_mode.as_str(),
+                })).collect::<Vec<_>>(),
+                "todoCount": todos.len(),
+                "activeMemoryCount": memories.len(),
+            })))
+        }
+
+        "ReactToMessage" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": "refused: ReactToMessage is not allowed during background automation turns",
+                })));
+            }
+            let cid = effective_channel_id
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "channelId required"))?;
+            let _ = chat_repo
+                .verify_channel_owner(cid, &bot.owner_user_id)
+                .await?;
+            let message_id = req
+                .arguments
+                .get("messageId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "messageId required"))?;
+            let emoji = req
+                .arguments
+                .get("emoji")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "emoji required"))?;
+            let msg = chat_repo
+                .get_message(message_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("message_not_found", "Message not found"))?;
+            if msg.channel_id != cid {
+                return Err(ApiError::forbidden(
+                    "message_channel_mismatch",
+                    "Message does not belong to the active channel",
+                ));
+            }
+            let updated = chat_repo
+                .toggle_reaction(message_id, &format!("bot:{}", bot.id), emoji, false)
+                .await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "messageId": message_id,
+                "emoji": emoji,
+                "updated": updated.is_some(),
+            })))
+        }
+
+        // --------------------------------------------------------------------
+        // Regular Chat Outcome Tools (`TrackOutcome`, `CloseOutcome`, `CreateTodo`, `SuggestTodo`)
+        // --------------------------------------------------------------------
+        "TrackOutcome" => {
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "title required"))?
+                .to_owned();
+            let summary = req
+                .arguments
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let out = execute_outcome_tool(
+                &state,
+                &bot.owner_user_id,
+                state.config.space_env.enterprise_id.as_deref(),
+                OutcomeToolCall::TrackOutcome {
+                    bot_id: bot.id,
+                    channel_id: effective_channel_id,
+                    title,
+                    summary,
+                },
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": out })))
+        }
+
+        "CloseOutcome" => {
+            let outcome_id = req
+                .arguments
+                .get("outcomeId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "outcomeId required"))?;
+            let close_summary = req
+                .arguments
+                .get("closeSummary")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let out = execute_outcome_tool(
+                &state,
+                &bot.owner_user_id,
+                state.config.space_env.enterprise_id.as_deref(),
+                OutcomeToolCall::CloseOutcome {
+                    outcome_id,
+                    close_summary,
+                },
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": out })))
+        }
+
+        "CreateTodo" => {
+            let cid = effective_channel_id
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "channelId required"))?;
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "title required"))?
+                .to_owned();
+            let description = req
+                .arguments
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut owner_message_id = req
+                .arguments
+                .get("ownerMessageId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            if owner_message_id.is_none()
+                && let Some(rid) = req.run_id
+            {
+                owner_message_id = sqlx::query_scalar::<_, Option<Uuid>>(
+                    "SELECT user_message_id FROM runs WHERE id = $1",
+                )
+                .bind(rid)
+                .fetch_optional(&state.pool)
+                .await?
+                .flatten();
+            }
+            let due_at = req
+                .arguments
+                .get("dueAt")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let urgency = req
+                .arguments
+                .get("urgency")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let fallback_to_suggested = req
+                .arguments
+                .get("fallbackToSuggested")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let out = execute_outcome_tool(
+                &state,
+                &bot.owner_user_id,
+                state.config.space_env.enterprise_id.as_deref(),
+                OutcomeToolCall::CreateTodo {
+                    title,
+                    description,
+                    bot_id: Some(bot.id),
+                    channel_id: cid,
+                    owner_message_id,
+                    due_at,
+                    urgency,
+                    fallback_to_suggested,
+                },
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": out })))
+        }
+
+        "SuggestTodo" => {
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("invalid_request", "title required"))?
+                .to_owned();
+            let description = req
+                .arguments
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let due_at = req
+                .arguments
+                .get("dueAt")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            let urgency = req
+                .arguments
+                .get("urgency")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let out = execute_outcome_tool(
+                &state,
+                &bot.owner_user_id,
+                state.config.space_env.enterprise_id.as_deref(),
+                OutcomeToolCall::SuggestTodo {
+                    title,
+                    description,
+                    bot_id: Some(bot.id),
+                    routine_id: None,
+                    source_kind: Some("chat".to_owned()),
+                    due_at,
+                    urgency,
+                },
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": out })))
+        }
+
         // --------------------------------------------------------------------
         // Identity & Profile (`UpdateProfile`)
         // --------------------------------------------------------------------
@@ -1454,6 +2176,14 @@ pub async fn post_internal_tool_call(
         // Subagents (`Task`, `CheckSubagent`, `MessageSubagent`, `StopSubagent`)
         // --------------------------------------------------------------------
         "Task" => {
+            if req.arguments.get("model").is_some() && bot.space_type == SpaceType::Enterprise {
+                let ctx = botseat_core::SpaceContext::enterprise(
+                    "",
+                    bot.owner_user_id.clone(),
+                    botseat_core::SpacePolicyState::Active,
+                );
+                SpacePolicyGuard::check_model_config_write(&ctx)?;
+            }
             let prompt = req
                 .arguments
                 .get("prompt")

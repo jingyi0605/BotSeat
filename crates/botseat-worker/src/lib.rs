@@ -16,6 +16,7 @@ pub mod spec005;
 pub mod turn_worker;
 pub mod usage_projection;
 pub mod voice;
+pub mod web_search;
 
 pub use acp_projection::{AcpEventProjector, AcpProjectionContext, ProjectedAcpEvent};
 pub use agent_loop::{
@@ -69,3 +70,4 @@ pub use turn_worker::{
     AgentTurnJobHandler, BotWakeMultiplexHandler, SandboxBillingWatchdog, WatchdogSweepReport,
 };
 pub use usage_projection::{UsageProjectionService, UsageReportedEvent};
+pub use web_search::DbWebSearchProvider;

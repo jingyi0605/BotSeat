@@ -1099,6 +1099,15 @@ impl PluginToolBridge for DbPluginToolBridge {
         let view = catalog.resolve_view(task_context, Utc::now());
         let mut out = Vec::new();
         for tool in view.direct_tools {
+            let parameters = if tool.descriptor.input_schema.is_object() {
+                tool.descriptor.input_schema
+            } else {
+                json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": true
+                })
+            };
             out.push(ToolDescriptor {
                 name: tool.tool_id,
                 namespace: format!("plugin:{}", tool.plugin_key),
@@ -1106,26 +1115,58 @@ impl PluginToolBridge for DbPluginToolBridge {
                     .descriptor
                     .description
                     .unwrap_or_else(|| format!("Plugin tool {}", tool.descriptor.name)),
+                parameters,
                 requires_sandbox: false,
                 untrusted_output: true,
             });
         }
         if view.lazy_mode_active {
-            for meta in [
+            for (name, desc, params) in [
                 (
                     "catalog_search",
                     "Search folded plugin tools in LazyToolCatalog",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Keyword query to search tools" },
+                            "group": { "type": "string", "description": "Optional plugin key group filter" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                        }
+                    }),
                 ),
                 (
                     "catalog_load",
-                    "Load schemas for selected folded plugin tools",
+                    "Load parameter schemas for selected folded plugin tools",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "toolIds": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Tool IDs returned by catalog_search"
+                            }
+                        },
+                        "required": ["toolIds"]
+                    }),
                 ),
-                ("catalog_execute", "Execute a folded plugin tool by toolId"),
+                (
+                    "catalog_execute",
+                    "Execute a folded plugin tool by toolId",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "toolId": { "type": "string", "description": "Plugin toolId (<pluginKey>:<toolName>)" },
+                            "arguments": { "type": "object", "description": "Arguments for the target plugin tool" }
+                        },
+                        "required": ["toolId"]
+                    }),
+                ),
             ] {
                 out.push(ToolDescriptor {
-                    name: meta.0.to_owned(),
+                    name: name.to_owned(),
                     namespace: "plugin:catalog".to_owned(),
-                    description: meta.1.to_owned(),
+                    description: desc.to_owned(),
+                    parameters: params,
                     requires_sandbox: false,
                     untrusted_output: true,
                 });

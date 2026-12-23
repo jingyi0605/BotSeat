@@ -5,33 +5,54 @@
 //! (Spec 010 with unified Spec 011 `EnterprisePluginPolicyHook`), while enforcing Spec 005
 //! silent-reply / group-relay / curation-budget guardrails and Spec 009 `apply_voice_digest_isolation`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use botseat_core::enums::{MemoryScope, MemoryTier, MemoryVisibility};
+use botseat_core::enums::{ChannelKind, GroupMode, MemoryScope, MemoryTier, MemoryVisibility};
+use botseat_core::execution_env::{
+    BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
+};
+use botseat_core::models::{Bot, Computer};
+use botseat_core::sandbox::SandboxCapabilitiesMetadata;
+use botseat_core::space_env::SandboxProviderKind;
+use botseat_core::subagent::{normalize_subagent_type, parent_only_tools_for};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
-use botseat_db::{AddMemoryInput, DbError, Spec005BotRepo, Spec005ChatRepo, Spec005MemoryRepo};
+use botseat_db::{
+    AddMemoryInput, ComputersRepo, DbError, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo,
+    Spec005MemoryRepo,
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent_loop::{
     AgentTurnConfig, AgentTurnMessage, CustomToolHandler, NativeAgentLoop, ToolDescriptor,
+    WebSearchProvider,
 };
 use crate::model_provider::{
     RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext, post_group_speech_chunk,
 };
 use crate::plugins::DbPluginToolBridge;
 use crate::runtime::WakeupCallback;
-use crate::sandbox::{NoneDriver, SandboxExecutionDriver};
+use crate::sandbox::{
+    AgentHomeStore, NoneDriver, SandboxDriverRegistry, SandboxExecutionDriver,
+    SandboxInstanceHandle, build_driver_from_computer,
+};
 use crate::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,
 };
+use crate::spec005::internal_tool_bridge::{
+    InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
+    render_platform_tool_guidance,
+};
 use crate::spec005::prompt_context::PromptContextAssembler;
+use crate::turn_worker::SandboxBillingWatchdog;
 
 /// Maximum memory writes/retires allowed in a single daily curation pass before returning `partial`.
 const DAILY_CURATION_MUTATION_BUDGET: usize = 25;
@@ -54,6 +75,12 @@ pub struct DaemonBotRunExecutor {
     internal_server_url: Option<String>,
     control_token: Option<String>,
     wakeup: Option<WakeupCallback>,
+    default_sandbox_provider: SandboxProviderKind,
+    sandbox_registry: Option<Arc<SandboxDriverRegistry>>,
+    home_store: Option<Arc<AgentHomeStore>>,
+    workspace_staging_dir: Option<PathBuf>,
+    watchdog: Option<Arc<SandboxBillingWatchdog>>,
+    web_search: Option<Arc<dyn WebSearchProvider>>,
 }
 
 impl DaemonBotRunExecutor {
@@ -65,6 +92,12 @@ impl DaemonBotRunExecutor {
             internal_server_url: None,
             control_token: None,
             wakeup: None,
+            default_sandbox_provider: SandboxProviderKind::None,
+            sandbox_registry: None,
+            home_store: None,
+            workspace_staging_dir: None,
+            watchdog: None,
+            web_search: None,
         }
     }
 
@@ -86,6 +119,189 @@ impl DaemonBotRunExecutor {
     pub fn with_wakeup(mut self, wakeup: WakeupCallback) -> Self {
         self.wakeup = Some(wakeup);
         self
+    }
+
+    pub fn with_sandbox_runtime(
+        mut self,
+        default_provider: SandboxProviderKind,
+        registry: Arc<SandboxDriverRegistry>,
+        home_store: Arc<AgentHomeStore>,
+        workspace_staging_dir: PathBuf,
+        watchdog: Arc<SandboxBillingWatchdog>,
+    ) -> Self {
+        self.default_sandbox_provider = default_provider;
+        self.sandbox_registry = Some(registry);
+        self.home_store = Some(home_store);
+        self.workspace_staging_dir = Some(workspace_staging_dir);
+        self.watchdog = Some(watchdog);
+        self
+    }
+
+    pub fn with_web_search_provider(mut self, provider: Arc<dyn WebSearchProvider>) -> Self {
+        self.web_search = Some(provider);
+        self
+    }
+
+    fn internal_tools_client(&self) -> Option<InternalToolsHttpClient> {
+        self.internal_server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|url| InternalToolsHttpClient::new(url.to_owned(), self.control_token.clone()))
+    }
+
+    /// Resolve a real sandbox driver & provisioned handle for `bot` when available, gracefully
+    /// falling back to `NoneDriver` when no computer is configured or reachable so ordinary chat
+    /// turns remain uninterrupted.
+    async fn resolve_sandbox_for_bot(
+        &self,
+        bot: &Bot,
+        allow_sandbox: bool,
+    ) -> (
+        Arc<dyn SandboxExecutionDriver>,
+        Option<SandboxInstanceHandle>,
+        Option<Computer>,
+        SandboxCapabilitiesMetadata,
+    ) {
+        if !allow_sandbox || bot.environment_mode.eq_ignore_ascii_case("headless_only") {
+            return (
+                Arc::new(NoneDriver),
+                None,
+                None,
+                SandboxCapabilitiesMetadata::default(),
+            );
+        }
+
+        let env_mode = match bot.environment_mode.as_str() {
+            "dedicated_isolated" => BotEnvironmentMode::DedicatedIsolated,
+            "ephemeral_per_task" => BotEnvironmentMode::EphemeralPerTask,
+            "headless_only" => BotEnvironmentMode::HeadlessOnly,
+            _ => BotEnvironmentMode::DefaultShared,
+        };
+
+        let mut computer_opt: Option<Computer> = None;
+        let mut driver: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
+
+        if let Ok(computers) = ComputersRepo::new(self.pool.clone())
+            .list_for_owner(&bot.owner_user_id, self.model_runtime.enterprise_id())
+            .await
+            && !computers.is_empty()
+            && let Ok(RouteExecutionDecision::Computer { computer_id, .. }) =
+                ExecutionEnvironmentRouter::route(&RouteExecutionRequest {
+                    space_type: self.model_runtime.space_type(),
+                    bot_environment_mode: env_mode,
+                    bot_target_computer_id: bot.target_computer_id,
+                    task_target_computer_id: None,
+                    bot_required_isolation_rank: bot.required_isolation_rank,
+                    task_required_isolation_rank: 0,
+                    desktop_required: false,
+                    expected_policy_revision: None,
+                    enterprise_hub_reachable: true,
+                    computers: &computers,
+                })
+            && let Some(comp) = computers.into_iter().find(|c| c.id == computer_id)
+        {
+            match build_driver_from_computer(&comp, self.model_runtime.auth_secret()) {
+                Ok(drv) => {
+                    driver = drv;
+                    computer_opt = Some(comp);
+                }
+                Err(err) => {
+                    warn!(
+                        bot_id = %bot.id,
+                        computer_id = %comp.id,
+                        error = %err,
+                        "Failed instantiating sandbox driver from computer row; falling back to headless"
+                    );
+                }
+            }
+        }
+
+        if !driver.exposes_sandbox_tools()
+            && self.default_sandbox_provider != SandboxProviderKind::None
+            && let Some(registry) = &self.sandbox_registry
+            && let Some(fallback_drv) = registry.get(self.default_sandbox_provider)
+        {
+            driver = fallback_drv;
+        }
+
+        if !driver.exposes_sandbox_tools() {
+            return (
+                Arc::new(NoneDriver),
+                None,
+                None,
+                SandboxCapabilitiesMetadata::default(),
+            );
+        }
+
+        let meta: SandboxCapabilitiesMetadata = computer_opt
+            .as_ref()
+            .and_then(|c| serde_json::from_value(c.capabilities.clone()).ok())
+            .unwrap_or_default();
+        let bot_id_str = bot.id.to_string();
+
+        match driver.provision(&bot_id_str, meta.workspace_revision).await {
+            Ok(handle) => {
+                if let (Some(store), Some(staging_root)) =
+                    (&self.home_store, &self.workspace_staging_dir)
+                {
+                    let staging = staging_root.join(&bot_id_str);
+                    if let Err(err) = driver.import_workspace(&handle, &staging, store).await {
+                        warn!(
+                            bot_id = %bot.id,
+                            error = %err,
+                            "Sandbox workspace import failed; continuing with live sandbox handle"
+                        );
+                    }
+                }
+                if let Some(wd) = &self.watchdog {
+                    let key = format!("{}:{}", bot_id_str, handle.provider_ref);
+                    wd.track_active(
+                        key,
+                        Arc::clone(&driver),
+                        handle.clone(),
+                        meta.idle_timeout_ms,
+                        meta.max_active_ms,
+                    );
+                }
+                (driver, Some(handle), computer_opt, meta)
+            }
+            Err(err) => {
+                warn!(
+                    bot_id = %bot.id,
+                    provider = driver.provider_kind().as_str(),
+                    error = %err,
+                    "Sandbox provision unavailable for chat turn; falling back cleanly to headless mode"
+                );
+                (
+                    Arc::new(NoneDriver),
+                    None,
+                    None,
+                    SandboxCapabilitiesMetadata::default(),
+                )
+            }
+        }
+    }
+
+    async fn persist_computer_workspace_revision(
+        &self,
+        computer_opt: Option<Computer>,
+        meta: SandboxCapabilitiesMetadata,
+        new_rev: Option<u64>,
+    ) {
+        if let (Some(comp), Some(rev)) = (computer_opt, new_rev) {
+            let mut updated_meta = meta;
+            updated_meta.workspace_revision = rev;
+            if let Ok(caps_val) = serde_json::to_value(updated_meta) {
+                let _ = sqlx::query(
+                    "UPDATE computers SET capabilities = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(comp.id)
+                .bind(caps_val)
+                .execute(&self.pool)
+                .await;
+            }
+        }
     }
 
     fn notify_wakeup(&self) {
@@ -123,7 +339,7 @@ impl DaemonBotRunExecutor {
                 ORDER BY sequence DESC
                 LIMIT $2
             ) recent
-            ORDER BY sequence ASC
+            ORDER BY recent.sequence ASC
             "#,
         )
         .bind(channel_id)
@@ -154,7 +370,7 @@ impl DaemonBotRunExecutor {
 
 struct ChannelSendToUserHandler {
     pool: PgPool,
-    channel_id: Uuid,
+    channel_id: Option<Uuid>,
     bot_id: Uuid,
     run_id: Uuid,
     is_silent_digest: bool,
@@ -163,10 +379,21 @@ struct ChannelSendToUserHandler {
     wakeup: Option<WakeupCallback>,
     sent_flag: Arc<AtomicBool>,
     http: reqwest::Client,
+    internal_client: Option<InternalToolsHttpClient>,
+    internal_ctx: InternalToolTurnContext,
+    internal_descriptors: Vec<ToolDescriptor>,
 }
 
 #[async_trait]
 impl CustomToolHandler for ChannelSendToUserHandler {
+    fn extra_tools(&self) -> Vec<ToolDescriptor> {
+        if self.internal_client.is_some() {
+            self.internal_descriptors.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn handle_tool(
         &self,
         call_id: &str,
@@ -174,58 +401,82 @@ impl CustomToolHandler for ChannelSendToUserHandler {
         args: &Value,
         _cfg: &AgentTurnConfig,
     ) -> Result<Option<String>, CoreError> {
-        if tool_name != "SendToUser" {
-            return Ok(None);
-        }
-        if self.is_silent_digest {
-            return Err(CoreError::forbidden(
-                "voice_digest_silent_send_forbidden",
-                "SendToUser is strictly forbidden during voice_digest_silent turns",
+        if tool_name == "SendToUser" {
+            if self.is_silent_digest {
+                return Err(CoreError::forbidden(
+                    "voice_digest_silent_send_forbidden",
+                    "SendToUser is strictly forbidden during voice_digest_silent turns",
+                ));
+            }
+            let Some(cid) = self.channel_id else {
+                return Err(CoreError::unavailable(
+                    "send_to_user_not_bound",
+                    "SendToUser is not bound to a delivery channel in this turn",
+                ));
+            };
+            let text = args
+                .get("text")
+                .or_else(|| args.get("message"))
+                .or_else(|| args.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if text.is_empty() || text == "(pass)" {
+                return Ok(Some("Skipped empty or silent reply".to_owned()));
+            }
+
+            // Avoid double-speaking when incremental text deltas already streamed speech for this turn,
+            // and unify `call_id` with `vctx.call_id` so settlement computes exact unspoken remainder (`P1-2`).
+            let persisted_call_id: &str = if let Some(ref vctx) = self.voice_stream {
+                if !vctx.has_streamed_speech() {
+                    post_group_speech_chunk(&self.http, vctx, text).await;
+                }
+                &vctx.call_id
+            } else {
+                call_id
+            };
+
+            let meta = self.voice_meta.clone().unwrap_or_else(|| json!({}));
+            let chat_repo = Spec005ChatRepo::new(self.pool.clone());
+            let (msg, _) = chat_repo
+                .append_agent_message(
+                    cid,
+                    Some(self.bot_id),
+                    Some(self.run_id),
+                    text,
+                    Some(persisted_call_id),
+                    meta,
+                )
+                .await
+                .map_err(|e| e.to_core_error())?;
+
+            self.sent_flag.store(true, Ordering::SeqCst);
+            if let Some(cb) = &self.wakeup {
+                cb();
+            }
+            return Ok(Some(
+                json!({ "delivered": true, "messageId": msg.id }).to_string(),
             ));
         }
-        let text = args
-            .get("text")
-            .or_else(|| args.get("message"))
-            .or_else(|| args.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if text.is_empty() || text == "(pass)" {
-            return Ok(Some("Skipped empty or silent reply".to_owned()));
+
+        if self
+            .internal_descriptors
+            .iter()
+            .any(|t| t.name == tool_name)
+        {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    format!("Internal server URL is not configured to invoke tool '{tool_name}'"),
+                ));
+            };
+            let out = client
+                .call_tool(&self.internal_ctx, tool_name, args)
+                .await?;
+            return Ok(Some(out));
         }
 
-        // Avoid double-speaking when incremental text deltas already streamed speech for this turn,
-        // and unify `call_id` with `vctx.call_id` so settlement computes exact unspoken remainder (`P1-2`).
-        let persisted_call_id: &str = if let Some(ref vctx) = self.voice_stream {
-            if !vctx.has_streamed_speech() {
-                post_group_speech_chunk(&self.http, vctx, text).await;
-            }
-            &vctx.call_id
-        } else {
-            call_id
-        };
-
-        let meta = self.voice_meta.clone().unwrap_or_else(|| json!({}));
-        let chat_repo = Spec005ChatRepo::new(self.pool.clone());
-        let (msg, _) = chat_repo
-            .append_agent_message(
-                self.channel_id,
-                Some(self.bot_id),
-                Some(self.run_id),
-                text,
-                Some(persisted_call_id),
-                meta,
-            )
-            .await
-            .map_err(|e| e.to_core_error())?;
-
-        self.sent_flag.store(true, Ordering::SeqCst);
-        if let Some(cb) = &self.wakeup {
-            cb();
-        }
-        Ok(Some(
-            json!({ "delivered": true, "messageId": msg.id }).to_string(),
-        ))
+        Ok(None)
     }
 }
 
@@ -247,6 +498,16 @@ impl CustomToolHandler for CurationMemoryToolHandler {
                 name: "memory_retire".to_owned(),
                 namespace: "memory".to_owned(),
                 description: "Retire an outdated memory fact by logicalId".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "logicalId": {
+                            "type": "string",
+                            "description": "Logical ID of the memory fact to retire"
+                        }
+                    },
+                    "required": ["logicalId"]
+                }),
                 requires_sandbox: false,
                 untrusted_output: false,
             },
@@ -254,6 +515,25 @@ impl CustomToolHandler for CurationMemoryToolHandler {
                 name: "memory_write".to_owned(),
                 namespace: "memory".to_owned(),
                 description: "Write or refine a curated memory fact".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "fact": {
+                            "type": "string",
+                            "description": "Curated memory fact text"
+                        },
+                        "tier": {
+                            "type": "string",
+                            "enum": ["profile", "note", "log"],
+                            "description": "Memory tier"
+                        },
+                        "logicalId": {
+                            "type": "string",
+                            "description": "Optional stable logical ID to replace an existing fact"
+                        }
+                    },
+                    "required": ["fact"]
+                }),
                 requires_sandbox: false,
                 untrusted_output: false,
             },
@@ -395,6 +675,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 "WebSearch".to_owned(),
                 "host_screen".to_owned(),
                 "enable_screen_control".to_owned(),
+                "RecallMemory".to_owned(),
+                "UpdateMemory".to_owned(),
                 "memory_write".to_owned(),
                 "memory_search".to_owned(),
             ]
@@ -463,13 +745,59 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             })
         });
 
-        // Assemble Spec 005 ambient prompt blocks + bot instructions + optional voice hint
+        // Load channel metadata for accurate internal tool stratification (DM vs Relay vs Coordinated)
+        let chat_repo = Spec005ChatRepo::new(self.pool.clone());
+        let channel_opt = chat_repo.get_channel(req.channel_id).await?;
+        let channel_kind = channel_opt.as_ref().map(|c| c.kind);
+        let group_mode = channel_opt
+            .as_ref()
+            .filter(|c| c.kind == ChannelKind::Group)
+            .map(|c| c.group_mode);
+        let is_group_coordinator = channel_opt
+            .as_ref()
+            .filter(|c| c.kind == ChannelKind::Group && c.group_mode == GroupMode::Coordinated)
+            .and_then(|c| c.metadata.get("coordinatorBotId"))
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            == Some(req.bot_id);
+
+        let internal_ctx = InternalToolTurnContext {
+            bot_id: req.bot_id,
+            run_id: Some(req.run_id),
+            channel_id: Some(req.channel_id),
+            channel_kind,
+            group_mode,
+            is_group_coordinator,
+            run_origin: req.origin.clone(),
+            is_subagent: false,
+            subagent_type: None,
+            is_silent_digest,
+            user_message_id: req.user_message_id,
+        };
+        let internal_descriptors = build_internal_tool_descriptors(&internal_ctx);
+        let internal_client = self.internal_tools_client();
+
+        let (sandbox, sandbox_handle_opt, computer_opt, sandbox_meta) =
+            self.resolve_sandbox_for_bot(&bot, !is_silent_digest).await;
+        let has_sandbox_tools = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
+
+        // Assemble Spec 005 ambient prompt blocks + bot instructions + platform capability guidance + optional voice hint
         let ambient = PromptContextAssembler::new(self.pool.clone())
             .assemble(req.bot_id, Some(req.channel_id))
             .await?;
         let mut system_parts = Vec::new();
         if !bot.instructions.trim().is_empty() {
             system_parts.push(bot.instructions.clone());
+        }
+        if internal_client.is_some() {
+            let guidance = render_platform_tool_guidance(
+                &internal_ctx,
+                has_sandbox_tools,
+                self.web_search.is_some(),
+            );
+            if !guidance.is_empty() {
+                system_parts.push(guidance);
+            }
         }
         let ambient_text = ambient.render_combined_sections();
         if !ambient_text.is_empty() {
@@ -531,7 +859,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let sent_flag = Arc::new(AtomicBool::new(false));
         let send_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
-            channel_id: req.channel_id,
+            channel_id: Some(req.channel_id),
             bot_id: req.bot_id,
             run_id: req.run_id,
             is_silent_digest,
@@ -540,14 +868,19 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             wakeup: self.wakeup.clone(),
             sent_flag: Arc::clone(&sent_flag),
             http: reqwest::Client::new(),
+            internal_client,
+            internal_ctx,
+            internal_descriptors,
         });
 
-        let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
         let plugin_bridge = self.build_plugin_bridge(&bot.owner_user_id);
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge)
             .with_custom_tool_handler(send_handler);
+        if let Some(ws) = &self.web_search {
+            agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
+        }
 
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
@@ -558,10 +891,34 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             ..AgentTurnConfig::default()
         };
 
+        let staging_dir_opt = self
+            .workspace_staging_dir
+            .as_ref()
+            .map(|root| root.join(req.bot_id.to_string()));
+        let home_store_pair = match (&self.home_store, &staging_dir_opt) {
+            (Some(store), Some(dir)) if sandbox_handle_opt.is_some() => {
+                Some((store.as_ref(), dir.as_path()))
+            }
+            _ => None,
+        };
+
         let outcome = agent_loop
-            .run_turn(&cfg, &user_prompt, None, None, CancellationToken::new())
+            .run_turn(
+                &cfg,
+                &user_prompt,
+                sandbox_handle_opt.as_ref(),
+                home_store_pair,
+                CancellationToken::new(),
+            )
             .await
             .map_err(DbError::Core)?;
+
+        self.persist_computer_workspace_revision(
+            computer_opt,
+            sandbox_meta,
+            outcome.workspace_revision,
+        )
+        .await;
 
         let trimmed = outcome.final_text.trim();
         let is_silent_pass = trimmed.is_empty() || trimmed == "(pass)";
@@ -642,26 +999,133 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             voice_stream: None,
         });
 
-        let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
-        let plugin_bridge = self.build_plugin_bridge(&parent_bot.owner_user_id);
-        let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
+        let stype = normalize_subagent_type(Some(&req.subagent_type));
+        let is_zero_tool = stype.is_zero_tool();
+        let forbidden = parent_only_tools_for(stype);
+
+        let (sandbox, sandbox_handle_opt, computer_opt, sandbox_meta) = self
+            .resolve_sandbox_for_bot(&parent_bot, !is_zero_tool)
+            .await;
+
+        let internal_ctx = InternalToolTurnContext {
+            bot_id: req.parent_bot_id,
+            run_id: Some(req.run_id),
+            channel_id: req.parent_channel_id,
+            channel_kind: None,
+            group_mode: None,
+            is_group_coordinator: false,
+            run_origin: "subagent".to_owned(),
+            is_subagent: true,
+            subagent_type: Some(stype.as_str().to_owned()),
+            is_silent_digest: false,
+            user_message_id: None,
+        };
+        let internal_descriptors = build_internal_tool_descriptors(&internal_ctx);
+        let internal_client = self.internal_tools_client();
+
+        let subagent_handler = Arc::new(ChannelSendToUserHandler {
+            pool: self.pool.clone(),
+            channel_id: None,
+            bot_id: req.parent_bot_id,
+            run_id: req.run_id,
+            is_silent_digest: false,
+            voice_stream: None,
+            voice_meta: None,
+            wakeup: self.wakeup.clone(),
+            sent_flag: Arc::new(AtomicBool::new(false)),
+            http: reqwest::Client::new(),
+            internal_client,
+            internal_ctx,
+            internal_descriptors: internal_descriptors.clone(),
+        });
+
+        let mut agent_loop = NativeAgentLoop::new(model_provider, Arc::clone(&sandbox))
             .with_pg_pool(self.pool.clone())
-            .with_plugin_tool_bridge(plugin_bridge);
+            .with_custom_tool_handler(subagent_handler);
+        let mut plugin_tool_names = Vec::new();
+        if !is_zero_tool {
+            let plugin_bridge = self.build_plugin_bridge(&parent_bot.owner_user_id);
+            if let Ok(ptools) = crate::plugins::PluginToolBridge::visible_plugin_tools(
+                plugin_bridge.as_ref(),
+                &req.prompt,
+            )
+            .await
+            {
+                plugin_tool_names = ptools
+                    .into_iter()
+                    .map(|t| t.name)
+                    .filter(|name| !forbidden.contains(&name.as_str()))
+                    .collect();
+            }
+            agent_loop = agent_loop.with_plugin_tool_bridge(plugin_bridge);
+            if let Some(ws) = &self.web_search {
+                agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
+            }
+        }
+
+        let allowed_tools = if is_zero_tool {
+            Some(Vec::new())
+        } else {
+            let mut allow: Vec<String> = agent_loop
+                .catalog_mut()
+                .visible_tools(sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some())
+                .into_iter()
+                .map(|t| t.name)
+                .filter(|name| !forbidden.contains(&name.as_str()))
+                .collect();
+            for t in &internal_descriptors {
+                if !allow.contains(&t.name) {
+                    allow.push(t.name.clone());
+                }
+            }
+            for name in plugin_tool_names {
+                if !allow.contains(&name) {
+                    allow.push(name);
+                }
+            }
+            Some(allow)
+        };
 
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: req.parent_bot_id.to_string(),
             system_prompt: Some(format!(
                 "You are an isolated '{}' subagent assisting bot '{}'. Complete the delegated task concisely.",
-                req.subagent_type, parent_bot.name
+                stype.as_str(),
+                parent_bot.name
             )),
+            allowed_tools,
             ..AgentTurnConfig::default()
         };
 
+        let staging_dir_opt = self
+            .workspace_staging_dir
+            .as_ref()
+            .map(|root| root.join(req.parent_bot_id.to_string()));
+        let home_store_pair = match (&self.home_store, &staging_dir_opt) {
+            (Some(store), Some(dir)) if sandbox_handle_opt.is_some() => {
+                Some((store.as_ref(), dir.as_path()))
+            }
+            _ => None,
+        };
+
         let outcome = agent_loop
-            .run_turn(&cfg, &req.prompt, None, None, CancellationToken::new())
+            .run_turn(
+                &cfg,
+                &req.prompt,
+                sandbox_handle_opt.as_ref(),
+                home_store_pair,
+                CancellationToken::new(),
+            )
             .await
             .map_err(DbError::Core)?;
+
+        self.persist_computer_workspace_revision(
+            computer_opt,
+            sandbox_meta,
+            outcome.workspace_revision,
+        )
+        .await;
 
         Ok(BotTurnOutcome {
             result_summary: Some(json!({
@@ -765,10 +1229,33 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge);
-        if let (Some(cid), Some(bid)) = (req.channel_id, resolved_bot_id) {
+        if let Some(ws) = &self.web_search {
+            agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
+        }
+        if let Some(bid) = resolved_bot_id {
+            let has_run_row =
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM runs WHERE id = $1)")
+                    .bind(req.run_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap_or(false);
+            let internal_ctx = InternalToolTurnContext {
+                bot_id: bid,
+                run_id: if has_run_row { Some(req.run_id) } else { None },
+                channel_id: req.channel_id,
+                channel_kind: None,
+                group_mode: None,
+                is_group_coordinator: false,
+                run_origin: "routine".to_owned(),
+                is_subagent: false,
+                subagent_type: None,
+                is_silent_digest: false,
+                user_message_id: None,
+            };
+            let internal_descriptors = build_internal_tool_descriptors(&internal_ctx);
             let send_handler = Arc::new(ChannelSendToUserHandler {
                 pool: self.pool.clone(),
-                channel_id: cid,
+                channel_id: req.channel_id,
                 bot_id: bid,
                 run_id: req.run_id,
                 is_silent_digest: false,
@@ -780,6 +1267,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 wakeup: self.wakeup.clone(),
                 sent_flag: Arc::clone(&sent_flag),
                 http: reqwest::Client::new(),
+                internal_client: self.internal_tools_client(),
+                internal_ctx,
+                internal_descriptors,
             });
             agent_loop = agent_loop.with_custom_tool_handler(send_handler);
         }

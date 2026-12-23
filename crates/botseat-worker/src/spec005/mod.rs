@@ -5,6 +5,7 @@ pub mod compaction;
 pub mod curation;
 pub mod daemon_executor;
 pub mod executor;
+pub mod internal_tool_bridge;
 pub mod prompt_context;
 pub mod relay;
 pub mod routines;
@@ -22,6 +23,10 @@ pub use daemon_executor::DaemonBotRunExecutor;
 pub use executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,
+};
+pub use internal_tool_bridge::{
+    InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
+    render_platform_tool_guidance,
 };
 pub use prompt_context::{AssembledPromptContext, PromptContextAssembler};
 

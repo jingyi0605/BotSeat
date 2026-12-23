@@ -33,12 +33,22 @@ use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHand
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 512 * 1024;
 
+pub fn default_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDescriptor {
     pub name: String,
     pub namespace: String,
     pub description: String,
+    #[serde(default = "default_tool_parameters")]
+    pub parameters: Value,
     pub requires_sandbox: bool,
     pub untrusted_output: bool,
 }
@@ -59,56 +69,235 @@ impl DynamicToolCatalog {
                 ToolDescriptor {
                     name: "SendToUser".into(),
                     namespace: "core".into(),
-                    description: "Send response text to user".into(),
+                    description: "Send a message directly to the user in the active channel".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "text": {
+                                "type": "string",
+                                "description": "Message text to deliver to the user"
+                            }
+                        },
+                        "required": ["text"]
+                    }),
                     requires_sandbox: false,
                     untrusted_output: false,
                 },
                 ToolDescriptor {
                     name: "WebFetch".into(),
                     namespace: "web".into(),
-                    description: "Fetch remote web page content".into(),
+                    description: "Fetch remote HTTP/HTTPS web page content".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "Full http:// or https:// URL to fetch"
+                            }
+                        },
+                        "required": ["url"]
+                    }),
                     requires_sandbox: false,
                     untrusted_output: true,
                 },
                 ToolDescriptor {
                     name: "WebSearch".into(),
                     namespace: "web".into(),
-                    description: "Search public web results".into(),
+                    description: "Search public web results using configured search providers"
+                        .into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Search query string"
+                            },
+                            "maxResults": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 20,
+                                "description": "Maximum number of results to return (default 5)"
+                            }
+                        },
+                        "required": ["query"]
+                    }),
                     requires_sandbox: false,
                     untrusted_output: true,
                 },
                 ToolDescriptor {
                     name: "Shell".into(),
                     namespace: "sandbox".into(),
-                    description: "Execute command in sandbox PTY".into(),
+                    description: "Execute a shell command inside the bot's cloud computer sandbox"
+                        .into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "Shell command to execute"
+                            },
+                            "cwd": {
+                                "type": "string",
+                                "description": "Optional working directory inside the sandbox"
+                            },
+                            "timeoutMs": {
+                                "type": "integer",
+                                "minimum": 1000,
+                                "description": "Optional command timeout in milliseconds"
+                            }
+                        },
+                        "required": ["command"]
+                    }),
                     requires_sandbox: true,
                     untrusted_output: false,
                 },
                 ToolDescriptor {
                     name: "ReadFile".into(),
                     namespace: "sandbox".into(),
-                    description: "Read file from sandbox workspace".into(),
+                    description: "Read a file from the sandbox workspace".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Relative or absolute path to read inside the sandbox"
+                            }
+                        },
+                        "required": ["path"]
+                    }),
                     requires_sandbox: true,
                     untrusted_output: false,
                 },
                 ToolDescriptor {
                     name: "WriteFile".into(),
                     namespace: "sandbox".into(),
-                    description: "Write file to sandbox workspace".into(),
+                    description: "Write text content to a file in the sandbox workspace".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Relative or absolute path to write inside the sandbox"
+                            },
+                            "content": {
+                                "type": "string",
+                                "description": "Full text content to write"
+                            }
+                        },
+                        "required": ["path", "content"]
+                    }),
                     requires_sandbox: true,
                     untrusted_output: false,
                 },
                 ToolDescriptor {
                     name: "ListDir".into(),
                     namespace: "sandbox".into(),
-                    description: "List directory in sandbox workspace".into(),
+                    description: "List files and directories inside the sandbox workspace".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Directory path to list (defaults to '.')"
+                            }
+                        }
+                    }),
                     requires_sandbox: true,
                     untrusted_output: false,
                 },
                 ToolDescriptor {
                     name: "browser_navigate".into(),
                     namespace: "browser".into(),
-                    description: "Navigate sandbox CDP browser to URL".into(),
+                    description: "Navigate the sandbox browser to a URL".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "Destination URL to open in the sandbox browser"
+                            }
+                        },
+                        "required": ["url"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_snapshot".into(),
+                    namespace: "browser".into(),
+                    description:
+                        "Capture an accessibility/DOM snapshot of the current sandbox browser page"
+                            .into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {}
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_click".into(),
+                    namespace: "browser".into(),
+                    description: "Click an element on the current sandbox browser page".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "ref": {
+                                "type": "string",
+                                "description": "Element reference or selector from browser_snapshot"
+                            },
+                            "selector": {
+                                "type": "string",
+                                "description": "Optional CSS selector if ref is not provided"
+                            }
+                        }
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_type".into(),
+                    namespace: "browser".into(),
+                    description: "Type text into an input element on the sandbox browser page"
+                        .into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "ref": {
+                                "type": "string",
+                                "description": "Target input element reference"
+                            },
+                            "selector": {
+                                "type": "string",
+                                "description": "Optional CSS selector"
+                            },
+                            "text": {
+                                "type": "string",
+                                "description": "Text to type"
+                            },
+                            "submit": {
+                                "type": "boolean",
+                                "description": "Whether to press Enter after typing"
+                            }
+                        },
+                        "required": ["text"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_take_screenshot".into(),
+                    namespace: "browser".into(),
+                    description: "Take a screenshot of the current sandbox browser page".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "fullPage": {
+                                "type": "boolean",
+                                "description": "Capture the full scrollable page"
+                            }
+                        }
+                    }),
                     requires_sandbox: true,
                     untrusted_output: true,
                 },
@@ -411,11 +600,23 @@ impl NativeAgentLoop {
             );
             let mut available_tools = self.catalog.visible_tools(sandbox_enabled);
             if let Some(custom) = &self.custom_tools {
-                available_tools.extend(custom.extra_tools());
+                for extra in custom.extra_tools() {
+                    if let Some(slot) = available_tools.iter_mut().find(|t| t.name == extra.name) {
+                        *slot = extra;
+                    } else {
+                        available_tools.push(extra);
+                    }
+                }
             }
             if let Some(bridge) = &self.plugin_tools {
                 match bridge.visible_plugin_tools(user_prompt).await {
-                    Ok(ptools) => available_tools.extend(ptools),
+                    Ok(ptools) => {
+                        for pt in ptools {
+                            if !available_tools.iter().any(|t| t.name == pt.name) {
+                                available_tools.push(pt);
+                            }
+                        }
+                    }
                     Err(err) => {
                         warn!(error = %err, "Failed loading visible plugin tools for agent turn");
                     }

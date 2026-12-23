@@ -1,0 +1,580 @@
+//! End-to-end blackbox verification of Bot tool injection, full JSON Schema propagation,
+//! ephemeral control-token auth, and `CreateAgent` / `ListAgents` / `CreateChannel` execution
+//! through a REAL `botseat-daemon --role=all` child process against PostgreSQL 17.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use botseat_db::{PgPoolFactory, run_migrations, validate_test_database_url};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::process::Child;
+use tokio::sync::Mutex;
+use url::Url;
+use uuid::Uuid;
+
+async fn isolated_db(prefix: &str) -> (PgPool, String) {
+    let base_url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL must be set (run via bash scripts/test-db.sh)");
+    validate_test_database_url(&base_url).unwrap();
+    let admin = PgPoolFactory::connect_test(&base_url).await.unwrap();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let db_name = format!("botseat_test_tools_{prefix}_{}", &suffix[..10]);
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let mut u = Url::parse(&base_url).unwrap();
+    u.set_path(&format!("/{db_name}"));
+    let db_url = u.to_string();
+    let pool = PgPoolFactory::connect_test(&db_url).await.unwrap();
+    let rep = run_migrations(&pool).await.unwrap();
+    assert_eq!(rep.table_count, 83);
+    (pool, db_url)
+}
+
+async fn start_mock_http(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+async fn pick_free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    l.local_addr().unwrap().port()
+}
+
+async fn wait_daemon_healthy(base_url: &str, client: &reqwest::Client) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(resp) = client.get(format!("{base_url}/api/v0/health")).send().await
+            && resp.status().is_success()
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "botseat-daemon at {base_url} failed to become healthy within 20s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn shutdown_daemon(mut child: Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+}
+
+fn sse_text_response(text: &str) -> impl IntoResponse {
+    let ev = json!({
+        "id": "chatcmpl-text",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": { "role": "assistant", "content": text },
+            "finish_reason": Value::Null
+        }]
+    });
+    let finish = json!({
+        "id": "chatcmpl-text",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+        }]
+    });
+    let usage = json!({
+        "id": "chatcmpl-text",
+        "object": "chat.completion.chunk",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 120,
+            "completion_tokens": 30,
+            "total_tokens": 150
+        }
+    });
+    let sse = format!("data: {ev}\n\ndata: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from(sse),
+    )
+}
+
+/// Emit REAL multi-chunk OpenAI SSE `tool_calls` frames where:
+/// - Chunk 1 sends `index`, `id`, `function.name`, and empty `arguments: ""`;
+/// - Subsequent chunks send ONLY `index` and split `arguments` fragments (no `id`, no `name`),
+///   matching actual production OpenAI / DeepSeek / compatible streaming behavior.
+fn sse_tool_calls_response(calls: &[(&str, &str, Value)]) -> impl IntoResponse {
+    let mut sse = String::new();
+    for (idx, (id, name, args)) in calls.iter().enumerate() {
+        let head = json!({
+            "id": "chatcmpl-tools",
+            "object": "chat.completion.chunk",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": idx,
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": ""
+                        }
+                    }]
+                },
+                "finish_reason": Value::Null
+            }]
+        });
+        sse.push_str(&format!("data: {head}\n\n"));
+
+        let args_str = args.to_string();
+        let chars: Vec<char> = args_str.chars().collect();
+        for piece in chars.chunks(12) {
+            let frag: String = piece.iter().collect();
+            let part = json!({
+                "id": "chatcmpl-tools",
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "function": {
+                                "arguments": frag
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            });
+            sse.push_str(&format!("data: {part}\n\n"));
+        }
+    }
+    let finish = json!({
+        "id": "chatcmpl-tools",
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let usage = json!({
+        "id": "chatcmpl-tools",
+        "object": "chat.completion.chunk",
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 25,
+            "total_tokens": 125
+        }
+    });
+    sse.push_str(&format!(
+        "data: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n"
+    ));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from(sse),
+    )
+}
+
+#[tokio::test]
+async fn dm_bot_receives_full_tool_schemas_and_creates_companion_bot_and_group_end_to_end() {
+    let (_pool, db_url) = isolated_db("create_agent").await;
+    let tmp = TempDir::new().unwrap();
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let captured_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let mock_errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let llm_calls_c = Arc::clone(&llm_calls);
+    let captured_c = Arc::clone(&captured_requests);
+    let errors_c = Arc::clone(&mock_errors);
+
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = Arc::clone(&llm_calls_c);
+            let captured = Arc::clone(&captured_c);
+            let errs = Arc::clone(&errors_c);
+            async move {
+                let step = calls.fetch_add(1, Ordering::SeqCst);
+                captured.lock().await.push(body.clone());
+
+                match step {
+                    // Step 0: model invokes `CreateAgent`
+                    0 => sse_tool_calls_response(&[(
+                        "call_create_agent_1",
+                        "CreateAgent",
+                        json!({
+                            "name": "写作搭子",
+                            "title": "写作伙伴",
+                            "description": "擅长文章起草、结构梳理与文字润色的伙伴",
+                            "instructions": "我是写作搭子，说话简洁直接，先给结论再展开。"
+                        }),
+                    )])
+                    .into_response(),
+                    // Step 1: verify `CreateAgent` returned a valid bot ID, then call `ListAgents`
+                    1 => {
+                        let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                        let tool_text = msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m["role"] == "tool")
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        match serde_json::from_str::<Value>(&tool_text) {
+                            Ok(parsed)
+                                if parsed["ok"] == true
+                                    && parsed["bot"]["id"].as_str().is_some()
+                                    && parsed["dmChannelId"].as_str().is_some() => {}
+                            other => {
+                                errs.lock().await.push(format!(
+                                    "Step 1 CreateAgent unexpected output: raw={tool_text} parsed={other:?}"
+                                ));
+                            }
+                        }
+
+                        sse_tool_calls_response(&[("call_list_agents_2", "ListAgents", json!({}))])
+                            .into_response()
+                    }
+                    // Step 2: verify both bots appear in `ListAgents`, then call `CreateChannel`
+                    2 => {
+                        let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                        let tool_text = msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m["role"] == "tool")
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let parsed = serde_json::from_str::<Value>(&tool_text).unwrap_or(json!({}));
+                        let bot_ids: Vec<String> = parsed["bots"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|b| b["id"].as_str().map(str::to_owned))
+                            .collect();
+                        if parsed["ok"] != true || bot_ids.len() < 2 {
+                            errs.lock().await.push(format!(
+                                "Step 2 ListAgents unexpected output: raw={tool_text}"
+                            ));
+                        }
+
+                        sse_tool_calls_response(&[(
+                            "call_create_channel_3",
+                            "CreateChannel",
+                            json!({
+                                "name": "雪兔与写作搭子",
+                                "description": "一起协作调研与写作",
+                                "groupMode": "relay",
+                                "memberBotIds": bot_ids
+                            }),
+                        )])
+                        .into_response()
+                    }
+                    // Step 3: verify `CreateChannel` succeeded and reply to user
+                    _ => {
+                        let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                        let tool_text = msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m["role"] == "tool")
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let parsed = serde_json::from_str::<Value>(&tool_text).unwrap_or(json!({}));
+                        if parsed["ok"] != true {
+                            errs.lock().await.push(format!(
+                                "Step 3 CreateChannel unexpected output: raw={tool_text}"
+                            ));
+                        }
+
+                        sse_text_response(
+                            "我已经帮你新建了伙伴机器人「写作搭子」，并拉好了群聊「雪兔与写作搭子」！",
+                        )
+                        .into_response()
+                    }
+                }
+            }
+        }),
+    );
+    let mock_llm_url = start_mock_http(mock_llm).await;
+
+    // Spawn REAL `botseat-daemon --role=all` WITHOUT `BOTSEAT_CONTROL_TOKEN` to verify
+    // ephemeral local control token auto-generation works seamlessly out of the box.
+    let port = pick_free_port().await;
+    let daemon_base = format!("http://127.0.0.1:{port}");
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_botseat-daemon"))
+        .arg("--role=all")
+        .env("DATABASE_URL", &db_url)
+        .env("BOTSEAT_HOST", "127.0.0.1")
+        .env("BOTSEAT_PORT", port.to_string())
+        .env("BOTSEAT_AUTH_MODE", "disabled")
+        .env("BOTSEAT_SERVER_KIND", "personal")
+        .env("BOTSEAT_SANDBOX_PROVIDER", "none")
+        .env("BOTSEAT_ASSET_DIR", tmp.path().join("assets"))
+        .env(
+            "BOTSEAT_AUTH_SECRET",
+            "tool-injection-e2e-secret-32-bytes!!",
+        )
+        .env_remove("BOTSEAT_CONTROL_TOKEN")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn botseat-daemon");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    wait_daemon_healthy(&daemon_base, &client).await;
+
+    // Configure personal mock LLM provider
+    let add_resp = client
+        .post(format!("{daemon_base}/api/v0/inference-providers"))
+        .json(&json!({
+            "name": "Tool E2E Mock LLM",
+            "apiFormat": "openai-completions",
+            "baseUrl": format!("{mock_llm_url}/v1"),
+            "apiKey": "sk-tool-e2e"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), reqwest::StatusCode::CREATED);
+    let added: Value = add_resp.json().await.unwrap();
+    let provider_id = added["provider"]["id"]
+        .as_str()
+        .or_else(|| added["id"].as_str())
+        .unwrap()
+        .to_owned();
+
+    let save_resp = client
+        .patch(format!("{daemon_base}/api/v0/server-settings/inference"))
+        .json(&json!({
+            "providerId": provider_id,
+            "modelId": "gpt-tool-e2e",
+            "reasoning": "off"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), reqwest::StatusCode::OK);
+
+    // Create initial bot "雪兔"
+    let bot_resp = client
+        .post(format!("{daemon_base}/api/v0/bots"))
+        .json(&json!({
+            "name": "雪兔",
+            "description": "你的全能助手",
+            "instructions": "你是雪兔，用户的贴心助手。"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bot_resp.status(), reqwest::StatusCode::CREATED);
+    let bot_json: Value = bot_resp.json().await.unwrap();
+    let dm_id = bot_json["dmChannelId"].as_str().unwrap().to_owned();
+
+    // A manually created bot opens its DM by itself, before the owner says anything.
+    let greeting = wait_for_agent_message(&client, &daemon_base, &dm_id, GREETING_REPLY).await;
+    assert!(
+        greeting.is_some(),
+        "Manually created bot must greet its owner first in the DM"
+    );
+
+    // Send user message just like the screenshot
+    let send_resp = client
+        .post(format!("{daemon_base}/api/v0/channels/{dm_id}/messages"))
+        .json(&json!({
+            "content": "帮我新建一个机器人，作为你的伙伴"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Wait for assistant reply in DM channel
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut final_reply_found = false;
+    let mut last_channel_json = Value::Null;
+    while Instant::now() < deadline {
+        let ch: Value = client
+            .get(format!("{daemon_base}/api/v0/channels/{dm_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        last_channel_json = ch.clone();
+        if let Some(msgs) = ch["messages"].as_array()
+            && msgs.iter().any(|m| {
+                (m["senderKind"] == "agent" || m["sender_kind"] == "agent")
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("写作搭子"))
+            })
+        {
+            final_reply_found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let errs = mock_errors.lock().await;
+    assert!(
+        errs.is_empty(),
+        "Mock LLM observed tool errors: {errs:#?}\nllm_calls={}\nchannel={last_channel_json}",
+        llm_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        final_reply_found,
+        "Timed out waiting for agent reply: llm_calls={}, channel={last_channel_json}",
+        llm_calls.load(Ordering::SeqCst)
+    );
+
+
+    // Inspect the ACTUAL first OpenAI HTTP request sent to the LLM
+    let reqs = captured_requests.lock().await;
+    assert!(
+        reqs.len() >= 4,
+        "Expected 4 LLM turns (CreateAgent -> ListAgents -> CreateChannel -> Reply), got {}",
+        reqs.len()
+    );
+    let first_req = &reqs[0];
+
+    // 1. Verify system prompt includes platform capabilities guidance
+    let sys_msg = first_req["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "system")
+        .expect("System message must be present");
+    assert!(
+        sys_msg["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<platform_capabilities>"),
+        "System prompt must declare <platform_capabilities>"
+    );
+
+    // 2. Verify tools array has CreateAgent + core internal tools, zero duplicates, real JSON Schemas, and no group-only leakage
+    let tools = first_req["tools"]
+        .as_array()
+        .expect("LLM request must contain tools array");
+    let mut seen_names = HashSet::new();
+    for t in tools {
+        let name = t["function"]["name"].as_str().unwrap();
+        assert!(
+            seen_names.insert(name.to_owned()),
+            "Duplicate tool name '{name}' sent to LLM"
+        );
+    }
+    for required_tool in [
+        "CreateAgent",
+        "UpdateAgent",
+        "ListAgents",
+        "CreateChannel",
+        "UpdateChannel",
+        "UpdateProfile",
+        "RecallMemory",
+        "UpdateMemory",
+        "Task",
+        "CreateTodo",
+        "SuggestTodo",
+        "WebFetch",
+        "WebSearch",
+        "SendToUser",
+    ] {
+        assert!(
+            seen_names.contains(required_tool),
+            "Missing expected tool '{required_tool}' in LLM request"
+        );
+    }
+    assert!(
+        !seen_names.contains("ListGroupTasks"),
+        "Group-only tool must NOT leak into DM turns"
+    );
+    assert!(
+        !seen_names.contains("DelegateGroupWork"),
+        "Coordinator-only tool must NOT leak into DM turns"
+    );
+
+    let create_agent_tool = tools
+        .iter()
+        .find(|t| t["function"]["name"] == "CreateAgent")
+        .unwrap();
+    let params = &create_agent_tool["function"]["parameters"];
+    assert_eq!(params["type"], "object");
+    assert_eq!(
+        params["properties"]["name"]["type"], "string",
+        "CreateAgent must propagate real JSON Schema parameters, got: {params}"
+    );
+    assert!(
+        params["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "name"),
+        "CreateAgent schema must mark 'name' as required"
+    );
+
+    // 3. Verify live HTTP APIs show both the new bot and the new group
+    let bots_resp: Value = client
+        .get(format!("{daemon_base}/api/v0/bots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bots = bots_resp["bots"].as_array().unwrap();
+    assert!(
+        bots.iter().any(|b| b["name"] == "写作搭子"),
+        "Expected newly created companion bot '写作搭子' in GET /api/v0/bots, got: {bots_resp}"
+    );
+
+    let groups_resp: Value = client
+        .get(format!("{daemon_base}/api/v0/groups"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let groups = groups_resp["groups"].as_array().unwrap();
+    assert!(
+        groups
+            .iter()
+            .any(|g| g["name"] == "雪兔与写作搭子" && g["memberCount"] == 2),
+        "Expected newly created 2-member group '雪兔与写作搭子' in GET /api/v0/groups, got: {groups_resp}"
+    );
+
+    shutdown_daemon(child).await;
+}
