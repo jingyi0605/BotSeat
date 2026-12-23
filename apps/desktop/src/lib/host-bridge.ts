@@ -405,6 +405,13 @@ export function formatDesktopError(err: unknown, fallback = "Operation failed"):
   return fallback;
 }
 
+export interface AssetApplication {
+  id: string;
+  name: string;
+  preferred: boolean;
+  icon: string | null;
+}
+
 export interface HostBridge {
   readonly isDesktop: boolean;
   readonly isHostedWeb: boolean;
@@ -619,10 +626,12 @@ export interface HostBridge {
   tailscaleEnable?(serverUrl: string, httpsPort?: number): Promise<CliCommandOutcome>;
   tailscaleDisable?(serverUrl: string): Promise<CliCommandOutcome>;
   fetchLinkFavicon?(url: string): Promise<FaviconFetchView>;
+  assetApplications?(fileName: string): Promise<AssetApplication[]>;
   openAsset?(req: {
     fileName: string;
     bytesBase64: string;
-    mode: "default" | "open_with" | "reveal";
+    mode: "default" | "open_with" | "reveal" | "application";
+    applicationId?: string;
   }): Promise<{ path: string; mode: string }>;
   takePendingDeepLink?(): Promise<DeepLinkRouteEvent | null>;
   subscribeDeepLink?(cb: (route: DeepLinkRouteEvent) => void): () => void;
@@ -1443,6 +1452,10 @@ export const hostBridge: HostBridge = {
 
   async fetchLinkFavicon(url: string): Promise<FaviconFetchView> {
     return invoke<FaviconFetchView>("link_favicon_fetch", { url });
+  },
+
+  async assetApplications(fileName) {
+    return invoke<AssetApplication[]>("asset_applications", { fileName });
   },
 
   async openAsset(request): Promise<{ path: string; mode: string }> {

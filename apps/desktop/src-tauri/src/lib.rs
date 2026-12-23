@@ -281,6 +281,7 @@ pub fn run() {
             tailscale::local_server_tailscale_disable,
             link_favicons::link_favicon_fetch,
             open_asset::open_asset,
+            open_asset::asset_applications,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             document_job::document_device_name,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

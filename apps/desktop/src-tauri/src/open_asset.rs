@@ -10,6 +10,65 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::error::{DesktopError, DesktopResult};
 use crate::window::ensure_main_window;
 
+#[cfg(target_os = "macos")]
+#[path = "open_asset/mac.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "open_asset/windows.rs"]
+mod platform;
+
+#[derive(Serialize)]
+pub struct Application {
+    id: String,
+    name: String,
+    preferred: bool,
+    icon: Option<String>,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn app_id(extension: &str, key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(format!("{extension}\0{key}")))
+}
+
+fn asset_extension(name: &str) -> DesktopResult<String> {
+    let safe = sanitize_and_validate_asset_filename(name)?;
+    let extension = safe
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const TYPES: &str = "csv doc docx epub htm html json key log markdown md numbers odp ods odt pages pdf ppt pptx rtf tsv txt xls xlsx xml yaml yml avif bmp gif heic jpeg jpg png svg tif tiff webp aac flac m4a mp3 ogg opus wav avi m4v mkv mov mp4 webm";
+    if !TYPES.split_whitespace().any(|kind| kind == extension) {
+        return Err(DesktopError::invalid_input(
+            "Unsupported external file type",
+        ));
+    }
+    Ok(extension)
+}
+
+#[tauri::command]
+pub async fn asset_applications(
+    window: WebviewWindow,
+    file_name: String,
+) -> DesktopResult<Vec<Application>> {
+    ensure_main_window(&window, "asset_applications")?;
+    let extension = asset_extension(&file_name)?;
+    tokio::task::spawn_blocking(move || {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            platform::applications(&extension, None)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = extension;
+            Ok(Vec::new())
+        }
+    })
+    .await
+    .map_err(|e| DesktopError::internal(e.to_string()))?
+}
+
 pub const MAX_OPEN_ASSET_BYTES: usize = 200 * 1024 * 1024;
 const TEMP_ASSET_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
@@ -88,8 +147,9 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 pub struct OpenAssetRequest {
     pub file_name: String,
     pub bytes_base64: String,
-    /// `"default"` | `"open_with"` | `"reveal"`
+    /// `"default"` | `"open_with"` | `"reveal"` | `"application"`
     pub mode: String,
+    pub application_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,7 +200,6 @@ pub fn sanitize_and_validate_asset_filename(raw_name: &str) -> DesktopResult<Str
                         | '`'
                 )
         })
-        .take(120)
         .collect();
 
     let cleaned = cleaned.trim_matches(['.', ' ']).to_string();
@@ -159,7 +218,7 @@ pub fn sanitize_and_validate_asset_filename(raw_name: &str) -> DesktopResult<Str
         ));
     }
 
-    if let Some((_, ext)) = cleaned.rsplit_once('.') {
+    if let Some((stem, ext)) = cleaned.rsplit_once('.') {
         let lower_ext = ext.to_ascii_lowercase();
         if BLOCKED_EXECUTABLE_EXTENSIONS.contains(&lower_ext.as_str()) {
             return Err(DesktopError::new(
@@ -167,14 +226,23 @@ pub fn sanitize_and_validate_asset_filename(raw_name: &str) -> DesktopResult<Str
                 format!("Opening executable file type '.{lower_ext}' is blocked for safety"),
             ));
         }
+        if ext.len() > 32 {
+            return Err(DesktopError::invalid_input("Invalid file extension"));
+        }
+        let mut prefix = String::new();
+        for c in stem.chars().take(119 - ext.chars().count()) {
+            if prefix.len() + c.len_utf8() + 1 + ext.len() > 240 {
+                break;
+            }
+            prefix.push(c);
+        }
+        Ok(format!("{prefix}.{ext}"))
     } else {
-        return Err(DesktopError::new(
+        Err(DesktopError::new(
             "EXECUTABLE_ASSET_BLOCKED",
             "Files without a known safe extension cannot be opened externally",
-        ));
+        ))
     }
-
-    Ok(cleaned)
 }
 
 /// Removes stale staged temp directories older than 24h to keep cache clean.
@@ -269,10 +337,13 @@ pub(crate) fn invoke_os_opener(path: &Path, mode: &str) -> DesktopResult<()> {
     #[cfg(target_os = "macos")]
     {
         let status = match mode {
-            "reveal" | "open_with" => std::process::Command::new("open")
+            "open_with" => return platform::choose(path),
+            "reveal" => std::process::Command::new("/usr/bin/open")
                 .args(["-R", &path_str])
                 .status(),
-            _ => std::process::Command::new("open").arg(&path_str).status(),
+            _ => std::process::Command::new("/usr/bin/open")
+                .arg(&path_str)
+                .status(),
         }
         .map_err(|e| DesktopError::internal(format!("Failed to launch macOS open: {e}")))?;
         if !status.success() {
@@ -297,7 +368,7 @@ pub(crate) fn invoke_os_opener(path: &Path, mode: &str) -> DesktopResult<()> {
                     })?;
                 Ok(())
             }
-            "open_with" => windows_shell_execute(&path_str, "openas"),
+            "open_with" => platform::choose(path),
             _ => windows_shell_execute(&path_str, "open"),
         }
     }
@@ -363,11 +434,13 @@ pub async fn open_asset(
 ) -> DesktopResult<OpenAssetResult> {
     ensure_main_window(&window, "open_asset")?;
     let mode = request.mode.trim().to_ascii_lowercase();
-    if !matches!(mode.as_str(), "default" | "open_with" | "reveal") {
-        return Err(DesktopError::invalid_input(
-            "open_asset mode must be default, open_with, or reveal",
-        ));
+    if !matches!(
+        mode.as_str(),
+        "default" | "open_with" | "reveal" | "application"
+    ) {
+        return Err(DesktopError::invalid_input("Unsupported open mode"));
     }
+    let extension = asset_extension(&request.file_name)?;
 
     let base_dir = app
         .path()
@@ -386,7 +459,22 @@ pub async fn open_asset(
                 DesktopError::invalid_input(format!("Invalid base64 asset payload: {e}"))
             })?;
         let path = stage_asset_for_open(&base_dir, &file_name, &bytes)?;
-        invoke_os_opener(&path, &mode_clone)?;
+        if mode_clone == "application" {
+            let id = request
+                .application_id
+                .ok_or_else(|| DesktopError::invalid_input("Missing application ID"))?;
+            #[cfg(any(target_os = "macos", windows))]
+            platform::applications(&extension, Some((&id, &path)))?;
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                let _ = (id, extension);
+                return Err(DesktopError::invalid_input(
+                    "Application selection not available",
+                ));
+            }
+        } else {
+            invoke_os_opener(&path, &mode_clone)?;
+        }
         Ok(path)
     })
     .await
@@ -444,6 +532,10 @@ mod tests {
 
     #[test]
     fn stages_safe_documents_with_non_executable_permissions() {
+        let long = "report".repeat(43);
+        let safe = sanitize_and_validate_asset_filename(&format!("{long}.xlsx")).unwrap();
+        assert!(safe.ends_with(".xlsx") && safe.len() == 120);
+        assert!(sanitize_and_validate_asset_filename(&format!("{long}.xlsx.exe")).is_err());
         let dir = tempdir().unwrap();
         for safe in [
             "Q4-交付验收报告.pdf",
