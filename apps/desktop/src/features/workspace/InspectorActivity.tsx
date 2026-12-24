@@ -1,6 +1,6 @@
 // Inspector "Activity" tab: the bot's scheduled tasks up front, its run log folded into a
 // disclosure row at the bottom (opened automatically when a run is focused from chat).
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { CalendarClock, ChevronRight } from "lucide-react";
 import { Spinner } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
@@ -168,8 +168,6 @@ export interface InspectorActivityProps {
   /** Run log disclosure state, owned by the inspector so it survives tab switches. */
   logOpen: boolean;
   onLogOpenChange: (open: boolean) => void;
-  /** Last focus request already scrolled into view (shared across remounts). */
-  revealedSeqRef: { current: number };
 }
 
 export function InspectorActivity({
@@ -181,45 +179,18 @@ export function InspectorActivity({
   focusSeq,
   logOpen,
   onLogOpenChange,
-  revealedSeqRef,
 }: InspectorActivityProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const group = target.kind === "group";
   const id = target.id;
   const [stats, setStats] = useState<{ total: number; live: number } | null>(null);
-  const toggleRef = useRef<HTMLButtonElement | null>(null);
-  const revealPending = useRef(false);
-
-  const scrollToLog = () =>
-    toggleRef.current?.scrollIntoView?.({ block: "start", behavior: "smooth" });
-
   const onTasks = useCallback((tasks: ActivityLogTask[]) => {
     setStats({ total: tasks.length, live: tasks.filter((x) => isLive(x.status)).length });
-    if (revealPending.current) {
-      // The log only gains height once its runs (and the expanded run's steps) arrive.
-      revealPending.current = false;
-      window.setTimeout(scrollToLog, 150);
-    }
   }, []);
-
-  /** Scroll the run log under the fold into view once it has loaded. */
-  const revealLog = () => {
-    revealPending.current = true;
-    window.requestAnimationFrame(scrollToLog);
-  };
 
   useEffect(() => {
     setStats(null);
   }, [id]);
-
-  // A run clicked in chat opens the log (the inspector flips `logOpen`); scroll to it once.
-  useEffect(() => {
-    if (focusSeq > 0 && revealedSeqRef.current !== focusSeq) {
-      revealedSeqRef.current = focusSeq;
-      revealLog();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focusSeq]);
 
   // Keep the collapsed row's count fresh; the open log reports its own polls via `onTasks`.
   useEffect(() => {
@@ -243,21 +214,18 @@ export function InspectorActivity({
 
   return (
     <div className="flex flex-1 flex-col">
-      <RoutineList api={api} target={target} locale={locale} />
+      {/* Opening the run log folds the scheduled tasks away so the log starts right under the
+          tab switcher; nothing above the tabs moves and no scrolling is involved. */}
+      {!logOpen && <RoutineList api={api} target={target} locale={locale} />}
 
       <section className="mt-auto pt-4">
         <div className="h-px bg-[var(--border-hairline)]" aria-hidden="true" />
         <button
-          ref={toggleRef}
           type="button"
           className="bs-inspector-disclosure"
           aria-expanded={logOpen}
           data-testid="inspector-run-log-toggle"
-          onClick={() => {
-            const next = !logOpen;
-            onLogOpenChange(next);
-            if (next) revealLog();
-          }}
+          onClick={() => onLogOpenChange(!logOpen)}
         >
           <span className="text-[12.5px]">{t("inspectorRunLog")}</span>
           {stats && stats.live > 0 && (

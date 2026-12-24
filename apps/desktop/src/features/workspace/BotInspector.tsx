@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { UserRound, X } from "lucide-react";
 import { BotAvatar } from "../../components/brand/BotAvatar";
 import { IconButton, SegmentedControl, Spinner } from "../../components/ui";
@@ -117,7 +117,6 @@ export function BotInspector({
   const bot = target.kind === "group" ? null : target;
   const [tab, setTab] = useState<InspectorTab>("activity");
   const [runLogOpen, setRunLogOpen] = useState(false);
-  const revealedSeqRef = useRef(0);
 
   useEffect(() => {
     setRunLogOpen(false);
@@ -214,7 +213,6 @@ export function BotInspector({
                 focusSeq={focusSeq}
                 logOpen={runLogOpen}
                 onLogOpenChange={setRunLogOpen}
-                revealedSeqRef={revealedSeqRef}
               />
             ) : (
               <div className="pt-4 pb-5">

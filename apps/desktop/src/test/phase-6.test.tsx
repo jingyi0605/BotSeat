@@ -421,8 +421,12 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       fireEvent.click(runLogToggle);
       expect(runLogToggle.getAttribute("aria-expanded")).toBe("true");
       expect(await screen.findByTestId("bot-activity-log")).toBeTruthy();
+      // Opening the log folds the scheduled tasks away; the layout above the tabs is untouched.
+      expect(screen.queryByTestId("inspector-routines")).toBeNull();
+      expect(screen.getByTestId("vnc-takeover-panel")).toBeTruthy();
       fireEvent.click(runLogToggle);
       expect(screen.queryByTestId("bot-activity-log")).toBeNull();
+      expect(await screen.findByTestId("inspector-routines")).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "关闭" }));
       await waitFor(() => {
         expect(screen.queryByTestId("workspace-inspector")).toBeNull();
