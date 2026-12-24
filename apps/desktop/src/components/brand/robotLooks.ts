@@ -2,6 +2,7 @@ import { robotNameHints } from "../../i18n/robotNames";
 
 export type Motif = keyof typeof robotNameHints;
 const motifs = Object.keys(robotNameHints) as Motif[];
+export const ROBOT_MOTIFS: readonly Motif[] = motifs;
 
 // Shell highlight, shell shadow and face lights.
 const palettes = {
@@ -22,8 +23,19 @@ const palettes = {
   lagoon: ["#81dde7", "#255298", "#9ef4ff"],
   gold: ["#fff4a7", "#d79626", "#fff5b9"],
 } as const;
-type Color = keyof typeof palettes;
-const colors = Object.keys(palettes) as Color[];
+export type RobotPaletteColor = keyof typeof palettes;
+const colors = Object.keys(palettes) as RobotPaletteColor[];
+export const ROBOT_PALETTE_COLORS: readonly RobotPaletteColor[] = colors;
+
+export function encodeRobot(parts: {
+  motif: Motif;
+  shell: number;
+  eyes: number;
+  smile: number;
+  cheeks: number;
+}): string {
+  return `robot-v1-${parts.motif}-${parts.shell % 4}${parts.eyes % 8}${parts.smile % 4}${parts.cheeks % 4}`;
+}
 
 function nameSeed(name: string) {
   let hash = 2166136261;
@@ -50,7 +62,7 @@ export function robotLook(name: string, variant = 0) {
   return { icon: `robot-v1-${motif}-${shell}${eyes}${smile}${cheeks}`, color };
 }
 
-export function isRobotPaletteColor(color?: string | null): color is Color {
+export function isRobotPaletteColor(color?: string | null): color is RobotPaletteColor {
   return Boolean(color && Object.hasOwn(palettes, color));
 }
 

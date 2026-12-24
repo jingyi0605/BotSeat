@@ -1,8 +1,8 @@
 // Inspector "Activity" tab: the bot's scheduled tasks up front, its run log folded into a
 // disclosure row at the bottom (opened automatically when a run is focused from chat).
 import { useCallback, useEffect, useState } from "react";
-import { CalendarClock, ChevronRight } from "lucide-react";
-import { Spinner } from "../../components/ui";
+import { CalendarClock, ChevronRight, Plus } from "lucide-react";
+import { IconButton, Spinner } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -74,10 +74,14 @@ function RoutineList({
   api,
   target,
   locale,
+  refreshSeq = 0,
+  onOpenRoutine,
 }: {
   api: WorkspaceApi | null;
   target: InspectorTarget;
   locale: Locale;
+  refreshSeq?: number;
+  onOpenRoutine?: (routineId: string | null) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const tv = useCallback(
@@ -111,11 +115,23 @@ function RoutineList({
     return () => {
       cancelled = true;
     };
-  }, [api, group, id]);
+  }, [api, group, id, refreshSeq]);
 
   return (
     <section className="pt-5" data-testid="inspector-routines">
-      <h3 className="bs-inspector-section-title">{t("inspectorRoutinesTitle")}</h3>
+      <div className="mb-1.5 flex items-center justify-between">
+        <h3 className="bs-inspector-section-title !mb-0">{t("inspectorRoutinesTitle")}</h3>
+        {onOpenRoutine && (
+          <IconButton
+            label={t("inspectorNewRoutine")}
+            size="sm"
+            onClick={() => onOpenRoutine(null)}
+            data-testid="inspector-new-routine-btn"
+          >
+            <Plus size={14} strokeWidth={1.8} />
+          </IconButton>
+        )}
+      </div>
       {routines === null ? (
         <div className="flex justify-center py-4 text-[var(--text-tertiary)]">
           <Spinner size={14} />
@@ -126,30 +142,48 @@ function RoutineList({
         </p>
       ) : (
         <ul className="space-y-0.5">
-          {routines.map((routine) => (
-            <li
-              key={routine.id}
-              className="bs-inspector-routine"
-              data-paused={routine.enabled ? undefined : ""}
-            >
-              <span className="bs-inspector-routine-icon" aria-hidden="true">
-                <CalendarClock strokeWidth={1.8} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-body-sm font-medium text-[var(--text-primary)]">
-                  {routine.name}
+          {routines.map((routine) => {
+            const content = (
+              <>
+                <span className="bs-inspector-routine-icon" aria-hidden="true">
+                  <CalendarClock strokeWidth={1.8} />
                 </span>
-                <span className="block truncate text-caption text-[var(--text-tertiary)]">
-                  {[
-                    describeRoutineSchedule(routine, locale, tv),
-                    routine.enabled ? null : t("routinePaused"),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-body-sm font-medium text-[var(--text-primary)]">
+                    {routine.name}
+                  </span>
+                  <span className="block truncate text-caption text-[var(--text-tertiary)]">
+                    {[
+                      describeRoutineSchedule(routine, locale, tv),
+                      routine.enabled ? null : t("routinePaused"),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
                 </span>
-              </span>
-            </li>
-          ))}
+              </>
+            );
+            return (
+              <li
+                key={routine.id}
+                className={onOpenRoutine ? undefined : "bs-inspector-routine"}
+                data-paused={routine.enabled ? undefined : ""}
+              >
+                {onOpenRoutine ? (
+                  <button
+                    type="button"
+                    onClick={() => onOpenRoutine(routine.id)}
+                    className="bs-inspector-routine w-full rounded-[var(--radius-md)] px-1.5 text-left transition-colors hover:bg-[var(--bg-surface-subtle)]"
+                    data-paused={routine.enabled ? undefined : ""}
+                  >
+                    {content}
+                  </button>
+                ) : (
+                  content
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>
@@ -168,6 +202,8 @@ export interface InspectorActivityProps {
   /** Run log disclosure state, owned by the inspector so it survives tab switches. */
   logOpen: boolean;
   onLogOpenChange: (open: boolean) => void;
+  routinesRefreshSeq?: number;
+  onOpenRoutine?: (routineId: string | null) => void;
 }
 
 export function InspectorActivity({
@@ -179,11 +215,14 @@ export function InspectorActivity({
   focusSeq,
   logOpen,
   onLogOpenChange,
+  routinesRefreshSeq = 0,
+  onOpenRoutine,
 }: InspectorActivityProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const group = target.kind === "group";
   const id = target.id;
   const [stats, setStats] = useState<{ total: number; live: number } | null>(null);
+
   const onTasks = useCallback((tasks: ActivityLogTask[]) => {
     setStats({ total: tasks.length, live: tasks.filter((x) => isLive(x.status)).length });
   }, []);
@@ -216,7 +255,15 @@ export function InspectorActivity({
     <div className="flex flex-1 flex-col">
       {/* Opening the run log folds the scheduled tasks away so the log starts right under the
           tab switcher; nothing above the tabs moves and no scrolling is involved. */}
-      {!logOpen && <RoutineList api={api} target={target} locale={locale} />}
+      {!logOpen && (
+        <RoutineList
+          api={api}
+          target={target}
+          locale={locale}
+          refreshSeq={routinesRefreshSeq}
+          onOpenRoutine={onOpenRoutine}
+        />
+      )}
 
       <section className="mt-auto pt-4">
         <div className="h-px bg-[var(--border-hairline)]" aria-hidden="true" />

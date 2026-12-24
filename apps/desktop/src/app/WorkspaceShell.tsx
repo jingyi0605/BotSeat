@@ -776,6 +776,13 @@ export function WorkspaceShell({
         kind: "group" as const,
         id: selectedChannel.id,
         name: selectedChannel.name || selectedChannel.id,
+        description: selectedChannel.description ?? null,
+        groupMode: selectedChannel.groupMode,
+        coordinatorBotId: selectedChannel.coordinatorBotId ?? null,
+        wakePolicy: selectedChannel.wakePolicy,
+        notificationsMuted: selectedChannel.notificationsMuted,
+        hasAvatar: selectedChannel.hasAvatar,
+        avatarUrl: selectedChannel.avatarUrl ?? null,
         updatedAt: selectedChannel.updatedAt,
       }
     : null;
@@ -1260,11 +1267,18 @@ export function WorkspaceShell({
       target={inspector}
       bots={snapshot?.bots ?? []}
       locale={locale}
+      isEnterprise={isEnterprise}
       enterprisePaused={enterprisePaused}
       focusRunId={activityFocus?.runId ?? null}
       focusSeq={activityFocus?.seq ?? 0}
       libraryRefreshSeq={libraryRefreshSeq + (group ? channelEventSeq[group.id] ?? 0 : 0)}
       onPreviewDocument={setPreviewDoc}
+      onSelectBot={(botId) => {
+        selectBot(botId);
+        setActiveSection("chat");
+      }}
+      onDeleteBot={(b) => setDeleteBotTarget(b)}
+      onWorkspaceChanged={() => void refreshSnapshot()}
       onClose={() => setInspectorOpen(false)}
     />
   ) : null;

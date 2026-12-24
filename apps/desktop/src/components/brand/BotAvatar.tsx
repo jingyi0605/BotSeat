@@ -20,7 +20,7 @@ function isRelativeAvatarPath(value: string): boolean {
  *   session credentials and cached as an ObjectURL (gracefully returning `null` on failure so the
  *   next avatar tier renders without broken-image artifacts).
  */
-function useResolvedAvatarSrc(avatarUrl?: string | null): string | null {
+export function useResolvedAvatarSrc(avatarUrl?: string | null): string | null {
   const auth = useOptionalAuth();
   const trimmed = avatarUrl?.trim() ?? "";
   const direct = trimmed && isDirectImageSrc(trimmed) ? trimmed : null;

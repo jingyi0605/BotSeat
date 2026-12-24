@@ -1,23 +1,31 @@
 import { useEffect, useState } from "react";
-import { UserRound, X } from "lucide-react";
-import { BotAvatar } from "../../components/brand/BotAvatar";
-import { IconButton, SegmentedControl, Spinner } from "../../components/ui";
+import { ChevronLeft, Crown, Info, Settings, Users, X } from "lucide-react";
+import { useResolvedAvatarSrc } from "../../components/brand/BotAvatar";
+import { Badge, IconButton, SegmentedControl, Tooltip } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../../lib/types";
+import { BotMemoryButton } from "../memory/BotMemoryButton";
+import { IdentityHistoryDialog } from "../memory/IdentityHistoryDialog";
 import { VncTakeoverView } from "../screen-voice/VncTakeoverView";
+import { BotSettingsPanel } from "./BotSettingsPanel";
+import { GroupMembersSection } from "./GroupMembersSection";
+import { GroupSettingsPanel } from "./GroupSettingsPanel";
 import { InspectorActivity } from "./InspectorActivity";
+import { InspectorRoutineEditor } from "./InspectorRoutineEditor";
 import { LibraryView } from "./LibraryView";
 
 type InspectorTab = "activity" | "library";
+type InspectorMode = "summary" | "settings" | "routine";
 
 export interface BotInspectorProps {
   api: WorkspaceApi | null;
   target: InspectorTarget;
-  /** All bots, used as forward targets for archived library files. */
+  /** All bots, used as forward targets for archived library files and group member pickers. */
   bots: BotSummary[];
   locale: Locale;
+  isEnterprise?: boolean;
   enterprisePaused: boolean;
   /** Run to expand first (e.g. the one whose status was clicked in chat). */
   focusRunId?: string | null;
@@ -25,80 +33,10 @@ export interface BotInspectorProps {
   focusSeq?: number;
   libraryRefreshSeq?: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
+  onSelectBot?: (botId: string) => void;
+  onDeleteBot?: (bot: BotSummary) => void;
+  onWorkspaceChanged?: () => void;
   onClose: () => void;
-}
-
-function GroupMembers({
-  api,
-  bots,
-  locale,
-  channelId,
-  updatedAt,
-}: Pick<BotInspectorProps, "api" | "bots" | "locale"> & {
-  channelId: string;
-  updatedAt: string;
-}) {
-  const t = (key: AppMessageKey) => translate(locale, key);
-  const [ids, setIds] = useState<string[] | null>();
-  const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => {
-    if (!api?.getGroupMemberBotIds) {
-      setIds(null);
-      return;
-    }
-    const controller = new AbortController();
-    void api
-      .getGroupMemberBotIds(channelId, controller.signal)
-      .then((members) => {
-        if (!controller.signal.aborted) setIds(members);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setIds(null);
-      });
-    return () => controller.abort();
-  }, [api, channelId, updatedAt, attempt]);
-
-  if (ids === undefined) return <div className="flex justify-center py-5"><Spinner size={16} /></div>;
-  if (ids === null) {
-    return (
-      <div role="alert" className="text-center text-caption text-[var(--text-secondary)]">
-        {t("inspectorMembersFailed")}{" "}
-        <button
-          type="button"
-          className="underline"
-          onClick={() => {
-            setIds(undefined);
-            setAttempt((n) => n + 1);
-          }}
-        >
-          {t("retry")}
-        </button>
-      </div>
-    );
-  }
-
-  const byId = new Map(bots.map((bot) => [bot.id, bot]));
-  return (
-    <ul aria-label={t("inspectorMembers")} className="grid grid-cols-5 gap-x-1 gap-y-3 text-center text-caption text-[var(--text-secondary)]">
-      <li className="flex min-w-0 flex-col items-center gap-1">
-        <span className="grid size-10 place-items-center rounded-full bg-[var(--bg-surface-subtle)]">
-          <UserRound size={21} strokeWidth={1.75} />
-        </span>
-        {t("inspectorYou")}
-      </li>
-      {ids.map((id) => {
-        const bot = byId.get(id);
-        const name = bot?.name || t("groupBotFallback");
-        return (
-          <li key={id} className="flex min-w-0 flex-col items-center gap-1" title={name}>
-            <BotAvatar size={40} icon={bot?.icon} color={bot?.color} avatarUrl={bot?.avatarUrl} fallbackName={name} />
-            <span className="w-full truncate">{name}</span>
-          </li>
-        );
-      })}
-    </ul>
-  );
 }
 
 export function BotInspector({
@@ -106,132 +44,319 @@ export function BotInspector({
   target,
   bots,
   locale,
+  isEnterprise = false,
   enterprisePaused,
   focusRunId,
   focusSeq = 0,
   libraryRefreshSeq,
   onPreviewDocument,
+  onSelectBot,
+  onDeleteBot,
+  onWorkspaceChanged,
   onClose,
 }: BotInspectorProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const bot = target.kind === "group" ? null : target;
+  const bot = "kind" in target && target.kind === "group" ? null : (target as BotSummary);
+  const groupTarget = "kind" in target && target.kind === "group" ? target : null;
+
+  const [mode, setMode] = useState<InspectorMode>("summary");
+  const [routineReturnMode, setRoutineReturnMode] = useState<"summary" | "settings">("summary");
+  const [selectedRoutineId, setSelectedRoutineId] = useState<string | null>(null);
+  const [routinesRefreshSeq, setRoutinesRefreshSeq] = useState(0);
   const [tab, setTab] = useState<InspectorTab>("activity");
   const [runLogOpen, setRunLogOpen] = useState(false);
+  const [identityHistoryBot, setIdentityHistoryBot] = useState<BotSummary | null>(null);
+  const [botOverride, setBotOverride] = useState<{
+    bot: BotSummary;
+    baseUpdatedAt: string | null | undefined;
+  } | null>(null);
+
+  const resolvedGroupAvatarSrc = useResolvedAvatarSrc(
+    groupTarget?.hasAvatar ? groupTarget.avatarUrl : null,
+  );
+
+  const overrideStillFresh =
+    bot &&
+    botOverride &&
+    botOverride.bot.id === bot.id &&
+    (bot.updatedAt === botOverride.baseUpdatedAt ||
+      (botOverride.bot.updatedAt &&
+        bot.updatedAt &&
+        botOverride.bot.updatedAt >= bot.updatedAt));
+
+  const effectiveBot = bot
+    ? overrideStillFresh && botOverride
+      ? { ...bot, ...botOverride.bot }
+      : bot
+    : null;
 
   useEffect(() => {
+    setMode("summary");
+    setSelectedRoutineId(null);
     setRunLogOpen(false);
+    setIdentityHistoryBot(null);
+    setBotOverride(null);
   }, [target.id]);
 
   useEffect(() => {
     if (focusSeq > 0) {
+      setMode("summary");
       setTab("activity");
       setRunLogOpen(true);
     }
   }, [focusSeq]);
 
+  const openRoutine = (routineId: string | null) => {
+    setRoutineReturnMode(mode === "settings" ? "settings" : "summary");
+    setSelectedRoutineId(routineId);
+    setMode("routine");
+  };
+
+  const settingsTooltip = effectiveBot ? t("inspectorBotSettings") : t("inspectorGroupSettings");
+  const infoTooltip = effectiveBot ? t("inspectorBotInfo") : t("inspectorGroupInfo");
+
   return (
     <>
-      <header className="bs-inspector-head">
-        <IconButton
-          label={t("close")}
-          size="sm"
-          className="bs-inspector-head-close"
-          onClick={onClose}
-        >
-          <X strokeWidth={1.75} />
-        </IconButton>
-        {bot && (
-          <span className="bs-inspector-avatar">
-            <BotAvatar
-              icon={bot.icon}
-              color={bot.color}
-              avatarUrl={bot.avatarUrl}
-              fallbackName={bot.name}
-              size={60}
-            />
-          </span>
-        )}
-        <h2 className={`max-w-full truncate text-h3 text-[var(--text-primary)] ${bot ? "" : "px-8"}`}>
-          {target.name}
-        </h2>
-        {bot?.title ? (
-          <p className="mt-0.5 max-w-full truncate text-caption text-[var(--text-tertiary)]">
-            {bot.title}
-          </p>
-        ) : null}
+      <header className="bs-inspector-mode-header" data-testid={`inspector-header-${mode}`}>
+        <div className="flex items-center justify-start">
+          {mode === "routine" && (
+            <IconButton
+              label={t("inspectorBackToPrevious")}
+              size="sm"
+              onClick={() => setMode(routineReturnMode)}
+              data-testid="inspector-back-btn"
+            >
+              <ChevronLeft size={16} strokeWidth={1.8} />
+            </IconButton>
+          )}
+        </div>
+        <span className="truncate text-center text-body-sm font-semibold text-[var(--text-primary)]">
+          {mode === "summary"
+            ? (effectiveBot?.name ?? target.name)
+            : mode === "settings"
+              ? t("inspectorSettingsTitle")
+              : t("inspectorRoutineTitle")}
+        </span>
+        <div className="flex items-center justify-end gap-[2px]" data-testid="inspector-header-actions">
+          {mode !== "routine" && effectiveBot && (
+            <BotMemoryButton api={api} bot={effectiveBot} locale={locale} />
+          )}
+          {mode === "summary" && (
+            <Tooltip content={settingsTooltip} side="bottom">
+              <IconButton
+                label={settingsTooltip}
+                size="sm"
+                onClick={() => setMode("settings")}
+                data-testid="inspector-settings-btn"
+              >
+                <Settings size={15} strokeWidth={1.75} />
+              </IconButton>
+            </Tooltip>
+          )}
+          {mode === "settings" && (
+            <Tooltip content={infoTooltip} side="bottom">
+              <IconButton
+                label={infoTooltip}
+                size="sm"
+                onClick={() => setMode("summary")}
+                data-testid="inspector-info-btn"
+              >
+                <Info size={15} strokeWidth={1.75} />
+              </IconButton>
+            </Tooltip>
+          )}
+          <IconButton
+            label={t("close")}
+            size="sm"
+            onClick={onClose}
+            data-testid="inspector-close-btn"
+          >
+            <X strokeWidth={1.75} />
+          </IconButton>
+        </div>
       </header>
 
       <div
         className="bs-inspector-scroll"
-        data-testid={bot ? "bot-inspector-body" : "group-inspector-body"}
+        data-testid={
+          mode === "settings"
+            ? effectiveBot
+              ? "bot-inspector-settings"
+              : "group-inspector-settings"
+            : mode === "routine"
+              ? "inspector-routine-body"
+              : effectiveBot
+                ? "bot-inspector-body"
+                : "group-inspector-body"
+        }
         onScroll={(event) => {
           const el = event.currentTarget;
           el.dataset.scrolled = el.scrollTop > 0 ? "true" : "false";
         }}
       >
-        <div className="flex min-h-full flex-col gap-4 px-4">
-          <section>
-            {bot ? (
-              <VncTakeoverView
-                api={api}
-                botId={bot.id}
-                botName={bot.name}
-                locale={locale}
-                enterprisePaused={enterprisePaused}
-                compact
-              />
-            ) : (
-              <GroupMembers
-                api={api}
-                channelId={target.id}
-                updatedAt={target.updatedAt}
-                bots={bots}
-                locale={locale}
-              />
-            )}
-          </section>
-
-          <section className="flex flex-1 flex-col">
-            <SegmentedControl<InspectorTab>
-              ariaLabel={target.name}
-              size="sm"
-              fullWidth
-              value={tab}
-              onChange={setTab}
-              options={[
-                { value: "activity", label: t("inspectorActivityTab") },
-                { value: "library", label: t("inspectorLibraryTab") },
-              ]}
+        {mode === "settings" ? (
+          effectiveBot ? (
+            <BotSettingsPanel
+              api={api}
+              bot={effectiveBot}
+              locale={locale}
+              isEnterprise={isEnterprise}
+              onBotUpdated={(updated) => {
+                setBotOverride({ bot: updated, baseUpdatedAt: bot?.updatedAt });
+                onWorkspaceChanged?.();
+              }}
+              onOpenRoutine={openRoutine}
+              onOpenIdentityHistory={(b) => setIdentityHistoryBot(b)}
+              onDeleteBot={onDeleteBot}
             />
-            {tab === "activity" ? (
-              <InspectorActivity
-                api={api}
-                target={target}
-                bots={bots}
-                locale={locale}
-                focusRunId={focusRunId ?? null}
-                focusSeq={focusSeq}
-                logOpen={runLogOpen}
-                onLogOpenChange={setRunLogOpen}
-              />
-            ) : (
-              <div className="pt-4 pb-5">
-                <LibraryView
-                  api={api}
-                  bots={bots}
-                  locale={locale}
-                  enterprisePaused={enterprisePaused}
-                  refreshSeq={libraryRefreshSeq}
-                  onPreviewDocument={onPreviewDocument}
-                  botId={bot?.id}
-                  groupId={bot ? undefined : target.id}
-                  compact
-                />
+          ) : groupTarget ? (
+            <GroupSettingsPanel
+              api={api}
+              channelId={groupTarget.id}
+              name={groupTarget.name}
+              description={groupTarget.description}
+              groupMode={groupTarget.groupMode}
+              coordinatorBotId={groupTarget.coordinatorBotId}
+              wakePolicy={groupTarget.wakePolicy}
+              notificationsMuted={groupTarget.notificationsMuted}
+              hasAvatar={groupTarget.hasAvatar}
+              avatarUrl={groupTarget.avatarUrl}
+              bots={bots}
+              locale={locale}
+              onChanged={onWorkspaceChanged}
+            />
+          ) : null
+        ) : mode === "routine" ? (
+          <InspectorRoutineEditor
+            api={api}
+            ownerKind={effectiveBot ? "bot" : "group"}
+            ownerId={effectiveBot?.id ?? target.id}
+            routineId={selectedRoutineId}
+            locale={locale}
+            onMutated={() => setRoutinesRefreshSeq((n) => n + 1)}
+            onSaved={() => {
+              setRoutinesRefreshSeq((n) => n + 1);
+              setMode(routineReturnMode);
+            }}
+            onDeleted={() => {
+              setSelectedRoutineId(null);
+              setRoutinesRefreshSeq((n) => n + 1);
+              setMode("summary");
+            }}
+          />
+        ) : (
+          <div className="flex min-h-full flex-col gap-4 px-4 pt-3">
+            {groupTarget && (
+              <div className="flex flex-col items-center gap-1.5 pt-1 text-center">
+                <span className="bs-inspector-avatar !mb-0">
+                  {resolvedGroupAvatarSrc ? (
+                    <img
+                      src={resolvedGroupAvatarSrc}
+                      alt={target.name}
+                      className="size-full object-cover"
+                    />
+                  ) : (
+                    <span
+                      className="grid size-full place-items-center"
+                      style={{ background: "var(--avatar-indigo)", color: "var(--avatar-fg)" }}
+                    >
+                      <Users size={24} strokeWidth={1.75} />
+                    </span>
+                  )}
+                </span>
+                {groupTarget.groupMode === "coordinated" && (
+                  <Badge tone="accent" className="gap-1">
+                    <Crown size={11} aria-hidden="true" />
+                    {t("groupCoordinatedBadge")}
+                  </Badge>
+                )}
               </div>
             )}
-          </section>
-        </div>
+            <section>
+              {effectiveBot ? (
+                <VncTakeoverView
+                  api={api}
+                  botId={effectiveBot.id}
+                  botName={effectiveBot.name}
+                  locale={locale}
+                  enterprisePaused={enterprisePaused}
+                  compact
+                />
+              ) : groupTarget ? (
+                <GroupMembersSection
+                  api={api}
+                  channelId={groupTarget.id}
+                  groupMode={groupTarget.groupMode}
+                  coordinatorBotId={groupTarget.coordinatorBotId}
+                  bots={bots}
+                  locale={locale}
+                  onSelectBot={onSelectBot}
+                  onMembersChanged={() => onWorkspaceChanged?.()}
+                />
+              ) : null}
+            </section>
+
+            <section className="flex flex-1 flex-col">
+              <SegmentedControl<InspectorTab>
+                ariaLabel={target.name}
+                size="sm"
+                fullWidth
+                value={tab}
+                onChange={setTab}
+                options={[
+                  { value: "activity", label: t("inspectorActivityTab") },
+                  { value: "library", label: t("inspectorLibraryTab") },
+                ]}
+              />
+              {tab === "activity" ? (
+                <InspectorActivity
+                  api={api}
+                  target={target}
+                  bots={bots}
+                  locale={locale}
+                  focusRunId={focusRunId ?? null}
+                  focusSeq={focusSeq}
+                  logOpen={runLogOpen}
+                  onLogOpenChange={setRunLogOpen}
+                  routinesRefreshSeq={routinesRefreshSeq}
+                  onOpenRoutine={openRoutine}
+                />
+              ) : (
+                <div className="pt-4 pb-5">
+                  <LibraryView
+                    api={api}
+                    bots={bots}
+                    locale={locale}
+                    enterprisePaused={enterprisePaused}
+                    refreshSeq={libraryRefreshSeq}
+                    onPreviewDocument={onPreviewDocument}
+                    botId={effectiveBot?.id}
+                    groupId={effectiveBot ? undefined : target.id}
+                    compact
+                  />
+                </div>
+              )}
+            </section>
+          </div>
+        )}
       </div>
+
+      {identityHistoryBot && (
+        <IdentityHistoryDialog
+          api={api}
+          bot={identityHistoryBot}
+          locale={locale}
+          open={Boolean(identityHistoryBot)}
+          onOpenChange={(open) => {
+            if (!open) setIdentityHistoryBot(null);
+          }}
+          onRestored={(updated) => {
+            setBotOverride({ bot: updated, baseUpdatedAt: bot?.updatedAt });
+            setIdentityHistoryBot(updated);
+            onWorkspaceChanged?.();
+          }}
+        />
+      )}
     </>
   );
 }

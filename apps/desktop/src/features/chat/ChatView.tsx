@@ -22,6 +22,7 @@ import {
   CheckCheck,
   Copy,
   HardDrive,
+  History,
   OctagonX,
   Paperclip,
   RefreshCw,
@@ -52,7 +53,8 @@ import {
   StatusDot,
   type ContextMenuItemSpec,
 } from "../../components/ui";
-import { translate, type AppMessageKey } from "../../i18n";
+import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import { IdentityHistoryDialog } from "../memory/IdentityHistoryDialog";
 import { finalReplyRunId, useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
 import { SmoothStreamContent } from "./SmoothStreamContent";
 import { useStickToBottom } from "./useStickToBottom";
@@ -395,6 +397,14 @@ export function ChatView({
     y: number;
   } | null>(null);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [identityChangeEvent, setIdentityChangeEvent] = useState<{
+    botId: string;
+    revisionId: string;
+    previousRevisionId: string | null;
+    source?: string;
+    charCount?: number;
+    restoredFromId?: string | null;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1519,6 +1529,56 @@ export function ChatView({
   ) => {
     const isContextMenuOpen = options.interactive && contextMenu?.message.id === msg.id;
     const from = msg.senderKind === "user" ? "user" : msg.senderKind === "system" ? "system" : "assistant";
+    if (
+      msg.senderKind === "system" &&
+      msg.metadata &&
+      msg.metadata.event === "identity-changed" &&
+      typeof msg.metadata.revisionId === "string"
+    ) {
+      const targetBotId = msg.senderBotId ?? defaultBotId ?? null;
+      const count = typeof msg.metadata.charCount === "number" ? msg.metadata.charCount : 0;
+      const source = typeof msg.metadata.source === "string" ? msg.metadata.source : "bot";
+      const restoredFromId =
+        typeof msg.metadata.restoredFromId === "string" ? msg.metadata.restoredFromId : null;
+      const labelKey: AppMessageKey = restoredFromId
+        ? "identityTimelineRestored"
+        : source === "owner"
+          ? "identityTimelineOwnerUpdated"
+          : "identityTimelineBotUpdated";
+      return (
+        <div
+          key={options.rowKey ?? msg.id}
+          className="my-2 flex justify-center px-3"
+          data-testid="chat-identity-changed-event"
+        >
+          <button
+            type="button"
+            disabled={!targetBotId}
+            onClick={() => {
+              if (!targetBotId) return;
+              setIdentityChangeEvent({
+                botId: targetBotId,
+                revisionId: String(msg.metadata?.revisionId ?? ""),
+                previousRevisionId:
+                  typeof msg.metadata?.previousRevisionId === "string"
+                    ? msg.metadata.previousRevisionId
+                    : null,
+                source,
+                charCount: count,
+                restoredFromId,
+              });
+            }}
+            className="inline-flex items-center gap-2 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-caption text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:text-[var(--text-primary)] outline-none focus-visible:shadow-[var(--shadow-focus)] disabled:opacity-60"
+          >
+            <History size={13} strokeWidth={1.8} className="shrink-0 text-[var(--accent-text)]" />
+            <span>{translateVars(locale, labelKey, { count })}</span>
+            <span className="font-medium text-[var(--accent-text)]">
+              {t("identityTimelineViewDiff")}
+            </span>
+          </button>
+        </div>
+      );
+    }
     const sender = resolveBotForMessage(msg);
     const senderDisplayName = resolveSenderDisplayName(msg);
     const quoted = resolveQuotedReply(msg);
@@ -2467,6 +2527,30 @@ export function ChatView({
         ariaLabel={t("chatMessageMenuLabel")}
         onClose={closeContextMenu}
       />
+
+      {identityChangeEvent && (
+        <IdentityHistoryDialog
+          api={api}
+          bot={
+            bots.find((b) => b.id === identityChangeEvent.botId) ?? {
+              id: identityChangeEvent.botId,
+              instructions: "",
+            }
+          }
+          locale={locale}
+          open
+          event={{
+            revisionId: identityChangeEvent.revisionId,
+            previousRevisionId: identityChangeEvent.previousRevisionId,
+            source: identityChangeEvent.source,
+            charCount: identityChangeEvent.charCount,
+            restoredFromId: identityChangeEvent.restoredFromId,
+          }}
+          onOpenChange={(open) => {
+            if (!open) setIdentityChangeEvent(null);
+          }}
+        />
+      )}
 
       {actionFeedback && (
         <div

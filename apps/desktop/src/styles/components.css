@@ -1612,6 +1612,105 @@
     top: 16px;
     right: 12px;
   }
+  .bs-inspector-head-actions {
+    position: absolute;
+    top: 12px;
+    right: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .bs-inspector-mode-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 6px;
+    height: 46px;
+    flex-shrink: 0;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .bs-inspector-settings-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-hairline);
+  }
+  .bs-inspector-settings-heading {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--text-primary);
+  }
+  .bs-inspector-textarea {
+    width: 100%;
+    padding: 8px 10px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    outline: none;
+    transition:
+      border-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard);
+  }
+  .bs-inspector-textarea::placeholder {
+    color: var(--text-tertiary);
+  }
+  .bs-inspector-textarea:focus-visible {
+    border-color: var(--accent);
+    box-shadow: var(--shadow-focus);
+  }
+  .bs-inspector-textarea:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .bs-inspector-select {
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--text-primary);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    outline: none;
+    transition:
+      border-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard);
+  }
+  .bs-inspector-select:focus-visible {
+    border-color: var(--accent);
+    box-shadow: var(--shadow-focus);
+  }
+  .bs-inspector-select:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  .bs-inspector-action-row {
+    display: flex;
+    width: 100%;
+    height: 36px;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px;
+    border-radius: var(--radius-md);
+    font-size: 13px;
+    color: var(--text-primary);
+    text-align: left;
+    outline: none;
+    transition: background-color var(--duration-fast) var(--ease-standard);
+  }
+  .bs-inspector-action-row:hover:not(:disabled) {
+    background: var(--bg-surface-subtle);
+  }
+  .bs-inspector-action-row:focus-visible {
+    box-shadow: var(--shadow-focus);
+  }
   .bs-inspector-avatar {
     display: inline-flex;
     width: 60px;
