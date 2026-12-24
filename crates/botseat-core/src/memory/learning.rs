@@ -1,6 +1,6 @@
 //! Pure memory prompt rendering and per-turn automatic memory extraction logic,
 //! aligned with the mature `OutcomeGo` memory-rendering / memory-learning pipeline while
-//! respecting BotSeat's progressive category tool disclosure (`DiscoverTools`).
+//! respecting BotSeat's static three-tier tool architecture (`FindTools` / `CallTool`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -108,10 +108,10 @@ pub struct PromptMemoryRecord {
     pub via: Option<String>,
 }
 
-/// System policy prompt explaining durable memory and how to load/call memory tools.
+/// System policy prompt explaining durable memory and how to call memory tools.
 pub fn render_memory_system_policy_prompt(uses_lazy_category: bool) -> String {
     let tool_access = if uses_lazy_category {
-        "Your memory tools (`RecallMemory`, `UpdateMemory`, `RetireMemory`, `ListMemory`) live in the `memory` tool category. Whenever you need to search older memories or save, replace, retire, or forget a fact, load `memory` first via `DiscoverTools({\"categories\":[\"memory\"]})` and then invoke the tool. Never tell the user you remembered or saved a fact without actually calling `UpdateMemory`."
+        "`RecallMemory` and `UpdateMemory` are directly available on every turn. For `RetireMemory` or `ListMemory`, look up their schemas via `FindTools({\"namespace\":\"builtin\",\"toolName\":\"RetireMemory\"})` and invoke them with `CallTool`. Never tell the user you remembered or saved a fact without actually calling `UpdateMemory`."
     } else {
         "Use `RecallMemory`, `UpdateMemory`, `RetireMemory`, and `ListMemory` directly to search, save, correct, or retire durable facts. Never tell the user you remembered or saved a fact without actually calling `UpdateMemory`."
     };
@@ -711,9 +711,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ambient_memory_prompt_renders_policy_even_when_empty_and_guides_discover_tools() {
+    fn ambient_memory_prompt_renders_policy_even_when_empty_and_guides_find_tools() {
         let prompt = render_ambient_memory_prompt(&[], Some(&[]), true);
-        assert!(prompt.contains("DiscoverTools"));
+        assert!(prompt.contains("FindTools"));
+        assert!(!prompt.contains("DiscoverTools"));
         assert!(prompt.contains("UpdateMemory"));
         assert!(prompt.contains("## Shared user memory"));
         assert!(prompt.contains("No shared facts recorded yet."));
