@@ -57,6 +57,7 @@ use crate::spec005::internal_tool_bridge::{
     InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
     build_internal_tool_plan, render_platform_tool_guidance, render_rich_output_guidance,
 };
+use crate::spec005::memory_learning::{TurnMemoryExtractionRequest, run_turn_memory_extraction};
 use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
 use crate::spec005::prompt_context::PromptContextAssembler;
 use crate::turn_worker::SandboxBillingWatchdog;
@@ -1234,8 +1235,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let has_sandbox_tools = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
 
         // Assemble Spec 005 ambient prompt blocks + bot instructions + platform capability guidance + optional voice hint
+        let uses_lazy_memory_tools = lazy_internal_categories.iter().any(|c| c.id == "memory");
         let ambient = PromptContextAssembler::new(self.pool.clone())
-            .assemble(req.bot_id, Some(req.channel_id))
+            .assemble_with_options(req.bot_id, Some(req.channel_id), uses_lazy_memory_tools)
             .await?;
         let mut system_parts = Vec::new();
         if !bot.instructions.trim().is_empty() {
@@ -1440,6 +1442,21 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             _ => None,
         };
 
+        let should_extract_memory = !is_silent_digest
+            && a2a_reply_to.is_none()
+            && matches!(req.origin.as_str(), "user" | "group")
+            && botseat_core::memory::is_memorable_exchange(&user_prompt);
+        let pre_turn_memory_revision = if should_extract_memory {
+            Some(
+                Spec005MemoryRepo::new(self.pool.clone())
+                    .get_memory_revision(&format!("agent:{}", req.bot_id))
+                    .await
+                    .unwrap_or(0),
+            )
+        } else {
+            None
+        };
+
         let outcome = match agent_loop
             .run_turn(
                 &cfg,
@@ -1545,6 +1562,32 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             } else {
                 publisher.retract_now("delivered").await;
             }
+        }
+
+        if let Some(observed_revision) = pre_turn_memory_revision
+            && (!is_silent_pass || delivery.sent_any())
+        {
+            let extract_pool = self.pool.clone();
+            let extract_runtime = Arc::clone(&self.model_runtime);
+            let extract_wakeup = self.wakeup.clone();
+            let extract_req = TurnMemoryExtractionRequest {
+                bot_id: req.bot_id,
+                run_id: req.run_id,
+                owner_user_id: bot.owner_user_id.clone(),
+                ownership_epoch: bot.ownership_epoch,
+                user_message: user_prompt.clone(),
+                assistant_message: trimmed.to_owned(),
+                observed_revision,
+            };
+            tokio::spawn(async move {
+                run_turn_memory_extraction(
+                    extract_pool,
+                    extract_runtime,
+                    extract_wakeup,
+                    extract_req,
+                )
+                .await;
+            });
         }
 
         let summary = if is_silent_digest {

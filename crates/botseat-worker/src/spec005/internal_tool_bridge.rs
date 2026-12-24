@@ -152,7 +152,7 @@ pub fn build_internal_tool_plan(ctx: &InternalToolTurnContext) -> InternalToolPl
 
     let memory_cat = InternalToolCategory {
         id: "memory",
-        description: "Search, save, list, or retire persistent memory facts.".to_owned(),
+        description: "Recall, save, replace, list, or retire durable cross-conversation memory facts (`RecallMemory`, `UpdateMemory`, `RetireMemory`, `ListMemory`). Load this category whenever the user shares lasting facts/preferences, corrects prior info, asks you to remember or forget something, or refers to earlier sessions.".to_owned(),
         tools: vec![
             tool_recall_memory(),
             tool_update_memory(),
@@ -801,7 +801,7 @@ fn tool_recall_memory() -> ToolDescriptor {
     desc(
         "RecallMemory",
         "memory",
-        "Search persisted memory facts for this bot or the owner",
+        "Search durable memory for facts not shown in `<memory_context>`: older notes/journal entries, facts aged out of the recent slice, or shared user facts (`scope: \"user\"`). Read-only; set `includeHistory: true` to include superseded facts.",
         json!({
             "type": "object",
             "properties": {
@@ -818,16 +818,41 @@ fn tool_update_memory() -> ToolDescriptor {
     desc(
         "UpdateMemory",
         "memory",
-        "Add, update, or forget a persisted memory fact",
+        "Save, atomically replace, or permanently forget a durable memory fact. Save durable user facts and preferences without asking and mention it in passing. Use `action: \"add\"` (or `\"write\"`) for new facts, `action: \"replace\"` with `logicalId` or `id` to correct an existing fact atomically, and `action: \"forget\"` only when the owner explicitly asks to permanently forget a fact. Always include a short `reason`.",
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["add", "forget"], "description": "Operation to perform (default: 'add')" },
-                "scope": { "type": "string", "enum": ["agent", "user"], "description": "Memory scope (default: 'agent')" },
-                "fact": { "type": "string", "description": "Memory fact statement (required for 'add')" },
-                "tier": { "type": "string", "enum": ["profile", "note", "log"], "description": "Memory tier (default: 'profile')" },
-                "logicalId": { "type": "string", "description": "Optional stable logical ID to update/replace or forget" },
-                "id": { "type": "string", "description": "Optional fact UUID when action is 'forget'" }
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "write", "replace", "forget"],
+                    "description": "Operation to perform (default: 'add'; 'write' is an alias for 'add')"
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["agent", "user"],
+                    "description": "Memory scope: 'agent' for this bot's own memory (default), 'user' for shared cross-assistant facts (DM only)"
+                },
+                "fact": {
+                    "type": "string",
+                    "description": "Self-contained durable memory fact statement (required for 'add', 'write', and 'replace')"
+                },
+                "tier": {
+                    "type": "string",
+                    "enum": ["profile", "note", "log"],
+                    "description": "Memory tier: 'profile' for lasting facts/preferences (default), 'note'/'log' for dated events"
+                },
+                "logicalId": {
+                    "type": "string",
+                    "description": "Target fact logicalId for 'replace' or 'forget' (shown in `<memory_context>` or RecallMemory)"
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Target fact UUID for 'replace' or 'forget'"
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short reason (max 200 chars) explaining why this fact is added, corrected, or forgotten"
+                }
             }
         }),
     )

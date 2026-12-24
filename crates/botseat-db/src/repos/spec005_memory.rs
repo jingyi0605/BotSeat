@@ -965,6 +965,70 @@ impl Spec005MemoryRepo {
         Ok(origin)
     }
 
+    /// Resolve the UUID of an active agent memory fact by UUID or `logical_id`.
+    pub async fn find_active_fact_id(
+        &self,
+        bot_id: Uuid,
+        fact_id_or_logical: &str,
+    ) -> Result<Option<Uuid>, DbError> {
+        let maybe_uuid = Uuid::parse_str(fact_id_or_logical).ok();
+        let id: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT id
+            FROM memory_facts
+            WHERE bot_id = $1
+              AND scope = 'agent'
+              AND deleted_at IS NULL
+              AND ($2::uuid IS NOT NULL AND id = $2 OR logical_id = $3)
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .bind(maybe_uuid)
+        .bind(fact_id_or_logical)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// List active shared `user`-scoped memories for `owner_user_id`, newest first,
+    /// along with the optional originating bot name when known.
+    pub async fn list_user_memories(
+        &self,
+        owner_user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(MemoryFact, Option<String>)>, DbError> {
+        let clamped_limit = limit.clamp(1, MAX_OWNER_MEMORIES_LIST) as i64;
+        let rows = sqlx::query(
+            r#"
+            SELECT mf.id, mf.bot_id, mf.owner_user_id, mf.namespace, mf.scope, mf.tier,
+                   mf.visibility_class, mf.fact, mf.fact_hash, mf.logical_id, mf.source_ordinal,
+                   mf.importance, mf.origin, mf.turn_id, mf.source_outcome_id,
+                   mf.ownership_epoch, mf.deleted_at, mf.created_at, mf.updated_at,
+                   b.name AS via_bot_name
+            FROM memory_facts mf
+            LEFT JOIN bots b ON b.id = mf.bot_id
+            WHERE mf.owner_user_id = $1
+              AND mf.scope = 'user'
+              AND mf.deleted_at IS NULL
+            ORDER BY mf.created_at DESC, mf.id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(owner_user_id)
+        .bind(clamped_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let fact = row_to_memory_fact(row)?;
+            let via: Option<String> = row.try_get("via_bot_name")?;
+            out.push((fact, via));
+        }
+        Ok(out)
+    }
+
     /// Paginated `ListMemory` tool query (reverse chronological, `limit <= 50`).
     pub async fn list_memory_page(
         &self,

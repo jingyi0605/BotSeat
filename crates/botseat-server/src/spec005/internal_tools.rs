@@ -1757,7 +1757,25 @@ pub async fn post_internal_tool_call(
 
             let mem_repo = Spec005MemoryRepo::new(state.pool.clone());
             let source = if is_curation { "curation" } else { "tool" };
-            match action {
+            let normalized_action = match action {
+                "write" => "add",
+                other => other,
+            };
+            let parse_tier = |raw: Option<&str>| -> Result<MemoryTier, botseat_core::CoreError> {
+                match raw.unwrap_or("profile") {
+                    "journal" => Ok(MemoryTier::Log),
+                    "permanent" => Ok(MemoryTier::Profile),
+                    other => other.parse(),
+                }
+            };
+            let reason = req
+                .arguments
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(200).collect::<String>());
+            match normalized_action {
                 "forget" => {
                     let target = req
                         .arguments
@@ -1771,18 +1789,122 @@ pub async fn post_internal_tool_call(
                     state.wakeup.notify();
                     Ok(Json(json!({ "ok": true, "erasedLogicalId": erased })))
                 }
+                "replace" => {
+                    let fact_text = req
+                        .arguments
+                        .get("fact")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_memory_fact",
+                                "UpdateMemory(replace) requires a non-empty fact",
+                            )
+                        })?;
+                    let new_tier = req
+                        .arguments
+                        .get("tier")
+                        .and_then(Value::as_str)
+                        .map(|raw| parse_tier(Some(raw)))
+                        .transpose()?;
+                    if scope == MemoryScope::Agent {
+                        let target = req
+                            .arguments
+                            .get("id")
+                            .or_else(|| req.arguments.get("logicalId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ApiError::bad_request(
+                                    "missing_target_fact",
+                                    "UpdateMemory(replace) requires id or logicalId",
+                                )
+                            })?;
+                        let fact_id = mem_repo
+                            .find_active_fact_id(bot.id, target)
+                            .await?
+                            .ok_or_else(|| {
+                                ApiError::not_found(
+                                    "memory_fact_not_found",
+                                    "Active memory fact not found for replacement",
+                                )
+                            })?;
+                        let (fact, snap_id) = mem_repo
+                            .update_memory_fact(
+                                bot.id,
+                                fact_id,
+                                fact_text,
+                                new_tier,
+                                None,
+                                source,
+                                req.run_id,
+                                None,
+                                reason.as_deref(),
+                            )
+                            .await?;
+                        state.wakeup.notify();
+                        Ok(Json(json!({
+                            "ok": true,
+                            "replaced": true,
+                            "memory": fact,
+                            "snapshotId": snap_id,
+                        })))
+                    } else {
+                        let tier = new_tier.unwrap_or(MemoryTier::Profile);
+                        let vis: MemoryVisibility = req
+                            .arguments
+                            .get("visibilityClass")
+                            .and_then(Value::as_str)
+                            .unwrap_or("personal_private")
+                            .parse()?;
+                        let (fact, dup, snap_id) = mem_repo
+                            .add_memory_fact(&AddMemoryInput {
+                                bot_id: None,
+                                owner_user_id: bot.owner_user_id.clone(),
+                                scope,
+                                tier,
+                                visibility_class: vis,
+                                fact: fact_text.to_owned(),
+                                logical_id: req
+                                    .arguments
+                                    .get("logicalId")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                importance: 0.5,
+                                origin: source.to_owned(),
+                                source: source.to_owned(),
+                                run_id: req.run_id,
+                                actor_user_id: None,
+                                ownership_epoch: bot.ownership_epoch,
+                                reason,
+                            })
+                            .await?;
+                        state.wakeup.notify();
+                        Ok(Json(json!({
+                            "ok": true,
+                            "replaced": true,
+                            "memory": fact,
+                            "duplicate": dup,
+                            "snapshotId": snap_id,
+                        })))
+                    }
+                }
                 _ => {
                     let fact_text = req
                         .arguments
                         .get("fact")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let tier: MemoryTier = req
-                        .arguments
-                        .get("tier")
-                        .and_then(Value::as_str)
-                        .unwrap_or("profile")
-                        .parse()?;
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_memory_fact",
+                                "UpdateMemory requires a non-empty fact",
+                            )
+                        })?;
+                    let tier = parse_tier(req.arguments.get("tier").and_then(Value::as_str))?;
                     let vis: MemoryVisibility = req
                         .arguments
                         .get("visibilityClass")
@@ -1812,11 +1934,7 @@ pub async fn post_internal_tool_call(
                             run_id: req.run_id,
                             actor_user_id: None,
                             ownership_epoch: bot.ownership_epoch,
-                            reason: req
-                                .arguments
-                                .get("reason")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
+                            reason,
                         })
                         .await?;
                     state.wakeup.notify();

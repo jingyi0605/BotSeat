@@ -8,6 +8,7 @@ pub mod dream;
 pub mod executor;
 pub mod internal_tool_bridge;
 pub mod introduction;
+pub mod memory_learning;
 pub mod preview_publisher;
 pub mod prompt_context;
 pub mod relay;

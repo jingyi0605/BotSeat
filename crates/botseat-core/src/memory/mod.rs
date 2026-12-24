@@ -2,6 +2,7 @@
 
 pub mod curation_guard;
 pub mod dream;
+pub mod learning;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,6 +20,13 @@ pub use dream::{
     DREAM_SKIP_AWAITING_REVIEW, DREAM_SKIP_NO_NEW_MATERIAL, DreamApplyMode, DreamMaterial,
     DreamMessage, DreamOperation, DreamRecord, DreamSession, build_dream_prompt,
     build_dream_system_prompt, truncate_chars,
+};
+pub use learning::{
+    ExtractedAddition, ExtractedMemories, ExtractedRemoval, ExtractedReplacement, ExtractionFact,
+    MEMORY_EXTRACTION_SYSTEM_PROMPT, PromptMemoryRecord, build_extraction_user_prompt,
+    gather_extraction_memories, is_memorable_exchange, parse_extracted_memories,
+    render_ambient_memory_prompt, render_memory_system_policy_prompt,
+    render_user_memory_system_policy_prompt,
 };
 
 pub const MAX_ROLLING_MEMORY_SNAPSHOTS: usize = 30;
