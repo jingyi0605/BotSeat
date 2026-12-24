@@ -744,6 +744,7 @@ export function WorkspaceShell({
   });
   const [shortcutRecording, setShortcutRecording] = useState(false);
   const [stopBranchSignal, setStopBranchSignal] = useState(0);
+  const [dictationSignal, setDictationSignal] = useState(0);
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
   useEffect(() => { setPreviewDoc(null); }, [selectedChannelId, session?.authScope]);
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string; file?: IncomingAttachmentFile } | null>(null);
@@ -761,7 +762,6 @@ export function WorkspaceShell({
   const [clearBotTarget, setClearBotTarget] = useState<BotSummary | null>(null);
   const [clearingBot, setClearingBot] = useState(false);
   const [clearBotError, setClearBotError] = useState<string | null>(null);
-  const [dictationSignal, setDictationSignal] = useState(0);
   const [deleteBotTarget, setDeleteBotTarget] = useState<BotSummary | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
   const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
@@ -1237,6 +1237,9 @@ export function WorkspaceShell({
       } else if (matchesShortcutBinding(event, b.stopActiveBranch)) {
         event.preventDefault();
         setStopBranchSignal((n) => n + 1);
+      } else if (matchesShortcutBinding(event, b.dictation)) {
+        event.preventDefault();
+        setDictationSignal((n) => n + 1);
       } else if (
         matchesShortcutBinding(event, b.prevBot) ||
         matchesShortcutBinding(event, b.nextBot)
@@ -1253,9 +1256,6 @@ export function WorkspaceShell({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-      } else if (matchesShortcutBinding(event, b.dictation)) {
-        event.preventDefault();
-        setDictationSignal((n) => n + 1);
     shortcuts,
     shortcutRecording,
     inspectorOpen,
@@ -2077,7 +2077,6 @@ export function WorkspaceShell({
               )?.kind ?? (selectedBot ? "bot_dm" : null)
             }
             defaultBotId={selectedBot?.id ?? null}
-            dictationSignal={dictationSignal}
             bots={snapshot?.bots ?? []}
             locale={locale}
             enterprisePaused={enterprisePaused}
@@ -2091,6 +2090,7 @@ export function WorkspaceShell({
               featureSettingsSeq
             }
             stopBranchSignal={stopBranchSignal}
+            dictationSignal={dictationSignal}
             queuedPrompt={queuedPrompt}
             onPromptConsumed={consumePrompt}
             onOpenActivity={openBotActivity}

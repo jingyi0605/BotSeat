@@ -956,19 +956,19 @@ export interface OnlineDirectorySourceCount {
   source: "mcp_registry" | "modelscope" | "pipedream" | "composio";
   /** `null` while the source has not been counted yet. */
   count: number | null;
+  /** True when counting stopped at the crawl limit (actual catalog is larger, e.g. `100,000+`). */
+  capped?: boolean;
 }
 
 export interface OnlineDirectoryStats {
   /** Sum of the known per-source counts (one app can be listed by several sources). */
-  /** True when counting stopped at the crawl limit (actual catalog is larger, e.g. `100,000+`). */
-  capped?: boolean;
   total: number;
+  /** True when at least one counted source stopped at the crawl limit. */
+  capped?: boolean;
   sources: OnlineDirectorySourceCount[];
   /** Last time every source was counted successfully; `null` before the first full refresh. */
   updatedAt: string | null;
   /** A background recount is running; a later call returns fresher numbers. */
-  /** True when at least one counted source stopped at the crawl limit. */
-  capped?: boolean;
   refreshing: boolean;
 }
 
@@ -1836,6 +1836,7 @@ export interface TranscriptionCheckResult {
 }
 
 export type VoiceRouteKind = "volcengine" | "gemini" | "deepgram" | "managed" | "compatible";
+export type VoiceProviderId = "volcengine" | "deepgram";
 export type VoiceVadMode = "silero" | "energy";
 export type VoiceInputMode = "open" | "hold";
 export type VoiceCompatibleTtsFormat = "pcm" | "wav";
@@ -1923,7 +1924,6 @@ export interface VoiceSettingsFullView {
   voice: string;
   language: string;
   narrationModel: string;
-export type VoiceProviderId = "volcengine" | "deepgram";
   providers?: {
     volcengine?: VoiceProviderSettingsView;
     gemini?: VoiceProviderSettingsView;
@@ -1983,19 +1983,6 @@ export interface VoiceLocalModelItem {
   memoryStatus?: VoiceLocalModelMemoryStatus;
   activeLeases?: number;
   error?: string | null;
-}
-
-export interface ExecutionEnvironmentView {
-  id: string;
-  name: string;
-  status: string;
-  lifecycleState: string;
-  endpointUrl?: string | null;
-  browserProfileMode: "shared" | "isolated";
-  isDefault: boolean;
-  boundBotCount: number;
-  notes?: string | null;
-  capabilities?: Record<string, unknown>;
 }
 
 export type VoiceLocalModelView = VoiceLocalModelItem;
@@ -2168,6 +2155,20 @@ export type VoiceServerMessage =
   | { type: "ended"; version: 1; sessionId: string; sequence: number; reason: string }
   | { type: "pong"; version: 1; sessionId: string; sequence: number };
 
+export interface ExecutionEnvironmentView {
+  id: string;
+  name: string;
+  status: string;
+  lifecycleState: string;
+  endpointUrl?: string | null;
+  browserProfileMode: "shared" | "isolated";
+  isDefault: boolean;
+  boundBotCount: number;
+  notes?: string | null;
+  viewerPortBase?: number | null;
+  capabilities?: Record<string, unknown>;
+}
+
 export interface CloudComputerTelemetryItem {
   computerId: string;
   os?: {
@@ -2192,15 +2193,64 @@ export interface ExecutionEnvironmentTestResult {
   error?: string | null;
 }
 
+export interface BrowserNetworkDeviceView {
+  machineId: string;
+  label: string;
+  connected: boolean;
+  enabled: boolean;
+  sharingAllowed: boolean;
+  working: boolean;
+}
+
+export interface BrowserNetworkRuntimeView {
+  state?: string;
+  activeMachineId?: string | null;
+  routeEpoch?: string;
+  streamWindow?: number;
+  ipv4Ready?: boolean;
+  ipv6Ready?: boolean;
+  sources?: Array<{
+    id: string;
+    online: boolean;
+    applied: boolean;
+    leased: boolean;
+  }>;
+}
+
 export interface BrowserNetworkConfigView {
   deploymentId?: string | null;
   mode: string;
+  machineId?: string | null;
   sourceOrder: string[];
   revision: number;
   byComputer?: Record<string, string[]>;
   devices?: BrowserNetworkDeviceView[];
   runtime?: BrowserNetworkRuntimeView;
 }
+
+export interface BrowserNetworkEgressView {
+  ip: string;
+  location: string;
+  city?: string | null;
+  country?: string | null;
+  isp?: string | null;
+  latencyMs?: number | null;
+  secondaryReachable?: boolean;
+  cached?: boolean;
+  epoch?: string | null;
+}
+
+export interface BrowserNetworkQualityView {
+  latencyMs: number;
+  medianLatencyMs?: number;
+  latenciesMs?: number[];
+  downloadMbps: number;
+  uploadMbps: number;
+  cached?: boolean;
+  epoch?: string | null;
+}
+
+export type ComputerNetworkPolicyMode = "lan" | "allowlist";
 
 export interface ComputerNetworkPolicyRule {
   cidr: string;
@@ -2220,6 +2270,12 @@ export interface ComputerNetworkPolicyView {
   mode: ComputerNetworkPolicyMode;
   rules: ComputerNetworkPolicyRule[];
   revision: number;
+  runtime?: ComputerNetworkPolicyRuntimeView | null;
+}
+
+export interface ComputerDisplayConfigView {
+  width: number;
+  height: number;
 }
 
 export interface OutcomeAutoAcceptRuleView {
@@ -2422,7 +2478,6 @@ export interface BotMemoryUpdateInput {
 export interface BotMemoryMutationResult {
   memory?: BotMemoryEntry;
   duplicate?: boolean;
-  viewerPortBase?: number | null;
   snapshotId?: string | null;
 }
 
@@ -2450,69 +2505,15 @@ export interface BotMemorySnapshotSummary {
   seq: number;
   kind: "rolling" | "pre_curation" | string;
   source: string;
-export interface BrowserNetworkDeviceView {
-  machineId: string;
-  label: string;
-  connected: boolean;
-  enabled: boolean;
-  sharingAllowed: boolean;
-  working: boolean;
-}
-
-export interface BrowserNetworkRuntimeView {
-  state?: string;
-  activeMachineId?: string | null;
-  routeEpoch?: string;
-  streamWindow?: number;
-  ipv4Ready?: boolean;
-  ipv6Ready?: boolean;
-  sources?: Array<{
-    id: string;
-    online: boolean;
-    applied: boolean;
-    leased: boolean;
-  }>;
-}
-
   factCount: number;
   changes: MemorySnapshotChange[];
   createdAt: string;
-  machineId?: string | null;
   expiresAt?: string | null;
 }
 
 export interface BotMemorySnapshotDetail extends BotMemorySnapshotSummary {
   facts: MemorySnapshotFact[];
   currentActiveFacts: MemorySnapshotFact[];
-export interface BrowserNetworkEgressView {
-  ip: string;
-  location: string;
-  city?: string | null;
-  country?: string | null;
-  isp?: string | null;
-  latencyMs?: number | null;
-  secondaryReachable?: boolean;
-  cached?: boolean;
-  epoch?: string | null;
-}
-
-export interface BrowserNetworkQualityView {
-  latencyMs: number;
-  medianLatencyMs?: number;
-  latenciesMs?: number[];
-  downloadMbps: number;
-  uploadMbps: number;
-  cached?: boolean;
-  epoch?: string | null;
-}
-
-export type ComputerNetworkPolicyMode = "lan" | "allowlist";
-
-}
-
-export interface ComputerDisplayConfigView {
-  width: number;
-  height: number;
 }
 
 export interface BotMemoryCurationView {

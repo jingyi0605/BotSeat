@@ -22,9 +22,9 @@ import type {
   BotMemorySnapshotSummary,
   BotMemoryUpdateInput,
   BrowserNetworkConfigView,
-  CreateOrUpdateRoutineInput,
   BrowserNetworkEgressView,
   BrowserNetworkQualityView,
+  CreateOrUpdateRoutineInput,
   GroupCoordinationUpdateInput,
   GroupTasksSummaryView,
   MemorySnapshotChange,
@@ -47,10 +47,10 @@ import type {
   ComposerStorageConnection,
   ComposioAppSummary,
   ComposioInitiateResult,
-  ComputerNetworkPolicyRule,
-  ComputerNetworkPolicyView,
   ComputerDisplayConfigView,
   ComputerNetworkPolicyMode,
+  ComputerNetworkPolicyRule,
+  ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
   ConnectComposioInput,
   ConnectInferenceProviderInput,
@@ -167,18 +167,18 @@ import type {
   ScreenTakeoverInput,
   ScreenTakeoverResult,
   VoiceCheckResultView,
+  VoiceLocalModelAction,
   VoiceLocalModelItem,
+  VoiceLocalModelsView,
+  VoiceSessionCreateInput,
+  VoiceSessionTicketView,
   VoiceSettingsFullView,
   WebProvidersFullView,
   WebToolKind,
   WebToolStrategy,
   WireProductEvent,
   WorkspaceTokenUsageView,
-  VoiceLocalModelAction,
 } from "./types";
-  VoiceLocalModelsView,
-  VoiceSessionCreateInput,
-  VoiceSessionTicketView,
 import { PLUGIN_CATEGORY_IDS } from "./types";
 
 function asOptionalRecord(val: unknown): Record<string, unknown> | null {
@@ -786,6 +786,15 @@ export interface WorkspaceApi {
     grant?: { controlId: string; generation: number },
   ): Promise<ScreenVncTicket>;
   setScreenTakeover(botId: string, input: ScreenTakeoverInput): Promise<ScreenTakeoverResult>;
+  screenClipboard?(
+    botId: string,
+    input: {
+      operation: "copy" | "paste" | "cut";
+      text?: string;
+      controlId?: string;
+      generation?: number;
+    },
+  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }>;
 
   // First-run onboarding: inference provider setup & first bot creation
   listInferencePresets(): Promise<InferenceProviderPreset[]>;
@@ -804,15 +813,6 @@ export interface WorkspaceApi {
   // Complete Settings Modal APIs (wired to real botseat-server routes)
   getTimeZone?(): Promise<UserTimeZoneView>;
   patchTimeZone?(patch: {
-  screenClipboard?(
-    botId: string,
-    input: {
-      operation: "copy" | "paste" | "cut";
-      text?: string;
-      controlId?: string;
-      generation?: number;
-    },
-  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }>;
     detectedTimeZone?: string;
     overrideTimeZone?: string | null;
   }): Promise<UserTimeZoneView>;
@@ -873,6 +873,7 @@ export interface WorkspaceApi {
     browserProfileMode: "shared" | "isolated";
     isDefault?: boolean;
     notes?: string;
+    viewerPortBase?: number | null;
   }): Promise<ExecutionEnvironmentView>;
   updateExecutionEnvironment?(
     id: string,
@@ -898,12 +899,14 @@ export interface WorkspaceApi {
   getBrowserNetworkSettings?(computerId?: string): Promise<BrowserNetworkConfigView>;
   patchBrowserNetworkSettings?(patch: {
     mode?: string;
+    machineId?: string | null;
     sourceOrder?: string[];
     expectedRevision?: number;
-    viewerPortBase?: number | null;
     computerId?: string;
   }): Promise<BrowserNetworkConfigView>;
   retryBrowserNetwork?(): Promise<BrowserNetworkConfigView>;
+  probeBrowserNetworkEgress?(computerId?: string): Promise<BrowserNetworkEgressView>;
+  probeBrowserNetworkQuality?(computerId?: string): Promise<BrowserNetworkQualityView>;
   getComputerNetworkPolicy?(computerId?: string): Promise<ComputerNetworkPolicyView>;
   patchComputerNetworkPolicy?(patch: {
     computerId?: string;
@@ -911,6 +914,12 @@ export interface WorkspaceApi {
     rules: ComputerNetworkPolicyRule[];
     expectedRevision: number;
   }): Promise<ComputerNetworkPolicyView>;
+  getComputerDisplay?(computerId?: string): Promise<ComputerDisplayConfigView>;
+  saveComputerDisplay?(input: {
+    width: number;
+    height: number;
+    computerId?: string;
+  }): Promise<ComputerDisplayConfigView>;
   listOutcomeAutoAcceptRules?(): Promise<OutcomeAutoAcceptRuleView[]>;
   createOutcomeAutoAcceptRule?(input: {
     name: string;
@@ -922,14 +931,11 @@ export interface WorkspaceApi {
     id: string,
     patch: {
       name?: string;
-    machineId?: string | null;
       routineId?: string | null;
       botId?: string | null;
       sourceKind?: string | null;
       enabled?: boolean;
     },
-  probeBrowserNetworkEgress?(computerId?: string): Promise<BrowserNetworkEgressView>;
-  probeBrowserNetworkQuality?(computerId?: string): Promise<BrowserNetworkQualityView>;
   ): Promise<OutcomeAutoAcceptRuleView>;
   deleteOutcomeAutoAcceptRule?(id: string): Promise<void>;
   listCalendarFeeds?(): Promise<CalendarFeedRecord[]>;
@@ -937,12 +943,6 @@ export interface WorkspaceApi {
   deleteCalendarFeed?(id: string): Promise<void>;
   listCalendarSyncAccounts?(): Promise<CalendarSyncAccountRecord[]>;
   createCalendarSyncAccount?(label: string): Promise<CalendarSyncAccountRecord>;
-  getComputerDisplay?(computerId?: string): Promise<ComputerDisplayConfigView>;
-  saveComputerDisplay?(input: {
-    width: number;
-    height: number;
-    computerId?: string;
-  }): Promise<ComputerDisplayConfigView>;
   deleteCalendarSyncAccount?(id: string): Promise<void>;
   getSystemVersion?(): Promise<SystemVersionView>;
   getSystemUpdate?(): Promise<ServerUpdateView>;
@@ -1119,7 +1119,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<AuthConfigResponse>("/api/auth/config", { method: "GET" }, false);
   }
 
-  async login(username: string, password: string, action: "login" | "setup" = "login"): Promise<LoginResponse> {
+  async login(
+    username: string,
+    password: string,
+    action: "login" | "setup" = "login",
+  ): Promise<LoginResponse> {
     return this.request<LoginResponse>(
       action === "setup" ? "/api/auth/setup" : "/api/auth/login",
       { method: "POST", body: JSON.stringify({ username, password }) },
@@ -1203,11 +1207,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       `/api/v0/search?q=${encodeURIComponent(trimmed)}`,
       { method: "GET" },
     );
-    const list = Array.isArray(raw.results)
-      ? raw.results
-      : Array.isArray(raw.hits)
-        ? raw.hits
-        : [];
+    const list = Array.isArray(raw.results) ? raw.results : Array.isArray(raw.hits) ? raw.hits : [];
     const hits: SearchHit[] = list.map((entry, idx) => {
       const rec = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
       return {
@@ -1254,9 +1254,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
       .map((a) => {
         const ref = a.assetRef ?? a.asset_ref;
-        const sha256 = [a.sha256, a.assetSha256, a.asset_sha256].find(
-          (value): value is string => typeof value === "string" && value.length > 0,
-        ) ?? (typeof ref === "string" ? /^asset:([a-f0-9]{64})$/.exec(ref)?.[1] : undefined);
+        const sha256 =
+          [a.sha256, a.assetSha256, a.asset_sha256].find(
+            (value): value is string => typeof value === "string" && value.length > 0,
+          ) ?? (typeof ref === "string" ? /^asset:([a-f0-9]{64})$/.exec(ref)?.[1] : undefined);
         return {
           id: String(a.id ?? sha256 ?? a.fileName ?? a.name ?? "att"),
           sha256,
@@ -1289,13 +1290,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         ? rawSourceRunId
         : null;
     const msgId = String(rec.id ?? `msg-${Date.now()}`);
-    const replyTo = (rec as { replyTo?: ChatMessage["replyTo"] }).replyTo ?? mapMetadataToReplyTo(meta);
+    const replyTo =
+      (rec as { replyTo?: ChatMessage["replyTo"] }).replyTo ?? mapMetadataToReplyTo(meta);
     const existingCard = (rec as { card?: ChatInteractiveCard }).card;
     const mappedCard =
       existingCard ?? mapMetadataToInteractiveCard(meta, msgId, senderKind, senderBotId);
     const existingPresentation = (rec as { presentation?: PresentationPayload }).presentation;
-    const mappedPresentation =
-      existingPresentation ?? mapMetadataToPresentation(meta, senderKind);
+    const mappedPresentation = existingPresentation ?? mapMetadataToPresentation(meta, senderKind);
 
     return {
       ...(rec as unknown as ChatMessage),
@@ -1347,16 +1348,25 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async desktopRunner(runner: DesktopRunner): Promise<{ ids: string[]; assigned: string[] }> {
-    return this.request("/api/v0/desktop-jobs/runner", { method: "POST", body: JSON.stringify(runner) });
+    return this.request("/api/v0/desktop-jobs/runner", {
+      method: "POST",
+      body: JSON.stringify(runner),
+    });
   }
 
-  async desktopJob(id: string, action: DesktopJobAction, receipt?: DesktopJobProof, bytes?: ArrayBuffer): Promise<DesktopJobResult> {
+  async desktopJob(
+    id: string,
+    action: DesktopJobAction,
+    receipt?: DesktopJobProof,
+    bytes?: ArrayBuffer,
+  ): Promise<DesktopJobResult> {
     return this.request<DesktopJobResult>(
       `/api/v0/channel-messages/${encodeURIComponent(id)}/desktop-job/${action}`,
       {
         method: "POST",
         headers: {
-          "Content-Type": typeof receipt === "object" ? "application/json" : "application/octet-stream",
+          "Content-Type":
+            typeof receipt === "object" ? "application/json" : "application/octet-stream",
           ...(typeof receipt === "string" ? { "X-Job-Receipt": receipt } : {}),
         },
         body: typeof receipt === "object" ? JSON.stringify(receipt) : bytes,
@@ -1545,7 +1555,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const base = new URL(this.baseUrl || "/", globalThis.location?.href ?? "http://localhost");
     const target = new URL(url, base);
     if (target.origin !== base.origin || target.username || target.password) {
-      throw new BotSeatApiError({ status: 403, code: "untrusted_asset_url", message: "Invalid attachment origin" });
+      throw new BotSeatApiError({
+        status: 403,
+        code: "untrusted_asset_url",
+        message: "Invalid attachment origin",
+      });
     }
     const headers: Record<string, string> = {};
     const token = this.getToken();
@@ -1553,7 +1567,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       headers.Authorization = `Bearer ${token}`;
     }
     const res = await this.fetchImpl(target.href, {
-      method: "GET", headers, redirect: "error", credentials: "include",
+      method: "GET",
+      headers,
+      redirect: "error",
+      credentials: "include",
       ...(options?.refresh ? { cache: "no-store" } : {}),
     });
     if (res.status === 401) {
@@ -1598,6 +1615,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "POST",
       headers,
       body: form,
+      signal,
     });
     if (res.status === 401) {
       this.onUnauthorized?.();
@@ -1654,7 +1672,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot> {
     await this.request<unknown>(
       `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-dismiss`,
-      signal,
       { method: "POST" },
     );
     return this.getChannelDetail(channelId);
@@ -1956,8 +1973,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         return {
           key,
           kind: (f.kind === "system" || key.startsWith("sys:") ? "system" : "custom") as
-            | "system"
-            | "custom",
+            "system" | "custom",
           count: typeof f.count === "number" ? f.count : 0,
         };
       })
@@ -2169,10 +2185,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       );
     }
     if (typeof patch.pinned === "boolean" && patch.trashed !== true) {
-      raw = await this.request<ServerLibraryEntryRaw>(
-        `/api/v0/library/entries/${encodedId}/pin`,
-        { method: "POST", body: JSON.stringify({ pinned: patch.pinned }) },
-      );
+      raw = await this.request<ServerLibraryEntryRaw>(`/api/v0/library/entries/${encodedId}/pin`, {
+        method: "POST",
+        body: JSON.stringify({ pinned: patch.pinned }),
+      });
     }
     if (!raw) {
       throw new BotSeatApiError({
@@ -2230,10 +2246,9 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async listPluginSkills(botId?: string): Promise<PluginSkillSummary[]> {
     const query = botId ? `?botId=${encodeURIComponent(botId)}` : "";
-    const raw = await this.request<{ skills?: unknown[] }>(
-      `/api/v0/plugin-skills${query}`,
-      { method: "GET" },
-    );
+    const raw = await this.request<{ skills?: unknown[] }>(`/api/v0/plugin-skills${query}`, {
+      method: "GET",
+    });
     return Array.isArray(raw?.skills) ? raw.skills.map(normalizePluginSkill) : [];
   }
 
@@ -2643,10 +2658,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async dshPairPluginConnection(
-    connectionId: string,
-    req: DshPairRequest,
-  ): Promise<DshPairResult> {
+  async dshPairPluginConnection(connectionId: string, req: DshPairRequest): Promise<DshPairResult> {
     const raw = await this.request<{ paired?: unknown; connection?: unknown }>(
       `/api/v0/plugin-connections/${encodeURIComponent(connectionId)}/dsh-pair`,
       {
@@ -2873,6 +2885,21 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
+  async screenClipboard(
+    botId: string,
+    input: {
+      operation: "copy" | "paste" | "cut";
+      text?: string;
+      controlId?: string;
+      generation?: number;
+    },
+  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }> {
+    return this.request<{ operation: string; text: string; selectionOwnerAlive: boolean }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/screen/clipboard`,
+      { method: "POST", body: JSON.stringify(input) },
+    );
+  }
+
   async listInferencePresets(): Promise<InferenceProviderPreset[]> {
     return this.request<InferenceProviderPreset[]>("/api/v0/inference-provider-presets", {
       method: "GET",
@@ -2937,7 +2964,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     await this.request(this.authSessionPath(sessionId), { method: "DELETE" });
   }
 
-  async selectInferenceModel(selection: InferenceSelection, signal?: AbortSignal): Promise<InferenceSelection> {
+  async selectInferenceModel(
+    selection: InferenceSelection,
+    signal?: AbortSignal,
+  ): Promise<InferenceSelection> {
     return this.request<InferenceSelection>("/api/v0/server-settings/inference", {
       signal,
       method: "PATCH",
@@ -2945,10 +2975,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
-  async testInference(selection: {
-    providerId: string;
-    modelId: string;
-  }, signal?: AbortSignal): Promise<InferenceTestResult> {
+  async testInference(
+    selection: {
+      providerId: string;
+      modelId: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<InferenceTestResult> {
     return this.request<InferenceTestResult>("/api/v0/server-settings/inference/test", {
       signal,
       method: "POST",
@@ -2975,13 +3008,10 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async deleteBot(botId: string, options?: { confirm?: boolean }): Promise<DeleteBotResult> {
     const confirmed = options?.confirm === true;
     const query = confirmed ? "?confirm=true" : "";
-    return this.request<DeleteBotResult>(
-      `/api/v0/bots/${encodeURIComponent(botId)}${query}`,
-      {
-        method: "DELETE",
-        body: JSON.stringify({ confirm: confirmed }),
-      },
-    );
+    return this.request<DeleteBotResult>(`/api/v0/bots/${encodeURIComponent(botId)}${query}`, {
+      method: "DELETE",
+      body: JSON.stringify({ confirm: confirmed }),
+    });
   }
 
   // ---- Complete Settings Modal APIs ----
@@ -3099,21 +3129,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     enabled: boolean;
     provider: string;
     baseUrl?: string | null;
-  async screenClipboard(
-    botId: string,
-    input: {
-      operation: "copy" | "paste" | "cut";
-      text?: string;
-      controlId?: string;
-      generation?: number;
-    },
-  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }> {
-    return this.request<{ operation: string; text: string; selectionOwnerAlive: boolean }>(
-      `/api/v0/bots/${encodeURIComponent(botId)}/screen/clipboard`,
-      { method: "POST", body: JSON.stringify(input) },
-    );
-  }
-
     model: string;
     language: string;
     apiKey?: string | null;
@@ -3163,6 +3178,41 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       headers,
       body: JSON.stringify({ stage: "tts", preview: true }),
     });
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+      throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!res.ok || contentType.includes("application/json")) {
+      let msg = `Voice preview failed (${res.status})`;
+      try {
+        const body = (await res.json()) as {
+          message?: string;
+          code?: string;
+          error?: { message?: string };
+        };
+        msg = body?.error?.message ?? body?.message ?? body?.code ?? msg;
+      } catch {
+        // ignore non-JSON body
+      }
+      throw new BotSeatApiError({ status: res.status, code: "voice_preview_failed", message: msg });
+    }
+    return res.blob();
+  }
+
+  async listVoiceLocalModels(): Promise<VoiceLocalModelsView> {
+    const raw = await this.request<Partial<VoiceLocalModelsView> & { models?: VoiceLocalModelItem[] }>(
+      "/api/v0/server-settings/voice/models",
+      { method: "GET" },
+    );
+    return {
+      available: raw.available ?? true,
+      health: raw.health ?? (raw.available === false ? "unavailable" : "ready"),
+      catalogVersion: raw.catalogVersion,
+      retention: raw.retention,
+      error: raw.error ?? null,
+      models: Array.isArray(raw.models) ? raw.models : [],
+    };
   }
 
   async runVoiceLocalModelAction(input: {
@@ -3195,6 +3245,20 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
+  resolveVoiceWebSocketUrl(path: string): string {
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const trimmedBase = this.baseUrl.replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(trimmedBase)) {
+      const wsBase = trimmedBase.replace(/^http/i, "ws");
+      return `${wsBase}${normalizedPath}`;
+    }
+    if (typeof window !== "undefined" && window.location?.origin) {
+      const wsOrigin = window.location.origin.replace(/^http/i, "ws");
+      return `${wsOrigin}${trimmedBase}${normalizedPath}`;
+    }
+    return `ws://127.0.0.1:8787${normalizedPath}`;
+  }
+
   async listExecutionEnvironments(): Promise<{ computers: ExecutionEnvironmentView[] }> {
     const raw = await this.request<{
       computers?: Array<ExecutionEnvironmentView & { baseUrl?: string; role?: string }>;
@@ -3220,6 +3284,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     browserProfileMode: "shared" | "isolated";
     isDefault?: boolean;
     notes?: string;
+    viewerPortBase?: number | null;
   }): Promise<ExecutionEnvironmentView> {
     return this.request<ExecutionEnvironmentView>("/api/v0/execution-environments", {
       method: "POST",
@@ -3296,6 +3361,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async patchBrowserNetworkSettings(patch: {
     mode?: string;
+    machineId?: string | null;
     sourceOrder?: string[];
     expectedRevision?: number;
     computerId?: string;
@@ -3345,6 +3411,26 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<ComputerNetworkPolicyView>(
       "/api/v0/server-settings/computer-network-policy",
       { method: "PATCH", body: JSON.stringify(patch) },
+    );
+  }
+
+  async getComputerDisplay(computerId?: string): Promise<ComputerDisplayConfigView> {
+    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
+    return this.request<ComputerDisplayConfigView>(
+      `/api/v0/server-settings/computer-display${query}`,
+      { method: "GET" },
+    );
+  }
+
+  async saveComputerDisplay(input: {
+    width: number;
+    height: number;
+    computerId?: string;
+  }): Promise<ComputerDisplayConfigView> {
+    const query = input.computerId ? `?computerId=${encodeURIComponent(input.computerId)}` : "";
+    return this.request<ComputerDisplayConfigView>(
+      `/api/v0/server-settings/computer-display${query}`,
+      { method: "PUT", body: JSON.stringify(input) },
     );
   }
 
@@ -3442,41 +3528,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async triggerSystemUpdate(): Promise<ServerUpdateView> {
     return this.request<ServerUpdateView>("/api/v0/system/update", { method: "POST" });
   }
-    if (res.status === 401) {
-      this.onUnauthorized?.();
-      throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });
-    }
-    const contentType = res.headers.get("content-type") ?? "";
-    if (!res.ok || contentType.includes("application/json")) {
-      let msg = `Voice preview failed (${res.status})`;
-      try {
-        const body = (await res.json()) as {
-          message?: string;
-          code?: string;
-          error?: { message?: string };
-        };
-        msg = body?.error?.message ?? body?.message ?? body?.code ?? msg;
-      } catch {
-        // ignore non-JSON body
-      }
-      throw new BotSeatApiError({ status: res.status, code: "voice_preview_failed", message: msg });
-    }
-    return res.blob();
-  }
-
-  async listVoiceLocalModels(): Promise<VoiceLocalModelsView> {
-    const raw = await this.request<Partial<VoiceLocalModelsView> & { models?: VoiceLocalModelItem[] }>(
-      "/api/v0/server-settings/voice/models",
-      { method: "GET" },
-    );
-    return {
-      available: raw.available ?? true,
-      health: raw.health ?? (raw.available === false ? "unavailable" : "ready"),
-      catalogVersion: raw.catalogVersion,
-      retention: raw.retention,
-      error: raw.error ?? null,
-      models: Array.isArray(raw.models) ? raw.models : [],
-    };
 
   async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {
     const raw = await this.request<{ channel?: string; updateChannel?: string }>(
@@ -3489,20 +3540,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async putUpdateChannel(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }> {
     const raw = await this.request<{ channel?: string; updateChannel?: string }>(
       "/api/v0/system/update-channel",
-  resolveVoiceWebSocketUrl(path: string): string {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-    const trimmedBase = this.baseUrl.replace(/\/+$/, "");
-    if (/^https?:\/\//i.test(trimmedBase)) {
-      const wsBase = trimmedBase.replace(/^http/i, "ws");
-      return `${wsBase}${normalizedPath}`;
-    }
-    if (typeof window !== "undefined" && window.location?.origin) {
-      const wsOrigin = window.location.origin.replace(/^http/i, "ws");
-      return `${wsOrigin}${trimmedBase}${normalizedPath}`;
-    }
-    return `ws://127.0.0.1:8787${normalizedPath}`;
-  }
-
       { method: "PUT", body: JSON.stringify({ channel }) },
     );
     return { channel: (raw.channel ?? raw.updateChannel) === "beta" ? "beta" : "stable" };
@@ -3603,7 +3640,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<WebProvidersFullView>("/api/v0/server-settings/web-providers", {
       method: "PATCH",
       body: JSON.stringify(patch),
-    viewerPortBase?: number | null;
     });
   }
 
@@ -3668,7 +3704,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     if (rootId) qs.set("rootId", rootId);
     return `${this.baseUrl}/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/thumbnail?${qs.toString()}`;
   }
-    machineId?: string | null;
 
   async fetchStorageThumbnailBlobUrl(
     connectionId: string,
@@ -3706,26 +3741,6 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         signal,
       },
     );
-  async getComputerDisplay(computerId?: string): Promise<ComputerDisplayConfigView> {
-    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
-    return this.request<ComputerDisplayConfigView>(
-      `/api/v0/server-settings/computer-display${query}`,
-      { method: "GET" },
-    );
-  }
-
-  async saveComputerDisplay(input: {
-    width: number;
-    height: number;
-    computerId?: string;
-  }): Promise<ComputerDisplayConfigView> {
-    const query = input.computerId ? `?computerId=${encodeURIComponent(input.computerId)}` : "";
-    return this.request<ComputerDisplayConfigView>(
-      `/api/v0/server-settings/computer-display${query}`,
-      { method: "PUT", body: JSON.stringify(input) },
-    );
-  }
-
   }
 
   async getStorageBotAccess(connectionId: string): Promise<StorageBotAccessSnapshot> {

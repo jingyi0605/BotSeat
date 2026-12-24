@@ -3479,8 +3479,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  // ---- First-run onboarding (in-memory, personal space only) ----
-
   async screenClipboard(
     _botId: string,
     input: {
@@ -3496,6 +3494,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       selectionOwnerAlive: true,
     };
   }
+
+  // ---- First-run onboarding (in-memory, personal space only) ----
 
   private demoInference: InferenceSelection | null = null;
 
@@ -3720,9 +3720,16 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     language: "zh-CN",
     narrationModel: "",
     providers: {
-      volcengine: { hasApiKey: true, baseUrl: "https://openspeech.bytedance.com" },
-      gemini: { hasApiKey: false },
-      deepgram: { hasApiKey: false, baseUrl: "https://api.deepgram.com" },
+      volcengine: {
+        configured: true,
+        hasApiKey: true,
+        apiKeySuffix: "demo",
+        baseUrl: "https://openspeech.bytedance.com",
+        sttResourceId: "volc.seedasr.sauc.duration",
+        ttsResourceId: "seed-tts-2.0",
+      },
+      gemini: { configured: false, hasApiKey: false, baseUrl: "https://generativelanguage.googleapis.com" },
+      deepgram: { configured: false, hasApiKey: false, baseUrl: "https://api.deepgram.com" },
     },
     routing: {
       transcribeNotes: false,
@@ -3852,6 +3859,17 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     mode: "lan",
     rules: [{ cidr: "10.0.0.10/32", portStart: 8080, portEnd: 8080, description: "Internal Git" }],
     revision: 1,
+    runtime: {
+      state: "applied",
+      appliedRevision: 1,
+      modelEndpointCount: 0,
+      error: null,
+    },
+  };
+
+  private demoComputerDisplay: ComputerDisplayConfigView = {
+    width: 1400,
+    height: 900,
   };
 
   private demoAutoAcceptRules: OutcomeAutoAcceptRuleView[] = [
@@ -3905,17 +3923,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private demoUpdateChannel: "stable" | "beta" = "stable";
 
   private demoWebProvidersFull: WebProvidersFullView = {
-    runtime: {
-      state: "applied",
-      appliedRevision: 1,
-      modelEndpointCount: 0,
-      error: null,
-    },
-  };
-
-  private demoComputerDisplay: ComputerDisplayConfigView = {
-    width: 1400,
-    height: 900,
     enterpriseManaged: false,
     search: { strategy: "failover", providers: ["tavily"], selected: "tavily", cursor: 0 },
     fetch: { strategy: "failover", providers: ["builtin"], selected: "builtin", cursor: 0 },
@@ -4301,6 +4308,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     browserProfileMode: "shared" | "isolated";
     isDefault?: boolean;
     notes?: string;
+    viewerPortBase?: number | null;
   }): Promise<ExecutionEnvironmentView> {
     const item: ExecutionEnvironmentView = {
       id: `env-${Date.now().toString(36)}`,
@@ -4312,6 +4320,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       isDefault: Boolean(input.isDefault),
       boundBotCount: 0,
       notes: input.notes ?? null,
+      viewerPortBase: input.viewerPortBase ?? null,
       capabilities: { osName: "Linux Desktop", arch: "x86_64", graphical: true },
     };
     if (item.isDefault) {
@@ -4393,6 +4402,29 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return structuredClone(this.demoBrowserNetwork);
   }
 
+  async probeBrowserNetworkEgress(): Promise<BrowserNetworkEgressView> {
+    return {
+      ip: "203.0.113.42",
+      location: "Tokyo, Japan",
+      country: "Japan",
+      city: "Tokyo",
+      latencyMs: 38,
+      cached: false,
+      epoch: this.demoBrowserNetwork.runtime?.routeEpoch ?? "demo-epoch-1",
+    };
+  }
+
+  async probeBrowserNetworkQuality(): Promise<BrowserNetworkQualityView> {
+    return {
+      latencyMs: 24,
+      medianLatencyMs: 24,
+      downloadMbps: 128.4,
+      uploadMbps: 42.6,
+      cached: false,
+      epoch: this.demoBrowserNetwork.runtime?.routeEpoch ?? "demo-epoch-1",
+    };
+  }
+
   async getComputerNetworkPolicy(): Promise<ComputerNetworkPolicyView> {
     return structuredClone(this.demoNetworkPolicy);
   }
@@ -4401,6 +4433,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     mode: ComputerNetworkPolicyMode;
     rules: ComputerNetworkPolicyRule[];
   }): Promise<ComputerNetworkPolicyView> {
+    const nextRev = this.demoNetworkPolicy.revision + 1;
     this.demoNetworkPolicy = {
       mode: patch.mode,
       rules: patch.rules,
@@ -4413,6 +4446,18 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       },
     };
     return structuredClone(this.demoNetworkPolicy);
+  }
+
+  async getComputerDisplay(): Promise<ComputerDisplayConfigView> {
+    return structuredClone(this.demoComputerDisplay);
+  }
+
+  async saveComputerDisplay(input: {
+    width: number;
+    height: number;
+  }): Promise<ComputerDisplayConfigView> {
+    this.demoComputerDisplay = { width: input.width, height: input.height };
+    return structuredClone(this.demoComputerDisplay);
   }
 
   async listOutcomeAutoAcceptRules(): Promise<OutcomeAutoAcceptRuleView[]> {
@@ -4454,7 +4499,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       if (r.id !== id) return r;
       found = { ...r, ...patch };
       return found;
-    viewerPortBase?: number | null;
     });
     if (!found) throw new Error("Rule not found");
     return structuredClone(found);
@@ -4466,7 +4510,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
     return structuredClone(this.demoCalFeeds);
-      viewerPortBase: input.viewerPortBase ?? null,
   }
 
   async createCalendarFeed(name: string): Promise<CalendarFeedRecord> {
@@ -4547,29 +4590,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return { channel: this.demoUpdateChannel };
   }
 
-  async probeBrowserNetworkEgress(): Promise<BrowserNetworkEgressView> {
-    return {
-      ip: "203.0.113.42",
-      location: "Tokyo, Japan",
-      country: "Japan",
-      city: "Tokyo",
-      latencyMs: 38,
-      cached: false,
-      epoch: this.demoBrowserNetwork.runtime?.routeEpoch ?? "demo-epoch-1",
-    };
-  }
-
-  async probeBrowserNetworkQuality(): Promise<BrowserNetworkQualityView> {
-    return {
-      latencyMs: 24,
-      medianLatencyMs: 24,
-      downloadMbps: 128.4,
-      uploadMbps: 42.6,
-      cached: false,
-      epoch: this.demoBrowserNetwork.runtime?.routeEpoch ?? "demo-epoch-1",
-    };
-  }
-
   async putUpdateChannel(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }> {
     this.demoUpdateChannel = channel;
     return { channel };
@@ -4578,7 +4598,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   async getSystemActivity(): Promise<SystemActivityView> {
     return {
       activeRuns: 1,
-    const nextRev = this.demoNetworkPolicy.revision + 1;
       activeRounds: 0,
       queuedJobs: 2,
       busy: true,
@@ -4587,18 +4606,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async getAutomationWebhookPublicUrl(): Promise<AutomationWebhookPublicUrlView> {
-  async getComputerDisplay(): Promise<ComputerDisplayConfigView> {
-    return structuredClone(this.demoComputerDisplay);
-  }
-
-  async saveComputerDisplay(input: {
-    width: number;
-    height: number;
-  }): Promise<ComputerDisplayConfigView> {
-    this.demoComputerDisplay = { width: input.width, height: input.height };
-    return structuredClone(this.demoComputerDisplay);
-  }
-
     return structuredClone(this.demoWebhookUrl);
   }
 
