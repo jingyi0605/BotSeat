@@ -4,6 +4,7 @@ import { TooltipProvider } from "../components/ui";
 import { VoiceSection, buildVoiceSettingsPayload, draftFromVoiceSettingsView } from "../features/settings/VoiceSection";
 import { LiveVoiceLayer } from "../features/voice/LiveVoiceLayer";
 import { VoiceMemoLayer } from "../features/voice/VoiceMemoLayer";
+import { BotProviderVoiceSelect } from "../features/voice/VoicePickers";
 import { BotSettingsPanel } from "../features/workspace/BotSettingsPanel";
 import { VOICE_EN_US, VOICE_ZH_CN } from "../i18n/voice";
 import type { WorkspaceApi } from "../lib/api-client";
@@ -382,8 +383,11 @@ describe("Spec 009 Stage 5 — Frontend voice parity & minimalist UI", () => {
 
     // Wait for ProviderVoiceSelect dropdown to appear for Gemini TTS
     const select = await screen.findByRole("combobox", { name: "默认音色" });
-    expect((select as HTMLSelectElement).value).toBe("Puck");
-    fireEvent.change(select, { target: { value: "Kore" } });
+    expect(select).toHaveTextContent(/帕克/);
+    fireEvent.click(select);
+    const listbox = await screen.findByRole("listbox");
+    expect(listbox.parentElement?.className).toContain("bs-glass-overlay");
+    fireEvent.click(screen.getByRole("option", { name: /科蕾/ }));
     await waitFor(() =>
       expect(api.updateBot).toHaveBeenCalledWith(
         "bot-1",
@@ -414,5 +418,31 @@ describe("Spec 009 Stage 5 — Frontend voice parity & minimalist UI", () => {
         matchesShortcutBinding(ctrlEvent, DEFAULT_IN_APP_SHORTCUTS.dictation),
     ).toBe(true);
     expect(matchesShortcutBinding(nonMatching, DEFAULT_IN_APP_SHORTCUTS.dictation)).toBe(false);
+  });
+
+  it("renders Volcengine bot voice dropdown using global liquid glass menu styles", () => {
+    const onChange = vi.fn();
+    render(
+      <BotProviderVoiceSelect
+        ttsKind="volcengine"
+        value=""
+        defaultVoiceId="zh_female_vv_uranus_bigtts"
+        locale="zh-CN"
+        onChange={onChange}
+      />,
+    );
+
+    const trigger = screen.getByRole("combobox", { name: "默认音色" });
+    fireEvent.click(trigger);
+
+    const listbox = screen.getByRole("listbox");
+    expect(listbox.parentElement?.className).toContain("bs-menu");
+    expect(listbox.parentElement?.className).toContain("bs-glass-overlay");
+
+    const option = screen.getByRole("option", { name: /小何 2\.0/ });
+    expect(option.className).toContain("bs-menu-item");
+    fireEvent.click(option);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 });

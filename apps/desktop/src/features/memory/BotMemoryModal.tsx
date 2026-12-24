@@ -8,6 +8,7 @@ import {
   Modal,
   SearchInput,
   SegmentedControl,
+  Select,
   Spinner,
   Tooltip,
 } from "../../components/ui";
@@ -626,25 +627,26 @@ export function BotMemoryModal({
               <label htmlFor="memory-type-select" className="text-caption text-[var(--text-secondary)]">
                 {t("memoryEditorTypeLabel")}
               </label>
-              <select
+              <Select
                 id="memory-type-select"
-                className="bs-inspector-select"
+                variant="inspector"
                 disabled={Boolean(state.pending)}
                 value={editor.draft.kind}
-                onChange={(e) => {
+                options={[
+                  { value: "profile", label: t("memoryKindProfile") },
+                  { value: "log", label: t("memoryKindLog") },
+                ]}
+                onValueChange={(nextKind) => {
                   setDuplicate(false);
                   setEditor({
                     ...editor,
                     draft: {
                       ...editor.draft,
-                      kind: e.target.value === "log" ? "log" : "profile",
+                      kind: nextKind === "log" ? "log" : "profile",
                     },
                   });
                 }}
-              >
-                <option value="profile">{t("memoryKindProfile")}</option>
-                <option value="log">{t("memoryKindLog")}</option>
-              </select>
+              />
             </div>
 
             <div className="flex flex-col gap-1">

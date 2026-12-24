@@ -930,4 +930,74 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
     );
   });
 
+  it("renders cloud computer and searchable model override dropdowns with global liquid glass styles", async () => {
+    const bot = makeBot({
+      model: { providerId: "openai", modelId: "gpt-5", reasoning: "medium" },
+    });
+    const api = makeMockApi({
+      getBotDetail: vi.fn().mockResolvedValue(bot),
+      updateBot: vi.fn().mockImplementation(async (_id, input) => ({
+        ...bot,
+        ...input,
+      })),
+      getInferenceSettings: vi.fn().mockResolvedValue({
+        inference: { providerId: "openai", modelId: "gpt-5", reasoning: "medium" },
+        providers: [
+          {
+            id: "openai",
+            displayName: "OpenAI",
+            apiFormat: "openai",
+            baseUrl: "https://api.openai.com/v1",
+            icon: "openai",
+            authKind: "api_key",
+            isCustom: false,
+            connected: true,
+            enabled: true,
+          },
+        ],
+        models: [
+          { id: "gpt-5", name: "GPT-5", reasoningLevels: ["medium", "high"] },
+          { id: "gpt-5-mini", name: "GPT-5 Mini", reasoningLevels: ["low", "medium"] },
+        ],
+      }),
+    });
+    render(
+      <TooltipProvider>
+        <BotInspector
+          api={api}
+          target={bot}
+          bots={[bot]}
+          locale="en-US"
+          isEnterprise={false}
+          enterprisePaused={false}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(await screen.findByTestId("inspector-settings-btn"));
+    const computerTrigger = await screen.findByRole("combobox", { name: "Cloud computer" });
+    fireEvent.click(computerTrigger);
+    const computerList = await screen.findByRole("listbox");
+    expect(computerList.parentElement?.className).toContain("bs-menu");
+    expect(computerList.parentElement?.className).toContain("bs-glass-overlay");
+    fireEvent.click(screen.getByRole("option", { name: /^Cloud Box 1/ }));
+    await waitFor(() =>
+      expect(api.updateBot).toHaveBeenCalledWith("bot-1", { targetComputerId: "comp-1" }),
+    );
+
+    const modelTrigger = await screen.findByRole("combobox", { name: "Model" });
+    fireEvent.click(modelTrigger);
+    const modelList = await screen.findByRole("listbox");
+    expect(modelList.parentElement?.className).toContain("bs-menu");
+    expect(modelList.parentElement?.className).toContain("bs-glass-overlay");
+    const searchInput = screen.getByPlaceholderText("Search model name or ID");
+    fireEvent.change(searchInput, { target: { value: "mini" } });
+    fireEvent.click(screen.getByRole("option", { name: /GPT-5 Mini/ }));
+    await waitFor(() =>
+      expect(api.updateBot).toHaveBeenCalledWith("bot-1", {
+        model: { providerId: "openai", modelId: "gpt-5-mini", reasoning: "medium" },
+      }),
+    );
+  });
 });

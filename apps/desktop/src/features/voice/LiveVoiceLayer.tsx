@@ -17,7 +17,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { BotAvatar } from "../../components/brand/BotAvatar";
-import { Button, IconButton } from "../../components/ui";
+import { Button, IconButton, Select } from "../../components/ui";
 import { tVoice } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -451,23 +451,22 @@ export function LiveVoiceLayer({
                       );
                     })}
                   </div>
-                  <label className="grid gap-1.5 text-[12.5px]">
+                  <div className="grid gap-1.5 text-[12.5px]">
                     <span className="text-[var(--text-secondary)]">
                       {tv("lvDefaultSpeaker")}
                     </span>
-                    <select
-                      className="bs-settings-select w-full"
+                    <Select
+                      aria-label={tv("lvDefaultSpeaker")}
+                      className="w-full"
                       disabled={participantBotIds.length === 0}
                       value={speakerId}
-                      onChange={(e) => setDefaultSpeakerId(e.target.value)}
-                    >
-                      {participantBotIds.map((id) => (
-                        <option key={id} value={id}>
-                          {effectiveBots.find((m) => m.id === id)?.name ?? id}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      options={participantBotIds.map((id) => ({
+                        value: id,
+                        label: effectiveBots.find((m) => m.id === id)?.name ?? id,
+                      }))}
+                      onValueChange={setDefaultSpeakerId}
+                    />
+                  </div>
                 </div>
               ) : group ? (
                 <div className="bs-lv-stage-column">

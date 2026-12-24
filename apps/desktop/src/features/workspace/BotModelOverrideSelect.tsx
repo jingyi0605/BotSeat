@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Select, type SelectOption } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -101,26 +102,54 @@ export function BotModelOverrideSelect({
     }
   };
 
+  const providerOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: DEFAULT_VALUE, label: t("botSettingsModelUseGlobal") },
+      ...providers.map((p) => ({
+        value: p.id,
+        label: p.displayName || p.id,
+        keywords: p.id,
+      })),
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [providers, locale],
+  );
+
+  const modelOptions = useMemo<SelectOption[]>(() => {
+    const list: SelectOption[] = [];
+    if (value && !models.some((m) => m.id === value.modelId)) {
+      list.push({ value: value.modelId, label: value.modelId });
+    }
+    for (const m of models) {
+      list.push({
+        value: m.id,
+        label: m.name || m.id,
+        description: m.name && m.name !== m.id ? m.id : undefined,
+        keywords: m.id,
+      });
+    }
+    return list;
+  }, [models, value]);
+
+  const reasoningOptions = useMemo<SelectOption[]>(
+    () => REASONING_LEVELS.map((level) => ({ value: level, label: level })),
+    [],
+  );
+
   return (
     <div className="flex flex-col gap-2.5" data-testid="bot-model-override-section">
       <div className="flex flex-col gap-1">
         <span className="px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]">
           {t("botSettingsModelProvider")}
         </span>
-        <select
+        <Select
+          variant="inspector"
           aria-label={t("botSettingsModelProvider")}
-          className="bs-inspector-select"
           disabled={saving}
           value={value ? value.providerId : DEFAULT_VALUE}
-          onChange={(e) => void handleProviderChange(e.target.value)}
-        >
-          <option value={DEFAULT_VALUE}>{t("botSettingsModelUseGlobal")}</option>
-          {providers.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.displayName || p.id}
-            </option>
-          ))}
-        </select>
+          options={providerOptions}
+          onValueChange={(nextProvider) => void handleProviderChange(nextProvider)}
+        />
       </div>
 
       {value && models.length > 0 && (
@@ -128,13 +157,16 @@ export function BotModelOverrideSelect({
           <span className="px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]">
             {t("botSettingsModelSelect")}
           </span>
-          <select
+          <Select
+            variant="inspector"
             aria-label={t("botSettingsModelSelect")}
-            className="bs-inspector-select"
             disabled={saving}
             value={value.modelId}
-            onChange={(e) => {
-              const modelId = e.target.value;
+            options={modelOptions}
+            searchable
+            searchPlaceholder={t("aiSearch")}
+            emptyText={t("aiNoMatches")}
+            onValueChange={(modelId) => {
               const details = models.find((m) => m.id === modelId);
               void apply({
                 providerId: value.providerId,
@@ -142,16 +174,7 @@ export function BotModelOverrideSelect({
                 reasoning: value.reasoning ?? details?.reasoningLevels?.[0] ?? "medium",
               });
             }}
-          >
-            {!models.some((m) => m.id === value.modelId) && (
-              <option value={value.modelId}>{value.modelId}</option>
-            )}
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name || m.id}
-              </option>
-            ))}
-          </select>
+          />
         </div>
       )}
 
@@ -160,25 +183,20 @@ export function BotModelOverrideSelect({
           <span className="px-0.5 text-[11px] font-medium text-[var(--text-tertiary)]">
             {t("botSettingsModelReasoning")}
           </span>
-          <select
+          <Select
+            variant="inspector"
             aria-label={t("botSettingsModelReasoning")}
-            className="bs-inspector-select"
             disabled={saving}
             value={value.reasoning ?? "medium"}
-            onChange={(e) =>
+            options={reasoningOptions}
+            onValueChange={(nextReasoning) =>
               void apply({
                 providerId: value.providerId,
                 modelId: value.modelId,
-                reasoning: e.target.value,
+                reasoning: nextReasoning,
               })
             }
-          >
-            {REASONING_LEVELS.map((level) => (
-              <option key={level} value={level}>
-                {level}
-              </option>
-            ))}
-          </select>
+          />
         </div>
       )}
 

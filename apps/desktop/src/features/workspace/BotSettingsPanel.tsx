@@ -505,7 +505,7 @@ export function BotSettingsPanel({
                   value={draft.voice}
                   defaultVoiceId={voicePicker.defaultVoiceId}
                   locale={locale}
-                  className="w-full"
+                  variant="inspector"
                   onChange={(nextVoice) => {
                     const next = { ...draft, voice: nextVoice };
                     draftRef.current = next;

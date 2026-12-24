@@ -17,6 +17,7 @@ import {
   PasswordInput,
   SearchInput,
   SegmentedControl,
+  Select,
   Switch,
   Textarea,
   Tooltip,
@@ -328,5 +329,37 @@ describe("Overlays", () => {
     expect(del).toHaveAttribute("data-danger");
     fireEvent.click(del);
     expect(onDelete).toHaveBeenCalled();
+  });
+
+  it("Select renders a liquid glass menu with optional search and keyboard selection", async () => {
+    const onValueChange = vi.fn();
+    render(
+      <Select
+        aria-label="Model"
+        value="gpt-5"
+        onValueChange={onValueChange}
+        searchable
+        searchPlaceholder="Search models"
+        options={[
+          { value: "gpt-5", label: "GPT-5", group: "OpenAI" },
+          { value: "claude-sonnet", label: "Claude Sonnet", group: "Anthropic", description: "claude-3-7-sonnet" },
+        ]}
+      />,
+    );
+
+    const trigger = screen.getByRole("combobox", { name: "Model" });
+    expect(trigger).toHaveTextContent("GPT-5");
+    fireEvent.click(trigger);
+
+    const listbox = await screen.findByRole("listbox");
+    expect(listbox.parentElement?.className).toContain("bs-menu");
+    expect(listbox.parentElement?.className).toContain("bs-glass-overlay");
+
+    const search = screen.getByPlaceholderText("Search models");
+    fireEvent.change(search, { target: { value: "claude" } });
+    const option = screen.getByRole("option", { name: /Claude Sonnet/ });
+    expect(option.className).toContain("bs-menu-item");
+    fireEvent.click(option);
+    expect(onValueChange).toHaveBeenCalledWith("claude-sonnet");
   });
 });

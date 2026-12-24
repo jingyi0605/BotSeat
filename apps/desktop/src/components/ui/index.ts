@@ -72,3 +72,8 @@ export {
   type ContextMenuItemSpec,
   type ContextMenuPopoverProps,
 } from "./ContextMenu";
+export {
+  Select,
+  type SelectOption,
+  type SelectProps,
+} from "./Select";

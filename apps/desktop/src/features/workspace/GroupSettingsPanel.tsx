@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Crown } from "lucide-react";
-import { Badge, Button, Input, SegmentedControl, Switch } from "../../components/ui";
+import { Badge, Button, Input, SegmentedControl, Select, Switch } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -333,24 +333,23 @@ export function GroupSettingsPanel({
               >
                 {t("groupCoordinatorLabel")}
               </label>
-              <select
+              <Select
                 id={`grp-coord-${channelId}`}
+                variant="inspector"
                 aria-label={t("groupCoordinatorLabel")}
-                className="bs-inspector-select"
                 disabled={coordSave === "saving" || memberBots.length === 0}
                 value={effectiveCoordinatorId ?? ""}
-                onChange={(e) => {
-                  setCoordinatorDraft(e.target.value || null);
+                placeholder={t("groupCoordinatorEmpty")}
+                options={
+                  memberBots.length === 0
+                    ? [{ value: "", label: t("groupCoordinatorEmpty") }]
+                    : memberBots.map((m) => ({ value: m.id, label: m.name }))
+                }
+                onValueChange={(nextValue) => {
+                  setCoordinatorDraft(nextValue || null);
                   setCoordSave("idle");
                 }}
-              >
-                {memberBots.length === 0 && <option value="">{t("groupCoordinatorEmpty")}</option>}
-                {memberBots.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
 
             <div className="flex flex-col gap-1.5">

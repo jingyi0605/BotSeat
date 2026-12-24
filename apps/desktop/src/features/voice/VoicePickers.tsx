@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ExternalLink, Search } from "lucide-react";
+import { useMemo } from "react";
+import { ExternalLink } from "lucide-react";
+import { Select, type SelectOption, type SelectProps } from "../../components/ui";
 import { tVoice } from "../../i18n/voice";
 import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
@@ -53,6 +54,7 @@ export function ProviderVoiceSelect({
   locale,
   allowAutomatic = true,
   automaticLabel,
+  variant = "default",
   className,
   ariaLabel,
   onChange,
@@ -63,49 +65,50 @@ export function ProviderVoiceSelect({
   locale: Locale;
   allowAutomatic?: boolean;
   automaticLabel?: string;
+  variant?: SelectProps["variant"];
   className?: string;
   ariaLabel?: string;
   onChange: (value: string) => void;
 }) {
   const autoText = automaticLabel ?? tVoice(locale, "pickerAuto");
-  const options = useMemo(() => {
-    const list = voices.map((v) => ({
-      id: v.id,
-      label: voiceOptionLabel(v, locale),
-    }));
-    if (value && !list.some((item) => item.id === value)) {
-      list.unshift({ id: value, label: value });
-    }
-    return list;
-  }, [locale, value, voices]);
-
-  const effectiveValue = value || (allowAutomatic ? AUTOMATIC_VALUE : defaultVoiceId);
   const defaultVoice = voices.find((item) => item.id === defaultVoiceId);
 
-  return (
-    <select
-      aria-label={ariaLabel ?? tVoice(locale, "pickerDefaultVoice")}
-      className={cn("bs-settings-select w-[260px] max-w-full", className)}
-      value={effectiveValue}
-      onChange={(event) => onChange(event.target.value === AUTOMATIC_VALUE ? "" : event.target.value)}
-    >
-      {allowAutomatic ? (
-        <option value={AUTOMATIC_VALUE}>{defaultVoiceLabel(autoText, defaultVoice, locale)}</option>
-      ) : null}
-      {options.map((opt) => (
-        <option key={opt.id} value={opt.id}>
-          {opt.label}
-        </option>
-      ))}
-    </select>
-  );
-}
+  const options = useMemo<SelectOption[]>(() => {
+    const list: SelectOption[] = [];
+    if (allowAutomatic) {
+      list.push({
+        value: AUTOMATIC_VALUE,
+        label: defaultVoiceLabel(autoText, defaultVoice, locale),
+      });
+    }
+    if (value && !voices.some((item) => item.id === value)) {
+      list.push({ value, label: value });
+    }
+    for (const v of voices) {
+      list.push({
+        value: v.id,
+        label: voiceOptionLabel(v, locale),
+        keywords: v.id,
+      });
+    }
+    return list;
+  }, [allowAutomatic, autoText, defaultVoice, locale, value, voices]);
 
-interface VolcOption {
-  value: string;
-  label: string;
-  group: string;
-  haystack: string;
+  const effectiveValue = value || (allowAutomatic ? AUTOMATIC_VALUE : defaultVoiceId);
+
+  return (
+    <Select
+      aria-label={ariaLabel ?? tVoice(locale, "pickerDefaultVoice")}
+      variant={variant}
+      className={cn(variant === "default" && "w-[260px] max-w-full", className)}
+      value={effectiveValue}
+      options={options}
+      searchable={voices.length > 8}
+      searchPlaceholder={tVoice(locale, "pickerSearchPlaceholder")}
+      emptyText={tVoice(locale, "pickerNoMatch")}
+      onValueChange={(next) => onChange(next === AUTOMATIC_VALUE ? "" : next)}
+    />
+  );
 }
 
 export function VolcengineVoiceSelect({
@@ -113,6 +116,7 @@ export function VolcengineVoiceSelect({
   defaultVoiceId,
   locale,
   automaticLabel,
+  variant = "default",
   className,
   ariaLabel,
   onChange,
@@ -121,160 +125,58 @@ export function VolcengineVoiceSelect({
   defaultVoiceId: string;
   locale: Locale;
   automaticLabel?: string;
+  variant?: SelectProps["variant"];
   className?: string;
   ariaLabel?: string;
   onChange: (value: string) => void;
 }) {
   const autoText = automaticLabel ?? tVoice(locale, "pickerAuto");
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const containerRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const timer = window.setTimeout(() => searchRef.current?.focus(), 20);
-    const onOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-        setQuery("");
-      }
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setOpen(false);
-        setQuery("");
-      }
-    };
-    document.addEventListener("mousedown", onOutside);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener("mousedown", onOutside);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
-  const options = useMemo<VolcOption[]>(() => {
+  const options = useMemo<SelectOption[]>(() => {
     const defaultVoice = VOLCENGINE_VOICES.find((v) => v.id === defaultVoiceId);
     const automaticText = defaultVoiceLabel(autoText, defaultVoice, locale);
-    const list: VolcOption[] = [
+    const list: SelectOption[] = [
       {
         value: "",
         label: automaticText,
-        group: "",
-        haystack: `${tVoice(locale, "pickerAutoHaystack")} ${automaticText}`.toLowerCase(),
+        keywords: `${tVoice(locale, "pickerAutoHaystack")} ${automaticText}`,
       },
     ];
     if (value && !VOLCENGINE_VOICES.some((v) => v.id === value)) {
-      list.push({ value, label: value, group: "Current", haystack: value.toLowerCase() });
+      list.push({ value, label: value, group: "Current" });
     }
-    for (const v of VOLCENGINE_VOICES) {
-      const label = volcengineVoiceLabel(v, locale);
-      const groupZh = VOLCENGINE_GROUP_ZH[v.group] ?? v.group;
-      list.push({
-        value: v.id,
-        label,
-        group: v.group,
-        haystack: `${label} ${v.name} ${v.id} ${v.group} ${groupZh} ${v.gender}`.toLowerCase(),
-      });
+    for (const groupName of VOLCENGINE_VOICE_GROUPS) {
+      const displayGroup =
+        locale === "zh-CN" ? (VOLCENGINE_GROUP_ZH[groupName] ?? groupName) : groupName;
+      for (const v of VOLCENGINE_VOICES) {
+        if (v.group !== groupName) continue;
+        const label = volcengineVoiceLabel(v, locale);
+        const groupZh = VOLCENGINE_GROUP_ZH[v.group] ?? v.group;
+        list.push({
+          value: v.id,
+          label,
+          group: displayGroup,
+          keywords: `${v.name} ${v.id} ${v.group} ${groupZh} ${v.gender}`,
+        });
+      }
     }
     return list;
   }, [autoText, defaultVoiceId, locale, value]);
 
-  const filtered = useMemo(() => {
-    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return terms.length === 0
-      ? options
-      : options.filter((opt) => terms.every((term) => opt.haystack.includes(term)));
-  }, [options, query]);
-
-  const groups = useMemo(() => {
-    const names = ["", "Current", ...VOLCENGINE_VOICE_GROUPS];
-    return names
-      .map((name) => ({ name, items: filtered.filter((opt) => opt.group === name) }))
-      .filter((g) => g.items.length > 0);
-  }, [filtered]);
-
-  const selected = options.find((opt) => opt.value === value);
-
   return (
-    <div className="relative" ref={containerRef}>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        aria-label={ariaLabel ?? tVoice(locale, "pickerDefaultVoice")}
-        className={cn(
-          "bs-settings-select flex w-[260px] max-w-full items-center justify-between gap-2 text-left",
-          className,
-        )}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="truncate">{selected?.label ?? value}</span>
-        <ChevronDown className="size-3.5 shrink-0 opacity-60" strokeWidth={1.75} />
-      </button>
-      {open ? (
-        <div
-          role="listbox"
-          className="absolute right-0 z-50 mt-1.5 w-[280px] rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 shadow-[var(--shadow-popover)]"
-        >
-          <div className="relative mb-1">
-            <Search
-              className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-[var(--text-tertiary)]"
-              strokeWidth={1.75}
-            />
-            <input
-              ref={searchRef}
-              type="text"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={tVoice(locale, "pickerSearchPlaceholder")}
-              className="bs-settings-input w-full pl-8"
-            />
-          </div>
-          <div className="max-h-[260px] overflow-y-auto overscroll-contain">
-            {filtered.length === 0 ? (
-              <div className="px-2 py-5 text-center text-[12px] text-[var(--text-tertiary)]">
-                {tVoice(locale, "pickerNoMatch")}
-              </div>
-            ) : (
-              groups.map((group) => (
-                <div key={group.name || "auto"} role="group">
-                  {group.name ? (
-                    <div className="px-2 py-1 text-[11px] font-medium text-[var(--text-tertiary)]">
-                      {locale === "zh-CN" ? (VOLCENGINE_GROUP_ZH[group.name] ?? group.name) : group.name}
-                    </div>
-                  ) : null}
-                  {group.items.map((opt) => (
-                    <button
-                      key={opt.value || "auto"}
-                      type="button"
-                      role="option"
-                      aria-selected={opt.value === value}
-                      className={cn(
-                        "flex w-full items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] transition-colors",
-                        opt.value === value
-                          ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
-                          : "text-[var(--text-primary)] hover:bg-[var(--bg-surface-subtle)]",
-                      )}
-                      onClick={() => {
-                        onChange(opt.value);
-                        setOpen(false);
-                        setQuery("");
-                      }}
-                    >
-                      <span className="truncate">{opt.label}</span>
-                      {opt.value === value ? <Check className="size-3.5 shrink-0" /> : null}
-                    </button>
-                  ))}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      ) : null}
-    </div>
+    <Select
+      aria-label={ariaLabel ?? tVoice(locale, "pickerDefaultVoice")}
+      variant={variant}
+      className={cn(variant === "default" && "w-[260px] max-w-full", className)}
+      contentClassName="w-[280px]"
+      align="end"
+      value={value}
+      options={options}
+      searchable
+      searchPlaceholder={tVoice(locale, "pickerSearchPlaceholder")}
+      emptyText={tVoice(locale, "pickerNoMatch")}
+      onValueChange={onChange}
+    />
   );
 }
 
@@ -283,6 +185,7 @@ export function BotProviderVoiceSelect({
   value,
   defaultVoiceId,
   locale,
+  variant = "default",
   className,
   onChange,
 }: {
@@ -290,6 +193,7 @@ export function BotProviderVoiceSelect({
   value: string;
   defaultVoiceId: string;
   locale: Locale;
+  variant?: SelectProps["variant"];
   className?: string;
   onChange: (value: string) => void;
 }) {
@@ -298,6 +202,7 @@ export function BotProviderVoiceSelect({
     return (
       <VolcengineVoiceSelect
         automaticLabel={automaticLabel}
+        variant={variant}
         className={className}
         defaultVoiceId={defaultVoiceId}
         locale={locale}
@@ -309,6 +214,7 @@ export function BotProviderVoiceSelect({
   return (
     <ProviderVoiceSelect
       automaticLabel={automaticLabel}
+      variant={variant}
       className={className}
       defaultVoiceId={defaultVoiceId}
       locale={locale}

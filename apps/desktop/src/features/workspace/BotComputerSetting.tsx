@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Select, type SelectOption } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -76,16 +77,37 @@ export function BotComputerSetting({
       selected.status === "degraded" ||
       selected.status === "unavailable");
 
+  const computerOptions = useMemo<SelectOption[]>(() => {
+    const list: SelectOption[] = [
+      {
+        value: "",
+        label: defaultComputer
+          ? tv("botSettingsComputerFollowDefaultNamed", { name: defaultComputer.name })
+          : t("botSettingsComputerFollowDefault"),
+      },
+    ];
+    for (const comp of computers) {
+      const online = comp.lifecycleState === "ready" && comp.status === "ready";
+      list.push({
+        value: comp.id,
+        label: `${comp.name} (${online ? t("botSettingsComputerOnline") : t("botSettingsComputerOffline")})`,
+      });
+    }
+    return list;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [computers, defaultComputer, locale]);
+
   return (
     <div className="bs-inspector-settings-group">
       <h3 className="bs-inspector-settings-heading">{t("botSettingsComputerSection")}</h3>
-      <select
+      <Select
+        variant="inspector"
         aria-label={t("botSettingsComputerSection")}
-        className="bs-inspector-select"
         disabled={saving}
         value={assignedComputerId ?? ""}
-        onChange={async (event) => {
-          const next = event.target.value.trim() || null;
+        options={computerOptions}
+        onValueChange={async (rawValue) => {
+          const next = rawValue.trim() || null;
           setSaving(true);
           setError(null);
           try {
@@ -100,21 +122,7 @@ export function BotComputerSetting({
             setSaving(false);
           }
         }}
-      >
-        <option value="">
-          {defaultComputer
-            ? tv("botSettingsComputerFollowDefaultNamed", { name: defaultComputer.name })
-            : t("botSettingsComputerFollowDefault")}
-        </option>
-        {computers.map((comp) => {
-          const online = comp.lifecycleState === "ready" && comp.status === "ready";
-          return (
-            <option key={comp.id} value={comp.id}>
-              {comp.name} ({online ? t("botSettingsComputerOnline") : t("botSettingsComputerOffline")})
-            </option>
-          );
-        })}
-      </select>
+      />
 
       {boundOffline && selected && (
         <p
