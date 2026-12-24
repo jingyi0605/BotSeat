@@ -808,4 +808,126 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
     expect(await screen.findByTestId("identity-history-dialog")).toBeTruthy();
     expect(await screen.findByText("Keep responses concise.")).toBeTruthy();
   });
+
+  it("renders empty identity history cleanly without a stuck loading spinner", async () => {
+    const bot = makeBot();
+    const api = makeMockApi({
+      listBotIdentityRevisions: vi.fn().mockResolvedValue([]),
+      getBotIdentityRevision: vi.fn(),
+    });
+    render(
+      <TooltipProvider>
+        <IdentityHistoryDialog api={api} bot={bot} locale="en-US" open onOpenChange={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    const dialog = await screen.findByTestId("identity-history-dialog");
+    expect(await screen.findByText("No identity history yet.")).toBeTruthy();
+    expect(dialog.querySelector(".bs-spinner")).toBeNull();
+    expect(api.getBotIdentityRevision).not.toHaveBeenCalled();
+    expect((screen.getByTestId("identity-restore-this-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("stops spinning on identity history load errors and recovers on retry", async () => {
+    const bot = makeBot();
+    const listMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValueOnce([
+        {
+          id: "rev-agent",
+          botId: "bot-1",
+          source: "agent",
+          content: "Always reply with bullet points.\nAdded by bot.",
+          charCount: 46,
+          createdAt: "2026-12-24T01:00:00Z",
+        },
+      ]);
+    const api = makeMockApi({
+      listBotIdentityRevisions: listMock,
+      getBotIdentityRevision: vi.fn().mockResolvedValue({
+        id: "rev-agent",
+        botId: "bot-1",
+        source: "agent",
+        content: "Always reply with bullet points.\nAdded by bot.",
+        charCount: 46,
+        createdAt: "2026-12-24T01:00:00Z",
+      }),
+    });
+    render(
+      <TooltipProvider>
+        <IdentityHistoryDialog api={api} bot={bot} locale="en-US" open onOpenChange={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    const dialog = await screen.findByTestId("identity-history-dialog");
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByText("No identity history yet.")).toBeNull();
+    expect(dialog.querySelector(".bs-spinner")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Added by bot.")).toBeTruthy();
+    expect(screen.getByText("Bot")).toBeTruthy();
+  });
+
+  it("stops spinning when revision detail fails to load", async () => {
+    const bot = makeBot();
+    const api = makeMockApi({
+      getBotIdentityRevision: vi.fn().mockRejectedValue(new Error("detail failed")),
+    });
+    render(
+      <TooltipProvider>
+        <IdentityHistoryDialog api={api} bot={bot} locale="en-US" open onOpenChange={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    const dialog = await screen.findByTestId("identity-history-dialog");
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(dialog.querySelector(".bs-spinner")).toBeNull();
+    expect((screen.getByTestId("identity-restore-this-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("stops spinning when revision detail fails or event previous revision is unavailable", async () => {
+    const bot = makeBot({ instructions: "Current identity" });
+    const api = makeMockApi({
+      getBotIdentityRevision: vi.fn().mockImplementation(async (_botId, revId) => {
+        if (revId === "rev-missing") throw new Error("not found");
+        return {
+          id: "rev-2",
+          botId: "bot-1",
+          source: "agent",
+          content: "Revised identity text",
+          charCount: 21,
+          createdAt: "2026-12-24T01:00:00Z",
+        };
+      }),
+    });
+    render(
+      <TooltipProvider>
+        <IdentityHistoryDialog
+          api={api}
+          bot={bot}
+          locale="en-US"
+          open
+          onOpenChange={vi.fn()}
+          event={{
+            revisionId: "rev-2",
+            previousRevisionId: "rev-missing",
+            source: "agent",
+            charCount: 21,
+          }}
+        />
+      </TooltipProvider>,
+    );
+
+    const dialog = await screen.findByTestId("identity-history-dialog");
+    expect(await screen.findByText("Previous identity version is no longer available.")).toBeTruthy();
+    expect(await screen.findByText("Revised identity text")).toBeTruthy();
+    expect(screen.queryByText("Identical to the compared version.")).toBeNull();
+    expect(dialog.querySelector(".bs-spinner")).toBeNull();
+    expect((screen.getByTestId("identity-restore-before-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
 });

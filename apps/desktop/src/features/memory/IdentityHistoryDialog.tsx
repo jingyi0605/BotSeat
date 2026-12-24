@@ -11,7 +11,7 @@ import type {
 } from "../../lib/types";
 
 function revisionSourceKey(source: string): AppMessageKey {
-  if (source === "bot") return "memoryOriginTool";
+  if (source === "bot" || source === "agent") return "memoryOriginTool";
   if (source === "baseline") return "memoryOriginBaseline";
   return "memoryOriginOwner";
 }
@@ -39,13 +39,27 @@ export function IdentityHistoryDialog({
   const tv = (key: AppMessageKey, vars: Record<string, string | number>) =>
     translateVars(locale, key, vars);
 
-  const [revisions, setRevisions] = useState<BotIdentityRevision[]>([]);
-  const [loadingList, setLoadingList] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(event?.revisionId ?? null);
-  const [previousContent, setPreviousContent] = useState<string | null>(
-    event && event.previousRevisionId === null ? "" : null,
-  );
-  const [detail, setDetail] = useState<BotIdentityRevision | null>(null);
+  const [listState, setListState] = useState<{
+    botId: string;
+    items: BotIdentityRevision[];
+    loaded: boolean;
+    loading: boolean;
+    failed: boolean;
+  }>({ botId: bot.id, items: [], loaded: false, loading: false, failed: false });
+  const [userSelection, setUserSelection] = useState<{
+    scopeKey: string;
+    id: string;
+  } | null>(null);
+  const [previousState, setPreviousState] = useState<{
+    key: string;
+    content: string | null;
+    failed: boolean;
+  }>({ key: "", content: null, failed: false });
+  const [detailState, setDetailState] = useState<{
+    key: string;
+    revision: BotIdentityRevision | null;
+    failed: boolean;
+  }>({ key: "", revision: null, failed: false });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
@@ -62,27 +76,83 @@ export function IdentityHistoryDialog({
     setRestoredOverride((prev) => (prev && prev.base !== botInstructions ? null : prev));
   }, [botInstructions]);
 
+  const sameBotList = listState.botId === bot.id;
+  const revisions = sameBotList ? listState.items : [];
+  const listFailed = sameBotList && listState.failed;
+  const loadingList =
+    Boolean(open && api?.listBotIdentityRevisions) &&
+    (sameBotList ? listState.loading || (!listState.loaded && !listState.failed) : true);
+
+  const scopeKey = `${bot.id}:${event?.revisionId ?? ""}`;
+  const selectedId = useMemo(() => {
+    if (userSelection && userSelection.scopeKey === scopeKey) {
+      if (
+        userSelection.id === event?.revisionId ||
+        revisions.some((r) => r.id === userSelection.id) ||
+        loadingList
+      ) {
+        return userSelection.id;
+      }
+    }
+    return event?.revisionId ?? revisions[0]?.id ?? null;
+  }, [userSelection, scopeKey, event?.revisionId, revisions, loadingList]);
+
+  const detailKey = selectedId ? `${bot.id}:${selectedId}:${refreshSeq}` : "";
+  const detail = detailKey && detailState.key === detailKey ? detailState.revision : null;
+  const detailFailed = Boolean(detailKey) && detailState.key === detailKey && detailState.failed;
+  const loadingDetail =
+    Boolean(open && selectedId && api?.getBotIdentityRevision) && !detail && !detailFailed;
+
+  const previousKey = event?.previousRevisionId
+    ? `${bot.id}:${event.previousRevisionId}:${refreshSeq}`
+    : "";
+  const previousContent = !event
+    ? null
+    : !event.previousRevisionId
+      ? ""
+      : previousState.key === previousKey
+        ? previousState.content
+        : null;
+  const previousFailed =
+    Boolean(previousKey) && previousState.key === previousKey && previousState.failed;
+  const loadingPrevious =
+    Boolean(open && event?.previousRevisionId && api?.getBotIdentityRevision) &&
+    previousContent === null &&
+    !previousFailed;
+
   useEffect(() => {
     if (!open || !api?.listBotIdentityRevisions) return;
     let cancelled = false;
-    setLoadingList(true);
+    setListState((prev) => ({
+      botId: bot.id,
+      items: prev.botId === bot.id ? prev.items : [],
+      loaded: prev.botId === bot.id ? prev.loaded : false,
+      loading: true,
+      failed: false,
+    }));
     setError(null);
     void api
       .listBotIdentityRevisions(bot.id)
       .then((list) => {
         if (cancelled) return;
-        setRevisions(list);
-        setSelectedId((prev) =>
-          prev === event?.revisionId || list.some((r) => r.id === prev)
-            ? prev
-            : (event?.revisionId ?? list[0]?.id ?? null),
-        );
+        setListState({
+          botId: bot.id,
+          items: list,
+          loaded: true,
+          loading: false,
+          failed: false,
+        });
       })
       .catch(() => {
-        if (!cancelled) setError(t("identityHistoryLoadFailed"));
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingList(false);
+        if (cancelled) return;
+        setListState((prev) => ({
+          botId: bot.id,
+          items: prev.botId === bot.id ? prev.items : [],
+          loaded: prev.botId === bot.id ? prev.loaded : false,
+          loading: false,
+          failed: true,
+        }));
+        setError(t("identityHistoryLoadFailed"));
       });
     return () => {
       cancelled = true;
@@ -91,20 +161,19 @@ export function IdentityHistoryDialog({
   }, [api, open, bot.id, botInstructions, refreshSeq, event?.revisionId]);
 
   useEffect(() => {
-    if (!open || !event) return;
-    if (!event.previousRevisionId) {
-      setPreviousContent("");
-      return;
-    }
-    if (!api?.getBotIdentityRevision) return;
+    if (!open || !event?.previousRevisionId || !api?.getBotIdentityRevision) return;
+    const key = `${bot.id}:${event.previousRevisionId}:${refreshSeq}`;
     let cancelled = false;
     void api
       .getBotIdentityRevision(bot.id, event.previousRevisionId)
       .then((rev) => {
-        if (!cancelled) setPreviousContent(rev.content);
+        if (cancelled) return;
+        setPreviousState({ key, content: rev.content, failed: false });
       })
       .catch(() => {
-        if (!cancelled) setError(t("identityHistoryPrevUnavailable"));
+        if (cancelled) return;
+        setPreviousState({ key, content: null, failed: true });
+        setError(t("identityHistoryPrevUnavailable"));
       });
     return () => {
       cancelled = true;
@@ -114,15 +183,18 @@ export function IdentityHistoryDialog({
 
   useEffect(() => {
     if (!open || !selectedId || !api?.getBotIdentityRevision) return;
+    const key = `${bot.id}:${selectedId}:${refreshSeq}`;
     let cancelled = false;
-    setDetail(null);
     void api
       .getBotIdentityRevision(bot.id, selectedId)
       .then((rev) => {
-        if (!cancelled) setDetail(rev);
+        if (cancelled) return;
+        setDetailState({ key, revision: rev, failed: false });
       })
       .catch(() => {
-        if (!cancelled) setError(t("identityHistoryLoadFailed"));
+        if (cancelled) return;
+        setDetailState({ key, revision: null, failed: true });
+        setError(t("identityHistoryLoadFailed"));
       });
     return () => {
       cancelled = true;
@@ -133,12 +205,12 @@ export function IdentityHistoryDialog({
   const eventSelected = Boolean(event && selectedId === event.revisionId);
 
   const diffLines = useMemo(() => {
-    if (!detail || detail.id !== selectedId) return [];
+    if (!detail) return [];
     if (eventSelected) {
       return previousContent === null ? [] : diffIdentityLines(previousContent, detail.content);
     }
     return diffIdentityLines(detail.content, current);
-  }, [detail, selectedId, eventSelected, previousContent, current]);
+  }, [detail, eventSelected, previousContent, current]);
 
   const handleRestore = async (revisionId: string | null) => {
     if (busy || !api) return;
@@ -197,7 +269,7 @@ export function IdentityHistoryDialog({
             variant={eventSelected ? "secondary" : "primary"}
             size="sm"
             loading={busy}
-            disabled={!detail || detail.id !== selectedId || detail.content === current}
+            disabled={!detail || detail.content === current}
             onClick={() => detail && void handleRestore(detail.id)}
             data-testid="identity-restore-this-btn"
           >
@@ -216,78 +288,121 @@ export function IdentityHistoryDialog({
           </div>
         )}
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden sm:grid-cols-[minmax(160px,1fr)_minmax(0,2fr)]">
-          <div className="flex flex-col gap-1 overflow-y-auto pr-1">
-            {loadingList ? (
-              <div className="flex justify-center py-6">
-                <Spinner size={16} />
-              </div>
-            ) : revisions.length === 0 ? (
-              <p className="py-6 text-center text-caption text-[var(--text-tertiary)]">
+        {loadingList && revisions.length === 0 && !selectedId ? (
+          <div className="flex flex-1 items-center justify-center py-10">
+            <Spinner size={18} />
+          </div>
+        ) : revisions.length === 0 && !selectedId ? (
+          !listFailed && (
+            <div className="flex flex-1 items-center justify-center py-10">
+              <p className="text-center text-caption text-[var(--text-tertiary)]">
                 {t("identityHistoryEmpty")}
               </p>
-            ) : (
-              revisions.map((rev) => {
-                const active = rev.id === selectedId;
-                return (
-                  <button
-                    key={rev.id}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setSelectedId(rev.id)}
-                    className={`flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] px-2.5 py-2 text-left text-caption transition-colors ${
-                      active
-                        ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
-                        : "hover:bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    <span className="font-medium text-[var(--text-primary)]">
-                      {t(revisionSourceKey(rev.source))}
-                    </span>
-                    <span className="text-[11px] text-[var(--text-tertiary)]">
-                      {new Date(rev.createdAt).toLocaleString(locale)}
-                    </span>
-                    <span className="text-[11px] text-[var(--text-secondary)]">
-                      {tv("identityHistoryCharCount", { count: rev.charCount })}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
+            </div>
+          )
+        ) : (
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden sm:grid-cols-[minmax(160px,1fr)_minmax(0,2fr)]">
+            <div className="flex flex-col gap-1 overflow-y-auto pr-1">
+              {loadingList && revisions.length === 0 ? (
+                <div className="flex justify-center py-6">
+                  <Spinner size={16} />
+                </div>
+              ) : revisions.length === 0 ? (
+                !listFailed && (
+                  <p className="py-6 text-center text-caption text-[var(--text-tertiary)]">
+                    {t("identityHistoryEmpty")}
+                  </p>
+                )
+              ) : (
+                revisions.map((rev) => {
+                  const active = rev.id === selectedId;
+                  return (
+                    <button
+                      key={rev.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setError(null);
+                        setUserSelection({ scopeKey, id: rev.id });
+                      }}
+                      className={`flex w-full flex-col gap-0.5 rounded-[var(--radius-md)] px-2.5 py-2 text-left text-caption transition-colors ${
+                        active
+                          ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                          : "hover:bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {t(revisionSourceKey(rev.source))}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-tertiary)]">
+                        {new Date(rev.createdAt).toLocaleString(locale)}
+                      </span>
+                      <span className="text-[11px] text-[var(--text-secondary)]">
+                        {tv("identityHistoryCharCount", { count: rev.charCount })}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
 
-          <div className="min-h-0 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-[12px] leading-relaxed">
-            {detail && detail.id === selectedId ? (
-              diffLines.length > 0 ? (
-                diffLines.map((line, index) => (
-                  <div
-                    key={index}
-                    className={`whitespace-pre-wrap break-words rounded px-1.5 py-0.5 ${
-                      line.kind === "added"
-                        ? "bg-[var(--status-success-bg)] text-[var(--status-success-text)]"
-                        : line.kind === "removed"
-                          ? "bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]"
-                          : "text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <span className="mr-2 select-none opacity-75">
-                      {line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "}
-                    </span>
-                    {line.text || "\u00a0"}
-                  </div>
-                ))
+            <div className="min-h-0 overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-[12px] leading-relaxed">
+              {loadingDetail || (eventSelected && loadingPrevious) ? (
+                <div className="flex justify-center py-8">
+                  <Spinner size={16} />
+                </div>
+              ) : detail ? (
+                eventSelected && previousContent === null ? (
+                  detail.content ? (
+                    detail.content.split("\n").map((line, index) => (
+                      <div
+                        key={index}
+                        className="whitespace-pre-wrap break-words rounded px-1.5 py-0.5 text-[var(--text-primary)]"
+                      >
+                        <span className="mr-2 select-none opacity-75"> </span>
+                        {line || "\u00a0"}
+                      </div>
+                    ))
+                  ) : (
+                    <p className="py-6 text-center font-sans text-caption text-[var(--text-tertiary)]">
+                      {t("identityHistoryPrevUnavailable")}
+                    </p>
+                  )
+                ) : diffLines.length > 0 ? (
+                  diffLines.map((line, index) => (
+                    <div
+                      key={index}
+                      className={`whitespace-pre-wrap break-words rounded px-1.5 py-0.5 ${
+                        line.kind === "added"
+                          ? "bg-[var(--status-success-bg)] text-[var(--status-success-text)]"
+                          : line.kind === "removed"
+                            ? "bg-[var(--status-danger-bg)] text-[var(--status-danger-text)]"
+                            : "text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span className="mr-2 select-none opacity-75">
+                        {line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "}
+                      </span>
+                      {line.text || "\u00a0"}
+                    </div>
+                  ))
+                ) : (
+                  <p className="py-6 text-center font-sans text-caption text-[var(--text-tertiary)]">
+                    {t("identityHistoryNoDiff")}
+                  </p>
+                )
+              ) : detailFailed ? (
+                <p className="py-6 text-center font-sans text-caption text-[var(--status-danger-text)]">
+                  {t("identityHistoryLoadFailed")}
+                </p>
               ) : (
                 <p className="py-6 text-center font-sans text-caption text-[var(--text-tertiary)]">
-                  {t("identityHistoryNoDiff")}
+                  {t("identityHistoryEmpty")}
                 </p>
-              )
-            ) : (
-              <div className="flex justify-center py-8">
-                <Spinner size={16} />
-              </div>
-            )}
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </Modal>
   );
