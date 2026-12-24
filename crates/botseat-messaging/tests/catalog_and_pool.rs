@@ -746,6 +746,7 @@ async fn opencode_inference_discovery_and_stream_send_official_headers_and_paths
             },
             extra_headers,
             fallback_record: None,
+            cache_hints: None,
         })
         .await
         .unwrap();

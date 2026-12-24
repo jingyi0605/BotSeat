@@ -539,6 +539,7 @@ pub async fn test_inference_settings(
                 auth,
                 extra_headers,
                 fallback_record: None,
+                cache_hints: None,
             })
             .await;
 

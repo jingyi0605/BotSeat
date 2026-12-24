@@ -16,14 +16,19 @@ use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::RunItemKind;
 use botseat_core::models::RunItem;
 use botseat_core::new_uuid_v7;
+use botseat_core::prompt_sections::repair_lenient_tool_arguments;
 use botseat_core::sandbox::{
     EndTurnHoldTracker, SandboxExecRequest, SandboxFsOp, SettledToolCall, ToolCallRecord,
     compute_output_token_budget, normalize_tool_arguments, settle_interrupted_tool_calls,
     wrap_untrusted_tool_output,
 };
+use botseat_core::tool_contracts::{
+    ToolContractRegistry, canonical_json_string, is_strictly_read_only_tool, sha256_short_hex,
+};
 use botseat_db::RuntimeRepo;
 use botseat_messaging::{MessageImage, inspect_image_for_vision};
 use chrono::Utc;
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -36,7 +41,10 @@ use crate::sandbox::{AgentHomeStore, SandboxExecutionDriver, SandboxInstanceHand
 
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 const WEB_FETCH_MAX_BYTES: usize = 512 * 1024;
-pub const DISCOVER_TOOLS_NAME: &str = "DiscoverTools";
+pub const FIND_TOOLS_NAME: &str = "FindTools";
+pub const CALL_TOOL_NAME: &str = "CallTool";
+/// Backwards-compatible alias pointing to `FindTools`.
+pub const DISCOVER_TOOLS_NAME: &str = FIND_TOOLS_NAME;
 
 pub fn default_tool_parameters() -> Value {
     json!({
@@ -58,595 +66,157 @@ pub struct ToolDescriptor {
     pub untrusted_output: bool,
 }
 
-/// Dynamic tool catalog supporting core static tools + lazy category discovery (`DiscoverTools`)
-/// and automatic sandbox-tool hiding when `BOTSEAT_SANDBOX_PROVIDER=none`.
+/// Metadata for a Tier 3 dynamic namespace (builtin or MCP).
+#[derive(Debug, Clone)]
+pub struct DynamicNamespaceMeta {
+    pub source: String,
+    pub status: String,
+    pub status_message: Option<String>,
+    pub description: String,
+}
+
+/// Static three-tier tool catalog (`Spec 004.2`):
+/// - `static_tools`: immutable Tier 1 direct tools exposed in top-level `tools`
+/// - `lazy_namespaces`: Tier 2/3 dynamic namespaces queried via `FindTools` and invoked via `CallTool`
+///   without EVER mutating top-level `tools` mid-turn or mid-epoch.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicToolCatalog {
     static_tools: Vec<ToolDescriptor>,
     lazy_namespaces: BTreeMap<String, Vec<ToolDescriptor>>,
-    lazy_namespace_descriptions: BTreeMap<String, String>,
-    discovered_namespaces: BTreeSet<String>,
-    discovered_order: Vec<String>,
+    lazy_namespace_meta: BTreeMap<String, DynamicNamespaceMeta>,
 }
 
-fn tool_discover_tools() -> ToolDescriptor {
+fn tool_find_tools() -> ToolDescriptor {
+    let reg = ToolContractRegistry::global();
+    if let Some(c) = reg.contract(FIND_TOOLS_NAME) {
+        return ToolDescriptor {
+            name: c.name.clone(),
+            namespace: "core".into(),
+            description: c.description.clone(),
+            parameters: c.input_schema.clone(),
+            requires_sandbox: false,
+            untrusted_output: false,
+        };
+    }
     ToolDescriptor {
-        name: DISCOVER_TOOLS_NAME.into(),
+        name: FIND_TOOLS_NAME.into(),
         namespace: "core".into(),
-        description: "Load full parameter schemas for one or more specialized tool categories listed in <available_tool_categories>. Call this only when the current request needs tools from those categories; once loaded, those tools become directly callable in the next step.".into(),
+        description: "Discover full parameter schemas for dynamic namespaces or tools without mutating top-level tools.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "categories": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "minItems": 1,
-                    "description": "One or more category names from <available_tool_categories> to load (e.g. [\"workspace_admin\"] or [\"memory\", \"tasks_ui\"])"
-                }
-            },
-            "required": ["categories"]
+                "namespace": { "type": "string" },
+                "toolName": { "type": "string" },
+                "query": { "type": "string" }
+            }
         }),
         requires_sandbox: false,
         untrusted_output: false,
     }
 }
 
+fn tool_call_tool() -> ToolDescriptor {
+    let reg = ToolContractRegistry::global();
+    if let Some(c) = reg.contract(CALL_TOOL_NAME) {
+        return ToolDescriptor {
+            name: c.name.clone(),
+            namespace: "core".into(),
+            description: c.description.clone(),
+            parameters: c.input_schema.clone(),
+            requires_sandbox: false,
+            untrusted_output: false,
+        };
+    }
+    ToolDescriptor {
+        name: CALL_TOOL_NAME.into(),
+        namespace: "core".into(),
+        description: "Invoke any tool in a dynamic namespace ('builtin', 'browser', 'desktop', 'group_ops', 'enterprise', or MCP namespace).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "namespace": { "type": "string" },
+                "toolName": { "type": "string" },
+                "arguments": { "type": "object" }
+            },
+            "required": ["namespace", "toolName"]
+        }),
+        requires_sandbox: false,
+        untrusted_output: false,
+    }
+}
+
+fn default_contract_tool(
+    name: &str,
+    namespace: &str,
+    requires_sandbox: bool,
+    untrusted_output: bool,
+) -> ToolDescriptor {
+    let reg = ToolContractRegistry::global();
+    let contract = reg.contract(name).unwrap_or_else(|| {
+        panic!("Default tool contract '{name}' missing from assets/tool_contracts.json")
+    });
+    ToolDescriptor {
+        name: contract.name.clone(),
+        namespace: namespace.to_owned(),
+        description: contract.description.clone(),
+        parameters: contract.input_schema.clone(),
+        requires_sandbox,
+        untrusted_output,
+    }
+}
+
 impl DynamicToolCatalog {
+    /// Build the default static Tier 1 + Tier 3 browser/desktop catalog strictly from the
+    /// single-source-of-truth `ToolContractRegistry::global()` (`Spec 004.2` §3.1).
     pub fn with_defaults() -> Self {
         let mut catalog = Self {
             static_tools: vec![
-                ToolDescriptor {
-                    name: "SendToUser".into(),
-                    namespace: "core".into(),
-                    description: "Send a message, downloadable file, desktop job request or structured card directly to the active channel".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "type": {
-                                "type": "string",
-                                "enum": ["text", "file", "desktop_job", "presentation", "question", "secret"],
-                                "description": "Use file for direct attachments without sandbox; desktop_job only in a private chat for sandboxed local Python or LibreOffice. Default text. Use `presentation` (requires `presentation`), `question` (requires `prompt`, optional `options`/`multiSelect`), or `secret` (requires `name`, `prompt`)."
-                            },
-                            "fileName": {"type":"string","description":"Output basename including extension for file or desktop_job."},
-                            "content": {"type":"string","description":"Full UTF-8 content for md, txt, json, csv, html, docx. For native Word formatting use #, ## or ### headings, - or 1. list items, and pipe tables with a |---|---| separator row."},
-                            "sheets": {"type":"array","description":"For xlsx: worksheets with name and rows of scalar values. First row is the header.","items":{"type":"object","properties":{"name":{"type":"string"},"rows":{"type":"array","items":{"type":"array","items":{}}}},"required":["name","rows"]}},
-                            "slides":{"type":"array","description":"For pptx: one title and newline-separated body per slide.","items":{"type":"object","properties":{"title":{"type":"string"},"body":{"type":"string"}},"required":["title","body"]}},
-                            "engine":{"type":"string","enum":["python","libreoffice"],"description":"For desktop_job. LibreOffice converts one input to pdf, png, docx, xlsx, pptx, odt, ods or odp."},
-                            "script":{"type":"string","description":"Only for Python. Read files by their input names in cwd. Write one file to the path in sys.argv[1]. No installation or unrelated actions."},
-                            "inputs":{"type":"array","description":"For desktop_job: files attached in this chat. Use their exact names and hashes.","items":{"type":"object","properties":{"fileName":{"type":"string"},"sha256":{"type":"string"}},"required":["fileName","sha256"]}},
-                            "text": {
-                                "type": "string",
-                                "description": "Message body for text delivery, or an optional caption for a file."
-                            },
-                            "presentation": {
-                                "type": "object",
-                                "description": "Structured presentation v1 payload (`{ version: 1, title?, places?, blocks: [...] }`) when `type` is `presentation`"
-                            },
-                            "prompt": {
-                                "type": "string",
-                                "description": "Prompt text for `question` or `secret` cards"
-                            },
-                            "options": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Optional answer choices for `question` cards"
-                            },
-                            "multiSelect": {
-                                "type": "boolean",
-                                "description": "Whether multiple choices can be selected in a `question` card"
-                            },
-                            "name": {
-                                "type": "string",
-                                "description": "Secret credential identifier when `type` is `secret`"
-                            }
-                        }
-                    }),
-                    requires_sandbox: false,
-                    untrusted_output: false,
-                },
-                ToolDescriptor {
-                    name: "WebFetch".into(),
-                    namespace: "web".into(),
-                    description: "Fetch remote HTTP/HTTPS web page or image content. Image URLs (png, jpg, webp, gif) are returned inline with pixel dimensions so you can inspect them.".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "url": {
-                                "type": "string",
-                                "description": "Full http:// or https:// URL to fetch"
-                            }
-                        },
-                        "required": ["url"]
-                    }),
-                    requires_sandbox: false,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "WebSearch".into(),
-                    namespace: "web".into(),
-                    description: "Search public web results using configured search providers"
-                        .into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query string"
-                            },
-                            "maxResults": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": 20,
-                                "description": "Maximum number of results to return (default 5)"
-                            }
-                        },
-                        "required": ["query"]
-                    }),
-                    requires_sandbox: false,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "Shell".into(),
-                    namespace: "sandbox".into(),
-                    description: "Execute a shell command inside the bot's cloud computer sandbox"
-                        .into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "command": {
-                                "type": "string",
-                                "description": "Shell command to execute"
-                            },
-                            "cwd": {
-                                "type": "string",
-                                "description": "Optional working directory inside the sandbox"
-                            },
-                            "timeoutMs": {
-                                "type": "integer",
-                                "minimum": 1000,
-                                "description": "Optional command timeout in milliseconds"
-                            }
-                        },
-                        "required": ["command"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: false,
-                },
-                ToolDescriptor {
-                    name: "ReadFile".into(),
-                    namespace: "sandbox".into(),
-                    description: "Read a file from the sandbox workspace. Image files (png, jpg, webp, gif) are returned inline with pixel dimensions so you can inspect them.".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Relative or absolute path to read inside the sandbox"
-                            }
-                        },
-                        "required": ["path"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: false,
-                },
-                ToolDescriptor {
-                    name: "WriteFile".into(),
-                    namespace: "sandbox".into(),
-                    description: "Write text content to a file in the sandbox workspace".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Relative or absolute path to write inside the sandbox"
-                            },
-                            "content": {
-                                "type": "string",
-                                "description": "Full text content to write"
-                            }
-                        },
-                        "required": ["path", "content"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: false,
-                },
-                ToolDescriptor {
-                    name: "ListDir".into(),
-                    namespace: "sandbox".into(),
-                    description: "List files and directories inside the sandbox workspace".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Directory path to list (defaults to '.')"
-                            }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: false,
-                },
+                default_contract_tool("SendToUser", "core", false, false),
+                default_contract_tool("WebFetch", "web", false, true),
+                default_contract_tool("WebSearch", "web", false, true),
+                default_contract_tool("Shell", "sandbox", true, false),
+                default_contract_tool("ReadFile", "sandbox", true, false),
+                default_contract_tool("WriteFile", "sandbox", true, false),
+                default_contract_tool("ListDir", "sandbox", true, false),
             ],
             ..Self::default()
         };
 
+        let browser_names = [
+            "browser_navigate",
+            "browser_navigate_back",
+            "browser_tabs",
+            "browser_snapshot",
+            "browser_click",
+            "browser_type",
+            "browser_press_key",
+            "browser_fill_form",
+            "browser_select_option",
+            "browser_hover",
+            "browser_drag",
+            "browser_find",
+            "browser_file_upload",
+            "browser_handle_dialog",
+            "browser_console_messages",
+            "browser_wait_for",
+            "browser_take_screenshot",
+            "browser_run_code",
+        ];
         catalog.register_lazy_category(
             "browser",
             "Control the cloud computer sandbox browser (all 18 CDP tools: navigate, back, tabs, snapshot, click, type, press_key, fill_form, select_option, hover, drag, find, file_upload, handle_dialog, console_messages, wait_for, take_screenshot, run_code).",
-            vec![
-                ToolDescriptor {
-                    name: "browser_navigate".into(),
-                    namespace: "browser".into(),
-                    description: "Navigate the sandbox browser to a URL".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "url": {
-                                "type": "string",
-                                "description": "Destination URL to open in the sandbox browser"
-                            }
-                        },
-                        "required": ["url"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_navigate_back".into(),
-                    namespace: "browser".into(),
-                    description: "Go back to the previous page in browser history".into(),
-                    parameters: json!({ "type": "object", "properties": {} }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_tabs".into(),
-                    namespace: "browser".into(),
-                    description: "List, create, select, or close browser tabs".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["list", "new", "create", "close", "select"],
-                                "description": "Tab operation (default list)"
-                            },
-                            "url": { "type": "string", "description": "URL for new tab" },
-                            "targetId": { "type": "string", "description": "Target tab ID to close or select" }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_snapshot".into(),
-                    namespace: "browser".into(),
-                    description:
-                        "Capture an accessibility/DOM snapshot of the current sandbox browser page"
-                            .into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {}
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_click".into(),
-                    namespace: "browser".into(),
-                    description: "Click an element on the current sandbox browser page".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "ref": {
-                                "type": "string",
-                                "description": "Element reference or selector from browser_snapshot"
-                            },
-                            "selector": {
-                                "type": "string",
-                                "description": "Optional CSS selector if ref is not provided"
-                            }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_type".into(),
-                    namespace: "browser".into(),
-                    description: "Type text into an input element on the sandbox browser page"
-                        .into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "ref": {
-                                "type": "string",
-                                "description": "Target input element reference"
-                            },
-                            "selector": {
-                                "type": "string",
-                                "description": "Optional CSS selector"
-                            },
-                            "text": {
-                                "type": "string",
-                                "description": "Text to type"
-                            },
-                            "submit": {
-                                "type": "boolean",
-                                "description": "Whether to press Enter after typing"
-                            }
-                        },
-                        "required": ["text"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_press_key".into(),
-                    namespace: "browser".into(),
-                    description: "Press a keyboard key (e.g. Enter, Escape, Tab, ArrowDown) in the browser".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "key": { "type": "string", "description": "Key name to dispatch" }
-                        },
-                        "required": ["key"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_fill_form".into(),
-                    namespace: "browser".into(),
-                    description: "Fill multiple form fields on the current page in one call".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "fields": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "selector": { "type": "string" },
-                                        "ref": { "type": "string" },
-                                        "value": { "type": "string" }
-                                    }
-                                }
-                            }
-                        },
-                        "required": ["fields"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_select_option".into(),
-                    namespace: "browser".into(),
-                    description: "Select an option in a <select> dropdown element".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "selector": { "type": "string" },
-                            "ref": { "type": "string" },
-                            "value": { "type": "string", "description": "Option value or text to select" }
-                        },
-                        "required": ["value"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_hover".into(),
-                    namespace: "browser".into(),
-                    description: "Move pointer over an element to trigger hover menus or tooltips".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "selector": { "type": "string" },
-                            "ref": { "type": "string" }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_drag".into(),
-                    namespace: "browser".into(),
-                    description: "Drag from one page coordinate or element to another".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "fromX": { "type": "number" },
-                            "fromY": { "type": "number" },
-                            "toX": { "type": "number" },
-                            "toY": { "type": "number" },
-                            "startSelector": { "type": "string" },
-                            "endSelector": { "type": "string" }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_find".into(),
-                    namespace: "browser".into(),
-                    description: "Search for visible text or matching DOM elements on the current page".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "Substring or query to find" },
-                            "selector": { "type": "string", "description": "Optional CSS selector filter" }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_file_upload".into(),
-                    namespace: "browser".into(),
-                    description: "Attach one or more local workspace files to a file input element".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "selector": { "type": "string" },
-                            "files": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "Absolute or workspace-relative file paths"
-                            }
-                        },
-                        "required": ["files"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_handle_dialog".into(),
-                    namespace: "browser".into(),
-                    description: "Accept or dismiss a JavaScript alert, confirm, or prompt dialog".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "accept": { "type": "boolean" },
-                            "promptText": { "type": "string" }
-                        },
-                        "required": ["accept"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_console_messages".into(),
-                    namespace: "browser".into(),
-                    description: "Inspect recent browser console messages and errors".into(),
-                    parameters: json!({ "type": "object", "properties": {} }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_wait_for".into(),
-                    namespace: "browser".into(),
-                    description: "Wait for text, a selector, or a short duration on the current page".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string" },
-                            "selector": { "type": "string" },
-                            "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 30000 }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_take_screenshot".into(),
-                    namespace: "browser".into(),
-                    description: "Take a screenshot of the current sandbox browser page (returned inline for visual inspection)".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "fullPage": {
-                                "type": "boolean",
-                                "description": "Capture the full scrollable page"
-                            }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "browser_run_code".into(),
-                    namespace: "browser".into(),
-                    description: "Run a JavaScript snippet in the active sandbox browser page context and return its JSON result".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "code": {
-                                "type": "string",
-                                "description": "JavaScript expression or async IIFE to evaluate in the page"
-                            }
-                        },
-                        "required": ["code"]
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-            ],
+            browser_names
+                .into_iter()
+                .map(|n| default_contract_tool(n, "browser", true, true))
+                .collect(),
         );
 
         catalog.register_lazy_category(
             "desktop",
             "Observe and control the cloud computer XFCE graphical desktop (Screenshot and Computer mouse/keyboard/app actions).",
             vec![
-                ToolDescriptor {
-                    name: "Screenshot".into(),
-                    namespace: "desktop".into(),
-                    description: "Capture a live PNG screenshot of the cloud computer graphical desktop so you can inspect windows, icons, and dialogs.".into(),
-                    parameters: json!({ "type": "object", "properties": {} }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
-                ToolDescriptor {
-                    name: "Computer".into(),
-                    namespace: "desktop".into(),
-                    description: "Execute one or more graphical desktop actions (move, click, drag, type, key, scroll, open_app, wait, screenshot) on the cloud computer and return an updated desktop screenshot.".into(),
-                    parameters: json!({
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["screenshot", "move", "click", "drag", "type", "key", "scroll", "open_app", "wait"],
-                                "description": "Single action to execute (or use `actions` for a batch)"
-                            },
-                            "actions": {
-                                "type": "array",
-                                "description": "Ordered batch of graphical actions to run before capturing a screenshot",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "action": {
-                                            "type": "string",
-                                            "enum": ["screenshot", "move", "click", "drag", "type", "key", "scroll", "open_app", "wait"]
-                                        },
-                                        "x": { "type": "integer" },
-                                        "y": { "type": "integer" },
-                                        "toX": { "type": "integer" },
-                                        "toY": { "type": "integer" },
-                                        "button": { "type": "integer", "minimum": 1, "maximum": 3 },
-                                        "count": { "type": "integer", "minimum": 1, "maximum": 3 },
-                                        "double": { "type": "boolean" },
-                                        "text": { "type": "string" },
-                                        "key": { "type": "string" },
-                                        "keys": { "type": "array", "items": { "type": "string" } },
-                                        "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                                        "amount": { "type": "integer", "minimum": 1, "maximum": 20 },
-                                        "deltaY": { "type": "integer" },
-                                        "app": { "type": "string", "description": "chromium | thunar | terminal | editor | writer | calc | impress | draw" },
-                                        "waitMs": { "type": "integer", "minimum": 50, "maximum": 10000 }
-                                    },
-                                    "required": ["action"]
-                                }
-                            },
-                            "x": { "type": "integer" },
-                            "y": { "type": "integer" },
-                            "toX": { "type": "integer" },
-                            "toY": { "type": "integer" },
-                            "button": { "type": "integer", "minimum": 1, "maximum": 3 },
-                            "count": { "type": "integer", "minimum": 1, "maximum": 3 },
-                            "double": { "type": "boolean" },
-                            "text": { "type": "string" },
-                            "key": { "type": "string" },
-                            "keys": { "type": "array", "items": { "type": "string" } },
-                            "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                            "amount": { "type": "integer", "minimum": 1, "maximum": 20 },
-                            "deltaY": { "type": "integer" },
-                            "app": { "type": "string" },
-                            "waitMs": { "type": "integer", "minimum": 50, "maximum": 10000 }
-                        }
-                    }),
-                    requires_sandbox: true,
-                    untrusted_output: true,
-                },
+                default_contract_tool("Screenshot", "desktop", true, true),
+                default_contract_tool("Computer", "desktop", true, true),
             ],
         );
 
@@ -667,31 +237,57 @@ impl DynamicToolCatalog {
         description: impl Into<String>,
         tools: Vec<ToolDescriptor>,
     ) {
+        self.register_dynamic_namespace_with_status(
+            namespace,
+            "builtin",
+            "ready",
+            None,
+            description,
+            tools,
+        );
+    }
+
+    /// Register a dynamic namespace (builtin or MCP) including non-ready connection statuses.
+    pub fn register_dynamic_namespace_with_status(
+        &mut self,
+        namespace: impl Into<String>,
+        source: impl Into<String>,
+        status: impl Into<String>,
+        status_message: Option<String>,
+        description: impl Into<String>,
+        mut tools: Vec<ToolDescriptor>,
+    ) {
         let ns = namespace.into();
-        if tools.is_empty() {
+        let status_str = status.into();
+        if status_str == "ready" && tools.is_empty() {
             self.lazy_namespaces.remove(&ns);
-            self.lazy_namespace_descriptions.remove(&ns);
+            self.lazy_namespace_meta.remove(&ns);
             return;
         }
-        let desc = description.into();
-        if !desc.trim().is_empty() {
-            self.lazy_namespace_descriptions.insert(ns.clone(), desc);
-        }
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        self.lazy_namespace_meta.insert(
+            ns.clone(),
+            DynamicNamespaceMeta {
+                source: source.into(),
+                status: status_str,
+                status_message,
+                description: description.into(),
+            },
+        );
         self.lazy_namespaces.insert(ns, tools);
     }
 
-    pub fn discover_namespace(&mut self, namespace: &str) -> usize {
-        if let Some(list) = self.lazy_namespaces.get(namespace) {
-            if self.discovered_namespaces.insert(namespace.to_owned()) {
-                self.discovered_order.push(namespace.to_owned());
-            }
-            list.len()
-        } else {
-            0
-        }
+    pub fn is_mcp_namespace(&self, namespace: &str) -> bool {
+        self.lazy_namespace_meta
+            .get(namespace)
+            .is_some_and(|m| m.source == "mcp")
     }
 
-    /// Return all lazy categories that have at least one eligible tool in this turn.
+    pub fn namespace_meta(&self, namespace: &str) -> Option<&DynamicNamespaceMeta> {
+        self.lazy_namespace_meta.get(namespace)
+    }
+
+    /// Return all dynamic namespaces that have at least one eligible tool (or a non-ready MCP status).
     pub fn available_categories(
         &self,
         sandbox_enabled: bool,
@@ -700,6 +296,8 @@ impl DynamicToolCatalog {
         self.lazy_namespaces
             .iter()
             .filter_map(|(ns, tools)| {
+                let meta = self.lazy_namespace_meta.get(ns);
+                let non_ready_mcp = meta.is_some_and(|m| m.source == "mcp" && m.status != "ready");
                 let count = tools
                     .iter()
                     .filter(|t| {
@@ -707,84 +305,262 @@ impl DynamicToolCatalog {
                             && allowed.is_none_or(|a| a.contains(&t.name))
                     })
                     .count();
-                if count == 0 {
+                if count == 0 && !non_ready_mcp {
                     return None;
                 }
-                let desc = self
-                    .lazy_namespace_descriptions
-                    .get(ns)
-                    .cloned()
-                    .unwrap_or_default();
+                let desc = meta.map(|m| m.description.clone()).unwrap_or_default();
                 Some((ns.clone(), desc, count))
             })
             .collect()
     }
 
-    /// Return names of lazy categories that have eligible tools and are not yet unlocked.
-    pub fn undiscovered_category_names(
-        &self,
-        sandbox_enabled: bool,
-        allowed: Option<&BTreeSet<String>>,
-    ) -> Vec<String> {
-        self.available_categories(sandbox_enabled, allowed)
-            .into_iter()
-            .filter(|(ns, _, _)| !self.discovered_namespaces.contains(ns))
-            .map(|(ns, _, _)| ns)
-            .collect()
+    /// Find a dynamic tool by `(namespace, tool_name)` (or fallback by exact tool name if namespace is omitted).
+    pub fn find_dynamic_tool(&self, namespace: &str, tool_name: &str) -> Option<&ToolDescriptor> {
+        if !namespace.is_empty()
+            && let Some(list) = self.lazy_namespaces.get(namespace)
+            && let Some(found) = list.iter().find(|t| t.name == tool_name)
+        {
+            return Some(found);
+        }
+        self.lazy_namespaces
+            .values()
+            .flatten()
+            .find(|t| t.name == tool_name)
     }
 
-    /// Unlock one or more lazy categories, returning `(unlocked, not_found)`.
-    #[allow(clippy::type_complexity)]
-    pub fn discover_categories(
-        &mut self,
-        categories: &[String],
+    /// Serve a `FindTools` lookup entirely via tail `tool_result` without EVER modifying top-level `tools`.
+    /// Returns `(json_text, Option<(delivered_namespace, namespace_sha)>)`.
+    pub fn handle_find_tools(
+        &self,
+        args: &Value,
         sandbox_enabled: bool,
         allowed: Option<&BTreeSet<String>>,
-    ) -> (Vec<(String, Vec<(String, String)>)>, Vec<String>) {
-        let mut unlocked = Vec::new();
-        let mut not_found = Vec::new();
-        let mut seen = BTreeSet::new();
+        already_visible_in_history: &BTreeMap<String, String>,
+    ) -> (String, Option<(String, String)>) {
+        let req_ns = args
+            .get("namespace")
+            .or_else(|| args.get("category"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_tool = args
+            .get("toolName")
+            .or_else(|| args.get("tool"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_query = args
+            .get("query")
+            .or_else(|| args.get("pattern"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        for raw in categories {
-            let ns = raw.trim();
-            if ns.is_empty() || !seen.insert(ns.to_owned()) {
-                continue;
-            }
-            let Some(tools) = self.lazy_namespaces.get(ns) else {
-                not_found.push(ns.to_owned());
-                continue;
-            };
-            let visible: Vec<(String, String)> = tools
-                .iter()
-                .filter(|t| {
-                    (sandbox_enabled || !t.requires_sandbox)
-                        && allowed.is_none_or(|a| a.contains(&t.name))
+        let eligible_in = |ns: &str| -> Vec<&ToolDescriptor> {
+            self.lazy_namespaces
+                .get(ns)
+                .map(|list| {
+                    list.iter()
+                        .filter(|t| {
+                            (sandbox_enabled || !t.requires_sandbox)
+                                && allowed.is_none_or(|a| a.contains(&t.name))
+                        })
+                        .collect()
                 })
-                .map(|t| (t.name.clone(), concise_tool_summary(&t.description)))
-                .collect();
-            if visible.is_empty() {
-                not_found.push(ns.to_owned());
-                continue;
+                .unwrap_or_default()
+        };
+
+        // 1. Exact (namespace, toolName) lookup
+        if let Some(tname) = req_tool {
+            let Some(ns) = req_ns else {
+                return (
+                    json!({
+                        "ok": false,
+                        "error": "toolName requires namespace to be set"
+                    })
+                    .to_string(),
+                    None,
+                );
+            };
+            if self.static_tools.iter().any(|t| t.name == tname) {
+                return (
+                    json!({
+                        "ok": true,
+                        "directTool": true,
+                        "message": format!("Tool '{tname}' is already directly available in top-level tools; invoke '{tname}' directly instead of CallTool.")
+                    })
+                    .to_string(),
+                    None,
+                );
             }
-            if self.discovered_namespaces.insert(ns.to_owned()) {
-                self.discovered_order.push(ns.to_owned());
+            if let Some(meta) = self.lazy_namespace_meta.get(ns)
+                && meta.status != "ready"
+            {
+                return (
+                    json!({
+                        "ok": false,
+                        "namespace": ns,
+                        "namespaceStatus": meta.status,
+                        "namespaceError": meta.status_message,
+                    })
+                    .to_string(),
+                    None,
+                );
             }
-            unlocked.push((ns.to_owned(), visible));
+            if let Some(t) = eligible_in(ns).into_iter().find(|t| t.name == tname) {
+                return (
+                    json!({
+                        "ok": true,
+                        "namespace": ns,
+                        "tool": t.name,
+                        "description": t.description,
+                        "inputSchema": t.parameters,
+                    })
+                    .to_string(),
+                    None,
+                );
+            }
+            return (
+                json!({
+                    "ok": false,
+                    "error": format!("Tool '{tname}' not found in namespace '{ns}'"),
+                })
+                .to_string(),
+                None,
+            );
         }
 
-        (unlocked, not_found)
+        // 2. Full namespace lookup (with history-visibility-guarded deduplication!)
+        if let Some(ns) = req_ns {
+            let Some(meta) = self.lazy_namespace_meta.get(ns) else {
+                let names: Vec<String> = self
+                    .available_categories(sandbox_enabled, allowed)
+                    .into_iter()
+                    .map(|(n, _, _)| n)
+                    .collect();
+                return (
+                    json!({
+                        "ok": false,
+                        "error": format!("Namespace '{ns}' not found"),
+                        "availableNamespaces": names,
+                    })
+                    .to_string(),
+                    None,
+                );
+            };
+            if meta.status != "ready" {
+                return (
+                    json!({
+                        "ok": false,
+                        "namespace": ns,
+                        "namespaceStatus": meta.status,
+                        "namespaceError": meta.status_message,
+                    })
+                    .to_string(),
+                    None,
+                );
+            }
+            let tools = eligible_in(ns);
+            if tools.is_empty() {
+                return (
+                    json!({
+                        "ok": false,
+                        "namespace": ns,
+                        "error": format!("No eligible tools in namespace '{ns}' for this turn"),
+                    })
+                    .to_string(),
+                    None,
+                );
+            }
+            let schemas_json: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tool": t.name,
+                        "description": t.description,
+                        "inputSchema": t.parameters,
+                    })
+                })
+                .collect();
+            let ns_sha =
+                sha256_short_hex(&canonical_json_string(&Value::Array(schemas_json.clone())));
+            if already_visible_in_history.get(ns).map(String::as_str) == Some(ns_sha.as_str()) {
+                return (
+                    json!({
+                        "ok": true,
+                        "namespace": ns,
+                        "deduplicated": true,
+                        "message": format!("Full schemas for namespace '{ns}' are already present earlier in this conversation context; reuse them directly with CallTool."),
+                    })
+                    .to_string(),
+                    None,
+                );
+            }
+            return (
+                json!({
+                    "ok": true,
+                    "mode": "namespace",
+                    "namespace": ns,
+                    "source": meta.source,
+                    "tools": schemas_json,
+                })
+                .to_string(),
+                Some((ns.to_owned(), ns_sha)),
+            );
+        }
+
+        // 3. Keyword / catalog summary search (compact descriptions <= 200 chars)
+        let needle = req_query.map(|q| q.to_lowercase());
+        let mut matches = Vec::new();
+        for (ns, meta) in &self.lazy_namespace_meta {
+            let ns_matches = needle.as_deref().is_none_or(|q| {
+                ns.to_lowercase().contains(q) || meta.description.to_lowercase().contains(q)
+            });
+            if meta.status != "ready" {
+                if ns_matches {
+                    matches.push(json!({
+                        "namespace": ns,
+                        "source": meta.source,
+                        "namespaceStatus": meta.status,
+                        "namespaceError": meta.status_message,
+                    }));
+                }
+                continue;
+            }
+            for t in eligible_in(ns) {
+                let tool_hit = ns_matches
+                    || needle.as_deref().is_none_or(|q| {
+                        t.name.to_lowercase().contains(q)
+                            || t.description.to_lowercase().contains(q)
+                    });
+                if tool_hit {
+                    matches.push(json!({
+                        "namespace": ns,
+                        "tool": t.name,
+                        "description": concise_tool_summary(&t.description),
+                    }));
+                }
+            }
+        }
+        (
+            json!({
+                "ok": true,
+                "mode": if req_query.is_some() { "search" } else { "catalog" },
+                "query": req_query,
+                "matches": matches,
+            })
+            .to_string(),
+            None,
+        )
     }
 
-    /// Return all visible tools for the current turn, automatically hiding sandbox tools
-    /// when `sandbox_enabled == false` (`BOTSEAT_SANDBOX_PROVIDER=none`) and exposing
-    /// `DiscoverTools` whenever at least one lazy category is available.
+    /// Return immutable Tier 1 visible tools for the current turn, exposing `FindTools` + `CallTool`
+    /// whenever at least one dynamic namespace is available. NEVER mutates across steps.
     pub fn visible_tools(&self, sandbox_enabled: bool) -> Vec<ToolDescriptor> {
         self.visible_tools_filtered(sandbox_enabled, None)
     }
 
-    /// Filtered variant respecting `allowed_tools` while preserving `DiscoverTools` whenever
-    /// at least one lazy category contains an allowed tool, and appending discovered categories
-    /// in stable discovery order to maximize Prompt Cache hits.
+    /// Filtered variant returning strictly deterministic, sorted top-level Tier 1 tools + `FindTools` + `CallTool`.
     pub fn visible_tools_filtered(
         &self,
         sandbox_enabled: bool,
@@ -800,25 +576,14 @@ impl DynamicToolCatalog {
             .cloned()
             .collect();
 
-        let has_lazy = !self
+        let has_dynamic = !self
             .available_categories(sandbox_enabled, allowed)
             .is_empty();
-        if has_lazy {
-            out.push(tool_discover_tools());
+        if has_dynamic {
+            out.push(tool_find_tools());
+            out.push(tool_call_tool());
         }
-
-        for ns in &self.discovered_order {
-            if let Some(extra) = self.lazy_namespaces.get(ns) {
-                for tool in extra.iter().filter(|t| {
-                    (sandbox_enabled || !t.requires_sandbox)
-                        && allowed.is_none_or(|a| a.contains(&t.name))
-                }) {
-                    if !out.iter().any(|existing| existing.name == tool.name) {
-                        out.push(tool.clone());
-                    }
-                }
-            }
-        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
@@ -992,6 +757,11 @@ pub struct AgentTurnConfig {
     pub initial_messages: Vec<AgentTurnMessage>,
     /// Optional strict tool whitelist (e.g. `apply_voice_digest_isolation` or `TurnAccessGuard`).
     pub allowed_tools: Option<Vec<String>>,
+    /// Map of `namespace -> catalog_sha` for `FindTools` schemas verified present in `initial_messages`.
+    pub visible_find_tools_in_history: BTreeMap<String, String>,
+    /// Optional frozen sandbox-tool visibility flag pinned for the current Compaction Epoch so
+    /// temporary sandbox disconnects never mutate top-level `tools`.
+    pub freeze_sandbox_tools: Option<bool>,
 }
 
 impl Default for AgentTurnConfig {
@@ -1006,6 +776,8 @@ impl Default for AgentTurnConfig {
             system_prompt: None,
             initial_messages: Vec::new(),
             allowed_tools: None,
+            visible_find_tools_in_history: BTreeMap::new(),
+            freeze_sandbox_tools: None,
         }
     }
 }
@@ -1019,6 +791,8 @@ pub struct AgentTurnOutcome {
     pub settled_interrupted_calls: Vec<SettledToolCall>,
     pub messages: Vec<AgentTurnMessage>,
     pub workspace_revision: Option<u64>,
+    /// `namespace -> catalog_sha` delivered by `FindTools` during this turn (persisted into Epoch replay log).
+    pub delivered_find_tools: BTreeMap<String, String>,
 }
 
 /// Optional slow-tool voice narrator hook for single-chat DM voice turns (`Spec 009`, `FP-058`).
@@ -1124,12 +898,61 @@ impl NativeAgentLoop {
         let mut sequence = 0i32;
         let mut sent_to_user_in_turn = false;
         let mut empty_turn_retries = 0usize;
+        let mut visible_find_tools = cfg.visible_find_tools_in_history.clone();
+        let mut delivered_find_tools: BTreeMap<String, String> = BTreeMap::new();
 
-        let sandbox_enabled = self.sandbox.exposes_sandbox_tools();
+        // Register plugin/MCP namespaces into Tier 3 dynamic catalog (NEVER append to top-level `tools`).
+        if let Some(bridge) = &self.plugin_tools {
+            match bridge.dynamic_plugin_namespaces(user_prompt).await {
+                Ok(namespaces) => {
+                    for ns in namespaces {
+                        self.catalog.register_dynamic_namespace_with_status(
+                            ns.name,
+                            "mcp",
+                            ns.status,
+                            ns.status_message,
+                            ns.description,
+                            ns.tools,
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed loading dynamic plugin namespaces for agent turn");
+                }
+            }
+        }
+
+        let sandbox_enabled = cfg
+            .freeze_sandbox_tools
+            .unwrap_or_else(|| self.sandbox.exposes_sandbox_tools());
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()
             .map(|list| list.iter().cloned().collect());
+
+        // Build the immutable top-level Tier 1 tool array ONCE before the step loop so `tools_sha`
+        // is guaranteed 100% byte-identical across every step in this turn (`Spec 004.2` §6.1).
+        let mut static_available_tools = self
+            .catalog
+            .visible_tools_filtered(sandbox_enabled, allowed_set.as_ref());
+        if let Some(custom) = &self.custom_tools {
+            for extra in custom.extra_tools() {
+                if let Some(ref allow) = allowed_set
+                    && !allow.contains(&extra.name)
+                {
+                    continue;
+                }
+                if let Some(slot) = static_available_tools
+                    .iter_mut()
+                    .find(|t| t.name == extra.name)
+                {
+                    *slot = extra;
+                } else {
+                    static_available_tools.push(extra);
+                }
+            }
+        }
+        static_available_tools.sort_by(|a, b| a.name.cmp(&b.name));
 
         for _ in 0..cfg.max_steps {
             if cancel.is_cancelled() {
@@ -1146,6 +969,7 @@ impl NativeAgentLoop {
                             settled_interrupted_calls: Vec::new(),
                             messages,
                             workspace_revision: None,
+                            delivered_find_tools,
                         },
                     )
                     .await;
@@ -1168,42 +992,7 @@ impl NativeAgentLoop {
                     }
                     (None, None) => None,
                 };
-            let mut available_tools = self
-                .catalog
-                .visible_tools_filtered(sandbox_enabled, allowed_set.as_ref());
-            if let Some(custom) = &self.custom_tools {
-                for extra in custom.extra_tools() {
-                    if let Some(ref allow) = allowed_set
-                        && !allow.contains(&extra.name)
-                    {
-                        continue;
-                    }
-                    if let Some(slot) = available_tools.iter_mut().find(|t| t.name == extra.name) {
-                        *slot = extra;
-                    } else {
-                        available_tools.push(extra);
-                    }
-                }
-            }
-            if let Some(bridge) = &self.plugin_tools {
-                match bridge.visible_plugin_tools(user_prompt).await {
-                    Ok(ptools) => {
-                        for pt in ptools {
-                            if let Some(ref allow) = allowed_set
-                                && !allow.contains(&pt.name)
-                            {
-                                continue;
-                            }
-                            if !available_tools.iter().any(|t| t.name == pt.name) {
-                                available_tools.push(pt);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "Failed loading visible plugin tools for agent turn");
-                    }
-                }
-            }
+            let available_tools = static_available_tools.clone();
             let model_out = self
                 .model
                 .next_turn(&ModelTurnInput {
@@ -1273,7 +1062,12 @@ impl NativeAgentLoop {
                         } else {
                             "Your previous response produced no visible text or tool calls. Please complete the user's request with a concrete reply or tool call."
                         };
-                        messages.push(AgentTurnMessage::new("system", reminder));
+                        // Append recovery reminder at the tail as a `user`-role `<system_reminder>`
+                        // so Anthropic's gateway never merges it into top-level `system` (`Spec 004.2` §2.1).
+                        messages.push(AgentTurnMessage::new(
+                            "user",
+                            format!("<system_reminder>\n{reminder}\n</system_reminder>"),
+                        ));
                         continue;
                     }
 
@@ -1324,148 +1118,394 @@ impl NativeAgentLoop {
                 .collect();
             let mut batch_failures = 0usize;
 
-            for (idx, call) in model_out.tool_calls.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    let settled = settle_interrupted_tool_calls(&records);
-                    for s in &settled {
-                        messages.push(AgentTurnMessage {
-                            role: "tool".to_owned(),
-                            content: s.message.clone(),
-                            tool_call_id: Some(s.call_id.clone()),
-                            tool_name: Some(s.tool_name.clone()),
-                            tool_calls: Vec::new(),
-                            images: Vec::new(),
-                        });
-                    }
-                    return self
-                        .finish_with_checkpoint(
-                            cfg,
-                            sandbox_handle,
-                            home_store,
-                            AgentTurnOutcome {
-                                final_text,
-                                steps_executed,
-                                end_turn_holds_triggered: hold_tracker.holds_used(),
-                                interrupted: true,
-                                settled_interrupted_calls: settled,
-                                messages,
-                                workspace_revision: None,
-                            },
-                        )
-                        .await;
-                }
-
-                let norm_args = normalize_tool_arguments(&call.arguments);
-                let logged_args = run_item_arguments(&norm_args);
-                sequence += 1;
-                // Record the call as `running` first so clients can show live activity
-                // (e.g. "Searching the web") while the tool executes.
-                let live_item_id = self
-                    .persist_run_item(
-                        cfg.run_id,
-                        sequence,
-                        RunItemKind::Tool,
-                        "running",
-                        json!({
-                            "callId": call.call_id,
-                            "toolName": call.tool_name,
-                            "arguments": logged_args,
-                        }),
-                    )
-                    .await;
-                let narration_cancel = if let Some(ref narrator) = self.voice_narrator {
-                    Some(narrator.on_tool_start(&call.tool_name).await)
-                } else {
-                    None
-                };
-                let exec_res = self
-                    .dispatch_tool(
-                        &call.call_id,
-                        &call.tool_name,
-                        &norm_args,
-                        cfg,
-                        sandbox_handle,
-                    )
-                    .await;
-                if let Some(tok) = narration_cancel {
-                    tok.cancel();
-                }
-
-                match exec_res {
-                    Ok(tool_out) => {
-                        if call.tool_name == "SendToUser" {
-                            sent_to_user_in_turn = true;
+            // Unwrap every `CallTool` invocation up front so logging, narration, untrusted fencing,
+            // allowlist checks, and read-only concurrency decisions all observe the REAL target tool
+            // while protocol tool results keep the original `call.call_id` (`Spec 004.2` §3.3.2 & §6.5).
+            struct PreparedCall {
+                idx: usize,
+                raw_call_id: String,
+                raw_tool_name: String,
+                effective_namespace: String,
+                effective_tool_name: String,
+                effective_args: Value,
+                is_mcp_target: bool,
+                unwrap_error: Option<CoreError>,
+            }
+            let prepared_calls: Vec<PreparedCall> = model_out
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(idx, call)| {
+                    let norm = normalize_tool_arguments(&call.arguments);
+                    if call.tool_name == CALL_TOOL_NAME {
+                        let ns = norm
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let tname = norm
+                            .get("toolName")
+                            .or_else(|| norm.get("tool"))
+                            .or_else(|| norm.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if tname.is_empty() {
+                            return PreparedCall {
+                                idx,
+                                raw_call_id: call.call_id.clone(),
+                                raw_tool_name: call.tool_name.clone(),
+                                effective_namespace: ns,
+                                effective_tool_name: CALL_TOOL_NAME.to_owned(),
+                                effective_args: norm,
+                                is_mcp_target: false,
+                                unwrap_error: Some(CoreError::validation(
+                                    "invalid_tool_args",
+                                    "CallTool requires non-empty 'toolName' (and 'namespace')",
+                                )),
+                            };
                         }
-                        let is_plugin_tool = call.tool_name.contains(':')
+                        if matches!(tname.as_str(), FIND_TOOLS_NAME | CALL_TOOL_NAME) {
+                            return PreparedCall {
+                                idx,
+                                raw_call_id: call.call_id.clone(),
+                                raw_tool_name: call.tool_name.clone(),
+                                effective_namespace: ns,
+                                effective_tool_name: tname,
+                                effective_args: norm,
+                                is_mcp_target: false,
+                                unwrap_error: Some(CoreError::validation(
+                                    "invalid_tool_args",
+                                    "FindTools and CallTool cannot be invoked recursively through CallTool",
+                                )),
+                            };
+                        }
+                        let is_mcp = self.catalog.is_mcp_namespace(&ns) || tname.contains(':');
+                        match repair_lenient_tool_arguments(norm.get("arguments")) {
+                            Ok(repaired) => PreparedCall {
+                                idx,
+                                raw_call_id: call.call_id.clone(),
+                                raw_tool_name: call.tool_name.clone(),
+                                effective_namespace: ns,
+                                effective_tool_name: tname,
+                                effective_args: repaired,
+                                is_mcp_target: is_mcp,
+                                unwrap_error: None,
+                            },
+                            Err(msg) => PreparedCall {
+                                idx,
+                                raw_call_id: call.call_id.clone(),
+                                raw_tool_name: call.tool_name.clone(),
+                                effective_namespace: ns,
+                                effective_tool_name: tname,
+                                effective_args: norm,
+                                is_mcp_target: is_mcp,
+                                unwrap_error: Some(CoreError::validation("invalid_tool_args", msg)),
+                            },
+                        }
+                    } else {
+                        let is_mcp = call.tool_name.contains(':')
                             || matches!(
                                 call.tool_name.as_str(),
                                 "catalog_search" | "catalog_load" | "catalog_execute"
                             );
-                        let fenced =
-                            if self.catalog.is_untrusted_tool(&call.tool_name) || is_plugin_tool {
-                                wrap_untrusted_tool_output(&call.tool_name, &tool_out.text)
+                        PreparedCall {
+                            idx,
+                            raw_call_id: call.call_id.clone(),
+                            raw_tool_name: call.tool_name.clone(),
+                            effective_namespace: String::new(),
+                            effective_tool_name: call.tool_name.clone(),
+                            effective_args: norm,
+                            is_mcp_target: is_mcp,
+                            unwrap_error: None,
+                        }
+                    }
+                })
+                .collect();
+
+            // Keep sequential execution as default (preserving Spec 004.1 cancel/settlement);
+            // execute concurrently ONLY when the entire multi-call batch is strictly read-only.
+            let can_run_batch_concurrently = prepared_calls.len() > 1
+                && prepared_calls.iter().all(|p| {
+                    p.unwrap_error.is_none()
+                        && !p.is_mcp_target
+                        && p.effective_tool_name != FIND_TOOLS_NAME
+                        && is_strictly_read_only_tool(&p.effective_tool_name, &p.effective_args)
+                });
+
+            if can_run_batch_concurrently && !cancel.is_cancelled() {
+                let mut live_ids = Vec::with_capacity(prepared_calls.len());
+                let mut seqs = Vec::with_capacity(prepared_calls.len());
+                for p in &prepared_calls {
+                    sequence += 1;
+                    seqs.push(sequence);
+                    let logged_args = run_item_arguments(&p.effective_args);
+                    let lid = self
+                        .persist_run_item(
+                            cfg.run_id,
+                            sequence,
+                            RunItemKind::Tool,
+                            "running",
+                            json!({
+                                "callId": p.raw_call_id,
+                                "toolName": p.effective_tool_name,
+                                "arguments": logged_args,
+                            }),
+                        )
+                        .await;
+                    live_ids.push(lid);
+                }
+
+                let futs = prepared_calls.iter().map(|p| {
+                    self.dispatch_tool_readonly_or_standard(
+                        &p.raw_call_id,
+                        &p.effective_namespace,
+                        &p.effective_tool_name,
+                        &p.effective_args,
+                        cfg,
+                        sandbox_handle,
+                    )
+                });
+                let results = join_all(futs).await;
+
+                for ((p, exec_res), (live_item_id, seq_num)) in prepared_calls
+                    .into_iter()
+                    .zip(results.into_iter())
+                    .zip(live_ids.into_iter().zip(seqs.into_iter()))
+                {
+                    let logged_args = run_item_arguments(&p.effective_args);
+                    match exec_res {
+                        Ok(tool_out) => {
+                            let fenced = if self.catalog.is_untrusted_tool(&p.effective_tool_name)
+                                || p.is_mcp_target
+                            {
+                                wrap_untrusted_tool_output(&p.effective_tool_name, &tool_out.text)
                             } else {
                                 tool_out.text
                             };
-                        records[idx].completed = true;
-                        records[idx].output = Some(fenced.clone());
-                        messages.push(AgentTurnMessage {
-                            role: "tool".to_owned(),
-                            content: fenced.clone(),
-                            tool_call_id: Some(call.call_id.clone()),
-                            tool_name: Some(call.tool_name.clone()),
-                            tool_calls: Vec::new(),
-                            images: tool_out.images,
-                        });
-                        prune_older_tool_images(&mut messages, 2);
-                        self.settle_run_item(
-                            live_item_id,
-                            cfg.run_id,
-                            sequence,
-                            RunItemKind::Tool,
-                            "completed",
-                            json!({
-                                "callId": call.call_id,
-                                "toolName": call.tool_name,
-                                "arguments": logged_args,
-                                "output": fenced,
-                            }),
-                        )
-                        .await;
+                            records[p.idx].completed = true;
+                            records[p.idx].output = Some(fenced.clone());
+                            messages.push(AgentTurnMessage {
+                                role: "tool".to_owned(),
+                                content: fenced.clone(),
+                                tool_call_id: Some(p.raw_call_id.clone()),
+                                tool_name: Some(p.raw_tool_name.clone()),
+                                tool_calls: Vec::new(),
+                                images: tool_out.images,
+                            });
+                            prune_older_tool_images(&mut messages, 2);
+                            self.settle_run_item(
+                                live_item_id,
+                                cfg.run_id,
+                                seq_num,
+                                RunItemKind::Tool,
+                                "completed",
+                                json!({
+                                    "callId": p.raw_call_id,
+                                    "toolName": p.effective_tool_name,
+                                    "arguments": logged_args,
+                                    "output": fenced,
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            batch_failures += 1;
+                            records[p.idx].completed = true;
+                            records[p.idx].output =
+                                Some(format!("ERROR({}): {}", err.code(), err.message()));
+                            messages.push(AgentTurnMessage {
+                                role: "tool".to_owned(),
+                                content: format!(
+                                    "Tool '{}' failed ({}): {}",
+                                    p.effective_tool_name,
+                                    err.code(),
+                                    err.message()
+                                ),
+                                tool_call_id: Some(p.raw_call_id.clone()),
+                                tool_name: Some(p.raw_tool_name.clone()),
+                                tool_calls: Vec::new(),
+                                images: Vec::new(),
+                            });
+                            self.settle_run_item(
+                                live_item_id,
+                                cfg.run_id,
+                                seq_num,
+                                RunItemKind::Tool,
+                                "failed",
+                                json!({
+                                    "callId": p.raw_call_id,
+                                    "toolName": p.effective_tool_name,
+                                    "arguments": logged_args,
+                                    "errorCode": err.code(),
+                                    "errorMessage": err.message(),
+                                }),
+                            )
+                            .await;
+                        }
                     }
-                    Err(err) => {
-                        batch_failures += 1;
-                        records[idx].completed = true;
-                        records[idx].output =
-                            Some(format!("ERROR({}): {}", err.code(), err.message()));
-                        messages.push(AgentTurnMessage {
-                            role: "tool".to_owned(),
-                            content: format!(
-                                "Tool '{}' failed ({}): {}",
-                                call.tool_name,
-                                err.code(),
-                                err.message()
-                            ),
-                            tool_call_id: Some(call.call_id.clone()),
-                            tool_name: Some(call.tool_name.clone()),
-                            tool_calls: Vec::new(),
-                            images: Vec::new(),
-                        });
-                        self.settle_run_item(
-                            live_item_id,
+                }
+            } else {
+                for p in prepared_calls {
+                    if cancel.is_cancelled() {
+                        let settled = settle_interrupted_tool_calls(&records);
+                        for s in &settled {
+                            messages.push(AgentTurnMessage {
+                                role: "tool".to_owned(),
+                                content: s.message.clone(),
+                                tool_call_id: Some(s.call_id.clone()),
+                                tool_name: Some(s.tool_name.clone()),
+                                tool_calls: Vec::new(),
+                                images: Vec::new(),
+                            });
+                        }
+                        return self
+                            .finish_with_checkpoint(
+                                cfg,
+                                sandbox_handle,
+                                home_store,
+                                AgentTurnOutcome {
+                                    final_text,
+                                    steps_executed,
+                                    end_turn_holds_triggered: hold_tracker.holds_used(),
+                                    interrupted: true,
+                                    settled_interrupted_calls: settled,
+                                    messages,
+                                    workspace_revision: None,
+                                    delivered_find_tools,
+                                },
+                            )
+                            .await;
+                    }
+
+                    let logged_args = run_item_arguments(&p.effective_args);
+                    sequence += 1;
+                    let live_item_id = self
+                        .persist_run_item(
                             cfg.run_id,
                             sequence,
                             RunItemKind::Tool,
-                            "failed",
+                            "running",
                             json!({
-                                "callId": call.call_id,
-                                "toolName": call.tool_name,
+                                "callId": p.raw_call_id,
+                                "toolName": p.effective_tool_name,
                                 "arguments": logged_args,
-                                "errorCode": err.code(),
-                                "errorMessage": err.message(),
                             }),
                         )
                         .await;
+                    let narration_cancel = if let Some(ref narrator) = self.voice_narrator {
+                        Some(narrator.on_tool_start(&p.effective_tool_name).await)
+                    } else {
+                        None
+                    };
+
+                    let exec_res = if let Some(err) = p.unwrap_error {
+                        Err(err)
+                    } else if matches!(
+                        p.effective_tool_name.as_str(),
+                        FIND_TOOLS_NAME | "DiscoverTools" | "discover_tools"
+                    ) {
+                        let (out_text, delivered) = self.catalog.handle_find_tools(
+                            &p.effective_args,
+                            sandbox_enabled,
+                            allowed_set.as_ref(),
+                            &visible_find_tools,
+                        );
+                        if let Some((ns, sha)) = delivered {
+                            visible_find_tools.insert(ns.clone(), sha.clone());
+                            delivered_find_tools.insert(ns, sha);
+                        }
+                        Ok(ToolExecutionOutput::text(out_text))
+                    } else {
+                        self.dispatch_tool_readonly_or_standard(
+                            &p.raw_call_id,
+                            &p.effective_namespace,
+                            &p.effective_tool_name,
+                            &p.effective_args,
+                            cfg,
+                            sandbox_handle,
+                        )
+                        .await
+                    };
+
+                    if let Some(tok) = narration_cancel {
+                        tok.cancel();
+                    }
+
+                    match exec_res {
+                        Ok(tool_out) => {
+                            if p.effective_tool_name == "SendToUser" {
+                                sent_to_user_in_turn = true;
+                            }
+                            let fenced = if self.catalog.is_untrusted_tool(&p.effective_tool_name)
+                                || p.is_mcp_target
+                            {
+                                wrap_untrusted_tool_output(&p.effective_tool_name, &tool_out.text)
+                            } else {
+                                tool_out.text
+                            };
+                            records[p.idx].completed = true;
+                            records[p.idx].output = Some(fenced.clone());
+                            messages.push(AgentTurnMessage {
+                                role: "tool".to_owned(),
+                                content: fenced.clone(),
+                                tool_call_id: Some(p.raw_call_id.clone()),
+                                tool_name: Some(p.raw_tool_name.clone()),
+                                tool_calls: Vec::new(),
+                                images: tool_out.images,
+                            });
+                            prune_older_tool_images(&mut messages, 2);
+                            self.settle_run_item(
+                                live_item_id,
+                                cfg.run_id,
+                                sequence,
+                                RunItemKind::Tool,
+                                "completed",
+                                json!({
+                                    "callId": p.raw_call_id,
+                                    "toolName": p.effective_tool_name,
+                                    "arguments": logged_args,
+                                    "output": fenced,
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            batch_failures += 1;
+                            records[p.idx].completed = true;
+                            records[p.idx].output =
+                                Some(format!("ERROR({}): {}", err.code(), err.message()));
+                            messages.push(AgentTurnMessage {
+                                role: "tool".to_owned(),
+                                content: format!(
+                                    "Tool '{}' failed ({}): {}",
+                                    p.effective_tool_name,
+                                    err.code(),
+                                    err.message()
+                                ),
+                                tool_call_id: Some(p.raw_call_id.clone()),
+                                tool_name: Some(p.raw_tool_name.clone()),
+                                tool_calls: Vec::new(),
+                                images: Vec::new(),
+                            });
+                            self.settle_run_item(
+                                live_item_id,
+                                cfg.run_id,
+                                sequence,
+                                RunItemKind::Tool,
+                                "failed",
+                                json!({
+                                    "callId": p.raw_call_id,
+                                    "toolName": p.effective_tool_name,
+                                    "arguments": logged_args,
+                                    "errorCode": err.code(),
+                                    "errorMessage": err.message(),
+                                }),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -1474,7 +1514,10 @@ impl NativeAgentLoop {
                 && let Some(reminder) =
                     hold_tracker.should_hold(batch_failures, model_out.waiting_for_user_input)
             {
-                messages.push(AgentTurnMessage::new("system", reminder));
+                messages.push(AgentTurnMessage::new(
+                    "user",
+                    format!("<system_reminder>\n{reminder}\n</system_reminder>"),
+                ));
                 continue;
             }
         }
@@ -1488,8 +1531,8 @@ impl NativeAgentLoop {
             && steps_executed >= cfg.max_steps
         {
             messages.push(AgentTurnMessage::new(
-                "system",
-                "Tool step limit reached for this turn. Do not call any more tools; provide a clear final response summarizing what you accomplished and gathered so far.",
+                "user",
+                "<system_reminder>\nTool step limit reached for this turn. Do not call any more tools; provide a clear final response summarizing what you accomplished and gathered so far.\n</system_reminder>",
             ));
             if let Ok(wrap_out) = self
                 .model
@@ -1532,21 +1575,21 @@ impl NativeAgentLoop {
                 settled_interrupted_calls: Vec::new(),
                 messages,
                 workspace_revision: None,
+                delivered_find_tools,
             },
         )
         .await
     }
 
-    async fn dispatch_tool(
-        &mut self,
+    async fn dispatch_tool_readonly_or_standard(
+        &self,
         call_id: &str,
+        namespace: &str,
         tool_name: &str,
         args: &Value,
         cfg: &AgentTurnConfig,
         sandbox_handle: Option<&SandboxInstanceHandle>,
     ) -> Result<ToolExecutionOutput, CoreError> {
-        let is_discover_call = matches!(tool_name, DISCOVER_TOOLS_NAME | "discover_tools");
-        let sandbox_enabled = self.sandbox.exposes_sandbox_tools();
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()
@@ -1554,86 +1597,26 @@ impl NativeAgentLoop {
         if let Some(ref allow) = allowed_set
             && !allow.contains(tool_name)
         {
-            let allow_discover = is_discover_call
-                && !self
-                    .catalog
-                    .available_categories(sandbox_enabled, Some(allow))
-                    .is_empty();
-            if !allow_discover {
-                return Err(CoreError::forbidden(
-                    "tool_not_allowed",
-                    format!(
-                        "Tool '{tool_name}' is not permitted in this turn's allowedTools policy"
-                    ),
-                ));
-            }
+            return Err(CoreError::forbidden(
+                "tool_not_allowed",
+                format!("Tool '{tool_name}' is not permitted in this turn's allowedTools policy"),
+            ));
         }
 
-        if is_discover_call {
-            let mut requested: Vec<String> = Vec::new();
-            if let Some(arr) = args.get("categories").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        requested.push(s.to_owned());
-                    }
-                }
-            }
-            for key in ["category", "namespace"] {
-                if let Some(s) = args.get(key).and_then(Value::as_str) {
-                    requested.push(s.to_owned());
-                }
-            }
-            if requested.is_empty() {
-                let available: Vec<Value> = self
-                    .catalog
-                    .available_categories(sandbox_enabled, allowed_set.as_ref())
-                    .into_iter()
-                    .map(|(cat, desc, count)| {
-                        json!({
-                            "category": cat,
-                            "description": desc,
-                            "toolCount": count,
-                        })
-                    })
-                    .collect();
-                return Ok(ToolExecutionOutput::text(
-                    json!({
-                        "ok": false,
-                        "error": "Provide at least one category name in 'categories'",
-                        "availableCategories": available,
-                    })
-                    .to_string(),
-                ));
-            }
-
-            let (unlocked, not_found) =
-                self.catalog
-                    .discover_categories(&requested, sandbox_enabled, allowed_set.as_ref());
-            let unlocked_json: Vec<Value> = unlocked
-                .into_iter()
-                .map(|(cat, tools)| {
-                    json!({
-                        "category": cat,
-                        "tools": tools
-                            .into_iter()
-                            .map(|(name, summary)| json!({ "name": name, "summary": summary }))
-                            .collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-            let remaining = self
-                .catalog
-                .undiscovered_category_names(sandbox_enabled, allowed_set.as_ref());
-            let mut resp = json!({
-                "ok": !unlocked_json.is_empty(),
-                "unlocked": unlocked_json,
-                "remainingCategories": remaining,
-                "note": "Full JSON parameter schemas for unlocked tools are now available in the next step.",
-            });
-            if !not_found.is_empty() {
-                resp["notFound"] = json!(not_found);
-            }
-            return Ok(ToolExecutionOutput::text(resp.to_string()));
+        // If `CallTool` targeted a non-ready MCP namespace, surface the exact auth/error status clearly.
+        if !namespace.is_empty()
+            && let Some(meta) = self.catalog.namespace_meta(namespace)
+            && meta.status != "ready"
+        {
+            return Err(CoreError::unavailable(
+                "namespace_unavailable",
+                meta.status_message.clone().unwrap_or_else(|| {
+                    format!(
+                        "Namespace '{namespace}' is currently '{}' and cannot execute '{tool_name}'.",
+                        meta.status
+                    )
+                }),
+            ));
         }
 
         if let Some(custom) = &self.custom_tools
@@ -1691,12 +1674,23 @@ impl NativeAgentLoop {
                 .map(ToolExecutionOutput::text);
         }
 
-        if let Some(bridge) = &self.plugin_tools
-            && let Some(plugin_out) = bridge
-                .execute_plugin_tool(call_id, tool_name, args, cfg)
+        if let Some(bridge) = &self.plugin_tools {
+            // If `CallTool` passed a bare MCP tool name (`{ namespace: "github", toolName: "list_issues" }`),
+            // synthesize the canonical `namespace:toolName` expected by `PluginToolBridge` (`Spec 004.2`).
+            let plugin_lookup_name: std::borrow::Cow<'_, str> = if !namespace.is_empty()
+                && !tool_name.contains(':')
+                && self.catalog.is_mcp_namespace(namespace)
+            {
+                std::borrow::Cow::Owned(format!("{namespace}:{tool_name}"))
+            } else {
+                std::borrow::Cow::Borrowed(tool_name)
+            };
+            if let Some(plugin_out) = bridge
+                .execute_plugin_tool(call_id, &plugin_lookup_name, args, cfg)
                 .await?
-        {
-            return Ok(ToolExecutionOutput::text(plugin_out));
+            {
+                return Ok(ToolExecutionOutput::text(plugin_out));
+            }
         }
 
         // Sandbox primitives routed through `SandboxExecutionDriver` (ZERO LLM keys passed!)
@@ -2324,6 +2318,7 @@ mod avatar_vision_tests {
 
     struct LazyDisclosureModel {
         seen_tool_names: Mutex<Vec<Vec<String>>>,
+        seen_tool_shas: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -2338,12 +2333,17 @@ mod avatar_vision_tests {
                     .map(|t| t.name.clone())
                     .collect(),
             );
+            let tools_val = serde_json::to_value(&input.available_tools).unwrap();
+            self.seen_tool_shas
+                .lock()
+                .unwrap()
+                .push(sha256_short_hex(&canonical_json_string(&tools_val)));
             match step {
                 0 => Ok(ModelTurnOutput {
                     tool_calls: vec![ModelToolCall {
-                        call_id: "call_disc_1".to_owned(),
-                        tool_name: DISCOVER_TOOLS_NAME.to_owned(),
-                        arguments: json!({ "categories": ["workspace_admin"] }),
+                        call_id: "call_find_1".to_owned(),
+                        tool_name: FIND_TOOLS_NAME.to_owned(),
+                        arguments: json!({ "namespace": "builtin" }),
                     }],
                     estimated_tokens_used: 32,
                     ..ModelTurnOutput::default()
@@ -2351,8 +2351,13 @@ mod avatar_vision_tests {
                 1 => Ok(ModelTurnOutput {
                     tool_calls: vec![ModelToolCall {
                         call_id: "call_usage_1".to_owned(),
-                        tool_name: "GetTokenUsage".to_owned(),
-                        arguments: json!({ "period": "today" }),
+                        tool_name: CALL_TOOL_NAME.to_owned(),
+                        // Deliberately pass stringified JSON arguments to verify lenient repair!
+                        arguments: json!({
+                            "namespace": "builtin",
+                            "toolName": "GetTokenUsage",
+                            "arguments": "{\"period\":\"today\"}"
+                        }),
                     }],
                     estimated_tokens_used: 32,
                     ..ModelTurnOutput::default()
@@ -2396,37 +2401,26 @@ mod avatar_vision_tests {
     }
 
     #[tokio::test]
-    async fn progressive_disclosure_unlocks_requested_category_on_demand_preserving_prefix() {
+    async fn find_tools_and_call_tool_keep_top_level_tools_sha_byte_identical_across_steps() {
         let model = Arc::new(LazyDisclosureModel {
             seen_tool_names: Mutex::new(Vec::new()),
+            seen_tool_shas: Mutex::new(Vec::new()),
         });
         let mut agent_loop =
             NativeAgentLoop::new(model.clone(), Arc::new(crate::sandbox::NoneDriver))
                 .with_custom_tool_handler(Arc::new(MockUsageCustomHandler));
 
         agent_loop.catalog_mut().register_lazy_category(
-            "workspace_admin",
-            "Manage bots and query workspace token usage.",
+            "builtin",
+            "Built-in workspace tools",
             vec![ToolDescriptor {
                 name: "GetTokenUsage".to_owned(),
-                namespace: "admin".to_owned(),
+                namespace: "builtin".to_owned(),
                 description: "Query real workspace token usage.".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": { "period": { "type": "string" } }
                 }),
-                requires_sandbox: false,
-                untrusted_output: false,
-            }],
-        );
-        agent_loop.catalog_mut().register_lazy_category(
-            "profile_config",
-            "Update bot profile and avatar.",
-            vec![ToolDescriptor {
-                name: "UpdateAvatar".to_owned(),
-                namespace: "profile".to_owned(),
-                description: "Update avatar photo.".to_owned(),
-                parameters: json!({ "type": "object", "properties": {} }),
                 requires_sandbox: false,
                 untrusted_output: false,
             }],
@@ -2441,75 +2435,67 @@ mod avatar_vision_tests {
                 CancellationToken::new(),
             )
             .await
-            .expect("multi-step progressive disclosure turn succeeds");
+            .expect("multi-step FindTools -> CallTool turn succeeds");
         assert_eq!(out.final_text, "Today's total usage is 4200 tokens.");
         assert_eq!(out.steps_executed, 3);
+        assert!(out.delivered_find_tools.contains_key("builtin"));
 
         let seen = model.seen_tool_names.lock().unwrap();
+        let shas = model.seen_tool_shas.lock().unwrap();
         assert_eq!(seen.len(), 3);
-        // Step 1: only core tools + DiscoverTools (no GetTokenUsage, no UpdateAvatar, no browser_*)
-        assert!(seen[0].iter().any(|t| t == DISCOVER_TOOLS_NAME));
+        // Top-level tools MUST contain FindTools + CallTool and NEVER mutate across steps!
+        assert!(seen[0].iter().any(|t| t == FIND_TOOLS_NAME));
+        assert!(seen[0].iter().any(|t| t == CALL_TOOL_NAME));
         assert!(!seen[0].iter().any(|t| t == "GetTokenUsage"));
-        assert!(!seen[0].iter().any(|t| t == "UpdateAvatar"));
-        assert!(!seen[0].iter().any(|t| t == "browser_navigate"));
-
-        // Step 2: prefix identical for Prompt Cache stability, with GetTokenUsage appended at end
-        assert_eq!(&seen[1][..seen[0].len()], &seen[0][..]);
-        assert!(seen[1].iter().any(|t| t == "GetTokenUsage"));
-        assert!(!seen[1].iter().any(|t| t == "UpdateAvatar"));
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[1], seen[2]);
+        assert_eq!(shas[0], shas[1]);
+        assert_eq!(shas[1], shas[2]);
     }
 
     #[test]
-    fn dynamic_tool_catalog_hides_discover_tools_when_no_lazy_categories_eligible() {
-        let mut catalog = DynamicToolCatalog::with_defaults();
-        // With sandbox disabled, default `browser` lazy category has 0 eligible tools -> no DiscoverTools
+    fn dynamic_tool_catalog_never_mutates_top_level_and_deduplicates_only_when_visible() {
+        let catalog = DynamicToolCatalog::with_defaults();
         let no_sandbox = catalog.visible_tools(false);
-        assert!(!no_sandbox.iter().any(|t| t.name == DISCOVER_TOOLS_NAME));
+        assert!(!no_sandbox.iter().any(|t| t.name == FIND_TOOLS_NAME));
         assert!(!no_sandbox.iter().any(|t| t.name == "browser_navigate"));
 
-        // With sandbox enabled, `browser` is lazy: Shell/ReadFile stay direct, browser_* stays hidden until discovered
         let with_sandbox = catalog.visible_tools(true);
         assert!(with_sandbox.iter().any(|t| t.name == "Shell"));
-        assert!(with_sandbox.iter().any(|t| t.name == DISCOVER_TOOLS_NAME));
+        assert!(with_sandbox.iter().any(|t| t.name == FIND_TOOLS_NAME));
+        assert!(with_sandbox.iter().any(|t| t.name == CALL_TOOL_NAME));
         assert!(!with_sandbox.iter().any(|t| t.name == "browser_navigate"));
 
-        let (unlocked, not_found) =
-            catalog.discover_categories(&["browser".to_owned()], true, None);
-        assert!(not_found.is_empty());
-        assert_eq!(unlocked.len(), 1);
-        assert_eq!(unlocked[0].1.len(), 18);
-        assert!(
-            catalog
-                .visible_tools(true)
-                .iter()
-                .any(|t| t.name == "browser_navigate")
-        );
-        assert!(
-            catalog
-                .visible_tools(true)
-                .iter()
-                .any(|t| t.name == "browser_run_code")
-        );
+        // First FindTools returns full 18 browser tool schemas and a content SHA
+        let mut visible = BTreeMap::new();
+        let (first_out, delivered) =
+            catalog.handle_find_tools(&json!({ "namespace": "browser" }), true, None, &visible);
+        assert!(first_out.contains("browser_navigate"));
+        assert!(first_out.contains("browser_run_code"));
+        let (ns, sha) = delivered.expect("first lookup returns delivered sha");
+        assert_eq!(ns, "browser");
 
-        let (desktop_unlocked, desktop_nf) =
-            catalog.discover_categories(&["desktop".to_owned()], true, None);
-        assert!(desktop_nf.is_empty());
-        assert_eq!(desktop_unlocked.len(), 1);
-        assert_eq!(desktop_unlocked[0].1.len(), 2);
-        assert!(
-            catalog
-                .visible_tools(true)
-                .iter()
-                .any(|t| t.name == "Computer")
-        );
-        assert!(
-            catalog
-                .visible_tools(true)
-                .iter()
-                .any(|t| t.name == "Screenshot")
-        );
+        // Second lookup while still visible in history returns deduplicated short notice
+        visible.insert(ns, sha);
+        let (second_out, delivered2) =
+            catalog.handle_find_tools(&json!({ "namespace": "browser" }), true, None, &visible);
+        assert!(second_out.contains("\"deduplicated\":true"));
+        assert!(delivered2.is_none());
 
-        // allowed_tools filtering preserves DiscoverTools only when an allowed tool sits in a lazy category
+        // If truncated out of history (`visible` empty), returns full schemas again!
+        let (third_out, delivered3) = catalog.handle_find_tools(
+            &json!({ "namespace": "browser" }),
+            true,
+            None,
+            &BTreeMap::new(),
+        );
+        assert!(third_out.contains("browser_navigate"));
+        assert!(delivered3.is_some());
+
+        // Top-level visible_tools stayed 100% unchanged!
+        assert_eq!(catalog.visible_tools(true), with_sandbox);
+
+        // allowed_tools filtering hides FindTools/CallTool when no dynamic tool is allowed
         let mut allowed_only_shell = BTreeSet::new();
         allowed_only_shell.insert("Shell".to_owned());
         let restricted = catalog.visible_tools_filtered(true, Some(&allowed_only_shell));

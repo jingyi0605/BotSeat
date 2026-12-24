@@ -93,6 +93,29 @@ pub struct EnterpriseHubLease {
     pub member_id: String,
 }
 
+/// Protocol-aware prompt cache hints passed from the worker's Epoch prefix freezer
+/// (`Spec 004.2` §3.2.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCacheHints {
+    /// Stable session/epoch cache key (e.g. `botseat:{botId}:{channelId}:e{epoch}`) used by OpenAI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+    /// Byte length of Layer 0 static platform prompt inside the system message so Anthropic can
+    /// place separate `ephemeral` breakpoints on Layer 0 and Layer 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer0_system_chars: Option<usize>,
+    /// Enable explicit Anthropic `cache_control` breakpoints (strictly <= 4).
+    #[serde(default)]
+    pub enable_breakpoints: bool,
+    /// Current Compaction Epoch for observability logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_epoch: Option<i32>,
+    /// Frozen prefix SHA-256 short hex for observability correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_prefix_sha: Option<String>,
+}
+
 /// Unified streaming inference request.
 #[derive(Debug, Clone)]
 pub struct InferenceRequest {
@@ -108,6 +131,7 @@ pub struct InferenceRequest {
     pub auth: ProviderAuthMaterial,
     pub extra_headers: BTreeMap<String, String>,
     pub fallback_record: Option<InferenceFallbackRecord>,
+    pub cache_hints: Option<PromptCacheHints>,
 }
 
 /// Token usage reported at end of a model turn.

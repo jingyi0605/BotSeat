@@ -61,6 +61,7 @@ pub async fn run_turn_memory_extraction(
         model_override: None,
         voice_stream: None,
         preview_publisher: None,
+        cache_hints: None,
     });
     let _ = run_turn_memory_extraction_with_provider(pool, provider, wakeup, req).await;
 }

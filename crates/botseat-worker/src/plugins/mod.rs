@@ -21,7 +21,7 @@ pub use external_messaging::{
 };
 pub use notification_dispatcher::{NotificationDispatchTickReport, PluginNotificationDispatcher};
 pub use runtime_bridge::{
-    DbPluginToolBridge, LiveConnectorOutboundTransport, PluginToolBridge,
+    DbPluginToolBridge, LiveConnectorOutboundTransport, PluginDynamicNamespace, PluginToolBridge,
     Spec010BackgroundCoordinator, Spec010PeriodicPassReport,
 };
 pub use work_sync::{PluginWorkSyncer, WorkSyncReport};

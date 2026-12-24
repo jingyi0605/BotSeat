@@ -24,14 +24,15 @@ use botseat_db::{InferenceProviderRepo, JobQueueRepo, ModelSettingsRepo};
 use botseat_messaging::{
     AccountPool, AccountSlot, ChatMessage, EnterpriseHubLease, InferenceRequest,
     InferenceStreamEvent, MessageToolCall, ModelStreamGateway, PiBridgeGateway,
-    PiBridgeLeaseProvider, ProviderAuthMaterial, PureRustGateway, ResolvedCredential,
-    RoutedLlmGateway, ToolDefinition, UsageMetrics, resolve_credential_ref,
+    PiBridgeLeaseProvider, PromptCacheHints, ProviderAuthMaterial, PureRustGateway,
+    ResolvedCredential, RoutedLlmGateway, ToolDefinition, UsageMetrics,
+    compute_uncached_input_tokens, resolve_credential_ref,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::agent_loop::{
@@ -384,6 +385,7 @@ pub struct TurnModelContext {
     pub model_override: Option<String>,
     pub voice_stream: Option<VoiceSpeechStreamContext>,
     pub preview_publisher: Option<PreviewPublisher>,
+    pub cache_hints: Option<PromptCacheHints>,
 }
 
 struct RoutedModelTurnProvider {
@@ -404,7 +406,10 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
         let messages = convert_turn_messages(&input.messages);
         let tools = convert_tool_descriptors(&input.available_tools);
 
-        let (mut stream, resolved_provider_id, resolved_model_id) = if self.runtime.is_enterprise {
+        let (mut stream, resolved_provider_id, resolved_model_id, resolved_api_format) = if self
+            .runtime
+            .is_enterprise
+        {
             let lease = self
                 .runtime
                 .authorize_enterprise_invocation(
@@ -454,6 +459,7 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                 },
                 extra_headers: extra_headers.clone(),
                 fallback_record: None,
+                cache_hints: self.ctx.cache_hints.clone(),
             };
             let s = match self.runtime.routed_gateway.stream_turn(req.clone()).await {
                 Ok(stream) => stream,
@@ -486,7 +492,12 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                     ));
                 }
             };
-            (s, "hub-managed".to_owned(), String::new())
+            (
+                s,
+                "hub-managed".to_owned(),
+                String::new(),
+                InferenceApiFormat::OpenaiCompletions,
+            )
         } else {
             self.open_personal_stream(&invocation_id, messages, tools, input.max_output_tokens)
                 .await?
@@ -577,6 +588,7 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                         invocation_id,
                         resolved_provider_id,
                         resolved_model_id,
+                        resolved_api_format,
                         usage_metrics.as_ref(),
                     )
                     .await;
@@ -626,6 +638,7 @@ impl ModelTurnProvider for RoutedModelTurnProvider {
                 invocation_id,
                 resolved_provider_id,
                 resolved_model_id,
+                resolved_api_format,
                 usage_metrics.as_ref(),
             )
             .await;
@@ -653,23 +666,52 @@ impl RoutedModelTurnProvider {
         invocation_id: String,
         provider_id: String,
         model_id: String,
+        api_format: InferenceApiFormat,
         usage_metrics: Option<&UsageMetrics>,
     ) -> (Option<i64>, Option<i64>) {
-        let accounting_status = if usage_metrics.is_some_and(UsageMetrics::is_known) {
-            AccountingStatus::Known
-        } else {
+        let usage_unknown = !usage_metrics.is_some_and(UsageMetrics::is_known);
+        let accounting_status = if usage_unknown {
             AccountingStatus::Unknown
+        } else {
+            AccountingStatus::Known
         };
-        let (in_tok, out_tok, cache_read, cache_write, reasoning_tok) = match usage_metrics {
-            Some(u) if u.is_known() => (
-                u.input_tokens,
-                u.output_tokens,
-                u.cache_read_tokens,
-                u.cache_write_tokens,
-                u.reasoning_tokens,
-            ),
-            _ => (None, None, None, None, None),
-        };
+        let (in_tok, out_tok, cache_read, cache_write, reasoning_tok, uncached_input) =
+            match usage_metrics {
+                Some(u) if u.is_known() => (
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.cache_read_tokens,
+                    u.cache_write_tokens,
+                    u.reasoning_tokens,
+                    compute_uncached_input_tokens(api_format, u),
+                ),
+                _ => (None, None, None, None, None, None),
+            };
+        info!(
+            invocation_id = %invocation_id,
+            provider_id = %provider_id,
+            model_id = %model_id,
+            api_format = %api_format.as_str(),
+            compaction_epoch = self
+                .ctx
+                .cache_hints
+                .as_ref()
+                .and_then(|h| h.compaction_epoch)
+                .unwrap_or(0),
+            frozen_prefix_sha = self
+                .ctx
+                .cache_hints
+                .as_ref()
+                .and_then(|h| h.frozen_prefix_sha.as_deref())
+                .unwrap_or(""),
+            input_tokens = in_tok,
+            output_tokens = out_tok,
+            cache_read_tokens = cache_read,
+            cache_write_tokens = cache_write,
+            uncached_input_tokens = uncached_input,
+            usage_unknown = usage_unknown,
+            "llm_turn_prompt_cache_usage"
+        );
 
         self.runtime
             .emit_usage_reported(UsageReportedEvent {
@@ -707,7 +749,15 @@ impl RoutedModelTurnProvider {
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
         max_output_tokens: Option<u32>,
-    ) -> Result<(botseat_messaging::InferenceEventStream, String, String), CoreError> {
+    ) -> Result<
+        (
+            botseat_messaging::InferenceEventStream,
+            String,
+            String,
+            InferenceApiFormat,
+        ),
+        CoreError,
+    > {
         let settings_repo = ModelSettingsRepo::new(self.runtime.pool.clone());
         let provider_repo = InferenceProviderRepo::new(self.runtime.pool.clone());
 
@@ -810,10 +860,11 @@ impl RoutedModelTurnProvider {
                 auth,
                 extra_headers,
                 fallback_record: None,
+                cache_hints: self.ctx.cache_hints.clone(),
             };
 
             match self.runtime.routed_gateway.stream_turn(req.clone()).await {
-                Ok(stream) => return Ok((stream, provider.id, model_id)),
+                Ok(stream) => return Ok((stream, provider.id, model_id, api_format)),
                 Err(err) => {
                     if has_images
                         && is_image_unsupported_error(&err.message, err.classification.category)
@@ -829,7 +880,7 @@ impl RoutedModelTurnProvider {
                         if let Ok(stream) =
                             self.runtime.routed_gateway.stream_turn(text_only_req).await
                         {
-                            return Ok((stream, provider.id, model_id));
+                            return Ok((stream, provider.id, model_id, api_format));
                         }
                     }
                     if matches!(

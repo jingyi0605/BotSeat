@@ -32,8 +32,8 @@ pub use catalog::{
 pub use gateway::{
     ChatMessage, DiscoveredModel, EnterpriseHubLease, GatewayError, GatewayRoutingBackend,
     InferenceEventStream, InferenceRequest, InferenceStreamEvent, MessageImage, MessageToolCall,
-    ModelStreamGateway, ProviderAuthMaterial, RoutedLlmGateway, ToolDefinition, UsageMetrics,
-    build_hub_usage_reports_payload, post_hub_usage_reports,
+    ModelStreamGateway, PromptCacheHints, ProviderAuthMaterial, RoutedLlmGateway, ToolDefinition,
+    UsageMetrics, build_hub_usage_reports_payload, post_hub_usage_reports,
 };
 pub use oauth_dpop::{
     DpopJwk, OAuthProviderConfig, OAuthTokenBundle, PkcePair, build_oauth_authorize_url,
@@ -42,5 +42,7 @@ pub use oauth_dpop::{
     validate_imported_subscription_credentials,
 };
 pub use pi_bridge_client::{BridgeLeaseHandle, PiBridgeGateway, PiBridgeLeaseProvider};
-pub use pure_rust_gateway::PureRustGateway;
+pub use pure_rust_gateway::{
+    PureRustGateway, compute_outbound_request_fingerprint, compute_uncached_input_tokens,
+};
 pub use stream::{SseFrame, SseParser};

@@ -6,7 +6,7 @@
 //! - `<group_task_board_data>` bounded task board snapshot (`render_group_task_board_snapshot`)
 //! - `<group_goal_data>` and `<group_coordination_memory>` ambient injections for coordinated groups
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use botseat_core::bot::format_active_bots_prompt_data_block;
 use botseat_core::enums::{ChannelKind, GroupMode};
@@ -67,6 +67,65 @@ impl AssembledPromptContext {
             parts.push(gmem);
         }
         parts.join("\n\n")
+    }
+
+    /// Render the Layer 1 `user_info` sections (excluding one-shot `instructions_update`,
+    /// which belongs in Layer 3 tail) plus the frozen `<dynamic_tool_catalog>` block.
+    pub fn render_user_info_sections(&self, dynamic_tool_catalog: &str) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if !self.active_bots_block.is_empty() {
+            parts.push(&self.active_bots_block);
+        }
+        if !self.skills_catalog.is_empty() {
+            parts.push(&self.skills_catalog);
+        }
+        if !self.memory_data_block.is_empty() {
+            parts.push(&self.memory_data_block);
+        }
+        if let Some(ref board) = self.group_task_board
+            && !board.is_empty()
+        {
+            parts.push(board);
+        }
+        if let Some(ref goal) = self.group_goal_block
+            && !goal.is_empty()
+        {
+            parts.push(goal);
+        }
+        if let Some(ref gmem) = self.group_memory_block
+            && !gmem.is_empty()
+        {
+            parts.push(gmem);
+        }
+        if !dynamic_tool_catalog.trim().is_empty() {
+            parts.push(dynamic_tool_catalog);
+        }
+        parts.join("\n\n")
+    }
+
+    /// Per-section live renders used by Epoch tail `<instructions_update>` LCS diffing.
+    pub fn dynamic_sections_map(
+        &self,
+        bot_instructions: &str,
+        dynamic_tool_catalog: &str,
+    ) -> BTreeMap<&'static str, String> {
+        let mut out = BTreeMap::new();
+        out.insert("bot_instructions", bot_instructions.to_owned());
+        out.insert("active_bots", self.active_bots_block.clone());
+        out.insert("memory_private", self.memory_data_block.clone());
+        out.insert(
+            "group_board",
+            self.group_task_board.clone().unwrap_or_default(),
+        );
+        let group_goal_combined = match (&self.group_goal_block, &self.group_memory_block) {
+            (Some(g), Some(m)) => format!("{g}\n\n{m}"),
+            (Some(g), None) => g.clone(),
+            (None, Some(m)) => m.clone(),
+            (None, None) => String::new(),
+        };
+        out.insert("group_goal", group_goal_combined);
+        out.insert("dynamic_catalog", dynamic_tool_catalog.to_owned());
+        out
     }
 }
 

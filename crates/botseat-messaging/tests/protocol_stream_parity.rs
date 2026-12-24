@@ -221,6 +221,7 @@ async fn streams_all_four_protocols_with_split_usage_anthropic_budget_and_respon
             },
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         })
         .await
         .unwrap();
@@ -267,6 +268,7 @@ async fn streams_all_four_protocols_with_split_usage_anthropic_budget_and_respon
             },
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         })
         .await
         .unwrap();
@@ -303,6 +305,7 @@ async fn streams_all_four_protocols_with_split_usage_anthropic_budget_and_respon
             },
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         })
         .await
         .unwrap();
@@ -344,6 +347,7 @@ async fn streams_all_four_protocols_with_split_usage_anthropic_budget_and_respon
             },
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         })
         .await
         .unwrap();
@@ -418,6 +422,7 @@ async fn classifies_429_vs_402_and_enterprise_hub_fail_closed() {
             },
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         })
         .await
     {
@@ -446,6 +451,7 @@ async fn classifies_429_vs_402_and_enterprise_hub_fail_closed() {
             auth: ProviderAuthMaterial::default(),
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         })
         .await
     {
@@ -767,6 +773,7 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
             },
             extra_headers: BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         };
 
         // For `openai` & `anthropic`, verify RoutedLlmGateway selects PiBridge automatically
@@ -852,6 +859,7 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
         },
         extra_headers: BTreeMap::new(),
         fallback_record: None,
+        cache_hints: None,
     };
     assert_eq!(
         routed_dead.select_backend(&fallback_req),
@@ -894,6 +902,7 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
         },
         extra_headers: BTreeMap::new(),
         fallback_record: None,
+        cache_hints: None,
     };
     assert!(!routed_dead.can_fallback_to_pure_rust(&cross_thinking_req));
     assert!(routed_dead.stream_turn(cross_thinking_req).await.is_err());
@@ -925,6 +934,7 @@ async fn live_pi_ai_bridge_all_four_protocols_routed_gateway_and_enterprise_zero
         },
         extra_headers: BTreeMap::new(),
         fallback_record: None,
+        cache_hints: None,
     };
     assert!(!routed_dead.can_fallback_to_pure_rust(&oauth_req));
     assert!(routed_dead.stream_turn(oauth_req).await.is_err());

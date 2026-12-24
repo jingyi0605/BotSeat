@@ -17,6 +17,7 @@ use botseat_core::inference::{
     ModelErrorCategory, OPENCODE_SESSION_HEADER, ReasoningLevel, classify_model_error,
     is_opencode_provider, sanitize_error_message,
 };
+use botseat_core::tool_contracts::{canonical_json_string, sha256_short_hex};
 use futures_util::StreamExt;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT,
@@ -24,6 +25,7 @@ use reqwest::header::{
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::{info, warn};
 
 use crate::catalog::discover_provider_models;
 use crate::gateway::{
@@ -257,11 +259,34 @@ impl ModelStreamGateway for PureRustGateway {
                 ))
             }
             _ => {
-                let (url, headers, body) = build_wire_request(&req, base);
+                let (url, headers, body, injected_cache_ext) =
+                    build_wire_request_with_options(&req, base, true);
+                let (tools_sha, system_sha) =
+                    compute_outbound_request_fingerprint(req.api_format, &body);
+                info!(
+                    invocation_id = %req.invocation_id,
+                    provider_id = %req.provider_id,
+                    model_id = %req.model_id,
+                    api_format = %req.api_format.as_str(),
+                    tools_sha = %tools_sha,
+                    system_sha = %system_sha,
+                    frozen_prefix_sha = req
+                        .cache_hints
+                        .as_ref()
+                        .and_then(|h| h.frozen_prefix_sha.as_deref())
+                        .unwrap_or(""),
+                    compaction_epoch = req
+                        .cache_hints
+                        .as_ref()
+                        .and_then(|h| h.compaction_epoch)
+                        .unwrap_or(0),
+                    cache_ext_injected = injected_cache_ext,
+                    "outbound_llm_request_fingerprint"
+                );
                 let resp = self
                     .client
                     .post(&url)
-                    .headers(headers)
+                    .headers(headers.clone())
                     .json(&body)
                     .send()
                     .await
@@ -275,9 +300,46 @@ impl ModelStreamGateway for PureRustGateway {
                         )
                     })?;
 
-                if !resp.status().is_success() {
+                let resp = if !resp.status().is_success()
+                    && injected_cache_ext
+                    && matches!(resp.status().as_u16(), 400 | 422)
+                {
+                    let status_code = resp.status().as_u16();
+                    let err_preview = resp.text().await.unwrap_or_default();
+                    warn!(
+                        invocation_id = %req.invocation_id,
+                        provider_id = %req.provider_id,
+                        status = status_code,
+                        error_preview = %sanitize_error_message(&err_preview, &secrets),
+                        "Compatible proxy rejected prompt cache extension fields; retrying same turn without cache extensions"
+                    );
+                    let (retry_url, retry_headers, retry_body, _) =
+                        build_wire_request_with_options(&req, base, false);
+                    let retry_resp = self
+                        .client
+                        .post(&retry_url)
+                        .headers(retry_headers)
+                        .json(&retry_body)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            GatewayError::simple(
+                                ModelErrorCategory::TransientNetwork,
+                                sanitize_error_message(
+                                    &format!("Upstream cache-downgrade retry failed: {e}"),
+                                    &secrets,
+                                ),
+                            )
+                        })?;
+                    if !retry_resp.status().is_success() {
+                        return Err(map_upstream_error(retry_resp, &secrets).await);
+                    }
+                    retry_resp
+                } else if !resp.status().is_success() {
                     return Err(map_upstream_error(resp, &secrets).await);
-                }
+                } else {
+                    resp
+                };
 
                 Ok(spawn_sse_decoder(
                     resp,
@@ -299,8 +361,110 @@ impl ModelStreamGateway for PureRustGateway {
     }
 }
 
+/// Compute `(tools_sha, system_sha)` directly from the actual serialized outbound LLM request body
+/// (`Spec 004.2` §5.3).
+pub fn compute_outbound_request_fingerprint(
+    api_format: InferenceApiFormat,
+    body: &Value,
+) -> (String, String) {
+    let tools_val = body.get("tools").cloned().unwrap_or(Value::Null);
+    let tools_sha = sha256_short_hex(&canonical_json_string(&tools_val));
+
+    let system_val = match api_format {
+        InferenceApiFormat::OpenaiCompletions => body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let sys: Vec<&Value> = arr
+                    .iter()
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                    .collect();
+                json!(sys)
+            })
+            .unwrap_or(Value::Null),
+        InferenceApiFormat::OpenaiResponses | InferenceApiFormat::OpenaiCodexResponses => body
+            .get("input")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let sys: Vec<&Value> = arr
+                    .iter()
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                    .collect();
+                json!(sys)
+            })
+            .unwrap_or(Value::Null),
+        InferenceApiFormat::AnthropicMessages => body.get("system").cloned().unwrap_or(Value::Null),
+        InferenceApiFormat::GoogleGenerativeAi | InferenceApiFormat::GoogleInteractions => body
+            .get("systemInstruction")
+            .cloned()
+            .unwrap_or(Value::Null),
+    };
+    let system_sha = sha256_short_hex(&canonical_json_string(&system_val));
+    (tools_sha, system_sha)
+}
+
+/// Compute `uncached_input_tokens` cleanly across protocol usage accounting semantics:
+/// - Anthropic: `input_tokens` is ALREADY uncached (cache read/creation are separate counters).
+/// - OpenAI / Google: `input_tokens` includes `cache_read_tokens`, so subtract `cache_read_tokens`.
+pub fn compute_uncached_input_tokens(
+    api_format: InferenceApiFormat,
+    usage: &UsageMetrics,
+) -> Option<i64> {
+    let input = usage.input_tokens?;
+    match api_format {
+        InferenceApiFormat::AnthropicMessages => Some(input.max(0)),
+        InferenceApiFormat::OpenaiCompletions
+        | InferenceApiFormat::OpenaiResponses
+        | InferenceApiFormat::OpenaiCodexResponses
+        | InferenceApiFormat::GoogleGenerativeAi
+        | InferenceApiFormat::GoogleInteractions => Some(
+            input
+                .saturating_sub(usage.cache_read_tokens.unwrap_or(0))
+                .max(0),
+        ),
+    }
+}
+
+fn attach_anthropic_cache_control(msg: &mut Value) -> bool {
+    let Some(content) = msg.get_mut("content") else {
+        return false;
+    };
+    match content {
+        Value::String(text) => {
+            let owned = text.clone();
+            *content = json!([{
+                "type": "text",
+                "text": owned,
+                "cache_control": { "type": "ephemeral" }
+            }]);
+            true
+        }
+        Value::Array(blocks) => {
+            if let Some(last) = blocks.last_mut()
+                && let Some(obj) = last.as_object_mut()
+            {
+                obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
 fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap, Value) {
+    let (url, headers, body, _) = build_wire_request_with_options(req, base, true);
+    (url, headers, body)
+}
+
+fn build_wire_request_with_options(
+    req: &InferenceRequest,
+    base: &str,
+    include_cache_extensions: bool,
+) -> (String, HeaderMap, Value, bool) {
     let mut headers = HeaderMap::new();
+    let mut cache_ext_injected = false;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     for (k, v) in &req.extra_headers {
         insert_header(&mut headers, k, v);
@@ -362,7 +526,23 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                         .collect(),
                 );
             }
-            (format!("{base}/chat/completions"), headers, body)
+            if include_cache_extensions
+                && let Some(key) = req
+                    .cache_hints
+                    .as_ref()
+                    .and_then(|h| h.cache_key.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                body["prompt_cache_key"] = json!(key);
+                cache_ext_injected = true;
+            }
+            (
+                format!("{base}/chat/completions"),
+                headers,
+                body,
+                cache_ext_injected,
+            )
         }
         InferenceApiFormat::OpenaiResponses | InferenceApiFormat::OpenaiCodexResponses => {
             let token = req
@@ -454,7 +634,23 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                         .collect(),
                 );
             }
-            (format!("{base}/responses"), headers, body)
+            if include_cache_extensions
+                && let Some(key) = req
+                    .cache_hints
+                    .as_ref()
+                    .and_then(|h| h.cache_key.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                body["prompt_cache_key"] = json!(key);
+                cache_ext_injected = true;
+            }
+            (
+                format!("{base}/responses"),
+                headers,
+                body,
+                cache_ext_injected,
+            )
         }
         InferenceApiFormat::AnthropicMessages => {
             insert_header(&mut headers, "anthropic-version", "2023-06-01");
@@ -484,7 +680,7 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                 .collect::<Vec<_>>()
                 .join("\n\n");
 
-            let msgs: Vec<Value> = req
+            let mut msgs: Vec<Value> = req
                 .messages
                 .iter()
                 .filter(|m| m.role != "system")
@@ -577,14 +773,88 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                 None => req.max_tokens.unwrap_or(4096),
             };
 
+            let enable_ant_cache = include_cache_extensions
+                && req
+                    .cache_hints
+                    .as_ref()
+                    .is_some_and(|h| h.enable_breakpoints);
+            let mut breakpoints_used = 0usize;
+
+            let mut system_value: Option<Value> = None;
+            if !system_text.is_empty() {
+                if enable_ant_cache {
+                    let split_at = req
+                        .cache_hints
+                        .as_ref()
+                        .and_then(|h| h.layer0_system_chars)
+                        .filter(|&idx| {
+                            idx > 0 && idx < system_text.len() && system_text.is_char_boundary(idx)
+                        });
+                    if let Some(idx) = split_at {
+                        let (layer0, rest) = system_text.split_at(idx);
+                        let layer1 = rest.trim_start_matches('\n');
+                        if !layer1.is_empty() {
+                            system_value = Some(json!([
+                                {
+                                    "type": "text",
+                                    "text": layer0,
+                                    "cache_control": { "type": "ephemeral" }
+                                },
+                                {
+                                    "type": "text",
+                                    "text": layer1,
+                                    "cache_control": { "type": "ephemeral" }
+                                }
+                            ]));
+                            breakpoints_used += 2;
+                            cache_ext_injected = true;
+                        } else {
+                            system_value = Some(json!([{
+                                "type": "text",
+                                "text": system_text,
+                                "cache_control": { "type": "ephemeral" }
+                            }]));
+                            breakpoints_used += 1;
+                            cache_ext_injected = true;
+                        }
+                    } else {
+                        system_value = Some(json!([{
+                            "type": "text",
+                            "text": system_text,
+                            "cache_control": { "type": "ephemeral" }
+                        }]));
+                        breakpoints_used += 1;
+                        cache_ext_injected = true;
+                    }
+                } else {
+                    system_value = Some(json!(system_text));
+                }
+            }
+
+            if enable_ant_cache && !msgs.is_empty() {
+                if msgs.len() >= 2 && breakpoints_used < 4 {
+                    let hist_idx = msgs.len() - 2;
+                    if attach_anthropic_cache_control(&mut msgs[hist_idx]) {
+                        breakpoints_used += 1;
+                        cache_ext_injected = true;
+                    }
+                }
+                if breakpoints_used < 4 {
+                    let tail_idx = msgs.len() - 1;
+                    if attach_anthropic_cache_control(&mut msgs[tail_idx]) {
+                        cache_ext_injected = true;
+                    }
+                }
+            }
+
             let mut body = json!({
                 "model": req.model_id,
                 "max_tokens": effective_max_tokens,
                 "stream": true,
                 "messages": msgs,
             });
-            if !system_text.is_empty() {
-                body["system"] = json!(system_text);
+            if let Some(sv) = system_value {
+                body["system"] = sv;
             }
             if let Some(budget) = thinking_budget {
                 body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
@@ -608,7 +878,7 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
             } else {
                 format!("{base}/v1/messages")
             };
-            (url, headers, body)
+            (url, headers, body, cache_ext_injected)
         }
         InferenceApiFormat::GoogleGenerativeAi | InferenceApiFormat::GoogleInteractions => {
             if let Some(key) = req.auth.api_key.as_deref() {
@@ -627,7 +897,7 @@ fn build_wire_request(req: &InferenceRequest, base: &str) -> (String, HeaderMap,
                 percent_encoding::NON_ALPHANUMERIC,
             );
             let url = format!("{base}/models/{encoded_model}:streamGenerateContent?alt=sse");
-            (url, headers, body)
+            (url, headers, body, false)
         }
     }
 }
@@ -1598,6 +1868,7 @@ mod tests {
             auth: ProviderAuthMaterial::default(),
             extra_headers: std::collections::BTreeMap::new(),
             fallback_record: None,
+            cache_hints: None,
         };
 
         let base = "https://api.example.com/v1";
@@ -1638,5 +1909,247 @@ mod tests {
         let goog_parts = goog_body["contents"][2]["parts"].as_array().unwrap();
         assert!(goog_parts[0]["functionResponse"].is_object());
         assert_eq!(goog_parts[1]["inlineData"]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn prompt_cache_hints_respect_protocol_rules_and_max_four_breakpoints() {
+        use crate::gateway::PromptCacheHints;
+
+        let layer0 = "Layer 0 static platform guidance.";
+        let layer1 = "Layer 1 frozen bot identity and catalog.";
+        let combined_sys = format!("{layer0}\n\n{layer1}");
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_owned(),
+                content: combined_sys,
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Turn 1 user message".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "Turn 1 assistant reply".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Turn 2 user message".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            },
+        ];
+
+        let hints = PromptCacheHints {
+            cache_key: Some("botseat:bot1:ch1:e0".to_owned()),
+            layer0_system_chars: Some(layer0.len()),
+            enable_breakpoints: true,
+            compaction_epoch: Some(0),
+            frozen_prefix_sha: Some("deadbeef".to_owned()),
+        };
+
+        let make_req = |api_format: InferenceApiFormat| InferenceRequest {
+            invocation_id: "inv-cache".to_owned(),
+            provider_id: "test".to_owned(),
+            api_format,
+            base_url: "https://api.example.com/v1".to_owned(),
+            model_id: "test-model".to_owned(),
+            reasoning: None,
+            max_tokens: Some(1024),
+            messages: msgs.clone(),
+            tools: Vec::new(),
+            auth: ProviderAuthMaterial::default(),
+            extra_headers: std::collections::BTreeMap::new(),
+            fallback_record: None,
+            cache_hints: Some(hints.clone()),
+        };
+        let base = "https://api.example.com/v1";
+
+        // Anthropic: <= 4 ephemeral breakpoints (Layer 0, Layer 1, history boundary, latest tail)
+        let (_, _, ant_body, injected) = build_wire_request_with_options(
+            &make_req(InferenceApiFormat::AnthropicMessages),
+            base,
+            true,
+        );
+        assert!(injected);
+        let serialized_ant = ant_body.to_string();
+        assert_eq!(serialized_ant.matches("cache_control").count(), 4);
+        assert_eq!(ant_body["system"][0]["text"], layer0);
+        assert_eq!(ant_body["system"][1]["text"], layer1);
+        assert!(ant_body.get("prompt_cache_key").is_none());
+
+        // OpenAI Completions & Responses: emit prompt_cache_key, no Anthropic cache_control
+        let (_, _, oai_body, oai_inj) = build_wire_request_with_options(
+            &make_req(InferenceApiFormat::OpenaiCompletions),
+            base,
+            true,
+        );
+        assert!(oai_inj);
+        assert_eq!(oai_body["prompt_cache_key"], "botseat:bot1:ch1:e0");
+        assert!(!oai_body.to_string().contains("cache_control"));
+
+        let (_, _, resp_body, resp_inj) = build_wire_request_with_options(
+            &make_req(InferenceApiFormat::OpenaiResponses),
+            base,
+            true,
+        );
+        assert!(resp_inj);
+        assert_eq!(resp_body["prompt_cache_key"], "botseat:bot1:ch1:e0");
+
+        // Google: zero leakage of OpenAI or Anthropic cache extension fields
+        let (_, _, goog_body, goog_inj) = build_wire_request_with_options(
+            &make_req(InferenceApiFormat::GoogleGenerativeAi),
+            base,
+            true,
+        );
+        assert!(!goog_inj);
+        assert!(!goog_body.to_string().contains("prompt_cache_key"));
+        assert!(!goog_body.to_string().contains("cache_control"));
+
+        // Fingerprints & protocol uncached input calculations
+        let (t_sha, s_sha) =
+            compute_outbound_request_fingerprint(InferenceApiFormat::OpenaiCompletions, &oai_body);
+        assert_eq!(t_sha.len(), 16);
+        assert_eq!(s_sha.len(), 16);
+
+        let oai_usage = UsageMetrics {
+            input_tokens: Some(1000),
+            output_tokens: Some(50),
+            cache_read_tokens: Some(850),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+        };
+        assert_eq!(
+            compute_uncached_input_tokens(InferenceApiFormat::OpenaiCompletions, &oai_usage),
+            Some(150)
+        );
+        let ant_usage = UsageMetrics {
+            input_tokens: Some(150),
+            output_tokens: Some(50),
+            cache_read_tokens: Some(850),
+            cache_write_tokens: Some(200),
+            reasoning_tokens: None,
+        };
+        assert_eq!(
+            compute_uncached_input_tokens(InferenceApiFormat::AnthropicMessages, &ant_usage),
+            Some(150)
+        );
+    }
+
+    #[tokio::test]
+    async fn compatible_proxy_rejecting_prompt_cache_key_downgrades_same_turn_and_replies() {
+        use crate::gateway::PromptCacheHints;
+        use std::sync::{Arc, Mutex};
+
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_srv = Arc::clone(&seen);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body_str = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let parsed: Value = serde_json::from_str(body_str).unwrap_or(Value::Null);
+                let has_key = parsed.get("prompt_cache_key").is_some();
+                seen_srv.lock().unwrap().push(parsed);
+
+                if has_key {
+                    let err_body = r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'","type":"invalid_request_error"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err_body.len(),
+                        err_body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Downgraded reply OK\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let gw = PureRustGateway::new();
+        let req = InferenceRequest {
+            invocation_id: "inv-downgrade".to_owned(),
+            provider_id: "compat-proxy".to_owned(),
+            api_format: InferenceApiFormat::OpenaiCompletions,
+            base_url: format!("http://{addr}/v1"),
+            model_id: "proxy-gpt".to_owned(),
+            reasoning: None,
+            max_tokens: Some(256),
+            messages: vec![ChatMessage {
+                role: "user".to_owned(),
+                content: "Hello".to_owned(),
+                thinking: None,
+                thinking_signature: None,
+                source_provider: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                images: Vec::new(),
+            }],
+            tools: Vec::new(),
+            auth: ProviderAuthMaterial::default(),
+            extra_headers: std::collections::BTreeMap::new(),
+            fallback_record: None,
+            cache_hints: Some(PromptCacheHints {
+                cache_key: Some("botseat:b:c:e0".to_owned()),
+                layer0_system_chars: None,
+                enable_breakpoints: true,
+                compaction_epoch: Some(0),
+                frozen_prefix_sha: None,
+            }),
+        };
+
+        let mut stream = gw
+            .stream_turn(req)
+            .await
+            .expect("downgrade retry must succeed");
+        let mut text = String::new();
+        while let Some(ev) = stream.next().await {
+            if let Ok(InferenceStreamEvent::TextDelta { delta }) = ev {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "Downgraded reply OK");
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].get("prompt_cache_key").is_some());
+        assert!(recorded[1].get("prompt_cache_key").is_none());
     }
 }

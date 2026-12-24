@@ -191,6 +191,7 @@ pub async fn retract_preview_directly(
     let ctx = InternalToolTurnContext {
         bot_id,
         is_primary_bot: false,
+        is_enterprise: false,
         run_id: Some(run_id),
         channel_id: Some(channel_id),
         channel_kind: None,
@@ -322,6 +323,7 @@ mod tests {
         InternalToolTurnContext {
             bot_id,
             is_primary_bot: true,
+            is_enterprise: false,
             run_id: Some(run_id),
             channel_id: Some(channel_id),
             channel_kind: Some(botseat_core::enums::ChannelKind::BotDm),

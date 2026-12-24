@@ -480,12 +480,52 @@ impl Spec010BackgroundCoordinator {
 // =============================================================================
 
 /// Bridge injecting Spec 010 Bot-visible plugin tools into `NativeAgentLoop`.
+/// Dynamic Tier 3 plugin/MCP namespace exposed to `FindTools` + `CallTool` without ever
+/// mutating the top-level `tools` array (`Spec 004.2` Req 6).
+#[derive(Debug, Clone)]
+pub struct PluginDynamicNamespace {
+    pub name: String,
+    pub status: String,
+    pub status_message: Option<String>,
+    pub description: String,
+    pub tools: Vec<ToolDescriptor>,
+}
+
 #[async_trait]
 pub trait PluginToolBridge: Send + Sync {
     async fn visible_plugin_tools(
         &self,
         task_context: &str,
     ) -> Result<Vec<ToolDescriptor>, CoreError>;
+
+    /// Return Tier 3 dynamic plugin/MCP namespaces (including non-ready connection statuses)
+    /// so `NativeAgentLoop` registers them into `DynamicToolCatalog` instead of mutating
+    /// top-level `tools`. Defaults to grouping `visible_plugin_tools` by namespace.
+    async fn dynamic_plugin_namespaces(
+        &self,
+        task_context: &str,
+    ) -> Result<Vec<PluginDynamicNamespace>, CoreError> {
+        let tools = self.visible_plugin_tools(task_context).await?;
+        let mut grouped: BTreeMap<String, Vec<ToolDescriptor>> = BTreeMap::new();
+        for t in tools {
+            let ns = t
+                .namespace
+                .strip_prefix("plugin:")
+                .unwrap_or(&t.namespace)
+                .to_owned();
+            grouped.entry(ns).or_default().push(t);
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(name, tools)| PluginDynamicNamespace {
+                description: format!("Connected plugin namespace '{name}'"),
+                name,
+                status: "ready".to_owned(),
+                status_message: None,
+                tools,
+            })
+            .collect())
+    }
 
     async fn execute_plugin_tool(
         &self,
@@ -1451,6 +1491,7 @@ impl DbPluginToolBridge {
                 Some(run) => crate::spec005::internal_tool_bridge::InternalToolTurnContext {
                     bot_id,
                     is_primary_bot: false,
+                    is_enterprise: self.space_type == SpaceType::Enterprise,
                     run_id: Some(cfg.run_id),
                     channel_id: run.channel_id,
                     channel_kind: None,
@@ -1469,6 +1510,7 @@ impl DbPluginToolBridge {
                 None => crate::spec005::internal_tool_bridge::InternalToolTurnContext {
                     bot_id,
                     is_primary_bot: false,
+                    is_enterprise: self.space_type == SpaceType::Enterprise,
                     run_id: None,
                     channel_id: None,
                     channel_kind: None,
@@ -1746,6 +1788,102 @@ fn synthesize_storage_bot_tools(
 
 #[async_trait]
 impl PluginToolBridge for DbPluginToolBridge {
+    async fn dynamic_plugin_namespaces(
+        &self,
+        task_context: &str,
+    ) -> Result<Vec<PluginDynamicNamespace>, CoreError> {
+        let mut by_ns: BTreeMap<String, PluginDynamicNamespace> = BTreeMap::new();
+
+        // 1. Populate all ready authorized tools (preserving multi-account IDs & storage grants).
+        let ready_tools = self.visible_plugin_tools(task_context).await?;
+        for t in ready_tools {
+            let ns = t
+                .namespace
+                .strip_prefix("plugin:")
+                .unwrap_or(&t.namespace)
+                .to_owned();
+            let entry = by_ns
+                .entry(ns.clone())
+                .or_insert_with(|| PluginDynamicNamespace {
+                    name: ns.clone(),
+                    status: "ready".to_owned(),
+                    status_message: None,
+                    description: format!("Connected plugin '{ns}'"),
+                    tools: Vec::new(),
+                });
+            entry.tools.push(t);
+        }
+
+        // 2. Surface non-ready owner connections with accurate status mapping (`Spec 004.2` Req 6.2).
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+        let conns = repo
+            .list_connections(None)
+            .await
+            .map_err(|e| e.to_core_error())?;
+        for conn in conns {
+            let owner_ok = conn
+                .config
+                .get("ownerUserId")
+                .and_then(Value::as_str)
+                .is_none_or(|o| o.is_empty() || o == self.owner_user_id);
+            if !owner_ok || conn.status == PluginConnectionStatus::Ready {
+                continue;
+            }
+            // Do not expose unauthorized storage connections
+            if Self::resolve_storage_def(&repo, &conn.plugin_key)
+                .await
+                .is_some()
+            {
+                continue;
+            }
+            if by_ns.contains_key(&conn.plugin_key) {
+                continue;
+            }
+            let (status, msg) = match conn.status {
+                PluginConnectionStatus::NeedsAuth => (
+                    "needsAuth".to_owned(),
+                    Some(format!(
+                        "Plugin '{}' requires authentication. Call AuthenticateMcpServer to sign in.",
+                        conn.plugin_key
+                    )),
+                ),
+                PluginConnectionStatus::Disconnected => (
+                    "error".to_owned(),
+                    Some(format!(
+                        "Plugin '{}' is disconnected. Call RestartMcpServers or reconnect in Settings.",
+                        conn.plugin_key
+                    )),
+                ),
+                PluginConnectionStatus::Revoked => (
+                    "error".to_owned(),
+                    Some(format!(
+                        "Plugin '{}' authorization was revoked. Re-authenticate via AuthenticateMcpServer.",
+                        conn.plugin_key
+                    )),
+                ),
+                PluginConnectionStatus::Error => (
+                    "error".to_owned(),
+                    Some(conn.last_error.clone().unwrap_or_else(|| {
+                        format!("Plugin '{}' reported a connection error.", conn.plugin_key)
+                    })),
+                ),
+                PluginConnectionStatus::Ready => continue,
+            };
+            by_ns.insert(
+                conn.plugin_key.clone(),
+                PluginDynamicNamespace {
+                    name: conn.plugin_key.clone(),
+                    status,
+                    status_message: msg,
+                    description: format!("Plugin '{}' ({})", conn.plugin_key, conn.account_label),
+                    tools: Vec::new(),
+                },
+            );
+        }
+
+        Ok(by_ns.into_values().collect())
+    }
+
     async fn visible_plugin_tools(
         &self,
         task_context: &str,

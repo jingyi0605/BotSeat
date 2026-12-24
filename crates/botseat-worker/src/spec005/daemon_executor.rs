@@ -5,6 +5,7 @@
 //! (Spec 010 with unified Spec 011 `EnterprisePluginPolicyHook`), while enforcing Spec 005
 //! silent-reply / group-relay / curation-budget guardrails and Spec 009 `apply_voice_digest_isolation`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,22 +14,31 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
-use botseat_core::enums::{ChannelKind, GroupMode};
+use botseat_core::chat::CompactionConfig;
+use botseat_core::enums::{ChannelKind, GroupMode, SpaceType};
 use botseat_core::execution_env::{
     BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
     SaidLog, VOICE_NARRATION_MAX_PER_TURN, VOICE_NARRATION_OPENING_RESERVE_MS,
     VOICE_NARRATION_SILENCE_MS, sanitize_voice_tool_label,
 };
-use botseat_core::models::{Bot, Computer};
+use botseat_core::models::{Bot, Computer, Routine};
+use botseat_core::prompt_sections::{
+    PrefixFreezeSnapshot, PromptSnapshotState, ReplayMessage, ReplayToolCall, ReplayTurnEntry,
+    RoutineStatusItem, SectionReceipt, bound_replay_tool_output, decide_automation_status_delta,
+    format_timestamp_reminder, render_instructions_update_block, render_section_diff,
+};
 use botseat_core::sandbox::SandboxCapabilitiesMetadata;
 use botseat_core::space_env::SandboxProviderKind;
 use botseat_core::subagent::{normalize_subagent_type, parent_only_tools_for};
+use botseat_core::tool_contracts::{canonical_json_string, sha256_short_hex};
 use botseat_core::voice::{VOICE_DIGEST_SILENT_SOURCE, apply_voice_digest_isolation};
 use botseat_core::{CoreError, EnterprisePluginPolicyHook};
 use botseat_db::{
-    ComputersRepo, DbError, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo,
+    ComputersRepo, DbError, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo,
+    Spec005MemoryRepo, Spec005RoutineRepo,
 };
-use botseat_messaging::{MessageImage, inspect_image_for_vision};
+use botseat_messaging::{MessageImage, PromptCacheHints, inspect_image_for_vision};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tokio_util::sync::CancellationToken;
@@ -36,26 +46,28 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent_loop::{
-    AgentTurnConfig, AgentTurnMessage, CustomToolHandler, ModelTurnInput, ModelTurnProvider,
-    NativeAgentLoop, ToolDescriptor, ToolExecutionOutput, VoiceToolNarratorHook, WebSearchProvider,
-    read_sandbox_binary_file,
+    AgentTurnConfig, AgentTurnMessage, CustomToolHandler, ModelToolCall, ModelTurnInput,
+    ModelTurnProvider, NativeAgentLoop, ToolDescriptor, ToolExecutionOutput, VoiceToolNarratorHook,
+    WebSearchProvider, read_sandbox_binary_file,
 };
 use crate::model_provider::{
     RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext, post_group_speech_chunk,
 };
-use crate::plugins::DbPluginToolBridge;
+use crate::plugins::{DbPluginToolBridge, PluginToolBridge};
 use crate::runtime::WakeupCallback;
 use crate::sandbox::{
     AgentHomeStore, NoneDriver, SandboxDriverRegistry, SandboxExecutionDriver,
     SandboxInstanceHandle, build_driver_from_computer,
 };
+use crate::spec005::compaction::maybe_compact_channel_context;
 use crate::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,
 };
 use crate::spec005::internal_tool_bridge::{
-    InternalToolTurnContext, InternalToolsHttpClient, build_internal_tool_descriptors,
-    build_internal_tool_plan, render_platform_tool_guidance, render_rich_output_guidance,
+    CatalogNamespaceSummary, InternalToolTurnContext, InternalToolsHttpClient,
+    build_internal_tool_plan, build_internal_tool_plan_with_frozen, render_dynamic_tool_catalog,
+    render_platform_tool_guidance, render_rich_output_guidance,
 };
 use crate::spec005::memory_learning::{TurnMemoryExtractionRequest, run_turn_memory_extraction};
 use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
@@ -73,6 +85,77 @@ fn extract_bot_model_override(bot: &botseat_core::models::Bot) -> Option<String>
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+fn format_routine_schedule_summary(r: &Routine) -> String {
+    match r.schedule_kind.as_str() {
+        "cron" => {
+            let expr = r.cron_expression.as_deref().unwrap_or("* * * * *");
+            let tz = r.timezone.as_deref().unwrap_or("owner_tz");
+            format!("cron({expr}, {tz})")
+        }
+        "interval" => format!("every {}s", r.interval_seconds.unwrap_or(3600)),
+        "event" => "event".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn replay_log_to_agent_messages(entries: &[ReplayTurnEntry], epoch: i32) -> Vec<AgentTurnMessage> {
+    let mut out = Vec::new();
+    for entry in entries.iter().filter(|e| e.epoch == epoch) {
+        if !entry.user_content.is_empty() {
+            out.push(AgentTurnMessage::new("user", entry.user_content.clone()));
+        }
+        for msg in &entry.messages {
+            let tool_calls = msg
+                .tool_calls
+                .iter()
+                .map(|tc| ModelToolCall {
+                    call_id: tc.call_id.clone(),
+                    tool_name: tc.tool_name.clone(),
+                    arguments: serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({})),
+                })
+                .collect();
+            out.push(AgentTurnMessage {
+                role: msg.role.clone(),
+                content: msg.content.clone(),
+                tool_call_id: msg.tool_call_id.clone(),
+                tool_name: msg.tool_name.clone(),
+                tool_calls,
+                images: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+fn agent_messages_to_replay(messages: &[AgentTurnMessage]) -> Vec<ReplayMessage> {
+    messages
+        .iter()
+        .map(|m| {
+            let content = if m.role == "tool" {
+                bound_replay_tool_output(&m.content)
+            } else {
+                m.content.clone()
+            };
+            let tool_calls = m
+                .tool_calls
+                .iter()
+                .map(|tc| ReplayToolCall {
+                    call_id: tc.call_id.clone(),
+                    tool_name: tc.tool_name.clone(),
+                    arguments: canonical_json_string(&tc.arguments),
+                })
+                .collect();
+            ReplayMessage {
+                role: m.role.clone(),
+                content,
+                tool_call_id: m.tool_call_id.clone(),
+                tool_name: m.tool_name.clone(),
+                tool_calls,
+            }
+        })
+        .collect()
 }
 
 /// Production `BotRunExecutor` mounted on `botseat-daemon`.
@@ -656,7 +739,7 @@ struct ChannelSendToUserHandler {
     http: reqwest::Client,
     internal_client: Option<InternalToolsHttpClient>,
     internal_ctx: InternalToolTurnContext,
-    /// Subset of internal tools exposed directly on step 1 (others are unlocked lazily via `DiscoverTools`).
+    /// Subset of internal tools exposed directly in Tier 1 (others are served via `FindTools` + `CallTool`).
     direct_internal_descriptors: Vec<ToolDescriptor>,
     /// Full authorized internal tool set for execution routing (direct + lazy).
     internal_descriptors: Vec<ToolDescriptor>,
@@ -1210,9 +1293,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .and_then(|s| Uuid::parse_str(s).ok())
             == Some(req.bot_id);
 
+        let is_enterprise =
+            self.model_runtime.is_enterprise() || bot.space_type == SpaceType::Enterprise;
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.bot_id,
             is_primary_bot: bot.is_primary,
+            is_enterprise,
             run_id: Some(req.run_id),
             channel_id: Some(req.channel_id),
             channel_kind,
@@ -1224,65 +1310,143 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             is_silent_digest,
             user_message_id: req.user_message_id,
         };
-        let internal_plan = build_internal_tool_plan(&internal_ctx);
-        let direct_internal_descriptors = internal_plan.direct_tools.clone();
-        let internal_descriptors = internal_plan.all_tools();
-        let lazy_internal_categories = internal_plan.lazy_categories;
         let internal_client = self.internal_tools_client();
+
+        // Production compaction check & Epoch session loading (`Spec 004.2` §3.2.2)
+        let context_session = match maybe_compact_channel_context(
+            &self.pool,
+            req.bot_id,
+            req.channel_id,
+            Some(req.run_id),
+            CompactionConfig::new(
+                botseat_core::chat::DEFAULT_COMPACTION_THRESHOLD_PERCENT,
+                128_000,
+            )
+            .expect("default compaction config is valid"),
+            false,
+        )
+        .await
+        {
+            Ok(outcome) => outcome.session,
+            Err(err) => {
+                warn!(
+                    bot_id = %req.bot_id,
+                    channel_id = %req.channel_id,
+                    error = %err,
+                    "compaction check failed; continuing with existing context session"
+                );
+                chat_repo
+                    .get_or_create_context_session(
+                        req.bot_id,
+                        "channel",
+                        &req.channel_id.to_string(),
+                    )
+                    .await?
+            }
+        };
+        let session_epoch = context_session.compaction_epoch;
+        let mut snapshot_state =
+            PromptSnapshotState::from_snapshot_value(&context_session.prompt_snapshot);
+        let existing_freeze = snapshot_state
+            .prefix_freeze
+            .as_ref()
+            .filter(|pf| pf.epoch == session_epoch)
+            .cloned();
 
         let (sandbox, sandbox_handle_opt, computer_opt, sandbox_meta) =
             self.resolve_sandbox_for_bot(&bot, !is_silent_digest).await;
-        let has_sandbox_tools = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
+        let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
 
-        // Assemble Spec 005 ambient prompt blocks + bot instructions + platform capability guidance + optional voice hint
-        let uses_lazy_memory_tools = lazy_internal_categories.iter().any(|c| c.id == "memory");
+        // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
+        // disconnects never mutate top-level `tools` mid-epoch.
+        let frozen_tool_plan = existing_freeze
+            .as_ref()
+            .map(|pf| pf.tool_plan.clone())
+            .unwrap_or_else(|| {
+                internal_ctx.to_frozen_tool_plan(live_has_sandbox, self.web_search.is_some())
+            });
+        let internal_plan =
+            build_internal_tool_plan_with_frozen(&internal_ctx, Some(&frozen_tool_plan));
+        let direct_internal_descriptors = internal_plan.direct_tools.clone();
+        let internal_descriptors = internal_plan.all_tools();
+
+        let plugin_bridge = self.build_plugin_bridge(&bot.owner_user_id, Some(bot.id), false);
+        let plugin_ns_summaries: Vec<CatalogNamespaceSummary> =
+            match PluginToolBridge::dynamic_plugin_namespaces(plugin_bridge.as_ref(), "").await {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|ns| CatalogNamespaceSummary {
+                        name: ns.name,
+                        source: "mcp".to_owned(),
+                        status: ns.status,
+                        status_message: ns.status_message,
+                        tools: ns.tools.into_iter().map(|t| t.name).collect(),
+                    })
+                    .collect(),
+                Err(err) => {
+                    warn!(bot_id = %req.bot_id, error = %err, "failed to load plugin dynamic namespaces for catalog");
+                    Vec::new()
+                }
+            };
+
+        let live_dynamic_catalog = render_dynamic_tool_catalog(
+            &internal_plan,
+            frozen_tool_plan.has_sandbox,
+            &plugin_ns_summaries,
+        );
+
+        // Assemble live Spec 005 ambient prompt blocks (`RetireMemory`/`ListMemory` live in Tier 3 `builtin`).
         let ambient = PromptContextAssembler::new(self.pool.clone())
-            .assemble_with_options(req.bot_id, Some(req.channel_id), uses_lazy_memory_tools)
+            .assemble_with_options(req.bot_id, Some(req.channel_id), true)
             .await?;
-        let mut system_parts = Vec::new();
-        if !bot.instructions.trim().is_empty() {
-            system_parts.push(bot.instructions.clone());
-        }
+        let live_user_info = ambient.render_user_info_sections(&live_dynamic_catalog);
+        let live_sections = ambient.dynamic_sections_map(&bot.instructions, &live_dynamic_catalog);
+
+        // Layer 0 (static platform prompt + rich output guidance) + Layer 1 (Epoch-frozen identity & user_info)
+        let mut layer0_parts = Vec::new();
         if internal_client.is_some() {
             let guidance = render_platform_tool_guidance(
                 &internal_ctx,
-                has_sandbox_tools,
-                self.web_search.is_some(),
+                frozen_tool_plan.has_sandbox,
+                frozen_tool_plan.has_web_search,
             );
             if !guidance.is_empty() {
-                system_parts.push(guidance);
+                layer0_parts.push(guidance);
             }
         }
-        let is_voice_turn = voice_session_id.is_some() || voice_speech;
-        let rich_guidance = render_rich_output_guidance(&internal_ctx, is_voice_turn, true);
+        // Keep Layer 0 voice-invariant (`is_voice_turn = false`) so voice/text switches never bust the prefix cache;
+        // per-turn voice hints are appended in Layer 3 tail instead.
+        let rich_guidance = render_rich_output_guidance(&internal_ctx, false, true);
         if !rich_guidance.is_empty() {
-            system_parts.push(rich_guidance);
+            layer0_parts.push(rich_guidance);
         }
-        let ambient_text = ambient.render_combined_sections();
-        if !ambient_text.is_empty() {
-            system_parts.push(ambient_text);
+        let layer0_system = layer0_parts.join("\n\n");
+
+        let (frozen_bot_instructions, frozen_user_info, is_reusing_freeze) = match existing_freeze {
+            Some(ref pf) => (pf.bot_instructions.clone(), pf.user_info.clone(), true),
+            None => (bot.instructions.clone(), live_user_info.clone(), false),
+        };
+
+        let mut system_parts = Vec::new();
+        if !layer0_system.is_empty() {
+            system_parts.push(layer0_system.clone());
         }
-        if let Some(hint) = req
-            .payload
-            .get("voicePromptHint")
+        if !frozen_bot_instructions.trim().is_empty() {
+            system_parts.push(frozen_bot_instructions.clone());
+        }
+        if !frozen_user_info.trim().is_empty() {
+            system_parts.push(frozen_user_info.clone());
+        }
+        if let Some(summary) = context_session
+            .prompt_snapshot
+            .get("compactionSummary")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            system_parts.push(hint.to_owned());
-        }
-        if let Some(hint) = req
-            .payload
-            .get("turnHint")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            system_parts.push(hint.to_owned());
-        }
-        if is_silent_digest {
-            system_parts.push(
-                "This is a silent background voice memory digest. Do NOT address or message the user."
-                    .to_owned(),
-            );
+            system_parts.push(format!(
+                "<compaction_summary epoch=\"{session_epoch}\">\n{summary}\n</compaction_summary>"
+            ));
         }
         let system_prompt = if system_parts.is_empty() {
             None
@@ -1290,7 +1454,42 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             Some(system_parts.join("\n\n"))
         };
 
-        let (history, latest_user_msg) = self
+        // Compute deterministic Epoch prefix hashes
+        let tools_sha = sha256_short_hex(&canonical_json_string(
+            &serde_json::to_value(&direct_internal_descriptors).unwrap_or_else(|_| json!([])),
+        ));
+        let system_sha = sha256_short_hex(system_prompt.as_deref().unwrap_or(""));
+        let prefix_sha = sha256_short_hex(&format!(
+            "{session_epoch}:{tools_sha}:{system_sha}:{}",
+            canonical_json_string(
+                &serde_json::to_value(&frozen_tool_plan).unwrap_or_else(|_| json!({}))
+            )
+        ));
+        let frozen_section_shas = existing_freeze
+            .as_ref()
+            .filter(|pf| !pf.frozen_section_shas.is_empty())
+            .map(|pf| pf.frozen_section_shas.clone())
+            .unwrap_or_else(|| {
+                live_sections
+                    .iter()
+                    .map(|(&k, v)| (k.to_owned(), sha256_short_hex(v)))
+                    .collect()
+            });
+        let next_freeze_snapshot = PrefixFreezeSnapshot {
+            epoch: session_epoch,
+            bot_instructions: frozen_bot_instructions,
+            user_info: frozen_user_info,
+            tool_plan: frozen_tool_plan.clone(),
+            tools_sha: tools_sha.clone(),
+            system_sha: system_sha.clone(),
+            prefix_sha: prefix_sha.clone(),
+            frozen_section_shas,
+        };
+
+        // Layer 2: Prefer Epoch `modelReplayLog` (preserves tool_calls, tool_results, FindTools schemas,
+        // and Layer 3 reminders byte-identically across turns); fall back to recent `channel_messages`
+        // only on the first turn of a fresh/compacted Epoch.
+        let (fallback_history, latest_user_msg) = self
             .load_recent_channel_history(
                 req.channel_id,
                 20,
@@ -1301,6 +1500,17 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 .then_some(req.bot_id),
             )
             .await?;
+        let replay_history =
+            replay_log_to_agent_messages(&snapshot_state.model_replay_log, session_epoch);
+        let (history, visible_find_tools_in_history) = if !replay_history.is_empty() {
+            (
+                replay_history,
+                snapshot_state.visible_find_tools_in_context(session_epoch),
+            )
+        } else {
+            (fallback_history, BTreeMap::new())
+        };
+
         let synthetic_prompt = req
             .payload
             .get("prompt")
@@ -1312,12 +1522,234 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .get("forcePrompt")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let user_prompt = match (latest_user_msg.is_empty(), synthetic_prompt, force_prompt) {
+        let base_user_prompt = match (latest_user_msg.is_empty(), synthetic_prompt, force_prompt) {
             (false, Some(p), true) => format!("{latest_user_msg}\n\n{p}"),
             (false, _, _) => latest_user_msg,
             (true, Some(p), _) => p.to_owned(),
             (true, None, _) => "Continue the conversation.".to_owned(),
         };
+
+        // Layer 3: Dynamic tail reminders appended ONLY to the latest user message (never system prompt)
+        let mut tail_reminders: Vec<String> = Vec::new();
+        let mut sections_delivered_this_turn: BTreeMap<String, String> = BTreeMap::new();
+
+        // 3a. `<timestamp>` with owner local timezone & gap notice
+        let now_utc = Utc::now();
+        let cal_repo = Spec005CalendarRepo::new(self.pool.clone());
+        let owner_tz = cal_repo
+            .effective_owner_time_zone()
+            .await
+            .unwrap_or_else(|_| "UTC".to_owned());
+        let local_wall_clock = cal_repo
+            .utc_to_local_naive(now_utc, &owner_tz)
+            .await
+            .ok()
+            .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string());
+        let prev_msg_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            r#"
+            SELECT created_at
+            FROM channel_messages
+            WHERE channel_id = $1
+              AND ($2::uuid IS NULL OR id <> $2)
+            ORDER BY sequence DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(req.channel_id)
+        .bind(req.user_message_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        tail_reminders.push(format_timestamp_reminder(
+            now_utc,
+            local_wall_clock.as_deref(),
+            Some(&owner_tz),
+            prev_msg_at,
+        ));
+
+        // 3b. `<automation_status>` delta (or explicit cleared reminder)
+        let routines = Spec005RoutineRepo::new(self.pool.clone())
+            .list_bot_routines(req.bot_id)
+            .await
+            .unwrap_or_default();
+        let routine_items: Vec<RoutineStatusItem> = routines
+            .iter()
+            .map(|r| RoutineStatusItem {
+                id: r.id.to_string(),
+                slug: r.slug.clone(),
+                name: r.name.clone(),
+                schedule_summary: format_routine_schedule_summary(r),
+                enabled: r.enabled,
+                next_run_at: r
+                    .next_run_at
+                    .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            })
+            .collect();
+        let automation_delta =
+            decide_automation_status_delta(&snapshot_state, session_epoch, &routine_items);
+        if let Some((block, sha)) = &automation_delta {
+            tail_reminders.push(block.clone());
+            sections_delivered_this_turn.insert("automations".to_owned(), sha.clone());
+        }
+
+        // 3c. `<instructions_update>` LCS diffs for any dynamic section changed since visible Epoch context.
+        // Strictly check visibility against Layer 1 `frozen_section_shas` + current outbound `model_replay_log`:
+        // if a prior Layer 3 delta slid out of `model_replay_log`, emit full replacement rather than an unanchored diff (`Spec 004.2` §6.3).
+        let mut section_diffs: Vec<String> = Vec::new();
+        if is_reusing_freeze {
+            for (&key, live_render) in &live_sections {
+                let live_sha = sha256_short_hex(live_render);
+                let frozen_baseline_sha = next_freeze_snapshot
+                    .frozen_section_shas
+                    .get(key)
+                    .map(String::as_str);
+                let still_visible = snapshot_state.is_section_visible_in_context(
+                    session_epoch,
+                    key,
+                    &live_sha,
+                    frozen_baseline_sha,
+                );
+                if !still_visible {
+                    let prev_still_in_replay = snapshot_state
+                        .latest_section_sha_in_replay(session_epoch, key)
+                        .is_some();
+                    let prev_text = if prev_still_in_replay {
+                        snapshot_state
+                            .section_receipts
+                            .get(key)
+                            .map(|r| r.render.as_str())
+                            .unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    section_diffs.push(render_section_diff(key, prev_text, live_render));
+                    sections_delivered_this_turn.insert(key.to_owned(), live_sha);
+                }
+            }
+        }
+        if let Some(upd) = render_instructions_update_block(&section_diffs) {
+            tail_reminders.push(upd);
+        }
+        if let Some(ref one_shot_upd) = ambient.instructions_update
+            && !one_shot_upd.is_empty()
+            && !sections_delivered_this_turn.contains_key("bot_instructions")
+        {
+            tail_reminders.push(format!(
+                "<system_reminder>\n{one_shot_upd}\n</system_reminder>"
+            ));
+        }
+
+        // 3c-2. Preserve inter-turn channel continuity (group peer replies, routine pushes,
+        // scheduled_once reminders, and multi-user messages that arrived after the previous replayed
+        // turn) inside Layer 3 so Layer 2 `modelReplayLog` stays 100% byte-identical (`Spec 004.2`).
+        if !history.is_empty()
+            && let Some(last_replayed_seq) = snapshot_state.latest_replay_channel_seq(session_epoch)
+        {
+            let latest_user_seq: Option<i64> = if let Some(umid) = req.user_message_id {
+                sqlx::query_scalar(
+                    "SELECT sequence FROM channel_messages WHERE channel_id = $1 AND id = $2",
+                )
+                .bind(req.channel_id)
+                .bind(umid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+            } else {
+                sqlx::query_scalar(
+                    "SELECT MAX(sequence) FROM channel_messages WHERE channel_id = $1 AND sender_kind = 'user'",
+                )
+                .bind(req.channel_id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+            };
+            let intervening_rows = sqlx::query(
+                r#"
+                SELECT m.sequence, m.sender_kind, m.sender_bot_id, m.content, b.name AS sender_name
+                FROM channel_messages m
+                LEFT JOIN bots b ON b.id = m.sender_bot_id
+                WHERE m.channel_id = $1
+                  AND m.sequence > $2
+                  AND ($3::bigint IS NULL OR m.sequence <> $3)
+                ORDER BY m.sequence ASC
+                LIMIT 30
+                "#,
+            )
+            .bind(req.channel_id)
+            .bind(last_replayed_seq)
+            .bind(latest_user_seq)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+
+            if !intervening_rows.is_empty() {
+                let mut lines = vec![
+                    "<recent_channel_updates>".to_owned(),
+                    "Messages posted in this channel since your last turn:".to_owned(),
+                ];
+                for r in intervening_rows {
+                    let sk: String = r.try_get("sender_kind").unwrap_or_default();
+                    let sbot: Option<Uuid> = r.try_get("sender_bot_id").ok().flatten();
+                    let sname: Option<String> = r.try_get("sender_name").ok().flatten();
+                    let content: String = r.try_get("content").unwrap_or_default();
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    let label = if sk == "user" {
+                        "User".to_owned()
+                    } else if sbot == Some(req.bot_id) {
+                        "You (background/routine)".to_owned()
+                    } else {
+                        sname.unwrap_or_else(|| "Another agent".to_owned())
+                    };
+                    lines.push(format!("[{label}]: {content}"));
+                }
+                if lines.len() > 2 {
+                    lines.push("</recent_channel_updates>".to_owned());
+                    tail_reminders.push(lines.join("\n"));
+                }
+            }
+        }
+
+        // 3d. Ephemeral per-turn voice/silent/turn hints kept strictly in Layer 3 tail
+        if voice_session_id.is_some() || voice_speech {
+            tail_reminders.push(
+                "<system_reminder>\nVoice turn active: keep spoken replies concise and conversational; do not read raw markdown syntax aloud.\n</system_reminder>"
+                    .to_owned(),
+            );
+        }
+        if let Some(hint) = req
+            .payload
+            .get("voicePromptHint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            tail_reminders.push(format!("<system_reminder>\n{hint}\n</system_reminder>"));
+        }
+        if let Some(hint) = req
+            .payload
+            .get("turnHint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            tail_reminders.push(format!("<system_reminder>\n{hint}\n</system_reminder>"));
+        }
+        if is_silent_digest {
+            tail_reminders.push(
+                "<system_reminder>\nThis is a silent background voice memory digest. Do NOT address or message the user.\n</system_reminder>"
+                    .to_owned(),
+            );
+        }
+
+        let user_prompt = if tail_reminders.is_empty() {
+            base_user_prompt.clone()
+        } else {
+            format!("{}\n\n{base_user_prompt}", tail_reminders.join("\n\n"))
+        };
+        let lazy_internal_categories = internal_plan.lazy_categories;
 
         let model_override = if self.model_runtime.is_enterprise() {
             None
@@ -1342,6 +1774,16 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         } else {
             None
         };
+        let turn_cache_hints = PromptCacheHints {
+            cache_key: Some(format!(
+                "botseat:{}:{}:e{}",
+                req.bot_id, req.channel_id, session_epoch
+            )),
+            layer0_system_chars: (!layer0_system.is_empty()).then_some(layer0_system.len()),
+            enable_breakpoints: true,
+            compaction_epoch: Some(session_epoch),
+            frozen_prefix_sha: Some(prefix_sha.clone()),
+        };
         let model_provider = self.model_runtime.provider_for_turn(TurnModelContext {
             owner_user_id: bot.owner_user_id.clone(),
             bot_id: Some(req.bot_id),
@@ -1353,6 +1795,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             model_override,
             voice_stream: voice_stream.clone(),
             preview_publisher: preview_publisher.clone(),
+            cache_hints: Some(turn_cache_hints),
         });
 
         let has_internal_client = internal_client.is_some();
@@ -1373,7 +1816,6 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             internal_descriptors,
         });
 
-        let plugin_bridge = self.build_plugin_bridge(&bot.owner_user_id, Some(bot.id), false);
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
             .with_plugin_tool_bridge(plugin_bridge)
@@ -1394,6 +1836,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     model_override: Some(model_id),
                     voice_stream: None,
                     preview_publisher: None,
+                    cache_hints: None,
                 }))
             } else {
                 None
@@ -1422,12 +1865,18 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
         }
 
+        let initial_history_len = history.len();
+        let has_system_msg = system_prompt
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: req.bot_id.to_string(),
             system_prompt,
             initial_messages: history,
             allowed_tools: effective_allowed_tools,
+            visible_find_tools_in_history,
+            freeze_sandbox_tools: Some(frozen_tool_plan.has_sandbox),
             ..AgentTurnConfig::default()
         };
 
@@ -1564,6 +2013,68 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             }
         }
 
+        // Persist Epoch prefix freeze, section receipts, and replay turn atomically via CAS on
+        // `compaction_epoch` ONLY after a normal non-interrupted turn (`Spec 004.2` §3.2.2).
+        if !outcome.interrupted && !is_silent_digest {
+            let turn_generated_start = usize::from(has_system_msg) + initial_history_len + 1;
+            let generated_slice = outcome.messages.get(turn_generated_start..).unwrap_or(&[]);
+            snapshot_state.prefix_freeze = Some(next_freeze_snapshot);
+            for (&key, live_render) in &live_sections {
+                snapshot_state.section_receipts.insert(
+                    key.to_owned(),
+                    SectionReceipt {
+                        compaction_epoch: session_epoch,
+                        render: live_render.clone(),
+                        sha: sha256_short_hex(live_render),
+                    },
+                );
+            }
+            if let Some((block, sha)) = &automation_delta {
+                snapshot_state.section_receipts.insert(
+                    "automations".to_owned(),
+                    SectionReceipt {
+                        compaction_epoch: session_epoch,
+                        render: block.clone(),
+                        sha: sha.clone(),
+                    },
+                );
+            }
+            let through_channel_seq: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(sequence) FROM channel_messages WHERE channel_id = $1",
+            )
+            .bind(req.channel_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            snapshot_state.model_replay_log.push(ReplayTurnEntry {
+                epoch: session_epoch,
+                user_content: user_prompt.clone(),
+                messages: agent_messages_to_replay(generated_slice),
+                find_tools_delivered: outcome.delivered_find_tools.clone(),
+                sections_delivered: sections_delivered_this_turn,
+                through_channel_seq,
+            });
+            snapshot_state.prune_replay_for_epoch(session_epoch);
+            let merged_snapshot =
+                snapshot_state.merge_into_snapshot_value(&context_session.prompt_snapshot);
+            if let Err(err) = chat_repo
+                .update_context_session_prompt_snapshot_if_epoch(
+                    context_session.id,
+                    session_epoch,
+                    &merged_snapshot,
+                )
+                .await
+            {
+                warn!(
+                    session_id = %context_session.id,
+                    epoch = session_epoch,
+                    error = %err,
+                    "failed to persist Epoch prompt_snapshot update"
+                );
+            }
+        }
+
         if let Some(observed_revision) = pre_turn_memory_revision
             && (!is_silent_pass || delivery.sent_any())
         {
@@ -1575,7 +2086,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 run_id: req.run_id,
                 owner_user_id: bot.owner_user_id.clone(),
                 ownership_epoch: bot.ownership_epoch,
-                user_message: user_prompt.clone(),
+                user_message: base_user_prompt.clone(),
                 assistant_message: trimmed.to_owned(),
                 observed_revision,
             };
@@ -1641,6 +2152,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             model_override,
             voice_stream: None,
             preview_publisher: None,
+            cache_hints: None,
         });
 
         let stype = normalize_subagent_type(Some(&req.subagent_type));
@@ -1654,6 +2166,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let internal_ctx = InternalToolTurnContext {
             bot_id: req.parent_bot_id,
             is_primary_bot: false,
+            is_enterprise: self.model_runtime.is_enterprise()
+                || parent_bot.space_type == SpaceType::Enterprise,
             run_id: Some(req.run_id),
             channel_id: req.parent_channel_id,
             channel_kind: None,
@@ -1665,8 +2179,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             is_silent_digest: false,
             user_message_id: None,
         };
-        let internal_descriptors = build_internal_tool_descriptors(&internal_ctx);
+        let internal_plan = build_internal_tool_plan(&internal_ctx);
+        let direct_internal_descriptors = internal_plan.direct_tools.clone();
+        let internal_descriptors = internal_plan.all_tools();
+        let lazy_internal_categories = internal_plan.lazy_categories;
         let internal_client = self.internal_tools_client();
+        let has_internal_client = internal_client.is_some();
 
         let subagent_handler = Arc::new(ChannelSendToUserHandler {
             pool: self.pool.clone(),
@@ -1681,13 +2199,20 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             http: reqwest::Client::new(),
             internal_client,
             internal_ctx,
-            direct_internal_descriptors: internal_descriptors.clone(),
+            direct_internal_descriptors,
             internal_descriptors: internal_descriptors.clone(),
         });
 
         let mut agent_loop = NativeAgentLoop::new(model_provider, Arc::clone(&sandbox))
             .with_pg_pool(self.pool.clone())
             .with_custom_tool_handler(subagent_handler);
+        if has_internal_client && !is_zero_tool {
+            for cat in lazy_internal_categories {
+                agent_loop
+                    .catalog_mut()
+                    .register_lazy_category(cat.id, cat.description, cat.tools);
+            }
+        }
         let mut plugin_tool_names = Vec::new();
         if !is_zero_tool {
             let is_research_ro = req
@@ -1827,36 +2352,45 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             None
         };
 
-        let (owner_user_id, bot_instructions, bot_model, bot_is_primary) = match resolved_bot {
-            Some(b) => {
-                let m = extract_bot_model_override(&b);
-                (b.owner_user_id, b.instructions, m, b.is_primary)
-            }
-            None => {
-                // P2-5: Never fall back to `"local-owner"` in enterprise space; resolve real owner from DB.
-                let fallback_owner = if self.model_runtime.is_enterprise() {
-                    sqlx::query_scalar::<_, String>(
-                        "SELECT owner_user_id FROM bots WHERE space_type = 'enterprise' AND archived_at IS NULL ORDER BY created_at ASC LIMIT 1",
+        let (owner_user_id, bot_instructions, bot_model, bot_is_primary, bot_is_enterprise) =
+            match resolved_bot {
+                Some(b) => {
+                    let m = extract_bot_model_override(&b);
+                    let is_ent =
+                        self.model_runtime.is_enterprise() || b.space_type == SpaceType::Enterprise;
+                    (b.owner_user_id, b.instructions, m, b.is_primary, is_ent)
+                }
+                None => {
+                    // P2-5: Never fall back to `"local-owner"` in enterprise space; resolve real owner from DB.
+                    let fallback_owner = if self.model_runtime.is_enterprise() {
+                        sqlx::query_scalar::<_, String>(
+                            "SELECT owner_user_id FROM bots WHERE space_type = 'enterprise' AND archived_at IS NULL ORDER BY created_at ASC LIMIT 1",
+                        )
+                        .fetch_optional(&self.pool)
+                        .await?
+                        .ok_or_else(|| {
+                            DbError::Core(CoreError::not_found(
+                                "routine_owner_not_found",
+                                "Could not resolve enterprise owner_user_id for routine execution",
+                            ))
+                        })?
+                    } else {
+                        sqlx::query_scalar::<_, String>(
+                            "SELECT owner_user_id FROM bots WHERE archived_at IS NULL ORDER BY created_at ASC LIMIT 1",
+                        )
+                        .fetch_optional(&self.pool)
+                        .await?
+                        .unwrap_or_else(|| "local-owner".to_owned())
+                    };
+                    (
+                        fallback_owner,
+                        String::new(),
+                        None,
+                        false,
+                        self.model_runtime.is_enterprise(),
                     )
-                    .fetch_optional(&self.pool)
-                    .await?
-                    .ok_or_else(|| {
-                        DbError::Core(CoreError::not_found(
-                            "routine_owner_not_found",
-                            "Could not resolve enterprise owner_user_id for routine execution",
-                        ))
-                    })?
-                } else {
-                    sqlx::query_scalar::<_, String>(
-                        "SELECT owner_user_id FROM bots WHERE archived_at IS NULL ORDER BY created_at ASC LIMIT 1",
-                    )
-                    .fetch_optional(&self.pool)
-                    .await?
-                    .unwrap_or_else(|| "local-owner".to_owned())
-                };
-                (fallback_owner, String::new(), None, false)
-            }
-        };
+                }
+            };
 
         let model_override = if self.model_runtime.is_enterprise() {
             None
@@ -1874,6 +2408,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             model_override,
             voice_stream: None,
             preview_publisher: None,
+            cache_hints: None,
         });
 
         let prompt = if let Some(ref ev) = req.event_payload {
@@ -1901,6 +2436,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             let internal_ctx = InternalToolTurnContext {
                 bot_id: bid,
                 is_primary_bot: bot_is_primary,
+                is_enterprise: bot_is_enterprise,
                 run_id: if has_run_row { Some(req.run_id) } else { None },
                 channel_id: req.channel_id,
                 channel_kind: None,
@@ -1912,7 +2448,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 is_silent_digest: false,
                 user_message_id: None,
             };
-            let internal_descriptors = build_internal_tool_descriptors(&internal_ctx);
+            let internal_plan = build_internal_tool_plan(&internal_ctx);
+            let direct_internal_descriptors = internal_plan.direct_tools.clone();
+            let internal_descriptors = internal_plan.all_tools();
+            let lazy_internal_categories = internal_plan.lazy_categories;
+            let internal_client = self.internal_tools_client();
+            let has_internal_client = internal_client.is_some();
             let send_handler = Arc::new(ChannelSendToUserHandler {
                 pool: self.pool.clone(),
                 channel_id: req.channel_id,
@@ -1927,12 +2468,21 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 wakeup: self.wakeup.clone(),
                 delivery: Arc::clone(&delivery),
                 http: reqwest::Client::new(),
-                internal_client: self.internal_tools_client(),
+                internal_client,
                 internal_ctx,
-                direct_internal_descriptors: internal_descriptors.clone(),
+                direct_internal_descriptors,
                 internal_descriptors,
             });
             agent_loop = agent_loop.with_custom_tool_handler(send_handler);
+            if has_internal_client {
+                for cat in lazy_internal_categories {
+                    agent_loop.catalog_mut().register_lazy_category(
+                        cat.id,
+                        cat.description,
+                        cat.tools,
+                    );
+                }
+            }
         }
 
         let cfg = AgentTurnConfig {
@@ -2012,6 +2562,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             model_override,
             voice_stream: None,
             preview_publisher: None,
+            cache_hints: None,
         });
         crate::spec005::dream::run_dream_turn(&self.pool, &bot, model_provider, req).await
     }

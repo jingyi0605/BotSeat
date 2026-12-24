@@ -892,37 +892,65 @@ impl ModelTurnProvider for InspectingPluginModel {
     ) -> Result<ModelTurnOutput, botseat_core::CoreError> {
         let s = self.step.fetch_add(1, Ordering::SeqCst);
         if s == 0 {
-            // Host-only tool MUST NEVER be visible in `available_tools`!
+            // Dynamic plugin tools (and host-only tools) MUST NEVER be appended to immutable
+            // top-level `available_tools` (`Spec 004.2` §3.2.1); they are accessed via Tier 3 `FindTools` + `CallTool`.
             assert!(
                 !input
                     .available_tools
                     .iter()
-                    .any(|t| t.name.contains("_host_secret"))
+                    .any(|t| t.name.contains("_host_secret") || t.name.starts_with("custom-demo:"))
             );
+            assert!(input.available_tools.iter().any(|t| t.name == "FindTools"));
+            assert!(input.available_tools.iter().any(|t| t.name == "CallTool"));
+            Ok(ModelTurnOutput {
+                assistant_text: None,
+                tool_calls: vec![ModelToolCall {
+                    call_id: "call-find-custom-demo".into(),
+                    tool_name: "FindTools".into(),
+                    arguments: json!({"namespace": "custom-demo"}),
+                }],
+                waiting_for_user_input: false,
+                estimated_tokens_used: 32,
+                finish_reason: None,
+            })
+        } else if s == 1 {
+            // Top-level `available_tools` still never mutates after `FindTools`.
             assert!(
-                input
+                !input
                     .available_tools
                     .iter()
-                    .any(|t| t.name == "custom-demo:read_info")
+                    .any(|t| t.name.starts_with("custom-demo:"))
             );
-            assert!(
-                input
-                    .available_tools
-                    .iter()
-                    .any(|t| t.name == "custom-demo:mutate_info")
-            );
+            let joined = input
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            // Host-only tool MUST NEVER be surfaced even inside `FindTools`!
+            assert!(!joined.contains("_host_secret"));
+            assert!(joined.contains("custom-demo:read_info"));
+            assert!(joined.contains("custom-demo:mutate_info"));
             Ok(ModelTurnOutput {
                 assistant_text: None,
                 tool_calls: vec![
                     ModelToolCall {
                         call_id: "call-agent-read".into(),
-                        tool_name: "custom-demo:read_info".into(),
-                        arguments: json!({"q": "status"}),
+                        tool_name: "CallTool".into(),
+                        arguments: json!({
+                            "namespace": "custom-demo",
+                            "tool": "read_info",
+                            "arguments": {"q": "status"}
+                        }),
                     },
                     ModelToolCall {
                         call_id: "call-agent-write".into(),
-                        tool_name: "custom-demo:mutate_info".into(),
-                        arguments: json!({"x": 1}),
+                        tool_name: "CallTool".into(),
+                        arguments: json!({
+                            "namespace": "custom-demo",
+                            "tool": "custom-demo:mutate_info",
+                            "arguments": {"x": 1}
+                        }),
                     },
                 ],
                 waiting_for_user_input: false,
