@@ -4,6 +4,7 @@
 pub mod compaction;
 pub mod curation;
 pub mod daemon_executor;
+pub mod dream;
 pub mod executor;
 pub mod internal_tool_bridge;
 pub mod introduction;

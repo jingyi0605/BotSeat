@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod spec005_bots;
 pub mod spec005_calendar;
 pub mod spec005_chat;
+pub mod spec005_dreams;
 pub mod spec005_groups;
 pub mod spec005_memory;
 pub mod spec005_routines;
@@ -62,6 +63,7 @@ pub use spec005_chat::{
     CancelledChannelRun, ClearChannelHistoryOutcome, QuestionActionResult, SendMessageResult,
     Spec005ChatRepo,
 };
+pub use spec005_dreams::{DreamEligibility, DreamReviewDecision, DreamRunRow, Spec005DreamRepo};
 pub use spec005_groups::{DelegationBatchResult, ReportWorkOutcome, Spec005GroupRepo};
 pub use spec005_memory::{AddMemoryInput, Spec005MemoryRepo, memory_revision_scope};
 pub use spec005_routines::{CreateRoutineInput, Spec005RoutineRepo, UpdateRoutineInput};

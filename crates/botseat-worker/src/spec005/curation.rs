@@ -1,11 +1,16 @@
-//! Daily memory curation scheduler with atomic leasing, skip-if-unchanged optimization,
-//! owner-timezone next-run scheduling, and honest `BotRunExecutor` integration (`FP-027`, `P0-1`).
+//! Dreaming scheduler (`Spec 005.2`, evolved from daily memory curation `FP-027`): atomic leasing,
+//! material-driven eligibility (new owner messages or external memory changes), owner-timezone
+//! next-run scheduling, transcript cursor advancement, and honest `BotRunExecutor` integration.
 
 use std::time::Duration as StdDuration;
 
 use botseat_core::ids::new_uuid_v7;
-use botseat_db::{DbError, RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005MemoryRepo};
+use botseat_core::memory::DreamRecord;
+use botseat_db::{
+    DbError, RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005DreamRepo, Spec005MemoryRepo,
+};
 use chrono::{Duration, NaiveTime, Utc};
+use serde_json::json;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -15,6 +20,7 @@ use crate::spec005::executor::{
 };
 
 const CURATION_LEASE_SECS: i64 = 300;
+const MANUAL_CURATION_LEASE_SECS: i64 = 120;
 const CURATION_HEARTBEAT_INTERVAL: StdDuration = StdDuration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,9 +33,7 @@ pub struct CurationPassSummary {
     pub failed: usize,
 }
 
-/// Scan `memory_curations` for due bots, acquire atomic leases, skip bots without external changes,
-/// and either execute curation via `executor` (creating a real `runs` row with `origin='curation'`)
-/// OR release the lease as `deferred` without advancing `last_run_at` when `executor` is `None`.
+/// Scan `memory_curations` for due bots and let each one dream (or skip / defer honestly).
 pub async fn run_due_memory_curations(
     pool: &PgPool,
     worker_id: &str,
@@ -50,69 +54,30 @@ pub async fn run_due_memory_curations(
     };
 
     for bot_id in due_bots {
-        let run_id = new_uuid_v7();
-        let lease_owner = format!("{worker_id}:{run_id}");
-        let Some(cfg) = mem_repo
-            .claim_curation_lease(bot_id, &lease_owner, CURATION_LEASE_SECS, run_id)
+        let schedule_time = mem_repo
+            .get_or_default_curation(bot_id)
             .await?
+            .schedule_time;
+        let next_run = compute_next_curation_time(&cal_repo, &owner_tz, schedule_time.as_deref())
+            .await
+            .ok();
+        let Some(status) = dream_once(
+            pool,
+            bot_id,
+            worker_id,
+            CURATION_LEASE_SECS,
+            next_run,
+            "scheduled",
+            executor,
+        )
+        .await?
         else {
             continue;
         };
-
         summary.processed += 1;
-        let next_run =
-            compute_next_curation_time(&cal_repo, &owner_tz, cfg.schedule_time.as_deref())
-                .await
-                .ok();
-
-        let (active_count, has_external_changes) =
-            mem_repo.check_curation_eligibility(bot_id).await?;
-        if active_count == 0 || !has_external_changes {
-            let reason = if active_count == 0 {
-                "no_active_facts"
-            } else {
-                "no_changes_since_last_curation"
-            };
-            let _ = mem_repo
-                .finish_curation_run(
-                    bot_id,
-                    &lease_owner,
-                    run_id,
-                    "skipped",
-                    Some(reason),
-                    None,
-                    next_run,
-                )
-                .await?;
-            summary.skipped += 1;
-            continue;
-        }
-
-        // Honest handling when no `BotRunExecutor` is configured yet (`P0-1`):
-        // NEVER fabricate `completed` and NEVER advance `last_run_at` or `next_run_at`!
-        let Some(exec) = executor else {
-            let _ = mem_repo
-                .release_curation_lease_deferred(
-                    bot_id,
-                    &lease_owner,
-                    "bot_run_executor_unconfigured",
-                )
-                .await?;
-            summary.deferred += 1;
-            continue;
-        };
-
-        match execute_curation_with_run(
-            pool,
-            bot_id,
-            run_id,
-            &lease_owner,
-            active_count,
-            next_run,
-            exec,
-        )
-        .await?
-        {
+        match status {
+            "skipped" => summary.skipped += 1,
+            "deferred" => summary.deferred += 1,
             "completed" => summary.completed += 1,
             "partial" => summary.partial += 1,
             _ => summary.failed += 1,
@@ -122,25 +87,94 @@ pub async fn run_due_memory_curations(
     Ok(summary)
 }
 
-async fn execute_curation_with_run(
+/// Run one dream for `bot_id`. Returns `None` when another worker holds the lease.
+async fn dream_once(
     pool: &PgPool,
     bot_id: Uuid,
-    run_id: Uuid,
-    lease_owner: &str,
-    active_count: i64,
+    worker_id: &str,
+    lease_secs: i64,
     next_run: Option<chrono::DateTime<Utc>>,
+    trigger: &str,
+    executor: Option<&dyn BotRunExecutor>,
+) -> Result<Option<&'static str>, DbError> {
+    let mem_repo = Spec005MemoryRepo::new(pool.clone());
+    let dream_repo = Spec005DreamRepo::new(pool.clone());
+    let run_id = new_uuid_v7();
+    let lease_owner = format!("{worker_id}:{run_id}");
+    if mem_repo
+        .claim_curation_lease(bot_id, &lease_owner, lease_secs, run_id)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    let eligibility = dream_repo.check_dream_eligibility(bot_id).await?;
+    if let Some(reason) = eligibility.skip_reason() {
+        let _ = mem_repo
+            .finish_curation_run(
+                bot_id,
+                &lease_owner,
+                run_id,
+                "skipped",
+                Some(reason),
+                None,
+                next_run,
+            )
+            .await?;
+        return Ok(Some("skipped"));
+    }
+
+    // Honest handling when no `BotRunExecutor` is configured yet (`P0-1`):
+    // NEVER fabricate `completed` and NEVER advance `last_run_at`, `next_run_at` or the cursor.
+    let Some(exec) = executor else {
+        let _ = mem_repo
+            .release_curation_lease_deferred(bot_id, &lease_owner, "bot_run_executor_unconfigured")
+            .await?;
+        return Ok(Some("deferred"));
+    };
+
+    let request = CurationTurnRequest {
+        run_id,
+        bot_id,
+        active_fact_count: eligibility.active_count,
+        apply_mode: eligibility.apply_mode,
+        message_cursor: eligibility.message_cursor,
+        trigger: trigger.to_owned(),
+    };
+    let status = execute_curation_with_run(
+        pool,
+        &lease_owner,
+        next_run,
+        eligibility.latest_sequence,
+        request,
+        exec,
+    )
+    .await?;
+    Ok(Some(status))
+}
+
+async fn execute_curation_with_run(
+    pool: &PgPool,
+    lease_owner: &str,
+    next_run: Option<chrono::DateTime<Utc>>,
+    fallback_cursor: i64,
+    req: CurationTurnRequest,
     exec: &dyn BotRunExecutor,
 ) -> Result<&'static str, DbError> {
     let mem_repo = Spec005MemoryRepo::new(pool.clone());
+    let dream_repo = Spec005DreamRepo::new(pool.clone());
     let runtime_repo = RuntimeRepo::new(pool.clone());
     let bot_repo = Spec005BotRepo::new(pool.clone());
+    let bot_id = req.bot_id;
+    let run_id = req.run_id;
 
     let ownership_epoch = bot_repo
         .get_bot(bot_id)
         .await?
         .map(|b| b.ownership_epoch)
         .unwrap_or(1);
-    let run = build_running_run(
+    let mut run = build_running_run(
         run_id,
         bot_id,
         ownership_epoch,
@@ -149,6 +183,9 @@ async fn execute_curation_with_run(
         None,
         None,
     );
+    // Seed the dream journal so even failed dreams keep their trigger and apply mode.
+    let seed = DreamRecord::new(&req.trigger, req.apply_mode, req.active_fact_count);
+    run.result_summary = Some(json!({ "dream": seed }));
     runtime_repo.insert_run(&run).await?;
 
     let scope = "curation".to_owned();
@@ -169,13 +206,7 @@ async fn execute_curation_with_run(
         )
     });
 
-    let exec_res = exec
-        .execute_curation_turn(CurationTurnRequest {
-            run_id,
-            bot_id,
-            active_fact_count: active_count,
-        })
-        .await;
+    let exec_res = exec.execute_curation_turn(req).await;
 
     hb_stop.cancel();
     if let Some(t) = hb_task {
@@ -189,13 +220,33 @@ async fn execute_curation_with_run(
 
     match exec_res {
         Ok(outcome) => {
-            let status = if outcome.partial {
+            let mut result_summary = outcome.result_summary.unwrap_or_else(|| json!({}));
+            let mut record =
+                DreamRecord::from_result_summary(Some(&result_summary)).unwrap_or(seed.clone());
+            if record.message_cursor == 0 {
+                record.message_cursor = fallback_cursor;
+            }
+            record.partial = record.partial || outcome.partial;
+            if record.review.is_none()
+                && record.apply_mode == botseat_core::memory::DreamApplyMode::Review
+                && record.has_proposals()
+            {
+                record.review = Some("pending".to_owned());
+            }
+            let pending = (record.review.as_deref() == Some("pending")).then_some(run_id);
+            if let Some(obj) = result_summary.as_object_mut() {
+                obj.insert("dream".to_owned(), json!(record));
+            }
+            let status = if record.partial {
                 "partial"
             } else {
                 "completed"
             };
             let _ = runtime_repo
-                .update_run_status(run_id, "completed", outcome.result_summary, None)
+                .update_run_status(run_id, "completed", Some(result_summary), None)
+                .await?;
+            dream_repo
+                .record_dream_outcome(bot_id, record.message_cursor, pending)
                 .await?;
             let _ = mem_repo
                 .finish_curation_run(bot_id, lease_owner, run_id, status, None, None, next_run)
@@ -241,51 +292,22 @@ async fn compute_next_curation_time(
     cal_repo.local_naive_to_utc(next_local, owner_tz).await
 }
 
-/// Expose helper to run curation for a single bot (useful for deterministic tests and manual triggers).
+/// Let a single bot dream right now (manual trigger and deterministic tests).
 pub async fn run_curation_for_bot(
     pool: &PgPool,
     bot_id: Uuid,
     worker_id: &str,
     executor: Option<&dyn BotRunExecutor>,
 ) -> Result<Option<String>, DbError> {
-    let mem_repo = Spec005MemoryRepo::new(pool.clone());
-    let run_id = new_uuid_v7();
-    let lease_owner = format!("{worker_id}:{run_id}");
-    if mem_repo
-        .claim_curation_lease(bot_id, &lease_owner, 120, run_id)
-        .await?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let (active_count, has_changes) = mem_repo.check_curation_eligibility(bot_id).await?;
-    if active_count == 0 || !has_changes {
-        let reason = if active_count == 0 {
-            "no_active_facts"
-        } else {
-            "no_changes_since_last_curation"
-        };
-        let _ = mem_repo
-            .finish_curation_run(
-                bot_id,
-                &lease_owner,
-                run_id,
-                "skipped",
-                Some(reason),
-                None,
-                None,
-            )
-            .await?;
-        return Ok(Some("skipped".to_owned()));
-    }
-    let Some(exec) = executor else {
-        let _ = mem_repo
-            .release_curation_lease_deferred(bot_id, &lease_owner, "bot_run_executor_unconfigured")
-            .await?;
-        return Ok(Some("deferred".to_owned()));
-    };
-    let status =
-        execute_curation_with_run(pool, bot_id, run_id, &lease_owner, active_count, None, exec)
-            .await?;
-    Ok(Some(status.to_owned()))
+    Ok(dream_once(
+        pool,
+        bot_id,
+        worker_id,
+        MANUAL_CURATION_LEASE_SECS,
+        None,
+        "manual",
+        executor,
+    )
+    .await?
+    .map(str::to_owned))
 }

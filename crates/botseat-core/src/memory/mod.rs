@@ -1,6 +1,7 @@
 //! Pure memory normalization, scope/visibility access rules, snapshot erasure, and daily curation guardrails.
 
 pub mod curation_guard;
+pub mod dream;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +13,12 @@ use crate::ids::sha256_hex;
 pub use curation_guard::{
     CurationActionDecision, MAX_CURATION_WRITE_BUDGET, MemoryCurationGuardState,
     compute_curation_retire_budget,
+};
+pub use dream::{
+    DREAM_JOURNAL_LIMIT, DREAM_MAX_MESSAGE_CHARS, DREAM_MAX_MESSAGES, DREAM_MAX_TOTAL_CHARS,
+    DREAM_SKIP_AWAITING_REVIEW, DREAM_SKIP_NO_NEW_MATERIAL, DreamApplyMode, DreamMaterial,
+    DreamMessage, DreamOperation, DreamRecord, DreamSession, build_dream_prompt,
+    build_dream_system_prompt, truncate_chars,
 };
 
 pub const MAX_ROLLING_MEMORY_SNAPSHOTS: usize = 30;

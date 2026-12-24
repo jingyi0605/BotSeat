@@ -1,6 +1,7 @@
 //! Real PG17 integration tests for `botseat-worker` Spec 005 modules:
 //! - Context compaction with mixed history (`SendToUser` + `directTextReply`) & failure rollback safety (`FP-028`)
 //! - Daily memory curation due pass + skip-if-unchanged + lease exclusivity (`FP-027`)
+//! - Dreaming: transcript material, cursor advancement, review proposals and skip reasons (`Spec 005.2`)
 //! - Routine due dispatch (including hidden sidebar channels) with `dedupe_key`防重 (`FP-036`)
 //! - Deterministic skills catalog prompt assembly (`FP-029`)
 //! - Relay queue handler + scoped `bot_run_leases` (`FP-033`)
@@ -16,15 +17,16 @@ use botseat_core::enums::{
 };
 use botseat_core::group::{DelegationAssignmentInput, WakePolicy};
 use botseat_core::ids::new_uuid_v7;
+use botseat_core::memory::{DreamApplyMode, DreamOperation, DreamRecord};
 use botseat_core::models::{Bot, EnqueueJob};
 use botseat_db::{
-    AddMemoryInput, CreateRoutineInput, DbError, JobQueueRepo, PgPoolFactory, Spec005BotRepo,
-    Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo,
-    run_migrations, validate_test_database_url,
+    AddMemoryInput, CreateRoutineInput, DbError, DreamReviewDecision, JobQueueRepo, PgPoolFactory,
+    Spec005BotRepo, Spec005ChatRepo, Spec005DreamRepo, Spec005GroupRepo, Spec005MemoryRepo,
+    Spec005RoutineRepo, Spec005SkillRepo, run_migrations, validate_test_database_url,
 };
 use botseat_worker::JobHandler;
 use botseat_worker::spec005::compaction::maybe_compact_channel_context;
-use botseat_worker::spec005::curation::run_due_memory_curations;
+use botseat_worker::spec005::curation::{run_curation_for_bot, run_due_memory_curations};
 use botseat_worker::spec005::executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,
     SubagentTurnRequest,
@@ -705,4 +707,209 @@ async fn worker_p0_executor_port_uninjected_vs_injected_orphan_reenqueue_and_pro
             && ctx2.active_bots_block.contains("Chief")
             && !ctx2.active_bots_block.contains("Member")
     );
+}
+
+/// Executor that dreams in review mode and proposes two new memory facts.
+struct ProposingDreamExecutor;
+
+#[async_trait]
+impl BotRunExecutor for ProposingDreamExecutor {
+    async fn execute_bot_turn(&self, _req: BotTurnRequest) -> Result<BotTurnOutcome, DbError> {
+        Ok(BotTurnOutcome::default())
+    }
+
+    async fn execute_subagent_turn(
+        &self,
+        _req: SubagentTurnRequest,
+    ) -> Result<BotTurnOutcome, DbError> {
+        Ok(BotTurnOutcome::default())
+    }
+
+    async fn execute_routine_turn(
+        &self,
+        _req: RoutineTurnRequest,
+    ) -> Result<BotTurnOutcome, DbError> {
+        Ok(BotTurnOutcome::default())
+    }
+
+    async fn execute_curation_turn(
+        &self,
+        req: CurationTurnRequest,
+    ) -> Result<BotTurnOutcome, DbError> {
+        let mut record = DreamRecord::new(&req.trigger, req.apply_mode, req.active_fact_count);
+        record.summary = Some("梦见主人搬去了杭州。".to_owned());
+        for (idx, fact) in ["主人 2026-12 搬到了杭州", "主人喜欢喝龙井"]
+            .iter()
+            .enumerate()
+        {
+            record.operations.push(DreamOperation {
+                id: format!("op-{}", idx + 1),
+                action: "add".to_owned(),
+                logical_id: None,
+                fact: (*fact).to_owned(),
+                tier: Some("profile".to_owned()),
+                reason: Some("对话".to_owned()),
+                status: "proposed".to_owned(),
+            });
+        }
+        Ok(BotTurnOutcome {
+            result_summary: Some(json!({ "dream": record })),
+            partial: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn worker_dreaming_material_cursor_review_and_skip_reasons() {
+    let pool = create_isolated_pool().await;
+    let (bot_id, dm_id) = seed_bot(&pool, "Dream Bot").await;
+    let chat_repo = Spec005ChatRepo::new(pool.clone());
+    let mem_repo = Spec005MemoryRepo::new(pool.clone());
+    let dream_repo = Spec005DreamRepo::new(pool.clone());
+    let mock = MockBotRunExecutor::new();
+
+    // 1. Nothing to dream about: no owner messages and no memory.
+    let st = run_curation_for_bot(&pool, bot_id, "w-dream", Some(&mock))
+        .await
+        .unwrap();
+    assert_eq!(st.as_deref(), Some("skipped"));
+    let cfg = mem_repo.get_or_default_curation(bot_id).await.unwrap();
+    assert_eq!(cfg.last_skip_reason.as_deref(), Some("no_new_material"));
+    assert_eq!(cfg.apply_mode, "auto");
+
+    // 2. Zero memory but a fresh conversation => the bot dreams over the transcript.
+    chat_repo
+        .send_user_message_atomic(dm_id, "我上周搬到杭州了", Some("d-u1"), None, None)
+        .await
+        .unwrap();
+    chat_repo
+        .append_agent_message(
+            dm_id,
+            Some(bot_id),
+            None,
+            "好的，记住了！",
+            Some("d-a1"),
+            json!({}),
+        )
+        .await
+        .unwrap();
+    let material = dream_repo.load_dream_material(bot_id, 0).await.unwrap();
+    assert_eq!(material.sessions.len(), 1);
+    assert_eq!(material.message_count, 2);
+    let msgs = &material.sessions[0].messages;
+    assert_eq!(msgs[0].sender, "Owner");
+    assert_eq!(msgs[0].content, "我上周搬到杭州了");
+    assert_eq!(msgs[1].sender, "You");
+    assert!(material.max_sequence > 0);
+
+    let st = run_curation_for_bot(&pool, bot_id, "w-dream", Some(&mock))
+        .await
+        .unwrap();
+    assert_eq!(st.as_deref(), Some("completed"));
+    assert_eq!(mock.curation_turns.load(Ordering::SeqCst), 1);
+    let cfg = mem_repo.get_or_default_curation(bot_id).await.unwrap();
+    assert_eq!(cfg.dream_message_cursor, material.max_sequence);
+    let dreams = dream_repo.list_dreams(bot_id, 10).await.unwrap();
+    assert_eq!(dreams.len(), 1);
+    let view = dreams[0].to_view();
+    assert_eq!(view["status"], "completed");
+    assert_eq!(view["trigger"], "manual");
+    assert_eq!(view["applyMode"], "auto");
+
+    // 3. Same material again => skipped, cursor unchanged.
+    let st = run_curation_for_bot(&pool, bot_id, "w-dream", Some(&mock))
+        .await
+        .unwrap();
+    assert_eq!(st.as_deref(), Some("skipped"));
+    assert_eq!(mock.curation_turns.load(Ordering::SeqCst), 1);
+
+    // 4. Review mode: proposals wait for the owner and block the next dream.
+    dream_repo
+        .set_apply_mode(bot_id, DreamApplyMode::Review)
+        .await
+        .unwrap();
+    chat_repo
+        .send_user_message_atomic(dm_id, "我最喜欢龙井茶", Some("d-u2"), None, None)
+        .await
+        .unwrap();
+    let proposing = ProposingDreamExecutor;
+    let st = run_curation_for_bot(&pool, bot_id, "w-dream", Some(&proposing))
+        .await
+        .unwrap();
+    assert_eq!(st.as_deref(), Some("completed"));
+    let cfg = mem_repo.get_or_default_curation(bot_id).await.unwrap();
+    let pending = cfg
+        .pending_review_run_id
+        .expect("review dream must be pending");
+    let dream = dream_repo
+        .get_dream(bot_id, pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dream.to_view()["review"], "pending");
+    assert_eq!(dream.to_view()["applyMode"], "review");
+    assert!(
+        mem_repo
+            .list_bot_memories(bot_id, false, 10, 0)
+            .await
+            .unwrap()
+            .is_empty(),
+        "review proposals must not touch memory"
+    );
+
+    chat_repo
+        .send_user_message_atomic(dm_id, "还有别的事", Some("d-u3"), None, None)
+        .await
+        .unwrap();
+    let st = run_curation_for_bot(&pool, bot_id, "w-dream", Some(&proposing))
+        .await
+        .unwrap();
+    assert_eq!(st.as_deref(), Some("skipped"));
+    let cfg = mem_repo.get_or_default_curation(bot_id).await.unwrap();
+    assert_eq!(cfg.last_skip_reason.as_deref(), Some("awaiting_review"));
+
+    // 5. Apply only the first proposal.
+    let resolved = dream_repo
+        .resolve_dream_review(
+            bot_id,
+            pending,
+            DreamReviewDecision::Apply,
+            Some(&["op-1".to_owned()]),
+            "local-owner",
+        )
+        .await
+        .unwrap();
+    let view = resolved.to_view();
+    assert_eq!(view["review"], "applied");
+    assert_eq!(view["operations"][0]["status"], "applied");
+    assert_eq!(view["operations"][1]["status"], "discarded");
+    assert!(
+        view["preSnapshotId"].is_string(),
+        "applying must snapshot memory first"
+    );
+    let facts = mem_repo
+        .list_bot_memories(bot_id, false, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].fact, "主人 2026-12 搬到了杭州");
+    assert_eq!(facts[0].origin, "curation");
+    assert!(
+        mem_repo
+            .get_or_default_curation(bot_id)
+            .await
+            .unwrap()
+            .pending_review_run_id
+            .is_none()
+    );
+    let again = dream_repo
+        .resolve_dream_review(
+            bot_id,
+            pending,
+            DreamReviewDecision::Discard,
+            None,
+            "local-owner",
+        )
+        .await;
+    assert!(again.is_err(), "a reviewed dream cannot be reviewed twice");
 }

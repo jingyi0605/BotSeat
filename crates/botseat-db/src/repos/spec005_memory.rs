@@ -1278,7 +1278,8 @@ impl Spec005MemoryRepo {
             r#"
             SELECT bot_id, enabled, schedule_time, next_run_at, active_run_id, lease_owner_id,
                    lease_expires_at, last_run_id, last_run_at, last_status, last_skip_reason,
-                   last_error, created_at, updated_at
+                   last_error, apply_mode, dream_message_cursor, pending_review_run_id,
+                   created_at, updated_at
             FROM memory_curations
             WHERE bot_id = $1
             "#,
@@ -1314,7 +1315,8 @@ impl Spec005MemoryRepo {
             WHERE bot_id = $1
             RETURNING bot_id, enabled, schedule_time, next_run_at, active_run_id, lease_owner_id,
                       lease_expires_at, last_run_id, last_run_at, last_status, last_skip_reason,
-                      last_error, created_at, updated_at
+                      last_error, apply_mode, dream_message_cursor, pending_review_run_id,
+                      created_at, updated_at
             "#,
         )
         .bind(bot_id)
@@ -1364,7 +1366,8 @@ impl Spec005MemoryRepo {
               AND (lease_owner_id IS NULL OR lease_expires_at < now())
             RETURNING bot_id, enabled, schedule_time, next_run_at, active_run_id, lease_owner_id,
                       lease_expires_at, last_run_id, last_run_at, last_status, last_skip_reason,
-                      last_error, created_at, updated_at
+                      last_error, apply_mode, dream_message_cursor, pending_review_run_id,
+                      created_at, updated_at
             "#,
         )
         .bind(bot_id)
@@ -1535,47 +1538,6 @@ impl Spec005MemoryRepo {
             .await?;
         tx.commit().await?;
         Ok(Some(instructions))
-    }
-
-    /// Count active agent facts and check whether external memory changes occurred since last successful curation.
-    pub async fn check_curation_eligibility(&self, bot_id: Uuid) -> Result<(i64, bool), DbError> {
-        let active_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM memory_facts WHERE bot_id = $1 AND scope = 'agent' AND deleted_at IS NULL",
-        )
-        .bind(bot_id)
-        .fetch_one(&self.pool)
-        .await?;
-
-        let last_curation_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT last_run_at FROM memory_curations WHERE bot_id = $1 AND last_status = 'completed'",
-        )
-        .bind(bot_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .flatten();
-
-        let has_external_changes = match last_curation_at {
-            None => active_count > 0,
-            Some(ts) => {
-                let changed: bool = sqlx::query_scalar(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1 FROM memory_snapshots
-                        WHERE bot_id = $1
-                          AND source <> 'curation'
-                          AND created_at > $2
-                    )
-                    "#,
-                )
-                .bind(bot_id)
-                .bind(ts)
-                .fetch_one(&self.pool)
-                .await?;
-                changed
-            }
-        };
-
-        Ok((active_count, has_external_changes))
     }
 
     pub async fn list_due_curations(&self) -> Result<Vec<Uuid>, DbError> {
@@ -1959,6 +1921,9 @@ fn row_to_curation(r: &sqlx::postgres::PgRow) -> Result<MemoryCuration, DbError>
         last_status: r.try_get("last_status")?,
         last_skip_reason: r.try_get("last_skip_reason")?,
         last_error: r.try_get("last_error")?,
+        apply_mode: r.try_get("apply_mode")?,
+        dream_message_cursor: r.try_get("dream_message_cursor")?,
+        pending_review_run_id: r.try_get("pending_review_run_id")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })

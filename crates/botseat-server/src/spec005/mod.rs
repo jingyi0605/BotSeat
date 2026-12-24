@@ -129,6 +129,12 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/bots/{id}/memory-curation/run",
             post(bots::run_memory_curation_now),
         )
+        .route("/api/bots/{id}/dreams", get(bots::list_dreams))
+        .route("/api/bots/{id}/dreams/{rid}", get(bots::get_dream))
+        .route(
+            "/api/bots/{id}/dreams/{rid}/review",
+            post(bots::review_dream),
+        )
         .route(
             "/api/plugin-skills",
             get(bots::list_plugin_skills).post(bots::create_plugin_skill),

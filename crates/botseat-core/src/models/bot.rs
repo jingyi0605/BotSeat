@@ -142,8 +142,21 @@ pub struct MemoryCuration {
     pub last_status: Option<String>,
     pub last_skip_reason: Option<String>,
     pub last_error: Option<String>,
+    /// Dream apply mode: `auto` applies dream edits immediately, `review` stores proposals.
+    #[serde(default = "default_dream_apply_mode")]
+    pub apply_mode: String,
+    /// Highest `channel_messages.sequence` already reviewed by a finished dream.
+    #[serde(default)]
+    pub dream_message_cursor: i64,
+    /// Dream run whose proposals still wait for the owner's review.
+    #[serde(default)]
+    pub pending_review_run_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_dream_apply_mode() -> String {
+    "auto".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -59,6 +59,12 @@ pub struct CurationTurnRequest {
     pub run_id: Uuid,
     pub bot_id: Uuid,
     pub active_fact_count: i64,
+    /// Dream apply mode (`Spec 005.2`): apply edits immediately or store proposals.
+    pub apply_mode: botseat_core::memory::DreamApplyMode,
+    /// Transcript cursor: only messages with a higher sequence are dream material.
+    pub message_cursor: i64,
+    /// `scheduled` or `manual`.
+    pub trigger: String,
 }
 
 /// Honest execution outcome returned by a `BotRunExecutor`.

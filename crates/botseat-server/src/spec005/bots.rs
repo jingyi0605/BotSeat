@@ -17,11 +17,14 @@ use botseat_core::enums::{
     SpaceType,
 };
 use botseat_core::ids::new_uuid_v7;
-use botseat_core::memory::PRE_CURATION_SNAPSHOT_RETENTION_DAYS;
+use botseat_core::memory::{
+    DREAM_JOURNAL_LIMIT, DreamApplyMode, PRE_CURATION_SNAPSHOT_RETENTION_DAYS,
+};
 use botseat_core::models::{Bot, EnqueueJob};
 use botseat_db::{
-    AddMemoryInput, BotRepo, JobQueueRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
-    Spec005MemoryRepo, Spec005SkillRepo, UpdateBotParams,
+    AddMemoryInput, BotRepo, DreamReviewDecision, JobQueueRepo, Spec005BotRepo,
+    Spec005CalendarRepo, Spec005ChatRepo, Spec005DreamRepo, Spec005MemoryRepo, Spec005SkillRepo,
+    UpdateBotParams,
 };
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Deserializer};
@@ -1412,8 +1415,32 @@ fn serialize_curation_with_tz(
             json!(curation.last_skip_reason),
         );
         obj.insert("lastError".to_owned(), json!(curation.last_error));
+        obj.insert("applyMode".to_owned(), json!(curation.apply_mode));
+        obj.insert(
+            "pendingReviewRunId".to_owned(),
+            json!(curation.pending_review_run_id),
+        );
     }
     val
+}
+
+/// Curation/dream settings plus the latest dream journal entry for the dream card.
+async fn curation_view_with_last_dream(
+    state: &AppState,
+    curation: &botseat_core::models::MemoryCuration,
+    time_zone: &str,
+) -> ApiResult<Value> {
+    let mut view = serialize_curation_with_tz(curation, time_zone);
+    let last = Spec005DreamRepo::new(state.pool.clone())
+        .list_dreams(curation.bot_id, 1)
+        .await?;
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert(
+            "lastDream".to_owned(),
+            last.first().map(|d| d.to_view()).unwrap_or(Value::Null),
+        );
+    }
+    Ok(view)
 }
 
 pub async fn list_memory_snapshots(
@@ -1489,7 +1516,7 @@ pub async fn get_memory_curation(
             .await?;
     }
     Ok(Json(json!({
-        "curation": serialize_curation_with_tz(&curation, &tz),
+        "curation": curation_view_with_last_dream(&state, &curation, &tz).await?,
     })))
 }
 
@@ -1499,6 +1526,8 @@ pub struct PatchCurationRequest {
     pub enabled: Option<bool>,
     #[serde(alias = "time")]
     pub schedule_time: Option<String>,
+    /// Dream apply mode: `auto` or `review` (`Spec 005.2`).
+    pub apply_mode: Option<String>,
 }
 
 pub async fn patch_memory_curation(
@@ -1520,31 +1549,47 @@ pub async fn patch_memory_curation(
             ));
         }
     }
+    let apply_mode = match req.apply_mode.as_deref() {
+        Some(raw) => Some(DreamApplyMode::parse(raw).ok_or_else(|| {
+            ApiError::bad_request("invalid_apply_mode", "applyMode must be 'auto' or 'review'")
+        })?),
+        None => None,
+    };
     let repo = Spec005MemoryRepo::new(state.pool.clone());
     let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
     let tz = cal_repo.effective_owner_time_zone().await?;
-    let current = repo.get_or_default_curation(bot_id).await?;
-    let effective_enabled = req.enabled.unwrap_or(current.enabled);
-    let effective_time = req
-        .schedule_time
-        .as_deref()
-        .or(current.schedule_time.as_deref());
-    let next_run_at = if effective_enabled {
-        compute_next_curation_run_at(&cal_repo, &tz, effective_time).await
+    if let Some(mode) = apply_mode {
+        Spec005DreamRepo::new(state.pool.clone())
+            .set_apply_mode(bot_id, mode)
+            .await?;
+    }
+    let updated = if req.enabled.is_some() || req.schedule_time.is_some() {
+        let current = repo.get_or_default_curation(bot_id).await?;
+        let effective_enabled = req.enabled.unwrap_or(current.enabled);
+        let effective_time = req
+            .schedule_time
+            .as_deref()
+            .or(current.schedule_time.as_deref());
+        let next_run_at = if effective_enabled {
+            compute_next_curation_run_at(&cal_repo, &tz, effective_time).await
+        } else {
+            None
+        };
+        let cfg = repo
+            .update_curation_config(
+                bot_id,
+                req.enabled,
+                req.schedule_time.as_deref(),
+                next_run_at,
+            )
+            .await?;
+        state.wakeup.notify();
+        cfg
     } else {
-        None
+        repo.get_or_default_curation(bot_id).await?
     };
-    let updated = repo
-        .update_curation_config(
-            bot_id,
-            req.enabled,
-            req.schedule_time.as_deref(),
-            next_run_at,
-        )
-        .await?;
-    state.wakeup.notify();
     Ok(Json(json!({
-        "curation": serialize_curation_with_tz(&updated, &tz),
+        "curation": curation_view_with_last_dream(&state, &updated, &tz).await?,
     })))
 }
 
@@ -1569,13 +1614,11 @@ pub async fn run_memory_curation_now(
         ));
     };
 
-    let (active_count, has_external_changes) = repo.check_curation_eligibility(bot_id).await?;
-    if active_count == 0 || !has_external_changes {
-        let reason = if active_count == 0 {
-            "no_active_facts"
-        } else {
-            "no_changes_since_last_curation"
-        };
+    let eligibility = Spec005DreamRepo::new(state.pool.clone())
+        .check_dream_eligibility(bot_id)
+        .await?;
+    let active_count = eligibility.active_count;
+    if let Some(reason) = eligibility.skip_reason() {
         let _ = repo
             .finish_curation_run(
                 bot_id,
@@ -1595,7 +1638,7 @@ pub async fn run_memory_curation_now(
                 "runId": run_id,
                 "status": "skipped",
                 "skipReason": reason,
-                "curation": serialize_curation_with_tz(&latest, &tz),
+                "curation": curation_view_with_last_dream(&state, &latest, &tz).await?,
             })),
         )
             .into_response());
@@ -1628,10 +1671,94 @@ pub async fn run_memory_curation_now(
             "status": "deferred",
             "queued": true,
             "activeFactCount": active_count,
-            "curation": serialize_curation_with_tz(&latest, &tz),
+            "curation": curation_view_with_last_dream(&state, &latest, &tz).await?,
         })),
     )
         .into_response())
+}
+
+// ----------------------------------------------------------------------------
+// Dream Journal & Review (`Spec 005.2`)
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ListDreamsQuery {
+    pub limit: Option<i64>,
+}
+
+pub async fn list_dreams(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<Uuid>,
+    Query(q): Query<ListDreamsQuery>,
+) -> ApiResult<Json<Value>> {
+    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    let dreams: Vec<Value> = Spec005DreamRepo::new(state.pool.clone())
+        .list_dreams(bot_id, q.limit.unwrap_or(DREAM_JOURNAL_LIMIT))
+        .await?
+        .iter()
+        .map(|d| d.to_view())
+        .collect();
+    Ok(Json(json!({ "dreams": dreams })))
+}
+
+pub async fn get_dream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((bot_id, run_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<Value>> {
+    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    let dream = Spec005DreamRepo::new(state.pool.clone())
+        .get_dream(bot_id, run_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("dream_not_found", "Dream not found"))?;
+    Ok(Json(json!({ "dream": dream.to_view() })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDreamRequest {
+    pub decision: String,
+    pub operation_ids: Option<Vec<String>>,
+}
+
+pub async fn review_dream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path((bot_id, run_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<ReviewDreamRequest>,
+) -> ApiResult<Json<Value>> {
+    let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    let decision = match req.decision.as_str() {
+        "apply" => DreamReviewDecision::Apply,
+        "discard" => DreamReviewDecision::Discard,
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_dream_decision",
+                "decision must be 'apply' or 'discard'",
+            ));
+        }
+    };
+    let dream = Spec005DreamRepo::new(state.pool.clone())
+        .resolve_dream_review(
+            bot_id,
+            run_id,
+            decision,
+            req.operation_ids.as_deref(),
+            &auth.user_id,
+        )
+        .await?;
+    let tz = Spec005CalendarRepo::new(state.pool.clone())
+        .effective_owner_time_zone()
+        .await?;
+    let curation = Spec005MemoryRepo::new(state.pool.clone())
+        .get_or_default_curation(bot_id)
+        .await?;
+    state.wakeup.notify();
+    Ok(Json(json!({
+        "dream": dream.to_view(),
+        "curation": curation_view_with_last_dream(&state, &curation, &tz).await?,
+    })))
 }
 
 // ----------------------------------------------------------------------------
