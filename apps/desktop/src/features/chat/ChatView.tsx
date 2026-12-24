@@ -23,6 +23,7 @@ import {
   Copy,
   HardDrive,
   History,
+  Mic,
   OctagonX,
   Paperclip,
   RefreshCw,
@@ -54,6 +55,7 @@ import {
   type ContextMenuItemSpec,
 } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
+import { tVoice } from "../../i18n/voice";
 import { IdentityHistoryDialog } from "../memory/IdentityHistoryDialog";
 import { finalReplyRunId, useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
 import { SmoothStreamContent } from "./SmoothStreamContent";
@@ -85,6 +87,9 @@ import {
   type IncomingAttachmentFile,
 } from "../../stores/durable-send";
 import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
+import { LiveVoiceLayer } from "../voice/LiveVoiceLayer";
+import { useVoiceNote } from "../voice/useVoiceRecorder";
+import { VoiceMemoLayer } from "../voice/VoiceMemoLayer";
 import { conversationTargets, useConversationStop } from "./ConversationStop";
 import {
   ComposerAttachmentTray,
@@ -232,6 +237,8 @@ export interface ChatViewProps {
   refreshSeq?: number;
   /** Increments when the user triggers the `stopActiveBranch` shortcut. */
   stopBranchSignal?: number;
+  /** Increments when the user triggers the `dictation` shortcut to toggle voice note capture. */
+  dictationSignal?: number;
   /** Optional lazy rich-media Markdown renderer slot injected by the shell (zero cross-feature coupling). */
   renderRichContent?: (
     content: string,
@@ -274,10 +281,12 @@ export function ChatView({
   bots,
   locale = "zh-CN",
   enterprisePaused,
+  isEnterprise,
   workspaceLoading = false,
   channelKind = null,
   refreshSeq = 0,
   stopBranchSignal = 0,
+  dictationSignal = 0,
   renderRichContent,
   renderPresentation,
   onPreviewAttachment,
@@ -351,6 +360,28 @@ export function ChatView({
   const [storageConnections, setStorageConnections] = useState<ComposerStorageConnection[]>([]);
   const [activeStoragePicker, setActiveStoragePicker] =
     useState<ComposerStorageConnection | null>(null);
+  const [transcriptionReady, setTranscriptionReady] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (enterprisePaused || !api?.getTranscriptionSettings) {
+      setTranscriptionReady(false);
+      return;
+    }
+    void api
+      .getTranscriptionSettings()
+      .then((cfg) => {
+        if (!cancelled) {
+          setTranscriptionReady(Boolean(cfg?.configured || cfg?.enabled));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTranscriptionReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, enterprisePaused, isEnterprise, refreshSeq]);
 
   useEffect(() => {
     let cancelled = false;
@@ -409,6 +440,64 @@ export function ChatView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const composerFormRef = useRef<HTMLFormElement | null>(null);
+
+  const insertTranscriptAtCaret = useCallback((text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const el = composerInputRef.current;
+    setDraft((prev) => {
+      if (!el) return prev ? `${prev}${/\s$/.test(prev) ? "" : " "}${clean}` : clean;
+      const start = el.selectionStart ?? prev.length;
+      const end = el.selectionEnd ?? start;
+      const before = prev.slice(0, start);
+      const after = prev.slice(end);
+      const needsLeadSpace = before.length > 0 && !/\s$/.test(before);
+      const needsTrailSpace = after.length > 0 && !/^\s/.test(after);
+      const inserted = `${needsLeadSpace ? " " : ""}${clean}${needsTrailSpace ? " " : ""}`;
+      const nextCaret = before.length + inserted.length;
+      window.requestAnimationFrame(() => {
+        const input = composerInputRef.current;
+        if (input) {
+          input.focus();
+          input.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+      return `${before}${inserted}${after}`;
+    });
+  }, []);
+
+  const voiceNote = useVoiceNote({
+    api,
+    configured: transcriptionReady && !enterprisePaused,
+    locale,
+    onTranscript: insertTranscriptAtCaret,
+  });
+
+  const voiceNoteRef = useRef(voiceNote);
+  voiceNoteRef.current = voiceNote;
+  const lastDictationSignalRef = useRef(dictationSignal);
+  useEffect(() => {
+    if (dictationSignal === lastDictationSignalRef.current) return;
+    lastDictationSignalRef.current = dictationSignal;
+    const vn = voiceNoteRef.current;
+    if (vn.state === "recording") {
+      vn.stop();
+    } else if ((vn.state === "idle" || vn.state === "error") && vn.available && !enterprisePaused) {
+      void vn.start();
+    }
+  }, [dictationSignal, enterprisePaused]);
+
+  const primaryVoiceBot = useMemo(
+    () => (defaultBotId ? botsById.get(defaultBotId) : undefined) ?? bots[0] ?? null,
+    [bots, botsById, defaultBotId],
+  );
+  const liveVoicePrimaryBot = isGroupChat ? (bots[0] ?? primaryVoiceBot) : primaryVoiceBot;
+  const canShowLiveVoice = Boolean(
+    !enterprisePaused &&
+      channelId &&
+      liveVoicePrimaryBot &&
+      (channelKind === "bot_dm" || channelKind === "group" || !channelKind),
+  );
   // Set when the user sends, so the next stream update jumps to the bottom.
   const forceScrollRef = useRef(false);
   const feedbackTimerRef = useRef<number | null>(null);
@@ -1814,6 +1903,20 @@ export function ChatView({
       data-chat-drop-target=""
       data-drag-over={draggingFiles ? "true" : undefined}
     >
+      {canShowLiveVoice && channelId && liveVoicePrimaryBot && (
+        <div className="absolute top-[13px] right-4 z-[calc(var(--z-sticky)+1)]">
+          <LiveVoiceLayer
+            key={channelId}
+            api={api}
+            bot={liveVoicePrimaryBot}
+            bots={isGroupChat ? bots : [liveVoicePrimaryBot]}
+            channelId={channelId}
+            group={isGroupChat}
+            locale={locale}
+            isEnterprise={isEnterprise}
+          />
+        </div>
+      )}
       {draggingFiles && (
         <div aria-hidden="true" className="bs-chat-drop-overlay" data-chat-drop-overlay="">
           <div className="bs-chat-drop-overlay-label">{t("chatDropFilesHint")}</div>
@@ -2348,107 +2451,161 @@ export function ChatView({
             onRemove={(idx) => setPendingFiles((prev) => prev.filter((_, i) => i !== idx))}
           />
 
-          <div className="flex items-end gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={handleFileSelection}
-            />
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
+          {voiceNote.error && (
+            <div
+              role="alert"
+              data-testid="voice-note-error"
+              className="flex items-center justify-between gap-2 rounded-[8px] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-2.5 py-1.5 text-caption text-[var(--status-danger-text)]"
+            >
+              <span className="truncate">{voiceNote.error}</span>
+              <span className="flex items-center gap-1.5 shrink-0">
+                {voiceNote.canRetry && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    onClick={() => void voiceNote.retry()}
+                  >
+                    {tVoice(locale, "composerRetry")}
+                  </Button>
+                )}
                 <IconButton
-                  label={t("attachBtnLabel")}
+                  type="button"
                   size="sm"
-                  disabled={enterprisePaused}
-                  data-testid="composer-attach-trigger"
+                  label={t("cancel")}
+                  onClick={voiceNote.cancel}
                 >
-                  <Paperclip strokeWidth={1.75} />
+                  <X strokeWidth={1.75} />
                 </IconButton>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent side="top" align="start" className="min-w-[220px]">
-                <DropdownMenuItem
-                  icon={<Upload strokeWidth={1.75} />}
-                  onSelect={() => fileInputRef.current?.click()}
-                >
-                  {t("composerAttachLocalFile")}
-                </DropdownMenuItem>
-                {storageConnections.length > 0 && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuLabel>{t("composerAttachStorageHeader")}</DropdownMenuLabel>
-                    {storageConnections.map((conn) => {
-                      const label =
-                        conn.accountLabel && conn.accountLabel !== conn.pluginName
-                          ? `${conn.pluginName} · ${conn.accountLabel}`
-                          : conn.pluginName;
-                      return (
-                        <DropdownMenuItem
-                          key={conn.connectionId}
-                          icon={<HardDrive strokeWidth={1.75} />}
-                          onSelect={() => setActiveStoragePicker(conn)}
-                        >
-                          {label}
-                        </DropdownMenuItem>
-                      );
-                    })}
-                  </>
-                )}
-                {onOpenStoragePlugins && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      icon={<Settings2 strokeWidth={1.75} />}
-                      onSelect={() => onOpenStoragePlugins()}
-                    >
-                      {t("composerAttachManageStorage")}
-                    </DropdownMenuItem>
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <textarea
-              ref={composerInputRef}
-              rows={1}
-              value={draft}
-              onChange={(e) => {
-                const next = e.target.value;
-                setDraft(next);
-                syncMentionAtCaret(next, e.target.selectionStart);
-              }}
-              onClick={(e) => {
-                const el = e.currentTarget;
-                syncMentionAtCaret(el.value, el.selectionStart);
-              }}
-              onKeyDown={handleComposerKeyDown}
-              onPaste={handleComposerPaste}
-              onBlur={() => {
-                window.setTimeout(() => setMentionQuery(null), 120);
-              }}
-              disabled={enterprisePaused}
-              placeholder={
-                enterprisePaused
-                  ? t("composerEnterprisePausedPlaceholder")
-                  : pendingFiles.length > 0
-                    ? t("composerAttachmentPlaceholder")
-                    : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
-              }
-              className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
+              </span>
+            </div>
+          )}
+
+          {voiceNote.active ? (
+            <VoiceMemoLayer
+              mode={voiceNote.state === "processing" ? "processing" : "recording"}
+              starting={voiceNote.state === "requesting"}
+              stream={voiceNote.stream}
+              elapsedMs={voiceNote.elapsedMs}
+              locale={locale}
+              onDiscard={voiceNote.cancel}
+              onSend={voiceNote.stop}
+              onCancelProcessing={voiceNote.cancel}
             />
-            {!draft.trim() && pendingFiles.length === 0 && stop.button ? stop.button : (
-              <IconButton
-                type="submit"
-                label={t("sendBtn")}
-                variant="primary"
-                size="md"
-                pill
-                disabled={enterprisePaused || sending || (!draft.trim() && pendingFiles.length === 0)}
-              >
-                <ArrowUp strokeWidth={2} />
-              </IconButton>
-            )}
-          </div>
+          ) : (
+            <div className="flex items-end gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={handleFileSelection}
+              />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <IconButton
+                    label={t("attachBtnLabel")}
+                    size="sm"
+                    disabled={enterprisePaused}
+                    data-testid="composer-attach-trigger"
+                  >
+                    <Paperclip strokeWidth={1.75} />
+                  </IconButton>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent side="top" align="start" className="min-w-[220px]">
+                  <DropdownMenuItem
+                    icon={<Upload strokeWidth={1.75} />}
+                    onSelect={() => fileInputRef.current?.click()}
+                  >
+                    {t("composerAttachLocalFile")}
+                  </DropdownMenuItem>
+                  {storageConnections.length > 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel>{t("composerAttachStorageHeader")}</DropdownMenuLabel>
+                      {storageConnections.map((conn) => {
+                        const label =
+                          conn.accountLabel && conn.accountLabel !== conn.pluginName
+                            ? `${conn.pluginName} · ${conn.accountLabel}`
+                            : conn.pluginName;
+                        return (
+                          <DropdownMenuItem
+                            key={conn.connectionId}
+                            icon={<HardDrive strokeWidth={1.75} />}
+                            onSelect={() => setActiveStoragePicker(conn)}
+                          >
+                            {label}
+                          </DropdownMenuItem>
+                        );
+                      })}
+                    </>
+                  )}
+                  {onOpenStoragePlugins && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem
+                        icon={<Settings2 strokeWidth={1.75} />}
+                        onSelect={() => onOpenStoragePlugins()}
+                      >
+                        {t("composerAttachManageStorage")}
+                      </DropdownMenuItem>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <textarea
+                ref={composerInputRef}
+                rows={1}
+                value={draft}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDraft(next);
+                  syncMentionAtCaret(next, e.target.selectionStart);
+                }}
+                onClick={(e) => {
+                  const el = e.currentTarget;
+                  syncMentionAtCaret(el.value, el.selectionStart);
+                }}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handleComposerPaste}
+                onBlur={() => {
+                  window.setTimeout(() => setMentionQuery(null), 120);
+                }}
+                disabled={enterprisePaused}
+                placeholder={
+                  enterprisePaused
+                    ? t("composerEnterprisePausedPlaceholder")
+                    : pendingFiles.length > 0
+                      ? t("composerAttachmentPlaceholder")
+                      : `${t("composerSendToPrefix")} ${channelTitle} ${t("composerSendToSuffix")}`
+                }
+                className="bs-composer-textarea flex-1 min-w-0 text-body text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none disabled:cursor-not-allowed"
+              />
+              {voiceNote.available && !enterprisePaused && (
+                <IconButton
+                  type="button"
+                  label={tVoice(locale, "composerVoiceNote")}
+                  size="sm"
+                  data-testid="composer-voice-note-btn"
+                  onClick={() => void voiceNote.start()}
+                >
+                  <Mic strokeWidth={1.75} />
+                </IconButton>
+              )}
+              {!draft.trim() && pendingFiles.length === 0 && stop.button ? stop.button : (
+                <IconButton
+                  type="submit"
+                  label={t("sendBtn")}
+                  variant="primary"
+                  size="md"
+                  pill
+                  disabled={enterprisePaused || sending || (!draft.trim() && pendingFiles.length === 0)}
+                >
+                  <ArrowUp strokeWidth={2} />
+                </IconButton>
+              )}
+            </div>
+          )}
         </div>
       </form>
 

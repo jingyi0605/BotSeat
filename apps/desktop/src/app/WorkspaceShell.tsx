@@ -715,6 +715,7 @@ export function WorkspaceShell({
   const [clearBotTarget, setClearBotTarget] = useState<BotSummary | null>(null);
   const [clearingBot, setClearingBot] = useState(false);
   const [clearBotError, setClearBotError] = useState<string | null>(null);
+  const [dictationSignal, setDictationSignal] = useState(0);
   const [deleteBotTarget, setDeleteBotTarget] = useState<BotSummary | null>(null);
   const [deletingBot, setDeletingBot] = useState(false);
   const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
@@ -1206,6 +1207,9 @@ export function WorkspaceShell({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+      } else if (matchesShortcutBinding(event, b.dictation)) {
+        event.preventDefault();
+        setDictationSignal((n) => n + 1);
     shortcuts,
     shortcutRecording,
     inspectorOpen,
@@ -2026,6 +2030,7 @@ export function WorkspaceShell({
               )?.kind ?? (selectedBot ? "bot_dm" : null)
             }
             defaultBotId={selectedBot?.id ?? null}
+            dictationSignal={dictationSignal}
             bots={snapshot?.bots ?? []}
             locale={locale}
             enterprisePaused={enterprisePaused}

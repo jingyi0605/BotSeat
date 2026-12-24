@@ -6,7 +6,9 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import { downloadBotTemplateJson } from "../../lib/bot-template";
 import { hasIdentityDraftConflict } from "../../lib/memory-diff";
 import type { Locale } from "../../lib/theme";
-import type { BotRoutine, BotSummary, UpdateBotInput } from "../../lib/types";
+import type { BotRoutine, BotSummary, UpdateBotInput, VoiceSettingsFullView } from "../../lib/types";
+import { resolveBotVoicePickerState } from "../../lib/voice-catalog";
+import { BotProviderVoiceSelect } from "../voice/VoicePickers";
 import { BotAvatarPicker } from "./BotAvatarPicker";
 import { BotComputerSetting } from "./BotComputerSetting";
 import { BotModelOverrideSelect } from "./BotModelOverrideSelect";
@@ -98,6 +100,7 @@ export function BotSettingsPanel({
   const [exporting, setExporting] = useState(false);
   const [exportFailed, setExportFailed] = useState(false);
   const [routines, setRoutines] = useState<BotRoutine[] | null>(null);
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettingsFullView | null>(null);
 
   // Identity recognition uses explicit Save + concurrent conflict protection
   const [identityDraft, setIdentityDraft] = useState<string | null>(null);
@@ -168,6 +171,22 @@ export function BotSettingsPanel({
       active = false;
     };
   }, [api, bot.id]);
+
+  // Load global voice settings so bot voice picker adapts to active TTS provider (personal mode only)
+  useEffect(() => {
+    setVoiceSettings(null);
+    if (isEnterprise || !api?.getVoiceSettings) return;
+    let active = true;
+    void api
+      .getVoiceSettings()
+      .then((cfg) => {
+        if (active) setVoiceSettings(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [api, isEnterprise, bot.id]);
 
   // Check if global image generation model is configured (personal mode only)
   useEffect(() => {
@@ -470,24 +489,48 @@ export function BotSettingsPanel({
         </div>
 
         {/* Voice (hidden in enterprise space) */}
-        {!isEnterprise && (
-          <div className="flex flex-col gap-1">
-            <FieldHeading
-              htmlFor={`bot-voice-${bot.id}`}
-              label={t("botSettingsVoiceLabel")}
-              tip={t("botSettingsVoiceTip")}
-            />
-            <Input
-              id={`bot-voice-${bot.id}`}
-              aria-label={t("botSettingsVoiceLabel")}
-              maxLength={200}
-              value={draft.voice}
-              placeholder={t("botSettingsVoicePlaceholder")}
-              onChange={(e) => queueProfile({ ...draft, voice: e.target.value })}
-              onBlur={flushProfile}
-            />
-          </div>
-        )}
+        {!isEnterprise && (() => {
+          const voicePicker = voiceSettings ? resolveBotVoicePickerState(voiceSettings) : null;
+          if (voicePicker?.hidden) return null;
+          return (
+            <div className="flex flex-col gap-1">
+              <FieldHeading
+                htmlFor={`bot-voice-${bot.id}`}
+                label={t("botSettingsVoiceLabel")}
+                tip={t("botSettingsVoiceTip")}
+              />
+              {voicePicker && voicePicker.ttsKind !== "compatible" ? (
+                <BotProviderVoiceSelect
+                  ttsKind={voicePicker.ttsKind}
+                  value={draft.voice}
+                  defaultVoiceId={voicePicker.defaultVoiceId}
+                  locale={locale}
+                  className="w-full"
+                  onChange={(nextVoice) => {
+                    const next = { ...draft, voice: nextVoice };
+                    draftRef.current = next;
+                    setDraft(next);
+                    if (timerRef.current) {
+                      clearTimeout(timerRef.current);
+                      timerRef.current = null;
+                    }
+                    void persistProfile(next);
+                  }}
+                />
+              ) : (
+                <Input
+                  id={`bot-voice-${bot.id}`}
+                  aria-label={t("botSettingsVoiceLabel")}
+                  maxLength={200}
+                  value={draft.voice}
+                  placeholder={t("botSettingsVoicePlaceholder")}
+                  onChange={(e) => queueProfile({ ...draft, voice: e.target.value })}
+                  onBlur={flushProfile}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {/* Notifications */}
         <div className="flex items-center justify-between gap-3 py-1">

@@ -131,7 +131,9 @@ import type {
   ScreenTakeoverInput,
   ScreenTakeoverResult,
   VoiceCheckResultView,
+  VoiceLocalModelAction,
   VoiceLocalModelItem,
+  VoiceLocalModelsView,
   VoiceSettingsFullView,
   WebProvidersFullView,
   WebToolKind,
@@ -3731,39 +3733,83 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         format: "pcm",
       },
     },
+    effectiveRoute: {
+      available: true,
+      localOnly: false,
+      stt: {
+        kind: "volcengine",
+        model: "bigmodel",
+        language: "zh-CN",
+        available: true,
+        dataLocation: "cloud",
+      },
+      tts: {
+        kind: "volcengine",
+        model: "seed-tts-2.0",
+        voice: "zh_female_vv_uranus_bigtts",
+        language: "zh-CN",
+        available: true,
+        dataLocation: "cloud",
+      },
+      dataLocation: "cloud",
+    },
     interaction: {
-      endSilenceMs: 700,
-      vad: "silero",
+      endSilenceMs: 650,
+      vad: "energy",
       allowInterrupt: true,
       recoverNoise: true,
     },
-    capabilities: { managedModels: true, voiceTranscription: true },
+    capabilities: {
+      realtimeVoice: true,
+      screenControl: false,
+      managedModels: true,
+      voiceTranscription: true,
+      pushToTalk: true,
+      pauseOutput: true,
+      splitSpeech: true,
+      effectiveEngine: "classic",
+    },
   };
 
   private demoVoiceModels: VoiceLocalModelItem[] = [
     {
       id: "sensevoice-small-int8",
+      displayName: "SenseVoice Small (INT8)",
       name: "SenseVoice Small (INT8)",
+      stage: "stt",
       task: "stt",
+      languages: ["zh", "en", "ja", "ko"],
       sizeBytes: 240 * 1024 * 1024,
-      diskStatus: "not_downloaded",
+      downloadedBytes: 0,
+      diskStatus: "not_installed",
       memoryStatus: "unloaded",
+      activeLeases: 0,
     },
     {
       id: "kokoro-multi-lang-v1_1",
+      displayName: "Kokoro Multi-Lang v1.1",
       name: "Kokoro Multi-Lang v1.1",
+      stage: "tts",
       task: "tts",
+      languages: ["zh-CN", "en-US"],
       sizeBytes: 340 * 1024 * 1024,
-      diskStatus: "not_downloaded",
+      downloadedBytes: 0,
+      diskStatus: "not_installed",
       memoryStatus: "unloaded",
+      activeLeases: 0,
     },
     {
       id: "silero-vad-v5",
+      displayName: "Silero VAD v5",
       name: "Silero VAD v5",
+      stage: "vad",
       task: "vad",
+      languages: ["multi"],
       sizeBytes: 2 * 1024 * 1024,
-      diskStatus: "ready",
-      memoryStatus: "loaded",
+      downloadedBytes: 2 * 1024 * 1024,
+      diskStatus: "installed",
+      memoryStatus: "ready",
+      activeLeases: 0,
     },
   ];
 
@@ -4117,34 +4163,127 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async putVoiceSettings(input: Record<string, unknown>): Promise<VoiceSettingsFullView> {
+    const prev = this.demoVoiceSettings;
+    const nextProviders = { ...(prev.providers ?? {}) };
+    const applyKey = (provider: "volcengine" | "deepgram" | "gemini", field: string) => {
+      if (!(field in input)) return;
+      const val = input[field];
+      const existing = nextProviders[provider] ?? { configured: false, hasApiKey: false };
+      if (val === null || val === "") {
+        nextProviders[provider] = {
+          ...existing,
+          configured: false,
+          hasApiKey: false,
+          apiKeySuffix: null,
+        };
+      } else if (typeof val === "string" && val.trim()) {
+        const trimmed = val.trim();
+        nextProviders[provider] = {
+          ...existing,
+          configured: true,
+          hasApiKey: true,
+          apiKeySuffix: trimmed.slice(-4),
+        };
+      }
+    };
+    applyKey("volcengine", "volcengineApiKey");
+    applyKey("deepgram", "deepgramApiKey");
+    applyKey("gemini", "geminiApiKey");
+
+    const nextRouting =
+      input.routing && typeof input.routing === "object"
+        ? {
+            ...(prev.routing ?? {
+              localOnly: false,
+              retention: "balanced" as const,
+              stt: { kind: "volcengine" as const, model: "bigmodel" },
+              tts: { kind: "volcengine" as const, model: "seed-tts-2.0", voice: "zh_female_vv_uranus_bigtts" },
+            }),
+            ...(input.routing as NonNullable<VoiceSettingsFullView["routing"]>),
+          }
+        : prev.routing;
+
+    const locationFor = (kind: string) =>
+      kind === "managed"
+        ? ("local_managed" as const)
+        : kind === "compatible"
+          ? ("custom_compatible" as const)
+          : ("cloud" as const);
+
     this.demoVoiceSettings = {
-      ...this.demoVoiceSettings,
+      ...prev,
       ...(input as Partial<VoiceSettingsFullView>),
+      providers: nextProviders,
+      routing: nextRouting,
+      effectiveRoute: nextRouting
+        ? {
+            localOnly: Boolean(nextRouting.localOnly),
+            stt: {
+              kind: nextRouting.stt.kind,
+              model: nextRouting.stt.model ?? "",
+              language: nextRouting.stt.language,
+              available: true,
+              dataLocation: locationFor(nextRouting.stt.kind),
+            },
+            tts: {
+              kind: nextRouting.tts.kind,
+              model: nextRouting.tts.model ?? "",
+              voice: nextRouting.tts.voice,
+              language: nextRouting.tts.language,
+              available: true,
+              dataLocation: locationFor(nextRouting.tts.kind),
+            },
+          }
+        : prev.effectiveRoute,
     };
     return this.getVoiceSettings();
   }
 
   async checkVoiceStage(stage: "stt" | "tts"): Promise<VoiceCheckResultView> {
-    return { stage, ok: true, latencyMs: 145, message: "Connected (demo)" };
+    return { stage, ok: true, latencyMs: 145, code: "ok", message: "Connected (demo)" };
   }
 
-  async listVoiceLocalModels(): Promise<{ models: VoiceLocalModelItem[] }> {
-    return { models: structuredClone(this.demoVoiceModels) };
+  async previewVoiceTts(): Promise<Blob> {
+    // Generate a tiny valid silent 24kHz PCM WAV for demo preview
+    const header = new Uint8Array(44 + 4800);
+    const view = new DataView(header.buffer);
+    header.set([0x52, 0x49, 0x46, 0x46], 0);
+    view.setUint32(4, 36 + 4800, true);
+    header.set([0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20], 8);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 24000, true);
+    view.setUint32(28, 48000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    header.set([0x64, 0x61, 0x74, 0x61], 36);
+    view.setUint32(40, 4800, true);
+    return new Blob([header], { type: "audio/wav" });
+  }
+
+  async listVoiceLocalModels(): Promise<VoiceLocalModelsView> {
+    return {
+      available: true,
+      health: "ready",
+      retention: this.demoVoiceSettings.routing?.retention ?? "balanced",
+      models: structuredClone(this.demoVoiceModels),
+    };
   }
 
   async runVoiceLocalModelAction(input: {
     modelId: string;
-    action: "download" | "cancel" | "delete" | "load" | "unload";
-  }): Promise<{ models: VoiceLocalModelItem[] }> {
+    action: VoiceLocalModelAction;
+  }): Promise<Record<string, unknown>> {
     this.demoVoiceModels = this.demoVoiceModels.map((m) => {
       if (m.id !== input.modelId) return m;
-      if (input.action === "download") return { ...m, diskStatus: "ready" };
-      if (input.action === "delete") return { ...m, diskStatus: "not_downloaded", memoryStatus: "unloaded" };
-      if (input.action === "load") return { ...m, memoryStatus: "loaded" };
+      if (input.action === "download") return { ...m, diskStatus: "installed", downloadedBytes: m.sizeBytes ?? 0 };
+      if (input.action === "cancel") return { ...m, diskStatus: "not_installed", downloadedBytes: 0 };
+      if (input.action === "warm") return { ...m, memoryStatus: "ready" };
       if (input.action === "unload") return { ...m, memoryStatus: "unloaded" };
       return m;
     });
-    return { models: structuredClone(this.demoVoiceModels) };
+    return { ok: true, models: structuredClone(this.demoVoiceModels) };
   }
 
   async listExecutionEnvironments(): Promise<{ computers: ExecutionEnvironmentView[] }> {

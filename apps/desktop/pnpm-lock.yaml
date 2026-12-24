@@ -41,6 +41,9 @@ importers:
       katex:
         specifier: ^0.19.1
         version: 0.19.1
+      libopus-wasm:
+        specifier: 0.4.1
+        version: 0.4.1
       lucide-react:
         specifier: ^0.511.0
         version: 0.511.0(react@19.3.1)
@@ -1791,6 +1794,10 @@ packages:
   katex@0.19.1:
     resolution: {integrity: sha512-jG8uKntjSEcm2EpQOh0XturpPuuC9r3Sq5HLHdsFdWZT27E672SF19QEi+of0/YeOy15lDgRhKvr5614uRrEfA==}
     hasBin: true
+
+  libopus-wasm@0.4.1:
+    resolution: {integrity: sha512-dt2u6KyBe1IONzZA2Q9TXQbmLsZ6l1vLqgt4n9XC/sE70BegLgwC/hcbZp41aJgURAqalYdnPg0wGSI2IwHyvA==}
+    engines: {node: '>=22'}
 
   lie@3.3.0:
     resolution: {integrity: sha512-UaiMJzeWRlEujzAuw5LokY1L5ecNQYZKfmyZ9L7wDHb/p5etKaxXhohBcrw0EYby+G/NA52vRSN4N39dxHAIwQ==}
@@ -3834,6 +3841,8 @@ snapshots:
   katex@0.19.1:
     dependencies:
       commander: 15.1.0
+
+  libopus-wasm@0.4.1: {}
 
   lie@3.3.0:
     dependencies:

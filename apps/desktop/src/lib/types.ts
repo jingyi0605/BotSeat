@@ -1830,67 +1830,119 @@ export interface TranscriptionSettingsView {
 }
 
 export interface TranscriptionCheckResult {
-  level: "ok" | "warn" | "fail";
+  level: "ok" | "pass" | "warn" | "fail";
+  status?: string;
   detail: string;
 }
 
 export type VoiceRouteKind = "volcengine" | "gemini" | "deepgram" | "managed" | "compatible";
 export type VoiceVadMode = "silero" | "energy";
-export type VoiceModelRetention = "balanced" | "keep_loaded" | "unload_fast";
+export type VoiceInputMode = "open" | "hold";
+export type VoiceCompatibleTtsFormat = "pcm" | "wav";
+export type VoiceModelRetention = "release" | "balanced" | "resident";
+export type VoiceRealtimeMode = "auto" | "live" | "cascaded" | "classic";
+export type VoiceDataLocation = "local_managed" | "custom_compatible" | "cloud";
+export type VoiceFeature =
+  | "splitSpeech"
+  | "pauseOutput"
+  | "pushToTalk"
+  | "managedModels"
+  | "screenControl";
+export type VoiceClientPlatform = "macos" | "windows" | "linux" | "ios" | "android" | "web";
+export type VoiceSessionStatus = "created" | "active" | "closing" | "ended" | "failed";
+
+export interface VoiceProviderSettingsView {
+  configured?: boolean;
+  hasApiKey?: boolean;
+  stt?: boolean;
+  tts?: boolean;
+  baseUrl?: string | null;
+  sttUrl?: string | null;
+  ttsUrl?: string | null;
+  resourceId?: string | null;
+  sttResourceId?: string | null;
+  ttsResourceId?: string | null;
+  apiKeySuffix?: string | null;
+}
+
+export interface VoiceStageRouteView {
+  kind: VoiceRouteKind;
+  baseUrl?: string | null;
+  model?: string;
+  voice?: string;
+  language?: string;
+  format?: VoiceCompatibleTtsFormat;
+  apiKeyConfigured?: boolean;
+  hasApiKey?: boolean;
+  apiKeySuffix?: string | null;
+}
+
+export interface VoiceEffectiveStageView {
+  kind: VoiceRouteKind;
+  model: string;
+  voice?: string | null;
+  language?: string | null;
+  available: boolean;
+  reason?: string | null;
+  dataLocation: VoiceDataLocation;
+}
+
+export interface VoiceEffectiveRouteView {
+  available?: boolean;
+  localOnly?: boolean;
+  stt: VoiceEffectiveStageView;
+  tts: VoiceEffectiveStageView;
+  dataLocation?: VoiceDataLocation;
+}
+
+export interface VoiceInteractionSettings {
+  endSilenceMs: number;
+  vad: VoiceVadMode;
+  allowInterrupt: boolean;
+  recoverNoise: boolean;
+}
+
+export interface VoiceCapabilitiesView {
+  realtimeVoice?: boolean;
+  screenControl?: boolean;
+  voiceTranscription?: boolean;
+  managedModels?: boolean;
+  pushToTalk?: boolean;
+  pauseOutput?: boolean;
+  splitSpeech?: boolean;
+  effectiveEngine?: string;
+}
 
 export interface VoiceSettingsFullView {
   workspaceScope?: SpaceKind;
   enabled: boolean;
-  realtimeMode?: "auto" | "live" | "cascaded" | "classic";
-  defaultProvider: "volcengine" | "deepgram";
+  realtimeMode?: VoiceRealtimeMode;
+  defaultProvider: VoiceProviderId | "hub_managed";
   sttModel: string;
   ttsModel: string;
   voice: string;
   language: string;
   narrationModel: string;
+export type VoiceProviderId = "volcengine" | "deepgram";
   providers?: {
-    volcengine?: {
-      hasApiKey?: boolean;
-      baseUrl?: string;
-      sttUrl?: string;
-      ttsUrl?: string;
-      sttResourceId?: string;
-      ttsResourceId?: string;
+    volcengine?: VoiceProviderSettingsView;
+    gemini?: VoiceProviderSettingsView;
+    deepgram?: VoiceProviderSettingsView;
+    compatible?: {
+      stt?: { configured?: boolean; apiKeySuffix?: string | null };
+      tts?: { configured?: boolean; apiKeySuffix?: string | null };
     };
-    gemini?: { hasApiKey?: boolean };
-    deepgram?: { hasApiKey?: boolean; baseUrl?: string };
   };
   routing?: {
     transcribeNotes?: boolean;
     localOnly?: boolean;
     retention?: VoiceModelRetention;
-    stt: {
-      kind: VoiceRouteKind;
-      baseUrl?: string;
-      model?: string;
-      language?: string;
-      hasApiKey?: boolean;
-    };
-    tts: {
-      kind: VoiceRouteKind;
-      baseUrl?: string;
-      model?: string;
-      voice?: string;
-      language?: string;
-      format?: "pcm" | "mp3" | "wav" | "opus";
-      hasApiKey?: boolean;
-    };
-  };
-  interaction?: {
-    endSilenceMs: number;
-    vad: VoiceVadMode;
-    allowInterrupt: boolean;
-    recoverNoise: boolean;
-  };
-  capabilities?: {
-    managedModels?: boolean;
-    voiceTranscription?: boolean;
-  };
+    stt: VoiceStageRouteView;
+    tts: VoiceStageRouteView;
+  } | null;
+  effectiveRoute?: VoiceEffectiveRouteView | null;
+  interaction?: VoiceInteractionSettings;
+  capabilities?: VoiceCapabilitiesView;
 }
 
 export interface VoiceCheckResultView {
@@ -1898,17 +1950,38 @@ export interface VoiceCheckResultView {
   ok: boolean;
   latencyMs: number;
   code?: string;
-  message: string;
+  message?: string;
+}
+
+export type VoiceLocalModelDiskStatus =
+  | "not_installed"
+  | "downloading"
+  | "verifying"
+  | "installed"
+  | "failed";
+export type VoiceLocalModelMemoryStatus = "unloaded" | "loading" | "ready" | "failed";
+export type VoiceLocalModelAction = "download" | "cancel" | "warm" | "unload";
+
+export interface VoiceLocalModelVoice {
+  id: string;
+  name: string;
+  language: string;
+  gender?: string;
 }
 
 export interface VoiceLocalModelItem {
   id: string;
-  name: string;
-  task: "stt" | "tts" | "vad";
+  stage?: "stt" | "tts" | "vad";
+  task?: "stt" | "tts" | "vad";
+  displayName?: string;
+  name?: string;
+  languages?: string[];
+  voices?: VoiceLocalModelVoice[];
   sizeBytes?: number;
-  diskStatus: "not_downloaded" | "downloading" | "verifying" | "ready" | "error";
-  memoryStatus?: "unloaded" | "loading" | "loaded";
-  progressPercent?: number;
+  downloadedBytes?: number;
+  diskStatus: VoiceLocalModelDiskStatus;
+  memoryStatus?: VoiceLocalModelMemoryStatus;
+  activeLeases?: number;
   error?: string | null;
 }
 
@@ -1924,6 +1997,176 @@ export interface ExecutionEnvironmentView {
   notes?: string | null;
   capabilities?: Record<string, unknown>;
 }
+
+export type VoiceLocalModelView = VoiceLocalModelItem;
+
+export interface VoiceLocalModelsView {
+  available: boolean;
+  health: "ready" | "degraded" | "unavailable";
+  catalogVersion?: string;
+  retention?: VoiceModelRetention;
+  error?: string | null;
+  models: VoiceLocalModelItem[];
+}
+
+export interface VoiceAudioConfig {
+  codec: "opus";
+  sampleRate: number;
+  channels: 1;
+  frameMs: 20;
+  maxFrameBytes?: number;
+}
+
+export interface VoiceSessionCreateInput {
+  botId: string;
+  channelId: string;
+  clientPlatform: VoiceClientPlatform;
+  clientInstanceId: string;
+  timeZone?: string;
+  provider?: VoiceProviderId;
+  participantBotIds?: string[];
+}
+
+export interface VoiceSessionTicketView {
+  id: string;
+  botId: string;
+  channelId: string;
+  participantBotIds?: string[];
+  provider: string;
+  status: VoiceSessionStatus;
+  expiresAt: string;
+  input: VoiceAudioConfig;
+  output: VoiceAudioConfig;
+  limits: { maxSessionMs: number; maxTurnMs: number };
+  capabilities?: VoiceCapabilitiesView | null;
+  path: string;
+  protocols: [string, string] | string[];
+}
+
+export interface VoiceScreenControlState {
+  type: "screen_control.state";
+  enabled: boolean;
+  state: "off" | "active" | "stopped" | "degraded";
+  machineId?: string;
+  reasonCode?: string;
+}
+
+export interface VoiceBackgroundTask {
+  type: "voice.background_task";
+  taskId: string;
+  status: "running" | "completed" | "failed";
+  summary?: string;
+}
+
+export type VoiceServerMessage =
+  | ({ version: 1; sessionId: string; sequence: number } & VoiceScreenControlState)
+  | ({ version: 1; sessionId: string; sequence: number } & VoiceBackgroundTask)
+  | {
+      type: "ready";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      input: VoiceAudioConfig;
+      output: VoiceAudioConfig;
+      echoCancellation: boolean;
+      features?: string[];
+      inputMode?: VoiceInputMode;
+      vadMode?: VoiceVadMode;
+      vadFallbackReason?: string;
+    }
+  | { type: "session.state"; version: 1; sessionId: string; sequence: number; state: VoiceSessionStatus }
+  | {
+      type: "input.mode_ack";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      mode: VoiceInputMode;
+      accepted: boolean;
+      reason?: string;
+    }
+  | { type: "turn.started"; version: 1; sessionId: string; sequence: number; turnId: string }
+  | {
+      type: "transcript.partial";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      turnId: string;
+      text: string;
+      isFinal: false;
+    }
+  | {
+      type: "transcript.final";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      turnId: string;
+      text: string;
+      isFinal: true;
+    }
+  | {
+      type: "reply.message";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      turnId: string;
+      messageId: string;
+      text: string;
+      generation: number;
+      speakerBotId?: string;
+      replaces?: string;
+    }
+  | {
+      type: "audio.started";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      turnId: string;
+      generation: number;
+      speakerBotId?: string;
+    }
+  | {
+      type: "audio.stopped";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      generation: number;
+      reason: "barge_in" | "stop" | "cancel" | "completed";
+    }
+  | { type: "output.hold"; version: 1; sessionId: string; sequence: number; generation: number; turnId: string }
+  | { type: "output.resume"; version: 1; sessionId: string; sequence: number; generation: number; turnId: string }
+  | { type: "barge_in"; version: 1; sessionId: string; sequence: number; turnId: string; generation: number }
+  | {
+      type: "model.status";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      stage: "stt" | "tts";
+      status: "loading" | "ready" | "failed";
+      modelId?: string;
+      message?: string;
+    }
+  | {
+      type: "turn.completed";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      turnId: string;
+      userMessageId?: string | null;
+      runId?: string | null;
+      assistantMessageIds: string[];
+      status: string;
+    }
+  | {
+      type: "error";
+      version: 1;
+      sessionId: string;
+      sequence: number;
+      code: string;
+      message: string;
+      retryable: boolean;
+    }
+  | { type: "ended"; version: 1; sessionId: string; sequence: number; reason: string }
+  | { type: "pong"; version: 1; sessionId: string; sequence: number };
 
 export interface CloudComputerTelemetryItem {
   computerId: string;

@@ -169,7 +169,11 @@ import type {
   WebToolStrategy,
   WireProductEvent,
   WorkspaceTokenUsageView,
+  VoiceLocalModelAction,
 } from "./types";
+  VoiceLocalModelsView,
+  VoiceSessionCreateInput,
+  VoiceSessionTicketView,
 import { PLUGIN_CATEGORY_IDS } from "./types";
 
 function asOptionalRecord(val: unknown): Record<string, unknown> | null {
@@ -522,7 +526,11 @@ export interface WorkspaceApi {
     html: string,
   ): Promise<{ sha256: string; fileName: string }>;
   downloadAsset(sha256OrUrl: string, options?: { refresh?: boolean }): Promise<Uint8Array>;
-  transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }>;
+  transcribeAudio(
+    audioBytes: Uint8Array,
+    mimeType: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string }>;
   cancelRun(runId: string): Promise<ChatStopResult>;
   stopChannelRound(channelId: string, expectedRunIds: string[]): Promise<ChatStopResult>;
   stopChannelBranch(channelId: string, branchId: string): Promise<void>;
@@ -842,11 +850,16 @@ export interface WorkspaceApi {
   getVoiceSettings?(): Promise<VoiceSettingsFullView>;
   putVoiceSettings?(input: Record<string, unknown>): Promise<VoiceSettingsFullView>;
   checkVoiceStage?(stage: "stt" | "tts"): Promise<VoiceCheckResultView>;
-  listVoiceLocalModels?(): Promise<{ models: VoiceLocalModelItem[] }>;
+  previewVoiceTts?(): Promise<Blob>;
+  listVoiceLocalModels?(): Promise<VoiceLocalModelsView>;
   runVoiceLocalModelAction?(input: {
     modelId: string;
-    action: "download" | "cancel" | "delete" | "load" | "unload";
-  }): Promise<{ models: VoiceLocalModelItem[] }>;
+    action: VoiceLocalModelAction;
+  }): Promise<Record<string, unknown>>;
+  createVoiceSession?(input: VoiceSessionCreateInput): Promise<VoiceSessionTicketView>;
+  endVoiceSession?(sessionId: string): Promise<{ ok: boolean }>;
+  issueVoiceReconnectTicket?(sessionId: string): Promise<VoiceSessionTicketView>;
+  resolveVoiceWebSocketUrl?(path: string): string;
   listExecutionEnvironments?(): Promise<{ computers: ExecutionEnvironmentView[] }>;
   createExecutionEnvironment?(input: {
     name: string;
@@ -1550,7 +1563,11 @@ export class HttpWorkspaceApi implements WorkspaceApi {
    * `voice.webm` / `voice.m4a` and MIME type) to `POST /api/v0/transcriptions`,
    * matching `crates/botseat-server/src/model_gateway/transcription.rs`.
    */
-  async transcribeAudio(audioBytes: Uint8Array, mimeType: string): Promise<{ text: string }> {
+  async transcribeAudio(
+    audioBytes: Uint8Array,
+    mimeType: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string }> {
     const resolvedMime = mimeType || "audio/webm";
     const ext = resolvedMime.includes("mp4") || resolvedMime.includes("m4a") ? "m4a" : "webm";
     const copy = new Uint8Array(audioBytes.byteLength);
@@ -1625,6 +1642,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async dismissQuestion(channelId: string, messageId: string): Promise<ChannelDetailSnapshot> {
     await this.request<unknown>(
       `/api/v0/channel-messages/${encodeURIComponent(messageId)}/widget-dismiss`,
+      signal,
       { method: "POST" },
     );
     return this.getChannelDetail(channelId);
@@ -3120,19 +3138,48 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
-  async listVoiceLocalModels(): Promise<{ models: VoiceLocalModelItem[] }> {
-    return this.request<{ models: VoiceLocalModelItem[] }>("/api/v0/server-settings/voice/models", {
-      method: "GET",
+  async previewVoiceTts(): Promise<Blob> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    const token = this.getToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}/api/v0/server-settings/voice/check`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ stage: "tts", preview: true }),
     });
   }
 
   async runVoiceLocalModelAction(input: {
     modelId: string;
-    action: "download" | "cancel" | "delete" | "load" | "unload";
-  }): Promise<{ models: VoiceLocalModelItem[] }> {
-    return this.request<{ models: VoiceLocalModelItem[] }>(
-      "/api/v0/server-settings/voice/models/actions",
-      { method: "POST", body: JSON.stringify(input) },
+    action: VoiceLocalModelAction;
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/api/v0/server-settings/voice/models/actions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async createVoiceSession(input: VoiceSessionCreateInput): Promise<VoiceSessionTicketView> {
+    return this.request<VoiceSessionTicketView>("/api/v0/voice/sessions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async endVoiceSession(sessionId: string): Promise<{ ok: boolean }> {
+    return this.request<{ ok: boolean }>(`/api/v0/voice/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async issueVoiceReconnectTicket(sessionId: string): Promise<VoiceSessionTicketView> {
+    return this.request<VoiceSessionTicketView>(
+      `/api/v0/voice/sessions/${encodeURIComponent(sessionId)}/tickets`,
+      { method: "POST", body: JSON.stringify({}) },
     );
   }
 
@@ -3383,6 +3430,41 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async triggerSystemUpdate(): Promise<ServerUpdateView> {
     return this.request<ServerUpdateView>("/api/v0/system/update", { method: "POST" });
   }
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+      throw new BotSeatApiError({ status: 401, code: "unauthorized", message: "Session expired" });
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!res.ok || contentType.includes("application/json")) {
+      let msg = `Voice preview failed (${res.status})`;
+      try {
+        const body = (await res.json()) as {
+          message?: string;
+          code?: string;
+          error?: { message?: string };
+        };
+        msg = body?.error?.message ?? body?.message ?? body?.code ?? msg;
+      } catch {
+        // ignore non-JSON body
+      }
+      throw new BotSeatApiError({ status: res.status, code: "voice_preview_failed", message: msg });
+    }
+    return res.blob();
+  }
+
+  async listVoiceLocalModels(): Promise<VoiceLocalModelsView> {
+    const raw = await this.request<Partial<VoiceLocalModelsView> & { models?: VoiceLocalModelItem[] }>(
+      "/api/v0/server-settings/voice/models",
+      { method: "GET" },
+    );
+    return {
+      available: raw.available ?? true,
+      health: raw.health ?? (raw.available === false ? "unavailable" : "ready"),
+      catalogVersion: raw.catalogVersion,
+      retention: raw.retention,
+      error: raw.error ?? null,
+      models: Array.isArray(raw.models) ? raw.models : [],
+    };
 
   async getUpdateChannel(): Promise<{ channel: "stable" | "beta" }> {
     const raw = await this.request<{ channel?: string; updateChannel?: string }>(
@@ -3395,6 +3477,20 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async putUpdateChannel(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }> {
     const raw = await this.request<{ channel?: string; updateChannel?: string }>(
       "/api/v0/system/update-channel",
+  resolveVoiceWebSocketUrl(path: string): string {
+    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+    const trimmedBase = this.baseUrl.replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(trimmedBase)) {
+      const wsBase = trimmedBase.replace(/^http/i, "ws");
+      return `${wsBase}${normalizedPath}`;
+    }
+    if (typeof window !== "undefined" && window.location?.origin) {
+      const wsOrigin = window.location.origin.replace(/^http/i, "ws");
+      return `${wsOrigin}${trimmedBase}${normalizedPath}`;
+    }
+    return `ws://127.0.0.1:8787${normalizedPath}`;
+  }
+
       { method: "PUT", body: JSON.stringify({ channel }) },
     );
     return { channel: (raw.channel ?? raw.updateChannel) === "beta" ? "beta" : "stable" };

@@ -1,0 +1,91 @@
+.bs-vm-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.25rem;
+  width: 100%;
+  padding: 0.15rem 0.1rem;
+}
+
+.bs-vm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 1.75rem;
+  padding: 0 0.65rem;
+  border-radius: 999px;
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
+  font-size: 0.76rem;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.bs-vm-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: #e64949;
+  animation: bs-vm-pulse 1.2s ease-in-out infinite;
+}
+
+.bs-vm-dot-starting {
+  opacity: 0.45;
+}
+
+.bs-vm-body {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  height: 1.75rem;
+}
+
+.bs-vm-wave {
+  width: 100%;
+  height: 1.5rem;
+  color: var(--text-secondary);
+}
+
+.bs-vm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.bs-vm-btn {
+  display: grid;
+  width: 1.85rem;
+  height: 1.85rem;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.bs-vm-btn-ghost {
+  background: var(--bg-surface-subtle);
+  color: var(--text-secondary);
+}
+
+.bs-vm-btn-ghost:hover {
+  background: var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.bs-vm-btn-send {
+  background: var(--text-primary);
+  color: var(--bg-canvas);
+}
+
+.bs-vm-btn-send:hover {
+  opacity: 0.9;
+}
+
+@keyframes bs-vm-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
