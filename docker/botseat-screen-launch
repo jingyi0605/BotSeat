@@ -21,9 +21,13 @@ case "${1:-}" in
       --no-sandbox \
       --test-type \
       --disable-dev-shm-usage \
+      --disk-cache-size=134217728 \
       --no-first-run \
+      --no-default-browser-check \
       --disable-default-apps \
+      --password-store=basic \
       --hide-crash-restore-bubble \
+      --disable-session-crashed-bubble \
       --disable-features=Translate \
       --user-data-dir="$browser_profile" \
       --remote-debugging-address=127.0.0.1 \

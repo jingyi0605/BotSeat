@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+use crate::browser::broker::{BrowserAuthoritySnapshot, BrowserBroker, BrowserProfileMode};
 use crate::browser::cdp_client::{
     NativeCdpClient, chromium_launch_args_with_proxy, discover_page_debugger_ws_url,
 };
@@ -34,6 +35,7 @@ pub struct BrowserInstanceStatus {
 struct BrowserInstance {
     debug_port: u16,
     profile_dir: PathBuf,
+    profile_mode: BrowserProfileMode,
     child: Option<Child>,
     cdp: Option<Arc<NativeCdpClient>>,
     external_ws_url: Option<String>,
@@ -98,6 +100,7 @@ impl BrowserRuntimeManager {
             BrowserInstance {
                 debug_port,
                 profile_dir,
+                profile_mode: BrowserProfileMode::Shared,
                 child: None,
                 cdp: None,
                 external_ws_url: Some(ws_url.into()),
@@ -106,17 +109,28 @@ impl BrowserRuntimeManager {
     }
 
     /// Execute one of the 18 standard `browser_*` tools against a real Chromium CDP instance,
-    /// launching Chromium on demand if not yet running.
+    /// attaching to an already-running desktop Chromium on `debug_port` when present or
+    /// launching Chromium on demand in its per-slot `profile_dir`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_tool(
         &self,
         bot_id: &str,
         debug_port: u16,
         display: Option<&str>,
+        profile_dir: &Path,
+        profile_mode: BrowserProfileMode,
+        browser_broker: &BrowserBroker,
         req: &BrowserToolRequest,
     ) -> Result<BrowserToolResult, CoreError> {
-        let cdp = self.ensure_cdp_client(bot_id, debug_port, display).await?;
+        let (cdp, freshly_connected) = self
+            .ensure_cdp_client(bot_id, debug_port, display, profile_dir, profile_mode)
+            .await?;
+        if freshly_connected && profile_mode == BrowserProfileMode::Shared {
+            self.inject_shared_cookies(bot_id, &cdp, browser_broker)
+                .await;
+        }
         let executor = BrowserToolExecutor::new(cdp.as_ref());
-        match executor.execute(req).await {
+        let result = match executor.execute(req).await {
             Ok(res) => Ok(res),
             Err(first_err) => {
                 // If the WS dropped (e.g., browser restarted), clear cached client once and retry.
@@ -127,7 +141,13 @@ impl BrowserRuntimeManager {
                     }
                 }
                 if first_err.contains("WebSocket") || first_err.contains("closed") {
-                    let cdp2 = self.ensure_cdp_client(bot_id, debug_port, display).await?;
+                    let (cdp2, fresh2) = self
+                        .ensure_cdp_client(bot_id, debug_port, display, profile_dir, profile_mode)
+                        .await?;
+                    if fresh2 && profile_mode == BrowserProfileMode::Shared {
+                        self.inject_shared_cookies(bot_id, &cdp2, browser_broker)
+                            .await;
+                    }
                     let exec2 = BrowserToolExecutor::new(cdp2.as_ref());
                     exec2
                         .execute(req)
@@ -137,6 +157,85 @@ impl BrowserRuntimeManager {
                     Err(CoreError::unavailable("browser_tool_failed", first_err))
                 }
             }
+        }?;
+
+        if profile_mode == BrowserProfileMode::Shared {
+            self.propagate_shared_cookies(bot_id, &cdp, browser_broker)
+                .await;
+        }
+        Ok(result)
+    }
+
+    async fn inject_shared_cookies(
+        &self,
+        bot_id: &str,
+        cdp: &NativeCdpClient,
+        browser_broker: &BrowserBroker,
+    ) {
+        let Ok(snap) = browser_broker.read_shared_authority(bot_id) else {
+            return;
+        };
+        if snap.cookies.is_empty() {
+            return;
+        }
+        let _ = cdp
+            .send_command("Network.enable", serde_json::json!({}))
+            .await;
+        let _ = cdp
+            .send_command(
+                "Network.setCookies",
+                serde_json::json!({ "cookies": snap.cookies }),
+            )
+            .await;
+    }
+
+    async fn propagate_shared_cookies(
+        &self,
+        source_bot_id: &str,
+        source_cdp: &NativeCdpClient,
+        browser_broker: &BrowserBroker,
+    ) {
+        let Ok(resp) = source_cdp
+            .send_command("Storage.getCookies", serde_json::json!({}))
+            .await
+        else {
+            return;
+        };
+        let Some(cookies) = resp.get("cookies").and_then(|v| v.as_array()) else {
+            return;
+        };
+        if cookies.is_empty() {
+            return;
+        }
+        let delta = BrowserAuthoritySnapshot {
+            cookies: cookies.clone(),
+            ..BrowserAuthoritySnapshot::default()
+        };
+        if browser_broker
+            .sync_from_shared_bot(source_bot_id, delta)
+            .is_err()
+        {
+            return;
+        }
+        let peer_clients: Vec<Arc<NativeCdpClient>> = {
+            let map = self.instances.lock().await;
+            map.iter()
+                .filter(|(id, inst)| {
+                    id.as_str() != source_bot_id && inst.profile_mode == BrowserProfileMode::Shared
+                })
+                .filter_map(|(_, inst)| inst.cdp.clone())
+                .collect()
+        };
+        for peer in peer_clients {
+            let _ = peer
+                .send_command("Network.enable", serde_json::json!({}))
+                .await;
+            let _ = peer
+                .send_command(
+                    "Network.setCookies",
+                    serde_json::json!({ "cookies": cookies }),
+                )
+                .await;
         }
     }
 
@@ -145,12 +244,14 @@ impl BrowserRuntimeManager {
         bot_id: &str,
         debug_port: u16,
         display: Option<&str>,
-    ) -> Result<Arc<NativeCdpClient>, CoreError> {
+        requested_profile_dir: &Path,
+        profile_mode: BrowserProfileMode,
+    ) -> Result<(Arc<NativeCdpClient>, bool), CoreError> {
         let (external_ws, need_spawn, profile_dir, port) = {
             let mut map = self.instances.lock().await;
             if let Some(inst) = map.get_mut(bot_id) {
                 if let Some(cdp) = &inst.cdp {
-                    return Ok(Arc::clone(cdp));
+                    return Ok((Arc::clone(cdp), false));
                 }
                 let alive = inst
                     .child
@@ -163,7 +264,11 @@ impl BrowserRuntimeManager {
                     inst.debug_port,
                 )
             } else {
-                let dir = self.profiles_root.join(bot_id);
+                let dir = if requested_profile_dir.as_os_str().is_empty() {
+                    self.profiles_root.join(bot_id)
+                } else {
+                    requested_profile_dir.to_path_buf()
+                };
                 (None, true, dir, debug_port)
             }
         };
@@ -178,35 +283,63 @@ impl BrowserRuntimeManager {
             if let Some(inst) = map.get_mut(bot_id) {
                 inst.cdp = Some(Arc::clone(&client));
             }
-            return Ok(client);
-        }
-
-        if need_spawn {
-            let proxy = self.socks5_proxy();
-            let child = spawn_chromium(port, &profile_dir, display, proxy.as_deref())?;
-            let mut map = self.instances.lock().await;
-            map.insert(
-                bot_id.to_owned(),
-                BrowserInstance {
-                    debug_port: port,
-                    profile_dir: profile_dir.clone(),
-                    child: Some(child),
-                    cdp: None,
-                    external_ws_url: None,
-                },
-            );
+            return Ok((client, true));
         }
 
         let http_base = format!("http://127.0.0.1:{port}");
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let ws_url = loop {
-            match discover_page_debugger_ws_url(&http_base).await {
-                Ok(u) => break u,
-                Err(e) => {
-                    if Instant::now() >= deadline {
-                        return Err(CoreError::unavailable("cdp_discovery_timeout", e));
+        let mut pre_existing_ws: Option<String> = None;
+        if need_spawn {
+            // Probe whether a Chromium instance (e.g. launched via the XFCE desktop dock) is
+            // already listening on `debug_port`. Attach to it directly instead of spawning a
+            // duplicate `about:blank` window that covers the live browser on VNC.
+            if let Ok(existing_ws) = discover_page_debugger_ws_url(&http_base).await {
+                info!(
+                    bot_id,
+                    debug_port = port,
+                    ws_url = %existing_ws,
+                    "Attaching to already-running Chromium on slot debug port"
+                );
+                pre_existing_ws = Some(existing_ws);
+                let mut map = self.instances.lock().await;
+                map.entry(bot_id.to_owned()).or_insert(BrowserInstance {
+                    debug_port: port,
+                    profile_dir: profile_dir.clone(),
+                    profile_mode,
+                    child: None,
+                    cdp: None,
+                    external_ws_url: None,
+                });
+            } else {
+                let proxy = self.socks5_proxy();
+                let child = spawn_chromium(port, &profile_dir, display, proxy.as_deref())?;
+                let mut map = self.instances.lock().await;
+                map.insert(
+                    bot_id.to_owned(),
+                    BrowserInstance {
+                        debug_port: port,
+                        profile_dir: profile_dir.clone(),
+                        profile_mode,
+                        child: Some(child),
+                        cdp: None,
+                        external_ws_url: None,
+                    },
+                );
+            }
+        }
+
+        let ws_url = if let Some(u) = pre_existing_ws {
+            u
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                match discover_page_debugger_ws_url(&http_base).await {
+                    Ok(u) => break u,
+                    Err(e) => {
+                        if Instant::now() >= deadline {
+                            return Err(CoreError::unavailable("cdp_discovery_timeout", e));
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(150)).await;
                 }
             }
         };
@@ -229,7 +362,7 @@ impl BrowserRuntimeManager {
             inst.cdp = Some(Arc::clone(&client));
         }
         info!(bot_id, debug_port = port, ws_url = %ws_url, "Connected native WebSocket CDP to Chromium");
-        Ok(client)
+        Ok((client, true))
     }
 
     pub async fn status(&self) -> Vec<BrowserInstanceStatus> {
@@ -318,13 +451,26 @@ fn spawn_chromium(
         )
     })?;
 
+    for lock_name in ["SingletonCookie", "SingletonLock", "SingletonSocket"] {
+        let _ = std::fs::remove_file(profile_dir.join(lock_name));
+    }
+
     let mut args = chromium_launch_args_with_proxy(debug_port, profile_dir, socks5_proxy);
     args.extend([
         "--no-sandbox".to_owned(),
-        "--disable-setuid-sandbox".to_owned(),
+        "--test-type".to_owned(),
         "--disable-dev-shm-usage".to_owned(),
+        "--disk-cache-size=134217728".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-default-apps".to_owned(),
+        "--password-store=basic".to_owned(),
+        "--hide-crash-restore-bubble".to_owned(),
+        "--disable-session-crashed-bubble".to_owned(),
+        "--disable-features=Translate".to_owned(),
         "--disable-gpu".to_owned(),
         "--disable-software-rasterizer".to_owned(),
+        "--window-position=0,0".to_owned(),
         "--window-size=1280,800".to_owned(),
     ]);
     if x_disp.is_none() {

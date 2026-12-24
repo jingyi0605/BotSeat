@@ -49,6 +49,7 @@ pub struct ScreenSession {
     pub width: u32,
     pub height: u32,
     pub browser_profile_mode: BrowserProfileMode,
+    pub browser_profile_dir: String,
     pub agent_paused: bool,
     pub live_x11: bool,
     pub rfb_ws_bridge_active: bool,
@@ -111,6 +112,7 @@ struct SlotEntry {
     width: u32,
     height: u32,
     browser_profile_mode: BrowserProfileMode,
+    browser_profile_dir: PathBuf,
     agent_paused: bool,
     processes: DesktopProcesses,
 }
@@ -210,13 +212,15 @@ impl ScreenBroker {
         used.insert(slot);
 
         let viewer_password = generate_vnc_password_8char();
+        let browser_profile_dir =
+            resolve_slot_browser_profile_dir(bot_id, slot, browser_profile_mode);
         let processes = if self.spawn_real_desktop {
             match self.launch_real_desktop_stack(
                 bot_id,
                 slot,
                 display_cfg.width,
                 display_cfg.height,
-                browser_profile_mode,
+                &browser_profile_dir,
                 &viewer_password,
             ) {
                 Ok(p) => p,
@@ -245,6 +249,7 @@ impl ScreenBroker {
             width: display_cfg.width,
             height: display_cfg.height,
             browser_profile_mode,
+            browser_profile_dir,
             agent_paused: false,
             processes,
         };
@@ -259,7 +264,7 @@ impl ScreenBroker {
         slot: u16,
         width: u32,
         height: u32,
-        browser_profile_mode: BrowserProfileMode,
+        browser_profile_dir: &Path,
         viewer_password: &str,
     ) -> Result<DesktopProcesses, CoreError> {
         let display_num = DISPLAY_BASE + slot;
@@ -361,27 +366,7 @@ impl ScreenBroker {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "/workspace".to_owned());
-        let state_root = std::env::var("BOTSEAT_COMPUTER_STATE_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/home/box/.botseat"));
-        let browser_profile_dir = match browser_profile_mode {
-            BrowserProfileMode::Isolated => state_root
-                .join("chrome-profiles")
-                .join("isolated")
-                .join(bot_id),
-            BrowserProfileMode::Shared => {
-                if slot == 0 {
-                    state_root.join("chrome-profiles").join("shared")
-                } else {
-                    state_root
-                        .join("chrome-profiles")
-                        .join(format!("shared-{}", slot + 1))
-                }
-            }
-        };
-        let _ = std::fs::create_dir_all(&browser_profile_dir);
+        let _ = std::fs::create_dir_all(browser_profile_dir);
         for lock_name in ["SingletonCookie", "SingletonLock", "SingletonSocket"] {
             let _ = std::fs::remove_file(browser_profile_dir.join(lock_name));
         }
@@ -769,10 +754,41 @@ impl ScreenBroker {
             width: entry.width,
             height: entry.height,
             browser_profile_mode: entry.browser_profile_mode,
+            browser_profile_dir: entry.browser_profile_dir.display().to_string(),
             agent_paused: entry.agent_paused,
             live_x11: entry.processes.live_x11,
             rfb_ws_bridge_active: entry.processes.rfb_ws_bridge_active,
             control_session: self.control_store.current_session(bot_id),
+        }
+    }
+}
+
+/// Resolve each desktop slot's dedicated Chromium `user-data-dir` (matching `OutcomeGo`'s
+/// `chrome-profile` / `chrome-profile-{slot+1}` architecture so two live Chromium processes NEVER
+/// contend on the same SQLite/LevelDB profile lock).
+pub fn resolve_slot_browser_profile_dir(
+    bot_id: &str,
+    slot: u16,
+    mode: BrowserProfileMode,
+) -> PathBuf {
+    let state_root = std::env::var("BOTSEAT_COMPUTER_STATE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/home/box/.botseat"));
+    match mode {
+        BrowserProfileMode::Isolated => state_root
+            .join("chrome-profiles")
+            .join("isolated")
+            .join(bot_id),
+        BrowserProfileMode::Shared => {
+            if slot == 0 {
+                state_root.join("chrome-profiles").join("shared")
+            } else {
+                state_root
+                    .join("chrome-profiles")
+                    .join(format!("shared-{}", slot + 1))
+            }
         }
     }
 }

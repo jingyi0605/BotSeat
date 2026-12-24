@@ -1240,6 +1240,28 @@ async fn delete_context_session(
 
 // --- Screens & Atomic Control ---
 
+/// Ensure a bot's virtual desktop slot exists and, when freshly created in `Shared` mode,
+/// hydrate portable browser profile entries from `BrowserProfileAuthority` before Chromium boots.
+async fn ensure_screen_with_authority(
+    state: &ComputerAppState,
+    bot_id: &str,
+    profile_mode: BrowserProfileMode,
+    desktop_required: bool,
+) -> Result<crate::screen::ScreenSession, CoreError> {
+    let existed = state.screens.get_screen(bot_id).is_some();
+    let display = state.display_settings.get().await;
+    let session = state
+        .screens
+        .ensure_screen(bot_id, display, profile_mode, desktop_required)?;
+    if !existed && session.browser_profile_mode == BrowserProfileMode::Shared {
+        let _ = state.profile_authority.hydrate_slot(
+            FsPath::new(&session.browser_profile_dir),
+            BrowserProfileMode::Shared,
+        );
+    }
+    Ok(session)
+}
+
 async fn get_screen(
     State(state): State<ComputerAppState>,
     Path(bot_id): Path<String>,
@@ -1253,11 +1275,7 @@ async fn get_screen(
         Err(resp) => return resp,
     };
     let desktop_required = header_desktop_required(&headers);
-    let display = state.display_settings.get().await;
-    match state
-        .screens
-        .ensure_screen(&bot_id, display, profile_mode, desktop_required)
-    {
+    match ensure_screen_with_authority(&state, &bot_id, profile_mode, desktop_required).await {
         Ok(session) => (StatusCode::OK, Json(session)).into_response(),
         Err(e) => core_error_response(e),
     }
@@ -1270,8 +1288,18 @@ async fn delete_screen(
     if let Err(e) = validate_safe_segment(&bot_id, "botId") {
         return core_error_response(e);
     }
+    let prior = state.screens.get_screen(&bot_id);
     let _ = state.browser_runtime.stop_bot(&bot_id).await;
     let destroyed = state.screens.destroy_screen(&bot_id);
+    if destroyed
+        && let Some(session) = prior
+        && session.browser_profile_mode == BrowserProfileMode::Shared
+    {
+        let _ = state.profile_authority.publish_from_slot(
+            FsPath::new(&session.browser_profile_dir),
+            BrowserProfileMode::Shared,
+        );
+    }
     (StatusCode::OK, Json(json!({ "destroyed": destroyed }))).into_response()
 }
 
@@ -1288,10 +1316,7 @@ async fn get_screen_frame(
         && let Ok(profile_mode) = header_browser_profile_mode(&headers)
         && header_desktop_required(&headers)
     {
-        let disp_cfg = state.display_settings.get().await;
-        let _ = state
-            .screens
-            .ensure_screen(&bot_id, disp_cfg, profile_mode, true);
+        let _ = ensure_screen_with_authority(&state, &bot_id, profile_mode, true).await;
     }
 
     let png = if let Some(session) = state.screens.get_screen(&bot_id)
@@ -1463,10 +1488,7 @@ async fn post_screen_actions(
         && let Ok(profile_mode) = header_browser_profile_mode(&headers)
         && header_desktop_required(&headers)
     {
-        let disp_cfg = state.display_settings.get().await;
-        let _ = state
-            .screens
-            .ensure_screen(&bot_id, disp_cfg, profile_mode, true);
+        let _ = ensure_screen_with_authority(&state, &bot_id, profile_mode, true).await;
     }
 
     let live_display = state
@@ -1620,10 +1642,15 @@ fn default_browser_bot_id() -> String {
 
 async fn post_browser_call(
     State(state): State<ComputerAppState>,
+    headers: HeaderMap,
     Json(req): Json<BrowserCallRouteReq>,
 ) -> Response {
     if let Err(e) = validate_safe_segment(&req.bot_id, "botId") {
         return core_error_response(e);
+    }
+    let profile_mode = header_browser_profile_mode(&headers).unwrap_or(BrowserProfileMode::Shared);
+    if state.screens.get_screen(&req.bot_id).is_none() && header_desktop_required(&headers) {
+        let _ = ensure_screen_with_authority(&state, &req.bot_id, profile_mode, true).await;
     }
     let session = state.screens.get_screen(&req.bot_id);
     let debug_port = session
@@ -1634,6 +1661,16 @@ async fn post_browser_call(
         .as_ref()
         .filter(|s| s.live_x11)
         .map(|s| s.display.clone());
+    let effective_mode = session
+        .as_ref()
+        .map(|s| s.browser_profile_mode)
+        .unwrap_or(profile_mode);
+    let profile_dir = session
+        .as_ref()
+        .map(|s| PathBuf::from(&s.browser_profile_dir))
+        .unwrap_or_else(|| {
+            crate::screen::broker::resolve_slot_browser_profile_dir(&req.bot_id, 0, effective_mode)
+        });
 
     let tool_req = BrowserToolRequest {
         tool: req.tool,
@@ -1641,7 +1678,15 @@ async fn post_browser_call(
     };
     match state
         .browser_runtime
-        .call_tool(&req.bot_id, debug_port, display.as_deref(), &tool_req)
+        .call_tool(
+            &req.bot_id,
+            debug_port,
+            display.as_deref(),
+            &profile_dir,
+            effective_mode,
+            &state.browser_broker,
+            &tool_req,
+        )
         .await
     {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
