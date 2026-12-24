@@ -115,7 +115,8 @@ pub enum WorkItemDisplayState {
 }
 
 /// Pure read-time derivation of a work item's display state.
-/// Only `executor_type == Agent && status == "queued"` enters derived branches:
+/// Human tasks wait for their start time and dependencies before becoming actionable.
+/// Queued agent tasks use the following precedence:
 /// 1. `status_reason == "missed_schedule"` -> `MissedSchedule`
 /// 2. `scheduled_at > now` -> `Deferred` if `status_reason == "deferred_by_agent"`, else `Scheduled`
 /// 3. `has_unfinished_dependency` -> `WaitingDependency`
@@ -128,6 +129,23 @@ pub fn derive_work_item_display_state(
     has_unfinished_dependency: bool,
     now: DateTime<Utc>,
 ) -> WorkItemDisplayState {
+    if executor_type == WorkItemExecutorType::Human
+        && matches!(
+            persisted_status,
+            "pending" | "ready" | "queued" | "rejected"
+        )
+    {
+        if scheduled_at.is_some_and(|start| start > now) {
+            return WorkItemDisplayState::Scheduled;
+        }
+        if has_unfinished_dependency {
+            return WorkItemDisplayState::WaitingDependency;
+        }
+        // Older plans persisted the agent's initial status for human tasks too.
+        if persisted_status == "queued" {
+            return WorkItemDisplayState::Ready;
+        }
+    }
     if executor_type == WorkItemExecutorType::Agent && persisted_status == "queued" {
         if status_reason == Some("missed_schedule") {
             return WorkItemDisplayState::MissedSchedule;

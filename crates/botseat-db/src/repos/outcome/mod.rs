@@ -36,7 +36,68 @@ pub use inbox::{OutcomeInboxItem, OutcomeInboxPage, OutcomeInboxQuery};
 pub use recovery::{
     OutcomeMetricsView, OutcomeRecoveryPage, PushFailureView, WorkItemRecoveryView,
 };
+pub use revisions::OutcomeContractFacts;
 pub use work_items::{WorkThreadSummary, WorkTranscriptItem};
+
+// Keep eligibility in sync with derive_work_item_display_state. Missing dependency keys
+// also block work, and a completed task from an older revision cannot satisfy a new one.
+const HUMAN_WAIT_REASON: &str = r#"
+    CASE WHEN wi.status IN ('queued', 'ready', 'pending') THEN
+        CASE WHEN wi.scheduled_at > now() THEN 'scheduled'
+             WHEN EXISTS (
+                 SELECT 1 FROM jsonb_array_elements_text(wi.depends_on) dep(key)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM outcome_work_items prerequisite
+                     WHERE prerequisite.contract_revision_id = wi.contract_revision_id
+                       AND prerequisite.plan_key = dep.key
+                       AND prerequisite.status IN ('completed', 'accepted')
+                 )
+             ) THEN 'waiting_dependency'
+        END
+        WHEN wi.status IN ('in_progress', 'paused') THEN NULL
+        WHEN wi.status IN ('submitted', 'review_pending') AND EXISTS (
+            SELECT 1 FROM outcome_human_receipts receipt
+            WHERE receipt.work_item_id = wi.id AND receipt.status = 'submitted'
+        ) THEN NULL
+        -- Returned work must be restarted before it can take another receipt.
+        ELSE 'inactive'
+    END
+"#;
+
+// Evaluate readiness before filtering and pagination. A scheduled start can pass without
+// a write, and existing records can still have the old unconditional pending status.
+fn visible_outcomes_sql() -> String {
+    format!(
+        r#"
+        SELECT o.id, o.owner_id, o.owner_user_id, o.enterprise_id, o.kind,
+               CASE WHEN work.actionable_human_count > 0 THEN 'human_action_pending'
+                    WHEN work.actionable_human_count = 0 THEN 'running'
+                    ELSE o.status END AS status,
+               o.urgency, o.executor, o.lead_bot_id, o.channel_id, o.title, o.summary,
+               o.revision, o.current_contract_revision, o.due_at, o.accepted_at,
+               o.brief_cache, o.metadata, o.created_at, o.updated_at, o.archived_at,
+               work.next_start, work.actionable_human_count
+        FROM outcomes o
+        LEFT JOIN LATERAL (
+            SELECT CASE WHEN count(*) > 0 THEN count(*) FILTER (
+                       WHERE w.executor_type = 'human' AND w.wait_reason IS NULL
+                   ) END AS actionable_human_count,
+                   CASE WHEN bool_and(w.wait_reason IS NOT DISTINCT FROM 'scheduled')
+                        THEN min(w.scheduled_at) END AS next_start
+            FROM (
+                SELECT wi.executor_type, wi.scheduled_at,
+                       CASE WHEN wi.executor_type = 'human' THEN {HUMAN_WAIT_REASON} END AS wait_reason
+                FROM outcome_work_items wi
+                JOIN outcome_contract_revisions r ON r.id = wi.contract_revision_id
+                WHERE o.kind = 'standard' AND o.status IN ('running', 'human_action_pending')
+                  AND wi.outcome_id = o.id AND r.revision = o.current_contract_revision
+                  AND r.status = 'approved'
+                  AND wi.status NOT IN ('completed', 'accepted', 'cancelled')
+            ) w
+        ) work ON true
+    "#
+    )
+}
 
 /// Filter parameters for `GET /api/v0/outcomes`.
 #[derive(Debug, Clone, Default)]
@@ -304,18 +365,14 @@ impl OutcomeRepo {
     }
 
     pub async fn get_outcome(&self, outcome_id: Uuid) -> Result<Option<Outcome>, DbError> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, owner_id, owner_user_id, enterprise_id, kind, status, urgency, executor,
-                   lead_bot_id, channel_id, title, summary, revision, current_contract_revision,
-                   due_at, accepted_at, brief_cache, metadata, created_at, updated_at, archived_at
-            FROM outcomes
-            WHERE id = $1
-            "#,
-        )
-        .bind(outcome_id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let sql = format!(
+            "SELECT * FROM ({}) visible WHERE id = $1",
+            visible_outcomes_sql()
+        );
+        let row = sqlx::query(&sql)
+            .bind(outcome_id)
+            .fetch_optional(&self.pool)
+            .await?;
         row.as_ref().map(row_to_outcome).transpose()
     }
 
@@ -396,16 +453,34 @@ impl OutcomeRepo {
             .filter(|s| !s.is_empty())
             .map(|q| format!("%{}%", q.to_lowercase()));
 
-        let rows = sqlx::query(
+        let sql = format!(
             r#"
-            SELECT id, owner_id, owner_user_id, enterprise_id, kind, status, urgency, executor,
-                   lead_bot_id, channel_id, title, summary, revision, current_contract_revision,
-                   due_at, accepted_at, brief_cache, metadata, created_at, updated_at, archived_at
-            FROM outcomes
+            SELECT * FROM ({}) outcomes
             WHERE owner_id = $1
               AND (cardinality($2::text[]) = 0 OR kind = ANY($2))
               AND (cardinality($3::text[]) = 0 OR status = ANY($3))
-              AND (cardinality($4::text[]) = 0 OR status = ANY($4))
+              AND (
+                  cardinality($4::text[]) = 0
+                  OR status = ANY($4)
+                  -- A newer proposal awaiting approval also needs the owner, even while
+                  -- work from the previously approved revision is still running.
+                  OR (
+                      $15::boolean = true
+                      AND status NOT IN ('cancelled', 'accepted', 'archived')
+                      AND EXISTS (
+                          SELECT 1
+                          FROM outcome_contract_revisions r
+                          WHERE r.outcome_id = outcomes.id
+                            AND r.status = 'pending_approval'
+                            AND NOT EXISTS (
+                                SELECT 1
+                                FROM outcome_contract_revisions newer
+                                WHERE newer.outcome_id = outcomes.id
+                                  AND newer.revision > r.revision
+                            )
+                      )
+                  )
+              )
               AND ($5::boolean = true OR $6::boolean = true OR archived_at IS NULL)
               AND ($7::uuid IS NULL OR lead_bot_id = $7)
               AND ($8::text IS NULL OR LOWER(title) LIKE $8 OR LOWER(COALESCE(summary, '')) LIKE $8)
@@ -426,25 +501,41 @@ impl OutcomeRepo {
             ORDER BY updated_at DESC, id DESC
             LIMIT $14
             "#,
-        )
-        .bind(&filter.owner_id)
-        .bind(&kinds)
-        .bind(&filter.statuses)
-        .bind(&view_statuses)
-        .bind(filter.include_archived)
-        .bind(view_archived_only)
-        .bind(filter.bot_id)
-        .bind(&query_pattern)
-        .bind(filter.from)
-        .bind(filter.to)
-        .bind(&filter.tags)
-        .bind(cursor_ts)
-        .bind(cursor_id)
-        .bind(limit + 1)
-        .fetch_all(&self.pool)
-        .await?;
+            visible_outcomes_sql(),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(&filter.owner_id)
+            .bind(&kinds)
+            .bind(&filter.statuses)
+            .bind(&view_statuses)
+            .bind(filter.include_archived)
+            .bind(view_archived_only)
+            .bind(filter.bot_id)
+            .bind(&query_pattern)
+            .bind(filter.from)
+            .bind(filter.to)
+            .bind(&filter.tags)
+            .bind(cursor_ts)
+            .bind(cursor_id)
+            .bind(limit + 1)
+            .bind(filter.view.as_deref() == Some("needs_me"))
+            .fetch_all(&self.pool)
+            .await?;
 
-        let mut items: Vec<Outcome> = rows.iter().map(row_to_outcome).collect::<Result<_, _>>()?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut item = row_to_outcome(row)?;
+            if let Some(count) = row.try_get::<Option<i64>, _>("actionable_human_count")? {
+                item.metadata["actionableHumanCount"] = json!(count);
+            }
+            // Only list summaries need the upcoming human start. Never persist it as a due date.
+            if item.status == "running"
+                && let Some(start) = row.try_get::<Option<DateTime<Utc>>, _>("next_start")?
+            {
+                item.metadata["scheduledAt"] = json!(start);
+            }
+            items.push(item);
+        }
         let next_cursor = if items.len() as i64 > limit {
             items.truncate(limit as usize);
             items.last().map(|last| {
@@ -671,9 +762,11 @@ impl OutcomeRepo {
         .await?;
 
         let work_items = if let Some(rev_id) = approved_rev_id {
-            sqlx::query(
-                "SELECT executor_type, status FROM outcome_work_items WHERE contract_revision_id = $1",
-            )
+            sqlx::query(&format!(
+                "SELECT wi.executor_type, wi.status,
+                        (wi.executor_type = 'human' AND ({HUMAN_WAIT_REASON}) IS NOT NULL) AS waiting
+                 FROM outcome_work_items wi WHERE wi.contract_revision_id = $1",
+            ))
             .bind(rev_id)
             .fetch_all(&mut **tx)
             .await?
@@ -681,7 +774,7 @@ impl OutcomeRepo {
             Vec::new()
         };
 
-        let mut unfinished_human = 0u32;
+        let mut actionable_human = 0u32;
         let mut total_items = 0u32;
         let mut completed_items = 0u32;
         let mut failed_items = 0u32;
@@ -693,11 +786,12 @@ impl OutcomeRepo {
             let st: String = row.try_get("status")?;
             total_items += 1;
             if exec_type == WorkItemExecutorType::Human {
-                if !matches!(st.as_str(), "accepted" | "cancelled") {
-                    unfinished_human += 1;
-                }
-                if st == "accepted" {
-                    completed_items += 1;
+                match st.as_str() {
+                    "accepted" => completed_items += 1,
+                    "cancelled" => {}
+                    // Waiting work still prevents final acceptance.
+                    _ if row.try_get::<bool, _>("waiting")? => active_items += 1,
+                    _ => actionable_human += 1,
                 }
             } else {
                 match st.as_str() {
@@ -743,7 +837,7 @@ impl OutcomeRepo {
             is_accepted: outcome.accepted_at.is_some() || outcome.status == "accepted",
             is_paused: outcome.status == "paused",
             active_decisions: active_decisions as u32,
-            unfinished_human_items: unfinished_human,
+            unfinished_human_items: actionable_human,
             total_work_items: total_items,
             completed_work_items: completed_items,
             failed_work_items: failed_items,

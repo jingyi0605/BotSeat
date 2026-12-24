@@ -438,11 +438,13 @@ impl OutcomeRepo {
     ) -> Result<OutcomeHumanActionCard, DbError> {
         let row = sqlx::query(
             r#"
-            UPDATE outcome_human_action_cards
-            SET started_by = COALESCE(started_by, $2),
-                started_at = COALESCE(started_at, now()),
+            INSERT INTO outcome_human_action_cards AS card (work_item_id, purpose, started_by, started_at)
+            SELECT id, COALESCE(NULLIF(instructions, ''), title), $2, now()
+            FROM outcome_work_items WHERE id = $1 AND executor_type = 'human'
+            ON CONFLICT (work_item_id) DO UPDATE
+            SET started_by = COALESCE(card.started_by, EXCLUDED.started_by),
+                started_at = COALESCE(card.started_at, EXCLUDED.started_at),
                 updated_at = now()
-            WHERE work_item_id = $1
             RETURNING work_item_id, purpose, prerequisites, steps, input_fields,
                       evidence_requirements, references_json, requested_by_work_item_id,
                       source_decision_id, draft, started_by, started_at, updated_at
@@ -539,6 +541,7 @@ impl OutcomeRepo {
     pub async fn update_human_receipt_status_in_tx(
         tx: &mut Transaction<'_, Postgres>,
         receipt_id: Uuid,
+        work_item_id: Uuid,
         status: HumanReceiptStatus,
         review_comment: Option<&str>,
     ) -> Result<OutcomeHumanReceipt, DbError> {
@@ -547,7 +550,7 @@ impl OutcomeRepo {
             UPDATE outcome_human_receipts
             SET status = $2,
                 review_comment = $3
-            WHERE id = $1
+            WHERE id = $1 AND work_item_id = $4 AND status = 'submitted'
             RETURNING id, work_item_id, outcome_id, sequence, submitted_by, payload,
                       asset_refs, source_refs, observations, status, review_comment, submitted_at
             "#,
@@ -555,6 +558,7 @@ impl OutcomeRepo {
         .bind(receipt_id)
         .bind(status.as_str())
         .bind(review_comment)
+        .bind(work_item_id)
         .fetch_one(&mut **tx)
         .await?;
         row_to_human_receipt(&row)

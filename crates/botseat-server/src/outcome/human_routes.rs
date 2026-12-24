@@ -15,9 +15,11 @@ use botseat_core::enums::{
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::library::{LibraryOutcomeLink, OutcomeLinkRelation, derive_library_system_tags};
-use botseat_core::models::{EnqueueJob, LibraryEntry, OutcomeEvidence, OutcomeHumanReceipt};
+use botseat_core::models::{
+    EnqueueJob, LibraryEntry, Outcome, OutcomeEvidence, OutcomeHumanReceipt, OutcomeWorkItem,
+};
 use botseat_core::outcome::{OutcomeErrors, validate_human_work_item_transition};
-use botseat_core::task_overview::{derive_work_item_display_state, is_overdue};
+use botseat_core::task_overview::{WorkItemDisplayState, is_overdue};
 use botseat_db::{JobQueueRepo, LibraryRepo, OutcomeEventMeta, OutcomeRepo};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -27,7 +29,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
-use crate::outcome::owner::{outcome_write_idempotent, require_outcome_owner};
+use crate::outcome::owner::{
+    outcome_write_idempotent, require_outcome_owner, satisfied_work_keys, work_display_state,
+};
 use crate::state::AppState;
 
 // ============================================================================
@@ -374,38 +378,23 @@ pub async fn list_work_items_handler(
 ) -> ApiResult<Response> {
     let outcome = require_outcome_owner(&state, &auth, outcome_id).await?;
     let repo = OutcomeRepo::new(state.pool.clone());
+    // Include prerequisites even when the response is filtered by executor or status.
     let items = repo
-        .list_work_items_for_outcome(outcome_id, q.status.as_deref(), q.executor_type.as_deref())
+        .list_work_items_for_outcome(outcome_id, None, None)
         .await?;
-    let satisfied: HashSet<&str> = items
-        .iter()
-        .filter(|w| matches!(w.status.as_str(), "completed" | "accepted"))
-        .map(|w| w.plan_key.as_str())
-        .collect();
+    let satisfied = satisfied_work_keys(&items);
     let now = Utc::now();
 
     let views: Vec<Value> = items
         .iter()
+        .filter(|w| {
+            q.status.as_deref().is_none_or(|status| status == w.status)
+                && q.executor_type
+                    .as_deref()
+                    .is_none_or(|kind| kind == w.executor_type.as_str())
+        })
         .map(|w| {
-            let deps: Vec<String> = w
-                .depends_on
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let has_unfin = deps.iter().any(|d| !satisfied.contains(d.as_str()));
-            let display = derive_work_item_display_state(
-                w.executor_type,
-                &w.status,
-                w.status_reason.as_deref(),
-                w.scheduled_at,
-                has_unfin,
-                now,
-            );
+            let display = work_display_state(w, &satisfied, now);
             let finished = match w.executor_type {
                 WorkItemExecutorType::Human => {
                     matches!(w.status.as_str(), "accepted" | "cancelled")
@@ -466,6 +455,57 @@ pub async fn get_work_item_detail_handler(
         .into_response())
 }
 
+/// Recheck readiness under the outcome lock for both start and direct submission.
+async fn validate_human_action(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    outcome: &Outcome,
+    work: &OutcomeWorkItem,
+    target: &str,
+) -> ApiResult<()> {
+    if work.executor_type != WorkItemExecutorType::Human {
+        return Err(OutcomeErrors::human_work_item_not_active(
+            "Work item is not a human action item",
+        )
+        .into());
+    }
+    let approved = OutcomeRepo::get_approved_contract_revision_in_tx(tx, outcome.id).await?;
+    if !approved.is_some_and(|r| {
+        r.id == work.contract_revision_id && r.revision == outcome.current_contract_revision
+    }) {
+        return Err(OutcomeErrors::contract_revision_conflict(
+            "Work item is not part of the current approved plan",
+        )
+        .into());
+    }
+    let items = if work
+        .depends_on
+        .as_array()
+        .is_some_and(|deps| !deps.is_empty())
+    {
+        OutcomeRepo::list_work_items_for_revision_in_tx(tx, work.contract_revision_id).await?
+    } else {
+        Vec::new()
+    };
+    let current = match work_display_state(work, &satisfied_work_keys(&items), Utc::now()) {
+        WorkItemDisplayState::WaitingDependency => {
+            return Err(OutcomeErrors::human_work_item_not_active(
+                "Complete the prerequisite tasks before working on this task",
+            )
+            .into());
+        }
+        WorkItemDisplayState::Scheduled => {
+            return Err(OutcomeErrors::human_work_item_not_active(
+                "This task has not reached its scheduled start time",
+            )
+            .into());
+        }
+        WorkItemDisplayState::Ready => "ready",
+        _ => work.status.as_str(),
+    };
+    validate_human_work_item_transition(current, target)?;
+    Ok(())
+}
+
 /// `POST /api/v0/work-items/:wid/start`
 pub async fn start_human_work_item_handler(
     State(state): State<AppState>,
@@ -505,12 +545,7 @@ pub async fn start_human_work_item_handler(
             let wi = OutcomeRepo::get_work_item_in_tx(&mut tx, wid)
                 .await?
                 .ok_or_else(|| ApiError::from(OutcomeErrors::work_item_not_found()))?;
-            if wi.executor_type != WorkItemExecutorType::Human {
-                return Err(ApiError::from(OutcomeErrors::human_work_item_not_active(
-                    "Work item is not a human action item",
-                )));
-            }
-            validate_human_work_item_transition(&wi.status, "in_progress")?;
+            validate_human_action(&mut tx, &outcome, &wi, "in_progress").await?;
 
             let updated_wi = OutcomeRepo::update_work_item_status_in_tx(
                 &mut tx,
@@ -693,12 +728,7 @@ pub async fn submit_human_receipt_handler(
             let wi = OutcomeRepo::get_work_item_in_tx(&mut tx, wid)
                 .await?
                 .ok_or_else(|| ApiError::from(OutcomeErrors::work_item_not_found()))?;
-            if wi.executor_type != WorkItemExecutorType::Human {
-                return Err(ApiError::from(OutcomeErrors::human_work_item_not_active(
-                    "Work item is not a human action item",
-                )));
-            }
-            validate_human_work_item_transition(&wi.status, "submitted")?;
+            validate_human_action(&mut tx, &outcome, &wi, "submitted").await?;
 
             // 1. Lock and verify all referenced assets exist (404 receipt_asset_not_found if missing)
             if !sha_list.is_empty() {
@@ -1028,6 +1058,7 @@ pub async fn decide_human_receipt_handler(
             let updated_receipt = OutcomeRepo::update_human_receipt_status_in_tx(
                 &mut tx,
                 rid,
+                wid,
                 receipt_status,
                 req.review_comment.as_deref(),
             )

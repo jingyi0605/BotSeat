@@ -80,6 +80,9 @@ pub struct AdoptPrereviewRequest {
 pub struct DecideOutcomeAcceptanceRequest {
     /// `approve` | `reject`
     pub decision: String,
+    /// Required criteria the owner explicitly confirms with the final decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_criterion_ids: Vec<Uuid>,
     pub reason: Option<String>,
     pub expected_revision: i32,
     pub client_request_id: String,
@@ -622,13 +625,44 @@ pub async fn decide_outcome_acceptance_handler(
 
             // Verify all required acceptance criteria meet 5-tier credibility rules
             let criteria = OutcomeRepo::list_criteria_for_revision_in_tx(&mut tx, rev.id).await?;
-            let latest_reviews =
+            let mut latest_reviews =
                 OutcomeRepo::latest_reviews_for_revision_in_tx(&mut tx, rev.id).await?;
             let all_evidence =
                 OutcomeRepo::list_evidence_for_revision_in_tx(&mut tx, rev.id).await?;
 
+            let mut confirmed: HashSet<_> = req.confirmed_criterion_ids.iter().copied().collect();
+            if !confirmed.is_empty() && current.status != "review_pending" {
+                return Err(ApiError::from(OutcomeErrors::review_revision_conflict(
+                    "This outcome is no longer awaiting review",
+                )));
+            }
+            let mut new_review_ids = Vec::new();
             let mut records = Vec::with_capacity(criteria.len());
             for c in &criteria {
+                // Only fill missing verdicts. A stale click must never replace a
+                // failure or a waiver. Independent verification still requires evidence.
+                if c.required && confirmed.remove(&c.id)
+                    && latest_reviews.get(&c.id).is_none_or(|r| r.result == ReviewResult::Unverified)
+                {
+                    let linked: Vec<_> = all_evidence.iter()
+                        .filter(|e| e.criterion_id == c.id && e.credibility.can_independently_support_pass())
+                        .map(|e| e.id).collect();
+                    let confirmation = OutcomeRepo::insert_review_in_tx(&mut tx, &OutcomeReview {
+                        id: new_uuid_v7(),
+                        outcome_id: id,
+                        contract_revision_id: rev.id,
+                        criterion_id: c.id,
+                        sequence: 1,
+                        result: ReviewResult::Pass,
+                        evidence_ids: json!(linked),
+                        user_confirmed: true,
+                        comment: None,
+                        reviewed_by: auth.user_id.clone(),
+                        reviewed_at: Utc::now(),
+                    }).await?;
+                    new_review_ids.push(confirmation.id);
+                    latest_reviews.insert(c.id, confirmation);
+                }
                 let latest = latest_reviews.get(&c.id);
                 let creds: Vec<EvidenceCredibility> = all_evidence
                     .iter()
@@ -660,7 +694,23 @@ pub async fn decide_outcome_acceptance_handler(
                 });
             }
 
+            if !confirmed.is_empty() {
+                return Err(ApiError::from(OutcomeErrors::review_revision_conflict("Review criteria changed")));
+            }
             required_criteria_satisfied(&records)?;
+            if !new_review_ids.is_empty() {
+                OutcomeRepo::emit_outcome_event_in_tx(&mut tx, &OutcomeEventMeta {
+                    internal_topic: event_topics::OUTCOME_REVIEW_RECORDED,
+                    outcome_id: id,
+                    contract_revision: Some(rev.revision),
+                    work_item_id: None,
+                    run_id: None,
+                    actor_id: &auth.user_id,
+                    correlation_id: None,
+                    idempotency_key: Some(&req.client_request_id),
+                    payload: json!({ "reviewedCount": new_review_ids.len(), "reviewIds": new_review_ids }),
+                }).await?;
+            }
 
             current.status = "accepted".to_owned();
             current.accepted_at = Some(Utc::now());

@@ -1,11 +1,22 @@
 //! Repository operations for `outcome_contract_revisions` and `outcome_criteria`.
 
+use std::collections::HashMap;
+
 use botseat_core::models::{OutcomeContractRevision, OutcomeCriterion};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::error::DbError;
 use crate::repos::outcome::OutcomeRepo;
+
+/// List-level contract facts for one Outcome (see `OutcomeRepo::list_contract_facts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutcomeContractFacts {
+    /// Latest revision number when that revision is `pending_approval`.
+    pub pending_revision: Option<i32>,
+    /// Status of the most recent planner turn, if any.
+    pub latest_planner_status: Option<String>,
+}
 
 impl OutcomeRepo {
     pub async fn insert_contract_revision_in_tx(
@@ -259,6 +270,98 @@ impl OutcomeRepo {
         .await?;
 
         row_to_revision(&row)
+    }
+
+    /// Batch-load list-level contract facts for many Outcomes in one round trip:
+    /// the latest revision number when it still awaits owner approval, and the status of the
+    /// latest planner turn. Keeps list summaries free of per-row detail requests.
+    pub async fn list_contract_facts(
+        &self,
+        outcome_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, OutcomeContractFacts>, DbError> {
+        if outcome_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT ids.id AS outcome_id,
+                   (
+                       SELECT CASE WHEN r.status = 'pending_approval' THEN r.revision END
+                       FROM outcome_contract_revisions r
+                       WHERE r.outcome_id = ids.id
+                       ORDER BY r.revision DESC
+                       LIMIT 1
+                   ) AS pending_revision,
+                   (
+                       SELECT t.status
+                       FROM outcome_thread_turns t
+                       INNER JOIN outcome_threads th ON th.id = t.thread_id
+                       WHERE th.outcome_id = ids.id AND th.role = 'planner'
+                       ORDER BY th.created_at DESC, t.sequence DESC
+                       LIMIT 1
+                   ) AS planner_status
+            FROM unnest($1::uuid[]) AS ids(id)
+            "#,
+        )
+        .bind(outcome_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("outcome_id")?,
+                    OutcomeContractFacts {
+                        pending_revision: r.try_get("pending_revision")?,
+                        latest_planner_status: r.try_get("planner_status")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Latest planner turn status and the latest reviewer `review` turn bound to
+    /// `contract_revision_id` (the AI prereview the owner may adopt during acceptance).
+    pub async fn get_thread_flags(
+        &self,
+        outcome_id: Uuid,
+        contract_revision_id: Option<Uuid>,
+    ) -> Result<(Option<String>, Option<Uuid>), DbError> {
+        let planner_status: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT t.status
+            FROM outcome_thread_turns t
+            INNER JOIN outcome_threads th ON th.id = t.thread_id
+            WHERE th.outcome_id = $1 AND th.role = 'planner'
+            ORDER BY th.created_at DESC, t.sequence DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(outcome_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let prereview: Option<Uuid> = match contract_revision_id {
+            Some(rev_id) => {
+                sqlx::query_scalar(
+                    r#"
+                    SELECT t.id
+                    FROM outcome_thread_turns t
+                    INNER JOIN outcome_threads th ON th.id = t.thread_id
+                    WHERE th.outcome_id = $1
+                      AND th.role = 'reviewer'
+                      AND t.purpose = 'review'
+                      AND t.payload->>'contractRevisionId' = $2::text
+                    ORDER BY th.created_at DESC, t.sequence DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(outcome_id)
+                .bind(rev_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => None,
+        };
+        Ok((planner_status, prereview))
     }
 
     /// Update deliverables JSONB (e.g. saving/updating plan metadata on a revision).

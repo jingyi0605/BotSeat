@@ -7,11 +7,15 @@ use std::future::Future;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use botseat_core::enums::{SettingsNamespace, SpaceType, WorkItemExecutorType};
+use botseat_core::enums::{
+    ContractRevisionStatus, OutcomeKind, SettingsNamespace, SpaceType, WorkItemExecutorType,
+};
 use botseat_core::ids::{sha256_hex, validate_client_request_id};
-use botseat_core::models::Outcome;
-use botseat_core::outcome::OutcomeErrors;
-use botseat_core::task_overview::{TaskPolicy, derive_work_item_display_state, is_overdue};
+use botseat_core::models::{Outcome, OutcomeContractRevision, OutcomeWorkItem};
+use botseat_core::outcome::{OutcomeErrors, is_work_item_satisfied};
+use botseat_core::task_overview::{
+    TaskPolicy, WorkItemDisplayState, derive_work_item_display_state, is_overdue,
+};
 use botseat_core::{OwnershipGuard, SpacePolicyGuard};
 use botseat_db::{IdempotencyAcquire, IdempotencyRepo, IdentityRepo, OutcomeRepo};
 use chrono::Utc;
@@ -233,6 +237,81 @@ pub fn outcome_summary_json(o: &Outcome) -> Value {
     })
 }
 
+/// Whether a standard Outcome's latest planning attempt failed before any proposal existed.
+fn planning_failed(o: &Outcome, latest_planner_status: Option<&str>) -> bool {
+    o.kind == OutcomeKind::Standard
+        && o.status == "draft"
+        && latest_planner_status == Some("failed")
+}
+
+/// Attach list-level contract facts to a summary JSON object: the revision number of a
+/// proposal still awaiting approval (`null` when none) and the latest planner state.
+/// The aggregate `status` is left untouched so older clients keep their semantics.
+pub fn insert_contract_facts(
+    summary: &mut Value,
+    o: &Outcome,
+    pending_revision: Option<i32>,
+    latest_planner_status: Option<&str>,
+) {
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert(
+            "pendingContractRevision".to_owned(),
+            json!(pending_revision),
+        );
+        obj.insert(
+            "planningFailed".to_owned(),
+            json!(planning_failed(o, latest_planner_status)),
+        );
+        obj.insert(
+            "planningActive".to_owned(),
+            json!(matches!(latest_planner_status, Some("queued" | "running"))),
+        );
+    }
+}
+
+fn revision_json(rev: &OutcomeContractRevision) -> Value {
+    json!({
+        "id": rev.id,
+        "revision": rev.revision,
+        "status": rev.status.as_str(),
+        "planMode": rev.plan_mode,
+        "goalStatement": rev.goal_statement,
+        "deliverables": rev.deliverables,
+        "approvedBy": rev.approved_by,
+        "approvedAt": rev.approved_at,
+        "createdAt": rev.created_at,
+    })
+}
+
+// Plan keys are unique only within a single contract revision.
+pub(super) fn satisfied_work_keys(items: &[OutcomeWorkItem]) -> HashSet<(Uuid, &str)> {
+    items
+        .iter()
+        .filter(|w| is_work_item_satisfied(&w.status))
+        .map(|w| (w.contract_revision_id, w.plan_key.as_str()))
+        .collect()
+}
+
+pub(super) fn work_display_state(
+    work: &OutcomeWorkItem,
+    satisfied: &HashSet<(Uuid, &str)>,
+    now: chrono::DateTime<Utc>,
+) -> WorkItemDisplayState {
+    let blocked = work.depends_on.as_array().is_some_and(|deps| {
+        deps.iter()
+            .filter_map(Value::as_str)
+            .any(|key| !satisfied.contains(&(work.contract_revision_id, key)))
+    });
+    derive_work_item_display_state(
+        work.executor_type,
+        &work.status,
+        work.status_reason.as_deref(),
+        work.scheduled_at,
+        blocked,
+        now,
+    )
+}
+
 /// Build full `OutcomeDetail` JSON aggregating current revision, criteria, work items
 /// (with read-time derived `displayState`), decisions, outputs, evidence, and reviews.
 pub async fn build_outcome_detail(pool: &PgPool, o: &Outcome) -> ApiResult<Value> {
@@ -252,52 +331,20 @@ pub async fn build_outcome_detail(pool: &PgPool, o: &Outcome) -> ApiResult<Value
                 serde_json::to_value(&criteria).unwrap_or_else(|_| json!([])),
                 serde_json::to_value(&evidence).unwrap_or_else(|_| json!([])),
                 serde_json::to_value(&reviews).unwrap_or_else(|_| json!([])),
-                Some(json!({
-                    "id": rev.id,
-                    "revision": rev.revision,
-                    "status": rev.status.as_str(),
-                    "planMode": rev.plan_mode,
-                    "goalStatement": rev.goal_statement,
-                    "deliverables": rev.deliverables,
-                    "approvedBy": rev.approved_by,
-                    "approvedAt": rev.approved_at,
-                    "createdAt": rev.created_at,
-                })),
+                Some(revision_json(rev)),
             )
         } else {
             (json!([]), json!([]), json!([]), None)
         };
 
     let work_items = repo.list_work_items_for_outcome(o.id, None, None).await?;
-    let satisfied_keys: HashSet<&str> = work_items
-        .iter()
-        .filter(|w| matches!(w.status.as_str(), "completed" | "accepted"))
-        .map(|w| w.plan_key.as_str())
-        .collect();
+    let satisfied_keys = satisfied_work_keys(&work_items);
     let now = Utc::now();
 
     let work_items_json: Vec<Value> = work_items
         .iter()
         .map(|w| {
-            let deps: Vec<String> = w
-                .depends_on
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let has_unfinished_dep = deps.iter().any(|d| !satisfied_keys.contains(d.as_str()));
-            let display_state = derive_work_item_display_state(
-                w.executor_type,
-                &w.status,
-                w.status_reason.as_deref(),
-                w.scheduled_at,
-                has_unfinished_dep,
-                now,
-            );
+            let display_state = work_display_state(w, &satisfied_keys, now);
             let finished = match w.executor_type {
                 WorkItemExecutorType::Human => {
                     matches!(w.status.as_str(), "accepted" | "cancelled")
@@ -334,8 +381,39 @@ pub async fn build_outcome_detail(pool: &PgPool, o: &Outcome) -> ApiResult<Value
     let decisions = repo.list_decisions_for_outcome(o.id).await?;
     let outputs = repo.list_outputs_for_outcome(o.id).await?;
 
+    // The newest revision may be a proposal awaiting approval while the previously approved
+    // revision keeps running. Expose it in the same snapshot so clients approve exactly it.
+    let pending = revisions
+        .last()
+        .filter(|r| r.status == ContractRevisionStatus::PendingApproval);
+    let proposal_json = match pending {
+        Some(rev) if active_rev.map(|a| a.id) != Some(rev.id) => {
+            let criteria = repo.list_criteria_for_revision(rev.id).await?;
+            let mut value = revision_json(rev);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "criteria".to_owned(),
+                    serde_json::to_value(&criteria).unwrap_or_else(|_| json!([])),
+                );
+            }
+            value
+        }
+        _ => Value::Null,
+    };
+    let (planner_status, prereview_turn_id) = repo
+        .get_thread_flags(o.id, active_rev.map(|r| r.id))
+        .await?;
+
     let mut base = outcome_summary_json(o);
+    insert_contract_facts(
+        &mut base,
+        o,
+        pending.map(|r| r.revision),
+        planner_status.as_deref(),
+    );
     if let Some(obj) = base.as_object_mut() {
+        obj.insert("proposal".to_owned(), proposal_json);
+        obj.insert("prereviewTurnId".to_owned(), json!(prereview_turn_id));
         obj.insert("contractRevision".to_owned(), json!(current_rev_json));
         obj.insert("revisionsCount".to_owned(), json!(revisions.len()));
         obj.insert("criteria".to_owned(), criteria_json);

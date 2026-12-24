@@ -34,7 +34,7 @@ use crate::outcome::memory_sync::{
 use crate::outcome::owner::{
     assert_model_override_allowed, assert_outcome_acceptance_authority,
     assert_outcome_dispatch_enabled, build_outcome_detail, fetch_outcome_or_not_found,
-    outcome_summary_json, outcome_write_idempotent, require_outcome_owner,
+    insert_contract_facts, outcome_summary_json, outcome_write_idempotent, require_outcome_owner,
 };
 use crate::state::AppState;
 
@@ -315,7 +315,27 @@ pub async fn list_outcomes_handler(
         })
         .await?;
 
-    let items: Vec<Value> = page.items.iter().map(outcome_summary_json).collect();
+    let ids: Vec<_> = page.items.iter().map(|o| o.id).collect();
+    let facts = repo.list_contract_facts(&ids).await?;
+    let items: Vec<Value> = page
+        .items
+        .iter()
+        .map(|o| {
+            let mut summary = outcome_summary_json(o);
+            if let Some(count) = o.metadata.get("actionableHumanCount") {
+                summary["actionableHumanCount"] = count.clone();
+            }
+            if let Some(fact) = facts.get(&o.id) {
+                insert_contract_facts(
+                    &mut summary,
+                    o,
+                    fact.pending_revision,
+                    fact.latest_planner_status.as_deref(),
+                );
+            }
+            summary
+        })
+        .collect();
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -1568,6 +1588,15 @@ pub async fn approve_contract_revision_handler(
             let rev = OutcomeRepo::get_contract_revision_by_number_in_tx(&mut tx, id, rev_num)
                 .await?
                 .ok_or_else(|| ApiError::from(OutcomeErrors::contract_revision_not_found()))?;
+
+            if OutcomeRepo::get_latest_contract_revision_in_tx(&mut tx, id)
+                .await?
+                .is_some_and(|latest| latest.revision > rev_num)
+            {
+                return Err(ApiError::from(OutcomeErrors::superseded_revision(
+                    "A newer contract revision is available",
+                )));
+            }
 
             match rev.status {
                 ContractRevisionStatus::Approved => {

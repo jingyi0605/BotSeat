@@ -9,7 +9,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::error::DbError;
-use crate::repos::outcome::OutcomeRepo;
+use crate::repos::outcome::{HUMAN_WAIT_REASON, OutcomeRepo};
 
 /// Query parameters for `GET /api/v0/outcome-inbox` and `GET /api/v0/outcomes/:id/inbox`.
 #[derive(Debug, Clone)]
@@ -167,6 +167,12 @@ impl OutcomeRepo {
                   AND o.archived_at IS NULL
                   AND wi.executor_type = 'human'
                   AND wi.status NOT IN ('accepted', 'cancelled')
+                  AND ({HUMAN_WAIT_REASON}) IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM outcome_contract_revisions r
+                      WHERE r.id = wi.contract_revision_id AND r.status = 'approved'
+                        AND r.revision = o.current_contract_revision
+                  )
                   AND ($2::uuid IS NULL OR wi.outcome_id = $2)
                   AND wi.updated_at <= $3
 
