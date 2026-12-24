@@ -31,7 +31,7 @@ export interface RichMarkdownProps {
   bridge?: HostBridge;
   api?: WorkspaceApi | null;
   onPreviewAttachment?: (doc: PreviewDocumentTarget) => void;
-  /** Only assistant messages and streaming previews enable rich block rendering (default: false). */
+  /** Enable rich blocks for bot messages, plans and deliverables (default: false). */
   richBlocks?: boolean;
   /** True while rendering an active streaming preview bubble so unclosed rich fences show skeletons. */
   streaming?: boolean;

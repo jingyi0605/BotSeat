@@ -1,3 +1,4 @@
+import { outcomeRecord, resolveHumanAttention, reconcileHumanSummary, inboxDecision, approvalTarget, intendedRevision, isDetailSnapshot, type OutcomeWire, type OutcomeBrief, type RevisionEntry, type OutcomeThread, type InboxItem, type OutcomeCommand } from "./outcome-wire";
 import { isHostedWebMode } from "./glass";
 import { LIBRARY_SYSTEM_TAG_KEYS } from "./types";
 import type {
@@ -33,6 +34,7 @@ import type {
   UpdateBotInput,
   CalendarFeedConfig,
   CalendarFeedRecord,
+  PluginWorkRecord,
   CalendarSyncAccountRecord,
   ActivityLogOp,
   ActivityLogTask,
@@ -565,34 +567,45 @@ export interface WorkspaceApi {
 
   // Spec 006 Outcomes & Decision Inbox endpoints
   listOutcomes(): Promise<OutcomeRecord[]>;
+  getOutcome?(id: string): Promise<OutcomeRecord>;
+  getOutcomeBrief?(id: string): Promise<OutcomeBrief>;
+  getOutcomeRevisions?(id: string): Promise<RevisionEntry[]>;
+  getOutcomeHistory?(item: OutcomeRecord): Promise<Pick<OutcomeThread, "plannerTurns">>;
+  writeOutcome?(item: OutcomeWire, command: OutcomeCommand): Promise<OutcomeRecord>;
+  listOutcomeInbox?(): Promise<InboxItem[]>;
   createOutcomeIntake(
     intent: string,
     ownerBotName: string,
     attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>,
-    options?: { botId?: string | null; clientRequestId?: string },
+    options?: { botId?: string | null; clientRequestId?: string; kind?: "auto" | "standard" | "todo" },
   ): Promise<OutcomeRecord>;
-  approveOutcomeContract(outcomeId: string): Promise<OutcomeRecord>;
+  approveOutcomeContract(outcomeId: string, item?: OutcomeRecord, confirmationText?: string): Promise<OutcomeRecord>;
   updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord>;
-  toggleOutcomeAutoAccept(outcomeId: string, enabled: boolean): Promise<OutcomeRecord>;
+  toggleOutcomeAutoAccept?(outcomeId: string, enabled: boolean): Promise<OutcomeRecord>;
   updateHumanAction(
     outcomeId: string,
     workItemId: string,
     action: "start" | "pause" | "complete",
     receipt?: string,
+    contractVersion?: number,
   ): Promise<OutcomeRecord>;
-  preApproveEvidence(outcomeId: string, evidenceId: string): Promise<OutcomeRecord>;
+  decideHumanReceipt?(outcomeId:string,workItemId:string,receiptId:string,decision:"accept"|"reject"):Promise<OutcomeRecord>;
+  preApproveEvidence?(outcomeId: string, evidenceId: string): Promise<OutcomeRecord>;
   decideOutcomeAcceptance(
     outcomeId: string,
     decision: "accept" | "rework",
     reason?: string,
+    revision?: number,
+    confirmedCriterionIds?: string[],
   ): Promise<OutcomeRecord>;
   listDecisions(): Promise<OutcomeDecision[]>;
   resolveDecision(
     decisionId: string,
     selectedOptions: string[],
     note?: string,
+    current?: OutcomeDecision,
   ): Promise<OutcomeDecision>;
-  withdrawDecision(decisionId: string): Promise<OutcomeDecision>;
+  withdrawDecision(decisionId: string, current?: OutcomeDecision): Promise<OutcomeDecision>;
 
   // Spec 005/006/010 Routines, Library & Plugin Center endpoints
   listRoutines(bots?: BotSummary[]): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig|null }>;
@@ -938,6 +951,8 @@ export interface WorkspaceApi {
     },
   ): Promise<OutcomeAutoAcceptRuleView>;
   deleteOutcomeAutoAcceptRule?(id: string): Promise<void>;
+  listPluginWork?(): Promise<PluginWorkRecord[]>;
+  acknowledgePluginWork?(id: string, revision: number): Promise<void>;
   rotateCalendarFeed?(id: string): Promise<CalendarFeedRecord>;
   rotateCalendarSyncAccount?(id: string): Promise<CalendarSyncAccountRecord>;
   listCalendarFeeds?(): Promise<CalendarFeedRecord[]>;
@@ -1734,54 +1749,209 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.getChannelDetail(channelId);
   }
 
+  private async outcomePages<T>(path: string, params: Record<string, string> = {}): Promise<T[]> {
+    const rows: T[] = [];
+    let cursor: string | null = null;
+    do {
+      const query = new URLSearchParams({ ...params, limit: "100" });
+      if (cursor) query.set("cursor", cursor);
+      const page: { items: T[]; nextCursor?: string } = await this.request(path + "?" + query);
+      rows.push(...page.items);
+      cursor = page.nextCursor ?? null;
+    } while (cursor);
+    return rows;
+  }
+
   async listOutcomes(): Promise<OutcomeRecord[]> {
-    const raw = await this.request<{ outcomes?: OutcomeRecord[] }>("/api/v0/outcomes", {
-      method: "GET",
+    const rows = await this.outcomePages<OutcomeWire>("/api/v0/outcomes", { includeArchived: "true" });
+    return Promise.all(rows.map(async (row) => {
+      const summary = outcomeRecord(row);
+      // Older summaries counted all unfinished human work. Check only ambiguous
+      // rows and keep a failed lookup from hiding a possible owner action.
+      if (
+        row.kind !== "standard" || row.status !== "human_action_pending" ||
+        row.pendingContractRevision || row.actionableHumanCount != null || row.workItems?.length
+      ) return summary;
+      const detail = await this.getOutcome(row.id).catch(() => null);
+      return detail ? reconcileHumanSummary(summary, detail) : summary;
+    }));
+  }
+
+  async getOutcome(id: string): Promise<OutcomeRecord> {
+    const base = "/api/v0/outcomes/" + encodeURIComponent(id);
+    let raw = await this.request<OutcomeWire>(base);
+    // Older servers do not embed the awaiting proposal; fetch it so approval targets it.
+    if (
+      raw.pendingContractRevision === undefined &&
+      raw.revisionsCount &&
+      raw.revisionsCount > (raw.contractRevision?.revision ?? 0)
+    ) {
+      const { revision, criteria } = await this.request<{
+        revision: { id: string; revision: number; status: string; goal_statement: string; deliverables?: unknown };
+        criteria: OutcomeWire["criteria"];
+      }>(base + "/revisions/" + raw.revisionsCount);
+      if (revision.status === "pending_approval")
+        raw = {
+          ...raw,
+          pendingContractRevision: revision.revision,
+          proposal: {
+            id: revision.id,
+            revision: revision.revision,
+            status: revision.status,
+            goalStatement: revision.goal_statement,
+            deliverables: revision.deliverables,
+            criteria,
+          },
+        };
+    }
+    // Older servers do not report planning failure or prereview; derive them from the thread
+    // without letting an unavailable thread block the core detail.
+    if (raw.kind === "standard" && raw.planningFailed === undefined) {
+      const thread = await this.request<OutcomeThread>(base + "/thread").catch(() => null);
+      if (thread) {
+        const latest = thread.plannerTurns.at(-1)?.status;
+        raw.planningFailed = raw.status === "draft" && latest === "failed";
+        raw.planningActive = latest === "queued" || latest === "running";
+        const revId = raw.contractRevision?.id;
+        raw.prereviewTurnId = revId
+          ? [...thread.reviewerTurns]
+              .reverse()
+              .find((turn) => turn.purpose === "review" && turn.payload?.contractRevisionId === revId)
+              ?.id
+          : undefined;
+      }
+    }
+    const item = outcomeRecord(raw);
+    await Promise.all(
+      item.workItems.map(async (work) => {
+        if (
+          work.kind !== "human_action" ||
+          !raw.workItems?.some((w) => w.id === work.id && ["submitted", "review_pending"].includes(w.status))
+        )
+          return;
+        const detail = await this.request<{
+          receipts: Array<{
+            id: string;
+            status: string;
+            sequence: number;
+            payload: { text?: string; comment?: string };
+          }>;
+        }>(`/api/v0/work-items/${encodeURIComponent(work.id)}`);
+        const receipt = detail.receipts
+          .filter((r) => r.status === "submitted")
+          .sort((a, b) => b.sequence - a.sequence)[0];
+        work.pendingReceiptId = receipt?.id;
+        work.receipt = receipt?.payload.text ?? receipt?.payload.comment;
+      }),
+    );
+    return resolveHumanAttention(item);
+  }
+
+  async getOutcomeBrief(id: string) {
+    return this.request<OutcomeBrief>("/api/v0/outcomes/" + encodeURIComponent(id) + "/brief");
+  }
+
+  async getOutcomeRevisions(id: string) {
+    const data = await this.request<{ revisions: RevisionEntry[] }>(
+      "/api/v0/outcomes/" + encodeURIComponent(id) + "/revisions",
+    );
+    return data.revisions;
+  }
+
+  async getOutcomeHistory(item: OutcomeRecord) {
+    const thread = await this.request<OutcomeThread>(
+      "/api/v0/outcomes/" + encodeURIComponent(item.id) + "/thread",
+    );
+    return { plannerTurns: thread.plannerTurns };
+  }
+
+  private async submitOutcome(path: string, body: object, method = "POST") {
+    await this.request("/api/v0/" + path, {
+      method,
+      body: JSON.stringify({ ...body, clientRequestId: crypto.randomUUID() }),
     });
-    return raw.outcomes ?? [];
+  }
+
+  async writeOutcome(item: OutcomeWire, { path, ...body }: OutcomeCommand) {
+    await this.submitOutcome(
+      "outcomes/" + encodeURIComponent(item.id) + "/" + path,
+      { ...body, expectedRevision: item.revision },
+      path.endsWith("/schedule") ? "PUT" : "POST",
+    );
+    return this.getOutcome(item.id);
   }
 
   async createOutcomeIntake(
     intent: string,
-    ownerBotName: string,
+    _ownerBotName: string,
     attachments?: Array<{ sha256: string; fileName: string; mimeType: string; byteSize: number }>,
-    options?: { botId?: string | null; clientRequestId?: string },
+    options?: {
+      botId?: string | null;
+      clientRequestId?: string;
+      kind?: "auto" | "standard" | "todo";
+    },
   ): Promise<OutcomeRecord> {
-    const uuidPattern =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const clientRequestId =
       options?.clientRequestId ?? `intake-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    return this.request<OutcomeRecord>("/api/v0/outcomes/intake", {
-      method: "POST",
-      body: JSON.stringify({
-        text: intent,
-        ownerBotName,
-        botId: options?.botId && uuidPattern.test(options.botId) ? options.botId : undefined,
-        clientRequestId,
-        attachments: attachments && attachments.length > 0 ? attachments : undefined,
-      }),
-    });
+    const kind = options?.kind ?? "auto";
+    const input =
+      kind === "auto"
+        ? { text: intent, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+        : {
+            kind,
+            title: Array.from(intent.split("\n")[0]).slice(0, 200).join(""),
+            description: intent,
+          };
+    const created = await this.request<OutcomeWire>(
+      kind === "auto" ? "/api/v0/outcomes/intake" : "/api/v0/outcomes",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...input,
+          botId: options?.botId && uuidPattern.test(options.botId) ? options.botId : undefined,
+          clientRequestId,
+          attachments: attachments?.length ? attachments : undefined,
+        }),
+      },
+    );
+    return outcomeRecord(created);
   }
 
-  async approveOutcomeContract(outcomeId: string): Promise<OutcomeRecord> {
-    return this.request<OutcomeRecord>(
-      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/contract/approve`,
-      { method: "POST" },
+  async approveOutcomeContract(outcomeId: string, item?: OutcomeRecord, confirmationText?: string) {
+    // Approve exactly the proposal the caller inspected. A verified detail is used as is; an
+    // unverified detail fails without reloading; a list row is reloaded and must still
+    // resolve to the version it showed. Never switch silently to another version.
+    let current = item;
+    if (!current || approvalTarget(current) === null) {
+      if (current && isDetailSnapshot(current))
+        throw new Error("Contract proposal could not be verified; reload before approving");
+      current = await this.getOutcome(outcomeId);
+      const intended = item && intendedRevision(item);
+      if (item && intended !== undefined && approvalTarget(current) !== intended)
+        throw new Error("Contract proposal changed; review the latest version before approving");
+    }
+    const target = approvalTarget(current);
+    if (target === null) throw new Error("No verified contract proposal awaits approval");
+    await this.submitOutcome(
+      "outcomes/" + encodeURIComponent(outcomeId) + "/revisions/" + target + "/approve",
+      {
+        confirmationText: confirmationText || current.title,
+        expectedRevision: current.raw?.revision,
+      },
     );
+    return this.getOutcome(outcomeId);
   }
 
-  async updateOutcomeDueDate(outcomeId: string, dueDate: string): Promise<OutcomeRecord> {
-    return this.request<OutcomeRecord>(
-      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/schedule`,
-      { method: "PATCH", body: JSON.stringify({ dueDate }) },
+  async updateOutcomeDueDate(outcomeId: string, dueDate: string) {
+    await this.submitOutcome(
+      "outcomes/" + encodeURIComponent(outcomeId) + "/due",
+      {
+        dueAt: dueDate ? new Date(dueDate + "T23:59:59").toISOString() : null,
+      },
+      "PUT",
     );
-  }
-
-  async toggleOutcomeAutoAccept(outcomeId: string, enabled: boolean): Promise<OutcomeRecord> {
-    return this.request<OutcomeRecord>(
-      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/auto-accept`,
-      { method: "PATCH", body: JSON.stringify({ enabled }) },
-    );
+    return this.getOutcome(outcomeId);
   }
 
   async updateHumanAction(
@@ -1789,64 +1959,91 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     workItemId: string,
     action: "start" | "pause" | "complete",
     receipt?: string,
-  ): Promise<OutcomeRecord> {
-    const path =
-      action === "complete"
-        ? `/api/v0/work-items/${encodeURIComponent(workItemId)}/receipts`
-        : `/api/v0/work-items/${encodeURIComponent(workItemId)}/${action}`;
-    await this.request<unknown>(path, {
-      method: "POST",
-      body: JSON.stringify({ outcomeId, receipt }),
-    });
-    const list = await this.listOutcomes();
-    const found = list.find((o) => o.id === outcomeId);
-    if (!found) {
-      throw new BotSeatApiError({ code: "not_found", message: "Outcome not found", status: 404 });
-    }
-    return found;
+    contractVersion?: number,
+  ) {
+    await this.submitOutcome(
+      "work-items/" +
+        encodeURIComponent(workItemId) +
+        "/" +
+        (action === "complete" ? "receipts" : action),
+      {
+        expectedContractRevision:
+          contractVersion ?? (await this.getOutcome(outcomeId)).contractVersion,
+        text: receipt,
+        autoAccept: action === "complete" ? true : undefined,
+      },
+    );
+    return this.getOutcome(outcomeId);
   }
 
-  async preApproveEvidence(outcomeId: string, evidenceId: string): Promise<OutcomeRecord> {
-    return this.request<OutcomeRecord>(
-      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/evidences/${encodeURIComponent(evidenceId)}/pre-approve`,
-      { method: "POST" },
+  async decideHumanReceipt(
+    outcomeId: string,
+    workItemId: string,
+    receiptId: string,
+    decision: "accept" | "reject",
+  ) {
+    await this.submitOutcome(
+      `work-items/${encodeURIComponent(workItemId)}/receipts/${encodeURIComponent(receiptId)}/decide`,
+      { decision },
     );
+    return this.getOutcome(outcomeId);
   }
 
   async decideOutcomeAcceptance(
     outcomeId: string,
     decision: "accept" | "rework",
     reason?: string,
-  ): Promise<OutcomeRecord> {
-    return this.request<OutcomeRecord>(
-      `/api/v0/outcomes/${encodeURIComponent(outcomeId)}/acceptance`,
-      { method: "POST", body: JSON.stringify({ decision, reason }) },
-    );
+    revision?: number,
+    confirmedCriterionIds?: string[],
+  ) {
+    await this.submitOutcome("outcomes/" + encodeURIComponent(outcomeId) + "/acceptance", {
+      decision: decision === "accept" ? "approve" : "reject",
+      confirmedCriterionIds: decision === "accept" && confirmedCriterionIds?.length ? confirmedCriterionIds : undefined,
+      reason,
+      expectedRevision: revision ?? (await this.getOutcome(outcomeId)).raw?.revision,
+    });
+    return this.getOutcome(outcomeId);
+  }
+
+  listOutcomeInbox() {
+    return this.outcomePages<InboxItem>("/api/v0/outcome-inbox", { status: "all" });
   }
 
   async listDecisions(): Promise<OutcomeDecision[]> {
-    const raw = await this.request<{ decisions?: OutcomeDecision[] }>("/api/v0/outcome-inbox", {
-      method: "GET",
-    });
-    return raw.decisions ?? [];
+    const rows = (await this.listOutcomeInbox()).filter((row) => row.decisionId);
+    const decisions: OutcomeDecision[] = [];
+    for (const id of new Set(rows.map((r) => r.outcomeId))) {
+      const raw = await this.request<OutcomeWire>("/api/v0/outcomes/" + encodeURIComponent(id));
+      for (const row of rows.filter((r) => r.outcomeId === id)) {
+        const decision = inboxDecision(row, raw);
+        if (decision) decisions.push(decision);
+      }
+    }
+    return decisions;
   }
 
   async resolveDecision(
     decisionId: string,
     selectedOptions: string[],
     note?: string,
+    current?: OutcomeDecision,
   ): Promise<OutcomeDecision> {
-    return this.request<OutcomeDecision>(
-      `/api/v0/decisions/${encodeURIComponent(decisionId)}/resolve`,
-      { method: "POST", body: JSON.stringify({ selectedOptions, note }) },
-    );
+    const item = current ?? (await this.listDecisions()).find((d) => d.id === decisionId);
+    const optionId = item?.optionIds?.[item.options.indexOf(selectedOptions[0])];
+    if (!item || !optionId) throw new Error("Decision option unavailable");
+    await this.submitOutcome("decisions/" + encodeURIComponent(decisionId) + "/resolve", {
+      optionId,
+      customText: note,
+      expectedContractRevision: item.contractRevision,
+    });
+    return { ...item, status: "resolved", selectedOptions, note };
   }
 
-  async withdrawDecision(decisionId: string): Promise<OutcomeDecision> {
-    return this.request<OutcomeDecision>(
-      `/api/v0/decisions/${encodeURIComponent(decisionId)}/withdraw`,
-      { method: "POST" },
-    );
+  async withdrawDecision(decisionId: string, current?: OutcomeDecision): Promise<OutcomeDecision> {
+    const item = current ?? (await this.listDecisions()).find((d) => d.id === decisionId);
+    if (!item) throw new Error("Decision unavailable");
+    await this.submitOutcome("decisions/" + encodeURIComponent(decisionId) + "/withdraw", {});
+    return { ...item, status: "withdrawn" };
   }
 
   async listRoutines(
@@ -3501,6 +3698,31 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   async deleteOutcomeAutoAcceptRule(id: string): Promise<void> {
     await this.request<unknown>(`/api/v0/outcomes/auto-accept-rules/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    });
+  }
+
+  async listPluginWork(): Promise<PluginWorkRecord[]> {
+    try {
+      const result = await this.request<{ items: PluginWorkRecord[] }>(
+        "/api/v0/plugin-work?includeAll=true",
+      );
+      return result.items.filter((item) => item.plugin && item.summary);
+    } catch (error) {
+      // Older servers only accept a single bot, run or outcome filter.
+      if (
+        error instanceof BotSeatApiError &&
+        error.status === 400 &&
+        error.code === "invalid_query_parameter"
+      )
+        return [];
+      throw error;
+    }
+  }
+
+  async acknowledgePluginWork(id: string, revision: number) {
+    await this.request(`/api/v0/plugin-work/${encodeURIComponent(id)}/acknowledge`, {
+      method: "POST",
+      body: JSON.stringify({ revision }),
     });
   }
 

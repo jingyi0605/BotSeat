@@ -453,11 +453,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         autoAcceptEnabled: false,
         contractVersion: 3,
         contractSummary: "输出数据迁移压测报告、接口联调签收单、预算核算表与上线回滚演练记录。",
-        contractDiffAdded: [
-          "新增 L4 级压测原始日志与第三方安全扫描报告",
-          "明确 UAT 超支 15% 以上自动触发预算裁决卡",
-        ],
-        contractDiffRemoved: ["移除旧版手工 Excel 周报截图依据（升级为自动校验附件）"],
         planningNotes: [
           "v1：确立 4 项核心交付物与截止日 12-24",
           "v2：补充财务对账单与法务 SLA 审查工作项",
@@ -502,8 +497,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         autoAcceptEnabled: true,
         contractVersion: 1,
         contractSummary: "扫描 14 份供应商年度框架协议，定位违约金上限、数据跨境与知识产权隐患。",
-        contractDiffAdded: ["要求所有高风险条款附带红线修改建议文本"],
-        contractDiffRemoved: [],
         planningNotes: ["v1：合同草案待批准后启动批量扫描"],
         workItems: [
           { id: "wi-4", title: "批量解析 PDF 合同并抽取条款矩阵", kind: "bot", assignee: "Lex", status: "todo" },
@@ -1932,8 +1925,6 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       autoAcceptEnabled: false,
       contractVersion: 1,
       contractSummary: `围绕「${intent.trim()}」拆解关键里程碑、交付依据等级（L3+）与验收清单。`,
-      contractDiffAdded: ["自动生成首版交付目标合同草案"],
-      contractDiffRemoved: [],
       planningNotes: ["v1：由桌面端意图接单创建"],
       workItems: [
         { id: `wi-${Date.now()}`, title: "生成详细执行计划与风险核查表", kind: "bot", assignee: ownerBotName || "Atlas", status: "in_progress" },

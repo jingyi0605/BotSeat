@@ -1,452 +1,517 @@
-import { useEffect, useState, type FormEvent } from "react";
 import {
-  Calendar,
-  Check,
-  CheckCircle2,
-  FileCheck2,
-  Pause,
-  Play,
-  Plus,
-  RotateCcw,
+  useCallback,
+  useEffect,
+  useState,
+  useRef,
+  type ComponentProps,
+} from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import {
+  CalendarDays,
+  Inbox,
+  LayoutGrid,
+  ListChecks,
+  Search,
   Target,
-  UserCheck,
+  X,
 } from "lucide-react";
-import { Badge, Button, Card, Input, Spinner, Switch } from "../../components/ui";
+import { SubscriptionDialog } from "../../components/CalendarSubscriptions";
+import { Button, Select, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { reconcileHumanSummary } from "../../lib/outcome-wire";
 import type { Locale } from "../../lib/theme";
-import type { OutcomeRecord } from "../../lib/types";
+import type { BotSummary, OutcomeRecord } from "../../lib/types";
+import {
+  GoalDashboard,
+  GoalRows,
+  Heading,
+  type GoalContext,
+} from "./GoalDashboard";
+import { PluginCards, usePluginActivity } from "./PluginActivity";
+import { AllRecords } from "./AllRecords";
+import { GoalCalendar } from "./GoalCalendar";
+import { GoalRichContext, type GoalPreview } from "./GoalRichText";
+import { Detail, goalStage } from "./GoalDetail";
+import {
+  groupGoals,
+  isGoal,
+  isPlanning,
+  kinds,
+  type RecordScope,
+  tabs,
+  type GoalTab,
+} from "./goal-model";
+import "./goals.css";
 
+const icons = {
+  goalOverview: LayoutGrid,
+  goalRecords: ListChecks,
+  goalNeedsMe: Inbox,
+  goalCalendar: CalendarDays,
+};
 export interface OutcomesViewProps {
+  preview?: GoalPreview;
   api: WorkspaceApi | null;
   locale?: Locale;
   enterprisePaused: boolean;
+  bots?: BotSummary[];
+  desktopHost?: boolean;
+  collapsed?: boolean;
+  activity?: ComponentProps<typeof GoalDashboard>["activity"];
+  refreshSeq?: number;
+  onPendingChange?: (counts: { goals: number; plugins?: number }) => void;
+  initialId?: string | null;
+  initialTab?: "goalOverview" | "goalCalendar";
 }
-
-const STATUS_META: Record<
-  OutcomeRecord["status"],
-  { key: AppMessageKey; tone: "neutral" | "info" | "warning" | "success" | "danger" }
-> = {
-  planning: { key: "outcomesStatusPlanning", tone: "neutral" },
-  contract_review: { key: "outcomesStatusContractReview", tone: "warning" },
-  executing: { key: "outcomesStatusExecuting", tone: "info" },
-  pending_acceptance: { key: "outcomesStatusPendingAcceptance", tone: "warning" },
-  accepted: { key: "outcomesStatusAccepted", tone: "success" },
-  rework: { key: "outcomesStatusRework", tone: "danger" },
-};
-
-export function OutcomesView({ api, locale = "zh-CN", enterprisePaused }: OutcomesViewProps) {
+export function OutcomesView({
+  preview,
+  api,
+  locale = "zh-CN",
+  enterprisePaused,
+  bots = [],
+  initialId,
+  desktopHost,
+  collapsed,
+  activity,
+  refreshSeq = 0,
+  onPendingChange,
+  initialTab = "goalOverview",
+}: OutcomesViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
-  const [outcomes, setOutcomes] = useState<OutcomeRecord[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [newIntent, setNewIntent] = useState("");
-  const [receiptDraft, setReceiptDraft] = useState("");
-  const [reworkReason, setReworkReason] = useState("");
+  const [rows, setRows] = useState<OutcomeRecord[]>([]);
+  const [selected, setSelected] = useState(initialId);
+  const [detail, setDetail] = useState<OutcomeRecord>();
+  const [tab, setTab] = useState<GoalTab>(initialTab);
+  const [query, setQuery] = useState("");
+  const [kind, setKind] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(!!api);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  // Id whose latest detail refresh failed; its actions stay hidden until retried.
+  const [detailFailed, setDetailFailed] = useState<string | null>(null);
+  const [detailAttempt, setDetailAttempt] = useState(0);
+  const disabled = enterprisePaused || saving || !api;
 
+  const [scope, setScope] = useState<RecordScope>("goalAll");
+  const [now, setNow] = useState(() => new Date());
+  const scroll = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const interval = setInterval(() => setNow(new Date()), 60000);
+    return () => clearInterval(interval);
+  }, []);
+  const id = selected;
+  const selectedRef = useRef(id);
+  selectedRef.current = id;
+  const item = api?.getOutcome
+    ? detail?.id === id
+      ? detail
+      : undefined
+    : rows.find((o) => o.id === id);
+  const searchText = query.trim().toLowerCase();
+  const visible = rows.filter(
+    (o) =>
+      (!kind || (o.raw?.kind ?? "standard") === kind) &&
+      (!searchText ||
+        [o.title, o.contractSummary, o.raw?.summary, ...(o.raw?.tags ?? [])]
+          .join(" ")
+          .toLowerCase()
+          .includes(searchText)),
+  );
+  const groups = groupGoals(visible, now);
+  const external = usePluginActivity(
+    api,
+    !enterprisePaused && (tab === "goalOverview" || tab === "goalNeedsMe"),
+    query,
+    kind,
+    refreshSeq,
+    !enterprisePaused && !!onPendingChange,
+  );
+  const pendingGoals = kind || searchText
+    ? groupGoals(rows, now).goalNeedsMe.length
+    : groups.goalNeedsMe.length;
+  useEffect(() => {
+    if (!loading && !error) onPendingChange?.({ goals: pendingGoals, plugins: external.totalAttention });
+  }, [loading, error, onPendingChange, pendingGoals, external.totalAttention]);
+  const needsCount = groups.goalNeedsMe.length + external.attention.length;
+  const records =
+    scope === "goalWork"
+      ? groups.goalWork
+      : scope === "goalAll"
+        ? visible
+        : visible.filter(
+            (o) =>
+              isGoal(o) && (scope === "goAllGoals" || o.status === "accepted"),
+          );
+  const reload = useCallback(() => setRefresh((n) => n + 1), []);
+  useEffect(() => {
+    if (!api?.getOutcome) return;
+    const sync = () => {
+      setError("");
+      setNow(new Date());
+      reload();
+    };
+    window.addEventListener("focus", sync);
+    window.addEventListener("online", sync);
+    return () => {
+      window.removeEventListener("focus", sync);
+      window.removeEventListener("online", sync);
+    };
+  }, [api, reload]);
   useEffect(() => {
     if (!api) return;
-    let cancelled = false;
-    setLoading(true);
+    let current = true;
     void api
       .listOutcomes()
       .then((list) => {
-        if (!cancelled) {
-          setOutcomes(list);
-          setSelectedId((prev) => prev ?? list[0]?.id ?? null);
-        }
+        if (current) setRows(list);
+      })
+      .catch((e) => {
+        if (current) setError(String(e));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (current) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      current = false;
     };
-  }, [api]);
-
-  const selected = outcomes.find((o) => o.id === selectedId) ?? outcomes[0] ?? null;
-
-  const replaceOutcome = (updated: OutcomeRecord) => {
-    setOutcomes((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
-  };
-
-  const handleCreateIntake = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!api || !newIntent.trim() || enterprisePaused) return;
-    const owner = selected?.ownerBotName || "Atlas";
-    const created = await api.createOutcomeIntake(newIntent.trim(), owner);
-    setOutcomes((prev) => [created, ...prev]);
-    setSelectedId(created.id);
-    setNewIntent("");
-  };
-
-  if (loading && outcomes.length === 0) {
-    return (
-      <div className="flex-1 flex items-center justify-center gap-2 text-body-sm text-[var(--text-secondary)]">
-        <Spinner size={16} />
-        <span>{t("outcomesLoading")}</span>
-      </div>
-    );
+  }, [api, refresh, refreshSeq]);
+  useEffect(() => {
+    if (!api?.getOutcome || !id) return;
+    let current = true;
+    void api
+      .getOutcome(id)
+      .then((o) => {
+        if (!current) return;
+        setDetail(o);
+        setDetailFailed(null);
+      })
+      .catch(() => {
+        if (current) setDetailFailed(id);
+      });
+    return () => {
+      current = false;
+    };
+  }, [api, id, refresh, detailAttempt]);
+  // The list and dialog refresh independently. Correct an older summary whichever
+  // request finishes first, and retain the corrected row after the dialog closes.
+  useEffect(() => {
+    if (!item || !api?.getOutcome) return;
+    const row = rows.find((r) => r.id === item.id);
+    if (!row) return;
+    const updated = reconcileHumanSummary(row, item);
+    if (updated !== row)
+      setRows((list) => list.map((r) => r === row ? updated : r));
+  }, [api, rows, item]);
+  useEffect(() => {
+    if (!api?.getOutcome || disabled) return;
+    const pending =
+      item?.raw?.planningActive ||
+      (item?.status === "human_action_pending" &&
+        item.raw?.workItems?.some(
+          (w) =>
+            w.contractRevisionId === item.raw?.contractRevision?.id &&
+            w.executorType === "human" &&
+            ["scheduled", "waiting_dependency"].includes(w.displayState),
+        )) ||
+      rows.some(
+        (o) =>
+          isPlanning(o) ||
+          o.raw?.triageStatus === "pending" ||
+          o.status === "running" ||
+          (o.status === "scheduled" && o.raw?.kind === "standard"),
+      );
+    if (!pending) return;
+    const timer = setTimeout(reload, 5000);
+    return () => clearTimeout(timer);
+  }, [api, rows, item, disabled, reload]);
+  async function perform(work: () => Promise<OutcomeRecord>) {
+    if (disabled) return false;
+    setSaving(true);
+    setError("");
+    try {
+      const result = await work();
+      const accepted =
+        result.id === item?.id &&
+        goalStage(item) === "review" &&
+        result.status === "accepted";
+      if (accepted) {
+        // Remove the pending row immediately, even if the list refresh is slow.
+        setRows((list) => list.map((row) => (row.id === result.id ? result : row)));
+      }
+      // Ignore results for a record the user has already left.
+      if (result.id === selectedRef.current) {
+        if (accepted) setSelected(null);
+        else setDetail(result);
+        setDetailFailed(null);
+      }
+      reload();
+      return true;
+    } catch (e) {
+      setError(String(e));
+      return false;
+    } finally {
+      setSaving(false);
+    }
   }
-
+  function navigate(target: GoalTab, filter: RecordScope = "goalAll") {
+    setTab(target);
+    setSelected(null);
+    setQuery("");
+    setKind("");
+    setScope(filter);
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }
+  function open(target: string) {
+    if (!selected) trigger.current = document.activeElement as HTMLElement;
+    setError("");
+    setDetailFailed(null);
+    setDetail(undefined);
+    setSelected(target);
+  }
+  const childCounts = new Map<string, number>();
+  for (const row of rows) {
+    const parent = row.raw?.parentOutcomeId;
+    if (parent) childCounts.set(parent, (childCounts.get(parent) ?? 0) + 1);
+  }
+  const retryDetail = () => setDetailAttempt((n) => n + 1);
+  const related = (item: OutcomeRecord) => {
+    const links = rows.filter(
+      (o) =>
+        o.id === item.raw?.parentOutcomeId ||
+        o.raw?.parentOutcomeId === item.id,
+    );
+    if (!links.length) return undefined;
+    return links.map((link) => (
+      <Button
+        key={link.id}
+        size="sm"
+        variant="ghost"
+        onClick={() => open(link.id)}
+      >
+        {t(link.id === item.raw?.parentOutcomeId ? "goalSource" : "goalChild")}{" "}
+        · {link.title}
+      </Button>
+    ));
+  };
+  const ctx: GoalContext = {
+    all: rows,
+    byId: new Map(rows.map((row) => [row.id, row])),
+    childCounts,
+    bots,
+    locale,
+    now,
+    open,
+    disabled,
+    send: (o, command) => perform(() => api!.writeOutcome!(o.raw!, command)),
+    saveDue: (o, day) => perform(() => api!.updateOutcomeDueDate(o.id, day)),
+  };
+  const alert = error && (
+    <p className="go-error" role="alert">
+      {error}
+    </p>
+  );
+  const drag = desktopHost ? "" : undefined;
+  const search = (
+    <label className="go-search">
+      <Search size={15} />
+      <input
+        placeholder={t("goalSearch")}
+        aria-label={t("goalSearch")}
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      {query && (
+        <button aria-label={t("close")} onClick={() => setQuery("")}>
+          <X size={14} />
+        </button>
+      )}
+    </label>
+  );
+  const filters = (
+    <>
+      {search}
+      <Select
+        className="go-select"
+        aria-label={t("goKind")}
+        value={kind}
+        align="end"
+        options={[
+          { value: "", label: t("goAllKinds") },
+          ...Object.entries(kinds).map(([key, name]) => ({ value: key, label: t(name) })),
+        ]}
+        onValueChange={setKind}
+      />
+      {tab === "goalCalendar" && api?.listCalendarFeeds && (
+        <SubscriptionDialog
+          api={api}
+          locale={locale}
+          disabled={enterprisePaused}
+        />
+      )}
+    </>
+  );
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-5">
-      <div className="max-w-[1040px] mx-auto space-y-5">
-        {/* Outcome Intake Bar */}
-        <Card className="p-4">
-          <form onSubmit={(e) => void handleCreateIntake(e)} className="flex flex-col sm:flex-row gap-2.5">
-            <Input
-              value={newIntent}
-              onChange={(e) => setNewIntent(e.target.value)}
-              disabled={enterprisePaused}
-              placeholder={t("outcomesIntakePlaceholder")}
-            />
-            <Button
-              type="submit"
-              variant="primary"
-              size="md"
-              disabled={enterprisePaused || !newIntent.trim()}
-              leftIcon={<Plus strokeWidth={1.75} />}
-            >
-              {t("outcomesIntakeBtn")}
-            </Button>
-          </form>
-        </Card>
-
-        <div className="grid grid-cols-1 lg:grid-cols-[290px_1fr] gap-4">
-          {/* Left Outcome List */}
-          <div className="space-y-2">
-            {outcomes.map((item) => {
-              const st = STATUS_META[item.status];
-              const isSelected = selected?.id === item.id;
-              return (
-                <Card
-                  key={item.id}
-                  interactive
-                  selected={isSelected}
-                  className="p-3.5 space-y-1.5"
-                  onClick={() => setSelectedId(item.id)}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-body-sm font-medium text-[var(--text-primary)]">
-                      {item.title}
-                    </span>
-                    <Badge tone={st.tone} size="sm" dot>
-                      {t(st.key)}
-                    </Badge>
-                  </div>
-                  <div className="flex items-center justify-between text-micro text-[var(--text-tertiary)] tabular-nums">
-                    <span>{item.ownerBotName}</span>
-                    <span>
-                      {t("outcomesDuePrefix")} {item.dueDate}
-                    </span>
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-
-          {/* Right Outcome Detail Workbench */}
-          {selected && (
-            <div className="space-y-4">
-              {/* Header, Schedule & Auto-Accept */}
-              <Card className="p-5 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Target className="w-4 h-4 text-[var(--accent-text)]" strokeWidth={1.75} />
-                      <h2 className="text-h1 text-[var(--text-primary)]">{selected.title}</h2>
-                    </div>
-                    <p className="mt-1 text-body-sm text-[var(--text-secondary)]">
-                      {selected.contractSummary}
-                    </p>
-                  </div>
-                  <Badge tone={STATUS_META[selected.status].tone} dot>
-                    {t(STATUS_META[selected.status].key)} · {t("outcomesContractVersionPrefix")}
-                    {selected.contractVersion}
-                  </Badge>
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border-hairline)]">
-                  <div className="flex items-center gap-2 text-body-sm">
-                    <Calendar className="w-4 h-4 text-[var(--text-tertiary)]" strokeWidth={1.75} />
-                    <span className="text-[var(--text-secondary)]">{t("outcomesScheduleLabel")}</span>
-                    <input
-                      type="date"
-                      value={selected.dueDate}
-                      disabled={enterprisePaused}
-                      onChange={(e) => {
-                        if (!api) return;
-                        void api.updateOutcomeDueDate(selected.id, e.target.value).then(replaceOutcome);
-                      }}
-                      className="px-2 py-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-body-sm text-[var(--text-primary)] tabular-nums"
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <span className="text-body-sm text-[var(--text-secondary)]">
-                      {t("outcomesAutoAcceptLabel")}
-                    </span>
-                    <Switch
-                      checked={selected.autoAcceptEnabled}
-                      disabled={enterprisePaused}
-                      ariaLabel={t("outcomesAutoAcceptLabel")}
-                      onCheckedChange={(checked) => {
-                        if (!api) return;
-                        void api.toggleOutcomeAutoAccept(selected.id, checked).then(replaceOutcome);
-                      }}
-                    />
-                  </div>
-                </div>
-              </Card>
-
-              {/* Contract Revision Diff & Approval */}
-              <Card className="p-4 space-y-3" data-testid="outcome-contract-diff">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-h3 text-[var(--text-primary)]">
-                    {t("outcomesContractDiffTitle")} (v{selected.contractVersion})
-                  </h3>
-                  {selected.status === "contract_review" && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={enterprisePaused}
-                      leftIcon={<Check strokeWidth={2} />}
-                      onClick={() => {
-                        if (!api) return;
-                        void api.approveOutcomeContract(selected.id).then(replaceOutcome);
-                      }}
-                    >
-                      {t("outcomesApproveContractBtn")}
-                    </Button>
-                  )}
-                </div>
-
-                <div className="space-y-1.5 text-body-sm">
-                  {selected.contractDiffAdded.map((line) => (
-                    <div
-                      key={line}
-                      className="px-3 py-1.5 rounded-[var(--radius-sm)] text-[var(--status-success-fg)]"
-                      style={{ background: "var(--diff-add-bg)" }}
-                    >
-                      + {line}
-                    </div>
-                  ))}
-                  {selected.contractDiffRemoved.map((line) => (
-                    <div
-                      key={line}
-                      className="px-3 py-1.5 rounded-[var(--radius-sm)] text-[var(--status-danger-fg)]"
-                      style={{ background: "var(--diff-del-bg)" }}
-                    >
-                      − {line}
-                    </div>
-                  ))}
-                </div>
-              </Card>
-
-              {/* Work Items & Reality Human Action Cards */}
-              <Card className="p-4 space-y-3">
-                <h3 className="text-h3 text-[var(--text-primary)]">{t("outcomesWorkItemsTitle")}</h3>
-                <div className="space-y-2.5">
-                  {selected.workItems.map((wi) => (
-                    <div
-                      key={wi.id}
-                      className="p-3 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] space-y-2"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          {wi.kind === "human_action" ? (
-                            <UserCheck className="w-4 h-4 text-[var(--status-warning-fg)]" strokeWidth={1.75} />
-                          ) : (
-                            <CheckCircle2 className="w-4 h-4 text-[var(--status-info-fg)]" strokeWidth={1.75} />
-                          )}
-                          <span className="text-body-sm font-medium text-[var(--text-primary)]">
-                            {wi.title}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Badge tone="neutral" size="sm">
-                            {wi.assignee}
-                          </Badge>
-                          <Badge
-                            size="sm"
-                            tone={
-                              wi.status === "done"
-                                ? "success"
-                                : wi.status === "paused"
-                                  ? "warning"
-                                  : "info"
-                            }
-                          >
-                            {wi.status}
-                          </Badge>
-                        </div>
-                      </div>
-
-                      {wi.kind === "human_action" && wi.status !== "done" && (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <Input
-                            placeholder={t("outcomesReceiptPlaceholder")}
-                            value={receiptDraft}
-                            onChange={(e) => setReceiptDraft(e.target.value)}
-                            className="flex-1 min-w-[200px]"
-                          />
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            disabled={enterprisePaused}
-                            leftIcon={wi.status === "paused" ? <Play strokeWidth={1.75} /> : <Pause strokeWidth={1.75} />}
-                            onClick={() => {
-                              if (!api) return;
-                              void api
-                                .updateHumanAction(
-                                  selected.id,
-                                  wi.id,
-                                  wi.status === "paused" ? "start" : "pause",
-                                )
-                                .then(replaceOutcome);
-                            }}
-                          >
-                            {wi.status === "paused" ? t("outcomesResumeBtn") : t("outcomesPauseBtn")}
-                          </Button>
-                          <Button
-                            variant="primary"
-                            size="xs"
-                            disabled={enterprisePaused}
-                            onClick={() => {
-                              if (!api) return;
-                              void api
-                                .updateHumanAction(
-                                  selected.id,
-                                  wi.id,
-                                  "complete",
-                                  receiptDraft.trim() || t("outcomesDefaultReceipt"),
-                                )
-                                .then(replaceOutcome);
-                              setReceiptDraft("");
-                            }}
-                          >
-                            {t("outcomesSubmitReceiptBtn")}
-                          </Button>
-                        </div>
-                      )}
-                      {wi.receipt && (
-                        <div className="text-caption text-[var(--status-success-fg)]">
-                          {t("outcomesReceiptRecordPrefix")}
-                          {wi.receipt}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </Card>
-
-              {/* 5-Level Delivery Evidences & Final Acceptance / Rework */}
-              <Card className="p-4 space-y-3" data-testid="outcome-evidences">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-h3 text-[var(--text-primary)]">{t("outcomesEvidencesTitle")}</h3>
-                  <Badge tone="info" size="sm">
-                    {selected.evidences.length} {t("outcomesEvidenceCountSuffix")}
-                  </Badge>
-                </div>
-
-                {selected.evidences.length > 0 ? (
-                  <div className="space-y-2">
-                    {selected.evidences.map((ev) => (
-                      <div
-                        key={ev.id}
-                        className="p-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-canvas-elevated)] flex flex-wrap items-center justify-between gap-3"
-                      >
-                        <div className="flex items-start gap-2.5 min-w-0">
-                          <span className="bs-card-icon" data-tone="info">
-                            <FileCheck2 strokeWidth={1.75} />
-                          </span>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="text-body-sm font-medium text-[var(--text-primary)]">
-                                {ev.title}
-                              </span>
-                              <Badge tone="info" size="sm">
-                                L{ev.level} {t("outcomesEvidenceLevelSuffix")}
-                              </Badge>
-                              <span className="text-micro text-[var(--text-tertiary)] tabular-nums">
-                                {ev.fileSize}
-                              </span>
-                            </div>
-                            <p className="text-caption text-[var(--text-secondary)] mt-0.5">
-                              {ev.summary}
-                            </p>
-                          </div>
-                        </div>
-
-                        <Button
-                          variant={ev.preApproved ? "secondary" : "ghost"}
-                          size="xs"
-                          disabled={enterprisePaused}
-                          onClick={() => {
-                            if (!api) return;
-                            void api.preApproveEvidence(selected.id, ev.id).then(replaceOutcome);
-                          }}
-                        >
-                          {ev.preApproved ? t("outcomesPreApprovedBtn") : t("outcomesPreApproveBtn")}
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-caption text-[var(--text-tertiary)]">
-                    {t("outcomesEvidenceEmpty")}
-                  </p>
-                )}
-
-                {selected.status !== "accepted" && (
-                  <div className="pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
-                    <Input
-                      placeholder={t("outcomesReworkPlaceholder")}
-                      value={reworkReason}
-                      onChange={(e) => setReworkReason(e.target.value)}
-                      className="flex-1 min-w-[200px]"
-                    />
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        disabled={enterprisePaused}
-                        leftIcon={<RotateCcw strokeWidth={1.75} />}
-                        onClick={() => {
-                          if (!api) return;
-                          void api
-                            .decideOutcomeAcceptance(
-                              selected.id,
-                              "rework",
-                              reworkReason.trim() || t("outcomesDefaultReworkReason"),
-                            )
-                            .then(replaceOutcome);
-                          setReworkReason("");
-                        }}
-                      >
-                        {t("outcomesReworkBtn")}
-                      </Button>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={enterprisePaused}
-                        leftIcon={<Check strokeWidth={2} />}
-                        onClick={() => {
-                          if (!api) return;
-                          void api.decideOutcomeAcceptance(selected.id, "accept").then(replaceOutcome);
-                        }}
-                      >
-                        {t("outcomesAcceptBtn")}
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </Card>
+    <div className="bs-goals" data-desktop-host={!!desktopHost}>
+      <header
+        className="go-header"
+        data-tauri-drag-region={drag}
+        data-desktop-host={desktopHost ? "true" : "false"}
+        data-sidebar-collapsed={collapsed ? "true" : "false"}
+      >
+        <div className="go-titlebar" data-tauri-drag-region={drag}>
+          <h1 data-tauri-drag-region={drag}>
+            <Target size={16} strokeWidth={1.8} aria-hidden />
+            {t("navOutcomes")}
+          </h1>
+        </div>
+        <nav
+          aria-label={t("navOutcomes")}
+          className="go-nav"
+          data-tauri-drag-region={drag}
+        >
+          {tabs.map((k) => {
+            const Icon = icons[k];
+            return (
+              <button
+                key={k}
+                onClick={() => navigate(k)}
+                aria-pressed={tab === k}
+              >
+                <Icon size={15} strokeWidth={1.7} />
+                {t(k)}
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+      <div className="go-scroll" ref={scroll}>
+        <div className="go-page">
+          {!id && alert}
+          {external.error && (
+            <p className="go-error" role="status">
+              {t("goExternalError")}
+            </p>
+          )}
+          {tab === "goalNeedsMe" && (
+            <div className="go-tools" data-view={tab}>
+              <Heading label={t("goAttention")} count={needsCount} />
+              {filters}
             </div>
+          )}
+          {loading && tab !== "goalCalendar" ? (
+            <Spinner size={18} />
+          ) : tab === "goalOverview" ? (
+            <GoalDashboard
+              ctx={ctx}
+              groups={groups}
+              navigate={navigate}
+              activity={activity}
+              external={external}
+            />
+          ) : tab === "goalCalendar" ? (
+            <GoalCalendar
+              items={visible}
+              ctx={ctx}
+              tools={filters}
+              loading={loading}
+            />
+          ) : tab === "goalNeedsMe" ? (
+            <section className="go-needs">
+              {groups.goalNeedsMe.length > 0 && (
+                <GoalRows items={groups.goalNeedsMe} ctx={ctx} />
+              )}
+              <PluginCards
+                ctx={ctx}
+                activity={external}
+                items={external.attention}
+              />
+              {!needsCount && (
+                <p className="go-empty">
+                  {t(query || kind ? "goalEmpty" : "goNoAttention")}
+                </p>
+              )}
+            </section>
+          ) : (
+            <AllRecords
+              ctx={ctx}
+              items={records}
+              search={search}
+              scope={scope}
+              resetScope={() => setScope("goalAll")}
+            />
           )}
         </div>
       </div>
+      <GoalRichContext.Provider value={{ locale, api, appearance: "system", ...preview }}>
+        <Dialog.Root
+          open={!!selected}
+          onOpenChange={(v) => {
+            if (!v) {
+              setSelected(null);
+              setError("");
+              setDetailFailed(null);
+            }
+          }}
+        >
+          {/* Release the focus trap even when WebKit suspends exit animations in the background. */}
+          {selected && (
+            <Dialog.Portal>
+              <Dialog.Overlay className="bs-dialog-overlay" />
+              <Dialog.Content
+                className="bs-dialog go-modal"
+                aria-describedby={undefined}
+                onCloseAutoFocus={(e) => {
+                  if (trigger.current?.isConnected) {
+                    e.preventDefault();
+                    trigger.current.focus();
+                  }
+                }}
+              >
+                <Dialog.Title className="sr-only">{t("goDetail")}</Dialog.Title>
+                <Dialog.Close className="go-modal-close" aria-label={t("close")}>
+                  <X size={16} aria-hidden />
+                </Dialog.Close>
+                <div key={selected} className="go-modal-body">
+                  {alert}
+                  {api && item ? (
+                    <Detail
+                      item={item}
+                      locale={locale}
+                      api={api}
+                      disabled={disabled}
+                      perform={perform}
+                      bots={bots}
+                      related={related(item)}
+                      unconfirmed={detailFailed === item.id}
+                      onMessageSent={() => {
+                        if (selectedRef.current === item.id) setSelected(null);
+                      }}
+                      onRetry={retryDetail}
+                    />
+                  ) : detailFailed && detailFailed === id ? (
+                    <div className="go-notices" role="alert">
+                      <p>{t("goUnconfirmed")}</p>
+                      <Button size="sm" variant="secondary" onClick={retryDetail}>
+                        {t("retry")}
+                      </Button>
+                    </div>
+                  ) : (
+                    !error &&
+                    (loading || api?.getOutcome ? (
+                      <Spinner size={16} />
+                    ) : (
+                      <p>{t("goalEmpty")}</p>
+                    ))
+                  )}
+                </div>
+              </Dialog.Content>
+            </Dialog.Portal>
+          )}
+        </Dialog.Root>
+      </GoalRichContext.Provider>
     </div>
   );
 }

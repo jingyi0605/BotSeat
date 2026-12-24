@@ -10,16 +10,19 @@ export interface DecisionInboxViewProps {
   api: WorkspaceApi | null;
   locale?: Locale;
   enterprisePaused: boolean;
+  onOpenOutcome?: (id:string) => void;
 }
 
 export function DecisionInboxView({
   api,
   locale = "zh-CN",
   enterprisePaused,
+  onOpenOutcome,
 }: DecisionInboxViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [decisions, setDecisions] = useState<OutcomeDecision[]>([]);
   const [filter, setFilter] = useState<"pending" | "all">("pending");
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [selections, setSelections] = useState<Record<string, string[]>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
@@ -40,6 +43,7 @@ export function DecisionInboxView({
           setSelections(initial);
         }
       })
+      .catch(e=>{if(!cancelled)setError(String(e));})
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
@@ -80,6 +84,7 @@ export function DecisionInboxView({
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-5">
       <div className="max-w-[820px] mx-auto space-y-4">
+        {error && <p role="alert">{error}</p>}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Inbox className="w-4 h-4 text-[var(--status-warning-fg)]" strokeWidth={1.75} />
@@ -117,7 +122,8 @@ export function DecisionInboxView({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-0.5">
                       <div className="text-micro text-[var(--text-tertiary)]">
-                        {dec.outcomeTitle} · {dec.botName}
+                        {onOpenOutcome ? <button className="hover:underline" onClick={()=>onOpenOutcome(dec.outcomeId)}>{dec.outcomeTitle}</button> : dec.outcomeTitle}
+                        {dec.botName && (" · " + dec.botName)}
                       </div>
                       <h3 className="text-h3 text-[var(--text-primary)]">{dec.question}</h3>
                     </div>
@@ -178,8 +184,8 @@ export function DecisionInboxView({
                         onClick={() => {
                           if (!api) return;
                           void api
-                            .resolveDecision(dec.id, chosen, notes[dec.id]?.trim() || undefined)
-                            .then(replaceDecision);
+                            .resolveDecision(dec.id, chosen, notes[dec.id]?.trim() || undefined,dec)
+                            .then(replaceDecision).catch(e=>setError(String(e)));
                         }}
                       >
                         {t("inboxSubmitBtn")}
@@ -191,7 +197,7 @@ export function DecisionInboxView({
                         leftIcon={<Undo2 strokeWidth={1.75} />}
                         onClick={() => {
                           if (!api) return;
-                          void api.withdrawDecision(dec.id).then(replaceDecision);
+                          void api.withdrawDecision(dec.id,dec).then(replaceDecision).catch(e=>setError(String(e)));
                         }}
                       >
                         {t("inboxWithdrawBtn")}

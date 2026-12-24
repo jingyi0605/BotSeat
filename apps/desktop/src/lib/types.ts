@@ -571,25 +571,36 @@ export interface OutcomeWorkItem {
   assignee: string;
   status: "todo" | "in_progress" | "paused" | "done";
   receipt?: string;
+  pendingReceiptId?: string;
+  /** Planned start (work item `scheduledAt` or plan task `startAt`). */
+  scheduledAt?: string;
+  dueAt?: string;
+  instructions?: string;
+  /** Titles of the tasks this one depends on. */
+  prerequisites?: string[];
 }
 
 export interface OutcomeRecord {
   id: string;
   title: string;
   ownerBotName: string;
-  status: "planning" | "contract_review" | "executing" | "pending_acceptance" | "accepted" | "rework";
+  status: string;
+  raw?: import("./outcome-wire").OutcomeWire;
+  prereviewTurnId?: string;
   dueDate: string;
   autoAcceptEnabled: boolean;
   contractVersion: number;
   contractSummary: string;
-  contractDiffAdded: string[];
-  contractDiffRemoved: string[];
   planningNotes: string[];
+  /** Short factual risks or material changes recorded on the proposal awaiting approval. */
+  decisionNotices?: string[];
   workItems: OutcomeWorkItem[];
   evidences: OutcomeEvidence[];
 }
 
 export interface OutcomeDecision {
+  contractRevision?: number;
+  optionIds?: string[];
   id: string;
   outcomeId: string;
   outcomeTitle: string;
@@ -2287,6 +2298,27 @@ export interface OutcomeAutoAcceptRuleView {
   enabled: boolean;
   matchCount: number;
   lastMatchedAt?: string | null;
+}
+
+export interface PluginWorkRecord {
+  id: string;
+  connectionId: string;
+  plugin: string;
+  agentType?: string | null;
+  botId?: string | null;
+  state: "working" | "waiting_owner" | "failed" | "completed" | "interrupted" | "ended" | "idle";
+  attention?: "permission" | "question" | "error" | null;
+  updatedAt: string;
+  summary: {
+    title?: string | null;
+    workspace?: string | null;
+    detail?: string | null;
+    requestRunId?: string | null;
+    outcomeId?: string | null;
+    revision?: number;
+    needsMeVisible?: boolean | null;
+    acknowledgedRevision?: number | null;
+  };
 }
 
 export interface CalendarFeedRecord {
