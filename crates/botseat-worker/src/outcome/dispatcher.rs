@@ -651,7 +651,7 @@ pub async fn dispatch_eligible_work_items(
                     .await?;
                     let _ = OutcomeRepo::update_work_item_progress_in_tx(&mut tx, wi.id, 100, None)
                         .await?;
-                    let _ = OutcomeRepo::recompute_standard_outcome_status_in_tx(
+                    let updated_outcome = OutcomeRepo::recompute_standard_outcome_status_in_tx(
                         &mut tx, outcome_id, actor_id,
                     )
                     .await?;
@@ -703,6 +703,70 @@ pub async fn dispatch_eligible_work_items(
                     JobQueueRepo::enqueue_deduped_in_tx(&mut tx, &next_dispatch).await?;
 
                     tx.commit().await?;
+
+                    // Spec 004.2 §2.3.4: Deliver `scheduled_once` deliverable reminders once
+                    // idempotently to `outcome.channel_id` (or target bot's DM fallback).
+                    if updated_outcome.kind == botseat_core::enums::OutcomeKind::ScheduledOnce
+                        && (wi.kind == "deliverable" || wi.plan_key.starts_with("deliver"))
+                    {
+                        let sender_bot_id = wi.bot_id.or(updated_outcome.lead_bot_id);
+                        let mut target_channel_id = updated_outcome.channel_id;
+                        if target_channel_id.is_none()
+                            && let Some(bid) = sender_bot_id
+                        {
+                            target_channel_id = sqlx::query_scalar::<_, Uuid>(
+                                r#"
+                                SELECT c.id
+                                FROM channels c
+                                INNER JOIN channel_members cm ON cm.channel_id = c.id
+                                WHERE c.kind = 'bot_dm' AND cm.bot_id = $1
+                                ORDER BY c.created_at ASC
+                                LIMIT 1
+                                "#,
+                            )
+                            .bind(bid)
+                            .fetch_optional(pool)
+                            .await
+                            .ok()
+                            .flatten();
+                        }
+                        if let Some(cid) = target_channel_id {
+                            let body_text = outputs
+                                .iter()
+                                .find_map(|o| {
+                                    o.content
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .or_else(|| {
+                                    updated_outcome
+                                        .summary
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| updated_outcome.title.clone());
+                            let idempotent_client_id = format!("scheduled_once:{}", wi.id);
+                            let _ = botseat_db::Spec005ChatRepo::new(pool.clone())
+                                .append_agent_message(
+                                    cid,
+                                    sender_bot_id,
+                                    None,
+                                    &body_text,
+                                    Some(&idempotent_client_id),
+                                    json!({
+                                        "outcomeId": outcome_id,
+                                        "workItemId": wi.id,
+                                        "kind": "scheduled_once",
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+
                     report.completed_work_item_ids.push(wi.id);
                 }
                 Ok(WorkItemExecutionOutcome::Failed { reason }) => {

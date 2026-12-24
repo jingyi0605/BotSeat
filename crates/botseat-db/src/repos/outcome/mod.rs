@@ -536,6 +536,90 @@ impl OutcomeRepo {
         let Some(outcome) = Self::get_outcome_in_tx(tx, outcome_id).await? else {
             return Err(DbError::Core(OutcomeErrors::outcome_not_found()));
         };
+        if outcome.kind == OutcomeKind::ScheduledOnce {
+            if matches!(
+                outcome.status.as_str(),
+                "cancelled" | "completed" | "failed"
+            ) {
+                return Ok(outcome);
+            }
+            let approved_rev_id: Option<Uuid> = sqlx::query_scalar(
+                r#"
+                SELECT id
+                FROM outcome_contract_revisions
+                WHERE outcome_id = $1 AND status = 'approved'
+                ORDER BY revision DESC
+                LIMIT 1
+                "#,
+            )
+            .bind(outcome_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(rev_id) = approved_rev_id else {
+                return Ok(outcome);
+            };
+            let statuses: Vec<String> = sqlx::query_scalar(
+                "SELECT status FROM outcome_work_items WHERE contract_revision_id = $1",
+            )
+            .bind(rev_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            let active: Vec<&str> = statuses
+                .iter()
+                .map(String::as_str)
+                .filter(|s| *s != "cancelled")
+                .collect();
+            if active.is_empty() {
+                return Ok(outcome);
+            }
+            let next_status = if active.iter().all(|s| *s == "completed") {
+                "completed"
+            } else if active.contains(&"failed")
+                && !active.iter().any(|s| matches!(*s, "queued" | "running"))
+            {
+                "failed"
+            } else {
+                return Ok(outcome);
+            };
+            if next_status == outcome.status {
+                return Ok(outcome);
+            }
+            let prev_status = outcome.status.clone();
+            let row = sqlx::query(
+                r#"
+                UPDATE outcomes
+                SET status = $2, updated_at = now()
+                WHERE id = $1
+                RETURNING id, owner_id, owner_user_id, enterprise_id, kind, status, urgency, executor,
+                          lead_bot_id, channel_id, title, summary, revision, current_contract_revision,
+                          due_at, accepted_at, brief_cache, metadata, created_at, updated_at, archived_at
+                "#,
+            )
+            .bind(outcome_id)
+            .bind(next_status)
+            .fetch_one(&mut **tx)
+            .await?;
+            let updated = row_to_outcome(&row)?;
+            Self::emit_outcome_event_in_tx(
+                tx,
+                &OutcomeEventMeta {
+                    internal_topic: event_topics::OUTCOME_STATUS_CHANGED,
+                    outcome_id,
+                    contract_revision: Some(updated.current_contract_revision),
+                    work_item_id: None,
+                    run_id: None,
+                    actor_id,
+                    correlation_id: None,
+                    idempotency_key: None,
+                    payload: json!({
+                        "previousStatus": prev_status,
+                        "status": next_status,
+                    }),
+                },
+            )
+            .await?;
+            return Ok(updated);
+        }
         if outcome.kind != OutcomeKind::Standard {
             return Ok(outcome);
         }

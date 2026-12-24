@@ -138,6 +138,34 @@ impl Spec005ChatRepo {
             return row_to_context_session(&row);
         }
 
+        let mut tx = self.pool.begin().await?;
+        let lock_key = format!("ctx_session:{bot_id}:{scope}:{scope_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await?;
+
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT id, bot_id, scope, scope_id, continuity, runtime_session_id, runtime_session_path,
+                   inference_provider, inference_model, compaction_epoch, last_archive_id,
+                   prompt_snapshot, compactions, file_states, created_at, updated_at
+            FROM context_sessions
+            WHERE bot_id = $1 AND scope = $2 AND scope_id = $3
+            ORDER BY created_at ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .bind(scope)
+        .bind(scope_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            tx.commit().await?;
+            return row_to_context_session(&row);
+        }
+
         let id = new_uuid_v7();
         let row = sqlx::query(
             r#"
@@ -155,9 +183,36 @@ impl Spec005ChatRepo {
         .bind(bot_id)
         .bind(scope)
         .bind(scope_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         row_to_context_session(&row)
+    }
+
+    /// Conditionally persist updated `prompt_snapshot` ONLY when the session is still at
+    /// `expected_epoch`, preventing cancelled or late turns from overwriting a newer Epoch
+    /// or a permanent-forget invalidation (`Spec 004.2` §4.2).
+    pub async fn update_context_session_prompt_snapshot_if_epoch(
+        &self,
+        session_id: Uuid,
+        expected_epoch: i32,
+        merged_snapshot: &Value,
+    ) -> Result<bool, DbError> {
+        let affected = sqlx::query(
+            r#"
+            UPDATE context_sessions
+            SET prompt_snapshot = $3,
+                updated_at = now()
+            WHERE id = $1 AND compaction_epoch = $2
+            "#,
+        )
+        .bind(session_id)
+        .bind(expected_epoch)
+        .bind(merged_snapshot)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
     }
 
     /// Atomically persist a context compaction archive: appends to `context_sessions.compactions`,

@@ -822,6 +822,21 @@ impl Spec005MemoryRepo {
         )
         .await?;
 
+        // Permanently invalidate frozen prompt snapshots & replay buffers for this bot so the
+        // forgotten plaintext can never be resent in any subsequent LLM request (`Spec 004.2` §6.4).
+        sqlx::query(
+            r#"
+            UPDATE context_sessions
+            SET compaction_epoch = compaction_epoch + 1,
+                prompt_snapshot = (prompt_snapshot - 'prefixFreeze' - 'sectionReceipts' - 'modelReplayLog'),
+                updated_at = now()
+            WHERE bot_id = $1
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
+
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -834,6 +849,85 @@ impl Spec005MemoryRepo {
                     "source": source,
                     "action": "forget",
                     "snapshotId": snap_id,
+                }),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(logical_id))
+    }
+
+    /// Permanently delete a shared `user`-scoped memory fact and invalidate frozen prompt snapshots
+    /// & replay logs across ALL bots owned by `owner_user_id` in the same transaction (`Spec 004.2` §6.4).
+    pub async fn forget_user_memory_fact(
+        &self,
+        owner_user_id: &str,
+        fact_id_or_logical: &str,
+        source: &str,
+    ) -> Result<Option<String>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let maybe_uuid = Uuid::parse_str(fact_id_or_logical).ok();
+        let row = sqlx::query(
+            r#"
+            SELECT id, logical_id
+            FROM memory_facts
+            WHERE owner_user_id = $1
+              AND scope = 'user'
+              AND ($2::uuid IS NOT NULL AND id = $2 OR logical_id = $3)
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(owner_user_id)
+        .bind(maybe_uuid)
+        .bind(fact_id_or_logical)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let logical_id: String = row.try_get("logical_id")?;
+
+        sqlx::query(
+            "DELETE FROM memory_facts WHERE owner_user_id = $1 AND scope = 'user' AND logical_id = $2",
+        )
+        .bind(owner_user_id)
+        .bind(&logical_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let rev_scope = memory_revision_scope(MemoryScope::User, None, owner_user_id);
+        let new_rev = bump_memory_revision_in_tx(&mut tx, &rev_scope).await?;
+
+        // Invalidate frozen snapshots & replay logs across EVERY bot owned by this user so the
+        // permanently forgotten shared fact can never be resent in any subsequent LLM request.
+        sqlx::query(
+            r#"
+            UPDATE context_sessions
+            SET compaction_epoch = compaction_epoch + 1,
+                prompt_snapshot = (prompt_snapshot - 'prefixFreeze' - 'sectionReceipts' - 'modelReplayLog'),
+                updated_at = now()
+            WHERE bot_id IN (SELECT id FROM bots WHERE owner_user_id = $1)
+            "#,
+        )
+        .bind(owner_user_id)
+        .execute(&mut *tx)
+        .await?;
+
+        EventLogRepo::append_in_tx(
+            &mut tx,
+            &NewEvent {
+                topic: event_topics::MEMORY_CHANGED.to_owned(),
+                entity_id: Some(owner_user_id.to_owned()),
+                payload: json!({
+                    "ownerUserId": owner_user_id,
+                    "scope": "user",
+                    "revision": new_rev,
+                    "source": source,
+                    "action": "forget",
                 }),
             },
         )
@@ -864,6 +958,20 @@ impl Spec005MemoryRepo {
             .bind(bot_id)
             .execute(&mut *tx)
             .await?;
+
+        // Permanently invalidate frozen prompt snapshots & replay buffers for this bot (`Spec 004.2` §6.4).
+        sqlx::query(
+            r#"
+            UPDATE context_sessions
+            SET compaction_epoch = compaction_epoch + 1,
+                prompt_snapshot = (prompt_snapshot - 'prefixFreeze' - 'sectionReceipts' - 'modelReplayLog'),
+                updated_at = now()
+            WHERE bot_id = $1
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await?;
 
         let rev_scope = memory_revision_scope(MemoryScope::Agent, Some(bot_id), owner_user_id);
         let new_rev = bump_memory_revision_in_tx(&mut tx, &rev_scope).await?;

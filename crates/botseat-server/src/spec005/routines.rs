@@ -14,6 +14,7 @@ use botseat_core::SpacePolicyGuard;
 use botseat_core::enums::{
     BotStatus, EnterpriseLifecycle, RoutineExecutionKind, RoutineScheduleKind, SettingsNamespace,
 };
+use botseat_core::ids::new_uuid_v7;
 use botseat_core::ids::sha256_hex;
 use botseat_core::models::AutomationWebhook;
 use botseat_core::routine::{
@@ -124,6 +125,259 @@ async fn verify_routine_owner(
     Ok(routine)
 }
 
+/// Generate a deterministic non-empty slug for a routine, falling back to `routine-<hex>`
+/// when the name contains no ASCII alphanumerics (e.g. Chinese names like "每日新闻早报").
+pub fn normalize_routine_slug(raw_name: &str, fallback_seed: Uuid) -> String {
+    let ascii = botseat_db::normalize_skill_slug(raw_name);
+    if !ascii.is_empty() {
+        return ascii;
+    }
+    let hex = fallback_seed.simple().to_string();
+    format!("routine-{}", &hex[..8])
+}
+
+/// Ensure a routine slug is unique within `bot_id`'s existing routines.
+pub async fn deduplicate_bot_routine_slug(
+    repo: &Spec005RoutineRepo,
+    bot_id: Option<Uuid>,
+    base_slug: &str,
+) -> Result<String, ApiError> {
+    let Some(bid) = bot_id else {
+        return Ok(base_slug.to_owned());
+    };
+    let existing = repo.list_bot_routines(bid).await?;
+    if !existing.iter().any(|r| r.slug == base_slug) {
+        return Ok(base_slug.to_owned());
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base_slug}-{n}");
+        if !existing.iter().any(|r| r.slug == candidate) {
+            return Ok(candidate);
+        }
+    }
+    let suffix = &new_uuid_v7().simple().to_string()[..6];
+    Ok(format!("{base_slug}-{suffix}"))
+}
+
+/// Check whether a trigger config (single object, `group`, or bare array) contains a webhook trigger.
+pub fn trigger_contains_webhook(trigger_cfg: &Value) -> bool {
+    if let Some(arr) = trigger_cfg.as_array() {
+        return arr.iter().any(trigger_contains_webhook);
+    }
+    if trigger_cfg.get("type").and_then(Value::as_str) == Some("webhook") {
+        return true;
+    }
+    if trigger_cfg.get("type").and_then(Value::as_str) == Some("group")
+        && let Some(listeners) = trigger_cfg.get("listeners").and_then(Value::as_array)
+    {
+        return listeners.iter().any(trigger_contains_webhook);
+    }
+    false
+}
+
+/// Parsed result of a `schedule` string from `UpdateRoutine`, including an optional
+/// pinned IANA timezone extracted from a leading `CRON_TZ=<IANA zone> ` (or `TZ=<IANA zone> `) prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRoutineSchedule {
+    pub schedule_kind: RoutineScheduleKind,
+    pub cron_expression: Option<String>,
+    pub interval_seconds: Option<i32>,
+    pub pinned_timezone: Option<String>,
+}
+
+/// Strip an optional leading `CRON_TZ=<IANA zone> ` or `TZ=<IANA zone> ` prefix from a schedule string.
+fn split_cron_tz_prefix(raw: &str) -> Result<(Option<String>, &str), ApiError> {
+    let trimmed = raw.trim();
+    let rest_after_key = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("CRON_TZ=") {
+        Some(&trimmed[8..])
+    } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("TZ=") {
+        Some(&trimmed[3..])
+    } else {
+        None
+    };
+    let Some(after_eq) = rest_after_key else {
+        return Ok((None, trimmed));
+    };
+    let Some(ws_idx) = after_eq.find(char::is_whitespace) else {
+        return Err(ApiError::bad_request(
+            "invalid_schedule",
+            format!(
+                "CRON_TZ prefix in '{trimmed}' must be followed by a space and a cron expression (e.g. 'CRON_TZ=Asia/Shanghai 0 8 * * *')"
+            ),
+        ));
+    };
+    let tz_token = after_eq[..ws_idx]
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+    let expr_part = after_eq[ws_idx..].trim();
+    if tz_token.is_empty() || expr_part.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_schedule",
+            format!(
+                "Invalid CRON_TZ schedule '{trimmed}' (expected e.g. 'CRON_TZ=Asia/Shanghai 0 8 * * *')"
+            ),
+        ));
+    }
+    Ok((Some(tz_token.to_owned()), expr_part))
+}
+
+/// Parse a `schedule` string from `UpdateRoutine` into a `ParsedRoutineSchedule`.
+/// Supports optional `CRON_TZ=<IANA zone> ` prefix, 5-field cron, `@hourly`, `@daily`, `@weekly`,
+/// `@monthly`, and `@every <N><s|m|h|d>`.
+/// Rejects one-time fixed ISO dates and guides the caller to `CreateOutcome(kind="scheduled_once")`.
+pub fn parse_routine_schedule_str(raw: &str) -> Result<ParsedRoutineSchedule, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_schedule",
+            "schedule must not be empty",
+        ));
+    }
+    let (pinned_timezone, expr_trimmed) = split_cron_tz_prefix(trimmed)?;
+
+    // Reject one-time fixed ISO/date timestamps (e.g. 2026-12-25T15:00:00Z or 2026-12-25 15:00)
+    if chrono::DateTime::parse_from_rfc3339(expr_trimmed).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(expr_trimmed, "%Y-%m-%d %H:%M").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(expr_trimmed, "%Y-%m-%d %H:%M:%S").is_ok()
+        || chrono::NaiveDate::parse_from_str(expr_trimmed, "%Y-%m-%d").is_ok()
+    {
+        return Err(ApiError::bad_request(
+            "one_time_schedule_not_allowed",
+            "One-time fixed-date schedules are not supported by UpdateRoutine. Use CreateOutcome with kind='scheduled_once' and a future RFC3339 scheduledAt instead.",
+        ));
+    }
+    let lower = expr_trimmed.to_lowercase();
+    match lower.as_str() {
+        "@hourly" => {
+            return Ok(ParsedRoutineSchedule {
+                schedule_kind: RoutineScheduleKind::Cron,
+                cron_expression: Some("0 * * * *".to_owned()),
+                interval_seconds: None,
+                pinned_timezone,
+            });
+        }
+        "@daily" | "@midnight" => {
+            return Ok(ParsedRoutineSchedule {
+                schedule_kind: RoutineScheduleKind::Cron,
+                cron_expression: Some("0 0 * * *".to_owned()),
+                interval_seconds: None,
+                pinned_timezone,
+            });
+        }
+        "@weekly" => {
+            return Ok(ParsedRoutineSchedule {
+                schedule_kind: RoutineScheduleKind::Cron,
+                cron_expression: Some("0 0 * * 0".to_owned()),
+                interval_seconds: None,
+                pinned_timezone,
+            });
+        }
+        "@monthly" => {
+            return Ok(ParsedRoutineSchedule {
+                schedule_kind: RoutineScheduleKind::Cron,
+                cron_expression: Some("0 0 1 * *".to_owned()),
+                interval_seconds: None,
+                pinned_timezone,
+            });
+        }
+        _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix("@every") {
+        let spec = rest.trim();
+        let (num_part, unit) = spec
+            .rfind(|c: char| c.is_ascii_digit())
+            .map(|idx| (&spec[..=idx], spec[idx + 1..].trim()))
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "invalid_interval",
+                    format!("Invalid @every interval '{trimmed}' (expected e.g. '@every 30m' or '@every 2h')"),
+                )
+            })?;
+        let amount: i64 = num_part.parse().map_err(|_| {
+            ApiError::bad_request(
+                "invalid_interval",
+                format!("Invalid @every number '{trimmed}'"),
+            )
+        })?;
+        let mult: i64 = match unit {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "d" | "day" | "days" => 86_400,
+            _ => {
+                return Err(ApiError::bad_request(
+                    "invalid_interval",
+                    format!("Unsupported @every unit '{unit}' in '{trimmed}'"),
+                ));
+            }
+        };
+        let secs = i32::try_from(amount.saturating_mul(mult)).unwrap_or(i32::MAX);
+        let validated = validate_interval_seconds(secs)?;
+        return Ok(ParsedRoutineSchedule {
+            schedule_kind: RoutineScheduleKind::Interval,
+            cron_expression: None,
+            interval_seconds: Some(validated),
+            pinned_timezone,
+        });
+    }
+    Ok(ParsedRoutineSchedule {
+        schedule_kind: RoutineScheduleKind::Cron,
+        cron_expression: Some(expr_trimmed.to_owned()),
+        interval_seconds: None,
+        pinned_timezone,
+    })
+}
+
+/// Recompute the next future run timestamp (`> now`) for an existing routine (used on resume/update).
+pub async fn recompute_routine_next_run_at(
+    pool: &sqlx::PgPool,
+    routine: &botseat_core::models::Routine,
+) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
+    match routine.schedule_kind {
+        RoutineScheduleKind::Cron => {
+            let cal_repo = Spec005CalendarRepo::new(pool.clone());
+            let tz = match routine
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(t) => t.to_owned(),
+                None => cal_repo.effective_owner_time_zone().await?,
+            };
+            let exprs: Vec<String> = routine
+                .trigger_config
+                .get("schedules")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .or_else(|| routine.cron_expression.clone().map(|c| vec![c]))
+                .unwrap_or_default();
+            if exprs.is_empty() {
+                return Ok(None);
+            }
+            let now_local = cal_repo.utc_to_local_naive(Utc::now(), &tz).await?;
+            let parsed = validate_cron_schedules(&exprs, now_local)?;
+            let next_local = compute_next_cron_naive(&parsed, now_local);
+            match next_local {
+                Some(nl) => Ok(Some(cal_repo.local_naive_to_utc(nl, &tz).await?)),
+                None => Ok(None),
+            }
+        }
+        RoutineScheduleKind::Interval => {
+            let secs = validate_interval_seconds(routine.interval_seconds.unwrap_or(300))?;
+            Ok(Some(Utc::now() + Duration::seconds(i64::from(secs))))
+        }
+        RoutineScheduleKind::Event => Ok(None),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRoutineRequest {
@@ -231,12 +485,14 @@ async fn create_routine_common(
         RoutineScheduleKind::Event => (None, None, None),
     };
 
-    let slug = req
+    let base_slug = req
         .slug
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| botseat_db::normalize_skill_slug(&req.name));
+        .map(|s| normalize_routine_slug(&s, new_uuid_v7()))
+        .unwrap_or_else(|| normalize_routine_slug(&req.name, new_uuid_v7()));
 
     let r_repo = Spec005RoutineRepo::new(state.pool.clone());
+    let slug = deduplicate_bot_routine_slug(&r_repo, bot_id, &base_slug).await?;
     let routine = r_repo
         .create_routine(&CreateRoutineInput {
             bot_id,
@@ -256,11 +512,9 @@ async fn create_routine_common(
         })
         .await?;
 
-    // If generic `{ "type": "webhook" }` event trigger, automatically provision dedicated Bearer webhook
+    // If generic `{ "type": "webhook" }` event trigger (single or inside group/array), auto-provision Bearer webhook
     let mut webhook_id = None;
-    if schedule_kind == RoutineScheduleKind::Event
-        && trigger_config.get("type").and_then(Value::as_str) == Some("webhook")
-    {
+    if schedule_kind == RoutineScheduleKind::Event && trigger_contains_webhook(&trigger_config) {
         let raw_token = generate_random_secret_token()?;
         let source_kind = validate_webhook_source_kind(
             trigger_config
@@ -571,10 +825,11 @@ pub async fn resume_routine(
     Extension(auth): Extension<AuthContext>,
     Path(routine_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
-    let _ = verify_routine_owner(&state, &auth, routine_id).await?;
+    let existing = verify_routine_owner(&state, &auth, routine_id).await?;
+    let next_run = recompute_routine_next_run_at(&state.pool, &existing).await?;
     let repo = Spec005RoutineRepo::new(state.pool.clone());
     let updated = repo
-        .set_routine_enabled(routine_id, true)
+        .set_routine_enabled_with_next_run(routine_id, true, Some(next_run))
         .await?
         .ok_or_else(|| ApiError::not_found("routine_not_found", "Routine not found"))?;
     state.wakeup.notify();

@@ -21,7 +21,8 @@ use botseat_core::chat::{
 };
 use botseat_core::enums::{
     BotStatus, BotTodoStatus, ChannelKind, EnterpriseLifecycle, GroupMode, GroupTaskStatus,
-    MemoryScope, MemoryTier, MemoryVisibility, SpaceType,
+    MemoryScope, MemoryTier, MemoryVisibility, OutcomeKind, PluginConnectionStatus,
+    PluginInstallationStatus, RoutineScheduleKind, SpaceType,
 };
 use botseat_core::group::{
     DelegationAssignmentInput, GroupGoalReviewDecision, GroupGoalStatus, GroupTaskAction,
@@ -33,14 +34,20 @@ use botseat_core::memory::{
     validate_retire_reason,
 };
 use botseat_core::model_governance::{UsagePeriod, validate_tz_offset_minutes};
-use botseat_core::models::Bot;
+use botseat_core::models::{Bot, Outcome, PluginConnection, PluginInstallation};
+use botseat_core::outcome::{
+    CreateOutcomeValidation, initial_status_for_kind, validate_create_outcome,
+};
+use botseat_core::routine::{compute_next_cron_naive, validate_cron_schedules};
 use botseat_core::subagent::{
     build_parent_tool_reminder, normalize_subagent_type, parent_only_tools_for,
 };
+use botseat_core::tool_contracts::ToolContractRegistry;
 use botseat_db::{
-    AddMemoryInput, BotRepo, ModelUsageRepo, RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo,
-    Spec005ChatRepo, Spec005GroupRepo, Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo,
-    UpdateBotParams, UpdateRoutineInput,
+    AddMemoryInput, BotRepo, CreateRoutineInput, ModelUsageRepo, OutcomeEventMeta, OutcomeRepo,
+    RuntimeRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo, Spec005GroupRepo,
+    Spec005MemoryRepo, Spec005RoutineRepo, Spec005SkillRepo, Spec010PluginRepo, UpdateBotParams,
+    UpdateRoutineInput,
 };
 use botseat_messaging::{inspect_image_for_vision, process_avatar_image};
 use chrono::{DateTime, Utc};
@@ -1214,18 +1221,70 @@ pub async fn post_internal_tool_call(
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|s| Some(s.to_owned()));
             let description = req
                 .arguments
                 .get("description")
                 .and_then(Value::as_str)
                 .map(|s| Some(s.to_owned()));
-            if name.is_some() || description.is_some() {
+            let icon = req
+                .arguments
+                .get("avatar_shape")
+                .or_else(|| req.arguments.get("icon"))
+                .and_then(Value::as_str)
+                .map(|s| Some(s.to_owned()));
+            let color = req
+                .arguments
+                .get("avatar_color")
+                .or_else(|| req.arguments.get("color"))
+                .and_then(Value::as_str)
+                .map(|s| Some(s.to_owned()));
+            let notify_level = req
+                .arguments
+                .get("notify_on_updates")
+                .and_then(Value::as_bool)
+                .map(|v| {
+                    if v {
+                        "all".to_owned()
+                    } else {
+                        "muted".to_owned()
+                    }
+                });
+            let drafting_disabled = req
+                .arguments
+                .get("drafting_disabled")
+                .and_then(Value::as_bool);
+            let preferences = drafting_disabled.map(|disabled| {
+                let mut prefs = bot.preferences.clone();
+                if let Some(obj) = prefs.as_object_mut() {
+                    obj.insert("draftingDisabled".to_owned(), json!(disabled));
+                }
+                prefs
+            });
+
+            if name.is_some()
+                || title.is_some()
+                || description.is_some()
+                || icon.is_some()
+                || color.is_some()
+                || notify_level.is_some()
+                || preferences.is_some()
+            {
                 let _ = bot_repo
                     .update_bot(
                         bot.id,
                         &UpdateBotParams {
                             name,
+                            title,
                             description,
+                            icon,
+                            color,
+                            notify_level,
+                            preferences,
                             ..Default::default()
                         },
                     )
@@ -1706,10 +1765,20 @@ pub async fn post_internal_tool_call(
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or("add");
+            // OutcomeGo compatibility: `type` can be `profile | journal | shared_profile | shared_journal`.
+            let OutcomeGo_type = req.arguments.get("type").and_then(Value::as_str);
+            let (inferred_scope, inferred_tier) = match OutcomeGo_type {
+                Some("shared_profile") => (Some("user"), Some("profile")),
+                Some("shared_journal") => (Some("user"), Some("log")),
+                Some("profile") => (Some("agent"), Some("profile")),
+                Some("journal") => (Some("agent"), Some("log")),
+                _ => (None, None),
+            };
             let scope_str = req
                 .arguments
                 .get("scope")
                 .and_then(Value::as_str)
+                .or(inferred_scope)
                 .unwrap_or("agent");
             let scope: MemoryScope = scope_str.parse()?;
             if let Err(err) =
@@ -1783,9 +1852,15 @@ pub async fn post_internal_tool_call(
                         .or_else(|| req.arguments.get("logicalId"))
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let erased = mem_repo
-                        .forget_memory_fact(bot.id, target, source, req.run_id, None)
-                        .await?;
+                    let erased = if scope == MemoryScope::User {
+                        mem_repo
+                            .forget_user_memory_fact(&bot.owner_user_id, target, source)
+                            .await?
+                    } else {
+                        mem_repo
+                            .forget_memory_fact(bot.id, target, source, req.run_id, None)
+                            .await?
+                    };
                     state.wakeup.notify();
                     Ok(Json(json!({ "ok": true, "erasedLogicalId": erased })))
                 }
@@ -1806,6 +1881,7 @@ pub async fn post_internal_tool_call(
                         .arguments
                         .get("tier")
                         .and_then(Value::as_str)
+                        .or(inferred_tier)
                         .map(|raw| parse_tier(Some(raw)))
                         .transpose()?;
                     if scope == MemoryScope::Agent {
@@ -1904,7 +1980,12 @@ pub async fn post_internal_tool_call(
                                 "UpdateMemory requires a non-empty fact",
                             )
                         })?;
-                    let tier = parse_tier(req.arguments.get("tier").and_then(Value::as_str))?;
+                    let tier = parse_tier(
+                        req.arguments
+                            .get("tier")
+                            .and_then(Value::as_str)
+                            .or(inferred_tier),
+                    )?;
                     let vis: MemoryVisibility = req
                         .arguments
                         .get("visibilityClass")
@@ -1949,9 +2030,14 @@ pub async fn post_internal_tool_call(
         }
 
         // --------------------------------------------------------------------
-        // Bot Internal Todos (`TodoWrite` -> `09 bot_todo_items`)
+        // Bot Internal Todos (`TodoWrite` -> `09 bot_todo_items`, supports `merge`)
         // --------------------------------------------------------------------
         "TodoWrite" => {
+            let merge = req
+                .arguments
+                .get("merge")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let raw_items = req
                 .arguments
                 .get("todos")
@@ -1977,49 +2063,240 @@ pub async fn post_internal_tool_call(
                     .parse()?;
                 parsed.push((id, content, status));
             }
-            let saved = bot_repo.replace_bot_todos(bot.id, &parsed).await?;
+            let effective_list = if merge {
+                let existing = bot_repo.list_bot_todos(bot.id).await?;
+                let mut merged: Vec<(String, String, BotTodoStatus)> = existing
+                    .into_iter()
+                    .map(|t| (t.id, t.content, t.status))
+                    .collect();
+                for (id, content, status) in parsed {
+                    if let Some(slot) = merged.iter_mut().find(|(eid, _, _)| eid == &id) {
+                        if !content.trim().is_empty() {
+                            slot.1 = content;
+                        }
+                        slot.2 = status;
+                    } else {
+                        merged.push((id, content, status));
+                    }
+                }
+                merged
+            } else {
+                parsed
+            };
+            let saved = bot_repo.replace_bot_todos(bot.id, &effective_list).await?;
             state.wakeup.notify();
             Ok(Json(json!({ "ok": true, "todos": saved })))
         }
 
         // --------------------------------------------------------------------
-        // Skills & Routines (`UpdateSkill`, `UpdateRoutine`)
+        // Skills & Routines (`ReadSkill`, `UpdateSkill`, `UpdateRoutine`)
         // --------------------------------------------------------------------
-        "UpdateSkill" => {
-            let slug = req
+        "ReadSkill" => {
+            let needle = req
                 .arguments
                 .get("slug")
-                .or_else(|| req.arguments.get("name"))
+                .or_else(|| req.arguments.get("id"))
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            let name = req
-                .arguments
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(slug);
-            let body = req
-                .arguments
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let shared = req
-                .arguments
-                .get("shared")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_request", "ReadSkill requires 'slug' or 'id'")
+                })?;
+
+            if let Some(managed) = ToolContractRegistry::global().managed_skill(needle) {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "skill": {
+                        "id": managed.id,
+                        "slug": managed.id,
+                        "name": managed.name,
+                        "scope": "managed",
+                        "readOnly": true,
+                        "description": managed.description,
+                        "body": managed.content,
+                    }
+                })));
+            }
+
             let skill_repo = Spec005SkillRepo::new(state.pool.clone());
             let skill = skill_repo
-                .create_skill(
-                    if shared { None } else { Some(bot.id) },
-                    slug,
-                    name,
-                    req.arguments.get("description").and_then(Value::as_str),
-                    &json!({}),
-                    body,
-                    None,
-                )
-                .await?;
-            Ok(Json(json!({ "ok": true, "skill": skill })))
+                .find_skill_for_bot(bot.id, needle)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "skill_not_found",
+                        format!("Skill '{needle}' was not found in managed or saved skills"),
+                    )
+                })?;
+            let scope = if skill.source_plugin_id.is_some() {
+                "plugin"
+            } else if skill.bot_id.is_none() {
+                "shared"
+            } else {
+                "private"
+            };
+            Ok(Json(json!({
+                "ok": true,
+                "skill": {
+                    "id": skill.id,
+                    "slug": skill.slug,
+                    "name": skill.name,
+                    "scope": scope,
+                    "readOnly": skill.source_plugin_id.is_some(),
+                    "description": skill.description,
+                    "body": skill.body,
+                }
+            })))
+        }
+
+        "UpdateSkill" => {
+            let action = req
+                .arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("write");
+            let id_or_slug = req
+                .arguments
+                .get("id")
+                .or_else(|| req.arguments.get("slug"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Strictly protect managed skills from edits or deletion.
+            if let Some(target) = id_or_slug
+                && ToolContractRegistry::global()
+                    .managed_skill(target)
+                    .is_some()
+            {
+                return Err(ApiError::forbidden(
+                    "managed_skill_read_only",
+                    format!(
+                        "Managed skill '{target}' is read-only and cannot be modified or deleted"
+                    ),
+                ));
+            }
+
+            let skill_repo = Spec005SkillRepo::new(state.pool.clone());
+            match action {
+                "delete" => {
+                    let target = id_or_slug.ok_or_else(|| {
+                        ApiError::bad_request(
+                            "invalid_request",
+                            "UpdateSkill(delete) requires 'id' or 'slug'",
+                        )
+                    })?;
+                    let existing = skill_repo
+                        .find_skill_for_bot(bot.id, target)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiError::not_found(
+                                "skill_not_found",
+                                format!("Skill '{target}' not found"),
+                            )
+                        })?;
+                    let deleted = skill_repo.delete_custom_skill(existing.id).await?;
+                    state.wakeup.notify();
+                    Ok(Json(json!({
+                        "ok": deleted,
+                        "deletedId": existing.id,
+                        "slug": existing.slug,
+                    })))
+                }
+                "write" | "create" | "update" => {
+                    let raw_name = req
+                        .arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let body = req
+                        .arguments
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let desc = req.arguments.get("description").and_then(Value::as_str);
+
+                    // If caller explicitly supplied `id` (or matching existing slug), update in place.
+                    if let Some(target) = id_or_slug
+                        && let Some(existing) =
+                            skill_repo.find_skill_for_bot(bot.id, target).await?
+                    {
+                        let updated = skill_repo
+                            .update_skill(existing.id, raw_name, desc.map(Some), None, body)
+                            .await?
+                            .ok_or_else(|| {
+                                ApiError::not_found("skill_not_found", "Skill not found")
+                            })?;
+                        state.wakeup.notify();
+                        return Ok(Json(json!({
+                            "ok": true,
+                            "updated": true,
+                            "skill": updated,
+                        })));
+                    }
+
+                    let name = raw_name.or(id_or_slug).ok_or_else(|| {
+                        ApiError::bad_request(
+                            "invalid_skill",
+                            "UpdateSkill(write) requires 'name' or 'slug'",
+                        )
+                    })?;
+                    let body_text = body.ok_or_else(|| {
+                        ApiError::bad_request(
+                            "invalid_skill",
+                            "UpdateSkill(write) requires non-empty 'body'",
+                        )
+                    })?;
+                    if let Some(dup) = skill_repo.find_skill_by_name_in_scope(bot.id, name).await? {
+                        return Err(ApiError::conflict(
+                            "skill_name_exists",
+                            format!(
+                                "A skill named '{}' already exists (id: {}, slug: '{}'). Pass its id or slug to rewrite it instead of duplicating.",
+                                dup.name, dup.id, dup.slug
+                            ),
+                        ));
+                    }
+                    let raw_slug = req
+                        .arguments
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(name);
+                    let ascii_slug = botseat_db::normalize_skill_slug(raw_slug);
+                    let effective_slug = if ascii_slug.is_empty() {
+                        format!("skill-{}", &new_uuid_v7().simple().to_string()[..8])
+                    } else {
+                        ascii_slug
+                    };
+                    let shared = req
+                        .arguments
+                        .get("shared")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let skill = skill_repo
+                        .create_skill(
+                            if shared { None } else { Some(bot.id) },
+                            &effective_slug,
+                            name,
+                            desc,
+                            &json!({}),
+                            body_text,
+                            None,
+                        )
+                        .await?;
+                    state.wakeup.notify();
+                    Ok(Json(json!({ "ok": true, "created": true, "skill": skill })))
+                }
+                other => Err(ApiError::bad_request(
+                    "invalid_action",
+                    format!(
+                        "Unsupported UpdateSkill action '{other}' (expected 'write' or 'delete')"
+                    ),
+                )),
+            }
         }
 
         "UpdateRoutine" => {
@@ -2031,33 +2308,540 @@ pub async fn post_internal_tool_call(
                 );
                 SpacePolicyGuard::check_model_config_write(&ctx)?;
             }
-            let routine_id = req
+
+            let action = req
                 .arguments
-                .get("routineId")
+                .get("action")
                 .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or_else(|| ApiError::bad_request("invalid_request", "routineId required"))?;
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    // Legacy `{ routineId, name?, prompt? }` compatibility -> default to `update`
+                    if req.arguments.get("routineId").is_some() || req.arguments.get("id").is_some()
+                    {
+                        "update".to_owned()
+                    } else {
+                        "list".to_owned()
+                    }
+                });
+
             let r_repo = Spec005RoutineRepo::new(state.pool.clone());
-            let updated = r_repo
-                .update_routine(
-                    routine_id,
-                    &UpdateRoutineInput {
+            let resolve_bot_routine = |target_raw: &str| {
+                let target = target_raw.trim().to_owned();
+                let r_repo_ref = r_repo.clone();
+                let bot_id = bot.id;
+                async move {
+                    if let Ok(uid) = Uuid::parse_str(&target) {
+                        let Some(r) = r_repo_ref.get_routine(uid).await? else {
+                            return Err(ApiError::not_found(
+                                "routine_not_found",
+                                format!("Routine '{uid}' not found"),
+                            ));
+                        };
+                        if r.bot_id != Some(bot_id) && r.executor_bot_id != Some(bot_id) {
+                            return Err(ApiError::forbidden(
+                                "routine_forbidden",
+                                "Routine does not belong to this bot",
+                            ));
+                        }
+                        return Ok(r);
+                    }
+                    let matches = r_repo_ref
+                        .find_bot_routines_by_slug(bot_id, &target)
+                        .await?;
+                    match matches.len() {
+                        0 => Err(ApiError::not_found(
+                            "routine_not_found",
+                            format!("Routine '{target}' not found for this bot"),
+                        )),
+                        1 => Ok(matches.into_iter().next().unwrap()),
+                        _ => {
+                            let ids: Vec<String> = matches
+                                .iter()
+                                .map(|r| format!("{} ({})", r.id, r.name))
+                                .collect();
+                            Err(ApiError::conflict(
+                                "slug_ambiguous",
+                                format!(
+                                    "Multiple routines share slug '{target}': {}. Specify the exact UUID.",
+                                    ids.join(", ")
+                                ),
+                            ))
+                        }
+                    }
+                }
+            };
+
+            match action.as_str() {
+                "list" => {
+                    let routines = r_repo.list_bot_routines(bot.id).await?;
+                    Ok(Json(json!({
+                        "ok": true,
+                        "count": routines.len(),
+                        "routines": routines,
+                    })))
+                }
+                "get" => {
+                    let target = req
+                        .arguments
+                        .get("id")
+                        .or_else(|| req.arguments.get("routineId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let Some(target) = target else {
+                        let routines = r_repo.list_bot_routines(bot.id).await?;
+                        return Ok(Json(json!({
+                            "ok": true,
+                            "count": routines.len(),
+                            "routines": routines,
+                        })));
+                    };
+                    let routine = resolve_bot_routine(target).await?;
+                    let executions = r_repo.list_executions(routine.id, 5).await?;
+                    Ok(Json(json!({
+                        "ok": true,
+                        "routine": routine,
+                        "recentExecutions": executions,
+                    })))
+                }
+                "create" => {
+                    let name = req
+                        .arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(create) requires non-empty 'name'",
+                            )
+                        })?;
+                    let prompt = req
+                        .arguments
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(create) requires non-empty 'prompt'",
+                            )
+                        })?;
+                    let schedule_opt = req
+                        .arguments
+                        .get("schedule")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let trigger_opt = req.arguments.get("trigger").filter(|v| !v.is_null());
+                    if schedule_opt.is_some() && trigger_opt.is_some() {
+                        return Err(ApiError::bad_request(
+                            "invalid_request",
+                            "Pass either 'schedule' or 'trigger', never both",
+                        ));
+                    }
+                    if schedule_opt.is_none() && trigger_opt.is_none() {
+                        return Err(ApiError::bad_request(
+                            "invalid_request",
+                            "UpdateRoutine(create) requires either 'schedule' or 'trigger'",
+                        ));
+                    }
+
+                    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+                    let enabled = req
+                        .arguments
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let explicit_tz_arg = req
+                        .arguments
+                        .get("timezone")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+
+                    let mut effective_tz = cal_repo.effective_owner_time_zone().await?;
+                    let mut timezone_mode = "user".to_owned();
+
+                    let (schedule_kind, cron_expr, interval_secs, trigger_config, next_run_at) =
+                        if let Some(raw_sched) = schedule_opt {
+                            let parsed_sched =
+                                crate::spec005::routines::parse_routine_schedule_str(raw_sched)?;
+                            if let Some(tz) = parsed_sched.pinned_timezone.or(explicit_tz_arg) {
+                                if !cal_repo.validate_iana_timezone(&tz).await? {
+                                    return Err(ApiError::bad_request(
+                                        "invalid_time_zone",
+                                        format!("Unrecognized IANA timezone '{tz}'"),
+                                    ));
+                                }
+                                effective_tz = tz;
+                                timezone_mode = "fixed".to_owned();
+                            }
+                            match parsed_sched.schedule_kind {
+                                RoutineScheduleKind::Cron => {
+                                    let expr = parsed_sched.cron_expression.unwrap();
+                                    let now_local = cal_repo
+                                        .utc_to_local_naive(Utc::now(), &effective_tz)
+                                        .await?;
+                                    let parsed = validate_cron_schedules(
+                                        std::slice::from_ref(&expr),
+                                        now_local,
+                                    )?;
+                                    let next_local = compute_next_cron_naive(&parsed, now_local);
+                                    let next_utc = match next_local {
+                                        Some(nl) => Some(
+                                            cal_repo.local_naive_to_utc(nl, &effective_tz).await?,
+                                        ),
+                                        None => None,
+                                    };
+                                    (
+                                        RoutineScheduleKind::Cron,
+                                        Some(expr.clone()),
+                                        None,
+                                        json!({ "schedules": [expr] }),
+                                        next_utc,
+                                    )
+                                }
+                                RoutineScheduleKind::Interval => {
+                                    let secs = parsed_sched.interval_seconds.unwrap_or(300);
+                                    (
+                                        RoutineScheduleKind::Interval,
+                                        None,
+                                        Some(secs),
+                                        json!({}),
+                                        Some(
+                                            Utc::now() + chrono::Duration::seconds(i64::from(secs)),
+                                        ),
+                                    )
+                                }
+                                RoutineScheduleKind::Event => {
+                                    (RoutineScheduleKind::Event, None, None, json!({}), None)
+                                }
+                            }
+                        } else {
+                            let trig = trigger_opt.unwrap().clone();
+                            (RoutineScheduleKind::Event, None, None, trig, None)
+                        };
+
+                    let base_slug =
+                        crate::spec005::routines::normalize_routine_slug(name, new_uuid_v7());
+                    let slug = crate::spec005::routines::deduplicate_bot_routine_slug(
+                        &r_repo,
+                        Some(bot.id),
+                        &base_slug,
+                    )
+                    .await?;
+                    let target_channel_id = effective_channel_id;
+                    let created = r_repo
+                        .create_routine(&CreateRoutineInput {
+                            bot_id: Some(bot.id),
+                            channel_id: target_channel_id,
+                            executor_bot_id: Some(bot.id),
+                            slug,
+                            name: name.to_owned(),
+                            prompt: prompt.to_owned(),
+                            schedule_kind,
+                            cron_expression: cron_expr,
+                            interval_seconds: interval_secs,
+                            timezone_mode,
+                            timezone: Some(effective_tz),
+                            trigger_config: trigger_config.clone(),
+                            enabled,
+                            next_run_at,
+                        })
+                        .await?;
+
+                    let mut webhook_configured = false;
+                    let mut webhook_id = None;
+                    if schedule_kind == RoutineScheduleKind::Event
+                        && crate::spec005::routines::trigger_contains_webhook(&trigger_config)
+                    {
+                        let raw_key = req
+                            .arguments
+                            .get("webhook")
+                            .and_then(|w| w.get("key"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                format!("whk_{}{}", new_uuid_v7().simple(), new_uuid_v7().simple())
+                            });
+                        let wh = r_repo
+                            .create_webhook(
+                                &state.config.auth_secret,
+                                &bot.owner_user_id,
+                                "generic",
+                                &created.name,
+                                created.id,
+                                &raw_key,
+                                None,
+                            )
+                            .await?;
+                        webhook_configured = true;
+                        webhook_id = Some(wh.id);
+                    }
+
+                    state.wakeup.notify();
+                    Ok(Json(json!({
+                        "ok": true,
+                        "created": true,
+                        "routine": created,
+                        "webhookConfigured": webhook_configured,
+                        "webhookId": webhook_id,
+                        "note": if webhook_configured {
+                            Some("Webhook endpoint provisioned; open the routine details panel to view the URL and bearer key.")
+                        } else {
+                            None
+                        }
+                    })))
+                }
+                "update" => {
+                    let target = req
+                        .arguments
+                        .get("id")
+                        .or_else(|| req.arguments.get("routineId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(update) requires 'id' or 'routineId'",
+                            )
+                        })?;
+                    let existing = resolve_bot_routine(target).await?;
+                    let schedule_opt = req
+                        .arguments
+                        .get("schedule")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let trigger_opt = req.arguments.get("trigger").filter(|v| !v.is_null());
+
+                    let mut patch = UpdateRoutineInput {
                         name: req
                             .arguments
                             .get("name")
                             .and_then(Value::as_str)
-                            .map(str::to_owned),
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty()),
                         prompt: req
                             .arguments
                             .get("prompt")
                             .and_then(Value::as_str)
-                            .map(str::to_owned),
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty()),
+                        enabled: req.arguments.get("enabled").and_then(Value::as_bool),
                         ..Default::default()
-                    },
-                )
-                .await?;
-            state.wakeup.notify();
-            Ok(Json(json!({ "ok": true, "routine": updated })))
+                    };
+
+                    if let Some(raw_sched) = schedule_opt {
+                        let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+                        let parsed_sched =
+                            crate::spec005::routines::parse_routine_schedule_str(raw_sched)?;
+                        let explicit_tz_arg = req
+                            .arguments
+                            .get("timezone")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let effective_tz =
+                            if let Some(tz) = parsed_sched.pinned_timezone.or(explicit_tz_arg) {
+                                if !cal_repo.validate_iana_timezone(&tz).await? {
+                                    return Err(ApiError::bad_request(
+                                        "invalid_time_zone",
+                                        format!("Unrecognized IANA timezone '{tz}'"),
+                                    ));
+                                }
+                                patch.timezone_mode = Some("fixed".to_owned());
+                                patch.timezone = Some(Some(tz.clone()));
+                                tz
+                            } else {
+                                match existing
+                                    .timezone
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(t) => t.to_owned(),
+                                    None => cal_repo.effective_owner_time_zone().await?,
+                                }
+                            };
+                        patch.schedule_kind = Some(parsed_sched.schedule_kind);
+                        match parsed_sched.schedule_kind {
+                            RoutineScheduleKind::Cron => {
+                                let expr = parsed_sched.cron_expression.unwrap();
+                                let now_local = cal_repo
+                                    .utc_to_local_naive(Utc::now(), &effective_tz)
+                                    .await?;
+                                let parsed = validate_cron_schedules(
+                                    std::slice::from_ref(&expr),
+                                    now_local,
+                                )?;
+                                let next_local = compute_next_cron_naive(&parsed, now_local);
+                                let next_utc = match next_local {
+                                    Some(nl) => {
+                                        Some(cal_repo.local_naive_to_utc(nl, &effective_tz).await?)
+                                    }
+                                    None => None,
+                                };
+                                patch.cron_expression = Some(Some(expr.clone()));
+                                patch.interval_seconds = Some(None);
+                                patch.trigger_config = Some(json!({ "schedules": [expr] }));
+                                patch.next_run_at = Some(next_utc);
+                            }
+                            RoutineScheduleKind::Interval => {
+                                let secs = parsed_sched.interval_seconds.unwrap_or(300);
+                                patch.cron_expression = Some(None);
+                                patch.interval_seconds = Some(Some(secs));
+                                patch.next_run_at = Some(Some(
+                                    Utc::now() + chrono::Duration::seconds(i64::from(secs)),
+                                ));
+                            }
+                            RoutineScheduleKind::Event => {
+                                patch.cron_expression = Some(None);
+                                patch.interval_seconds = Some(None);
+                                patch.next_run_at = Some(None);
+                            }
+                        }
+                    } else if let Some(trig) = trigger_opt {
+                        patch.schedule_kind = Some(RoutineScheduleKind::Event);
+                        patch.cron_expression = Some(None);
+                        patch.interval_seconds = Some(None);
+                        patch.trigger_config = Some(trig.clone());
+                        patch.next_run_at = Some(None);
+                    }
+
+                    let updated = r_repo
+                        .update_routine(existing.id, &patch)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiError::not_found("routine_not_found", "Routine not found")
+                        })?;
+                    let mut webhook_info = Value::Null;
+                    if updated.schedule_kind == RoutineScheduleKind::Event
+                        && crate::spec005::routines::trigger_contains_webhook(
+                            &updated.trigger_config,
+                        )
+                    {
+                        let existing_hooks = r_repo.list_webhooks(&bot.owner_user_id).await?;
+                        if !existing_hooks.iter().any(|h| h.routine_id == updated.id) {
+                            let raw_secret = format!(
+                                "whsec_{}{}",
+                                new_uuid_v7().simple(),
+                                new_uuid_v7().simple()
+                            );
+                            let hook = r_repo
+                                .create_webhook(
+                                    &state.config.auth_secret,
+                                    &bot.owner_user_id,
+                                    "generic",
+                                    &format!("{} webhook", updated.name),
+                                    updated.id,
+                                    &raw_secret,
+                                    None,
+                                )
+                                .await?;
+                            webhook_info = json!({
+                                "webhookId": hook.id,
+                                "path": format!("/api/automation-hooks/{}", hook.id),
+                                "note": "Webhook created; view its secret in BotSeat routine settings.",
+                            });
+                        }
+                    }
+                    state.wakeup.notify();
+                    Ok(Json(json!({
+                        "ok": true,
+                        "routine": updated,
+                        "webhook": webhook_info,
+                    })))
+                }
+                "pause" => {
+                    let target = req
+                        .arguments
+                        .get("id")
+                        .or_else(|| req.arguments.get("routineId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(pause) requires 'id' or 'routineId'",
+                            )
+                        })?;
+                    let existing = resolve_bot_routine(target).await?;
+                    let updated = r_repo
+                        .set_routine_enabled_with_next_run(existing.id, false, None)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiError::not_found("routine_not_found", "Routine not found")
+                        })?;
+                    state.wakeup.notify();
+                    Ok(Json(json!({ "ok": true, "routine": updated })))
+                }
+                "resume" => {
+                    let target = req
+                        .arguments
+                        .get("id")
+                        .or_else(|| req.arguments.get("routineId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(resume) requires 'id' or 'routineId'",
+                            )
+                        })?;
+                    let existing = resolve_bot_routine(target).await?;
+                    let next_run = crate::spec005::routines::recompute_routine_next_run_at(
+                        &state.pool,
+                        &existing,
+                    )
+                    .await?;
+                    let updated = r_repo
+                        .set_routine_enabled_with_next_run(existing.id, true, Some(next_run))
+                        .await?
+                        .ok_or_else(|| {
+                            ApiError::not_found("routine_not_found", "Routine not found")
+                        })?;
+                    state.wakeup.notify();
+                    Ok(Json(json!({ "ok": true, "routine": updated })))
+                }
+                "delete" => {
+                    let target = req
+                        .arguments
+                        .get("id")
+                        .or_else(|| req.arguments.get("routineId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "invalid_request",
+                                "UpdateRoutine(delete) requires 'id' or 'routineId'",
+                            )
+                        })?;
+                    let existing = resolve_bot_routine(target).await?;
+                    let deleted = r_repo.delete_routine(existing.id).await?;
+                    state.wakeup.notify();
+                    Ok(Json(json!({
+                        "ok": deleted,
+                        "deletedId": existing.id,
+                        "name": existing.name,
+                    })))
+                }
+                other => Err(ApiError::bad_request(
+                    "invalid_action",
+                    format!(
+                        "Unsupported UpdateRoutine action '{other}' (expected create, get, list, update, pause, resume, or delete)"
+                    ),
+                )),
+            }
         }
 
         // --------------------------------------------------------------------
@@ -3224,6 +4008,1658 @@ pub async fn post_internal_tool_call(
                     "status": approval.status.as_str(),
                     "kind": approval.kind.as_str(),
                 }
+            })))
+        }
+
+        // --------------------------------------------------------------------
+        // Native Outcomes (`CreateOutcome`, `UpdateOutcome`, `QueryOutcomes`/`ListOutcomes`)
+        // & Transcript / Sibling Activity (`ReadTranscript`, `ReadAgentActivity`)
+        // --------------------------------------------------------------------
+        "CreateOutcome" => {
+            let kind_str = req
+                .arguments
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("scheduled_once");
+            let kind: OutcomeKind = kind_str.parse()?;
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        "CreateOutcome requires non-empty 'title'",
+                    )
+                })?
+                .to_owned();
+            let description = req
+                .arguments
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let target_bot_id = req
+                .arguments
+                .get("botId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .or(Some(bot.id));
+            let parse_dt = |key: &str| -> Result<Option<DateTime<Utc>>, ApiError> {
+                match req.arguments.get(key).and_then(Value::as_str) {
+                    Some(raw) if !raw.trim().is_empty() => DateTime::parse_from_rfc3339(raw.trim())
+                        .map(|dt| Some(dt.with_timezone(&Utc)))
+                        .map_err(|_| {
+                            ApiError::bad_request(
+                                "invalid_timestamp",
+                                format!("Field '{key}' must be a valid RFC3339 timestamp"),
+                            )
+                        }),
+                    _ => Ok(None),
+                }
+            };
+            let scheduled_at = parse_dt("scheduledAt")?;
+            let prepare_at = parse_dt("prepareAt")?;
+            let due_at = parse_dt("dueAt")?;
+            let prepare_instruction = req
+                .arguments
+                .get("prepareInstruction")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let urgency = req
+                .arguments
+                .get("urgency")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            validate_create_outcome(&CreateOutcomeValidation {
+                kind,
+                title: &title,
+                description: description.as_deref(),
+                bot_id: target_bot_id,
+                due_at,
+                scheduled_at,
+                prepare_at,
+                sync_to_memory: None,
+                budget: None,
+                urgency: urgency.as_deref(),
+            })?;
+
+            let now = Utc::now();
+            let outcome_id = new_uuid_v7();
+            let mut meta = serde_json::Map::new();
+            if let Some(d) = &description {
+                meta.insert("description".to_owned(), json!(d));
+            }
+            if let Some(s) = scheduled_at {
+                meta.insert("scheduledAt".to_owned(), json!(s));
+            }
+            if let Some(p) = prepare_at {
+                meta.insert("prepareAt".to_owned(), json!(p));
+            }
+            if let Some(pi) = &prepare_instruction {
+                meta.insert("prepareInstruction".to_owned(), json!(pi));
+            }
+            if let Some(tags) = req.arguments.get("tags").and_then(Value::as_array) {
+                meta.insert("tags".to_owned(), json!(tags));
+            }
+            let status = initial_status_for_kind(kind, false).to_owned();
+            let outcome = Outcome {
+                id: outcome_id,
+                owner_id: bot.owner_user_id.clone(),
+                owner_user_id: Some(bot.owner_user_id.clone()),
+                enterprise_id: None,
+                kind,
+                status,
+                urgency: urgency.unwrap_or_else(|| "normal".to_owned()),
+                executor: if target_bot_id.is_some() {
+                    "bot".to_owned()
+                } else {
+                    "human".to_owned()
+                },
+                lead_bot_id: target_bot_id,
+                channel_id: effective_channel_id,
+                title,
+                summary: description,
+                revision: 1,
+                current_contract_revision: 0,
+                due_at,
+                accepted_at: None,
+                brief_cache: None,
+                metadata: Value::Object(meta),
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            };
+
+            let mut outcome = outcome;
+            let mut tx = state.pool.begin().await?;
+            OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
+            OutcomeRepo::insert_outcome_in_tx(&mut tx, &outcome).await?;
+            if outcome.kind == OutcomeKind::ScheduledOnce {
+                crate::outcome::routes::sync_scheduled_once_work_items_in_tx(
+                    &mut tx,
+                    &outcome,
+                    &bot.owner_user_id,
+                )
+                .await?;
+                outcome.current_contract_revision = 1;
+            }
+            OutcomeRepo::emit_outcome_event_in_tx(
+                &mut tx,
+                &OutcomeEventMeta {
+                    internal_topic: botseat_core::event_topics::OUTCOME_CREATED,
+                    outcome_id,
+                    contract_revision: Some(if outcome.kind == OutcomeKind::ScheduledOnce {
+                        1
+                    } else {
+                        0
+                    }),
+                    work_item_id: None,
+                    run_id: req.run_id,
+                    actor_id: &bot.owner_user_id,
+                    correlation_id: None,
+                    idempotency_key: req.arguments.get("clientRequestId").and_then(Value::as_str),
+                    payload: json!({
+                        "kind": outcome.kind.as_str(),
+                        "status": outcome.status,
+                        "title": outcome.title,
+                    }),
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            state.wakeup.notify();
+            Ok(Json(json!({ "ok": true, "outcome": outcome })))
+        }
+
+        "UpdateOutcome" => {
+            let outcome_id = req
+                .arguments
+                .get("outcomeId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        "UpdateOutcome requires valid 'outcomeId'",
+                    )
+                })?;
+
+            let mut tx = state.pool.begin().await?;
+            OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
+            let mut current = OutcomeRepo::get_outcome_in_tx(&mut tx, outcome_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("outcome_not_found", "Outcome not found"))?;
+            if current.owner_id != bot.owner_user_id {
+                return Err(ApiError::forbidden(
+                    "outcome_forbidden",
+                    "Outcome does not belong to this bot's owner",
+                ));
+            }
+            if let Some(title) = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current.title = title.to_owned();
+            }
+            if let Some(status) = req
+                .arguments
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current.status = status.to_owned();
+            }
+            if let Some(tk) = req.arguments.get("targetKind").and_then(Value::as_str) {
+                current.kind = tk.parse()?;
+            }
+            if let Some(due_raw) = req.arguments.get("dueAt").and_then(Value::as_str) {
+                let parsed = DateTime::parse_from_rfc3339(due_raw.trim()).map_err(|_| {
+                    ApiError::bad_request("invalid_timestamp", "Invalid dueAt timestamp")
+                })?;
+                current.due_at = Some(parsed.with_timezone(&Utc));
+            }
+            if let Some(meta) = current.metadata.as_object_mut() {
+                if let Some(desc) = req.arguments.get("description").and_then(Value::as_str) {
+                    meta.insert("description".to_owned(), json!(desc));
+                    current.summary = Some(desc.to_owned());
+                }
+                if let Some(sched) = req.arguments.get("scheduledAt").and_then(Value::as_str) {
+                    let parsed = DateTime::parse_from_rfc3339(sched.trim()).map_err(|_| {
+                        ApiError::bad_request("invalid_timestamp", "Invalid scheduledAt timestamp")
+                    })?;
+                    meta.insert("scheduledAt".to_owned(), json!(parsed.with_timezone(&Utc)));
+                }
+                if let Some(prep) = req.arguments.get("prepareAt").and_then(Value::as_str) {
+                    let parsed = DateTime::parse_from_rfc3339(prep.trim()).map_err(|_| {
+                        ApiError::bad_request("invalid_timestamp", "Invalid prepareAt timestamp")
+                    })?;
+                    meta.insert("prepareAt".to_owned(), json!(parsed.with_timezone(&Utc)));
+                }
+                if let Some(pi) = req
+                    .arguments
+                    .get("prepareInstruction")
+                    .and_then(Value::as_str)
+                {
+                    meta.insert("prepareInstruction".to_owned(), json!(pi));
+                }
+                if let Some(tags) = req.arguments.get("tags").and_then(Value::as_array) {
+                    meta.insert("tags".to_owned(), json!(tags));
+                }
+            }
+            let updated = OutcomeRepo::save_outcome_in_tx(&mut tx, &current, None).await?;
+            if updated.kind == OutcomeKind::ScheduledOnce
+                || matches!(updated.status.as_str(), "cancelled" | "archived" | "paused")
+            {
+                crate::outcome::routes::sync_scheduled_once_work_items_in_tx(
+                    &mut tx,
+                    &updated,
+                    &bot.owner_user_id,
+                )
+                .await?;
+            }
+            OutcomeRepo::emit_outcome_event_in_tx(
+                &mut tx,
+                &OutcomeEventMeta {
+                    internal_topic: if req.arguments.get("scheduledAt").is_some()
+                        || req.arguments.get("prepareAt").is_some()
+                        || req.arguments.get("dueAt").is_some()
+                    {
+                        botseat_core::event_topics::OUTCOME_SCHEDULE_CHANGED
+                    } else {
+                        botseat_core::event_topics::OUTCOME_STATUS_CHANGED
+                    },
+                    outcome_id: updated.id,
+                    contract_revision: Some(updated.current_contract_revision),
+                    work_item_id: None,
+                    run_id: req.run_id,
+                    actor_id: &bot.owner_user_id,
+                    correlation_id: None,
+                    idempotency_key: None,
+                    payload: json!({
+                        "kind": updated.kind.as_str(),
+                        "status": updated.status,
+                        "title": updated.title,
+                    }),
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            state.wakeup.notify();
+            Ok(Json(json!({ "ok": true, "outcome": updated })))
+        }
+
+        "QueryOutcomes" | "ListOutcomes" => {
+            let kinds: Vec<String> = req
+                .arguments
+                .get("kinds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let statuses: Vec<String> = req
+                .arguments
+                .get("statuses")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let search = req
+                .arguments
+                .get("search")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+            let limit = req
+                .arguments
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(20)
+                .clamp(1, 100);
+
+            let rows = sqlx::query(
+                r#"
+                SELECT id, kind, status, title, summary, lead_bot_id, due_at, metadata, revision, created_at, updated_at
+                FROM outcomes
+                WHERE owner_id = $1 AND archived_at IS NULL
+                ORDER BY updated_at DESC
+                LIMIT 200
+                "#,
+            )
+            .bind(&bot.owner_user_id)
+            .fetch_all(&state.pool)
+            .await?;
+
+            let mut items = Vec::new();
+            for r in rows {
+                use sqlx::Row as _;
+                let kind: String = r.try_get("kind")?;
+                let status: String = r.try_get("status")?;
+                let title: String = r.try_get("title")?;
+                let summary: Option<String> = r.try_get("summary")?;
+                if !kinds.is_empty() && !kinds.iter().any(|k| k == &kind) {
+                    continue;
+                }
+                if !statuses.is_empty() && !statuses.iter().any(|s| s == &status) {
+                    continue;
+                }
+                if let Some(ref q) = search {
+                    let hit = title.to_lowercase().contains(q)
+                        || summary
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(q));
+                    if !hit {
+                        continue;
+                    }
+                }
+                let metadata: Value = r.try_get("metadata")?;
+                items.push(json!({
+                    "id": r.try_get::<Uuid, _>("id")?,
+                    "kind": kind,
+                    "status": status,
+                    "title": title,
+                    "summary": summary,
+                    "leadBotId": r.try_get::<Option<Uuid>, _>("lead_bot_id")?,
+                    "dueAt": r.try_get::<Option<DateTime<Utc>>, _>("due_at")?,
+                    "scheduledAt": metadata.get("scheduledAt"),
+                    "revision": r.try_get::<i32, _>("revision")?,
+                    "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
+                }));
+                if items.len() >= limit as usize {
+                    break;
+                }
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "count": items.len(),
+                "outcomes": items,
+            })))
+        }
+
+        "ReadTranscript" => {
+            let scope = req
+                .arguments
+                .get("in")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("session");
+            if scope == "all" {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "ReadTranscript reads one transcript at a time: omit 'in' for this session or pass one UUID.",
+                ));
+            }
+            let limit = req
+                .arguments
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(30)
+                .clamp(1, 200);
+            let before = req.arguments.get("before").and_then(Value::as_i64);
+
+            let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+            let target_channel_id = if scope == "session" || scope == "this" {
+                effective_channel_id.ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_request",
+                        "No active channel for session transcript",
+                    )
+                })?
+            } else if let Ok(uid) = Uuid::parse_str(scope) {
+                // Check if `uid` is an owned bot's main DM, a visible channel, or a spawned subagent
+                if let Some(other_bot) = bot_repo.get_bot(uid).await?
+                    && other_bot.owner_user_id == bot.owner_user_id
+                {
+                    sqlx::query_scalar::<_, Uuid>(
+                        r#"
+                        SELECT c.id FROM channels c
+                        INNER JOIN channel_members cm ON cm.channel_id = c.id
+                        WHERE c.kind = 'bot_dm' AND cm.bot_id = $1
+                        ORDER BY c.created_at ASC
+                        LIMIT 1
+                        "#,
+                    )
+                    .bind(other_bot.id)
+                    .fetch_optional(&state.pool)
+                    .await?
+                    .ok_or_else(|| {
+                        ApiError::not_found("channel_not_found", "Target bot DM channel not found")
+                    })?
+                } else if chat_repo
+                    .verify_channel_owner(uid, &bot.owner_user_id)
+                    .await
+                    .is_ok()
+                {
+                    uid
+                } else if let Some(sub) = Spec005GroupRepo::new(state.pool.clone())
+                    .get_subagent(uid)
+                    .await?
+                    && sub.parent_bot_id == bot.id
+                {
+                    let res_text = sub
+                        .result
+                        .as_ref()
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    v.get("text").and_then(Value::as_str).map(str::to_owned)
+                                })
+                                .or_else(|| Some(v.to_string()))
+                        })
+                        .unwrap_or_default();
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "scope": "subagent",
+                        "subagentId": sub.id,
+                        "status": sub.status,
+                        "rows": [{
+                            "role": "user",
+                            "content": sub.prompt,
+                        }, {
+                            "role": "assistant",
+                            "content": res_text,
+                        }],
+                        "next_before": Value::Null,
+                    })));
+                } else {
+                    return Err(ApiError::forbidden(
+                        "transcript_forbidden",
+                        "Target transcript does not exist or is not accessible to this bot",
+                    ));
+                }
+            } else {
+                return Err(ApiError::bad_request(
+                    "invalid_request",
+                    "Invalid 'in' scope; expected 'session' or a valid UUID",
+                ));
+            };
+
+            let mut rows = chat_repo
+                .list_history(target_channel_id, before, limit + 1)
+                .await?;
+            let has_more = rows.len() > limit as usize;
+            if has_more {
+                // `list_history` returns the latest `limit + 1` rows in `sequence ASC` order.
+                // Drop the oldest probe row(s) so the newest `limit` messages are never lost.
+                let excess = rows.len() - limit as usize;
+                rows.drain(0..excess);
+            }
+            let page = rows;
+            let next_before = if has_more {
+                page.first().map(|m| m.sequence)
+            } else {
+                None
+            };
+            let observable: Vec<Value> = page
+                .into_iter()
+                .map(|m| {
+                    let text: String = if m.content.chars().count() > 2000 {
+                        let head: String = m.content.chars().take(1200).collect();
+                        let tail: String = m
+                            .content
+                            .chars()
+                            .rev()
+                            .take(600)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        format!("{head}\n[...truncated...]\n{tail}")
+                    } else {
+                        m.content
+                    };
+                    json!({
+                        "id": m.id,
+                        "sequence": m.sequence,
+                        "senderKind": m.sender_kind.as_str(),
+                        "senderBotId": m.sender_bot_id,
+                        "content": text,
+                        "createdAt": m.created_at,
+                    })
+                })
+                .collect();
+            Ok(Json(json!({
+                "ok": true,
+                "channelId": target_channel_id,
+                "rows": observable,
+                "next_before": next_before,
+            })))
+        }
+
+        "ReadAgentActivity" => {
+            let filter_bot_id = req
+                .arguments
+                .get("botId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let limit = req
+                .arguments
+                .get("limit")
+                .and_then(Value::as_i64)
+                .unwrap_or(10)
+                .clamp(1, 50);
+
+            let active_bots = BotRepo::new(state.pool.clone())
+                .list_active_bots_by_owner(&bot.owner_user_id)
+                .await?;
+            let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+            let mut activities = Vec::new();
+            for sibling in active_bots {
+                if sibling.id == bot.id {
+                    continue;
+                }
+                if let Some(target_id) = filter_bot_id
+                    && sibling.id != target_id
+                {
+                    continue;
+                }
+                let Some(dm_id) = sqlx::query_scalar::<_, Uuid>(
+                    r#"
+                    SELECT c.id FROM channels c
+                    INNER JOIN channel_members cm ON cm.channel_id = c.id
+                    WHERE c.kind = 'bot_dm' AND cm.bot_id = $1
+                    ORDER BY c.created_at ASC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(sibling.id)
+                .fetch_optional(&state.pool)
+                .await?
+                else {
+                    continue;
+                };
+                let msgs = chat_repo.list_history(dm_id, None, limit).await?;
+                let recent: Vec<Value> = msgs
+                    .into_iter()
+                    .map(|m| {
+                        let excerpt: String = m.content.chars().take(400).collect();
+                        json!({
+                            "sequence": m.sequence,
+                            "senderKind": m.sender_kind.as_str(),
+                            "excerpt": excerpt,
+                            "createdAt": m.created_at,
+                        })
+                    })
+                    .collect();
+                activities.push(json!({
+                    "botId": sibling.id,
+                    "name": sibling.name,
+                    "title": sibling.title,
+                    "channelId": dm_id,
+                    "recentMessages": recent,
+                }));
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "bots": activities,
+            })))
+        }
+
+        // --------------------------------------------------------------------
+        // Plugin & MCP Server Management (`Spec 004.2` Phase 4.2)
+        // (`SearchPlugins`, `GetPlugin`, `GetMcpServerStatus`, `InstallPlugin`,
+        // `UninstallPlugin`, `AuthenticateMcpServer`, `AddMcpServer`, `RestartMcpServers`)
+        // --------------------------------------------------------------------
+        "SearchPlugins" => {
+            let query = req
+                .arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let query_lower = query.to_lowercase();
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let installed = plugins_repo.list_installations().await?;
+            let sources = plugins_repo.list_sources().await?;
+
+            let mut results: Vec<Value> = Vec::new();
+            let mut seen_ids = std::collections::BTreeSet::new();
+
+            for inst in &installed {
+                let name = inst
+                    .manifest
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&inst.plugin_key);
+                let desc = inst
+                    .manifest
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if query_lower.is_empty()
+                    || inst.plugin_key.to_lowercase().contains(&query_lower)
+                    || name.to_lowercase().contains(&query_lower)
+                    || desc.to_lowercase().contains(&query_lower)
+                {
+                    seen_ids.insert(inst.plugin_key.clone());
+                    results.push(json!({
+                        "plugin_id": inst.plugin_key,
+                        "name": name,
+                        "description": desc,
+                        "version": inst.version,
+                        "installed": true,
+                        "status": inst.status.as_str(),
+                        "source": "installed",
+                    }));
+                }
+            }
+
+            for src in &sources {
+                if let Some(entries) = src.catalog_cache.get("plugins").and_then(Value::as_array) {
+                    for entry in entries {
+                        let pid = entry
+                            .get("id")
+                            .or_else(|| entry.get("pluginKey"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if pid.is_empty() || seen_ids.contains(pid) {
+                            continue;
+                        }
+                        let name = entry.get("name").and_then(Value::as_str).unwrap_or(pid);
+                        let desc = entry
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if query_lower.is_empty()
+                            || pid.to_lowercase().contains(&query_lower)
+                            || name.to_lowercase().contains(&query_lower)
+                            || desc.to_lowercase().contains(&query_lower)
+                        {
+                            seen_ids.insert(pid.to_owned());
+                            results.push(json!({
+                                "plugin_id": pid,
+                                "name": name,
+                                "description": desc,
+                                "installed": false,
+                                "source": src.name,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            if !query.is_empty() {
+                for (slug, name) in crate::plugins::managed_snapshot::search(
+                    crate::plugins::managed_snapshot::Vendor::Pipedream,
+                    query,
+                    12,
+                ) {
+                    let pid = format!("pipedream:{slug}");
+                    if seen_ids.insert(pid.clone()) {
+                        results.push(json!({
+                            "plugin_id": pid,
+                            "name": name,
+                            "description": format!("Pipedream managed connector for {name}"),
+                            "installed": false,
+                            "source": "pipedream",
+                        }));
+                    }
+                }
+                for (slug, name) in crate::plugins::managed_snapshot::search(
+                    crate::plugins::managed_snapshot::Vendor::Composio,
+                    query,
+                    12,
+                ) {
+                    let pid = format!("composio:{slug}");
+                    if seen_ids.insert(pid.clone()) {
+                        results.push(json!({
+                            "plugin_id": pid,
+                            "name": name,
+                            "description": format!("Composio managed connector for {name}"),
+                            "installed": false,
+                            "source": "composio",
+                        }));
+                    }
+                }
+            }
+
+            Ok(Json(json!({
+                "ok": true,
+                "query": query,
+                "plugins": results,
+                "total": results.len(),
+            })))
+        }
+
+        "GetPlugin" => {
+            let plugin_id = req
+                .arguments
+                .get("plugin_id")
+                .or_else(|| req.arguments.get("pluginId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("missing_plugin_id", "GetPlugin requires plugin_id")
+                })?;
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let installation = plugins_repo.get_installation(plugin_id).await?;
+            let connections = plugins_repo.list_connections(Some(plugin_id)).await?;
+            if let Some(inst) = installation {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "installed": true,
+                    "plugin_id": inst.plugin_key,
+                    "version": inst.version,
+                    "status": inst.status.as_str(),
+                    "manifest": inst.manifest,
+                    "connections": connections.iter().map(|c| json!({
+                        "id": c.id,
+                        "accountLabel": c.account_label,
+                        "status": c.status.as_str(),
+                        "lastError": c.last_error,
+                    })).collect::<Vec<_>>(),
+                })));
+            }
+            for src in plugins_repo.list_sources().await? {
+                if let Some(entries) = src.catalog_cache.get("plugins").and_then(Value::as_array)
+                    && let Some(entry) = entries.iter().find(|e| {
+                        e.get("id")
+                            .or_else(|| e.get("pluginKey"))
+                            .and_then(Value::as_str)
+                            == Some(plugin_id)
+                    })
+                {
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "installed": false,
+                        "plugin_id": plugin_id,
+                        "source": src.name,
+                        "manifest": entry,
+                        "connections": [],
+                    })));
+                }
+            }
+            Ok(Json(json!({
+                "ok": false,
+                "error": format!("Plugin '{plugin_id}' was not found in installed plugins or configured sources."),
+            })))
+        }
+
+        "GetMcpServerStatus" => {
+            let server_filter = req
+                .arguments
+                .get("server_id")
+                .or_else(|| req.arguments.get("serverId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let connections = plugins_repo.list_connections(None).await?;
+            let granted_storage_conns: std::collections::BTreeSet<Uuid> = plugins_repo
+                .list_storage_bot_grants_for_bot(bot.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| g.connection_id)
+                .collect();
+
+            let mut servers = Vec::new();
+            for conn in connections {
+                if let Some(owner) = conn.config.get("ownerUserId").and_then(Value::as_str)
+                    && owner != bot.owner_user_id
+                {
+                    continue;
+                }
+                let is_storage = conn.plugin_key == "storage"
+                    || conn.config.get("kind").and_then(Value::as_str) == Some("storage");
+                if is_storage && !granted_storage_conns.contains(&conn.id) {
+                    continue;
+                }
+                let id_str = conn.id.to_string();
+                let matches_filter = server_filter.is_none_or(|f| {
+                    f.eq_ignore_ascii_case(&conn.plugin_key)
+                        || f.eq_ignore_ascii_case(&conn.account_label)
+                        || f == id_str
+                });
+                if !matches_filter {
+                    continue;
+                }
+                let catalog_status = match conn.status {
+                    PluginConnectionStatus::Ready => "ready",
+                    PluginConnectionStatus::NeedsAuth => "needsAuth",
+                    PluginConnectionStatus::Disconnected
+                    | PluginConnectionStatus::Error
+                    | PluginConnectionStatus::Revoked => "error",
+                };
+                servers.push(json!({
+                    "server_id": conn.plugin_key,
+                    "connectionId": conn.id,
+                    "account": conn.account_label,
+                    "status": catalog_status,
+                    "dbStatus": conn.status.as_str(),
+                    "lastError": conn.last_error,
+                    "updatedAt": conn.updated_at,
+                }));
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "servers": servers,
+                "total": servers.len(),
+            })))
+        }
+
+        "InstallPlugin" => {
+            if bot.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_plugin_policy",
+                    "Enterprise bots can only use Hub-approved plugins provisioned by the enterprise administrator",
+                ));
+            }
+            let plugin_id = req
+                .arguments
+                .get("plugin_id")
+                .or_else(|| req.arguments.get("pluginId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("missing_plugin_id", "InstallPlugin requires plugin_id")
+                })?;
+            let values = req.arguments.get("values").cloned();
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let now = Utc::now();
+            let existing = plugins_repo.get_installation(plugin_id).await?;
+            let manifest = existing
+                .as_ref()
+                .map(|i| i.manifest.clone())
+                .unwrap_or_else(|| {
+                    json!({
+                        "id": plugin_id,
+                        "name": plugin_id,
+                        "installedByBot": bot.id,
+                    })
+                });
+            let inst = PluginInstallation {
+                id: existing.as_ref().map(|i| i.id).unwrap_or_else(new_uuid_v7),
+                plugin_key: plugin_id.to_owned(),
+                version: existing
+                    .as_ref()
+                    .map(|i| i.version.clone())
+                    .unwrap_or_else(|| "1.0.0".to_owned()),
+                source_id: existing.and_then(|i| i.source_id),
+                status: PluginInstallationStatus::Installed,
+                manifest,
+                install_path: format!("managed://{plugin_id}"),
+                sha256: botseat_core::ids::sha256_hex(plugin_id.as_bytes()),
+                created_at: now,
+                updated_at: now,
+            };
+            plugins_repo.upsert_installation(&inst).await?;
+
+            let mut conn_id_out = None;
+            if let Some(vals) = values.filter(|v| v.is_object()) {
+                let existing_conns = plugins_repo.list_connections(Some(plugin_id)).await?;
+                let conn_id = if let Some(c) = existing_conns.first() {
+                    c.id
+                } else {
+                    let cid = new_uuid_v7();
+                    let conn = PluginConnection {
+                        id: cid,
+                        plugin_key: plugin_id.to_owned(),
+                        account_label: "default".to_owned(),
+                        status: PluginConnectionStatus::Ready,
+                        config: json!({ "source": "internal_tool" }),
+                        secrets_enc: None,
+                        device_link_state: None,
+                        poll_lease_owner: None,
+                        poll_lease_expires_at: None,
+                        last_error: None,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    plugins_repo.insert_connection(&conn).await?;
+                    cid
+                };
+                plugins_repo
+                    .set_connection_secrets(conn_id, &state.config.auth_secret, &vals)
+                    .await?;
+                conn_id_out = Some(conn_id);
+            }
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "plugin_id": plugin_id,
+                "status": "installed",
+                "connectionId": conn_id_out,
+            })))
+        }
+
+        "UninstallPlugin" => {
+            if bot.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_plugin_policy",
+                    "Enterprise bots cannot uninstall enterprise-managed plugins",
+                ));
+            }
+            let plugin_id = req
+                .arguments
+                .get("plugin_id")
+                .or_else(|| req.arguments.get("pluginId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("missing_plugin_id", "UninstallPlugin requires plugin_id")
+                })?;
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let removed = plugins_repo.uninstall_plugin(plugin_id).await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "plugin_id": plugin_id,
+                "uninstalled": removed,
+            })))
+        }
+
+        "AuthenticateMcpServer" => {
+            let server_id = req
+                .arguments
+                .get("server_id")
+                .or_else(|| req.arguments.get("serverId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_server_id",
+                        "AuthenticateMcpServer requires server_id",
+                    )
+                })?;
+            let account_label = req
+                .arguments
+                .get("account_label")
+                .or_else(|| req.arguments.get("accountLabel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let force_reauth = req
+                .arguments
+                .get("force_reauth")
+                .or_else(|| req.arguments.get("forceReauth"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let conns = plugins_repo.list_connections(Some(server_id)).await?;
+            let target = conns
+                .into_iter()
+                .find(|c| c.account_label.eq_ignore_ascii_case(account_label));
+
+            let now = Utc::now();
+            let (conn_id, status_str) = match target {
+                Some(existing)
+                    if !force_reauth && existing.status == PluginConnectionStatus::Ready =>
+                {
+                    (existing.id, "ready")
+                }
+                Some(existing) => {
+                    plugins_repo
+                        .update_connection_state(
+                            existing.id,
+                            PluginConnectionStatus::NeedsAuth,
+                            &existing.config,
+                            None,
+                            Some("User sign-in required via BotSeat Plugins Settings"),
+                        )
+                        .await?;
+                    (existing.id, "needsAuth")
+                }
+                None => {
+                    let cid = new_uuid_v7();
+                    let conn = PluginConnection {
+                        id: cid,
+                        plugin_key: server_id.to_owned(),
+                        account_label: account_label.to_owned(),
+                        status: PluginConnectionStatus::NeedsAuth,
+                        config: json!({ "requestedByBot": bot.id }),
+                        secrets_enc: None,
+                        device_link_state: None,
+                        poll_lease_owner: None,
+                        poll_lease_expires_at: None,
+                        last_error: Some(
+                            "User sign-in required via BotSeat Plugins Settings".to_owned(),
+                        ),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    plugins_repo.insert_connection(&conn).await?;
+                    (cid, "needsAuth")
+                }
+            };
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "server_id": server_id,
+                "account_label": account_label,
+                "connectionId": conn_id,
+                "status": status_str,
+                "forceReauth": force_reauth,
+                "nextStep": if status_str == "ready" {
+                    "Already authenticated and ready."
+                } else {
+                    "Ask the user to complete sign-in for this server/account in BotSeat Settings -> Plugins."
+                },
+            })))
+        }
+
+        "AddMcpServer" => {
+            if bot.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_plugin_policy",
+                    "Enterprise bots cannot add unmanaged custom MCP servers",
+                ));
+            }
+            let name = req
+                .arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("missing_server_name", "AddMcpServer requires name")
+                })?;
+            let url = req
+                .arguments
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let command = req
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if url.is_some() == command.is_some() {
+                return Err(ApiError::bad_request(
+                    "invalid_mcp_transport",
+                    "AddMcpServer requires exactly one of 'url' (remote HTTP) or 'command' (local stdio)",
+                ));
+            }
+            if command.is_some()
+                && (req.arguments.get("auth").is_some() || req.arguments.get("tls").is_some())
+            {
+                return Err(ApiError::bad_request(
+                    "invalid_mcp_transport",
+                    "auth and tls options are only valid for remote url MCP servers, not stdio command servers",
+                ));
+            }
+
+            let plugin_key = format!("mcp:{name}");
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let now = Utc::now();
+            let transport_cfg = json!({
+                "transport": if url.is_some() { "http" } else { "stdio" },
+                "url": url,
+                "command": command,
+                "args": req.arguments.get("args").cloned().unwrap_or_else(|| json!([])),
+                "tls": req.arguments.get("tls").cloned(),
+            });
+            let inst = PluginInstallation {
+                id: new_uuid_v7(),
+                plugin_key: plugin_key.clone(),
+                version: "custom".to_owned(),
+                source_id: None,
+                status: PluginInstallationStatus::Installed,
+                manifest: json!({
+                    "id": plugin_key,
+                    "name": name,
+                    "kind": "custom_mcp",
+                    "mcp": transport_cfg,
+                }),
+                install_path: format!("custom-mcp://{name}"),
+                sha256: botseat_core::ids::sha256_hex(plugin_key.as_bytes()),
+                created_at: now,
+                updated_at: now,
+            };
+            plugins_repo.upsert_installation(&inst).await?;
+
+            let has_oauth = req.arguments.get("auth").is_some();
+            let conn_id = new_uuid_v7();
+            let conn = PluginConnection {
+                id: conn_id,
+                plugin_key: plugin_key.clone(),
+                account_label: "default".to_owned(),
+                status: if has_oauth {
+                    PluginConnectionStatus::NeedsAuth
+                } else {
+                    PluginConnectionStatus::Ready
+                },
+                config: transport_cfg,
+                secrets_enc: None,
+                device_link_state: None,
+                poll_lease_owner: None,
+                poll_lease_expires_at: None,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            };
+            plugins_repo.insert_connection(&conn).await?;
+
+            let mut secrets = serde_json::Map::new();
+            if let Some(h) = req.arguments.get("headers").filter(|v| v.is_object()) {
+                secrets.insert("headers".to_owned(), h.clone());
+            }
+            if let Some(e) = req.arguments.get("env").filter(|v| v.is_object()) {
+                secrets.insert("env".to_owned(), e.clone());
+            }
+            if let Some(a) = req.arguments.get("auth").filter(|v| v.is_object()) {
+                secrets.insert("auth".to_owned(), a.clone());
+            }
+            if !secrets.is_empty() {
+                plugins_repo
+                    .set_connection_secrets(
+                        conn_id,
+                        &state.config.auth_secret,
+                        &Value::Object(secrets),
+                    )
+                    .await?;
+            }
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "server_id": plugin_key,
+                "connectionId": conn_id,
+                "status": if has_oauth { "needsAuth" } else { "ready" },
+            })))
+        }
+
+        "RestartMcpServers" => {
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let conns = plugins_repo.list_connections(None).await?;
+            let granted_storage_conns: std::collections::BTreeSet<Uuid> = plugins_repo
+                .list_storage_bot_grants_for_bot(bot.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| g.connection_id)
+                .collect();
+            let mut restarted = Vec::new();
+            for c in &conns {
+                if let Some(owner) = c.config.get("ownerUserId").and_then(Value::as_str)
+                    && owner != bot.owner_user_id
+                {
+                    continue;
+                }
+                let is_storage = c.plugin_key == "storage"
+                    || c.config.get("kind").and_then(Value::as_str) == Some("storage");
+                if is_storage && !granted_storage_conns.contains(&c.id) {
+                    continue;
+                }
+                restarted.push(json!({
+                    "server_id": c.plugin_key,
+                    "connectionId": c.id,
+                    "account": c.account_label,
+                    "status": c.status.as_str(),
+                }));
+            }
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "restartedCount": restarted.len(),
+                "servers": restarted,
+            })))
+        }
+
+        // --------------------------------------------------------------------
+        // Enterprise Hub-Governed Templates & Skills (`Spec 011` / `Spec 004.2`)
+        // (`SearchEnterpriseTemplates`, `GetEnterpriseTemplate`,
+        //  `InstallEnterpriseTemplate`, `InstallEnterpriseSkill`, `InvokeEnterpriseTemplate`)
+        // --------------------------------------------------------------------
+        "SearchEnterpriseTemplates" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_templates_disabled",
+                    "Enterprise templates are only available in enterprise spaces",
+                ));
+            }
+            let query = req
+                .arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default();
+            let kind_filter = req
+                .arguments
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let catalog = state
+                .enterprise
+                .hub_client
+                .get_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    "/api/v1/templates/catalog",
+                )
+                .await?;
+            let items = catalog
+                .get("templates")
+                .or_else(|| catalog.get("items"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let filtered: Vec<Value> = items
+                .into_iter()
+                .filter(|item| {
+                    if let Some(kf) = kind_filter
+                        && item.get("kind").and_then(Value::as_str) != Some(kf)
+                    {
+                        return false;
+                    }
+                    if query.is_empty() {
+                        return true;
+                    }
+                    item.to_string().to_lowercase().contains(&query)
+                })
+                .collect();
+            Ok(Json(json!({
+                "ok": true,
+                "templates": filtered,
+                "total": filtered.len(),
+            })))
+        }
+
+        "GetEnterpriseTemplate" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_templates_disabled",
+                    "Enterprise templates are only available in enterprise spaces",
+                ));
+            }
+            let template_id = req
+                .arguments
+                .get("templateId")
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_template_id",
+                        "GetEnterpriseTemplate requires 'templateId'",
+                    )
+                })?;
+            let tpl = state
+                .enterprise
+                .hub_client
+                .get_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &format!("/api/v1/templates/catalog/{template_id}"),
+                )
+                .await?;
+            Ok(Json(json!({ "ok": true, "template": tpl })))
+        }
+
+        "InstallEnterpriseTemplate" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_templates_disabled",
+                    "Enterprise templates are only available in enterprise spaces",
+                ));
+            }
+            let template_id = req
+                .arguments
+                .get("templateId")
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_template_id",
+                        "InstallEnterpriseTemplate requires 'templateId'",
+                    )
+                })?;
+            let version = req
+                .arguments
+                .get("version")
+                .or_else(|| req.arguments.get("templateVersion"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("latest");
+            let ent_id = state
+                .config
+                .space_env
+                .enterprise_id
+                .clone()
+                .unwrap_or_else(|| "enterprise".to_owned());
+            let check = state
+                .enterprise
+                .hub_client
+                .post_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &format!(
+                        "/api/v1/templates/{template_id}/versions/{version}/instantiation-check"
+                    ),
+                    &json!({
+                        "enterpriseId": ent_id,
+                        "memberId": bot.owner_user_id,
+                        "kind": "bot_role",
+                    }),
+                    None,
+                )
+                .await?;
+            if check.get("allowed").and_then(Value::as_bool) == Some(false) {
+                return Err(ApiError::forbidden(
+                    "enterprise_template_blocked",
+                    check
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Enterprise Hub blocked template instantiation"),
+                ));
+            }
+            let tpl = state
+                .enterprise
+                .hub_client
+                .get_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &format!("/api/v1/templates/catalog/{template_id}"),
+                )
+                .await?;
+            let now = Utc::now();
+            let new_bot_id = new_uuid_v7();
+            let new_bot = Bot {
+                id: new_bot_id,
+                owner_user_id: bot.owner_user_id.clone(),
+                name: req
+                    .arguments
+                    .get("name")
+                    .or_else(|| req.arguments.get("botName"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| tpl.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| format!("Enterprise Bot {template_id}")),
+                title: tpl.get("title").and_then(Value::as_str).map(str::to_owned),
+                description: tpl
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                instructions: tpl
+                    .get("instructions")
+                    .or_else(|| tpl.get("payload").and_then(|p| p.get("instructions")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                voice: None,
+                icon: tpl.get("icon").and_then(Value::as_str).map(str::to_owned),
+                color: tpl.get("color").and_then(Value::as_str).map(str::to_owned),
+                named_by: Some("enterprise_template".to_owned()),
+                is_primary: false,
+                status: BotStatus::Active,
+                onboarding_status: "ready".to_owned(),
+                space_type: SpaceType::Enterprise,
+                enterprise_lifecycle: EnterpriseLifecycle::Active,
+                freeze_reason: None,
+                ownership_epoch: 1,
+                environment_mode: "none".to_owned(),
+                target_computer_id: None,
+                required_isolation_rank: 0,
+                default_working_directory: None,
+                inference_config: None,
+                drafting_policy: json!({}),
+                template_recipe: Some(json!({
+                    "templateId": template_id,
+                    "version": version,
+                })),
+                notify_level: "every_message".to_owned(),
+                preferences: json!({}),
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            };
+            let (created_bot, dm_channel_id) = bot_repo.create_bot_with_dm(&new_bot).await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "bot": created_bot,
+                "dmChannelId": dm_channel_id,
+                "templateId": template_id,
+                "version": version,
+            })))
+        }
+
+        "InstallEnterpriseSkill" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_skills_disabled",
+                    "Enterprise skills are only available in enterprise spaces",
+                ));
+            }
+            let skill_id = req
+                .arguments
+                .get("skillId")
+                .or_else(|| req.arguments.get("assetId"))
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_skill_id",
+                        "InstallEnterpriseSkill requires 'skillId'",
+                    )
+                })?;
+            let catalog = state
+                .enterprise
+                .hub_client
+                .get_collab_json(&state.config, &bot.owner_user_id, "/api/v1/skills/catalog")
+                .await?;
+            let item = catalog
+                .get("skills")
+                .or_else(|| catalog.get("items"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|s| {
+                        s.get("id")
+                            .or_else(|| s.get("slug"))
+                            .and_then(Value::as_str)
+                            == Some(skill_id)
+                    })
+                })
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "enterprise_skill_not_found",
+                        format!("Enterprise skill '{skill_id}' not found in Hub catalog"),
+                    )
+                })?;
+            let name = item.get("name").and_then(Value::as_str).unwrap_or(skill_id);
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let body = item
+                .get("body")
+                .or_else(|| item.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let skill_repo = Spec005SkillRepo::new(state.pool.clone());
+            let saved = skill_repo
+                .create_skill(
+                    Some(bot.id),
+                    skill_id,
+                    name,
+                    Some(description),
+                    &json!({ "enterpriseSkillId": skill_id }),
+                    body,
+                    Some("enterprise_hub"),
+                )
+                .await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "skill": saved,
+                "enterpriseSkillId": skill_id,
+            })))
+        }
+
+        "InvokeEnterpriseTemplate" => {
+            if !state.config.is_enterprise() || bot.space_type != SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_templates_disabled",
+                    "Enterprise workflow templates are only available in enterprise spaces",
+                ));
+            }
+            let template_id = req
+                .arguments
+                .get("templateId")
+                .or_else(|| req.arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "missing_template_id",
+                        "InvokeEnterpriseTemplate requires 'templateId'",
+                    )
+                })?;
+            let version = req
+                .arguments
+                .get("version")
+                .or_else(|| req.arguments.get("templateVersion"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("latest");
+            let ent_id = state
+                .config
+                .space_env
+                .enterprise_id
+                .clone()
+                .unwrap_or_else(|| "enterprise".to_owned());
+            let check = state
+                .enterprise
+                .hub_client
+                .post_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &format!(
+                        "/api/v1/templates/{template_id}/versions/{version}/instantiation-check"
+                    ),
+                    &json!({
+                        "enterpriseId": ent_id,
+                        "memberId": bot.owner_user_id,
+                        "kind": "workflow",
+                    }),
+                    None,
+                )
+                .await?;
+            if check.get("allowed").and_then(Value::as_bool) == Some(false) {
+                return Err(ApiError::forbidden(
+                    "enterprise_template_blocked",
+                    check
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Enterprise Hub blocked workflow template invocation"),
+                ));
+            }
+            let tpl = state
+                .enterprise
+                .hub_client
+                .get_collab_json(
+                    &state.config,
+                    &bot.owner_user_id,
+                    &format!("/api/v1/templates/catalog/{template_id}"),
+                )
+                .await?;
+            let now = Utc::now();
+            let outcome_id = new_uuid_v7();
+            let title = req
+                .arguments
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| tpl.get("title").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| format!("Workflow {template_id}"));
+            let outcome = Outcome {
+                id: outcome_id,
+                owner_id: bot.owner_user_id.clone(),
+                owner_user_id: Some(bot.owner_user_id.clone()),
+                enterprise_id: Some(ent_id),
+                kind: OutcomeKind::Standard,
+                status: "intake".to_owned(),
+                urgency: "normal".to_owned(),
+                executor: "bot".to_owned(),
+                lead_bot_id: Some(bot.id),
+                channel_id: effective_channel_id,
+                title,
+                summary: req
+                    .arguments
+                    .get("input")
+                    .or_else(|| req.arguments.get("task"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        tpl.get("summary")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    }),
+                revision: 1,
+                current_contract_revision: 0,
+                due_at: None,
+                accepted_at: None,
+                brief_cache: None,
+                metadata: json!({
+                    "enterpriseTemplateId": template_id,
+                    "enterpriseTemplateVersion": version,
+                    "parameters": req.arguments.get("parameters").cloned().unwrap_or_else(|| json!({})),
+                }),
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+            };
+            let mut tx = state.pool.begin().await?;
+            OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
+            OutcomeRepo::insert_outcome_in_tx(&mut tx, &outcome).await?;
+            OutcomeRepo::emit_outcome_event_in_tx(
+                &mut tx,
+                &OutcomeEventMeta {
+                    internal_topic: botseat_core::event_topics::OUTCOME_CREATED,
+                    outcome_id,
+                    contract_revision: Some(0),
+                    work_item_id: None,
+                    run_id: req.run_id,
+                    actor_id: &bot.owner_user_id,
+                    correlation_id: None,
+                    idempotency_key: None,
+                    payload: json!({
+                        "kind": "standard",
+                        "status": "intake",
+                        "templateId": template_id,
+                    }),
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "outcome": outcome,
+                "templateId": template_id,
+                "version": version,
             })))
         }
 

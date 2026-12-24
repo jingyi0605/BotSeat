@@ -434,6 +434,9 @@ pub async fn create_outcome_handler(
             sync_note_memory_in_tx(&mut tx, &outcome).await?;
             sync_note_library_in_tx(&mut tx, &outcome).await?;
             sync_outcome_attachments_library_in_tx(&mut tx, &outcome).await?;
+            if outcome.kind == OutcomeKind::ScheduledOnce {
+                sync_scheduled_once_work_items_in_tx(&mut tx, &outcome, &auth.user_id).await?;
+            }
 
             let mut turn_json = Value::Null;
             if trigger_plan {
@@ -796,6 +799,15 @@ pub async fn update_outcome_handler(
             sync_note_memory_in_tx(&mut tx, &updated).await?;
             sync_note_library_in_tx(&mut tx, &updated).await?;
             sync_outcome_attachments_library_in_tx(&mut tx, &updated).await?;
+            if updated.kind == OutcomeKind::ScheduledOnce
+                && (req.scheduled_at.is_some()
+                    || req.prepare_at.is_some()
+                    || req.bot_id.is_some()
+                    || req.description.is_some()
+                    || req.title.is_some())
+            {
+                sync_scheduled_once_work_items_in_tx(&mut tx, &updated, &auth.user_id).await?;
+            }
 
             tx.commit().await?;
             state.wakeup.notify();
@@ -2058,4 +2070,179 @@ pub async fn set_work_item_schedule_handler(
         },
     )
     .await
+}
+
+/// Bridge a `kind = scheduled_once` Outcome to executable `outcome_work_items` rows in the same
+/// transaction so `outcome/scheduler.rs::run_outcome_periodic_tick` fires at `scheduled_at`
+/// exactly once and rescheduling/cancelling invalidates all prior pending slots.
+pub async fn sync_scheduled_once_work_items_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    outcome: &Outcome,
+    actor_id: &str,
+) -> ApiResult<()> {
+    let cancel_reason = if matches!(
+        outcome.status.as_str(),
+        "cancelled" | "archived" | "completed" | "accepted" | "paused"
+    ) {
+        outcome.status.as_str()
+    } else {
+        "rescheduled"
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE outcome_work_items
+        SET status = 'cancelled', status_reason = $2, updated_at = now()
+        WHERE outcome_id = $1
+          AND status IN ('queued', 'waiting_decision', 'waiting_human')
+        "#,
+    )
+    .bind(outcome.id)
+    .bind(cancel_reason)
+    .execute(&mut **tx)
+    .await?;
+
+    if outcome.kind != OutcomeKind::ScheduledOnce
+        || matches!(
+            outcome.status.as_str(),
+            "cancelled" | "archived" | "completed" | "accepted" | "paused" | "failed"
+        )
+    {
+        return Ok(());
+    }
+
+    let scheduled_at = outcome
+        .metadata
+        .get("scheduledAt")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let Some(scheduled_at) = scheduled_at else {
+        return Ok(());
+    };
+    let prepare_at = outcome
+        .metadata
+        .get("prepareAt")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let prepare_instruction = outcome
+        .metadata
+        .get("prepareInstruction")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let description = outcome
+        .metadata
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(outcome.title.as_str())
+        .to_owned();
+
+    let now = Utc::now();
+    let rev = match OutcomeRepo::get_approved_contract_revision_in_tx(tx, outcome.id).await? {
+        Some(existing) => existing,
+        None => {
+            let new_rev = OutcomeContractRevision {
+                id: new_uuid_v7(),
+                outcome_id: outcome.id,
+                revision: 1,
+                status: ContractRevisionStatus::Approved,
+                plan_mode: "scheduled_once".to_owned(),
+                goal_statement: description.clone(),
+                deliverables: json!({ "scheduledOnce": true }),
+                approved_by: Some(actor_id.to_owned()),
+                approved_at: Some(now),
+                created_at: now,
+            };
+            OutcomeRepo::insert_contract_revision_in_tx(tx, &new_rev).await?;
+            sqlx::query("UPDATE outcomes SET current_contract_revision = 1 WHERE id = $1")
+                .bind(outcome.id)
+                .execute(&mut **tx)
+                .await?;
+            new_rev
+        }
+    };
+
+    let mut next_ordinal: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(ordinal), 0) FROM outcome_work_items WHERE contract_revision_id = $1",
+    )
+    .bind(rev.id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let version_tag = format!(
+        "v{}_{}",
+        outcome.revision,
+        &new_uuid_v7().simple().to_string()[..6]
+    );
+    let mut depends_on = Vec::new();
+
+    if let Some(prep_at) = prepare_at
+        && prep_at < scheduled_at
+    {
+        next_ordinal += 1;
+        let prep_key = format!("prepare_{version_tag}");
+        let prep_item = OutcomeWorkItem {
+            id: new_uuid_v7(),
+            outcome_id: outcome.id,
+            contract_revision_id: rev.id,
+            ordinal: next_ordinal,
+            plan_key: prep_key.clone(),
+            bot_id: outcome.lead_bot_id,
+            executor_type: WorkItemExecutorType::Agent,
+            kind: "prepare".to_owned(),
+            title: format!("Prepare: {}", outcome.title),
+            instructions: Some(prepare_instruction.unwrap_or_else(|| description.clone())),
+            status: "queued".to_owned(),
+            status_reason: None,
+            progress: 0,
+            retry_count: 0,
+            depends_on: json!([]),
+            required_isolation_rank: 0,
+            target_computer_id: None,
+            desktop_required: false,
+            working_directory: None,
+            scheduled_at: Some(prep_at),
+            started_at: None,
+            completed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        OutcomeRepo::insert_work_item_in_tx(tx, &prep_item).await?;
+        depends_on.push(prep_key);
+    }
+
+    next_ordinal += 1;
+    let deliver_item = OutcomeWorkItem {
+        id: new_uuid_v7(),
+        outcome_id: outcome.id,
+        contract_revision_id: rev.id,
+        ordinal: next_ordinal,
+        plan_key: format!("deliver_{version_tag}"),
+        bot_id: outcome.lead_bot_id,
+        executor_type: WorkItemExecutorType::Agent,
+        kind: "deliverable".to_owned(),
+        title: outcome.title.clone(),
+        instructions: Some(description),
+        status: "queued".to_owned(),
+        status_reason: None,
+        progress: 0,
+        retry_count: 0,
+        depends_on: json!(depends_on),
+        required_isolation_rank: 0,
+        target_computer_id: None,
+        desktop_required: false,
+        working_directory: None,
+        scheduled_at: Some(scheduled_at),
+        started_at: None,
+        completed_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    OutcomeRepo::insert_work_item_in_tx(tx, &deliver_item).await?;
+    Ok(())
 }

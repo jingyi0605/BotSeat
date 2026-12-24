@@ -166,6 +166,29 @@ impl Spec005RoutineRepo {
         rows.iter().map(row_to_routine).collect()
     }
 
+    pub async fn find_bot_routines_by_slug(
+        &self,
+        bot_id: Uuid,
+        slug: &str,
+    ) -> Result<Vec<Routine>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, bot_id, channel_id, executor_bot_id, slug, name, prompt, schedule_kind,
+                   cron_expression, interval_seconds, timezone_mode, timezone, trigger_config,
+                   required_isolation_rank, target_computer_id, desktop_required, enabled,
+                   current_revision, next_run_at, created_at, updated_at
+            FROM routines
+            WHERE bot_id = $1 AND slug = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(bot_id)
+        .bind(slug)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_routine).collect()
+    }
+
     pub async fn list_channel_routines(&self, channel_id: Uuid) -> Result<Vec<Routine>, DbError> {
         let rows = sqlx::query(
             r#"
@@ -283,7 +306,12 @@ impl Spec005RoutineRepo {
             &NewEvent {
                 topic: event_topics::ROUTINE_UPDATED.to_owned(),
                 entity_id: Some(routine_id.to_string()),
-                payload: json!({ "routineId": routine_id, "revision": next_rev }),
+                payload: json!({
+                    "routineId": routine_id,
+                    "botId": updated.bot_id,
+                    "channelId": updated.channel_id,
+                    "revision": next_rev,
+                }),
             },
         )
         .await?;
@@ -297,21 +325,49 @@ impl Spec005RoutineRepo {
         routine_id: Uuid,
         enabled: bool,
     ) -> Result<Option<Routine>, DbError> {
+        self.set_routine_enabled_with_next_run(routine_id, enabled, None)
+            .await
+    }
+
+    pub async fn set_routine_enabled_with_next_run(
+        &self,
+        routine_id: Uuid,
+        enabled: bool,
+        next_run_at: Option<Option<DateTime<Utc>>>,
+    ) -> Result<Option<Routine>, DbError> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query(
-            r#"
-            UPDATE routines SET enabled = $2, updated_at = now()
-            WHERE id = $1
-            RETURNING id, bot_id, channel_id, executor_bot_id, slug, name, prompt, schedule_kind,
-                      cron_expression, interval_seconds, timezone_mode, timezone, trigger_config,
-                      required_isolation_rank, target_computer_id, desktop_required, enabled,
-                      current_revision, next_run_at, created_at, updated_at
-            "#,
-        )
-        .bind(routine_id)
-        .bind(enabled)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row = if let Some(next_run) = next_run_at {
+            sqlx::query(
+                r#"
+                UPDATE routines SET enabled = $2, next_run_at = $3, updated_at = now()
+                WHERE id = $1
+                RETURNING id, bot_id, channel_id, executor_bot_id, slug, name, prompt, schedule_kind,
+                          cron_expression, interval_seconds, timezone_mode, timezone, trigger_config,
+                          required_isolation_rank, target_computer_id, desktop_required, enabled,
+                          current_revision, next_run_at, created_at, updated_at
+                "#,
+            )
+            .bind(routine_id)
+            .bind(enabled)
+            .bind(next_run)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE routines SET enabled = $2, updated_at = now()
+                WHERE id = $1
+                RETURNING id, bot_id, channel_id, executor_bot_id, slug, name, prompt, schedule_kind,
+                          cron_expression, interval_seconds, timezone_mode, timezone, trigger_config,
+                          required_isolation_rank, target_computer_id, desktop_required, enabled,
+                          current_revision, next_run_at, created_at, updated_at
+                "#,
+            )
+            .bind(routine_id)
+            .bind(enabled)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
         let Some(r) = row else {
             return Ok(None);
         };
@@ -326,7 +382,12 @@ impl Spec005RoutineRepo {
             &NewEvent {
                 topic: topic.to_owned(),
                 entity_id: Some(routine_id.to_string()),
-                payload: json!({ "routineId": routine_id, "enabled": enabled }),
+                payload: json!({
+                    "routineId": routine_id,
+                    "botId": routine.bot_id,
+                    "channelId": routine.channel_id,
+                    "enabled": enabled,
+                }),
             },
         )
         .await?;
@@ -336,6 +397,10 @@ impl Spec005RoutineRepo {
 
     pub async fn delete_routine(&self, routine_id: Uuid) -> Result<bool, DbError> {
         let mut tx = self.pool.begin().await?;
+        let existing_meta = sqlx::query("SELECT bot_id, channel_id FROM routines WHERE id = $1")
+            .bind(routine_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         // Delete executions first because `routine_executions.routine_revision_id` is ON DELETE RESTRICT
         sqlx::query("DELETE FROM routine_executions WHERE routine_id = $1")
             .bind(routine_id)
@@ -348,12 +413,22 @@ impl Spec005RoutineRepo {
             .rows_affected()
             == 1;
         if deleted {
+            let bot_id: Option<Uuid> = existing_meta
+                .as_ref()
+                .and_then(|r| r.try_get("bot_id").ok().flatten());
+            let channel_id: Option<Uuid> = existing_meta
+                .as_ref()
+                .and_then(|r| r.try_get("channel_id").ok().flatten());
             EventLogRepo::append_in_tx(
                 &mut tx,
                 &NewEvent {
                     topic: event_topics::ROUTINE_DELETED.to_owned(),
                     entity_id: Some(routine_id.to_string()),
-                    payload: json!({ "routineId": routine_id }),
+                    payload: json!({
+                        "routineId": routine_id,
+                        "botId": bot_id,
+                        "channelId": channel_id,
+                    }),
                 },
             )
             .await?;

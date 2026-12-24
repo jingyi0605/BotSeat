@@ -248,10 +248,7 @@ impl PluginEventPoller {
                 let routine_id: Uuid = r.try_get("id").unwrap();
                 let bot_id: Option<Uuid> = r.try_get("bot_id").unwrap_or(None);
                 let trigger_cfg: Value = r.try_get("trigger_config").unwrap_or_else(|_| json!({}));
-                if trigger_cfg.get("type").and_then(Value::as_str) != Some("plugin") {
-                    continue;
-                }
-                if !matches_plugin_trigger(&trigger_cfg, &raw_ev) {
+                if !matches_plugin_trigger_any(&trigger_cfg, &raw_ev) {
                     continue;
                 }
 
@@ -307,6 +304,23 @@ impl PluginEventPoller {
             cursor_advanced,
         })
     }
+}
+
+fn matches_plugin_trigger_any(trigger_cfg: &Value, ev: &RawPluginEvent) -> bool {
+    if let Some(arr) = trigger_cfg.as_array() {
+        return arr.iter().any(|item| matches_plugin_trigger_any(item, ev));
+    }
+    if trigger_cfg.get("type").and_then(Value::as_str) == Some("group")
+        && let Some(listeners) = trigger_cfg.get("listeners").and_then(Value::as_array)
+    {
+        return listeners
+            .iter()
+            .any(|item| matches_plugin_trigger_any(item, ev));
+    }
+    if trigger_cfg.get("type").and_then(Value::as_str) != Some("plugin") {
+        return false;
+    }
+    matches_plugin_trigger(trigger_cfg, ev)
 }
 
 fn matches_plugin_trigger(trigger_cfg: &Value, ev: &RawPluginEvent) -> bool {

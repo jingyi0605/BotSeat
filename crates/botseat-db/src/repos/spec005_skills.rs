@@ -64,6 +64,76 @@ impl Spec005SkillRepo {
         row.as_ref().map(row_to_skill).transpose()
     }
 
+    /// Find a skill visible to `bot_id` (private, shared, or plugin) by UUID or slug.
+    pub async fn find_skill_for_bot(
+        &self,
+        bot_id: Uuid,
+        id_or_slug: &str,
+    ) -> Result<Option<SavedSkill>, DbError> {
+        let needle = id_or_slug.trim();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(uuid) = Uuid::parse_str(needle) {
+            let row = sqlx::query(
+                r#"
+                SELECT id, bot_id, slug, name, description, frontmatter, body, source_plugin_id, created_at, updated_at
+                FROM saved_skills
+                WHERE id = $1 AND (bot_id IS NULL OR bot_id = $2)
+                "#,
+            )
+            .bind(uuid)
+            .bind(bot_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(r) = row {
+                return Ok(Some(row_to_skill(&r)?));
+            }
+        }
+        let norm = normalize_skill_slug(needle);
+        let row = sqlx::query(
+            r#"
+            SELECT id, bot_id, slug, name, description, frontmatter, body, source_plugin_id, created_at, updated_at
+            FROM saved_skills
+            WHERE (bot_id IS NULL OR bot_id = $1)
+              AND (slug = $2 OR slug = $3 OR lower(name) = lower($2))
+            ORDER BY CASE WHEN bot_id = $1 THEN 0 WHEN source_plugin_id IS NULL THEN 1 ELSE 2 END ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .bind(needle)
+        .bind(&norm)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_skill).transpose()
+    }
+
+    /// Case-insensitive name duplicate check across shared + bot scope when creating a new skill.
+    pub async fn find_skill_by_name_in_scope(
+        &self,
+        bot_id: Uuid,
+        name: &str,
+    ) -> Result<Option<SavedSkill>, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            r#"
+            SELECT id, bot_id, slug, name, description, frontmatter, body, source_plugin_id, created_at, updated_at
+            FROM saved_skills
+            WHERE (bot_id IS NULL OR bot_id = $1) AND lower(name) = lower($2)
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .bind(trimmed)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_skill).transpose()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_skill(
         &self,
