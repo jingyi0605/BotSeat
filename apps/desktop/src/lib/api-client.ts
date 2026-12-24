@@ -117,7 +117,10 @@ import type {
   PluginConnectorSummary,
   PluginDeviceLinkPollRequest,
   PluginDeviceLinkPollResult,
+  DingTalkActionInput,
+  DingTalkStatus,
   PluginDeviceLinkState,
+  PluginUsageTip,
   PluginInstallationRecord,
   PresentationPayload,
   PluginItem,
@@ -732,6 +735,8 @@ export interface WorkspaceApi {
     subscription: PluginNotificationSubscription,
   ): Promise<PluginNotificationSubscription>;
   testPluginNotification?(connectionId: string): Promise<PluginNotificationTestOutcome>;
+  getDingTalkWorkspaceRuntime?(): Promise<DingTalkStatus>;
+  postDingTalkWorkspaceRuntime?(input: DingTalkActionInput): Promise<DingTalkStatus>;
 
   // Spec 017 — Storage plugin browsing, import, per-bot access grants & approvals
   getPluginsComposer?(): Promise<{
@@ -974,6 +979,7 @@ export interface WorkspaceApi {
   getPluginWebhookBaseUrl?(): Promise<PluginWebhookBaseUrlView>;
   putPluginWebhookBaseUrl?(baseUrl: string | null): Promise<PluginWebhookBaseUrlView>;
   listMachines?(): Promise<HostMachinePublicView[]>;
+  registerManualMachine?(bridgeUrl: string): Promise<HostMachinePublicView>;
   patchMachine?(machineId: string, enabled: boolean): Promise<HostMachinePublicView>;
   deleteMachine?(machineId: string): Promise<void>;
   cleanupMachines?(mode: "offline" | "duplicates"): Promise<void>;
@@ -3015,6 +3021,19 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     };
   }
 
+  async getDingTalkWorkspaceRuntime(): Promise<DingTalkStatus> {
+    return this.request<DingTalkStatus>("/api/v0/plugins/dingtalk-workspace/runtime", {
+      method: "GET",
+    });
+  }
+
+  async postDingTalkWorkspaceRuntime(input: DingTalkActionInput): Promise<DingTalkStatus> {
+    return this.request<DingTalkStatus>("/api/v0/plugins/dingtalk-workspace/runtime", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
   async getSettingsWorkspace(): Promise<SettingsWorkspaceSnapshot> {
     const raw = await this.request<Partial<SettingsWorkspaceSnapshot>>("/api/v0/settings", {
       method: "GET",
@@ -3910,6 +3929,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       method: "GET",
     });
     return raw.machines ?? [];
+  }
+
+  async registerManualMachine(bridgeUrl: string): Promise<HostMachinePublicView> {
+    return this.request<HostMachinePublicView>("/api/v0/machines", {
+      method: "POST",
+      body: JSON.stringify({ bridgeUrl }),
+    });
   }
 
   async patchMachine(machineId: string, enabled: boolean): Promise<HostMachinePublicView> {
@@ -4961,6 +4987,19 @@ function normalizePluginItem(raw: unknown): PluginItem {
     skillCount: num(r.skillCount),
     connectionCount: num(r.connectionCount),
     connectionStatus,
+    usageTips: Array.isArray(r.usageTips)
+      ? (r.usageTips as unknown[]).map((tip): PluginUsageTip => {
+          const item = (tip ?? {}) as Record<string, unknown>;
+          const title = localized(item.title);
+          const prompt = localized(item.prompt);
+          return {
+            title: title.zh || title.en,
+            titleEn: title.en || undefined,
+            prompt: prompt.zh || prompt.en,
+            promptEn: prompt.en || undefined,
+          };
+        })
+      : undefined,
     personalModeOnly: r.personalModeOnly === true,
     author: typeof r.author === "string" && r.author.trim() ? r.author.trim() : null,
     logoUrl: safeLogoUrl(r.logoUrl ?? r.iconDataUrl),

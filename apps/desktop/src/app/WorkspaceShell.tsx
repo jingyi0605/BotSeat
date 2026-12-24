@@ -2209,6 +2209,11 @@ export function WorkspaceShell({
         enterprisePaused={enterprisePaused}
         bots={snapshot?.bots ?? []}
         initialView={pluginsInitialView}
+        onUseRecipe={(prompt) => {
+          setPluginsOpen(false);
+          setActiveSection("chat");
+          setQueuedPrompt({ id: Date.now(), text: prompt });
+        }}
       />
 
       {/* Floating Settings Modal */}

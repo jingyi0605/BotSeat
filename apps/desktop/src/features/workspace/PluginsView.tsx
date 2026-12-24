@@ -65,6 +65,7 @@ import type {
 import { PLUGIN_CATEGORIES, categoryMeta } from "../plugins/pluginCategories";
 import { builtinPluginIcon } from "../plugins/pluginIcons";
 import { ConnectionPanel } from "../plugins/ConnectionPanel";
+import { DingTalkWorkspacePanel } from "../plugins/DingTalkWorkspacePanel";
 import {
   formatOnlineCount,
   isOnlineStatsCapped,
@@ -97,6 +98,8 @@ export interface PluginsViewProps {
   initialView?: PluginCenterView;
   /** Close handler when rendered inside `PluginCenterModal`. */
   onClose?: () => void;
+  /** Fill main Bot chat composer with a usage tip prompt (without auto-sending). */
+  onUseRecipe?: (prompt: string) => void;
 }
 
 export interface PluginCenterModalProps extends Omit<PluginsViewProps, "onClose"> {
@@ -126,6 +129,7 @@ export function PluginsView({
   bots = [],
   initialView = "featured",
   onClose,
+  onUseRecipe,
 }: PluginsViewProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
   const [view, setView] = useState<PluginCenterView>(initialView);
@@ -1073,6 +1077,12 @@ export function PluginsView({
             }}
             onToggleInstall={() => void toggleInstall(detail)}
             onConnectionsChanged={() => void reload()}
+            onUseRecipe={onUseRecipe ? (prompt) => {
+              setDetailId(null);
+              setFocusSetup(false);
+              onUseRecipe(prompt);
+              onClose?.();
+            } : undefined}
           />
         )}
       </section>
@@ -1564,6 +1574,7 @@ function PluginDetailPanel({
   onClose,
   onToggleInstall,
   onConnectionsChanged,
+  onUseRecipe,
 }: {
   api: WorkspaceApi | null;
   bridge: HostBridge;
@@ -1581,6 +1592,7 @@ function PluginDetailPanel({
   onClose: () => void;
   onToggleInstall: () => void;
   onConnectionsChanged: () => void;
+  onUseRecipe?: (prompt: string) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const meta = categoryMeta(plugin.category);
@@ -1761,6 +1773,47 @@ function PluginDetailPanel({
                   hideInlineBack
                   onChanged={onConnectionsChanged}
                 />
+              )}
+
+              {plugin.installed &&
+                !plugin.enterpriseLocked &&
+                plugin.id === "dingtalk-workspace" &&
+                api && (
+                  <DingTalkWorkspacePanel
+                    api={api}
+                    locale={locale}
+                    disabled={disabled}
+                  />
+                )}
+
+              {!selectedConnectionId && plugin.usageTips && plugin.usageTips.length > 0 && (
+                <DetailSection title={t("pcUsageTips")}>
+                  <p className="mb-2.5 text-[12px] text-[var(--ink-secondary)]">
+                    {t("pcUsageTipsDesc")}
+                  </p>
+                  <div className="grid gap-2 sm:grid-cols-2" data-testid="plugin-usage-tips">
+                    {plugin.usageTips.map((tip, idx) => {
+                      const tipTitle = locale === "en-US" && tip.titleEn ? tip.titleEn : tip.title;
+                      const tipPrompt = locale === "en-US" && tip.promptEn ? tip.promptEn : tip.prompt;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          disabled={disabled || !onUseRecipe}
+                          onClick={() => onUseRecipe?.(tipPrompt)}
+                          className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 text-left transition hover:border-[var(--accent-fg)]/40 disabled:opacity-50"
+                        >
+                          <div className="text-[12.5px] font-medium text-[var(--ink-primary)]">
+                            {tipTitle}
+                          </div>
+                          <div className="mt-1 line-clamp-2 text-[11.5px] text-[var(--ink-secondary)]">
+                            {tipPrompt}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </DetailSection>
               )}
 
               {!selectedConnectionId && (

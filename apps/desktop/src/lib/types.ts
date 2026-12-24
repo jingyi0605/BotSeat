@@ -989,6 +989,72 @@ export interface InstallOnlineAppInput {
   confirmLocalPackage?: boolean;
 }
 
+export interface PluginUsageTip {
+  title: string;
+  titleEn?: string;
+  prompt: string;
+  promptEn?: string;
+}
+
+export interface DingTalkAccount {
+  userName: string;
+  corpName: string;
+}
+
+export interface DingTalkAuthorization {
+  url: string;
+  userCode: string;
+  stage: "device" | "pat";
+}
+
+export interface DingTalkPromptOption {
+  value: string;
+  label: string;
+  selected: boolean;
+}
+
+export interface DingTalkPrompt {
+  id: string;
+  kind: "scope" | "domains";
+  options: DingTalkPromptOption[];
+}
+
+export interface DingTalkOrganizationAccess {
+  code: "cli_access_required";
+  documentationUrl: string;
+}
+
+export interface DingTalkOperation {
+  id: string;
+  kind: "install" | "upgrade" | "authenticate";
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  authorization?: DingTalkAuthorization;
+  prompt?: DingTalkPrompt;
+  organizationAccess?: DingTalkOrganizationAccess;
+  error?: string;
+}
+
+export interface DingTalkStatus {
+  computer: string;
+  installed: boolean;
+  version: string | null;
+  connection: "connected" | "disconnected" | "unknown";
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  updateCheck: "current" | "available" | "unavailable";
+  account?: DingTalkAccount;
+  error?: string;
+  updateError?: string;
+  operation?: DingTalkOperation;
+}
+
+export interface DingTalkActionInput {
+  action: "install" | "upgrade" | "authenticate" | "cancel" | "respond";
+  operationId?: string;
+  promptId?: string;
+  values?: string[];
+}
+
 export interface PluginItem {
   id: string;
   name: string;
@@ -1017,6 +1083,7 @@ export interface PluginItem {
   logoUrl?: string | null;
   hasStorage?: boolean;
   storageCapabilities?: StorageCapabilities | null;
+  usageTips?: PluginUsageTip[];
 }
 
 export const PLUGIN_CATEGORY_IDS = [
@@ -1070,6 +1137,7 @@ export interface PluginConnectorSummary {
   hasMessaging: boolean;
   hasStorage?: boolean;
   storageCapabilities?: StorageCapabilities | null;
+  usageTips?: PluginUsageTip[];
 }
 
 export type StorageProviderKind =
