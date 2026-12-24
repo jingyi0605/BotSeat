@@ -93,6 +93,7 @@ import {
   matchesShortcutBinding,
   type KeyboardShortcutsView,
 } from "../lib/shortcuts";
+import { usePersonalSpaceName } from "../lib/space-names";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
@@ -1245,9 +1246,10 @@ export function WorkspaceShell({
     ? snapshot?.spaceContext.enterpriseName || session?.enterpriseName || t("enterpriseSpace")
     : session?.user?.displayName || session?.user?.username || t("personalSpace");
 
+  const [personalSpaceName] = usePersonalSpaceName(session?.serverUrl);
   const accountSubtitle = enterprisePaused
     ? t("disconnected")
-    : `${isEnterprise ? t("enterpriseShort") : t("personalShort")}${session?.mode === "demo" ? ` · ${t("demoBadge")}` : ""}`;
+    : `${isEnterprise ? t("enterpriseShort") : personalSpaceName || t("personalShort")}${session?.mode === "demo" ? ` · ${t("demoBadge")}` : ""}`;
 
   const streamTone =
     enterprisePaused || transport === "disconnected"
