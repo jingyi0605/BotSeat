@@ -19,8 +19,9 @@ use botseat_core::{EnterprisePluginPolicyHook, SandboxProviderKind};
 use botseat_db::{ComputersRepo, IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
 use botseat_plugins::{EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook};
 use botseat_server::{
-    AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, SandboxDriver, ServerConfig,
-    build_app, execute_owner_credentials,
+    AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, OwnerCredentialsOperation,
+    SandboxDriver, ServerConfig, build_app, ensure_default_computer_seeded_for_personal_owner,
+    execute_owner_credentials,
 };
 use botseat_worker::{
     AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BotWakeMultiplexHandler,
@@ -205,6 +206,16 @@ async fn run_owner_credentials_cmd() -> Result<(), String> {
         .await
         .map_err(|e| format!("owner-credentials failed: {e:?}"))?;
 
+    if input.operation == OwnerCredentialsOperation::Setup
+        && let Ok(config) = ServerConfig::from_env()
+        && let Err(err) = ensure_default_computer_seeded_for_personal_owner(&pool, &config).await
+    {
+        warn!(
+            error = ?err,
+            "Failed auto-seeding default personal computer after CLI owner setup"
+        );
+    }
+
     let json =
         serde_json::to_string(&output).map_err(|e| format!("Failed to serialize output: {e}"))?;
     println!("{json}");
@@ -246,6 +257,18 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         Ok(0) => {}
         Ok(n) => info!(count = n, "Backfilled default robot icons for legacy bots"),
         Err(err) => warn!(error = %err, "Failed backfilling default robot icons on startup"),
+    }
+    match ensure_default_computer_seeded_for_personal_owner(&pool, &config).await {
+        Ok(Some(comp)) => info!(
+            computer_id = %comp.id,
+            base_url = %comp.base_url,
+            "Auto-seeded default personal computer from BOTSEAT_COMPUTER_URL"
+        ),
+        Ok(None) => {}
+        Err(err) => warn!(
+            error = ?err,
+            "Failed auto-seeding default personal computer on startup"
+        ),
     }
     info!(
         role = ?role,

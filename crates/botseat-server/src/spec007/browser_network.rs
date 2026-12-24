@@ -5,23 +5,25 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::Response;
-use botseat_core::enums::SettingsNamespace;
+use botseat_core::enums::{ComputerRole, SettingsNamespace};
 use botseat_core::host_bridge::{MuxFrame, NETWORK_PROTOCOL, normalize_source_order};
 use botseat_core::network_policy::BrowserNetworkSettings;
-use botseat_db::IdentityRepo;
+use botseat_db::{ComputersRepo, HostMachineGrantsRepo, IdentityRepo};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::host_bridge::browser_network_service::{
     BrowserNetworkRuntimeView, check_provider_eligible,
 };
 use crate::host_bridge::routes::authenticate_machine_channel;
+use crate::spec007::execution_environment::resolve_computer_token;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +44,17 @@ pub struct PatchBrowserNetworkRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BrowserNetworkDeviceView {
+    pub machine_id: String,
+    pub label: String,
+    pub connected: bool,
+    pub enabled: bool,
+    pub sharing_allowed: bool,
+    pub working: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BrowserNetworkWireResponse {
     pub deployment_id: Option<String>,
     pub mode: String,
@@ -49,11 +62,16 @@ pub struct BrowserNetworkWireResponse {
     pub source_order: Vec<String>,
     pub revision: i64,
     pub by_computer: std::collections::BTreeMap<String, Vec<String>>,
+    pub devices: Vec<BrowserNetworkDeviceView>,
     pub runtime: BrowserNetworkRuntimeView,
 }
 
 impl BrowserNetworkWireResponse {
-    fn from_parts(s: BrowserNetworkSettings, runtime: BrowserNetworkRuntimeView) -> Self {
+    fn from_parts(
+        s: BrowserNetworkSettings,
+        runtime: BrowserNetworkRuntimeView,
+        devices: Vec<BrowserNetworkDeviceView>,
+    ) -> Self {
         Self {
             deployment_id: s.deployment_id,
             mode: s.mode,
@@ -61,14 +79,100 @@ impl BrowserNetworkWireResponse {
             source_order: s.source_order,
             revision: s.revision,
             by_computer: s.by_computer,
+            devices,
             runtime,
         }
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserNetworkQuery {
+    #[serde(default)]
+    pub computer_id: Option<String>,
+}
+
+async fn collect_browser_network_devices(
+    state: &AppState,
+    auth: Option<&AuthContext>,
+    rt: &BrowserNetworkRuntimeView,
+) -> Vec<BrowserNetworkDeviceView> {
+    let mut devices = Vec::new();
+    let Some(a) = auth else {
+        return devices;
+    };
+    let repo = HostMachineGrantsRepo::new(state.pool.clone());
+    let machines = repo
+        .list_host_machines(&a.user_id)
+        .await
+        .unwrap_or_default();
+    for m in machines {
+        let mid_str = m.machine_id.to_string();
+        let src = rt.sources.iter().find(|s| s.id == mid_str);
+        let online = src.is_some_and(|s| s.online);
+        let working = src.is_some_and(|s| s.online && s.leased);
+        devices.push(BrowserNetworkDeviceView {
+            machine_id: mid_str,
+            label: m.display_name,
+            connected: online,
+            enabled: m.enabled,
+            sharing_allowed: m.enabled,
+            working,
+        });
+    }
+    devices
+}
+
+async fn resolve_probe_computer_endpoint(
+    state: &AppState,
+    auth: Option<&AuthContext>,
+    computer_id: Option<&str>,
+) -> ApiResult<(String, Option<String>)> {
+    let repo = ComputersRepo::new(state.pool.clone());
+    if let Some(cid_str) = computer_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let cid = Uuid::parse_str(cid_str)
+            .map_err(|_| ApiError::bad_request("invalid_computer_id", "Invalid computerId UUID"))?;
+        let comp = repo.get_by_id(cid).await?.ok_or_else(|| {
+            ApiError::not_found("computer_not_found", format!("Computer '{cid}' not found"))
+        })?;
+        if let Some(a) = auth
+            && comp.owner_user_id != a.user_id
+        {
+            return Err(ApiError::forbidden(
+                "forbidden",
+                "Not owner of this computer",
+            ));
+        }
+        let tok = resolve_computer_token(state, &comp);
+        return Ok((comp.base_url, tok));
+    }
+    if let Some(a) = auth {
+        let list = repo
+            .list_for_owner(&a.user_id, a.enterprise_id.as_deref())
+            .await?;
+        if let Some(comp) = list
+            .iter()
+            .find(|c| c.role == ComputerRole::Default)
+            .or_else(|| list.first())
+        {
+            let tok = resolve_computer_token(state, comp);
+            return Ok((comp.base_url.clone(), tok));
+        }
+    }
+    if let Some(base) = &state.config.computer_base_url {
+        return Ok((base.clone(), state.config.computer_control_token.clone()));
+    }
+    Err(ApiError::unavailable(
+        "computer_not_configured",
+        "No virtual computer endpoint is configured",
+    ))
+}
+
 /// `GET /api/server-settings/browser-network`
 pub async fn get_browser_network(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
+    Query(_q): Query<BrowserNetworkQuery>,
 ) -> ApiResult<Json<BrowserNetworkWireResponse>> {
     let (_, current, _) = state
         .host_bridge
@@ -80,12 +184,16 @@ pub async fn get_browser_network(
         .browser_network
         .runtime_view(&current)
         .await;
-    Ok(Json(BrowserNetworkWireResponse::from_parts(current, rt)))
+    let devices = collect_browser_network_devices(&state, auth.as_ref().map(|e| &e.0), &rt).await;
+    Ok(Json(BrowserNetworkWireResponse::from_parts(
+        current, rt, devices,
+    )))
 }
 
 /// `PATCH /api/server-settings/browser-network`
 pub async fn patch_browser_network(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
     Json(req): Json<PatchBrowserNetworkRequest>,
 ) -> ApiResult<Json<BrowserNetworkWireResponse>> {
     let repo = IdentityRepo::new(state.pool.clone());
@@ -187,13 +295,17 @@ pub async fn patch_browser_network(
         .reconcile(&state.pool, true, true)
         .await?;
 
-    Ok(Json(BrowserNetworkWireResponse::from_parts(current, rt)))
+    let devices = collect_browser_network_devices(&state, auth.as_ref().map(|e| &e.0), &rt).await;
+    Ok(Json(BrowserNetworkWireResponse::from_parts(
+        current, rt, devices,
+    )))
 }
 
 /// `POST /api/server-settings/browser-network/retry` (also `/api/v0/server-settings/browser-network/retry`).
 /// Forces active health reconciliation and epoch fencing for the browser network egress channel.
 pub async fn retry_browser_network(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
 ) -> ApiResult<Json<BrowserNetworkWireResponse>> {
     let (_, current, _) = state
         .host_bridge
@@ -205,7 +317,164 @@ pub async fn retry_browser_network(
         .browser_network
         .reconcile(&state.pool, true, true)
         .await?;
-    Ok(Json(BrowserNetworkWireResponse::from_parts(current, rt)))
+    let devices = collect_browser_network_devices(&state, auth.as_ref().map(|e| &e.0), &rt).await;
+    Ok(Json(BrowserNetworkWireResponse::from_parts(
+        current, rt, devices,
+    )))
+}
+
+/// `POST /api/server-settings/browser-network/egress` — proxies exit IP & location probe to target computer.
+pub async fn probe_browser_network_egress(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
+    Query(q): Query<BrowserNetworkQuery>,
+    body: Option<Json<BrowserNetworkQuery>>,
+) -> ApiResult<Json<Value>> {
+    let cid = body.and_then(|b| b.0.computer_id).or(q.computer_id);
+    let (base_url, token) =
+        resolve_probe_computer_endpoint(&state, auth.as_ref().map(|e| &e.0), cid.as_deref())
+            .await?;
+    let (_, current, _) = state
+        .host_bridge
+        .browser_network
+        .ensure_settings(&state.pool)
+        .await?;
+    let rt = state
+        .host_bridge
+        .browser_network
+        .runtime_view(&current)
+        .await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!(
+        "{}/v1/browser-network/egress",
+        base_url.trim_end_matches('/')
+    );
+    let mut req = client.post(&url);
+    if let Some(t) = token.as_deref().filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.map_err(|e| {
+        ApiError::unavailable(
+            "computer_unreachable",
+            format!("Failed to probe browser network egress: {e}"),
+        )
+    })?;
+    if !resp.status().is_success() {
+        return Err(ApiError::unavailable(
+            "egress_probe_failed",
+            format!("Computer egress probe returned HTTP {}", resp.status()),
+        ));
+    }
+    let raw: Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::unavailable("invalid_probe_response", e.to_string()))?;
+    let ip = raw.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+    let city = raw
+        .get("city")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let country = raw
+        .get("country")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let location = match (city.is_empty(), country.is_empty()) {
+        (false, false) => format!("{city}, {country}"),
+        (false, true) => city.to_owned(),
+        (true, false) => country.to_owned(),
+        (true, true) => String::new(),
+    };
+    Ok(Json(json!({
+        "ip": ip,
+        "location": location,
+        "city": raw.get("city").cloned().unwrap_or(Value::Null),
+        "country": raw.get("country").cloned().unwrap_or(Value::Null),
+        "isp": raw.get("isp").cloned().unwrap_or(Value::Null),
+        "latencyMs": raw.get("latencyMs").cloned().unwrap_or(Value::Null),
+        "secondaryReachable": raw.get("secondaryReachable").cloned().unwrap_or(json!(false)),
+        "cached": raw.get("cached").cloned().unwrap_or(json!(false)),
+        "epoch": rt.route_epoch,
+    })))
+}
+
+/// `POST /api/server-settings/browser-network/quality` — proxies latency & speed probe to target computer.
+pub async fn probe_browser_network_quality(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
+    Query(q): Query<BrowserNetworkQuery>,
+    body: Option<Json<BrowserNetworkQuery>>,
+) -> ApiResult<Json<Value>> {
+    let cid = body.and_then(|b| b.0.computer_id).or(q.computer_id);
+    let (base_url, token) =
+        resolve_probe_computer_endpoint(&state, auth.as_ref().map(|e| &e.0), cid.as_deref())
+            .await?;
+    let (_, current, _) = state
+        .host_bridge
+        .browser_network
+        .ensure_settings(&state.pool)
+        .await?;
+    let rt = state
+        .host_bridge
+        .browser_network
+        .runtime_view(&current)
+        .await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(26))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!(
+        "{}/v1/browser-network/quality",
+        base_url.trim_end_matches('/')
+    );
+    let mut req = client.post(&url);
+    if let Some(t) = token.as_deref().filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.map_err(|e| {
+        ApiError::unavailable(
+            "computer_unreachable",
+            format!("Failed to probe browser network quality: {e}"),
+        )
+    })?;
+    if !resp.status().is_success() {
+        return Err(ApiError::unavailable(
+            "quality_probe_failed",
+            format!("Computer quality probe returned HTTP {}", resp.status()),
+        ));
+    }
+    let raw: Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::unavailable("invalid_probe_response", e.to_string()))?;
+    let latency_ms = raw
+        .get("medianLatencyMs")
+        .or_else(|| raw.get("latencyMs"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let download_mbps = raw
+        .get("downloadMbps")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let upload_mbps = raw
+        .get("uploadMbps")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    Ok(Json(json!({
+        "latencyMs": latency_ms,
+        "medianLatencyMs": latency_ms,
+        "latenciesMs": raw.get("latenciesMs").cloned().unwrap_or_else(|| json!([])),
+        "downloadMbps": download_mbps,
+        "uploadMbps": upload_mbps,
+        "cached": raw.get("cached").cloned().unwrap_or(json!(false)),
+        "epoch": rt.route_epoch,
+    })))
 }
 
 /// `GET /api/machines/channel/browser-network` — Real 12-byte binary mux Provider WS (`FP-092`).

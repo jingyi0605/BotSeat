@@ -38,6 +38,8 @@ pub struct SandboxCapabilitiesMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_port_base: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation_revision: Option<i64>,
@@ -69,6 +71,7 @@ impl Default for SandboxCapabilitiesMetadata {
             max_active_ms: DEFAULT_COMPUTER_MAX_ACTIVE_MS,
             hub_allocation_id: None,
             viewer_host: None,
+            viewer_port_base: None,
             isolation_tier: None,
             allocation_revision: None,
             policy_revision: None,

@@ -54,4 +54,7 @@ pub use model_gateway::{ModelGatewayState, WorkerLlmGateway};
 pub use plugins::PluginServerState;
 pub use router::{build_api_router, build_app};
 pub use runtime_ports::{LlmGateway, SandboxDriver};
+pub use spec007::execution_environment::{
+    ensure_default_computer_seeded, ensure_default_computer_seeded_for_personal_owner,
+};
 pub use state::AppState;

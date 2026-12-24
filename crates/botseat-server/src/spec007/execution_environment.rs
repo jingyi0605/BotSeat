@@ -2,59 +2,263 @@
 //! (`sync`, `drain-switch`, `freeze-reclaim`, `freeze-employee`, `callback-verify`),
 //! and controlled host machine grants (`FP-056`).
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use botseat_core::enums::{ComputerLifecycleState, ComputerRole, EnterpriseLifecycle};
 use botseat_core::execution_env::validate_computer_lifecycle_transition;
 use botseat_core::models::{Computer, HostMachineGrant};
-use botseat_core::new_uuid_v7;
+use botseat_core::{AuthMode, SandboxProviderKind, new_uuid_v7};
 use botseat_db::{
-    ComputersRepo, HostMachineGrantsRepo, RuntimeRepo, decrypt_secret, encrypt_secret,
+    ComputersRepo, HostMachineGrantsRepo, IdentityRepo, RuntimeRepo, decrypt_secret, encrypt_secret,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::auth::AuthContext;
+use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
-/// External API view of a computer (NEVER leaks `baseUrl` in enterprise mode or `controlToken` anywhere).
+const DEFAULT_SEEDED_COMPUTER_NAME: &str = "Default Computer";
+
+/// Idempotently seed a default personal `computers` row from `BOTSEAT_COMPUTER_URL` for
+/// `owner_user_id` when that personal owner has zero registered computers yet.
+///
+/// Guards:
+/// - Strictly skipped in enterprise spaces (computers are managed exclusively by Hub).
+/// - Strictly skipped when `BOTSEAT_SANDBOX_PROVIDER=none` or `BOTSEAT_COMPUTER_URL` is unset.
+/// - Never duplicates or overwrites existing personal computer records.
+pub async fn ensure_default_computer_seeded(
+    pool: &PgPool,
+    config: &ServerConfig,
+    owner_user_id: &str,
+) -> ApiResult<Option<Computer>> {
+    if config.is_enterprise() || config.space_env.sandbox_provider == SandboxProviderKind::None {
+        return Ok(None);
+    }
+    let Some(base_url) = config
+        .computer_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let owner = owner_user_id.trim();
+    if owner.is_empty() {
+        return Ok(None);
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('botseat_default_computer_seed'), hashtext($1))",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+
+    let has_any: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM computers WHERE owner_user_id = $1 AND enterprise_id IS NULL)",
+    )
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_any {
+        tx.commit().await?;
+        return Ok(None);
+    }
+
+    let token_plain = config
+        .computer_control_token
+        .as_deref()
+        .or(config.control_token.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let control_token_enc = match token_plain {
+        Some(plain) => Some(encrypt_secret(&config.auth_secret, plain.as_bytes())?),
+        None => None,
+    };
+
+    let mut caps = serde_json::Map::new();
+    caps.insert(
+        "providerKind".to_owned(),
+        json!(config.space_env.sandbox_provider.as_str()),
+    );
+    caps.insert("autoSeeded".to_owned(), json!(true));
+    if let Some(port_base) = config.computer_viewer_port_base.filter(|&p| p > 0) {
+        caps.insert("viewerPortBase".to_owned(), json!(port_base));
+    }
+
+    let name = config
+        .computer_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SEEDED_COMPUTER_NAME)
+        .to_owned();
+
+    let now = Utc::now();
+    let computer = Computer {
+        id: new_uuid_v7(),
+        owner_user_id: owner.to_owned(),
+        enterprise_id: None,
+        name,
+        role: ComputerRole::Default,
+        lifecycle_state: ComputerLifecycleState::Ready,
+        isolation_rank: 0,
+        base_url: base_url.to_owned(),
+        control_token_enc,
+        control_epoch: 1,
+        capabilities: Value::Object(caps),
+        browser_profile_mode: "shared".to_owned(),
+        image_ref: None,
+        last_heartbeat_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO computers (
+            id, owner_user_id, enterprise_id, name, role, lifecycle_state, isolation_rank,
+            base_url, control_token_enc, control_epoch, capabilities, browser_profile_mode,
+            image_ref, last_heartbeat_at, created_at, updated_at
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11, $12,
+            $13, $14, $15, $16
+        )
+        "#,
+    )
+    .bind(computer.id)
+    .bind(&computer.owner_user_id)
+    .bind(&computer.enterprise_id)
+    .bind(&computer.name)
+    .bind(computer.role.as_str())
+    .bind(computer.lifecycle_state.as_str())
+    .bind(computer.isolation_rank)
+    .bind(&computer.base_url)
+    .bind(&computer.control_token_enc)
+    .bind(computer.control_epoch)
+    .bind(&computer.capabilities)
+    .bind(&computer.browser_profile_mode)
+    .bind(&computer.image_ref)
+    .bind(computer.last_heartbeat_at)
+    .bind(computer.created_at)
+    .bind(computer.updated_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(Some(computer))
+}
+
+/// Resolve the personal local owner (or `"local-owner"` when auth is disabled) and
+/// idempotently seed the default computer from `BOTSEAT_COMPUTER_URL`.
+pub async fn ensure_default_computer_seeded_for_personal_owner(
+    pool: &PgPool,
+    config: &ServerConfig,
+) -> ApiResult<Option<Computer>> {
+    if config.is_enterprise()
+        || config.space_env.sandbox_provider == SandboxProviderKind::None
+        || config
+            .computer_base_url
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Ok(None);
+    }
+
+    let owner_id = match IdentityRepo::new(pool.clone()).get_local_owner().await? {
+        Some(owner) => owner.id,
+        None if config.effective_auth_mode() == AuthMode::Disabled => "local-owner".to_owned(),
+        None => return Ok(None),
+    };
+
+    ensure_default_computer_seeded(pool, config, &owner_id).await
+}
+
+/// Deserialize an optional nullable JSON field (`missing` -> `None`, `null` -> `Some(None)`, `val` -> `Some(Some(val))`).
+fn deserialize_nullable_opt<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// External API view of a computer (NEVER leaks `baseUrl`/`endpointUrl` in enterprise mode or `controlToken` anywhere).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicComputerView {
     pub id: Uuid,
     pub name: String,
     pub role: ComputerRole,
+    pub status: String,
     pub lifecycle_state: ComputerLifecycleState,
     pub isolation_rank: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
     pub control_epoch: i64,
     pub capabilities: Value,
     pub browser_profile_mode: String,
+    pub is_default: bool,
+    pub bound_bot_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer_port_base: Option<u16>,
     pub image_ref: Option<String>,
     pub last_heartbeat_at: Option<DateTime<Utc>>,
 }
 
 impl PublicComputerView {
-    fn from_model(c: Computer, is_enterprise: bool) -> Self {
+    fn from_model(c: Computer, is_enterprise: bool, bound_bot_count: i64) -> Self {
+        let notes = c
+            .capabilities
+            .get("notes")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let viewer_port_base = c
+            .capabilities
+            .get("viewerPortBase")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0);
+        // Enterprise frontend MUST NEVER see internal endpointUrl/baseUrl or controlToken!
+        let visible_url = if is_enterprise {
+            None
+        } else {
+            Some(c.base_url)
+        };
         Self {
             id: c.id,
             name: c.name,
             role: c.role,
+            status: c.lifecycle_state.as_str().to_owned(),
             lifecycle_state: c.lifecycle_state,
             isolation_rank: c.isolation_rank,
-            // Enterprise frontend MUST NEVER see internal endpointUrl or controlToken!
-            base_url: if is_enterprise {
-                None
-            } else {
-                Some(c.base_url)
-            },
+            base_url: visible_url.clone(),
+            endpoint_url: visible_url,
             control_epoch: c.control_epoch,
             capabilities: c.capabilities,
             browser_profile_mode: c.browser_profile_mode,
+            is_default: c.role == ComputerRole::Default,
+            bound_bot_count,
+            notes,
+            viewer_port_base,
             image_ref: c.image_ref,
             last_heartbeat_at: c.last_heartbeat_at,
         }
@@ -65,8 +269,11 @@ impl PublicComputerView {
 #[serde(rename_all = "camelCase")]
 pub struct CreateComputerRequest {
     pub name: String,
-    #[serde(default = "default_role")]
-    pub role: ComputerRole,
+    #[serde(default)]
+    pub role: Option<ComputerRole>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(alias = "endpointUrl")]
     pub base_url: String,
     #[serde(default)]
     pub control_token: Option<String>,
@@ -77,11 +284,11 @@ pub struct CreateComputerRequest {
     #[serde(default)]
     pub capabilities: Option<Value>,
     #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub viewer_port_base: Option<u16>,
+    #[serde(default)]
     pub image_ref: Option<String>,
-}
-
-fn default_role() -> ComputerRole {
-    ComputerRole::Default
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +299,8 @@ pub struct PatchComputerRequest {
     #[serde(default)]
     pub role: Option<ComputerRole>,
     #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default, alias = "endpointUrl")]
     pub base_url: Option<String>,
     #[serde(default)]
     pub control_token: Option<String>,
@@ -101,6 +310,10 @@ pub struct PatchComputerRequest {
     pub browser_profile_mode: Option<String>,
     #[serde(default)]
     pub capabilities: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
+    pub notes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_opt")]
+    pub viewer_port_base: Option<Option<u16>>,
     #[serde(default)]
     pub image_ref: Option<String>,
 }
@@ -110,6 +323,94 @@ pub struct PatchComputerRequest {
 pub struct DeleteComputerQuery {
     #[serde(default)]
     pub reassign_to_default: bool,
+}
+
+async fn fetch_bound_bot_counts(pool: &sqlx::PgPool, computer_ids: &[Uuid]) -> HashMap<Uuid, i64> {
+    if computer_ids.is_empty() {
+        return HashMap::new();
+    }
+    let rows = sqlx::query(
+        r#"
+        SELECT target_computer_id, COUNT(*)::BIGINT AS cnt
+        FROM bots
+        WHERE archived_at IS NULL AND target_computer_id = ANY($1)
+        GROUP BY target_computer_id
+        "#,
+    )
+    .bind(computer_ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut counts = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if let (Ok(Some(cid)), Ok(cnt)) = (
+            row.try_get::<Option<Uuid>, _>("target_computer_id"),
+            row.try_get::<i64, _>("cnt"),
+        ) {
+            counts.insert(cid, cnt);
+        }
+    }
+    counts
+}
+
+fn merge_capability_metadata(
+    base: Value,
+    notes: Option<Option<String>>,
+    viewer_port_base: Option<Option<u16>>,
+) -> Value {
+    let mut map = match base {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(opt_notes) = notes {
+        match opt_notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(text) => {
+                map.insert("notes".to_owned(), json!(text));
+            }
+            None => {
+                map.remove("notes");
+            }
+        }
+    }
+    if let Some(opt_port) = viewer_port_base {
+        match opt_port.filter(|&p| p > 0) {
+            Some(port) => {
+                map.insert("viewerPortBase".to_owned(), json!(port));
+            }
+            None => {
+                map.remove("viewerPortBase");
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+async fn demote_other_personal_defaults(
+    pool: &sqlx::PgPool,
+    owner_user_id: &str,
+    keep_computer_id: Uuid,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        r#"
+        UPDATE computers
+        SET role = 'dedicated', updated_at = now()
+        WHERE owner_user_id = $1
+          AND enterprise_id IS NULL
+          AND id <> $2
+          AND role = 'default'
+        "#,
+    )
+    .bind(owner_user_id)
+    .bind(keep_computer_id)
+    .execute(pool)
+    .await
+    .map_err(|e| ApiError::unavailable("db_error", e.to_string()))?;
+    Ok(())
 }
 
 /// `GET /api/execution-environments`
@@ -122,11 +423,20 @@ pub async fn list_execution_environments(
     let list = repo
         .list_for_owner(&auth.user_id, auth.enterprise_id.as_deref())
         .await?;
+    let ids: Vec<Uuid> = list.iter().map(|c| c.id).collect();
+    let counts = fetch_bound_bot_counts(&state.pool, &ids).await;
     let views: Vec<PublicComputerView> = list
         .into_iter()
-        .map(|c| PublicComputerView::from_model(c, is_ent))
+        .map(|c| {
+            let cnt = counts.get(&c.id).copied().unwrap_or(0);
+            PublicComputerView::from_model(c, is_ent, cnt)
+        })
         .collect();
-    Ok(Json(json!({ "environments": views })))
+    let serialized = serde_json::to_value(&views).unwrap_or_else(|_| json!([]));
+    Ok(Json(json!({
+        "environments": serialized,
+        "computers": serialized,
+    })))
 }
 
 /// `POST /api/execution-environments` (Personal mode only; 403 in enterprise space!)
@@ -148,29 +458,40 @@ pub async fn create_execution_environment(
         ));
     }
 
-    let browser_mode = if req.role == ComputerRole::Dedicated {
-        "isolated".to_owned()
-    } else {
-        req.browser_profile_mode
-            .unwrap_or_else(|| "shared".to_owned())
+    let role = match (req.role, req.is_default) {
+        (Some(explicit), _) => explicit,
+        (None, Some(true)) => ComputerRole::Default,
+        (None, Some(false)) => ComputerRole::Dedicated,
+        (None, None) => ComputerRole::Default,
+    };
+
+    let browser_mode = match req.browser_profile_mode {
+        Some(mode) if matches!(mode.as_str(), "shared" | "isolated") => mode,
+        _ if role == ComputerRole::Dedicated => "isolated".to_owned(),
+        _ => "shared".to_owned(),
     };
     let enc_tok = match req.control_token.as_deref().filter(|s| !s.is_empty()) {
         Some(plain) => Some(encrypt_secret(&state.config.auth_secret, plain.as_bytes())?),
         None => None,
     };
+    let capabilities = merge_capability_metadata(
+        req.capabilities.unwrap_or_else(|| json!({})),
+        req.notes.map(Some),
+        req.viewer_port_base.map(Some),
+    );
     let now = Utc::now();
     let computer = Computer {
         id: new_uuid_v7(),
-        owner_user_id: auth.user_id,
+        owner_user_id: auth.user_id.clone(),
         enterprise_id: None,
         name: req.name.trim().to_owned(),
-        role: req.role,
+        role,
         lifecycle_state: ComputerLifecycleState::Ready,
         isolation_rank: req.isolation_rank.max(0),
         base_url: req.base_url.trim().to_owned(),
         control_token_enc: enc_tok,
         control_epoch: 1,
-        capabilities: req.capabilities.unwrap_or_else(|| json!({})),
+        capabilities,
         browser_profile_mode: browser_mode,
         image_ref: req.image_ref,
         last_heartbeat_at: Some(now),
@@ -179,7 +500,10 @@ pub async fn create_execution_environment(
     };
     let repo = ComputersRepo::new(state.pool.clone());
     repo.insert(&computer).await?;
-    Ok(Json(PublicComputerView::from_model(computer, false)))
+    if role == ComputerRole::Default && req.is_default == Some(true) {
+        demote_other_personal_defaults(&state.pool, &auth.user_id, computer.id).await?;
+    }
+    Ok(Json(PublicComputerView::from_model(computer, false, 0)))
 }
 
 /// `PATCH /api/execution-environments/{id}` (Personal only; 403 in enterprise)
@@ -207,6 +531,13 @@ pub async fn patch_execution_environment(
         ));
     }
 
+    let resolved_role = match (req.role, req.is_default) {
+        (Some(explicit), _) => Some(explicit),
+        (None, Some(true)) => Some(ComputerRole::Default),
+        (None, Some(false)) => Some(ComputerRole::Dedicated),
+        (None, None) => None,
+    };
+
     let enc_tok = match req.control_token {
         Some(plain) if !plain.is_empty() => Some(Some(encrypt_secret(
             &state.config.auth_secret,
@@ -216,22 +547,42 @@ pub async fn patch_execution_environment(
         None => None,
     };
 
+    let merged_caps =
+        if req.capabilities.is_some() || req.notes.is_some() || req.viewer_port_base.is_some() {
+            let base_caps = req
+                .capabilities
+                .unwrap_or_else(|| existing.capabilities.clone());
+            Some(merge_capability_metadata(
+                base_caps,
+                req.notes,
+                req.viewer_port_base,
+            ))
+        } else {
+            None
+        };
+
     let updated = repo
         .update_computer(
             id,
-            req.name.as_deref(),
-            req.role,
-            req.base_url.as_deref(),
+            req.name.as_deref().map(str::trim),
+            resolved_role,
+            req.base_url.as_deref().map(str::trim),
             enc_tok,
             req.isolation_rank,
             req.browser_profile_mode.as_deref(),
-            req.capabilities.as_ref(),
+            merged_caps.as_ref(),
             req.image_ref.as_ref().map(|s| Some(s.as_str())),
         )
         .await?
         .ok_or_else(|| ApiError::not_found("computer_not_found", "Computer not found"))?;
 
-    Ok(Json(PublicComputerView::from_model(updated, false)))
+    if resolved_role == Some(ComputerRole::Default) {
+        demote_other_personal_defaults(&state.pool, &auth.user_id, updated.id).await?;
+    }
+
+    let counts = fetch_bound_bot_counts(&state.pool, &[updated.id]).await;
+    let bound = counts.get(&updated.id).copied().unwrap_or(0);
+    Ok(Json(PublicComputerView::from_model(updated, false, bound)))
 }
 
 /// `DELETE /api/execution-environments/{id}` (Personal only; supports `?reassignToDefault=true`)
@@ -257,6 +608,38 @@ pub async fn delete_execution_environment(
             "forbidden",
             "Not owner of this computer",
         ));
+    }
+
+    let bound_rows = sqlx::query(
+        r#"
+        SELECT id, name
+        FROM bots
+        WHERE target_computer_id = $1 AND archived_at IS NULL
+        ORDER BY created_at ASC
+        "#,
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| ApiError::unavailable("db_error", e.to_string()))?;
+
+    if !bound_rows.is_empty() && !q.reassign_to_default {
+        let bound_bots: Vec<Value> = bound_rows
+            .iter()
+            .filter_map(|row| {
+                let bot_id: Uuid = row.try_get("id").ok()?;
+                let bot_name: String = row.try_get("name").ok()?;
+                Some(json!({ "id": bot_id, "name": bot_name }))
+            })
+            .collect();
+        return Err(ApiError::conflict(
+            "computer_in_use",
+            "Cloud computer is still bound to active bots",
+        )
+        .with_details(json!({
+            "computerId": id,
+            "boundBots": bound_bots,
+        })));
     }
 
     let reassign_target = if q.reassign_to_default {
@@ -293,13 +676,117 @@ pub async fn test_execution_environment(
             "Not owner of this computer",
         ));
     }
-    let healthy = state.computer.probe_health(&comp.base_url).await;
+    let started = Instant::now();
+    let mut healthy = state.computer.probe_health(&comp.base_url).await;
+    let mut error: Option<String> = if healthy {
+        None
+    } else {
+        Some("Control plane unreachable".to_owned())
+    };
+
+    // When the health endpoint is reachable, also verify the control token against an
+    // authenticated endpoint so invalid/missing tokens surface immediately during test.
+    if healthy {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let auth_url = format!(
+            "{}/v1/system/telemetry",
+            comp.base_url.trim_end_matches('/')
+        );
+        let mut req = client.get(&auth_url);
+        if let Some(tok) = resolve_computer_token(&state, &comp) {
+            req = req.bearer_auth(tok);
+        }
+        if let Ok(resp) = req.send().await {
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                healthy = false;
+                error = Some(format!(
+                    "Control token authentication failed (HTTP {})",
+                    status.as_u16()
+                ));
+            }
+        }
+    }
+
+    let latency_ms = started.elapsed().as_millis() as u64;
     let updated = repo.record_heartbeat(id, Utc::now(), healthy).await?;
     Ok(Json(json!({
         "computerId": id,
         "healthy": healthy,
+        "latencyMs": latency_ms,
+        "error": error,
         "lifecycleState": updated.map(|u| u.lifecycle_state.as_str()),
     })))
+}
+
+fn infer_os_family(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("ubuntu") {
+        "ubuntu"
+    } else if lower.contains("debian") {
+        "debian"
+    } else if lower.contains("alpine") {
+        "alpine"
+    } else if lower.contains("fedora") || lower.contains("centos") || lower.contains("rhel") {
+        "fedora"
+    } else if lower.contains("arch") {
+        "arch"
+    } else if lower.contains("mac") || lower.contains("darwin") {
+        "macos"
+    } else if lower.contains("win") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn normalize_telemetry_os(raw: Option<&Value>, explicit_arch: Option<&str>) -> Value {
+    match raw {
+        Some(Value::Object(obj)) => {
+            let mut out = obj.clone();
+            if out.get("family").is_none()
+                && let Some(name) = out.get("name").and_then(|v| v.as_str())
+            {
+                out.insert("family".to_owned(), json!(infer_os_family(name)));
+            }
+            if out.get("arch").is_none()
+                && let Some(arch) = explicit_arch.map(str::trim).filter(|s| !s.is_empty())
+            {
+                out.insert("arch".to_owned(), json!(arch));
+            }
+            Value::Object(out)
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            let trimmed = s.trim();
+            let parsed_arch = explicit_arch
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    trimmed
+                        .split_once('-')
+                        .map(|(_, right)| right.trim().to_owned())
+                        .filter(|right| {
+                            matches!(
+                                right.to_ascii_lowercase().as_str(),
+                                "x86_64" | "amd64" | "x64" | "aarch64" | "arm64"
+                            )
+                        })
+                });
+            let family = infer_os_family(trimmed);
+            json!({
+                "name": trimmed,
+                "family": family,
+                "arch": parsed_arch,
+            })
+        }
+        _ => Value::Null,
+    }
 }
 
 /// `GET /api/execution-environments/telemetry`
@@ -328,10 +815,23 @@ pub async fn get_execution_environments_telemetry(
             Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
             _ => None,
         };
+        let explicit_arch = telemetry
+            .as_ref()
+            .and_then(|t| t.get("arch"))
+            .and_then(|v| v.as_str());
+        let os =
+            normalize_telemetry_os(telemetry.as_ref().and_then(|t| t.get("os")), explicit_arch);
+        let resources = telemetry
+            .as_ref()
+            .and_then(|t| t.get("resources"))
+            .cloned()
+            .unwrap_or(Value::Null);
         items.push(json!({
             "computerId": c.id,
             "name": c.name,
             "lifecycleState": c.lifecycle_state.as_str(),
+            "os": os,
+            "resources": resources,
             "telemetry": telemetry,
         }));
     }
@@ -1010,7 +1510,7 @@ pub async fn revoke_host_machine_grant(
     })))
 }
 
-fn resolve_computer_token(state: &AppState, comp: &Computer) -> Option<String> {
+pub(crate) fn resolve_computer_token(state: &AppState, comp: &Computer) -> Option<String> {
     if let Some(enc) = comp.control_token_enc.as_deref()
         && let Ok(plain) = decrypt_secret(&state.config.auth_secret, enc)
         && let Ok(s) = String::from_utf8(plain)
@@ -1050,4 +1550,78 @@ async fn call_computer_post(
         .await
         .unwrap_or_else(|_| json!({ "wiped": false, "error": "invalid_json" }));
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_and_patch_requests_accept_endpoint_url_alias_and_viewer_port_base() {
+        let created: CreateComputerRequest = serde_json::from_value(json!({
+            "name": "Debug Box",
+            "endpointUrl": "http://10.255.0.45:28790",
+            "controlToken": "tok-123",
+            "browserProfileMode": "shared",
+            "isDefault": true,
+            "notes": "Unraid debug",
+            "viewerPortBase": 6400
+        }))
+        .unwrap();
+        assert_eq!(created.base_url, "http://10.255.0.45:28790");
+        assert_eq!(created.is_default, Some(true));
+        assert_eq!(created.notes.as_deref(), Some("Unraid debug"));
+        assert_eq!(created.viewer_port_base, Some(6400));
+
+        let patch_clear: PatchComputerRequest = serde_json::from_value(json!({
+            "endpointUrl": "http://10.255.0.45:28790",
+            "notes": null,
+            "viewerPortBase": null
+        }))
+        .unwrap();
+        assert_eq!(
+            patch_clear.base_url.as_deref(),
+            Some("http://10.255.0.45:28790")
+        );
+        assert_eq!(patch_clear.notes, Some(None));
+        assert_eq!(patch_clear.viewer_port_base, Some(None));
+
+        let patch_omit: PatchComputerRequest = serde_json::from_value(json!({
+            "isDefault": true
+        }))
+        .unwrap();
+        assert_eq!(patch_omit.notes, None);
+        assert_eq!(patch_omit.viewer_port_base, None);
+    }
+
+    #[test]
+    fn capability_metadata_merges_and_clears_notes_and_viewer_port_base() {
+        let merged = merge_capability_metadata(
+            json!({ "providerKind": "docker" }),
+            Some(Some("Unraid".to_owned())),
+            Some(Some(6400)),
+        );
+        assert_eq!(merged["providerKind"], "docker");
+        assert_eq!(merged["notes"], "Unraid");
+        assert_eq!(merged["viewerPortBase"], 6400);
+
+        let cleared = merge_capability_metadata(merged, Some(None), Some(None));
+        assert_eq!(cleared["providerKind"], "docker");
+        assert!(cleared.get("notes").is_none());
+        assert!(cleared.get("viewerPortBase").is_none());
+    }
+
+    #[test]
+    fn telemetry_os_string_normalizes_to_structured_object() {
+        let os = normalize_telemetry_os(Some(&json!("linux-x86_64")), None);
+        assert_eq!(os["name"], "linux-x86_64");
+        assert_eq!(os["family"], "linux");
+        assert_eq!(os["arch"], "x86_64");
+
+        let debian =
+            normalize_telemetry_os(Some(&json!("Debian GNU/Linux 13 (trixie)")), Some("x86_64"));
+        assert_eq!(debian["name"], "Debian GNU/Linux 13 (trixie)");
+        assert_eq!(debian["family"], "debian");
+        assert_eq!(debian["arch"], "x86_64");
+    }
 }

@@ -28,13 +28,23 @@ pub fn router() -> Router<AppState> {
             post(screen_routes::post_screen_takeover),
         )
         .route(
+            "/api/bots/{bot_id}/screen/clipboard",
+            post(screen_routes::post_screen_clipboard),
+        )
+        .route(
             "/api/channel-messages/{mid}/computer-handoff",
             post(screen_routes::post_computer_handoff),
         )
-        // Private network firewall policy & internal computer display/policy endpoints (`FP-052`, `FP-053`)
+        // Private network firewall policy & computer display/policy endpoints (`FP-052`, `FP-053`)
         .route(
             "/api/server-settings/computer-network-policy",
             get(network_policy::get_network_policy).patch(network_policy::patch_network_policy),
+        )
+        .route(
+            "/api/server-settings/computer-display",
+            get(network_policy::get_computer_display)
+                .put(network_policy::put_computer_display)
+                .patch(network_policy::put_computer_display),
         )
         .route(
             "/api/internal/computer-network-policy",
@@ -44,7 +54,7 @@ pub fn router() -> Router<AppState> {
             "/api/internal/computer-display",
             get(network_policy::get_internal_computer_display),
         )
-        // Browser network egress settings & WS channels (`FP-054`, `FP-092`)
+        // Browser network egress settings, probes & WS channels (`FP-054`, `FP-092`)
         .route(
             "/api/server-settings/browser-network",
             get(browser_network::get_browser_network).patch(browser_network::patch_browser_network),
@@ -52,6 +62,14 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/server-settings/browser-network/retry",
             post(browser_network::retry_browser_network),
+        )
+        .route(
+            "/api/server-settings/browser-network/egress",
+            post(browser_network::probe_browser_network_egress),
+        )
+        .route(
+            "/api/server-settings/browser-network/quality",
+            post(browser_network::probe_browser_network_quality),
         )
         .route(
             "/api/machines/channel/browser-network",

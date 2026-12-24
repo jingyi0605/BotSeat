@@ -27,6 +27,8 @@ pub struct SystemResources {
 #[serde(rename_all = "camelCase")]
 pub struct SystemTelemetry {
     pub os: String,
+    #[serde(default)]
+    pub arch: String,
     pub resources: SystemResources,
 }
 
@@ -88,7 +90,8 @@ impl TelemetryCollector {
         let cpu_pct = read_cpu_load_percent();
 
         SystemTelemetry {
-            os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            os: detect_os_pretty_name(),
+            arch: std::env::consts::ARCH.to_owned(),
             resources: SystemResources {
                 cpu_percent: round2(cpu_pct),
                 memory_percent: round2(mem_pct),
@@ -105,6 +108,34 @@ impl TelemetryCollector {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+fn detect_os_pretty_name() -> String {
+    if let Ok(raw) = fs::read_to_string("/etc/os-release") {
+        let mut pretty: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut version: Option<String> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("PRETTY_NAME=") {
+                pretty = Some(v.trim_matches('"').trim_matches('\'').to_owned());
+            } else if let Some(v) = trimmed.strip_prefix("NAME=") {
+                name = Some(v.trim_matches('"').trim_matches('\'').to_owned());
+            } else if let Some(v) = trimmed.strip_prefix("VERSION_ID=") {
+                version = Some(v.trim_matches('"').trim_matches('\'').to_owned());
+            }
+        }
+        if let Some(p) = pretty.filter(|s| !s.is_empty()) {
+            return p;
+        }
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            return match version.filter(|s| !s.is_empty()) {
+                Some(v) => format!("{n} {v}"),
+                None => n,
+            };
+        }
+    }
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
 fn read_memory_usage(cgroup_root: &Path) -> (u64, u64) {

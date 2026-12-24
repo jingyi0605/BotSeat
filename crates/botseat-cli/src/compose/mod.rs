@@ -57,6 +57,9 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       BOTSEAT_WORKER_CONCURRENCY: "${{BOTSEAT_WORKER_CONCURRENCY:-4}}"
       BOTSEAT_SANDBOX_PROVIDER: "${{BOTSEAT_SANDBOX_PROVIDER:-docker}}"
       BOTSEAT_COMPUTER_URL: "${{BOTSEAT_COMPUTER_URL:-}}"
+      BOTSEAT_COMPUTER_CONTROL_TOKEN: "${{BOTSEAT_COMPUTER_CONTROL_TOKEN:-${{BOTSEAT_CONTROL_TOKEN}}}}"
+      BOTSEAT_COMPUTER_NAME: "${{BOTSEAT_COMPUTER_NAME:-}}"
+      BOTSEAT_COMPUTER_VIEWER_PORT_BASE: "${{BOTSEAT_COMPUTER_VIEWER_PORT_BASE:-}}"
       BOTSEAT_UPDATE_CHANNEL: "${{BOTSEAT_UPDATE_CHANNEL:-stable}}"
       BOTSEAT_HUB_URL: "${{BOTSEAT_HUB_URL:-}}"
       BOTSEAT_ENTERPRISE_ID: "${{BOTSEAT_ENTERPRISE_ID:-}}"
@@ -87,11 +90,13 @@ pub fn generate_dual_container_compose(image_prefix: &str) -> String {
       - "${{BOTSEAT_VIEWER_BIND_HOST:-127.0.0.1}}:${{BOTSEAT_VIEWER_PORT_START:-6200}}-${{BOTSEAT_VIEWER_PORT_END:-6299}}:6200-6299"
     environment:
       BOTSEAT_CONTROL_TOKEN: "${{BOTSEAT_CONTROL_TOKEN}}"
+      BOTSEAT_WORKER_INTERNAL_URL: "${{BOTSEAT_WORKER_INTERNAL_URL:-http://worker:${{BOTSEAT_PORT:-8787}}}}"
       BOTSEAT_COMPUTER_MEMORY_LIMIT: "${{BOTSEAT_COMPUTER_MEMORY_LIMIT:-4g}}"
       DESKTOP_MEMORY_LIMIT: "${{DESKTOP_MEMORY_LIMIT:-2g}}"
       BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL: "${{BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL:-}}"
       BOTSEAT_COMPUTER_ID: "${{BOTSEAT_COMPUTER_ID:-}}"
       BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED: "${{BOTSEAT_BROWSER_TUNNEL_FAIL_CLOSED:-1}}"
+      BOTSEAT_VIEWER_PUBLIC_PORT_BASE: "${{BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}}"
       HTTP_PROXY: "${{HTTP_PROXY:-}}"
       HTTPS_PROXY: "${{HTTPS_PROXY:-}}"
       NO_PROXY: "${{NO_PROXY:-127.0.0.1,localhost,::1,worker,computer}}"
@@ -528,6 +533,15 @@ mod tests {
         assert!(yaml.contains("profiles: [\"direct\", \"docker\"]"));
         assert!(yaml.contains("BOTSEAT_SANDBOX_PROVIDER:"));
         assert!(yaml.contains("BOTSEAT_COMPUTER_URL: \"${BOTSEAT_COMPUTER_URL:-}\""));
+        assert!(yaml.contains(
+            "BOTSEAT_COMPUTER_CONTROL_TOKEN: \"${BOTSEAT_COMPUTER_CONTROL_TOKEN:-${BOTSEAT_CONTROL_TOKEN}}\""
+        ));
+        assert!(yaml.contains(
+            "BOTSEAT_WORKER_INTERNAL_URL: \"${BOTSEAT_WORKER_INTERNAL_URL:-http://worker:${BOTSEAT_PORT:-8787}}\""
+        ));
+        assert!(yaml.contains(
+            "BOTSEAT_VIEWER_PUBLIC_PORT_BASE: \"${BOTSEAT_VIEWER_PUBLIC_PORT_BASE:-6200}\""
+        ));
         assert!(yaml.contains(
             "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL: \"${BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL:-}\""
         ));

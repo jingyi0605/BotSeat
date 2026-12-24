@@ -52,6 +52,8 @@ pub struct ServerConfig {
     pub trusted_origins: Vec<String>,
     pub computer_base_url: Option<String>,
     pub computer_control_token: Option<String>,
+    pub computer_name: Option<String>,
+    pub computer_viewer_port_base: Option<u16>,
     pub inference_probe_url: Option<String>,
     pub pi_bridge_socket_path: PathBuf,
     pub pi_bridge_idle_timeout_secs: u64,
@@ -126,7 +128,12 @@ impl ServerConfig {
             .unwrap_or_default();
 
         let computer_base_url = env_non_empty("BOTSEAT_COMPUTER_URL");
-        let computer_control_token = env_non_empty("BOTSEAT_COMPUTER_CONTROL_TOKEN");
+        let computer_control_token =
+            env_non_empty("BOTSEAT_COMPUTER_CONTROL_TOKEN").or_else(|| control_token.clone());
+        let computer_name = env_non_empty("BOTSEAT_COMPUTER_NAME");
+        let computer_viewer_port_base = env_non_empty("BOTSEAT_COMPUTER_VIEWER_PORT_BASE")
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0);
         let inference_probe_url = env_non_empty("BOTSEAT_INFERENCE_PROBE_URL");
 
         let pi_bridge_socket_path = env_non_empty("BOTSEAT_PI_BRIDGE_SOCKET")
@@ -182,6 +189,8 @@ impl ServerConfig {
             trusted_origins,
             computer_base_url,
             computer_control_token,
+            computer_name,
+            computer_viewer_port_base,
             inference_probe_url,
             pi_bridge_socket_path,
             pi_bridge_idle_timeout_secs,
@@ -231,6 +240,8 @@ impl ServerConfig {
             trusted_origins: Vec::new(),
             computer_base_url: None,
             computer_control_token: None,
+            computer_name: None,
+            computer_viewer_port_base: None,
             inference_probe_url: None,
             pi_bridge_socket_path: PathBuf::from(DEFAULT_PI_BRIDGE_SOCKET),
             pi_bridge_idle_timeout_secs: DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS,

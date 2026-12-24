@@ -216,8 +216,27 @@ pub fn apply_sandbox_provider_to_env(
             "BOTSEAT_COMPUTER_URL".to_owned(),
             "http://computer:8790".to_owned(),
         );
+        if env
+            .get("BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL")
+            .map(String::as_str)
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            let port = env
+                .get("BOTSEAT_PORT")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("8787");
+            env.insert(
+                "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL".to_owned(),
+                format!("http://worker:{port}"),
+            );
+        }
     } else {
         env.insert("BOTSEAT_COMPUTER_URL".to_owned(), String::new());
+        env.insert(
+            "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL".to_owned(),
+            String::new(),
+        );
     }
 }
 
@@ -304,9 +323,17 @@ pub fn generate_initial_env(
             "BOTSEAT_COMPUTER_URL".to_owned(),
             "http://computer:8790".to_owned(),
         );
+        env.insert(
+            "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL".to_owned(),
+            "http://worker:8787".to_owned(),
+        );
     } else {
         env.insert("COMPOSE_PROFILES".to_owned(), "worker-only".to_owned());
         env.insert("BOTSEAT_COMPUTER_URL".to_owned(), String::new());
+        env.insert(
+            "BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL".to_owned(),
+            String::new(),
+        );
     }
     env.insert("BOTSEAT_BIND_HOST".to_owned(), "127.0.0.1".to_owned());
     env.insert(
@@ -566,6 +593,10 @@ mod tests {
         assert_eq!(docker_env["BOTSEAT_SANDBOX_PROVIDER"], "docker");
         assert_eq!(docker_env["COMPOSE_PROFILES"], "direct");
         assert_eq!(docker_env["BOTSEAT_COMPUTER_URL"], "http://computer:8790");
+        assert_eq!(
+            docker_env["BOTSEAT_SERVER_BROWSER_NETWORK_WS_URL"],
+            "http://worker:8787"
+        );
 
         let none_env = generate_initial_env(
             "0.1.0",

@@ -128,6 +128,19 @@ pub async fn setup_owner(
     let username = payload.username.trim();
     let id =
         super::credentials::create_first_owner(&state.pool, username, &payload.password).await?;
+    if let Err(err) = crate::spec007::execution_environment::ensure_default_computer_seeded(
+        &state.pool,
+        &state.config,
+        &id,
+    )
+    .await
+    {
+        tracing::warn!(
+            owner_user_id = %id,
+            error = ?err,
+            "Failed auto-seeding default personal computer after owner setup"
+        );
+    }
     login_response(&state, &id, Some(username), Some(username)).await
 }
 
