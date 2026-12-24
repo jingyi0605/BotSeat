@@ -7,6 +7,7 @@ import {
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
+  BookOpen,
   CalendarDays,
   Inbox,
   LayoutGrid,
@@ -25,6 +26,7 @@ import type { BotSummary, OutcomeRecord } from "../../lib/types";
 import {
   GoalDashboard,
   GoalRows,
+  GuidePanel,
   Heading,
   type GoalContext,
 } from "./GoalDashboard";
@@ -94,6 +96,8 @@ export function OutcomesView({
   const [detailAttempt, setDetailAttempt] = useState(0);
   const disabled = enterprisePaused || saving || !api;
 
+  const [guide, setGuide] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
   const [scope, setScope] = useState<RecordScope>("goalAll");
   const [now, setNow] = useState(() => new Date());
   const scroll = useRef<HTMLDivElement>(null);
@@ -360,13 +364,12 @@ export function OutcomesView({
         data-tauri-drag-region={drag}
         data-desktop-host={desktopHost ? "true" : "false"}
         data-sidebar-collapsed={collapsed ? "true" : "false"}
+        data-scrolled={scrolled || undefined}
       >
-        <div className="go-titlebar" data-tauri-drag-region={drag}>
-          <h1 data-tauri-drag-region={drag}>
-            <Target size={16} strokeWidth={1.8} aria-hidden />
-            {t("navOutcomes")}
-          </h1>
-        </div>
+        <h1 data-tauri-drag-region={drag}>
+          <Target size={17} strokeWidth={1.8} aria-hidden />
+          {t("navOutcomes")}
+        </h1>
         <nav
           aria-label={t("navOutcomes")}
           className="go-nav"
@@ -380,15 +383,34 @@ export function OutcomesView({
                 onClick={() => navigate(k)}
                 aria-pressed={tab === k}
               >
-                <Icon size={15} strokeWidth={1.7} />
+                <Icon size={14} strokeWidth={1.8} />
                 {t(k)}
               </button>
             );
           })}
         </nav>
+        <div className="go-header-end" data-tauri-drag-region={drag}>
+          <button
+            className="go-link go-guide-link"
+            aria-expanded={guide}
+            onClick={() => setGuide(!guide)}
+            title={t("goGuide")}
+          >
+            <BookOpen size={15} aria-hidden />
+            <span className="go-guide-label">{t("goGuide")}</span>
+            <span className="go-sr">
+              {t(guide ? "goCollapseGuide" : "goExpandGuide")}
+            </span>
+          </button>
+        </div>
       </header>
-      <div className="go-scroll" ref={scroll}>
+      <div
+        className="go-scroll"
+        ref={scroll}
+        onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 2)}
+      >
         <div className="go-page">
+          {guide && <GuidePanel locale={locale} />}
           {!id && alert}
           {external.error && (
             <p className="go-error" role="status">

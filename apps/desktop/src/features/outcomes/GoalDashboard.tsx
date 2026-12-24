@@ -1,5 +1,5 @@
 import { useState, useRef, type ReactNode } from "react";
-import { BookOpen, Check, ChevronDown, ChevronRight, FileText, Play } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, FileText, Play } from "lucide-react";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { BotSummary, OutcomeRecord } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
@@ -259,7 +259,7 @@ function GoalCard({ item, ctx }: { item: OutcomeRecord; ctx: GoalContext }) {
   );
 }
 
-function GuidePanel({ locale }: { locale: Locale }) {
+export function GuidePanel({ locale }: { locale: Locale }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   return (
     <ol className="go-guide">
@@ -297,7 +297,6 @@ export function GoalDashboard({
   const { all, now, locale } = ctx;
   const t = (key: AppMessageKey) => translate(locale, key);
   const [expanded, setExpanded] = useState(false);
-  const [guide, setGuide] = useState(false);
   const [history, setHistory] = useState(false);
   const progress = useRef<HTMLElement>(null);
   const [showUpcoming, setShowUpcoming] = useState(false);
@@ -371,20 +370,7 @@ export function GoalDashboard({
             navigate("goalRecords", "goAllGoals"),
           )}
         </div>
-        <button
-          className="go-link go-guide-link"
-          aria-expanded={guide}
-          onClick={() => setGuide(!guide)}
-        >
-          <BookOpen size={15} />
-          {t("goGuide")}
-          <span className="go-sr">
-            {t(guide ? "goCollapseGuide" : "goExpandGuide")}
-          </span>
-          <ChevronDown size={14} />
-        </button>
       </div>
-      {guide && <GuidePanel locale={locale} />}
       <section className="go-section go-attention">
         <Heading label={t("goAttention")} count={attentionCount}>
           {attentionCount > 5 && link(() => navigate("goalNeedsMe"))}

@@ -3,7 +3,7 @@
   --go-width: 1200px;
   --go-gutter: clamp(16px, 4cqi, 56px);
   --go-inset: max(var(--go-gutter), (100cqi - var(--go-width)) / 2);
-  --go-top: clamp(28px, 3cqi, 40px);
+  --go-top: clamp(12px, 1.6cqi, 20px);
   --go-gap: 40px;
   --go-radius: 12px;
   min-width: 0;
@@ -40,179 +40,69 @@
   white-space: nowrap;
 }
 
-/* Header: title row (clears traffic lights when the sidebar is hidden) + tab row. */
+/* Header: one quiet toolbar row — title, segmented tabs, help. No rules; a soft
+   shadow appears only once the content scrolls underneath. */
 .go-header {
+  position: relative;
+  z-index: 2;
   flex: none;
-  border-bottom: 1px solid var(--border-hairline);
-}
-.go-titlebar,
-.go-nav {
-  padding-inline: var(--go-inset);
-}
-.go-titlebar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  height: 58px;
-  transition: padding-left var(--duration-slide) var(--ease-spring);
+  gap: 10px 16px;
+  min-height: 60px;
+  padding: 10px var(--go-inset);
+  background: var(--bg-canvas-elevated);
+  transition:
+    padding-left var(--duration-slide) var(--ease-spring),
+    box-shadow 200ms var(--ease-standard);
 }
-.go-header[data-sidebar-collapsed="true"] .go-titlebar {
+.go-header[data-scrolled="true"] {
+  box-shadow:
+    0 0.5px 0 var(--border-hairline),
+    0 10px 24px -18px rgba(17, 19, 24, 0.28);
+}
+.go-header[data-sidebar-collapsed="true"] {
   padding-left: max(var(--go-inset), 52px);
 }
 html:not([data-platform="windows"]):not([data-platform="linux"])
-  .go-header[data-desktop-host="true"][data-sidebar-collapsed="true"]
-  .go-titlebar {
+  .go-header[data-desktop-host="true"][data-sidebar-collapsed="true"] {
   padding-left: max(
     var(--go-inset),
     calc(var(--macos-traffic-lights-inset) + 38px)
   );
 }
-.go-titlebar h1 {
+.go-header h1 {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
-  letter-spacing: -0.015em;
-  white-space: nowrap;
-}
-.go-titlebar svg {
-  flex: none;
-  color: var(--text-secondary);
-  pointer-events: none;
-}
-.go-nav {
-  display: flex;
-  gap: 26px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.go-nav::-webkit-scrollbar {
-  display: none;
-}
-.go-nav button {
-  position: relative;
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: 7px;
-  padding: 4px 0 12px;
-  font-size: 13px;
-  color: var(--text-tertiary);
-  white-space: nowrap;
-  transition: color 120ms ease-out;
-}
-.go-nav button[aria-pressed="true"],
-.go-nav button:hover {
-  color: var(--text-primary);
-}
-.go-nav button[aria-pressed="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 0;
-  height: 2px;
-  border-radius: 2px;
-  background: currentColor;
-}
-.go-nav button svg {
-  pointer-events: none;
-}
-
-.go-scroll {
-  min-height: 0;
-  flex: 1;
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-.go-page {
-  padding: var(--go-top) var(--go-inset) 80px;
-}
-
-/* Shared flex helpers */
-.go-heading,
-.go-tools,
-.go-controls,
-.go-meta,
-.go-recent,
-.go-link,
-.go-due,
-.go-due label,
-.go-toggle,
-.go-toggle button,
-.go-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.go-title,
-.go-card strong {
-  font-weight: 500;
-}
-.go-link svg {
-  stroke-width: 1.75;
-  flex: none;
-  transition: transform 160ms var(--ease-standard);
-}
-.go-link[aria-expanded="true"] svg:last-child {
-  transform: rotate(180deg);
-}
-
-/* Overview header: metrics + guide link */
-.go-overview-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 16px 24px;
-}
-.go-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  row-gap: 14px;
-}
-.go-metrics button {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  padding: 0 32px 0 0;
-  font-size: 12.5px;
-  line-height: 1.4;
-  color: var(--text-tertiary);
-  text-align: left;
-  transition: color 120ms;
-}
-.go-metrics button + button {
-  padding-left: 32px;
-  border-left: 1px solid var(--border-hairline);
-}
-.go-metrics button:hover {
-  color: var(--text-primary);
-}
-.go-metrics b {
-  font-size: 26px;
-  font-weight: 600;
-  line-height: 1.2;
   letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-primary);
+  white-space: nowrap;
 }
-.go-metrics button[data-attention="true"] b {
-  color: var(--status-warning-fg);
+.go-header h1 svg {
+  flex: none;
+  color: var(--accent);
+  pointer-events: none;
 }
-.go-guide-link {
-  gap: 6px;
+.go-header-end {
+  display: flex;
+  justify-content: flex-end;
+  min-width: 0;
 }
 .go-guide {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 24px;
-  margin-top: 24px;
+  margin-bottom: 28px;
   padding: 20px 22px;
-  border-radius: var(--go-radius);
-  background: var(--bg-surface-subtle);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   font-size: 13px;
   list-style: none;
+  animation: go-reveal 220ms var(--ease-standard);
 }
 .go-guide strong {
   display: flex;
@@ -226,17 +116,27 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: var(--bg-surface-card);
-  box-shadow: inset 0 0 0 1px var(--border-hairline);
+  background: var(--accent);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
+  color: var(--accent-fg, var(--text-inverse));
 }
 .go-guide p {
   margin-top: 6px;
   padding-left: 28px;
   color: var(--text-secondary);
   line-height: 1.6;
+}
+@keyframes go-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .go-guide {
+    animation: none;
+  }
 }
 
 /* Sections & headings */
@@ -1247,8 +1147,8 @@ button.go-card:hover {
   .go-split[data-dense="true"] {
     grid-template-columns: 1fr;
   }
-  .go-nav {
-    gap: 20px;
+  .go-guide-label {
+    display: none;
   }
   .go-metrics button {
     padding-right: 24px;
@@ -1265,11 +1165,19 @@ button.go-card:hover {
   .go-page {
     --go-gap: 32px;
   }
+  .go-header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
   .go-nav {
-    gap: 16px;
+    grid-row: 2;
+    grid-column: 1 / -1;
+    justify-self: stretch;
   }
   .go-nav button {
+    flex: 1 0 auto;
+    justify-content: center;
     gap: 5px;
+    padding: 0 10px;
   }
   .go-metrics {
     display: grid;
