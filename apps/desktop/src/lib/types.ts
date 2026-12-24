@@ -34,12 +34,23 @@ export interface LoginResponse {
   user: UserSummary;
 }
 
+export interface BotModelOverride {
+  providerId: string;
+  modelId: string;
+  reasoning?: string | null;
+}
+
+export type GroupWakePolicy = "chief_first" | "all_turns";
+
 export interface BotSummary {
   id: string;
   dmChannelId?: string | null;
   name: string;
   title?: string | null;
   description?: string | null;
+  instructions?: string;
+  voice?: string | null;
+  targetComputerId?: string | null;
   isPrimary?: boolean;
   status: string;
   spaceType: SpaceKind;
@@ -47,14 +58,32 @@ export interface BotSummary {
   ownershipEpoch: number;
   icon?: string | null;
   color?: string | null;
+  hasAvatar?: boolean;
   avatarUrl?: string | null;
+  imageGenerationEnabled?: boolean;
+  notificationsEnabled?: boolean;
   notifyLevel: string;
+  model?: BotModelOverride | null;
+  effectiveModel?: BotModelOverride | null;
+  inferenceFallback?: boolean;
   updatedAt: string;
 }
 
 export type InspectorTarget =
   | (BotSummary & { kind?: "bot" })
-  | { kind: "group"; id: string; name: string; updatedAt: string };
+  | {
+      kind: "group";
+      id: string;
+      name: string;
+      description?: string | null;
+      groupMode?: string;
+      coordinatorBotId?: string | null;
+      wakePolicy?: GroupWakePolicy;
+      notificationsMuted?: boolean;
+      hasAvatar?: boolean;
+      avatarUrl?: string | null;
+      updatedAt: string;
+    };
 
 export interface ChannelSummary {
   id: string;
@@ -62,6 +91,10 @@ export interface ChannelSummary {
   name?: string | null;
   description?: string | null;
   groupMode: string;
+  coordinatorBotId?: string | null;
+  wakePolicy?: GroupWakePolicy;
+  hasAvatar?: boolean;
+  avatarUrl?: string | null;
   notificationsMuted: boolean;
   hiddenFromSidebar: boolean;
   updatedAt: string;
@@ -584,16 +617,18 @@ export interface RoutineRecord {
   history: Array<{ id: string; ranAt: string; status: "success" | "failed"; summary: string }>;
 }
 
-/** One routine owned by a bot, as shown in the inspector's scheduled-task list. */
+/** One routine owned by a bot or group, as shown in the inspector's scheduled-task list. */
 export interface BotRoutine {
   id: string;
   name: string;
+  prompt?: string;
   scheduleKind: "cron" | "interval" | "event";
   /** Cron expressions (one routine may fire on several schedules). */
   cronExpressions: string[];
   intervalSeconds: number | null;
   enabled: boolean;
   nextRunAt: string | null;
+  lastRunAt?: string | null;
 }
 
 export interface CalendarFeedConfig {
@@ -2057,4 +2092,176 @@ export interface WebProvidersFullView {
   };
   searchProviders?: WebProviderPublicStatus[];
   fetchProviders?: WebProviderPublicStatus[];
+}
+
+// ============================================================================
+// Spec 005.1 — Bot & Group Inspector Settings, Identity History & Memory System
+// ============================================================================
+
+export interface UpdateBotInput {
+  name?: string;
+  title?: string | null;
+  description?: string | null;
+  instructions?: string;
+  identityRecognition?: string;
+  voice?: string | null;
+  icon?: string | null;
+  color?: string | null;
+  targetComputerId?: string | null;
+  assignedComputerId?: string | null;
+  imageGenerationEnabled?: boolean;
+  notificationsEnabled?: boolean;
+  notifyLevel?: string;
+  model?: BotModelOverride | null;
+}
+
+export interface BotIdentityRevision {
+  id: string;
+  botId: string;
+  source: "owner" | "bot" | "baseline" | string;
+  content: string;
+  charCount: number;
+  restoredFromId?: string | null;
+  createdAt: string;
+}
+
+export interface IdentityChangedEventPayload {
+  revisionId: string;
+  previousRevisionId?: string | null;
+  source?: string;
+  charCount?: number;
+  restoredFromId?: string | null;
+}
+
+export type BotMemoryTier = "profile" | "log" | "note";
+export type BotMemoryOrigin = "owner" | "tool" | "extract" | "template" | "curation" | string;
+
+export interface BotMemoryEntry {
+  id: string;
+  logicalId: string;
+  fact: string;
+  factHash: string;
+  tier: BotMemoryTier;
+  origin: BotMemoryOrigin;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BotMemoryListResponse {
+  memories: BotMemoryEntry[];
+  revision: number;
+  total: number;
+  limit: number;
+}
+
+export interface BotMemoryCreateInput {
+  content: string;
+  kind: "profile" | "log";
+  reason?: string;
+}
+
+export interface BotMemoryUpdateInput {
+  content: string;
+  kind: "profile" | "log";
+  expectedFactHash?: string;
+  reason?: string;
+}
+
+export interface BotMemoryMutationResult {
+  memory?: BotMemoryEntry;
+  duplicate?: boolean;
+  snapshotId?: string | null;
+}
+
+export interface MemorySnapshotFact {
+  logicalId: string;
+  tier: BotMemoryTier;
+  fact: string;
+  origin?: BotMemoryOrigin;
+  erased?: boolean;
+}
+
+export interface MemorySnapshotChange {
+  action: "add" | "replace" | "retire" | "forget" | "restore" | string;
+  logicalId?: string;
+  tier?: BotMemoryTier;
+  fact?: string | null;
+  previousFact?: string | null;
+  reason?: string | null;
+  erased?: boolean;
+  restoredFromSeq?: number | null;
+}
+
+export interface BotMemorySnapshotSummary {
+  id: string;
+  seq: number;
+  kind: "rolling" | "pre_curation" | string;
+  source: string;
+  factCount: number;
+  changes: MemorySnapshotChange[];
+  createdAt: string;
+  expiresAt?: string | null;
+}
+
+export interface BotMemorySnapshotDetail extends BotMemorySnapshotSummary {
+  facts: MemorySnapshotFact[];
+  currentActiveFacts: MemorySnapshotFact[];
+}
+
+export interface BotMemoryCurationView {
+  botId: string;
+  enabled: boolean;
+  scheduleTime: string;
+  timeZone: string;
+  nextRunAt?: string | null;
+  activeRunId?: string | null;
+  lastRunAt?: string | null;
+  lastSkipReason?: string | null;
+  lastError?: string | null;
+}
+
+export interface BotMemoryCurationRunResult {
+  runId: string;
+  status: string;
+  skipReason?: string | null;
+  queued?: boolean;
+  curation: BotMemoryCurationView;
+}
+
+export interface GroupCoordinationUpdateInput {
+  groupMode?: "relay" | "coordinated";
+  coordinatorBotId?: string | null;
+  wakePolicy?: GroupWakePolicy;
+  goalTitle?: string;
+  goalCriteria?: string;
+}
+
+export interface GroupGoalView {
+  title: string;
+  criteria?: string | null;
+  status?: string | null;
+}
+
+export interface GroupTasksSummaryView {
+  goal: GroupGoalView | null;
+  openCount: number;
+  inProgressCount: number;
+  doneCount: number;
+}
+
+export interface RoutineExecutionView {
+  id: string;
+  status: string;
+  startedAt: string;
+  finishedAt?: string | null;
+  error?: string | null;
+}
+
+export interface CreateOrUpdateRoutineInput {
+  name: string;
+  prompt: string;
+  scheduleKind: "cron" | "interval" | "event";
+  cronExpressions?: string[];
+  intervalSeconds?: number | null;
+  enabled?: boolean;
 }

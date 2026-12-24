@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { EventStreamClient, type StreamTransport } from "../lib/event-stream";
+import { dispatchMemoryEvent, resetMemoryEventState } from "../lib/memory-events";
 import type {
   ActiveRunSummary,
   ActivityPanelOverview,
@@ -380,10 +381,32 @@ export function applyEventsToSnapshot(
                   ? ev.payload.avatarUrl
                   : null
                 : b.avatarUrl,
+            hasAvatar:
+              typeof ev.payload.hasAvatar === "boolean" ? ev.payload.hasAvatar : b.hasAvatar,
+            voice:
+              "voice" in ev.payload
+                ? typeof ev.payload.voice === "string"
+                  ? ev.payload.voice
+                  : null
+                : b.voice,
+            targetComputerId:
+              "targetComputerId" in ev.payload
+                ? typeof ev.payload.targetComputerId === "string"
+                  ? ev.payload.targetComputerId
+                  : null
+                : b.targetComputerId,
+            imageGenerationEnabled:
+              typeof ev.payload.imageGenerationEnabled === "boolean"
+                ? ev.payload.imageGenerationEnabled
+                : b.imageGenerationEnabled,
             isPrimary:
               typeof ev.payload.isPrimary === "boolean" ? ev.payload.isPrimary : b.isPrimary,
             notifyLevel:
               typeof ev.payload.notifyLevel === "string" ? ev.payload.notifyLevel : b.notifyLevel,
+            notificationsEnabled:
+              typeof ev.payload.notifyLevel === "string"
+                ? ev.payload.notifyLevel !== "off"
+                : b.notificationsEnabled,
             updatedAt: ev.createdAt,
           };
         });
@@ -686,6 +709,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [session?.authScope, session?.mode],
   );
 
+  useEffect(() => {
+    resetMemoryEventState();
+  }, [session?.authScope]);
+
   const markChannelCleared = useCallback(
     (channelId: string) => {
       if (!channelId) return;
@@ -862,6 +889,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const clearedChannelIds = new Set<string>();
 
           for (const ev of events) {
+            if (
+              ev.topic === "memory.changed" ||
+              ev.topic === "memory.curation.changed" ||
+              ev.topic === "snapshot.required"
+            ) {
+              dispatchMemoryEvent(ev);
+            }
             if (ev.topic === "channel.cleared") {
               const channelId = String(ev.payload.channelId ?? ev.entityId ?? "");
               if (!channelId) continue;
@@ -888,7 +922,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             if (ev.topic === "channel.message.updated") continue;
 
             const senderKind = String(ev.payload.senderKind ?? "bot");
-            if (senderKind === "user") continue;
+            if (senderKind === "user" || senderKind === "system") continue;
             // Agent-to-agent exchanges refresh the DM timeline but never count as unread or notify.
             if (ev.payload.a2a === true || ev.payload.kind === "agent_dm") continue;
 
@@ -906,7 +940,11 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             const senderBotId =
               typeof ev.payload.senderBotId === "string" ? ev.payload.senderBotId : null;
             const bot = senderBotId ? snap?.bots.find((b) => b.id === senderBotId) : undefined;
-            const muted = Boolean(chan?.notificationsMuted) || bot?.notifyLevel === "mute";
+            const muted =
+              Boolean(chan?.notificationsMuted) ||
+              bot?.notifyLevel === "off" ||
+              bot?.notifyLevel === "mute" ||
+              bot?.notificationsEnabled === false;
 
             if (notifyConfigRef.current.enabled && !muted) {
               const title =

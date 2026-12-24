@@ -7,7 +7,23 @@ import type {
   AuthConfigResponse,
   AutomationWebhookPublicUrlCheck,
   AutomationWebhookPublicUrlView,
+  BotIdentityRevision,
+  BotMemoryCreateInput,
+  BotMemoryCurationRunResult,
+  BotMemoryCurationView,
+  BotMemoryEntry,
+  BotMemoryListResponse,
+  BotMemoryMutationResult,
+  BotMemorySnapshotDetail,
+  BotMemorySnapshotSummary,
+  BotMemoryUpdateInput,
+  BotSummary,
   BrowserNetworkConfigView,
+  CreateOrUpdateRoutineInput,
+  GroupCoordinationUpdateInput,
+  GroupTasksSummaryView,
+  RoutineExecutionView,
+  UpdateBotInput,
   CalendarFeedConfig,
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
@@ -4476,5 +4492,412 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       list.push({ id: provider, secretSaved: false, ready: true, check });
     }
     return structuredClone(this.demoWebProvidersFull);
+  }
+
+  // Spec 005.1 — Demo implementations for bot/group inspector settings, identity & memory
+  private demoBotOverrides = new Map<string, Partial<BotSummary>>();
+  private demoGroupOverrides = new Map<string, { name?: string; description?: string; groupMode?: string; coordinatorBotId?: string | null; wakePolicy?: "chief_first" | "all_turns"; notificationsMuted?: boolean; hasAvatar?: boolean }>();
+  private demoIdentityRevisions = new Map<string, BotIdentityRevision[]>();
+  private demoMemories = new Map<string, BotMemoryEntry[]>();
+  private demoMemorySnapshots = new Map<string, BotMemorySnapshotDetail[]>();
+  private demoMemoryCuration = new Map<string, BotMemoryCurationView>();
+  private demoGroupGoals = new Map<string, { title: string; criteria: string; status: string }>();
+
+  async getBotDetail(botId: string): Promise<BotSummary> {
+    const boot = await this.getClientBootstrap();
+    const base = boot.bots.find((b) => b.id === botId) ?? boot.bots[0];
+    if (!base) throw new BotSeatApiError({ code: "bot_not_found", message: "Bot not found", status: 404 });
+    return structuredClone({ ...base, ...(this.demoBotOverrides.get(botId) ?? {}) });
+  }
+
+  async updateBot(botId: string, input: UpdateBotInput): Promise<BotSummary> {
+    if (input.model !== undefined && this.spaceKind === "enterprise") {
+      throw new BotSeatApiError({
+        code: "enterprise_model_managed_by_hub",
+        message: "Enterprise models are managed by Hub",
+        status: 403,
+      });
+    }
+    const prev = await this.getBotDetail(botId);
+    const nextInstructions = input.identityRecognition ?? input.instructions ?? prev.instructions ?? "";
+    if (nextInstructions !== (prev.instructions ?? "")) {
+      const revs = this.demoIdentityRevisions.get(botId) ?? [];
+      if (revs.length === 0 && (prev.instructions ?? "").trim()) {
+        revs.push({
+          id: `rev-base-${Date.now()}`,
+          botId,
+          source: "baseline",
+          content: prev.instructions ?? "",
+          charCount: (prev.instructions ?? "").length,
+          createdAt: new Date(Date.now() - 1000).toISOString(),
+        });
+      }
+      revs.unshift({
+        id: `rev-${Date.now()}`,
+        botId,
+        source: "owner",
+        content: nextInstructions,
+        charCount: nextInstructions.length,
+        createdAt: new Date().toISOString(),
+      });
+      this.demoIdentityRevisions.set(botId, revs.slice(0, 50));
+    }
+    const nextNotify =
+      input.notifyLevel ??
+      (input.notificationsEnabled === undefined
+        ? prev.notifyLevel
+        : input.notificationsEnabled
+          ? "every_message"
+          : "off");
+    const updated: BotSummary = {
+      ...prev,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      instructions: nextInstructions,
+      ...(input.voice !== undefined ? { voice: input.voice } : {}),
+      ...(input.icon !== undefined ? { icon: input.icon } : {}),
+      ...(input.color !== undefined ? { color: input.color } : {}),
+      ...(input.targetComputerId !== undefined || input.assignedComputerId !== undefined
+        ? { targetComputerId: input.targetComputerId ?? input.assignedComputerId ?? null }
+        : {}),
+      ...(input.imageGenerationEnabled !== undefined
+        ? { imageGenerationEnabled: input.imageGenerationEnabled }
+        : {}),
+      notifyLevel: nextNotify,
+      notificationsEnabled: nextNotify !== "off",
+      ...(input.model !== undefined ? { model: input.model, effectiveModel: input.model } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    this.demoBotOverrides.set(botId, updated);
+    return structuredClone(updated);
+  }
+
+  async uploadBotAvatar(botId: string): Promise<BotSummary | null> {
+    const prev = await this.getBotDetail(botId);
+    const updated: BotSummary = { ...prev, hasAvatar: true, updatedAt: new Date().toISOString() };
+    this.demoBotOverrides.set(botId, updated);
+    return structuredClone(updated);
+  }
+
+  async deleteBotAvatar(botId: string): Promise<BotSummary | null> {
+    const prev = await this.getBotDetail(botId);
+    const updated: BotSummary = {
+      ...prev,
+      hasAvatar: false,
+      avatarUrl: null,
+      updatedAt: new Date().toISOString(),
+    };
+    this.demoBotOverrides.set(botId, updated);
+    return structuredClone(updated);
+  }
+
+  async listBotIdentityRevisions(botId: string): Promise<BotIdentityRevision[]> {
+    return structuredClone(this.demoIdentityRevisions.get(botId) ?? []);
+  }
+
+  async getBotIdentityRevision(botId: string, revisionId: string): Promise<BotIdentityRevision> {
+    const found = (this.demoIdentityRevisions.get(botId) ?? []).find((r) => r.id === revisionId);
+    if (!found) {
+      throw new BotSeatApiError({ code: "not_found", message: "Revision not found", status: 404 });
+    }
+    return structuredClone(found);
+  }
+
+  async restoreBotIdentityRevision(
+    botId: string,
+    revisionId: string,
+  ): Promise<{ revision: BotIdentityRevision; bot?: BotSummary }> {
+    const target = await this.getBotIdentityRevision(botId, revisionId);
+    const bot = await this.updateBot(botId, { identityRecognition: target.content });
+    const latest = (this.demoIdentityRevisions.get(botId) ?? [])[0] ?? target;
+    return { revision: latest, bot };
+  }
+
+  private ensureDemoMemories(botId: string): BotMemoryEntry[] {
+    let list = this.demoMemories.get(botId);
+    if (!list) {
+      list = [
+        {
+          id: `mem-demo-1-${botId}`,
+          logicalId: "demo-pref-1",
+          fact: "Owner prefers concise bullet-point summaries with concrete next steps.",
+          factHash: "hash-demo-1",
+          tier: "profile",
+          origin: "owner",
+          createdAt: new Date(Date.now() - 86_400_000).toISOString(),
+          updatedAt: new Date(Date.now() - 86_400_000).toISOString(),
+        },
+      ];
+      this.demoMemories.set(botId, list);
+    }
+    return list;
+  }
+
+  async listBotMemories(botId: string): Promise<BotMemoryListResponse> {
+    const memories = structuredClone(this.ensureDemoMemories(botId));
+    return { memories, revision: memories.length, total: memories.length, limit: 1000 };
+  }
+
+  async createBotMemory(
+    botId: string,
+    input: BotMemoryCreateInput,
+  ): Promise<BotMemoryMutationResult> {
+    const list = this.ensureDemoMemories(botId);
+    const trimmed = input.content.trim();
+    const dup = list.find((m) => m.fact.trim().toLowerCase() === trimmed.toLowerCase());
+    if (dup) return { memory: structuredClone(dup), duplicate: true };
+    const now = new Date().toISOString();
+    const entry: BotMemoryEntry = {
+      id: `mem-${Date.now()}`,
+      logicalId: `mem-${Date.now()}`,
+      fact: trimmed,
+      factHash: `hash-${Date.now()}`,
+      tier: input.kind,
+      origin: "owner",
+      createdAt: now,
+      updatedAt: now,
+    };
+    list.unshift(entry);
+    const snaps = this.demoMemorySnapshots.get(botId) ?? [];
+    snaps.unshift({
+      id: `snap-${Date.now()}`,
+      seq: snaps.length + 1,
+      kind: "rolling",
+      source: "owner",
+      factCount: list.length,
+      changes: [{ action: "add", logicalId: entry.logicalId, tier: entry.tier, fact: entry.fact, reason: input.reason ?? null }],
+      facts: list.map((m) => ({ logicalId: m.logicalId, tier: m.tier, fact: m.fact, origin: m.origin })),
+      currentActiveFacts: list.map((m) => ({ logicalId: m.logicalId, tier: m.tier, fact: m.fact, origin: m.origin })),
+      createdAt: now,
+    });
+    this.demoMemorySnapshots.set(botId, snaps.slice(0, 30));
+    return { memory: structuredClone(entry), duplicate: false };
+  }
+
+  async updateBotMemory(
+    botId: string,
+    memoryId: string,
+    input: BotMemoryUpdateInput,
+  ): Promise<BotMemoryMutationResult> {
+    const list = this.ensureDemoMemories(botId);
+    const idx = list.findIndex((m) => m.id === memoryId);
+    if (idx < 0) throw new BotSeatApiError({ code: "memory_fact_not_found", message: "Not found", status: 404 });
+    const prev = list[idx];
+    if (input.expectedFactHash && input.expectedFactHash !== prev.factHash) {
+      throw new BotSeatApiError({ code: "memory_fact_changed", message: "Conflict", status: 409 });
+    }
+    const next: BotMemoryEntry = {
+      ...prev,
+      fact: input.content.trim(),
+      factHash: `hash-${Date.now()}`,
+      tier: input.kind,
+      origin: "owner",
+      updatedAt: new Date().toISOString(),
+    };
+    list[idx] = next;
+    return { memory: structuredClone(next) };
+  }
+
+  async deleteBotMemory(botId: string, memoryId: string): Promise<void> {
+    const list = this.ensureDemoMemories(botId);
+    this.demoMemories.set(
+      botId,
+      list.filter((m) => m.id !== memoryId && m.logicalId !== memoryId),
+    );
+  }
+
+  async clearBotMemories(botId: string): Promise<void> {
+    this.demoMemories.set(botId, []);
+    this.demoMemorySnapshots.set(botId, []);
+  }
+
+  async listBotMemorySnapshots(botId: string): Promise<BotMemorySnapshotSummary[]> {
+    return structuredClone(this.demoMemorySnapshots.get(botId) ?? []);
+  }
+
+  async getBotMemorySnapshot(botId: string, snapshotId: string): Promise<BotMemorySnapshotDetail> {
+    const found = (this.demoMemorySnapshots.get(botId) ?? []).find((s) => s.id === snapshotId);
+    if (!found) throw new BotSeatApiError({ code: "not_found", message: "Snapshot not found", status: 404 });
+    const list = this.ensureDemoMemories(botId);
+    return structuredClone({
+      ...found,
+      currentActiveFacts: list.map((m) => ({ logicalId: m.logicalId, tier: m.tier, fact: m.fact, origin: m.origin })),
+    });
+  }
+
+  async restoreBotMemorySnapshot(botId: string, snapshotId: string): Promise<void> {
+    const snap = await this.getBotMemorySnapshot(botId, snapshotId);
+    const now = new Date().toISOString();
+    this.demoMemories.set(
+      botId,
+      snap.facts
+        .filter((f) => !f.erased && f.fact.trim())
+        .map((f, i) => ({
+          id: `restored-${Date.now()}-${i}`,
+          logicalId: f.logicalId,
+          fact: f.fact,
+          factHash: `hash-r-${Date.now()}-${i}`,
+          tier: f.tier,
+          origin: f.origin ?? "owner",
+          createdAt: now,
+          updatedAt: now,
+        })),
+    );
+  }
+
+  async getBotMemoryCuration(botId: string): Promise<BotMemoryCurationView> {
+    let cfg = this.demoMemoryCuration.get(botId);
+    if (!cfg) {
+      cfg = {
+        botId,
+        enabled: true,
+        scheduleTime: "03:00",
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      };
+      this.demoMemoryCuration.set(botId, cfg);
+    }
+    return structuredClone(cfg);
+  }
+
+  async updateBotMemoryCuration(
+    botId: string,
+    patch: { enabled?: boolean; scheduleTime?: string },
+  ): Promise<BotMemoryCurationView> {
+    const cur = await this.getBotMemoryCuration(botId);
+    const next: BotMemoryCurationView = {
+      ...cur,
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.scheduleTime !== undefined ? { scheduleTime: patch.scheduleTime } : {}),
+    };
+    this.demoMemoryCuration.set(botId, next);
+    return structuredClone(next);
+  }
+
+  async runBotMemoryCuration(botId: string): Promise<BotMemoryCurationRunResult> {
+    const cur = await this.getBotMemoryCuration(botId);
+    const next: BotMemoryCurationView = {
+      ...cur,
+      lastRunAt: new Date().toISOString(),
+      lastStatus: "completed",
+      lastSkipReason: null,
+    };
+    this.demoMemoryCuration.set(botId, next);
+    return { runId: `cur-${Date.now()}`, status: "completed", curation: structuredClone(next) };
+  }
+
+  async updateGroupProfile(channelId: string, input: { name?: string; description?: string }): Promise<void> {
+    const prev = this.demoGroupOverrides.get(channelId) ?? {};
+    this.demoGroupOverrides.set(channelId, {
+      ...prev,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+    });
+  }
+
+  async uploadGroupAvatar(channelId: string): Promise<void> {
+    const prev = this.demoGroupOverrides.get(channelId) ?? {};
+    this.demoGroupOverrides.set(channelId, { ...prev, hasAvatar: true });
+  }
+
+  async deleteGroupAvatar(channelId: string): Promise<void> {
+    const prev = this.demoGroupOverrides.get(channelId) ?? {};
+    this.demoGroupOverrides.set(channelId, { ...prev, hasAvatar: false });
+  }
+
+  async updateGroupMembers(
+    _channelId: string,
+    memberBotIds: string[],
+  ): Promise<string[]> {
+    return [...memberBotIds];
+  }
+
+  async updateGroupCoordination(channelId: string, input: GroupCoordinationUpdateInput): Promise<void> {
+    const prev = this.demoGroupOverrides.get(channelId) ?? {};
+    this.demoGroupOverrides.set(channelId, {
+      ...prev,
+      ...(input.groupMode ? { groupMode: input.groupMode } : {}),
+      ...(input.coordinatorBotId !== undefined ? { coordinatorBotId: input.coordinatorBotId } : {}),
+      ...(input.wakePolicy ? { wakePolicy: input.wakePolicy } : {}),
+    });
+    if (input.goalTitle !== undefined || input.goalCriteria !== undefined) {
+      const prevGoal = this.demoGroupGoals.get(channelId) ?? { title: "", criteria: "", status: "active" };
+      this.demoGroupGoals.set(channelId, {
+        title: input.goalTitle ?? prevGoal.title,
+        criteria: input.goalCriteria ?? prevGoal.criteria,
+        status: prevGoal.status,
+      });
+    }
+  }
+
+  async setChannelNotificationMute(channelId: string, muted: boolean): Promise<void> {
+    const prev = this.demoGroupOverrides.get(channelId) ?? {};
+    this.demoGroupOverrides.set(channelId, { ...prev, notificationsMuted: muted });
+  }
+
+  async getGroupTasksSummary(channelId: string): Promise<GroupTasksSummaryView> {
+    const g = this.demoGroupGoals.get(channelId);
+    return {
+      goal: g ? { title: g.title, criteria: g.criteria, status: g.status } : null,
+      openCount: 0,
+      inProgressCount: 0,
+      doneCount: 0,
+    };
+  }
+
+  async getRoutineDetail(routineId: string): Promise<BotRoutine> {
+    const found = this.routines.find((r) => r.id === routineId);
+    return {
+      id: found?.id ?? routineId,
+      name: found?.name ?? "Demo routine",
+      prompt: "",
+      scheduleKind: found?.triggerKind ?? "cron",
+      cronExpressions: found?.triggerKind === "cron" ? [found.scheduleExpr] : [],
+      intervalSeconds: found?.triggerKind === "interval" ? 3600 : null,
+      enabled: found?.enabled ?? true,
+      nextRunAt: null,
+    };
+  }
+
+  async createBotRoutine(_botId: string, input: CreateOrUpdateRoutineInput): Promise<BotRoutine> {
+    return {
+      id: `routine-${Date.now()}`,
+      name: input.name,
+      prompt: input.prompt,
+      scheduleKind: input.scheduleKind,
+      cronExpressions: input.cronExpressions ?? [],
+      intervalSeconds: input.intervalSeconds ?? null,
+      enabled: input.enabled ?? true,
+      nextRunAt: null,
+    };
+  }
+
+  async createGroupRoutine(
+    _channelId: string,
+    input: CreateOrUpdateRoutineInput,
+  ): Promise<BotRoutine> {
+    return this.createBotRoutine(_channelId, input);
+  }
+
+  async updateRoutine(
+    routineId: string,
+    input: Partial<CreateOrUpdateRoutineInput>,
+  ): Promise<BotRoutine> {
+    return {
+      id: routineId,
+      name: input.name ?? "Updated routine",
+      prompt: input.prompt ?? "",
+      scheduleKind: input.scheduleKind ?? "cron",
+      cronExpressions: input.cronExpressions ?? [],
+      intervalSeconds: input.intervalSeconds ?? null,
+      enabled: input.enabled ?? true,
+      nextRunAt: null,
+    };
+  }
+
+  async deleteRoutine(_routineId: string): Promise<void> {}
+
+  async listRoutineExecutions(_routineId: string): Promise<RoutineExecutionView[]> {
+    return [];
   }
 }

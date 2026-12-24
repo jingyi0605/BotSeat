@@ -6,7 +6,24 @@ import type {
   AuthConfigResponse,
   AutomationWebhookPublicUrlCheck,
   AutomationWebhookPublicUrlView,
+  BotIdentityRevision,
+  BotMemoryCreateInput,
+  BotMemoryCurationRunResult,
+  BotMemoryCurationView,
+  BotMemoryEntry,
+  BotMemoryListResponse,
+  BotMemoryMutationResult,
+  BotMemorySnapshotDetail,
+  BotMemorySnapshotSummary,
+  BotMemoryUpdateInput,
   BrowserNetworkConfigView,
+  CreateOrUpdateRoutineInput,
+  GroupCoordinationUpdateInput,
+  GroupTasksSummaryView,
+  MemorySnapshotChange,
+  MemorySnapshotFact,
+  RoutineExecutionView,
+  UpdateBotInput,
   CalendarFeedConfig,
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
@@ -110,6 +127,7 @@ import type {
   ReplyQuoteSnapshot,
   RoutineRecord,
   BotRoutine,
+  BotSummary,
   SearchHit,
   SearchResponse,
   ServerRuntimeConfig,
@@ -903,6 +921,59 @@ export interface WorkspaceApi {
     keys?: Array<{ tool: WebToolKind; provider: string; apiKey: string | null }>;
   }): Promise<WebProvidersFullView>;
   checkWebProviderConfig?(tool: WebToolKind, provider: string): Promise<WebProvidersFullView>;
+
+  // Spec 005.1 — Bot & Group Inspector Settings, Identity History, Memory & Routines
+  getBotDetail?(botId: string): Promise<BotSummary>;
+  updateBot?(botId: string, input: UpdateBotInput): Promise<BotSummary>;
+  uploadBotAvatar?(botId: string, bytes: Uint8Array, mimeType: string): Promise<BotSummary | null>;
+  deleteBotAvatar?(botId: string): Promise<BotSummary | null>;
+  listBotIdentityRevisions?(botId: string): Promise<BotIdentityRevision[]>;
+  getBotIdentityRevision?(botId: string, revisionId: string): Promise<BotIdentityRevision>;
+  restoreBotIdentityRevision?(
+    botId: string,
+    revisionId: string,
+  ): Promise<{ revision: BotIdentityRevision; bot?: BotSummary }>;
+  listBotMemories?(botId: string): Promise<BotMemoryListResponse>;
+  createBotMemory?(botId: string, input: BotMemoryCreateInput): Promise<BotMemoryMutationResult>;
+  updateBotMemory?(
+    botId: string,
+    memoryId: string,
+    input: BotMemoryUpdateInput,
+  ): Promise<BotMemoryMutationResult>;
+  deleteBotMemory?(botId: string, memoryId: string): Promise<void>;
+  clearBotMemories?(botId: string): Promise<void>;
+  listBotMemorySnapshots?(botId: string): Promise<BotMemorySnapshotSummary[]>;
+  getBotMemorySnapshot?(botId: string, snapshotId: string): Promise<BotMemorySnapshotDetail>;
+  restoreBotMemorySnapshot?(botId: string, snapshotId: string): Promise<void>;
+  getBotMemoryCuration?(botId: string): Promise<BotMemoryCurationView>;
+  updateBotMemoryCuration?(
+    botId: string,
+    patch: { enabled?: boolean; scheduleTime?: string },
+  ): Promise<BotMemoryCurationView>;
+  runBotMemoryCuration?(botId: string): Promise<BotMemoryCurationRunResult>;
+  updateGroupProfile?(
+    channelId: string,
+    input: { name?: string; description?: string },
+  ): Promise<void>;
+  uploadGroupAvatar?(channelId: string, bytes: Uint8Array, mimeType?: string): Promise<void>;
+  deleteGroupAvatar?(channelId: string): Promise<void>;
+  updateGroupMembers?(
+    channelId: string,
+    memberBotIds: string[],
+    coordinatorBotId?: string | null,
+  ): Promise<string[]>;
+  updateGroupCoordination?(
+    channelId: string,
+    input: GroupCoordinationUpdateInput,
+  ): Promise<void>;
+  setChannelNotificationMute?(channelId: string, muted: boolean): Promise<void>;
+  getGroupTasksSummary?(channelId: string, signal?: AbortSignal): Promise<GroupTasksSummaryView>;
+  getRoutineDetail?(routineId: string): Promise<BotRoutine>;
+  createBotRoutine?(botId: string, input: CreateOrUpdateRoutineInput): Promise<BotRoutine>;
+  createGroupRoutine?(channelId: string, input: CreateOrUpdateRoutineInput): Promise<BotRoutine>;
+  updateRoutine?(routineId: string, input: Partial<CreateOrUpdateRoutineInput>): Promise<BotRoutine>;
+  deleteRoutine?(routineId: string): Promise<void>;
+  listRoutineExecutions?(routineId: string): Promise<RoutineExecutionView[]>;
 }
 
 export class HttpWorkspaceApi implements WorkspaceApi {
@@ -3507,6 +3578,711 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       { method: "POST", body: JSON.stringify({}) },
     );
   }
+
+  // Spec 005.1 — Bot & Group Inspector Settings, Identity History, Memory & Routines
+  async getBotDetail(botId: string): Promise<BotSummary> {
+    const raw = await this.request<{ bot: Record<string, unknown> }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}`,
+      { method: "GET" },
+    );
+    return normalizeBotSummary(raw.bot);
+  }
+
+  async updateBot(botId: string, input: UpdateBotInput): Promise<BotSummary> {
+    const raw = await this.request<{ bot: Record<string, unknown> }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(input),
+      },
+    );
+    return normalizeBotSummary(raw.bot);
+  }
+
+  async uploadBotAvatar(
+    botId: string,
+    bytes: Uint8Array,
+    mimeType: string,
+  ): Promise<BotSummary | null> {
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v0/bots/${encodeURIComponent(botId)}/avatar`,
+      {
+        method: "PUT",
+        credentials: "include",
+        headers: this.buildHeaders({ "Content-Type": mimeType || "image/png" }),
+        body: new Blob([bytes as BlobPart], { type: mimeType || "image/png" }),
+      },
+    );
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+    }
+    if (!res.ok) {
+      throw new BotSeatApiError({
+        code: "avatar_upload_failed",
+        message: `HTTP ${res.status}`,
+        status: res.status,
+      });
+    }
+    const raw = (await res.json()) as { bot?: Record<string, unknown> };
+    return raw.bot ? normalizeBotSummary(raw.bot) : null;
+  }
+
+  async deleteBotAvatar(botId: string): Promise<BotSummary | null> {
+    const raw = await this.request<{ bot?: Record<string, unknown> }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/avatar`,
+      { method: "DELETE" },
+    );
+    return raw.bot ? normalizeBotSummary(raw.bot) : null;
+  }
+
+  async listBotIdentityRevisions(botId: string): Promise<BotIdentityRevision[]> {
+    const raw = await this.request<{ revisions?: unknown[] }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/identity/revisions`,
+      { method: "GET" },
+    );
+    return (raw.revisions ?? []).map(normalizeIdentityRevision);
+  }
+
+  async getBotIdentityRevision(botId: string, revisionId: string): Promise<BotIdentityRevision> {
+    const raw = await this.request<{ revision: unknown }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/identity/revisions/${encodeURIComponent(revisionId)}`,
+      { method: "GET" },
+    );
+    return normalizeIdentityRevision(raw.revision);
+  }
+
+  async restoreBotIdentityRevision(
+    botId: string,
+    revisionId: string,
+  ): Promise<{ revision: BotIdentityRevision; bot?: BotSummary }> {
+    const raw = await this.request<{ revision: unknown; bot?: Record<string, unknown> }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/identity/revisions/${encodeURIComponent(revisionId)}/restore`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    return {
+      revision: normalizeIdentityRevision(raw.revision),
+      bot: raw.bot ? normalizeBotSummary(raw.bot) : undefined,
+    };
+  }
+
+  async listBotMemories(botId: string): Promise<BotMemoryListResponse> {
+    const raw = await this.request<{
+      memories?: unknown[];
+      revision?: number;
+      total?: number;
+      limit?: number;
+    }>(`/api/v0/bots/${encodeURIComponent(botId)}/memories`, { method: "GET" });
+    const memories = (raw.memories ?? []).map(normalizeMemoryEntry);
+    return {
+      memories,
+      revision: typeof raw.revision === "number" ? raw.revision : 0,
+      total: typeof raw.total === "number" ? raw.total : memories.length,
+      limit: typeof raw.limit === "number" ? raw.limit : 1000,
+    };
+  }
+
+  async createBotMemory(
+    botId: string,
+    input: BotMemoryCreateInput,
+  ): Promise<BotMemoryMutationResult> {
+    const raw = await this.request<{
+      memory?: unknown;
+      duplicate?: boolean;
+      snapshotId?: string | null;
+    }>(`/api/v0/bots/${encodeURIComponent(botId)}/memories`, {
+      method: "POST",
+      body: JSON.stringify({
+        fact: input.content,
+        tier: input.kind,
+        ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+      }),
+    });
+    return {
+      memory: raw.memory ? normalizeMemoryEntry(raw.memory) : undefined,
+      duplicate: raw.duplicate === true,
+      snapshotId: raw.snapshotId ?? null,
+    };
+  }
+
+  async updateBotMemory(
+    botId: string,
+    memoryId: string,
+    input: BotMemoryUpdateInput,
+  ): Promise<BotMemoryMutationResult> {
+    const raw = await this.request<{ memory?: unknown; snapshotId?: string | null }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memories/${encodeURIComponent(memoryId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          fact: input.content,
+          tier: input.kind,
+          ...(input.expectedFactHash ? { expectedFactHash: input.expectedFactHash } : {}),
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+        }),
+      },
+    );
+    return {
+      memory: raw.memory ? normalizeMemoryEntry(raw.memory) : undefined,
+      snapshotId: raw.snapshotId ?? null,
+    };
+  }
+
+  async deleteBotMemory(botId: string, memoryId: string): Promise<void> {
+    await this.request(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memories/${encodeURIComponent(memoryId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  async clearBotMemories(botId: string): Promise<void> {
+    await this.request(`/api/v0/bots/${encodeURIComponent(botId)}/memories`, {
+      method: "DELETE",
+    });
+  }
+
+  async listBotMemorySnapshots(botId: string): Promise<BotMemorySnapshotSummary[]> {
+    const raw = await this.request<{ snapshots?: unknown[] }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memory-snapshots`,
+      { method: "GET" },
+    );
+    return (raw.snapshots ?? []).map(normalizeMemorySnapshotSummary);
+  }
+
+  async getBotMemorySnapshot(botId: string, snapshotId: string): Promise<BotMemorySnapshotDetail> {
+    const raw = await this.request<{ snapshot: unknown; currentActiveFacts?: unknown[] }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memory-snapshots/${encodeURIComponent(snapshotId)}`,
+      { method: "GET" },
+    );
+    const base = normalizeMemorySnapshotSummary(raw.snapshot);
+    const snapObj = asRecord(raw.snapshot);
+    return {
+      ...base,
+      facts: Array.isArray(snapObj.facts) ? snapObj.facts.map(normalizeSnapshotFact) : [],
+      currentActiveFacts: Array.isArray(raw.currentActiveFacts)
+        ? raw.currentActiveFacts.map(normalizeSnapshotFact)
+        : [],
+    };
+  }
+
+  async restoreBotMemorySnapshot(botId: string, snapshotId: string): Promise<void> {
+    await this.request(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memory-snapshots/${encodeURIComponent(snapshotId)}/restore`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  async getBotMemoryCuration(botId: string): Promise<BotMemoryCurationView> {
+    const raw = await this.request<{ curation: unknown }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memory-curation`,
+      { method: "GET" },
+    );
+    return normalizeMemoryCuration(raw.curation, botId);
+  }
+
+  async updateBotMemoryCuration(
+    botId: string,
+    patch: { enabled?: boolean; scheduleTime?: string },
+  ): Promise<BotMemoryCurationView> {
+    const raw = await this.request<{ curation: unknown }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/memory-curation`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+    return normalizeMemoryCuration(raw.curation, botId);
+  }
+
+  async runBotMemoryCuration(botId: string): Promise<BotMemoryCurationRunResult> {
+    const raw = await this.request<{
+      runId?: string;
+      status?: string;
+      skipReason?: string | null;
+      queued?: boolean;
+      curation?: unknown;
+    }>(`/api/v0/bots/${encodeURIComponent(botId)}/memory-curation/run`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    return {
+      runId: String(raw.runId ?? ""),
+      status: String(raw.status ?? "deferred"),
+      skipReason: raw.skipReason ?? null,
+      queued: raw.queued === true,
+      curation: normalizeMemoryCuration(raw.curation, botId),
+    };
+  }
+
+  async updateGroupProfile(
+    channelId: string,
+    input: { name?: string; description?: string },
+  ): Promise<void> {
+    await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/profile`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async uploadGroupAvatar(
+    channelId: string,
+    bytes: Uint8Array,
+    mimeType = "image/png",
+  ): Promise<void> {
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v0/channels/${encodeURIComponent(channelId)}/avatar`,
+      {
+        method: "PUT",
+        credentials: "include",
+        headers: this.buildHeaders({ "Content-Type": mimeType }),
+        body: new Blob([bytes as BlobPart], { type: mimeType }),
+      },
+    );
+    if (res.status === 401) {
+      this.onUnauthorized?.();
+    }
+    if (!res.ok) {
+      throw new BotSeatApiError({
+        code: "group_avatar_upload_failed",
+        message: `HTTP ${res.status}`,
+        status: res.status,
+      });
+    }
+  }
+
+  async deleteGroupAvatar(channelId: string): Promise<void> {
+    await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/avatar`, {
+      method: "DELETE",
+    });
+  }
+
+  async updateGroupMembers(
+    channelId: string,
+    memberBotIds: string[],
+    coordinatorBotId?: string | null,
+  ): Promise<string[]> {
+    const raw = await this.request<{ members?: Array<{ botId?: string }> }>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/members`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          memberBotIds,
+          ...(coordinatorBotId ? { coordinatorBotId } : {}),
+        }),
+      },
+    );
+    return (raw.members ?? []).map((m) => String(m.botId ?? "")).filter(Boolean);
+  }
+
+  async updateGroupCoordination(
+    channelId: string,
+    input: GroupCoordinationUpdateInput,
+  ): Promise<void> {
+    await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/coordination`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async setChannelNotificationMute(channelId: string, muted: boolean): Promise<void> {
+    await this.request(`/api/v0/channels/${encodeURIComponent(channelId)}/notification-mute`, {
+      method: "PATCH",
+      body: JSON.stringify({ muted }),
+    });
+  }
+
+  async getGroupTasksSummary(
+    channelId: string,
+    signal?: AbortSignal,
+  ): Promise<GroupTasksSummaryView> {
+    const raw = await this.request<{
+      goal?: { title?: string; criteria?: string | null; status?: string | null } | null;
+      counts?: { open?: number; inProgress?: number; done?: number };
+      summary?: { open?: number; inProgress?: number; done?: number };
+    }>(`/api/v0/channels/${encodeURIComponent(channelId)}/tasks`, { method: "GET", signal });
+    const counts = raw.counts ?? raw.summary;
+    return {
+      goal: raw.goal
+        ? {
+            title: String(raw.goal.title ?? ""),
+            criteria: raw.goal.criteria ?? null,
+            status: raw.goal.status ?? null,
+          }
+        : null,
+      openCount: counts?.open ?? 0,
+      inProgressCount: counts?.inProgress ?? 0,
+      doneCount: counts?.done ?? 0,
+    };
+  }
+
+  async getRoutineDetail(routineId: string): Promise<BotRoutine> {
+    const raw = await this.request<{ routine?: unknown }>(
+      `/api/v0/routines/${encodeURIComponent(routineId)}`,
+      { method: "GET" },
+    );
+    return normalizeBotRoutineDetail(raw.routine ?? raw);
+  }
+
+  async createBotRoutine(
+    botId: string,
+    input: CreateOrUpdateRoutineInput,
+  ): Promise<BotRoutine> {
+    const payload = {
+      ...input,
+      ...(input.cronExpressions ? { schedules: input.cronExpressions } : {}),
+    };
+    const raw = await this.request<{ routine?: unknown }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/routines`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return normalizeBotRoutineDetail(raw.routine ?? raw);
+  }
+
+  async createGroupRoutine(
+    channelId: string,
+    input: CreateOrUpdateRoutineInput,
+  ): Promise<BotRoutine> {
+    const payload = {
+      ...input,
+      ...(input.cronExpressions ? { schedules: input.cronExpressions } : {}),
+    };
+    const raw = await this.request<{ routine?: unknown }>(
+      `/api/v0/channels/${encodeURIComponent(channelId)}/routines`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+    return normalizeBotRoutineDetail(raw.routine ?? raw);
+  }
+
+  async updateRoutine(
+    routineId: string,
+    input: Partial<CreateOrUpdateRoutineInput>,
+  ): Promise<BotRoutine> {
+    const payload = {
+      ...input,
+      ...(input.cronExpressions ? { schedules: input.cronExpressions } : {}),
+    };
+    const raw = await this.request<{ routine?: unknown }>(
+      `/api/v0/routines/${encodeURIComponent(routineId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    );
+    return normalizeBotRoutineDetail(raw.routine ?? raw);
+  }
+
+  async deleteRoutine(routineId: string): Promise<void> {
+    await this.request(`/api/v0/routines/${encodeURIComponent(routineId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async listRoutineExecutions(routineId: string): Promise<RoutineExecutionView[]> {
+    const raw = await this.request<{ executions?: unknown[] }>(
+      `/api/v0/routines/${encodeURIComponent(routineId)}/executions`,
+      { method: "GET" },
+    );
+    return (raw.executions ?? []).map((item) => {
+      const r = asRecord(item);
+      return {
+        id: String(r.id ?? ""),
+        status: String(r.status ?? "completed"),
+        startedAt: String(r.startedAt ?? r.createdAt ?? new Date().toISOString()),
+        finishedAt: typeof r.finishedAt === "string" ? r.finishedAt : null,
+        error: typeof r.error === "string" ? r.error : null,
+      };
+    });
+  }
+}
+
+function normalizeBotSummary(raw: Record<string, unknown>): BotSummary {
+  const modelRaw = raw.model && typeof raw.model === "object" ? asRecord(raw.model) : null;
+  const effRaw =
+    raw.effectiveModel && typeof raw.effectiveModel === "object"
+      ? asRecord(raw.effectiveModel)
+      : null;
+  const notifyLevel = typeof raw.notifyLevel === "string" ? raw.notifyLevel : "every_message";
+  return {
+    id: String(raw.id ?? ""),
+    dmChannelId: typeof raw.dmChannelId === "string" ? raw.dmChannelId : null,
+    name: String(raw.name ?? ""),
+    title: typeof raw.title === "string" ? raw.title : null,
+    description: typeof raw.description === "string" ? raw.description : null,
+    instructions: typeof raw.instructions === "string" ? raw.instructions : "",
+    voice: typeof raw.voice === "string" ? raw.voice : null,
+    targetComputerId:
+      typeof raw.targetComputerId === "string"
+        ? raw.targetComputerId
+        : typeof raw.assignedComputerId === "string"
+          ? raw.assignedComputerId
+          : null,
+    isPrimary: raw.isPrimary === true,
+    status: typeof raw.status === "string" ? raw.status : "active",
+    spaceType: raw.spaceType === "enterprise" ? "enterprise" : "personal",
+    enterpriseLifecycle:
+      typeof raw.enterpriseLifecycle === "string" ? raw.enterpriseLifecycle : "active",
+    ownershipEpoch: typeof raw.ownershipEpoch === "number" ? raw.ownershipEpoch : 1,
+    icon: typeof raw.icon === "string" ? raw.icon : null,
+    color: typeof raw.color === "string" ? raw.color : null,
+    hasAvatar: raw.hasAvatar === true || Boolean(raw.avatarUrl),
+    avatarUrl: typeof raw.avatarUrl === "string" ? raw.avatarUrl : null,
+    imageGenerationEnabled:
+      typeof raw.imageGenerationEnabled === "boolean" ? raw.imageGenerationEnabled : true,
+    notificationsEnabled:
+      typeof raw.notificationsEnabled === "boolean"
+        ? raw.notificationsEnabled
+        : notifyLevel !== "off",
+    notifyLevel,
+    model:
+      modelRaw && typeof modelRaw.providerId === "string" && typeof modelRaw.modelId === "string"
+        ? {
+            providerId: modelRaw.providerId,
+            modelId: modelRaw.modelId,
+            reasoning: typeof modelRaw.reasoning === "string" ? modelRaw.reasoning : null,
+          }
+        : null,
+    effectiveModel:
+      effRaw && typeof effRaw.providerId === "string" && typeof effRaw.modelId === "string"
+        ? {
+            providerId: effRaw.providerId,
+            modelId: effRaw.modelId,
+            reasoning: typeof effRaw.reasoning === "string" ? effRaw.reasoning : null,
+          }
+        : null,
+    inferenceFallback: Boolean(raw.inferenceFallback),
+    updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+function normalizeIdentityRevision(raw: unknown): BotIdentityRevision {
+  const r = asRecord(raw);
+  const content = typeof r.content === "string" ? r.content : "";
+  return {
+    id: String(r.id ?? ""),
+    botId: String(r.botId ?? r.bot_id ?? ""),
+    source: typeof r.source === "string" ? r.source : "owner",
+    content,
+    charCount:
+      typeof r.charCount === "number"
+        ? r.charCount
+        : typeof r.char_count === "number"
+          ? r.char_count
+          : content.length,
+    restoredFromId:
+      typeof r.restoredFromId === "string"
+        ? r.restoredFromId
+        : typeof r.restored_from_id === "string"
+          ? r.restored_from_id
+          : null,
+    createdAt:
+      typeof r.createdAt === "string"
+        ? r.createdAt
+        : typeof r.created_at === "string"
+          ? r.created_at
+          : new Date().toISOString(),
+  };
+}
+
+function normalizeMemoryEntry(raw: unknown): BotMemoryEntry {
+  const r = asRecord(raw);
+  const rawTier = typeof r.tier === "string" ? r.tier : typeof r.kind === "string" ? r.kind : "profile";
+  const tier = rawTier === "log" ? "log" : rawTier === "note" ? "note" : "profile";
+  const createdAt =
+    typeof r.createdAt === "string"
+      ? r.createdAt
+      : typeof r.created_at === "string"
+        ? r.created_at
+        : new Date().toISOString();
+  const updatedAt =
+    typeof r.updatedAt === "string"
+      ? r.updatedAt
+      : typeof r.updated_at === "string"
+        ? r.updated_at
+        : createdAt;
+  return {
+    id: String(r.id ?? ""),
+    logicalId: String(r.logicalId ?? r.logical_id ?? r.id ?? ""),
+    fact: String(r.fact ?? r.content ?? ""),
+    factHash: String(r.factHash ?? r.fact_hash ?? ""),
+    tier,
+    origin: typeof r.origin === "string" ? r.origin : "tool",
+    createdAt,
+    updatedAt,
+  };
+}
+
+function normalizeSnapshotFact(raw: unknown): MemorySnapshotFact {
+  const r = asRecord(raw);
+  const rawTier = typeof r.tier === "string" ? r.tier : "profile";
+  const tier = rawTier === "log" ? "log" : rawTier === "note" ? "note" : "profile";
+  return {
+    logicalId: String(r.logicalId ?? r.logical_id ?? r.id ?? ""),
+    tier,
+    fact: String(r.fact ?? ""),
+    origin: typeof r.origin === "string" ? r.origin : undefined,
+    erased: r.erased === true,
+  };
+}
+
+function normalizeSnapshotChange(raw: unknown): MemorySnapshotChange {
+  const r = asRecord(raw);
+  const fromObj = r.from && typeof r.from === "object" ? asRecord(r.from) : null;
+  return {
+    action: String(r.action ?? r.op ?? "add"),
+    logicalId:
+      typeof r.logicalId === "string"
+        ? r.logicalId
+        : typeof r.logical_id === "string"
+          ? r.logical_id
+          : undefined,
+    tier:
+      r.tier === "log" || r.tier === "note" || r.tier === "profile" ? r.tier : undefined,
+    fact: typeof r.fact === "string" ? r.fact : null,
+    previousFact:
+      typeof r.previousFact === "string"
+        ? r.previousFact
+        : typeof r.previous_fact === "string"
+          ? r.previous_fact
+          : typeof fromObj?.fact === "string"
+            ? fromObj.fact
+            : null,
+    reason: typeof r.reason === "string" ? r.reason : null,
+    erased: r.erased === true,
+    restoredFromSeq:
+      typeof r.restoredFromSeq === "number"
+        ? r.restoredFromSeq
+        : typeof r.restored_from_seq === "number"
+          ? r.restored_from_seq
+          : null,
+  };
+}
+
+function normalizeMemorySnapshotSummary(raw: unknown): BotMemorySnapshotSummary {
+  const r = asRecord(raw);
+  const changes = Array.isArray(r.changes) ? r.changes.map(normalizeSnapshotChange) : [];
+  return {
+    id: String(r.id ?? ""),
+    seq: typeof r.seq === "number" ? r.seq : 0,
+    kind: typeof r.kind === "string" ? r.kind : "rolling",
+    source: typeof r.source === "string" ? r.source : "owner",
+    factCount:
+      typeof r.factCount === "number"
+        ? r.factCount
+        : typeof r.fact_count === "number"
+          ? r.fact_count
+          : 0,
+    changes,
+    createdAt:
+      typeof r.createdAt === "string"
+        ? r.createdAt
+        : typeof r.created_at === "string"
+          ? r.created_at
+          : new Date().toISOString(),
+    expiresAt:
+      typeof r.expiresAt === "string"
+        ? r.expiresAt
+        : typeof r.expires_at === "string"
+          ? r.expires_at
+          : null,
+  };
+}
+
+function normalizeMemoryCuration(raw: unknown, fallbackBotId: string): BotMemoryCurationView {
+  const r = asRecord(raw);
+  const scheduleTime =
+    typeof r.scheduleTime === "string" && r.scheduleTime
+      ? r.scheduleTime
+      : typeof r.schedule_time === "string" && r.schedule_time
+        ? r.schedule_time
+        : typeof r.time === "string" && r.time
+          ? r.time
+          : "03:00";
+  return {
+    botId:
+      typeof r.botId === "string"
+        ? r.botId
+        : typeof r.bot_id === "string"
+          ? r.bot_id
+          : fallbackBotId,
+    enabled: r.enabled !== false,
+    scheduleTime,
+    timeZone:
+      typeof r.timeZone === "string" && r.timeZone
+        ? r.timeZone
+        : typeof r.time_zone === "string" && r.time_zone
+          ? r.time_zone
+          : "UTC",
+    nextRunAt:
+      typeof r.nextRunAt === "string"
+        ? r.nextRunAt
+        : typeof r.next_run_at === "string"
+          ? r.next_run_at
+          : null,
+    activeRunId:
+      typeof r.activeRunId === "string"
+        ? r.activeRunId
+        : typeof r.active_run_id === "string"
+          ? r.active_run_id
+          : null,
+    lastRunAt:
+      typeof r.lastRunAt === "string"
+        ? r.lastRunAt
+        : typeof r.last_run_at === "string"
+          ? r.last_run_at
+          : null,
+    lastStatus:
+      typeof r.lastStatus === "string"
+        ? r.lastStatus
+        : typeof r.last_status === "string"
+          ? r.last_status
+          : null,
+    lastSkipReason:
+      typeof r.lastSkipReason === "string"
+        ? r.lastSkipReason
+        : typeof r.last_skip_reason === "string"
+          ? r.last_skip_reason
+          : null,
+    lastError:
+      typeof r.lastError === "string"
+        ? r.lastError
+        : typeof r.last_error === "string"
+          ? r.last_error
+          : null,
+  };
+}
+
+function normalizeBotRoutineDetail(raw: unknown): BotRoutine {
+  const r = asRecord(raw);
+  const rawKind = r.scheduleKind ?? r.schedule_kind;
+  const scheduleKind = rawKind === "interval" || rawKind === "event" ? rawKind : "cron";
+  const cronList = r.cronExpressions ?? r.cron_expressions;
+  const cronSingle = r.cronExpression ?? r.cron_expression;
+  return {
+    id: String(r.id ?? ""),
+    name: String(r.name ?? ""),
+    prompt: typeof r.prompt === "string" ? r.prompt : "",
+    scheduleKind,
+    cronExpressions: Array.isArray(cronList)
+      ? cronList.map(String)
+      : typeof cronSingle === "string" && cronSingle
+        ? [cronSingle]
+        : [],
+    intervalSeconds:
+      typeof r.intervalSeconds === "number"
+        ? r.intervalSeconds
+        : typeof r.interval_seconds === "number"
+          ? r.interval_seconds
+          : null,
+    enabled: r.enabled !== false,
+    nextRunAt:
+      typeof r.nextRunAt === "string"
+        ? r.nextRunAt
+        : typeof r.next_run_at === "string"
+          ? r.next_run_at
+          : null,
+    lastRunAt:
+      typeof r.lastRunAt === "string"
+        ? r.lastRunAt
+        : typeof r.last_run_at === "string"
+          ? r.last_run_at
+          : null,
+  };
 }
 
 const PLUGIN_SOURCES: readonly PluginItem["source"][] = [
