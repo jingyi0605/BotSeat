@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { CalendarSubscriptions } from "../../components/CalendarSubscriptions";
 import { Plus, Trash2 } from "lucide-react";
 import { Badge, Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -6,8 +7,6 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
 import type {
   BotSummary,
-  CalendarFeedRecord,
-  CalendarSyncAccountRecord,
   FeatureModelOverride,
   FeatureSettingsView,
   OutcomeAutoAcceptRuleView,
@@ -171,19 +170,13 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
   const [ruleBotId, setRuleBotId] = useState("");
   const [ruleSourceKind, setRuleSourceKind] = useState("");
 
-  // Calendar feeds & CalDAV sync accounts
-  const [feeds, setFeeds] = useState<CalendarFeedRecord[]>([]);
-  const [accounts, setAccounts] = useState<CalendarSyncAccountRecord[]>([]);
-
   useEffect(() => {
     if (!api) return;
     let active = true;
     const load = async () => {
-      const [featRes, rulesRes, feedsRes, accRes] = await Promise.all([
+      const [featRes, rulesRes] = await Promise.all([
         api.getFeatureSettings?.().catch(() => null) ?? Promise.resolve(null),
         api.listOutcomeAutoAcceptRules?.().catch(() => []) ?? Promise.resolve([]),
-        api.listCalendarFeeds?.().catch(() => []) ?? Promise.resolve([]),
-        api.listCalendarSyncAccounts?.().catch(() => []) ?? Promise.resolve([]),
       ]);
       if (!active) return;
       if (featRes) {
@@ -193,8 +186,6 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
         setEnvDraft(featRes.environmentNote ?? "");
       }
       setRules(rulesRes);
-      setFeeds(feedsRes);
-      setAccounts(accRes);
     };
     void load();
     return () => {
@@ -544,85 +535,8 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
 
         {/* 5. Calendar (iCal Feeds, CalDAV Sync Accounts & External Google Calendar Overlay) */}
         <SectionLabel>{t("settingsGoalsGroupCalendar")}</SectionLabel>
+        {api && <CalendarSubscriptions api={api} locale={locale} disabled={disabled} />}
         <SettingsGroup>
-          <SettingsRow
-            title={t("settingsGoalsCalendarFeedsTitle")}
-            description={t("settingsGoalsCalendarFeedsDesc")}
-            control={
-              <Button
-                variant="secondary"
-                size="xs"
-                leftIcon={<Plus strokeWidth={1.75} />}
-                onClick={() => {
-                  void api
-                    ?.createCalendarFeed?.(`BotSeat ${feeds.length + 1}`)
-                    .then((created) => setFeeds((prev) => [...prev, created]));
-                }}
-              >
-                {t("settingsGoalsCalendarFeedsAddBtn")}
-              </Button>
-            }
-          />
-          {feeds.map((feed) => (
-            <SettingsRow
-              key={feed.id}
-              title={feed.name}
-              description={<span className="font-mono text-[11px] break-all">{feed.url}</span>}
-              control={
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => {
-                    void api
-                      ?.deleteCalendarFeed?.(feed.id)
-                      .then(() => setFeeds((prev) => prev.filter((f) => f.id !== feed.id)));
-                  }}
-                >
-                  <Trash2 className="size-3.5" strokeWidth={1.75} />
-                </Button>
-              }
-            />
-          ))}
-
-          <SettingsRow
-            title={t("settingsGoalsCalendarCaldavTitle")}
-            description={t("settingsGoalsCalendarCaldavDesc")}
-            control={
-              <Button
-                variant="secondary"
-                size="xs"
-                leftIcon={<Plus strokeWidth={1.75} />}
-                onClick={() => {
-                  void api
-                    ?.createCalendarSyncAccount?.(`CalDAV ${accounts.length + 1}`)
-                    .then((created) => setAccounts((prev) => [...prev, created]));
-                }}
-              >
-                {t("settingsGoalsCalendarCaldavAddBtn")}
-              </Button>
-            }
-          />
-          {accounts.map((acc) => (
-            <SettingsRow
-              key={acc.id}
-              title={acc.label}
-              description={`${acc.username} · ${acc.caldavUrl}`}
-              control={
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => {
-                    void api
-                      ?.deleteCalendarSyncAccount?.(acc.id)
-                      .then(() => setAccounts((prev) => prev.filter((a) => a.id !== acc.id)));
-                  }}
-                >
-                  <Trash2 className="size-3.5" strokeWidth={1.75} />
-                </Button>
-              }
-            />
-          ))}
-
           {/* External Google Calendar Overlay — Unimplemented */}
           <SettingsRow
             title={t("settingsGoalsCalendarExternalTitle")}

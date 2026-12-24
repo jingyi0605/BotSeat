@@ -4509,7 +4509,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
-    return structuredClone(this.demoCalFeeds);
+    return this.demoCalFeeds.map(feed=>({...feed,url:""}));
   }
 
   async createCalendarFeed(name: string): Promise<CalendarFeedRecord> {
@@ -4528,16 +4528,17 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async listCalendarSyncAccounts(): Promise<CalendarSyncAccountRecord[]> {
-    return structuredClone(this.demoCalAccounts);
+    return this.demoCalAccounts.map(a=>({...a,passwordOnce:null}));
   }
 
-  async createCalendarSyncAccount(label: string): Promise<CalendarSyncAccountRecord> {
+  async createCalendarSyncAccount(label: string, writable=false): Promise<CalendarSyncAccountRecord> {
     const rec: CalendarSyncAccountRecord = {
       id: `calacc-${Date.now().toString(36)}`,
       label,
       username: `cal_${Date.now().toString(36)}`,
       caldavUrl: "https://demo.botseat.local/caldav/",
       passwordOnce: "demo-pass-once",
+      writable,
       createdAt: new Date().toISOString(),
     };
     this.demoCalAccounts.push(rec);

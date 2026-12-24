@@ -4,19 +4,21 @@ import { Badge, Button, Card, Spinner, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
-import type { CalendarFeedConfig, RoutineRecord } from "../../lib/types";
+import type { BotSummary, CalendarFeedConfig, RoutineRecord } from "../../lib/types";
 
 export interface RoutinesViewProps {
   api: WorkspaceApi | null;
+  bots?: BotSummary[];
   locale?: Locale;
   enterprisePaused: boolean;
 }
 
-export function RoutinesView({ api, locale = "zh-CN", enterprisePaused }: RoutinesViewProps) {
+export function RoutinesView({ api, bots, locale = "zh-CN", enterprisePaused }: RoutinesViewProps) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const [routines, setRoutines] = useState<RoutineRecord[]>([]);
   const [calendar, setCalendar] = useState<CalendarFeedConfig | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error,setError] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -24,20 +26,21 @@ export function RoutinesView({ api, locale = "zh-CN", enterprisePaused }: Routin
     let cancelled = false;
     setLoading(true);
     void api
-      .listRoutines()
+      .listRoutines(bots)
       .then((res) => {
         if (!cancelled) {
           setRoutines(res.routines);
           setCalendar(res.calendar);
         }
       })
+      .catch(e=>{if(!cancelled)setError(String(e));})
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api]);
+  }, [api,bots]);
 
   const replaceRoutine = (updated: RoutineRecord) => {
     setRoutines((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
@@ -66,6 +69,7 @@ export function RoutinesView({ api, locale = "zh-CN", enterprisePaused }: Routin
           <h2 className="text-h1 text-[var(--text-primary)]">{t("routinesTitle")}</h2>
         </div>
 
+        {error && <p role="alert">{error}</p>}
         <div className="space-y-3">
           {routines.map((rt) => (
             <Card key={rt.id} className="p-4 space-y-3">
@@ -97,7 +101,7 @@ export function RoutinesView({ api, locale = "zh-CN", enterprisePaused }: Routin
                     leftIcon={<Play strokeWidth={1.75} />}
                     onClick={() => {
                       if (!api) return;
-                      void api.testRunRoutine(rt.id).then(replaceRoutine);
+                      void api.testRunRoutine(rt.id,rt).then(replaceRoutine).catch(e=>setError(String(e)));
                     }}
                   >
                     {t("routinesTestRunBtn")}
@@ -108,7 +112,7 @@ export function RoutinesView({ api, locale = "zh-CN", enterprisePaused }: Routin
                     ariaLabel={`${t("routinesEnableAriaPrefix")} ${rt.name}`}
                     onCheckedChange={(checked) => {
                       if (!api) return;
-                      void api.toggleRoutine(rt.id, checked).then(replaceRoutine);
+                      void api.toggleRoutine(rt.id, checked,rt).then(replaceRoutine).catch(e=>setError(String(e)));
                     }}
                   />
                 </div>

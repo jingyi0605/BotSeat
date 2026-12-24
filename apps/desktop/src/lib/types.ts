@@ -613,7 +613,7 @@ export interface RoutineRecord {
   scheduleExpr: string;
   enabled: boolean;
   lastRunAt: string;
-  lastStatus: "success" | "running" | "failed";
+  lastStatus?: "success" | "running" | "failed";
   history: Array<{ id: string; ranAt: string; status: "success" | "failed"; summary: string }>;
 }
 
@@ -2302,6 +2302,8 @@ export interface CalendarSyncAccountRecord {
   username: string;
   caldavUrl: string;
   passwordOnce?: string | null;
+  writable?: boolean;
+  insecureTransport?: boolean;
   createdAt: string;
 }
 

@@ -595,11 +595,11 @@ export interface WorkspaceApi {
   withdrawDecision(decisionId: string): Promise<OutcomeDecision>;
 
   // Spec 005/006/010 Routines, Library & Plugin Center endpoints
-  listRoutines(): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }>;
+  listRoutines(bots?: BotSummary[]): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig|null }>;
   /** Routines owned by one bot (inspector scheduled-task list). */
   listBotRoutines?(botId: string): Promise<BotRoutine[]>;
-  toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord>;
-  testRunRoutine(routineId: string): Promise<RoutineRecord>;
+  toggleRoutine(routineId: string, enabled: boolean, current?: RoutineRecord): Promise<RoutineRecord>;
+  testRunRoutine(routineId: string, current?: RoutineRecord): Promise<RoutineRecord>;
   listLibrary(botId?: string): Promise<LibraryItem[]>;
   listLibraryEntries?(params?: LibraryListParams): Promise<LibraryListResponse>;
   listLibraryRecent?(limit?: number): Promise<LibraryRecentResponse>;
@@ -938,11 +938,13 @@ export interface WorkspaceApi {
     },
   ): Promise<OutcomeAutoAcceptRuleView>;
   deleteOutcomeAutoAcceptRule?(id: string): Promise<void>;
+  rotateCalendarFeed?(id: string): Promise<CalendarFeedRecord>;
+  rotateCalendarSyncAccount?(id: string): Promise<CalendarSyncAccountRecord>;
   listCalendarFeeds?(): Promise<CalendarFeedRecord[]>;
   createCalendarFeed?(name: string): Promise<CalendarFeedRecord>;
   deleteCalendarFeed?(id: string): Promise<void>;
   listCalendarSyncAccounts?(): Promise<CalendarSyncAccountRecord[]>;
-  createCalendarSyncAccount?(label: string): Promise<CalendarSyncAccountRecord>;
+  createCalendarSyncAccount?(label: string, writable?: boolean): Promise<CalendarSyncAccountRecord>;
   deleteCalendarSyncAccount?(id: string): Promise<void>;
   getSystemVersion?(): Promise<SystemVersionView>;
   getSystemUpdate?(): Promise<ServerUpdateView>;
@@ -1847,11 +1849,28 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async listRoutines(): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }> {
-    return this.request<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig }>(
-      "/api/v0/routines",
-      { method: "GET" },
-    );
+  async listRoutines(
+    bots?: BotSummary[],
+  ): Promise<{ routines: RoutineRecord[]; calendar: CalendarFeedConfig | null }> {
+    const roster = bots ?? (await this.getClientBootstrap()).bots;
+    const routines: RoutineRecord[] = [];
+    for (const bot of roster) {
+      const list = await this.listBotRoutines(bot.id);
+      for (const r of list)
+        routines.push({
+          id: r.id,
+          name: r.name,
+          botId: bot.id,
+          botName: bot.name,
+          enabled: r.enabled,
+          triggerKind: r.scheduleKind,
+          scheduleExpr:
+            r.cronExpressions.join(", ") || (r.intervalSeconds ? r.intervalSeconds + "s" : "—"),
+          lastRunAt: "—",
+          history: [],
+        });
+    }
+    return { routines, calendar: null };
   }
 
   listBotRoutines(botId: string) {
@@ -1890,18 +1909,27 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
-  async toggleRoutine(routineId: string, enabled: boolean): Promise<RoutineRecord> {
-    return this.request<RoutineRecord>(`/api/v0/routines/${encodeURIComponent(routineId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ enabled }),
-    });
-  }
-
-  async testRunRoutine(routineId: string): Promise<RoutineRecord> {
-    return this.request<RoutineRecord>(
-      `/api/v0/routines/${encodeURIComponent(routineId)}/test-run`,
+  async toggleRoutine(
+    routineId: string,
+    enabled: boolean,
+    current?: RoutineRecord,
+  ): Promise<RoutineRecord> {
+    const row = current ?? (await this.listRoutines()).routines.find((r) => r.id === routineId);
+    if (!row) throw new Error("Routine unavailable");
+    await this.request(
+      `/api/v0/routines/${encodeURIComponent(routineId)}/${enabled ? "resume" : "pause"}`,
       { method: "POST" },
     );
+    return { ...row, enabled };
+  }
+
+  async testRunRoutine(routineId: string, current?: RoutineRecord): Promise<RoutineRecord> {
+    const row = current ?? (await this.listRoutines()).routines.find((r) => r.id === routineId);
+    if (!row) throw new Error("Routine unavailable");
+    await this.request(`/api/v0/routines/${encodeURIComponent(routineId)}/test`, {
+      method: "POST",
+    });
+    return { ...row, lastStatus: "running" };
   }
 
   async listGroupLibrary(channelId: string): Promise<LibraryItem[]> {
@@ -3476,18 +3504,44 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
-  async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
-    const raw = await this.request<{ feeds?: CalendarFeedRecord[] }>("/api/v0/calendar/feeds", {
-      method: "GET",
-    });
-    return raw.feeds ?? [];
+  private calendarUrl(path: string) {
+    return new URL(path, this.baseUrl || globalThis.location.href).href;
   }
 
-  async createCalendarFeed(name: string): Promise<CalendarFeedRecord> {
-    return this.request<CalendarFeedRecord>("/api/v0/calendar/feeds", {
+  async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
+    const { feeds } = await this.request<{
+      feeds: Array<CalendarFeedRecord & { created_at?: string }>;
+    }>("/api/v0/calendar/feeds");
+    return feeds.map((f) => ({
+      id: f.id,
+      name: f.name,
+      createdAt: f.createdAt ?? f.created_at ?? "",
+      url: "",
+    }));
+  }
+
+  private async issueFeed(path: string, name?: string): Promise<CalendarFeedRecord> {
+    const { feed, feedPath } = await this.request<{
+      feed: CalendarFeedRecord & { created_at?: string };
+      feedPath: string;
+    }>(path, {
       method: "POST",
-      body: JSON.stringify({ name }),
+      body: name ? JSON.stringify({ name }) : undefined,
     });
+    return {
+      id: feed.id,
+      name: feed.name,
+      createdAt: feed.createdAt ?? feed.created_at ?? "",
+      url: this.calendarUrl(feedPath),
+    };
+  }
+
+  createCalendarFeed(name: string) {
+    return this.issueFeed("/api/v0/calendar/feeds", name);
+  }
+
+  rotateCalendarFeed(id: string) {
+    return this.issueFeed(`/api/v0/calendar/feeds/${encodeURIComponent(id)}/rotate`);
   }
 
   async deleteCalendarFeed(id: string): Promise<void> {
@@ -3497,18 +3551,39 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async listCalendarSyncAccounts(): Promise<CalendarSyncAccountRecord[]> {
-    const raw = await this.request<{ accounts?: CalendarSyncAccountRecord[] }>(
+    const { accounts } = await this.request<{ accounts: CalendarSyncAccountRecord[] }>(
       "/api/v0/calendar/sync-accounts",
-      { method: "GET" },
     );
-    return raw.accounts ?? [];
+    return accounts.map((a) => ({
+      ...a,
+      label: a.label || a.username,
+      caldavUrl: this.calendarUrl("/caldav/"),
+      passwordOnce: null,
+    }));
   }
 
-  async createCalendarSyncAccount(label: string): Promise<CalendarSyncAccountRecord> {
-    return this.request<CalendarSyncAccountRecord>("/api/v0/calendar/sync-accounts", {
-      method: "POST",
-      body: JSON.stringify({ label }),
-    });
+  private async issueCalendarAccount(path: string, label?: string, writable = false) {
+    const { account, password, caldavUrl } = await this.request<{
+      account: CalendarSyncAccountRecord;
+      password: string;
+      caldavUrl?: string;
+    }>(path, { method: "POST", body: label ? JSON.stringify({ label, writable }) : undefined });
+    return {
+      ...account,
+      label: account.label || account.username,
+      caldavUrl: this.calendarUrl(caldavUrl || "/caldav/"),
+      passwordOnce: password,
+    };
+  }
+
+  createCalendarSyncAccount(label: string, writable = false) {
+    return this.issueCalendarAccount("/api/v0/calendar/sync-accounts", label, writable);
+  }
+
+  rotateCalendarSyncAccount(id: string) {
+    return this.issueCalendarAccount(
+      `/api/v0/calendar/sync-accounts/${encodeURIComponent(id)}/rotate`,
+    );
   }
 
   async deleteCalendarSyncAccount(id: string): Promise<void> {
