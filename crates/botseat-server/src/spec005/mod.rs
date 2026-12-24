@@ -194,7 +194,10 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
         )
         .route(
             "/api/channels/{id}/avatar",
-            get(channels::get_channel_avatar).put(channels::put_channel_avatar),
+            get(channels::get_channel_avatar)
+                .put(channels::put_channel_avatar)
+                .delete(channels::delete_channel_avatar)
+                .layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
         .route(
             "/api/channels/{id}/members",

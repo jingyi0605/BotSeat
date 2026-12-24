@@ -131,8 +131,9 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     let bot_rows = if state.config.is_enterprise() {
         sqlx::query(
             r#"
-            SELECT b.id, b.name, b.title, b.description, b.is_primary, b.status, b.space_type,
-                   b.enterprise_lifecycle, b.ownership_epoch, b.icon, b.color, b.notify_level,
+            SELECT b.id, b.name, b.title, b.description, b.instructions, b.voice, b.is_primary,
+                   b.status, b.space_type, b.enterprise_lifecycle, b.ownership_epoch, b.icon,
+                   b.color, b.target_computer_id, b.inference_config, b.notify_level,
                    b.preferences, b.updated_at,
                    (
                        SELECT c.id
@@ -158,8 +159,9 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     } else {
         sqlx::query(
             r#"
-            SELECT b.id, b.name, b.title, b.description, b.is_primary, b.status, b.space_type,
-                   b.enterprise_lifecycle, b.ownership_epoch, b.icon, b.color, b.notify_level,
+            SELECT b.id, b.name, b.title, b.description, b.instructions, b.voice, b.is_primary,
+                   b.status, b.space_type, b.enterprise_lifecycle, b.ownership_epoch, b.icon,
+                   b.color, b.target_computer_id, b.inference_config, b.notify_level,
                    b.preferences, b.updated_at,
                    (
                        SELECT c.id
@@ -181,18 +183,33 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
         .await?
     };
 
+    let is_enterprise = state.config.is_enterprise();
+    let inference_ctx = if is_enterprise {
+        None
+    } else {
+        Some(crate::spec005::bots::PersonalInferenceContext::load(&state.pool).await)
+    };
     let bots: Vec<Value> = bot_rows
         .iter()
         .map(|r| -> Result<Value, sqlx::Error> {
             let bot_id = r.try_get::<Uuid, _>("id")?;
             let prefs = r.try_get::<Value, _>("preferences")?;
             let avatar_url = botseat_core::bot::bot_avatar_url_from_preferences(bot_id, &prefs);
-            Ok(json!({
+            let notify_level = r.try_get::<String, _>("notify_level")?;
+            let image_generation_enabled = prefs
+                .get("imageGenerationEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let inference_config = r.try_get::<Option<Value>, _>("inference_config")?;
+            let target_computer_id = r.try_get::<Option<Uuid>, _>("target_computer_id")?;
+            let mut item = json!({
                 "id": bot_id,
                 "dmChannelId": r.try_get::<Option<Uuid>, _>("dm_channel_id")?,
                 "name": r.try_get::<String, _>("name")?,
                 "title": r.try_get::<Option<String>, _>("title")?,
                 "description": r.try_get::<Option<String>, _>("description")?,
+                "instructions": r.try_get::<String, _>("instructions")?,
+                "voice": if is_enterprise { None } else { r.try_get::<Option<String>, _>("voice")? },
                 "isPrimary": r.try_get::<bool, _>("is_primary")?,
                 "status": r.try_get::<String, _>("status")?,
                 "spaceType": r.try_get::<String, _>("space_type")?,
@@ -200,18 +217,39 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
                 "ownershipEpoch": r.try_get::<i32, _>("ownership_epoch")?,
                 "icon": r.try_get::<Option<String>, _>("icon")?,
                 "color": r.try_get::<Option<String>, _>("color")?,
+                "hasAvatar": avatar_url.is_some(),
                 "avatarUrl": avatar_url,
-                "notifyLevel": r.try_get::<String, _>("notify_level")?,
+                "targetComputerId": target_computer_id,
+                "assignedComputerId": target_computer_id,
+                "imageGenerationEnabled": image_generation_enabled,
+                "notificationsEnabled": notify_level != "off",
+                "notifyLevel": notify_level,
                 "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
-            }))
+            });
+            if !is_enterprise {
+                let model = crate::spec005::bots::extract_bot_model_selection(
+                    inference_config.as_ref(),
+                );
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("model".to_owned(), model.clone());
+                    if let Some(ref ctx) = inference_ctx {
+                        ctx.apply_to_bot_object(obj, &model);
+                    }
+                }
+            }
+            botseat_core::model_governance::WorkspaceModelGuard::sanitize_bot_view_for_space(
+                &mut item,
+                is_enterprise,
+            );
+            Ok(item)
         })
         .collect::<Result<_, _>>()?;
 
     // 4. Visible channels (exclude internal agent_dm channels; A2A messages project onto bot_dm)
     let channel_rows = sqlx::query(
         r#"
-        SELECT id, kind, name, description, group_mode, notifications_muted,
-               hidden_from_sidebar, updated_at
+        SELECT id, kind, name, description, avatar_path, group_mode, notifications_muted,
+               hidden_from_sidebar, metadata, updated_at
         FROM channels
         WHERE archived_at IS NULL
           AND kind <> 'agent_dm'
@@ -225,12 +263,45 @@ async fn build_bootstrap_snapshot(state: &AppState, auth: &AuthContext) -> ApiRe
     let channels: Vec<Value> = channel_rows
         .iter()
         .map(|r| -> Result<Value, sqlx::Error> {
+            let channel_id = r.try_get::<Uuid, _>("id")?;
+            let avatar_path = r.try_get::<Option<String>, _>("avatar_path")?;
+            let has_avatar = avatar_path.as_deref().is_some_and(|s| !s.trim().is_empty());
+            let avatar_url = avatar_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|p| {
+                    let ver: String = p
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .take(12)
+                        .collect();
+                    if ver.is_empty() {
+                        format!("/api/v0/channels/{channel_id}/avatar")
+                    } else {
+                        format!("/api/v0/channels/{channel_id}/avatar?v={ver}")
+                    }
+                });
+            let metadata = r.try_get::<Value, _>("metadata")?;
+            let coordinator_bot_id = metadata
+                .get("coordinatorBotId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let wake_policy = metadata
+                .get("wakePolicy")
+                .and_then(Value::as_str)
+                .unwrap_or("chief_first")
+                .to_owned();
             Ok(json!({
-                "id": r.try_get::<Uuid, _>("id")?,
+                "id": channel_id,
                 "kind": r.try_get::<String, _>("kind")?,
                 "name": r.try_get::<Option<String>, _>("name")?,
                 "description": r.try_get::<Option<String>, _>("description")?,
+                "hasAvatar": has_avatar,
+                "avatarUrl": avatar_url,
                 "groupMode": r.try_get::<String, _>("group_mode")?,
+                "coordinatorBotId": coordinator_bot_id,
+                "wakePolicy": wake_policy,
                 "notificationsMuted": r.try_get::<bool, _>("notifications_muted")?,
                 "hiddenFromSidebar": r.try_get::<bool, _>("hidden_from_sidebar")?,
                 "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,

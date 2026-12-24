@@ -50,6 +50,7 @@ pub struct AddMemoryInput {
     pub run_id: Option<Uuid>,
     pub actor_user_id: Option<String>,
     pub ownership_epoch: i32,
+    pub reason: Option<String>,
 }
 
 impl Spec005MemoryRepo {
@@ -96,14 +97,15 @@ impl Spec005MemoryRepo {
         let ownership_epoch: i32 = bot_row.try_get("ownership_epoch")?;
         let mut prefs: Value = bot_row.try_get("preferences")?;
 
-        let existing_rev_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM bot_identity_revisions WHERE bot_id = $1",
+        let existing_latest_rev: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM bot_identity_revisions WHERE bot_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(bot_id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        if existing_rev_count == 0 && !current_instructions.trim().is_empty() {
+        let mut previous_revision_id = existing_latest_rev;
+        if existing_latest_rev.is_none() && !current_instructions.trim().is_empty() {
             let baseline_id = new_uuid_v7();
             sqlx::query(
                 r#"
@@ -119,6 +121,7 @@ impl Spec005MemoryRepo {
             .bind(&current_instructions)
             .execute(&mut *tx)
             .await?;
+            previous_revision_id = Some(baseline_id);
         }
 
         if let Some(obj) = prefs.as_object_mut() {
@@ -200,12 +203,33 @@ impl Spec005MemoryRepo {
                 "type": "event",
                 "event": "identity-changed",
                 "revisionId": rev_id,
+                "previousRevisionId": previous_revision_id,
                 "source": source,
                 "charCount": char_count,
                 "restoredFromId": restored_from_id,
                 "wakeBot": false,
             }))
             .execute(&mut *tx)
+            .await?;
+
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::CHANNEL_MESSAGE_CREATED.to_owned(),
+                    entity_id: Some(ch_id.to_string()),
+                    payload: json!({
+                        "id": msg_id,
+                        "channelId": ch_id,
+                        "senderKind": "system",
+                        "senderBotId": bot_id,
+                        "event": "identity-changed",
+                        "revisionId": rev_id,
+                        "previousRevisionId": previous_revision_id,
+                        "source": source,
+                        "charCount": char_count,
+                    }),
+                },
+            )
             .await?;
         }
 
@@ -405,13 +429,21 @@ impl Spec005MemoryRepo {
         if input.scope == MemoryScope::Agent
             && let Some(bid) = input.bot_id
         {
-            let change = json!({
+            let trimmed_reason = input
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut change = json!({
                 "action": "add",
                 "logicalId": logical_id,
                 "tier": input.tier.as_str(),
                 "fact": normalized,
                 "erased": false,
             });
+            if let (Some(reason_str), Some(obj)) = (trimmed_reason, change.as_object_mut()) {
+                obj.insert("reason".to_owned(), json!(reason_str));
+            }
             snapshot_id = Some(
                 record_rolling_snapshot_in_tx(
                     &mut tx,
@@ -459,6 +491,7 @@ impl Spec005MemoryRepo {
         source: &str,
         run_id: Option<Uuid>,
         actor_user_id: Option<&str>,
+        reason: Option<&str>,
     ) -> Result<(MemoryFact, Uuid), DbError> {
         let normalized = normalize_memory_fact_text(new_fact_text);
         if normalized.is_empty() {
@@ -555,7 +588,8 @@ impl Spec005MemoryRepo {
         let rev_scope = memory_revision_scope(MemoryScope::Agent, Some(bot_id), &old.owner_user_id);
         let new_rev = bump_memory_revision_in_tx(&mut tx, &rev_scope).await?;
 
-        let change = json!({
+        let trimmed_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let mut change = json!({
             "action": "replace",
             "logicalId": old.logical_id,
             "tier": tier.as_str(),
@@ -563,6 +597,9 @@ impl Spec005MemoryRepo {
             "fact": normalized,
             "erased": false,
         });
+        if let (Some(reason_str), Some(obj)) = (trimmed_reason, change.as_object_mut()) {
+            obj.insert("reason".to_owned(), json!(reason_str));
+        }
         let snap_id = record_rolling_snapshot_in_tx(
             &mut tx,
             bot_id,
@@ -878,6 +915,54 @@ impl Spec005MemoryRepo {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_memory_fact).collect()
+    }
+
+    /// Count agent-scoped memories for `bot_id`.
+    pub async fn count_bot_memories(
+        &self,
+        bot_id: Uuid,
+        include_history: bool,
+    ) -> Result<i64, DbError> {
+        let total: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM memory_facts
+            WHERE bot_id = $1
+              AND scope = 'agent'
+              AND ($2::bool OR deleted_at IS NULL)
+            "#,
+        )
+        .bind(bot_id)
+        .bind(include_history)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total)
+    }
+
+    /// Look up the `origin` of an active agent memory fact by UUID or `logical_id`.
+    pub async fn get_active_fact_origin(
+        &self,
+        bot_id: Uuid,
+        fact_id_or_logical: &str,
+    ) -> Result<Option<String>, DbError> {
+        let maybe_uuid = Uuid::parse_str(fact_id_or_logical).ok();
+        let origin: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT origin
+            FROM memory_facts
+            WHERE bot_id = $1
+              AND scope = 'agent'
+              AND deleted_at IS NULL
+              AND ($2::uuid IS NOT NULL AND id = $2 OR logical_id = $3)
+            LIMIT 1
+            "#,
+        )
+        .bind(bot_id)
+        .bind(maybe_uuid)
+        .bind(fact_id_or_logical)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(origin)
     }
 
     /// Paginated `ListMemory` tool query (reverse chronological, `limit <= 50`).
@@ -1224,7 +1309,7 @@ impl Spec005MemoryRepo {
             UPDATE memory_curations
             SET enabled = $2,
                 schedule_time = $3,
-                next_run_at = COALESCE($4, next_run_at),
+                next_run_at = CASE WHEN $2 THEN COALESCE($4, next_run_at) ELSE NULL END,
                 updated_at = now()
             WHERE bot_id = $1
             RETURNING bot_id, enabled, schedule_time, next_run_at, active_run_id, lease_owner_id,
@@ -1267,6 +1352,7 @@ impl Spec005MemoryRepo {
     ) -> Result<Option<MemoryCuration>, DbError> {
         let _ = self.get_or_default_curation(bot_id).await?;
         let secs = lease_secs.max(30) as f64;
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
             UPDATE memory_curations
@@ -1285,8 +1371,24 @@ impl Spec005MemoryRepo {
         .bind(lease_owner_id)
         .bind(secs)
         .bind(run_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        if row.is_some() {
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::MEMORY_CURATION_CHANGED.to_owned(),
+                    entity_id: Some(bot_id.to_string()),
+                    payload: json!({
+                        "botId": bot_id,
+                        "status": "running",
+                        "activeRunId": run_id,
+                    }),
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
         row.as_ref().map(row_to_curation).transpose()
     }
 
@@ -1358,6 +1460,7 @@ impl Spec005MemoryRepo {
         lease_owner_id: &str,
         reason: &str,
     ) -> Result<bool, DbError> {
+        let mut tx = self.pool.begin().await?;
         let affected = sqlx::query(
             r#"
             UPDATE memory_curations
@@ -1374,9 +1477,25 @@ impl Spec005MemoryRepo {
         .bind(bot_id)
         .bind(lease_owner_id)
         .bind(reason)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        if affected == 1 {
+            EventLogRepo::append_in_tx(
+                &mut tx,
+                &NewEvent {
+                    topic: event_topics::MEMORY_CURATION_CHANGED.to_owned(),
+                    entity_id: Some(bot_id.to_string()),
+                    payload: json!({
+                        "botId": bot_id,
+                        "status": "deferred",
+                        "skipReason": reason,
+                    }),
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
         Ok(affected == 1)
     }
 

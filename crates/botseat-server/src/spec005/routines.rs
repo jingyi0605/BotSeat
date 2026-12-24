@@ -132,6 +132,7 @@ pub struct CreateRoutineRequest {
     pub prompt: String,
     pub schedule_kind: String,
     pub cron_expression: Option<String>,
+    #[serde(alias = "cronExpressions")]
     pub schedules: Option<Vec<String>>,
     pub interval_seconds: Option<i32>,
     pub timezone_mode: Option<String>,
@@ -357,6 +358,7 @@ pub struct PatchRoutineRequest {
     pub prompt: Option<String>,
     pub schedule_kind: Option<String>,
     pub cron_expression: Option<String>,
+    #[serde(alias = "cronExpressions")]
     pub schedules: Option<Vec<String>>,
     pub interval_seconds: Option<i32>,
     pub timezone: Option<String>,

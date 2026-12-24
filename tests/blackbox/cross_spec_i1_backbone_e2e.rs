@@ -2063,6 +2063,7 @@ async fn e2e_5_p1_regressions_voice_pass_curation_outcome_tools_and_acp_idempote
             run_id: None,
             actor_user_id: Some("local-owner".to_owned()),
             ownership_epoch: 1,
+            reason: None,
         })
         .await
         .unwrap();

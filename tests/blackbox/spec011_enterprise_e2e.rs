@@ -1147,6 +1147,7 @@ async fn fp080_two_user_two_phase_handover_rollback_group_detach_and_outcome_gua
             run_id: None,
             actor_user_id: Some("emp-alice".to_owned()),
             ownership_epoch: 1,
+            reason: None,
         })
         .await
         .unwrap();
@@ -1165,6 +1166,7 @@ async fn fp080_two_user_two_phase_handover_rollback_group_detach_and_outcome_gua
             run_id: None,
             actor_user_id: Some("emp-alice".to_owned()),
             ownership_epoch: 1,
+            reason: None,
         })
         .await
         .unwrap();

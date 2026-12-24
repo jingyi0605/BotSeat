@@ -17,6 +17,7 @@ use botseat_core::enums::{ChannelKind, GroupMode, MemoryScope, MemoryTier, Memor
 use botseat_core::execution_env::{
     BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
 };
+use botseat_core::memory::{CurationActionDecision, MemoryCurationGuardState};
 use botseat_core::models::{Bot, Computer};
 use botseat_core::sandbox::SandboxCapabilitiesMetadata;
 use botseat_core::space_env::SandboxProviderKind;
@@ -59,8 +60,8 @@ use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_direct
 use crate::spec005::prompt_context::PromptContextAssembler;
 use crate::turn_worker::SandboxBillingWatchdog;
 
-/// Maximum memory writes/retires allowed in a single daily curation pass before returning `partial`.
-const DAILY_CURATION_MUTATION_BUDGET: usize = 25;
+// Daily memory curation write/retire limits are enforced by
+// `botseat_core::memory::MemoryCurationGuardState`.
 
 fn extract_bot_model_override(bot: &botseat_core::models::Bot) -> Option<String> {
     bot.inference_config
@@ -910,6 +911,7 @@ struct CurationMemoryToolHandler {
     run_id: Uuid,
     owner_user_id: String,
     ownership_epoch: i32,
+    guard: Arc<Mutex<MemoryCurationGuardState>>,
     mutations: Arc<AtomicUsize>,
     hit_budget: Arc<AtomicBool>,
 }
@@ -921,13 +923,17 @@ impl CustomToolHandler for CurationMemoryToolHandler {
             ToolDescriptor {
                 name: "memory_retire".to_owned(),
                 namespace: "memory".to_owned(),
-                description: "Retire an outdated memory fact by logicalId".to_owned(),
+                description: "Soft-retire an outdated or contradicted non-owner memory fact by logicalId".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "logicalId": {
                             "type": "string",
                             "description": "Logical ID of the memory fact to retire"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short reason why this fact is retired (1..=200 chars)"
                         }
                     },
                     "required": ["logicalId"]
@@ -938,7 +944,7 @@ impl CustomToolHandler for CurationMemoryToolHandler {
             ToolDescriptor {
                 name: "memory_write".to_owned(),
                 namespace: "memory".to_owned(),
-                description: "Write or refine a curated memory fact".to_owned(),
+                description: "Add a newly merged/curated memory fact (cannot replace or overwrite existing facts)".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -951,9 +957,9 @@ impl CustomToolHandler for CurationMemoryToolHandler {
                             "enum": ["profile", "note", "log"],
                             "description": "Memory tier"
                         },
-                        "logicalId": {
+                        "reason": {
                             "type": "string",
-                            "description": "Optional stable logical ID to replace an existing fact"
+                            "description": "Short reason why this merged fact is written"
                         }
                     },
                     "required": ["fact"]
@@ -973,47 +979,131 @@ impl CustomToolHandler for CurationMemoryToolHandler {
     ) -> Result<Option<String>, CoreError> {
         match tool_name {
             "memory_retire" => {
-                if self.mutations.fetch_add(1, Ordering::SeqCst) >= DAILY_CURATION_MUTATION_BUDGET {
-                    self.hit_budget.store(true, Ordering::SeqCst);
-                    return Err(CoreError::conflict(
-                        "curation_budget_exceeded",
-                        "Daily curation write/retire guardrail reached",
-                    ));
-                }
                 let logical_id = args
                     .get("logicalId")
                     .or_else(|| args.get("logical_id"))
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         CoreError::validation(
                             "invalid_tool_args",
                             "memory_retire requires logicalId",
                         )
                     })?;
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 200)
+                    .unwrap_or("curated");
+
                 let repo = Spec005MemoryRepo::new(self.pool.clone());
+                let Some(origin) = repo
+                    .get_active_fact_origin(self.bot_id, logical_id)
+                    .await
+                    .map_err(|e| e.to_core_error())?
+                else {
+                    return Ok(Some(
+                        json!({
+                            "retired": false,
+                            "refused": true,
+                            "reason": "Active memory fact not found"
+                        })
+                        .to_string(),
+                    ));
+                };
+
+                let decision = {
+                    let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.try_retire(&origin)
+                };
+                match decision {
+                    CurationActionDecision::Allowed => {}
+                    CurationActionDecision::Refused {
+                        reason: refuse_reason,
+                        mark_partial,
+                    } => {
+                        if mark_partial {
+                            self.hit_budget.store(true, Ordering::SeqCst);
+                        }
+                        return Ok(Some(
+                            json!({
+                                "retired": false,
+                                "refused": true,
+                                "reason": refuse_reason,
+                                "partial": mark_partial
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+
                 let (retired, _) = repo
                     .retire_memory_fact(
                         self.bot_id,
                         logical_id,
-                        "curated",
+                        reason,
                         "curation",
                         Some(self.run_id),
                         Some(&self.owner_user_id),
                     )
                     .await
                     .map_err(|e| e.to_core_error())?;
+                self.mutations.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(
                     json!({ "retired": true, "logicalId": retired.logical_id }).to_string(),
                 ))
             }
             "memory_write" => {
-                if self.mutations.fetch_add(1, Ordering::SeqCst) >= DAILY_CURATION_MUTATION_BUDGET {
-                    self.hit_budget.store(true, Ordering::SeqCst);
-                    return Err(CoreError::conflict(
-                        "curation_budget_exceeded",
-                        "Daily curation write/retire guardrail reached",
-                    ));
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("add");
+                if args
+                    .get("logicalId")
+                    .or_else(|| args.get("logical_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                    if let CurationActionDecision::Refused { reason, .. } =
+                        guard.try_update_memory("replace")
+                    {
+                        return Ok(Some(
+                            json!({
+                                "written": false,
+                                "refused": true,
+                                "reason": reason
+                            })
+                            .to_string(),
+                        ));
+                    }
                 }
+
+                let decision = {
+                    let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.try_update_memory(action)
+                };
+                match decision {
+                    CurationActionDecision::Allowed => {}
+                    CurationActionDecision::Refused {
+                        reason: refuse_reason,
+                        mark_partial,
+                    } => {
+                        if mark_partial {
+                            self.hit_budget.store(true, Ordering::SeqCst);
+                        }
+                        return Ok(Some(
+                            json!({
+                                "written": false,
+                                "refused": true,
+                                "reason": refuse_reason,
+                                "partial": mark_partial
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
+
                 let fact = args
                     .get("fact")
                     .and_then(Value::as_str)
@@ -1022,6 +1112,12 @@ impl CustomToolHandler for CurationMemoryToolHandler {
                     .ok_or_else(|| {
                         CoreError::validation("invalid_tool_args", "memory_write requires fact")
                     })?;
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 200)
+                    .map(str::to_owned);
                 let tier = match args.get("tier").and_then(Value::as_str) {
                     Some("profile") | Some("permanent") => MemoryTier::Profile,
                     Some("log") => MemoryTier::Log,
@@ -1036,19 +1132,18 @@ impl CustomToolHandler for CurationMemoryToolHandler {
                         tier,
                         visibility_class: MemoryVisibility::PersonalPrivate,
                         fact: fact.to_owned(),
-                        logical_id: args
-                            .get("logicalId")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        logical_id: None,
                         importance: 0.5,
                         origin: "curation".to_owned(),
                         source: "curation".to_owned(),
                         run_id: Some(self.run_id),
                         actor_user_id: Some(self.owner_user_id.clone()),
                         ownership_epoch: self.ownership_epoch,
+                        reason,
                     })
                     .await
                     .map_err(|e| e.to_core_error())?;
+                self.mutations.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(
                     json!({ "written": true, "logicalId": saved.logical_id }).to_string(),
                 ))
@@ -1907,6 +2002,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 json!({
                     "logicalId": f.logical_id,
                     "tier": f.tier.as_str(),
+                    "origin": f.origin,
                     "fact": f.fact,
                 })
             })
@@ -1930,6 +2026,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             preview_publisher: None,
         });
 
+        let guard = Arc::new(Mutex::new(MemoryCurationGuardState::new(
+            req.active_fact_count.max(0) as u32,
+        )));
         let mutations = Arc::new(AtomicUsize::new(0));
         let hit_budget = Arc::new(AtomicBool::new(false));
         let curation_tools = Arc::new(CurationMemoryToolHandler {
@@ -1938,6 +2037,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             run_id: req.run_id,
             owner_user_id: bot.owner_user_id.clone(),
             ownership_epoch: bot.ownership_epoch,
+            guard: Arc::clone(&guard),
             mutations: Arc::clone(&mutations),
             hit_budget: Arc::clone(&hit_budget),
         });
@@ -2056,5 +2156,198 @@ mod delivery_tests {
             "Preparing the report",
             &[AgentTurnMessage::new("tool", "ok")]
         ));
+    }
+
+    #[tokio::test]
+    async fn curation_tool_handler_enforces_owner_protection_and_retire_budget() {
+        let Ok(base_url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        botseat_db::validate_test_database_url(&base_url).unwrap();
+        let pool = botseat_db::PgPoolFactory::connect_test(&base_url)
+            .await
+            .unwrap();
+        botseat_db::run_migrations(&pool).await.unwrap();
+
+        let owner = format!(
+            "cur-guard-{}",
+            &botseat_core::ids::new_uuid_v7().simple().to_string()[..8]
+        );
+        let bot_repo = Spec005BotRepo::new(pool.clone());
+        let bot_id = botseat_core::ids::new_uuid_v7();
+        let bot = Bot {
+            id: bot_id,
+            owner_user_id: owner.clone(),
+            name: "CurationGuardBot".to_owned(),
+            title: None,
+            description: None,
+            instructions: String::new(),
+            voice: None,
+            icon: None,
+            color: None,
+            named_by: None,
+            is_primary: false,
+            status: botseat_core::BotStatus::Active,
+            onboarding_status: "ready".to_owned(),
+            space_type: botseat_core::SpaceType::Personal,
+            enterprise_lifecycle: botseat_core::EnterpriseLifecycle::Active,
+            freeze_reason: None,
+            ownership_epoch: 1,
+            environment_mode: "box".to_owned(),
+            target_computer_id: None,
+            required_isolation_rank: 0,
+            default_working_directory: None,
+            inference_config: None,
+            drafting_policy: json!({}),
+            template_recipe: None,
+            notify_level: "every_message".to_owned(),
+            preferences: json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            archived_at: None,
+        };
+        bot_repo.create_bot_with_dm(&bot).await.unwrap();
+
+        let mem_repo = Spec005MemoryRepo::new(pool.clone());
+        let (owner_fact, _, _) = mem_repo
+            .add_memory_fact(&AddMemoryInput {
+                bot_id: Some(bot_id),
+                owner_user_id: owner.clone(),
+                scope: MemoryScope::Agent,
+                tier: MemoryTier::Profile,
+                visibility_class: MemoryVisibility::PersonalPrivate,
+                fact: "Owner hand-written rule".to_owned(),
+                logical_id: Some("owner-rule-1".to_owned()),
+                importance: 1.0,
+                origin: "owner".to_owned(),
+                source: "owner".to_owned(),
+                run_id: None,
+                actor_user_id: Some(owner.clone()),
+                ownership_epoch: 1,
+                reason: None,
+            })
+            .await
+            .unwrap();
+
+        let mut bot_logical_ids = Vec::new();
+        for idx in 0..4 {
+            let lid = format!("bot-fact-{idx}");
+            let (f, _, _) = mem_repo
+                .add_memory_fact(&AddMemoryInput {
+                    bot_id: Some(bot_id),
+                    owner_user_id: owner.clone(),
+                    scope: MemoryScope::Agent,
+                    tier: MemoryTier::Log,
+                    visibility_class: MemoryVisibility::PersonalPrivate,
+                    fact: format!("Temporary bot observation #{idx}"),
+                    logical_id: Some(lid),
+                    importance: 0.5,
+                    origin: "bot".to_owned(),
+                    source: "bot".to_owned(),
+                    run_id: None,
+                    actor_user_id: Some(owner.clone()),
+                    ownership_epoch: 1,
+                    reason: None,
+                })
+                .await
+                .unwrap();
+            bot_logical_ids.push(f.logical_id);
+        }
+
+        // Active count = 5 => retire budget clamp(5/5=1, 3, 30) = 3
+        let handler = CurationMemoryToolHandler {
+            pool: pool.clone(),
+            bot_id,
+            run_id: botseat_core::ids::new_uuid_v7(),
+            owner_user_id: owner.clone(),
+            ownership_epoch: 1,
+            guard: Arc::new(Mutex::new(MemoryCurationGuardState::new(5))),
+            mutations: Arc::new(AtomicUsize::new(0)),
+            hit_budget: Arc::new(AtomicBool::new(false)),
+        };
+        let dummy_cfg = AgentTurnConfig::default();
+
+        // 1. Retiring an `owner` fact MUST be refused
+        let owner_out: Value = serde_json::from_str(
+            &handler
+                .handle_tool(
+                    "c-owner",
+                    "memory_retire",
+                    &json!({ "logicalId": owner_fact.logical_id, "reason": "test" }),
+                    &dummy_cfg,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(owner_out["retired"], false);
+        assert_eq!(owner_out["refused"], true);
+
+        // 2. `forget` / `replace` actions MUST be refused
+        let replace_out: Value = serde_json::from_str(
+            &handler
+                .handle_tool(
+                    "c-replace",
+                    "memory_write",
+                    &json!({ "action": "replace", "logicalId": owner_fact.logical_id, "fact": "overwrite" }),
+                    &dummy_cfg,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replace_out["written"], false);
+        assert_eq!(replace_out["refused"], true);
+
+        // 3. Retiring 3 bot facts succeeds; 4th hits retire budget and sets `hit_budget`
+        for (i, lid) in bot_logical_ids[..3].iter().enumerate() {
+            let out: Value = serde_json::from_str(
+                &handler
+                    .handle_tool(
+                        &format!("c-ret-{i}"),
+                        "memory_retire",
+                        &json!({ "logicalId": lid, "reason": "stale observation" }),
+                        &dummy_cfg,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(out["retired"], true);
+        }
+        assert!(!handler.hit_budget.load(Ordering::SeqCst));
+
+        let fourth_out: Value = serde_json::from_str(
+            &handler
+                .handle_tool(
+                    "c-ret-3",
+                    "memory_retire",
+                    &json!({ "logicalId": bot_logical_ids[3], "reason": "over budget" }),
+                    &dummy_cfg,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fourth_out["retired"], false);
+        assert_eq!(fourth_out["refused"], true);
+        assert_eq!(fourth_out["partial"], true);
+        assert!(handler.hit_budget.load(Ordering::SeqCst));
+
+        // Owner fact must still be active
+        let remaining = mem_repo
+            .list_bot_memories(bot_id, false, 100, 0)
+            .await
+            .unwrap();
+        assert!(
+            remaining
+                .iter()
+                .any(|m| m.logical_id == owner_fact.logical_id),
+            "owner fact must remain active after curation"
+        );
     }
 }

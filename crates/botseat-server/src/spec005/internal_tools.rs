@@ -345,6 +345,7 @@ pub async fn post_internal_tool_call(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+
             let briefing_arg = req
                 .arguments
                 .get("briefing")
@@ -1811,6 +1812,11 @@ pub async fn post_internal_tool_call(
                             run_id: req.run_id,
                             actor_user_id: None,
                             ownership_epoch: bot.ownership_epoch,
+                            reason: req
+                                .arguments
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
                         })
                         .await?;
                     state.wakeup.notify();

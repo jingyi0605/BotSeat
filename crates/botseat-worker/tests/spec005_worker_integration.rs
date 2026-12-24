@@ -444,6 +444,7 @@ async fn worker_p0_executor_port_uninjected_vs_injected_orphan_reenqueue_and_pro
             run_id: None,
             actor_user_id: None,
             ownership_epoch: 1,
+            reason: None,
         })
         .await
         .unwrap();

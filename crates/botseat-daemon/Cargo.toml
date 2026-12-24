@@ -53,6 +53,10 @@ path = "../../tests/blackbox/cross_spec_i1_backbone_e2e.rs"
 name = "tool_injection_and_create_agent_e2e"
 path = "../../tests/blackbox/tool_injection_and_create_agent_e2e.rs"
 
+[[test]]
+name = "spec005_1_inspector_memory_e2e"
+path = "../../tests/blackbox/spec005_1_inspector_memory_e2e.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }

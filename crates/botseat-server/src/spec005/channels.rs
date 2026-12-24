@@ -981,12 +981,59 @@ pub async fn put_channel_avatar(
         .assets
         .store_stream(&state.pool, stream, "image/png", Some("channel-avatar.png"))
         .await?;
+    let mut tx = state.pool.begin().await?;
     sqlx::query("UPDATE channels SET avatar_path = $2, updated_at = now() WHERE id = $1")
         .bind(channel_id)
         .bind(&stored.sha256)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await?;
+    botseat_db::EventLogRepo::append_in_tx(
+        &mut tx,
+        &botseat_core::models::NewEvent {
+            topic: botseat_core::event_topics::CHANNEL_AVATAR_UPDATED.to_owned(),
+            entity_id: Some(channel_id.to_string()),
+            payload: json!({
+                "channelId": channel_id,
+                "hasAvatar": true,
+                "sha256": stored.sha256,
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
     Ok(Json(json!({ "ok": true, "sha256": stored.sha256 })))
+}
+
+pub async fn delete_channel_avatar(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(channel_id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let repo = Spec005ChatRepo::new(state.pool.clone());
+    let _ = repo
+        .verify_channel_access(channel_id, &auth.user_id, auth.actor_ownership_epoch)
+        .await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE channels SET avatar_path = NULL, updated_at = now() WHERE id = $1")
+        .bind(channel_id)
+        .execute(&mut *tx)
+        .await?;
+    botseat_db::EventLogRepo::append_in_tx(
+        &mut tx,
+        &botseat_core::models::NewEvent {
+            topic: botseat_core::event_topics::CHANNEL_AVATAR_UPDATED.to_owned(),
+            entity_id: Some(channel_id.to_string()),
+            payload: json!({
+                "channelId": channel_id,
+                "hasAvatar": false,
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+    Ok(Json(json!({ "ok": true, "cleared": true })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1063,7 +1110,18 @@ pub async fn patch_channel_coordination(
         .update_coordination_config(channel_id, mode, req.coordinator_bot_id, wake_policy)
         .await?;
 
-    let goal = if let Some(ref title) = req.goal_title {
+    let goal = if req.goal_title.is_some() || req.goal_criteria.is_some() {
+        let existing_goal = group_repo.get_group_goal(channel_id).await?;
+        let title = req
+            .goal_title
+            .as_deref()
+            .or_else(|| existing_goal.as_ref().map(|g| g.title.as_str()))
+            .unwrap_or("")
+            .to_owned();
+        let criteria = req
+            .goal_criteria
+            .as_deref()
+            .or_else(|| existing_goal.as_ref().and_then(|g| g.criteria.as_deref()));
         let gstatus = match req.goal_status.as_deref() {
             Some(s) => Some(GroupGoalStatus::parse(s)?),
             None => None,
@@ -1071,13 +1129,7 @@ pub async fn patch_channel_coordination(
         let stages = req.goal_stages.unwrap_or_default();
         Some(
             group_repo
-                .set_group_goal(
-                    channel_id,
-                    title,
-                    req.goal_criteria.as_deref(),
-                    &stages,
-                    gstatus,
-                )
+                .set_group_goal(channel_id, &title, criteria, &stages, gstatus)
                 .await?,
         )
     } else {

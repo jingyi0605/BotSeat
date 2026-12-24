@@ -8,8 +8,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use botseat_core::SpacePolicyGuard;
 use botseat_core::bot::{
-    IdentityWriteDecision, IdentityWriteInput, MAX_AVATAR_BYTES, default_robot_look,
-    evaluate_identity_write, parse_and_validate_recipe, resolve_owner_bot_look,
+    IdentityWriteDecision, IdentityWriteInput, MAX_AVATAR_BYTES, bot_avatar_url_from_preferences,
+    default_robot_look, evaluate_identity_write, parse_and_validate_recipe, resolve_owner_bot_look,
     sanitize_recipe_for_enterprise, sniff_avatar_image,
 };
 use botseat_core::enums::{
@@ -17,15 +17,202 @@ use botseat_core::enums::{
     SpaceType,
 };
 use botseat_core::ids::new_uuid_v7;
+use botseat_core::memory::PRE_CURATION_SNAPSHOT_RETENTION_DAYS;
 use botseat_core::models::{Bot, EnqueueJob};
 use botseat_db::{
-    AddMemoryInput, BotRepo, JobQueueRepo, Spec005BotRepo, Spec005ChatRepo, Spec005MemoryRepo,
-    Spec005SkillRepo, UpdateBotParams,
+    AddMemoryInput, BotRepo, JobQueueRepo, Spec005BotRepo, Spec005CalendarRepo, Spec005ChatRepo,
+    Spec005MemoryRepo, Spec005SkillRepo, UpdateBotParams,
 };
-use chrono::Utc;
-use serde::Deserialize;
+use chrono::{Duration, Utc};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn extract_bot_model_selection(inference_config: Option<&Value>) -> Value {
+    let Some(cfg) = inference_config else {
+        return Value::Null;
+    };
+    if let Some(model_obj) = cfg.get("model").filter(|v| v.is_object()) {
+        return model_obj.clone();
+    }
+    if let (Some(pid), Some(mid)) = (
+        cfg.get("providerId").and_then(Value::as_str),
+        cfg.get("modelId").and_then(Value::as_str),
+    ) {
+        let mut obj = json!({
+            "providerId": pid,
+            "modelId": mid,
+        });
+        if let Some(r) = cfg.get("reasoning").and_then(Value::as_str)
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("reasoning".to_owned(), json!(r));
+        }
+        return obj;
+    }
+    Value::Null
+}
+
+pub(crate) struct PersonalInferenceContext {
+    pub global_model: Value,
+    pub connected_provider_ids: std::collections::HashSet<String>,
+}
+
+impl PersonalInferenceContext {
+    pub(crate) async fn load(pool: &sqlx::PgPool) -> Self {
+        let settings_repo = botseat_db::IdentityRepo::new(pool.clone());
+        let global_raw = settings_repo
+            .get_setting(botseat_core::enums::SettingsNamespace::Inference)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.value);
+        let global_model = extract_bot_model_selection(global_raw.as_ref());
+
+        let provider_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM inference_providers WHERE enabled = true AND (credentials_enc IS NOT NULL OR auth_kind = 'none')",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        Self {
+            global_model,
+            connected_provider_ids: provider_ids.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn apply_to_bot_object(
+        &self,
+        obj: &mut serde_json::Map<String, Value>,
+        bot_model: &Value,
+    ) {
+        let (effective_model, fallback) = if let (Some(pid), Some(mid)) = (
+            bot_model.get("providerId").and_then(Value::as_str),
+            bot_model.get("modelId").and_then(Value::as_str),
+        ) {
+            if !self.connected_provider_ids.is_empty() && !self.connected_provider_ids.contains(pid)
+            {
+                (
+                    self.global_model.clone(),
+                    Some(json!({
+                        "reason": "provider_disconnected",
+                        "configuredProviderId": pid,
+                        "configuredModelId": mid,
+                    })),
+                )
+            } else {
+                (bot_model.clone(), None)
+            }
+        } else {
+            (self.global_model.clone(), None)
+        };
+
+        obj.insert("effectiveModel".to_owned(), effective_model);
+        obj.insert(
+            "inferenceFallback".to_owned(),
+            fallback.unwrap_or(Value::Null),
+        );
+    }
+}
+
+pub(crate) fn serialize_bot_view_with_ctx(
+    bot: &Bot,
+    is_enterprise: bool,
+    inference_ctx: Option<&PersonalInferenceContext>,
+) -> Value {
+    let mut val = serde_json::to_value(bot).unwrap_or_else(|_| json!({}));
+    let avatar_url = bot_avatar_url_from_preferences(bot.id, &bot.preferences);
+    let image_generation_enabled = bot
+        .preferences
+        .get("imageGenerationEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let notifications_enabled = bot.notify_level != "off";
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("isPrimary".to_owned(), json!(bot.is_primary));
+        obj.insert("spaceType".to_owned(), json!(bot.space_type.as_str()));
+        obj.insert(
+            "enterpriseLifecycle".to_owned(),
+            json!(bot.enterprise_lifecycle.as_str()),
+        );
+        obj.insert("ownershipEpoch".to_owned(), json!(bot.ownership_epoch));
+        obj.insert("notifyLevel".to_owned(), json!(bot.notify_level));
+        obj.insert("updatedAt".to_owned(), json!(bot.updated_at));
+        obj.insert("hasAvatar".to_owned(), json!(avatar_url.is_some()));
+        obj.insert("avatarUrl".to_owned(), json!(avatar_url));
+        obj.insert("targetComputerId".to_owned(), json!(bot.target_computer_id));
+        obj.insert(
+            "assignedComputerId".to_owned(),
+            json!(bot.target_computer_id),
+        );
+        obj.insert(
+            "imageGenerationEnabled".to_owned(),
+            json!(image_generation_enabled),
+        );
+        obj.insert(
+            "notificationsEnabled".to_owned(),
+            json!(notifications_enabled),
+        );
+        if is_enterprise {
+            obj.insert("voice".to_owned(), Value::Null);
+        } else {
+            let bot_model = extract_bot_model_selection(bot.inference_config.as_ref());
+            obj.insert("model".to_owned(), bot_model.clone());
+            if let Some(ctx) = inference_ctx {
+                ctx.apply_to_bot_object(obj, &bot_model);
+            }
+        }
+    }
+    botseat_core::model_governance::WorkspaceModelGuard::sanitize_bot_view_for_space(
+        &mut val,
+        is_enterprise,
+    );
+    val
+}
+
+async fn serialize_bot_view_for_state(state: &AppState, bot: &Bot, is_enterprise: bool) -> Value {
+    if is_enterprise {
+        serialize_bot_view_with_ctx(bot, true, None)
+    } else {
+        let ctx = PersonalInferenceContext::load(&state.pool).await;
+        serialize_bot_view_with_ctx(bot, false, Some(&ctx))
+    }
+}
+
+async fn compute_next_curation_run_at(
+    cal_repo: &Spec005CalendarRepo,
+    owner_tz: &str,
+    schedule_time: Option<&str>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let hhmm = schedule_time.unwrap_or("03:00");
+    let (h, m) = hhmm
+        .split_once(':')
+        .and_then(|(hs, ms)| Some((hs.parse::<u32>().ok()?, ms.parse::<u32>().ok()?)))
+        .filter(|&(h, m)| h < 24 && m < 60)
+        .unwrap_or((3, 0));
+
+    let now_local = cal_repo
+        .utc_to_local_naive(chrono::Utc::now(), owner_tz)
+        .await
+        .ok()?;
+    let time = chrono::NaiveTime::from_hms_opt(h, m, 0)?;
+    let today_candidate = now_local.date().and_time(time);
+    let next_local = if today_candidate > now_local {
+        today_candidate
+    } else {
+        (now_local.date() + chrono::Duration::days(1)).and_time(time)
+    };
+    cal_repo.local_naive_to_utc(next_local, owner_tz).await.ok()
+}
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
@@ -226,8 +413,9 @@ pub async fn get_bot(
     let repo = Spec005BotRepo::new(state.pool.clone());
     let dm_channel_id = repo.find_primary_dm_channel(bot_id).await?;
     let todos = repo.list_bot_todos(bot_id).await?;
+    let bot_view = serialize_bot_view_for_state(&state, &bot, state.config.is_enterprise()).await;
     Ok(Json(json!({
-        "bot": bot,
+        "bot": bot_view,
         "dmChannelId": dm_channel_id,
         "todos": todos,
     })))
@@ -240,13 +428,22 @@ pub struct PatchBotRequest {
     pub title: Option<Option<String>>,
     pub description: Option<Option<String>>,
     pub instructions: Option<String>,
+    pub identity_recognition: Option<String>,
     pub voice: Option<Option<String>>,
     pub icon: Option<Option<String>>,
     pub color: Option<Option<String>>,
     pub environment_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub target_computer_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub assigned_computer_id: Option<Option<Uuid>>,
     pub default_working_directory: Option<Option<String>>,
-    pub model: Option<Value>,
-    pub inference_config: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub model: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub inference_config: Option<Option<Value>>,
+    pub image_generation_enabled: Option<bool>,
+    pub notifications_enabled: Option<bool>,
     pub notify_level: Option<String>,
     pub preferences: Option<Value>,
 }
@@ -264,8 +461,12 @@ pub async fn patch_bot(
         SpacePolicyGuard::check_model_config_write(&auth.space_context())?;
     }
 
-    // If owner edits instructions directly, route through `setIdentity` so revision history stays complete
-    if let Some(ref new_instructions) = req.instructions {
+    // If owner edits instructions/identityRecognition directly, route through `setIdentity` so revision history stays complete
+    let incoming_identity = req
+        .identity_recognition
+        .as_deref()
+        .or(req.instructions.as_deref());
+    if let Some(new_instructions) = incoming_identity {
         let decision = evaluate_identity_write(&IdentityWriteInput {
             is_owner_api: true,
             run_origin: None,
@@ -304,16 +505,67 @@ pub async fn patch_bot(
     }
 
     let inference_config = if let Some(ic) = req.inference_config {
-        Some(Some(ic))
-    } else if let Some(m) = req.model {
-        let mut base = existing
-            .inference_config
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        base.insert("model".to_owned(), m);
-        Some(Some(Value::Object(base)))
+        Some(ic)
+    } else if let Some(m_opt) = req.model {
+        match m_opt {
+            None | Some(Value::Null) => Some(None),
+            Some(m) => {
+                let mut base = existing
+                    .inference_config
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(obj) = m.as_object() {
+                    if let Some(pid) = obj.get("providerId") {
+                        base.insert("providerId".to_owned(), pid.clone());
+                    }
+                    if let Some(mid) = obj.get("modelId") {
+                        base.insert("modelId".to_owned(), mid.clone());
+                    }
+                    if let Some(reasoning) = obj.get("reasoning") {
+                        base.insert("reasoning".to_owned(), reasoning.clone());
+                    }
+                }
+                base.insert("model".to_owned(), m);
+                Some(Some(Value::Object(base)))
+            }
+        }
     } else {
         None
+    };
+
+    let target_computer_id = req.target_computer_id.or(req.assigned_computer_id);
+
+    let notify_level = req.notify_level.or_else(|| {
+        req.notifications_enabled.map(|enabled| {
+            if enabled {
+                "every_message".to_owned()
+            } else {
+                "off".to_owned()
+            }
+        })
+    });
+
+    // Preserve existing preferences when toggling imageGenerationEnabled or writing partial preferences
+    let preferences = match (req.preferences, req.image_generation_enabled) {
+        (Some(mut pref_val), Some(img_enabled)) => {
+            if let Some(obj) = pref_val.as_object_mut() {
+                obj.insert("imageGenerationEnabled".to_owned(), json!(img_enabled));
+            }
+            Some(pref_val)
+        }
+        (Some(pref_val), None) => Some(pref_val),
+        (None, Some(img_enabled)) => {
+            // Re-read preferences in case set_identity just updated instructionsUpdatePending
+            let latest_prefs = Spec005BotRepo::new(state.pool.clone())
+                .get_bot(bot_id)
+                .await?
+                .map(|b| b.preferences)
+                .unwrap_or_else(|| existing.preferences.clone());
+            let mut obj = latest_prefs.as_object().cloned().unwrap_or_default();
+            obj.insert("imageGenerationEnabled".to_owned(), json!(img_enabled));
+            Some(Value::Object(obj))
+        }
+        (None, None) => None,
     };
 
     // Preserve existing visual identity if a legacy bot without a stored `icon` is renamed
@@ -356,17 +608,20 @@ pub async fn patch_bot(
                 icon: effective_icon,
                 color: effective_color,
                 environment_mode: req.environment_mode,
+                target_computer_id,
                 default_working_directory: req.default_working_directory,
                 inference_config,
-                notify_level: req.notify_level,
-                preferences: req.preferences,
+                notify_level,
+                preferences,
             },
         )
         .await?
         .ok_or_else(|| ApiError::not_found("bot_not_found", "Bot not found"))?;
 
     state.wakeup.notify();
-    Ok(Json(json!({ "bot": updated })))
+    let bot_view =
+        serialize_bot_view_for_state(&state, &updated, state.config.is_enterprise()).await;
+    Ok(Json(json!({ "bot": bot_view })))
 }
 
 pub async fn archive_bot(
@@ -615,11 +870,17 @@ pub async fn put_bot_avatar(
         )
         .await?;
     state.wakeup.notify();
+    let bot_view = match updated.as_ref() {
+        Some(b) => Some(
+            serialize_bot_view_for_state(&state, b, auth.space_type == SpaceType::Enterprise).await,
+        ),
+        None => None,
+    };
     Ok(Json(json!({
         "ok": true,
         "sha256": stored.sha256,
         "mimeType": mime_type,
-        "bot": updated,
+        "bot": bot_view,
     })))
 }
 
@@ -644,10 +905,16 @@ pub async fn delete_bot_avatar(
         )
         .await?;
     state.wakeup.notify();
+    let bot_view = match updated.as_ref() {
+        Some(b) => Some(
+            serialize_bot_view_for_state(&state, b, auth.space_type == SpaceType::Enterprise).await,
+        ),
+        None => None,
+    };
     Ok(Json(json!({
         "ok": true,
         "cleared": true,
-        "bot": updated,
+        "bot": bot_view,
     })))
 }
 
@@ -803,6 +1070,7 @@ pub async fn install_bot_template_from_message(
                 run_id: None,
                 actor_user_id: Some(auth.user_id.clone()),
                 ownership_epoch: created.ownership_epoch,
+                reason: Some("Imported from template".to_owned()),
             })
             .await?;
     }
@@ -893,8 +1161,14 @@ pub async fn restore_identity_revision(
             dm_id,
         )
         .await?;
+    let updated_bot = match bot_repo.get_bot(bot_id).await? {
+        Some(b) => {
+            Some(serialize_bot_view_for_state(&state, &b, state.config.is_enterprise()).await)
+        }
+        None => None,
+    };
     state.wakeup.notify();
-    Ok(Json(json!({ "revision": restored })))
+    Ok(Json(json!({ "revision": restored, "bot": updated_bot })))
 }
 
 // ----------------------------------------------------------------------------
@@ -918,17 +1192,19 @@ pub async fn list_bot_memories(
 ) -> ApiResult<Json<Value>> {
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005MemoryRepo::new(state.pool.clone());
+    let limit = q.limit.unwrap_or(1_000).clamp(1, 1_000);
     let facts = repo
-        .list_bot_memories(
-            bot_id,
-            q.include_history,
-            q.limit.unwrap_or(1_000),
-            q.offset.unwrap_or(0),
-        )
+        .list_bot_memories(bot_id, q.include_history, limit, q.offset.unwrap_or(0))
         .await?;
+    let total = repo.count_bot_memories(bot_id, q.include_history).await?;
     let rev_scope = format!("agent:{bot_id}");
     let revision = repo.get_memory_revision(&rev_scope).await?;
-    Ok(Json(json!({ "memories": facts, "revision": revision })))
+    Ok(Json(json!({
+        "memories": facts,
+        "revision": revision,
+        "total": total,
+        "limit": limit,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -939,6 +1215,7 @@ pub struct AddMemoryRequest {
     pub visibility_class: Option<String>,
     pub logical_id: Option<String>,
     pub importance: Option<f32>,
+    pub reason: Option<String>,
 }
 
 pub async fn add_bot_memory(
@@ -948,6 +1225,20 @@ pub async fn add_bot_memory(
     Json(req): Json<AddMemoryRequest>,
 ) -> ApiResult<Response> {
     let bot = load_owned_bot(&state, &auth, bot_id).await?;
+    if req.fact.trim().chars().count() > 500 {
+        return Err(ApiError::bad_request(
+            "invalid_memory_fact",
+            "Memory fact must be at most 500 characters",
+        ));
+    }
+    if let Some(ref reason) = req.reason
+        && reason.trim().chars().count() > 200
+    {
+        return Err(ApiError::bad_request(
+            "invalid_memory_reason",
+            "Memory change reason must be at most 200 characters",
+        ));
+    }
     let tier: MemoryTier = req
         .tier
         .as_deref()
@@ -977,6 +1268,7 @@ pub async fn add_bot_memory(
             run_id: None,
             actor_user_id: Some(auth.user_id.clone()),
             ownership_epoch: bot.ownership_epoch,
+            reason: req.reason,
         })
         .await?;
     state.wakeup.notify();
@@ -1003,6 +1295,7 @@ pub struct PatchMemoryRequest {
     pub fact: String,
     pub tier: Option<String>,
     pub expected_fact_hash: Option<String>,
+    pub reason: Option<String>,
 }
 
 pub async fn patch_bot_memory(
@@ -1012,6 +1305,20 @@ pub async fn patch_bot_memory(
     Json(req): Json<PatchMemoryRequest>,
 ) -> ApiResult<Json<Value>> {
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
+    if req.fact.trim().chars().count() > 500 {
+        return Err(ApiError::bad_request(
+            "invalid_memory_fact",
+            "Memory fact must be at most 500 characters",
+        ));
+    }
+    if let Some(ref reason) = req.reason
+        && reason.trim().chars().count() > 200
+    {
+        return Err(ApiError::bad_request(
+            "invalid_memory_reason",
+            "Memory change reason must be at most 200 characters",
+        ));
+    }
     let tier = match req.tier.as_deref() {
         Some(t) => Some(t.parse::<MemoryTier>()?),
         None => None,
@@ -1027,6 +1334,7 @@ pub async fn patch_bot_memory(
             "owner",
             None,
             Some(&auth.user_id),
+            req.reason.as_deref(),
         )
         .await?;
     state.wakeup.notify();
@@ -1072,6 +1380,42 @@ pub async fn clear_bot_memories(
     })))
 }
 
+fn serialize_snapshot_with_expiry(snap: &botseat_core::models::MemorySnapshot) -> Value {
+    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+    let expires_at = if snap.kind == "pre_curation" {
+        Some(snap.created_at + Duration::days(PRE_CURATION_SNAPSHOT_RETENTION_DAYS))
+    } else {
+        None
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("expiresAt".to_owned(), json!(expires_at));
+    }
+    val
+}
+
+fn serialize_curation_with_tz(
+    curation: &botseat_core::models::MemoryCuration,
+    time_zone: &str,
+) -> Value {
+    let mut val = serde_json::to_value(curation).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("botId".to_owned(), json!(curation.bot_id));
+        obj.insert("scheduleTime".to_owned(), json!(curation.schedule_time));
+        obj.insert("time".to_owned(), json!(curation.schedule_time));
+        obj.insert("timeZone".to_owned(), json!(time_zone));
+        obj.insert("nextRunAt".to_owned(), json!(curation.next_run_at));
+        obj.insert("activeRunId".to_owned(), json!(curation.active_run_id));
+        obj.insert("lastRunAt".to_owned(), json!(curation.last_run_at));
+        obj.insert("lastStatus".to_owned(), json!(curation.last_status));
+        obj.insert(
+            "lastSkipReason".to_owned(),
+            json!(curation.last_skip_reason),
+        );
+        obj.insert("lastError".to_owned(), json!(curation.last_error));
+    }
+    val
+}
+
 pub async fn list_memory_snapshots(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -1079,7 +1423,12 @@ pub async fn list_memory_snapshots(
 ) -> ApiResult<Json<Value>> {
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005MemoryRepo::new(state.pool.clone());
-    let snapshots = repo.list_memory_snapshots(bot_id).await?;
+    let snapshots: Vec<Value> = repo
+        .list_memory_snapshots(bot_id)
+        .await?
+        .iter()
+        .map(serialize_snapshot_with_expiry)
+        .collect();
     Ok(Json(json!({ "snapshots": snapshots })))
 }
 
@@ -1099,7 +1448,7 @@ pub async fn get_memory_snapshot(
     // Return snapshot alongside ALL current active facts for exact `(logical_id, tier)` diffing (`Spec 005` §2.5)
     let current_facts = repo.list_bot_memories(bot_id, false, 1_000, 0).await?;
     Ok(Json(json!({
-        "snapshot": snapshot,
+        "snapshot": serialize_snapshot_with_expiry(&snapshot),
         "currentActiveFacts": current_facts,
     })))
 }
@@ -1115,7 +1464,9 @@ pub async fn restore_memory_snapshot(
         .restore_memory_snapshot(bot_id, &auth.user_id, snapshot_id, &auth.user_id)
         .await?;
     state.wakeup.notify();
-    Ok(Json(json!({ "snapshot": new_snapshot })))
+    Ok(Json(json!({
+        "snapshot": serialize_snapshot_with_expiry(&new_snapshot),
+    })))
 }
 
 pub async fn get_memory_curation(
@@ -1125,14 +1476,28 @@ pub async fn get_memory_curation(
 ) -> ApiResult<Json<Value>> {
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005MemoryRepo::new(state.pool.clone());
-    let curation = repo.get_or_default_curation(bot_id).await?;
-    Ok(Json(json!({ "curation": curation })))
+    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+    let tz = cal_repo.effective_owner_time_zone().await?;
+    let mut curation = repo.get_or_default_curation(bot_id).await?;
+    if curation.enabled
+        && curation.next_run_at.is_none()
+        && let Some(next_run) =
+            compute_next_curation_run_at(&cal_repo, &tz, curation.schedule_time.as_deref()).await
+    {
+        curation = repo
+            .update_curation_config(bot_id, None, None, Some(next_run))
+            .await?;
+    }
+    Ok(Json(json!({
+        "curation": serialize_curation_with_tz(&curation, &tz),
+    })))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchCurationRequest {
     pub enabled: Option<bool>,
+    #[serde(alias = "time")]
     pub schedule_time: Option<String>,
 }
 
@@ -1156,11 +1521,31 @@ pub async fn patch_memory_curation(
         }
     }
     let repo = Spec005MemoryRepo::new(state.pool.clone());
+    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+    let tz = cal_repo.effective_owner_time_zone().await?;
+    let current = repo.get_or_default_curation(bot_id).await?;
+    let effective_enabled = req.enabled.unwrap_or(current.enabled);
+    let effective_time = req
+        .schedule_time
+        .as_deref()
+        .or(current.schedule_time.as_deref());
+    let next_run_at = if effective_enabled {
+        compute_next_curation_run_at(&cal_repo, &tz, effective_time).await
+    } else {
+        None
+    };
     let updated = repo
-        .update_curation_config(bot_id, req.enabled, req.schedule_time.as_deref(), None)
+        .update_curation_config(
+            bot_id,
+            req.enabled,
+            req.schedule_time.as_deref(),
+            next_run_at,
+        )
         .await?;
     state.wakeup.notify();
-    Ok(Json(json!({ "curation": updated })))
+    Ok(Json(json!({
+        "curation": serialize_curation_with_tz(&updated, &tz),
+    })))
 }
 
 pub async fn run_memory_curation_now(
@@ -1170,6 +1555,8 @@ pub async fn run_memory_curation_now(
 ) -> ApiResult<Response> {
     let _ = load_owned_bot(&state, &auth, bot_id).await?;
     let repo = Spec005MemoryRepo::new(state.pool.clone());
+    let cal_repo = Spec005CalendarRepo::new(state.pool.clone());
+    let tz = cal_repo.effective_owner_time_zone().await?;
     let run_id = new_uuid_v7();
     let lease_owner = format!("manual-api:{run_id}");
     let Some(_) = repo
@@ -1200,6 +1587,7 @@ pub async fn run_memory_curation_now(
                 None,
             )
             .await?;
+        let latest = repo.get_or_default_curation(bot_id).await?;
         state.wakeup.notify();
         return Ok((
             StatusCode::OK,
@@ -1207,6 +1595,7 @@ pub async fn run_memory_curation_now(
                 "runId": run_id,
                 "status": "skipped",
                 "skipReason": reason,
+                "curation": serialize_curation_with_tz(&latest, &tz),
             })),
         )
             .into_response());
@@ -1230,6 +1619,7 @@ pub async fn run_memory_curation_now(
     let _ = repo
         .release_curation_lease_deferred(bot_id, &lease_owner, "queued_for_curation_executor")
         .await?;
+    let latest = repo.get_or_default_curation(bot_id).await?;
     state.wakeup.notify();
     Ok((
         StatusCode::ACCEPTED,
@@ -1238,6 +1628,7 @@ pub async fn run_memory_curation_now(
             "status": "deferred",
             "queued": true,
             "activeFactCount": active_count,
+            "curation": serialize_curation_with_tz(&latest, &tz),
         })),
     )
         .into_response())

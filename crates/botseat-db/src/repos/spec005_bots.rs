@@ -41,6 +41,7 @@ pub struct UpdateBotParams {
     pub icon: Option<Option<String>>,
     pub color: Option<Option<String>>,
     pub environment_mode: Option<String>,
+    pub target_computer_id: Option<Option<Uuid>>,
     pub default_working_directory: Option<Option<String>>,
     pub inference_config: Option<Option<Value>>,
     pub notify_level: Option<String>,
@@ -250,6 +251,9 @@ impl Spec005BotRepo {
             .environment_mode
             .clone()
             .unwrap_or(existing.environment_mode);
+        let target_computer_id = params
+            .target_computer_id
+            .unwrap_or(existing.target_computer_id);
         let default_working_directory = params
             .default_working_directory
             .clone()
@@ -272,10 +276,11 @@ impl Spec005BotRepo {
                 icon = $7,
                 color = $8,
                 environment_mode = $9,
-                default_working_directory = $10,
-                inference_config = $11,
-                notify_level = $12,
-                preferences = $13,
+                target_computer_id = $10,
+                default_working_directory = $11,
+                inference_config = $12,
+                notify_level = $13,
+                preferences = $14,
                 updated_at = now()
             WHERE id = $1
             RETURNING id, owner_user_id, name, title, description, instructions, voice, icon, color,
@@ -294,6 +299,7 @@ impl Spec005BotRepo {
         .bind(&icon)
         .bind(&color)
         .bind(&environment_mode)
+        .bind(target_computer_id)
         .bind(&default_working_directory)
         .bind(&inference_config)
         .bind(&notify_level)
@@ -303,6 +309,11 @@ impl Spec005BotRepo {
         let updated = row_to_bot(&row)?;
 
         let avatar_url = bot_avatar_url_from_preferences(bot_id, &updated.preferences);
+        let image_generation_enabled = updated
+            .preferences
+            .get("imageGenerationEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -313,9 +324,13 @@ impl Spec005BotRepo {
                     "name": updated.name,
                     "title": updated.title,
                     "description": updated.description,
+                    "voice": updated.voice,
                     "icon": updated.icon,
                     "color": updated.color,
+                    "hasAvatar": avatar_url.is_some(),
                     "avatarUrl": avatar_url,
+                    "targetComputerId": updated.target_computer_id,
+                    "imageGenerationEnabled": image_generation_enabled,
                     "isPrimary": updated.is_primary,
                     "notifyLevel": updated.notify_level,
                     "status": updated.status.as_str(),
