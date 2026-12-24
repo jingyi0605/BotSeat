@@ -7,7 +7,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use botseat_core::enums::{JobQueueName, WorkItemExecutorType};
 use botseat_core::event_topics;
-use botseat_core::ids::sha256_hex;
 use botseat_core::models::EnqueueJob;
 use botseat_core::outcome::OutcomeErrors;
 use botseat_db::{JobQueueRepo, OutcomeEventMeta, OutcomeRepo};
@@ -299,55 +298,7 @@ pub async fn get_outcome_brief_handler(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
     let outcome = require_outcome_owner(&state, &auth, id).await?;
-    let repo = OutcomeRepo::new(state.pool.clone());
-    let outputs = repo.list_outputs_for_outcome(id).await?;
-    let work_items = repo.list_work_items_for_outcome(id, None, None).await?;
-
-    let source_key = sha256_hex(
-        format!(
-            "{}|{}|{}|{}|{}",
-            outcome.id,
-            outcome.revision,
-            outcome.current_contract_revision,
-            work_items.len(),
-            outputs.len()
-        )
-        .as_bytes(),
-    );
-
-    if let Some(ref cached) = outcome.brief_cache
-        && cached.get("sourceKey").and_then(Value::as_str) == Some(source_key.as_str())
-    {
-        return Ok((StatusCode::OK, Json(cached.clone())).into_response());
-    }
-
-    let completed_count = work_items
-        .iter()
-        .filter(|w| matches!(w.status.as_str(), "completed" | "accepted"))
-        .count();
-    let brief = json!({
-        "outcomeId": outcome.id,
-        "sourceKey": source_key,
-        "title": outcome.title,
-        "status": outcome.status,
-        "contractRevision": outcome.current_contract_revision,
-        "headline": outcome.summary.clone().unwrap_or_else(|| outcome.title.clone()),
-        "workItemSummary": {
-            "total": work_items.len(),
-            "completed": completed_count,
-        },
-        "outputCount": outputs.len(),
-        "generatedAt": Utc::now().to_rfc3339(),
-        "readOnly": true,
-    });
-
-    // Update display cache only (zero business state mutation)
-    let _ = sqlx::query("UPDATE outcomes SET brief_cache = $2 WHERE id = $1")
-        .bind(id)
-        .bind(&brief)
-        .execute(&state.pool)
-        .await;
-
+    let brief = state.outcome_briefs.load(&state.pool, &outcome).await?;
     Ok((StatusCode::OK, Json(brief)).into_response())
 }
 

@@ -1,6 +1,7 @@
 //! Spec 006 Outcome Delivery, Decision Inbox, Human Work, 5-Tier Review, Recovery,
 //! and Activity Panel `PanelApprovalPorts` integration (`FP-038` .. `FP-044`).
 
+pub mod brief;
 pub mod chat_tools;
 pub mod human_routes;
 pub mod inbox_routes;

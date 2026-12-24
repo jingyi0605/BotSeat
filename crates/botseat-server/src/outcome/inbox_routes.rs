@@ -598,6 +598,9 @@ pub async fn resolve_decision_handler(
 
         tx.commit().await?;
         state.wakeup.notify();
+        if matches!(effect, "scope_change" | "acceptance_change") {
+            state.outcome_briefs.warm(&state.pool, decision.outcome_id);
+        }
 
         Ok((
             StatusCode::OK,

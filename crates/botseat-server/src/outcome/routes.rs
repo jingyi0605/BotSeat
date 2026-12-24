@@ -1514,6 +1514,7 @@ pub async fn create_contract_revision_handler(
         .await?;
         tx.commit().await?;
         state.wakeup.notify();
+        state.outcome_briefs.warm(&state.pool, id);
 
         Ok((
             StatusCode::CREATED,

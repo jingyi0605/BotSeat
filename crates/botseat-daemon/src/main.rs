@@ -38,6 +38,46 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+struct BriefModel(Arc<RoutedModelRuntime>);
+
+#[async_trait::async_trait]
+impl botseat_server::outcome::brief::BriefInference for BriefModel {
+    async fn infer(
+        &self,
+        owner: &str,
+        bot: Option<sqlx::types::Uuid>,
+        instructions: &str,
+        source: &str,
+    ) -> Option<String> {
+        use botseat_worker::agent_loop::{AgentTurnMessage, ModelTurnInput};
+        let model = self.0.provider_for_turn(botseat_worker::TurnModelContext {
+            owner_user_id: owner.to_owned(),
+            bot_id: bot,
+            run_id: None,
+            subagent_id: None,
+            capability: "chat".to_owned(),
+            run_origin: Some("outcome_brief".to_owned()),
+            has_routine_origin: false,
+            model_override: None,
+            voice_stream: None,
+            preview_publisher: None,
+            cache_hints: None,
+        });
+        model
+            .next_turn(&ModelTurnInput {
+                messages: vec![
+                    AgentTurnMessage::new("system", instructions),
+                    AgentTurnMessage::new("user", source),
+                ],
+                available_tools: Vec::new(),
+                max_output_tokens: None,
+            })
+            .await
+            .ok()?
+            .assistant_text
+    }
+}
+
 /// Bridge from `botseat_worker::SandboxExecutionDriver` to `botseat_server::SandboxDriver`.
 struct WorkerSandboxPortAdapter {
     inner: Arc<dyn SandboxExecutionDriver>,
@@ -392,8 +432,17 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             .with_web_search_provider(Arc::clone(&web_search_provider))
             .with_wakeup(Arc::clone(&wakeup_cb_shared)),
     );
+    let outcome_briefs = Arc::new(botseat_server::outcome::brief::OutcomeBriefService::new(
+        Arc::new(BriefModel(Arc::clone(&model_runtime))),
+    ));
+    let on_contract_saved = {
+        let briefs = Arc::clone(&outcome_briefs);
+        let pool = pool.clone();
+        Arc::new(move |id| briefs.warm(&pool, id))
+    };
     let daemon_outcome_executor: Arc<dyn botseat_worker::OutcomeTurnExecutor> = Arc::new(
         DaemonOutcomeTurnExecutor::new(pool.clone(), Arc::clone(&model_runtime))
+            .with_contract_saved(on_contract_saved)
             .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
             .with_internal_server(internal_server_url.clone(), config.control_token.clone())
             .with_wakeup(Arc::clone(&wakeup_cb_shared)),
@@ -624,6 +673,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone())
             .with_enterprise_policy(Arc::clone(&enterprise_policy))
             .with_enterprise_plugin_policy_service(Arc::clone(&enterprise_plugin_policy_svc));
+        state.outcome_briefs = outcome_briefs;
         if let Some(lease_provider) = pi_bridge_lease_provider {
             state = state.with_pi_bridge_lease_provider(lease_provider);
         }
