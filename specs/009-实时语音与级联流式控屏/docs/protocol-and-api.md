@@ -21,10 +21,12 @@
 | 端点 | 方法 | 空间限制 | 核心请求/响应契约 |
 | --- | --- | --- | --- |
 | `/api/v0/server-settings/voice` | `GET` | 个人全量 / 企业脱敏 | 返回 `VoiceSettingsView`（`enabled`, `realtimeMode`, `defaultProvider`, `providers`, `sttModel`, `ttsModel`, `voice`, `language`, `narrationModel`, `capabilities`, `interaction`, `routing`, `effectiveRoute`, `workspaceScope`）；所有密钥仅返回 `configured` 与最多末 4 位后缀。 |
-| `/api/v0/server-settings/voice` | `PUT` | 仅个人（企业返 `403`） | 写入 `system_settings(namespace='voice')`。`interaction: null` 恢复默认；`routing: null` 恢复旧组合并清除兼容密钥；密钥省略保留、`null` 清除、非空加密替换。触发串行切换与不合规会话吊销。 |
+| `/api/v0/server-settings/voice` | `PUT` | 仅个人（企业返 `403`） | 写入 `system_settings(namespace='voice')`。同时兼容嵌套 `providers.*` 与扁平顶层字段（`volcengineApiKey`/`geminiApiKey`/`deepgramApiKey`/`volcengineBaseUrl`/`volcengineSttUrl`/`volcengineTtsUrl`/`volcengineSttResourceId`/`volcengineTtsResourceId`/`deepgramBaseUrl`）；响应同时返回 `sttUrl`/`ttsUrl`/`sttResourceId`/`ttsResourceId` 与 `capabilities.voiceTranscription`（个人空间恒 `true`）。`interaction: null` 恢复默认；`routing: null` 恢复旧组合并清除兼容密钥；密钥省略保留、`null` 清除、非空加密替换。触发串行切换与不合规会话吊销。 |
+| `/api/v0/server-settings/transcription` | `GET` / `PUT` / `POST /check` | 仅个人（企业返 `403`） | 统一语音转写三态委托（扩展 `Spec 008` `FP-065`）：当 `routing.transcribeNotes` 未设置（`None`）时走原 `ModelSettingsRepo` 独立配置；当设为 `Some(true)` 或 `Some(false)` 时，`GET` 返回当前语音 STT 合成视图，`PUT` 一律返回 `409 voice_transcription_managed`（引导在语音设置页统一修改），`POST /api/v0/transcriptions` 在 `Some(true)` 时经 FFmpeg 白名单分段委托语音 STT、在 `Some(false)` 时返回 `503 transcription_not_configured`。 |
 | `/api/v0/server-settings/voice/check` | `POST` | 仅个人（企业返 `403`） | **请求**：`{ stage: "stt" \| "tts", preview?: boolean }`。<br>**响应**：普通返回 `{ stage, ok, latencyMs, code, message? }`；当 `stage="tts" && preview=true` 且成功时直接返回 `200 audio/wav`（24kHz 单声道 PCM16 WAV）。10s 超时，零创建会话/消息/Run。 |
 | `/api/v0/server-settings/voice/models` | `GET` | 仅个人（企业返 `403`） | 代理 `voice-local` `GET /models`，返回 `{ available, health, catalogVersion, retention, error?, models: VoiceLocalModelView[] }`。 |
 | `/api/v0/server-settings/voice/models/actions` | `POST` | 仅个人（企业返 `403`） | **请求**：`{ modelId, action: "download"\|"cancel"\|"warm"\|"unload" }`。<br>**响应**：代理至 `voice-local` 返回 `202` 与最新模型状态；活跃占用卸载返 `409 voice_model_in_use`，未知 ID 返 `404 voice_model_not_found`，未运行返 `503 voice_local_unavailable`。 |
+| `/api/internal/voice/reply-ready` | `POST` | 内部控制面 Bearer `BOTSEAT_CONTROL_TOKEN` | 助手回复落库回调：`{ sessionId, channelId, botId, turnId, messageId, text, runId? }`。单聊若该 `runId` 已存在边写边读流式轨道，则按 `unspoken_remainder` 差额补读并下发 `replaces: "stream:<runId>:fallback:<runId>"`；同时单聊 `BotWake` 负载透传 `voiceSpeech: true`、`voiceNarration: true` 与 `narrationModel`。 |
 
 ---
 
@@ -63,7 +65,7 @@
 | `input.mode_ack` | `mode`, `accepted: bool`, `reason?` | `input.mode` 切换回执（忙时 `reason: "busy"`） |
 | `turn.started` | `turnId` | 检测到有效起句或 `ptt.start` |
 | `transcript.partial` / `transcript.final` | `turnId`, `text`, `isFinal: false\|true` | 实时/最终用户转写；无效话轮发空串 `partial` 清字幕 |
-| `reply.message` | `turnId`, `messageId`, `text`, `generation`, `speakerBotId?`, `replaces?` | 助手字幕卡；群聊/边写边读经 `onAudible` 同步下发，完整消息用 `replaces` 替换 `stream:<runId>:<callId>` |
+| `reply.message` | `turnId`, `messageId`, `text`, `generation`, `speakerBotId?`, `replaces?` | 助手字幕卡；首连问候使用 `messageId: "greeting:<sessionId>"`、单聊开场应答使用 `messageId: "opening:<turnId>"`；单聊/群聊边写边读经 `onAudible` 同步下发，完整消息用 `replaces` 替换 `stream:<runId>:<callId>`；协作群（`coordinated`）按 `coordinatorBotId`/`wakePolicy` 选人并按各 Bot 音色安全回退播报 |
 | `audio.started` | `turnId`, `generation`, `speakerBotId?` | 该代次首帧音频进入播放 |
 | `audio.stopped` | `generation`, `reason: barge_in\|stop\|cancel\|completed` | 携带**被停止的旧代次**，客户端立即丢弃 `<= generation` 的残留音频帧 |
 | `output.hold` / `output.resume` | `generation`, `turnId` | 仅向声明 `pauseOutput` 的客户端发送，实现候选打断暂停与噪声误判原地续播 |
@@ -146,7 +148,9 @@
 | `voice_input_overflow` | WS error + 1013 | 上行音频队列满 50 帧 | 回收连接并提示重新拨入 |
 | `voice_turn_busy` / `voice_turn_limit` | WS error | 已有 2 轮收尾中 / 单轮达 60s 上限 | 提示稍后再说或重新按下 PTT |
 | `voice_stop_required` | WS error | 无 AEC 时播报期尝试 PTT 开麦 | 提示先停止播放再说话 |
-| `voice_model_not_ready` / `voice_model_busy` | HTTP 409 / 503 | 本地模型未下载加载 / 推理槽排队超 2s | 提示查看本地模型状态或稍后重试 |
+| `voice_model_not_ready` / `voice_model_busy` | HTTP 409 / 503 | 本地模型未下载加载 / `InferenceSlotGate` 推理槽（1 活跃 + 2 排队）等待超 2s | 提示查看本地模型状态或稍后重试 |
+| `voice_disk_full` / `voice_model_download_stalled` | HTTP 507 / 503 | 本地模型下载前磁盘可用余量不足 `2×` 模型大小 / 连续 60 秒无新字节 | 中止下载并清理临时文件，提示释放磁盘空间或检查网络 |
+| `voice_transcription_managed` | HTTP 409 | 已启用统一语音转写管理（`routing.transcribeNotes` 非 `None`）时调用 `PUT /api/v0/server-settings/transcription` | 引导用户在「设置 → 语音」中统一维护转写开关与 STT 引擎 |
 | `voice_format_unsupported` | HTTP 400 / WS error | 兼容 TTS 返回 MP3/Ogg/非法 WAV 头 | 保留文字字幕，提示检查合成格式 |
 | `live_brain_unavailable` | `screen_control.state` | Gemini Live 或 Cascaded 建连/运行异常 | 自动回退 Classic 并关闭语音控屏 |
 | `vision_unsupported` | NDJSON error | 默认 LLM 不支持图片输入 | 会话内自动切纯 AX 模式并重试当前步 |

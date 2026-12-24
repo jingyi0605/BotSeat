@@ -1,6 +1,6 @@
 # 任务清单 - 实时语音与级联流式控屏（人话版）
 
-状态：In Review
+状态：Done
 
 ## 这份文档是干什么的
 
@@ -66,7 +66,7 @@
     - `crates/botseat-server/tests/voice_turn_controller.rs`
   - 这一步先不做什么：不接真实网络 STT/TTS（用 Mock 流验证全部状态迁移）。
   - 怎么算完成：
-    1. Energy/Silero VAD 起句、音节容差、静音封口、60s 上限和故障降级全部通过虚拟时钟单测；当前未链接重型 C++ ONNX Runtime 时，即使模型文件校验通过也诚实回落 `vadMode: energy` 并下发 `vadFallbackReason = "onnx_runtime_unavailable"`（保留 `SileroWindowScorer` Trait 供真实 ONNX 推理后端注入，严禁启发式假冒 `silero`）；
+    1. Energy/Silero VAD 起句、音节容差、静音封口、60s 上限和故障降级全部通过虚拟时钟单测；阶段 5 任务 5.8 已接入纯 Rust `tract-onnx`（`TractSileroScorer`），当模型文件有效时运行真实 ONNX 推理，缺失/损坏/异常时诚实回落 `vadMode: energy` 并下发确定性 `vadFallbackReason`；
     2. 候选暂停 2s 超时恢复、有效 `partial` 立即升级抢话、`barge_in`/`audio.stopped` 携带旧代次且早于 `transcript.final` 全部断言通过；
     3. PTT `start`/`end`/`cancel`/60s 封口及忙时拒绝切换 `input.mode` 全部通过。
   - 怎么验证：
@@ -188,7 +188,7 @@
   - 这一步先不做什么：不在主 `worker` 镜像中预装模型权重，也不允许接口传入外部下载 URL 或本机路径。
   - 怎么算完成：
     1. `voice-local` 未启动时 `/models` 优雅返回 `available: false, health: "unavailable"` 而非 500；
-    2. 真实 `docker/voice-local/server.py`（监听 `:8795`）端到端实测通过 `/health`、`/v1/models`、`/v1/models/download`（带 SHA-256 校验与失配 422 拒斥）、`DELETE /v1/models/:id`、`/v1/leases` 获取/续期/释放与 `release`/`balanced`/`resident` 保留策略；未打包 `sherpa-onnx` 与 Kokoro 真实权重时，`/v1/audio/transcriptions` 与 `/v1/audio/speech` 默认均诚实返回 `503 voice_local_{asr,tts}_runtime_unavailable`（严禁伪造语音；仅在集成测试显式设置 `VOICE_LOCAL_TEST_TONE=1` 时返回确定性 24kHz WAV 用于管道联调验证）；
+    2. 真实 `docker/voice-local/server.py`（监听 `:8795`）端到端实测通过 `/health`、`/v1/models`、`/v1/models/download`（带 SHA-256 校验与失配 422 拒斥）、`DELETE /v1/models/:id`、`/v1/leases` 获取/续期/释放与 `release`/`balanced`/`resident` 保留策略；阶段 5 任务 5.8 已补齐 `sherpa-onnx` 真实推理后端（`runtime.py`）、官方下载源、`2×` 磁盘余量校验、60s 停滞检测与 `InferenceSlotGate`（裸机未装 `sherpa-onnx` 时诚实返回 `503 voice_local_{asr,tts}_runtime_unavailable`，测试模式可设 `VOICE_LOCAL_TEST_TONE=1`）；
     3. 活跃租约占用时 `unload`/`DELETE` 返回 `409 voice_model_in_use`，断连释放租约后可正常卸载；任何含 `url`/`path` 的非法模型动作请求被严格拒斥，企业空间调用直接 `403`。
   - 怎么验证：
     - `bash scripts/test-db.sh -p botseat-server --test voice_local_integration`
@@ -387,32 +387,258 @@
   - 对应需求：`requirements.md` 需求 4 / 验收 4.5（`FP-070`）、需求 5、非功能需求 1（`<200ms` 急停）、非功能需求 2（异常断连资源回收与静默消化）、非功能需求 3（`tracing` 耗时与隐私白名单）
   - 对应设计：`design.md` §2.3.4、§5.3、§6.6
 
+---
+
+## 阶段 5：前后端全量复刻、统一语音转写、真实本地推理与桌面端极简重构（扩展）
+
+- [x] 5.1 补齐 Rust 领域契约、语音设置双兼容、统一语音转写与 Bot 音色解析
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 在 `botseat-core` 补齐 `resolve_voice_for_tts_route`、`resolve_coordinated_voice_responders`、`pick_greeting`、`VoiceCapabilitiesView.voice_transcription`、`VoiceEffectiveRoute` 与 `VoiceRoutingConfig` 所需字段；
+    2. 在 `crates/botseat-server/src/voice/settings.rs` 兼容嵌套 `providers.*` 与 `OutcomeGo` 扁平保存字段、持久化 `volcengine.sttUrl`/`ttsUrl`、暴露完整脱敏视图；
+    3. 打通 `crates/botseat-server/src/model_gateway/transcription.rs` 与 `VoiceService::transcribe_note` / `note_transcription_state()`，按三态委托语义联动 `GET/PUT/check /api/v0/server-settings/transcription`（接管后 `PUT` 返回 `409 voice_transcription_managed`）与 `POST /api/v0/transcriptions`。
+  - 做完你能看到什么：语音设置兼容扁平与嵌套两套格式，个人空间开启统一语音转写后语音便签自动复用语音 STT 引擎，且不破坏存量独立转写用户。
+  - 先依赖什么：2.4、3.3、4.4
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.2、6.4
+    - `design.md` §8.1
+    - `docs/protocol-and-api.md` §1.2
+  - 主要改哪里：
+    - `crates/botseat-core/src/voice/{protocol.rs,text.rs,group_routing.rs,mod.rs}`
+    - `crates/botseat-server/src/voice/{settings.rs,service.rs,routes.rs,check.rs}`
+    - `crates/botseat-server/src/model_gateway/transcription.rs`
+  - 这一步先不做什么：暂不修改桌面端 UI 组件。
+  - 怎么算完成：
+    1. 扁平/嵌套字段保存、删除密钥（`null`）与 `sttUrl`/`ttsUrl` 往返一致；
+    2. 三态 `note_transcription_state()`（`None`/`Some(false)`/`Some(true)`）及 `409 voice_transcription_managed` 全部通过集成测试；
+    3. 跨服务商 Bot 音色通过 `resolve_voice_for_tts_route` 安全回退。
+  - 怎么验证：
+    - `cargo test -p botseat-core --test voice_core && bash scripts/test-db.sh -p botseat-server --test voice_settings_and_privacy`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.2、6.4
+  - 对应设计：`design.md` §8.1
+
+- [x] 5.2 对齐 Gemini Live / STT / TTS 协议、全双工 PTT、首连问候、本地租约续租与群语音协同
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 对齐 `crates/botseat-messaging/src/voice/gemini.rs` 的 Interactions TTS 请求体/SSE `step.delta` 解析，以及 Gemini Live STT `setupComplete` 等待、`VERBATIM`/`interimInputTranscription` 与 `check_connection()`；
+    2. 对齐 `crates/botseat-server/src/voice/gemini_live_session.rs` 的默认模型配置（`BOTSEAT_GEMINI_LIVE_MODEL` / `thinkingConfig`）、`setupComplete` 后注入种子上下文、以及 `end_input()`（`audioStreamEnd: true`）；
+    3. 在 `crates/botseat-server/src/voice/connection.rs` 补齐 Gemini Live 全双工模式的 `input.mode`/`ptt.*` 缓冲、首连 `client_ready` 问候语与 `voice-local` 租约续租；
+    4. 在 `crates/botseat-server/src/voice/service.rs` 与 `crates/botseat-worker/src/voice/group_relay.rs` 贯通 Bot 记忆加载、`coordinated` 协作群语音路由与 Bot 专属 `voice` 透传。
+  - 做完你能看到什么：Gemini Live 全双工支持按住说话与首连正常建连，长通话本地模型租约自动续租不断线，协作群按主讲/策略选人并按各 Bot 音色播报。
+  - 先依赖什么：5.1
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.3、6.4
+    - `design.md` §8.1
+    - `docs/protocol-and-api.md` §2.2、§3
+  - 主要改哪里：
+    - `crates/botseat-messaging/src/voice/{gemini.rs,volcengine.rs,registry.rs,mod.rs}`
+    - `crates/botseat-server/src/voice/{brain.rs,gemini_live_session.rs,connection.rs,service.rs}`
+    - `crates/botseat-worker/src/voice/group_relay.rs`
+  - 这一步先不做什么：暂不实现单聊慢工具旁白（放 5.7）。
+  - 怎么算完成：
+    1. Gemini Live/STT/TTS 协议与 `end_input()`/`setupComplete` 契约全通过单测；
+    2. `voice_ws_loopback`、`group_voice_streaming`、`voice_cascaded_brain` 与 `group_voice_relay` 全部绿灯。
+  - 怎么验证：
+    - `cargo test -p botseat-messaging --test voice_providers && bash scripts/test-db.sh -p botseat-server --test voice_ws_loopback --test group_voice_streaming --test voice_cascaded_brain -p botseat-worker --test group_voice_relay`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.3、6.4
+  - 对应设计：`design.md` §8.1
+
+- [x] 5.3 极简重构桌面端「设置 → 语音」与多服务商音色选择器
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 补齐 `apps/desktop/src/lib/{types.ts,api-client.ts,demo-adapter.ts}` 的语音设置、连通性检测、WAV 试听、本地模型（修正 DTO 与动作枚举）、会话与重连票据接口；
+    2. 新增 `apps/desktop/src/lib/voice-catalog.ts`、`apps/desktop/src/i18n/voice.ts` 与 `apps/desktop/src/features/voice/VoicePickers.tsx`（含中文友好音色名、可搜索 Volcengine 音色库、Gemini/Deepgram/Kokoro 音色与 `VoiceKeyLink`）；
+    3. 按极简渐进式信息架构（主卡片、音色与连通性卡片、语音交互卡片、按需本地模型与折叠高级设置）重写 `apps/desktop/src/features/settings/VoiceSection.tsx`，企业空间严格隐藏自定义模型/服务商/密钥/音色项。
+  - 做完你能看到什么：桌面端「设置 → 语音」清爽直观无冗余文案，各服务商音色与试听一键可用，中英文文案 100% 对称。
+  - 先依赖什么：5.1
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.1
+    - `design.md` §8.2
+  - 主要改哪里：
+    - `apps/desktop/src/lib/{types.ts,api-client.ts,demo-adapter.ts,voice-catalog.ts}`
+    - `apps/desktop/src/features/voice/VoicePickers.tsx`
+    - `apps/desktop/src/features/settings/VoiceSection.tsx`
+    - `apps/desktop/src/i18n/voice.ts`
+  - 这一步先不做什么：暂不挂载聊天页实时通话层与语音便签录制条（放 5.4、5.5）。
+  - 怎么算完成：
+    1. 个人空间可完成语音服务商切换、保存、删除密钥、连通性检测与 WAV 试听；
+    2. 企业空间隐藏全部模型/密钥/音色控件；
+    3. `apps/desktop/src/i18n/voice.ts` 中英文键 100% 对称且业务组件零硬编码中文。
+  - 怎么验证：
+    - `cd apps/desktop && pnpm run typecheck && pnpm exec vitest run src/test/voice-parity.test.tsx`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.1
+  - 对应设计：`design.md` §8.2
+
+- [x] 5.4 迁移全双工音频引擎、传输层与单聊/群聊实时语音通话界面
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 在 `apps/desktop` 安装 `libopus-wasm` 并新增 `apps/desktop/public/worklets/live-voice-capture.js`；
+    2. 完整实现 `apps/desktop/src/lib/live-voice-transport.ts`、`apps/desktop/src/lib/live-voice-audio.ts`、`apps/desktop/src/features/voice/useLiveVoice.ts` 与 `apps/desktop/src/features/voice/LiveVoiceLayer.tsx`（含单聊通话、最小化胶囊、群聊成员勾选与默认主讲人、多人头像说话波纹、实时字幕、自由对话/按键说话、空格与上滑取消、控屏联动与状态徽标）；
+    3. 将 `LiveVoiceLayer` 挂载到 `apps/desktop/src/features/chat/ChatView.tsx` 单聊与群聊头部。
+  - 做完你能看到什么：在桌面端单聊或群聊可直接发起实时全双工 Opus 语音通话，支持自由对话、按住说话、候选暂停恢复与最小化悬浮胶囊。
+  - 先依赖什么：5.2、5.3
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.3
+    - `design.md` §8.2
+    - `docs/protocol-and-api.md` §2
+  - 主要改哪里：
+    - `apps/desktop/package.json`
+    - `apps/desktop/public/worklets/live-voice-capture.js`
+    - `apps/desktop/src/lib/{live-voice-transport.ts,live-voice-audio.ts}`
+    - `apps/desktop/src/features/voice/{useLiveVoice.ts,LiveVoiceLayer.tsx,live-voice.css}`
+    - `apps/desktop/src/features/chat/ChatView.tsx`
+  - 这一步先不做什么：暂不接入聊天输入框语音便签录制条（放 5.5）。
+  - 怎么算完成：
+    1. 18B `0x4F56` 帧编解码、`PlaybackOutputScheduler` 采样边界暂停/恢复、`PttController` 与群成员选择器组件测试全绿；
+    2. `pnpm run build` 打包产物包含 `dist/worklets/live-voice-capture.js`。
+  - 怎么验证：
+    - `cd apps/desktop && pnpm run typecheck && pnpm exec vitest run src/test/voice-parity.test.tsx && pnpm run build`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.3
+  - 对应设计：`design.md` §8.2
+
+- [x] 5.5 迁移聊天语音便签录制层与 Bot 音色选择器
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 实现 `apps/desktop/src/features/voice/useVoiceRecorder.ts`、`apps/desktop/src/features/voice/VoiceMemoLayer.tsx` 与 `apps/desktop/src/features/voice/voice-memo.css`，在 `apps/desktop/src/features/chat/ChatView.tsx` 输入框接入麦克风录制、波形、计时、丢弃/发送、转写中与失败重试，转写文本插入光标处；
+    2. 在 `apps/desktop/src/features/workspace/BotSettingsPanel.tsx` 替换原始文本输入框为 `BotProviderVoiceSelect`（企业空间隐藏，个人空间联动当前 TTS 服务商默认音色）。
+  - 做完你能看到什么：聊天输入框可直接录制语音便签并把识别文字插入光标处，个人空间 Bot 设置页按当前 TTS 引擎提供对应音色下拉选择。
+  - 先依赖什么：5.3、5.4
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.2、6.4
+    - `design.md` §8.2
+  - 主要改哪里：
+    - `apps/desktop/src/features/voice/{useVoiceRecorder.ts,VoiceMemoLayer.tsx,voice-memo.css}`
+    - `apps/desktop/src/features/chat/ChatView.tsx`
+    - `apps/desktop/src/features/workspace/BotSettingsPanel.tsx`
+  - 这一步先不做什么：暂不接入键盘听写快捷键（放 5.7）。
+  - 怎么算完成：
+    1. `VoiceMemoLayer` 录音计时、Esc 丢弃、结束转写与 `BotSettingsPanel` 音色切换测试全部通过；
+    2. `pnpm run typecheck && pnpm run build` 零错误。
+  - 怎么验证：
+    - `cd apps/desktop && pnpm run typecheck && pnpm exec vitest run src/test/voice-parity.test.tsx src/test/chat-mentions.test.tsx && pnpm run build`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.2、6.4
+  - 对应设计：`design.md` §8.2
+
+- [x] 5.6 阶段 5 首轮全量联调测试与独立复核
+  - 状态：DONE（第 2 轮独立复核 `5ca806d3-e32b-482b-af10-e029698d090c` 裁决 `Go`，0 P0 / 0 P1 / 0 P2；随后由外部 `/spec-review` 识别的缺口转入任务 5.7 ～ 5.9 闭环）
+  - 这一步到底做什么：完成阶段 5 主干（5.1 ～ 5.5）的全量 Rust/PG17/桌面端回归测试与独立 Agent 复核。
+  - 做完你能看到什么：阶段 5 主干功能已通过全量自动化测试与内部独立复核。
+  - 先依赖什么：5.1、5.2、5.3、5.4、5.5
+  - 开始前先看：`requirements.md` 需求 6、`design.md` §8
+  - 主要改哪里：
+    - `apps/desktop/src/test/voice-parity.test.tsx`
+  - 这一步先不做什么：不在此步骤内合并后续 `/spec-review` 新增的 5.7 ～ 5.9 补齐项。
+  - 怎么算完成：
+    1. 全量 Rust `fmt`/`clippy`/`cargo-deny`/单测与 PG17 集成测试绿灯；
+    2. 桌面端 `typecheck`/`voice-parity`/`chat-mentions`/`pnpm run build` 全绿且内部复核 `Go`。
+  - 怎么验证：
+    - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cd apps/desktop && pnpm run typecheck && pnpm exec vitest run src/test/voice-parity.test.tsx src/test/chat-mentions.test.tsx && pnpm run build`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.1 ～ 6.4
+  - 对应设计：`design.md` §8.1、§8.2
+
+- [x] 5.7 补齐单聊边写边读、慢工具旁白（`narrationModel`）、开场应答与听写快捷键
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 在 `crates/botseat-core/src/voice/text.rs` 实现 `is_social_utterance`、`opening_language`、`pick_opening`/`pick_opening_with_seed`（不连重）与多句随机 `pick_greeting`，并在 `crates/botseat-server/src/voice/connection.rs` 的 Classic 单聊话轮提交瞬间播报 `opening:<turnId>`；
+    2. 在 `crates/botseat-server/src/voice/{settings.rs,service.rs,routes.rs}` 与 `crates/botseat-worker/src/voice/group_relay.rs`、`crates/botseat-worker/src/spec005/relay.rs` 贯通单聊 `voiceSpeech: true`、`voiceNarration: true`、`narrationModel` 透传及 `on_assistant_reply_ready_with_run` 流式轨道差额补读；
+    3. 在 `crates/botseat-worker/src/agent_loop/loop_runner.rs` 与 `crates/botseat-worker/src/spec005/daemon_executor.rs` 实现 `VoiceToolNarratorHook` 与 `SlowToolVoiceNarrator`（3000ms 沉默 + 1500ms 开场预留、每轮最多 5 条、`SaidLog` 去重、工具名脱敏、`narrationModel` 2.5s 超时回落）；
+    4. 在 `apps/desktop/src/app/WorkspaceShell.tsx` 与 `apps/desktop/src/features/chat/ChatView.tsx` 将键盘快捷键 `dictation` 接入 `dictationSignal` 控制语音便签启停。
+  - 做完你能看到什么：单聊说话停顿立刻听到自然开场应答，慢工具执行时自动播报进展旁白，流式回答边写边读且落库不重读，按下听写快捷键一键开关录音。
+  - 先依赖什么：5.6
+  - 开始前先看：
+    - `requirements.md` 需求 6 / 验收 6.5、6.6、6.7
+    - `design.md` §8.1、§8.2
+  - 主要改哪里：
+    - `crates/botseat-core/src/voice/{text.rs,mod.rs}`
+    - `crates/botseat-server/src/voice/{settings.rs,service.rs,connection.rs,routes.rs}`
+    - `crates/botseat-worker/src/agent_loop/{loop_runner.rs,mod.rs}`
+    - `crates/botseat-worker/src/voice/group_relay.rs`
+    - `crates/botseat-worker/src/spec005/{relay.rs,daemon_executor.rs}`
+    - `apps/desktop/src/app/WorkspaceShell.tsx`
+    - `apps/desktop/src/features/chat/ChatView.tsx`
+  - 这一步先不做什么：不改变群聊语音既有“不启动慢工具旁白器”的约束。
+  - 怎么算完成：
+    1. `voice_core` 开场/寒暄/不连重/多句问候单测绿灯；
+    2. `voice_ws_loopback` 断言单聊下发 `opening:<turnId>` 且 `BotWake` 透传 `voiceSpeech`/`voiceNarration`；
+    3. `botseat-worker` 编译测试通过，桌面端听写快捷键测试通过。
+  - 怎么验证：
+    - `cargo test -p botseat-core --test voice_core && bash scripts/test-db.sh -p botseat-server --test voice_ws_loopback && cd apps/desktop && pnpm exec vitest run src/test/voice-parity.test.tsx`
+  - 对应需求：`requirements.md` 需求 6 / 验收 6.5、6.6、6.7
+  - 对应设计：`design.md` §8.1、§8.2
+
+- [x] 5.8 落地真实本地推理运行时（`sherpa-onnx` + 官方地址 + `InferenceSlotGate` + 纯 Rust `tract-onnx` Silero VAD v5 + Tauri CSP）
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 升级 `docker/voice-local/`（`Dockerfile`、`requirements.txt`、`catalog.json`、`runtime.py`、`server.py`、`test_voice_local.py`）：接入真实 `sherpa-onnx` SenseVoice/Whisper/Kokoro 推理后端与官方下载源，补齐 `2×` 磁盘余量校验（`507 voice_disk_full`）、60s 停滞判定（`503 voice_model_download_stalled`）、`downloading`/`verifying` 进度、防路径穿越解压、原子目录切换与 `InferenceSlotGate`（1 活跃 + 2 排队，2s 返回 `503 voice_model_busy`）；
+    2. 在 `crates/botseat-server/src/voice/silero_vad.rs` 引入纯 Rust `tract-onnx` 实现 `TractSileroScorer`（Silero v5 `[1, 576]` 64 样本上下文 + `[2, 1, 128]` LSTM 状态），缺失/损坏/出错时诚实回落 Energy VAD；
+    3. 在 `apps/desktop/src-tauri/tauri.conf.json` 的 CSP 显式增加 `script-src 'self' 'wasm-unsafe-eval';` 保障打包产物加载 `libopus-wasm`。
+  - 做完你能看到什么：本地语音容器具备真实 `sherpa-onnx` 推理与完整下载/限流控制面，服务端 Silero VAD 运行真实纯 Rust ONNX 推理，Tauri 打包产物无 WASM CSP 拦截。
+  - 先依赖什么：5.6
+  - 开始前先看：
+    - `requirements.md` 需求 1 / 验收 1.4、需求 2 / 验收 2.6、需求 6 / 验收 6.7
+    - `design.md` §1.3、§8.1、§8.2
+  - 主要改哪里：
+    - `Cargo.toml`
+    - `crates/botseat-server/Cargo.toml`
+    - `crates/botseat-server/src/voice/silero_vad.rs`
+    - `crates/botseat-server/tests/voice_turn_controller.rs`
+    - `docker/voice-local/{Dockerfile,requirements.txt,catalog.json,runtime.py,server.py,test_voice_local.py}`
+    - `apps/desktop/src-tauri/tauri.conf.json`
+  - 这一步先不做什么：不在主 Rust `worker` 镜像引入 C++ ONNX 动态库或大模型权重。
+  - 怎么算完成：
+    1. `python3 docker/voice-local/test_voice_local.py` 全绿（覆盖流式下载、2× 磁盘检查、路径穿越拒斥、`InferenceSlotGate` 2s 返回 `503 voice_model_busy`）；
+    2. `cargo test -p botseat-server --test voice_turn_controller` 与 `cargo deny check licenses bans advisories` 零告警；
+    3. `voice_local_integration` 集成测试绿灯。
+  - 怎么验证：
+    - `python3 docker/voice-local/test_voice_local.py && cargo test -p botseat-server --test voice_turn_controller && cargo deny check licenses bans advisories && bash scripts/test-db.sh -p botseat-server --test voice_local_integration`
+  - 对应需求：`requirements.md` 需求 1 / 验收 1.4、需求 2 / 验收 2.6、需求 6 / 验收 6.7
+  - 对应设计：`design.md` §1.3、§8.1、§8.2
+
+- [x] 5.9 补齐 3 路并发 20ms 帧抖动实测（NFR 1.3）与 Spec 009/008/001 全量文档对账清零
+  - 状态：DONE
+  - 这一步到底做什么：
+    1. 在 `crates/botseat-server/tests/voice_turn_controller.rs` 新增 3 路并发真实 Opus 编码/解码与 `VoiceMediaQueue` 20ms 帧处理抖动测试，验证非功能需求 1.3（抖动 `< 15ms`）；
+    2. 全面对齐 `specs/009-实时语音与级联流式控屏/` 四份文档与 `docs/protocol-and-api.md`（修正所有短路径与错误路径、统一章节顺序与模板字段、同步 `Spec 008` 与 `Spec 001` 交叉登记、移除已过时风险 `R-2`），确保 `spec_check.py` 0 错误 0 警告。
+  - 做完你能看到什么：非功能需求 1.3 有真实自动化抖动测试背书，Spec 009 文档与真实代码、协议及 `Spec 001`/`Spec 008` 100% 一致。
+  - 先依赖什么：5.7、5.8
+  - 开始前先看：
+    - `requirements.md` 非功能需求 1.3
+    - `design.md` §7.4、§8
+  - 主要改哪里：
+    - `crates/botseat-server/tests/voice_turn_controller.rs`
+    - `specs/009-实时语音与级联流式控屏/{README.md,requirements.md,design.md,tasks.md,docs/protocol-and-api.md}`
+    - `specs/008-LLM多服务商生图与网页工具/requirements.md`
+    - `specs/001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md`
+  - 这一步先不做什么：不修改无关业务模块。
+  - 怎么算完成：
+    1. `three_concurrent_sessions_opus_frame_jitter_under_15ms` 测试稳定通过；
+    2. `spec_check.py specs/009* --repo .` 输出 `0 errors, 0 warnings`。
+  - 怎么验证：
+    - `cargo test -p botseat-server --test voice_turn_controller && python3 -I /Volumes/MacData/Users/jackson/.gemini/config/skills/spec-review/scripts/spec_check.py specs/009* --repo .`
+  - 对应需求：`requirements.md` 非功能需求 1.3、需求 1 ～ 6 全量追溯
+  - 对应设计：`design.md` §7.4、§8
+
 ### 最终检查
 
-- [x] 4.5 最终检查点：`Spec 009` 全量对账（`FP-067` ～ `FP-070`）与合规审计
-  - 状态：DONE（第 2 轮独立复核 `9529c052-4769-4a72-b710-54df7f9e0166` 裁决 `Conditional Go`〔0 P0〕，放行项 `R-1` `voice-local` 无真实 TTS 运行时诚实返回 `503`、`P2-1` 补齐 `tool_dispatch_ms`/`setup_ms`/`opening_ms` 白名单日志及 4 项跨 Spec/运行时边界已完整登记，合入 `main` 四 Spec 联合回归全绿）
-  - 这一步到底做什么：把阶段 1～4 的单测、PG17 集成测试、隐私零泄露审计、企业双仓守卫和 `cargo clippy` / `cargo deny` 一次性通跑并逐条核对 `FP-067` ～ `FP-070`。
-  - 做完你能看到什么：`Spec 009` 的需求、设计、代码、测试与 `Spec 001` 功能对账总表 100% 闭环，可以安全进入独立复核与下游联调阶段。
-  - 先依赖什么：1.4、2.4、3.3、4.4
+- [x] 5.10 最终检查点：`Spec 009` 全量对账（`FP-067` ～ `FP-070` + 阶段 5）与 `/spec-review` 终审闭环
+  - 状态：DONE（第 2 轮独立 `/spec-review` 审计 `0646ceee-0a32-4856-af04-3b8b2b21c6f5` 裁决 `Go`，0 P0 / 0 P1；所报 1 项 P2 取消下载错误码/竞态与 1 项 P3 过时注释已同步修复并通过全量回归，注：外部 `claude-code` 在第 2 轮中期触发 5 小时配额上限前指出非阻塞下载问题并已彻底修复）
+  - 这一步到底做什么：把阶段 1～5 的全量 Rust 单测、PG17 集成测试、Python `voice-local` 测试、桌面端 `typecheck`/`vitest`/`vite build`、`cargo clippy`、`cargo deny` 与 `spec_check.py` 一次性通跑，并委派独立外部 Agent（`claude-code`）执行第 2 轮 `/spec-review` 终审确认 `Go`。
+  - 做完你能看到什么：`Spec 009` 的需求、设计、代码、测试与 `Spec 001` / `Spec 008` 100% 闭环，四份文档统一升级为 `Done`。
+  - 先依赖什么：1.4、2.4、3.3、4.4、5.6、5.7、5.8、5.9
   - 开始前先看：
-    - `requirements.md` 全部需求与成功定义
-    - `design.md` §6「正确性属性」、§7.4「验证映射」
+    - `requirements.md` 全部需求（需求 1 ～ 6 与非功能需求 1 ～ 3）与成功定义
+    - `design.md` §6「正确性属性」、§7.4「验证映射」、§8「阶段 5 扩展设计」
     - `docs/protocol-and-api.md` 全文
   - 主要改哪里：
-    - `specs/009-实时语音与级联流式控屏/tasks.md`
+    - `specs/009-实时语音与级联流式控屏/{README.md,requirements.md,design.md,tasks.md}`
     - `specs/001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md`
-  - 这一步先不做什么：不再追加新需求或扩展未在 `FP-067` ～ `FP-070` 范围内的能力。
+  - 这一步先不做什么：不再追加超出 `FP-067` ～ `FP-070` 与阶段 5 复刻范围的新特性。
   - 怎么算完成：
-    1. `FP-067` ～ `FP-070` 全部验收项与 6 条正确性属性均有自动化绿灯证据；
+    1. `FP-067` ～ `FP-070` 与阶段 5 需求 6.1 ～ 6.7、非功能需求 1 ～ 3 全部具备自动化绿灯证据；
     2. 企业空间边界与日志隐私白名单审计零违规；
-    3. `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo deny check licenses bans advisories` 零告警；
-    4. 风险与待确认项已诚实逐条登记（见下方列表）。
-  - 风险与待确认项（第 2 轮复核 `Conditional Go` 已知边界登记）：
-    1. **R-2（跨 Spec 执行器联调缺口）**：`botseat-daemon` 当前 `bot_run_executor: None` 且 `turn_worker.rs` 向 `:8790 /v1/turns` 转发时尚未透传 `voiceSpeech`/`voiceSessionId`/`voiceCallbackUrl`/`voiceCallbackToken`/`requestSource`/`allowedTools`，待执行器接线后生产端到端触发；
-    2. **`voice-local` 推理运行时未打包**：`sherpa-onnx` 与 Kokoro 真实推理权重尚未打包进轻量镜像，无真实运行时默认返回 `503 voice_local_{asr,tts}_runtime_unavailable`（仅显式设置 `VOICE_LOCAL_TEST_TONE=1` 才生成集成测试 WAV）；
-    3. **`catalog.json` 校验和待补**：真实模型 `sha256` / `url` 待在 Linux amd64/arm64 上实测下载后填充；
-    4. **Silero ONNX Runtime 未链接**：当前无原生 ONNX Runtime，默认诚实回落 `Energy` 并返回 `vadFallbackReason = "onnx_runtime_unavailable"`。
+    3. `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo deny check licenses bans advisories`、`spec_check.py` 与桌面端构建测试全部零告警通过；
+    4. 外部独立 Agent 第 2 轮 `/spec-review` 给出明确 `Go` 裁决。
   - 怎么验证：
-    - `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo deny check licenses bans advisories && cargo tree -p botseat-core --edges normal --depth 1 && cargo test -p botseat-core -p botseat-messaging -p botseat-computer --all-targets && bash scripts/test-db.sh -p botseat-db --test voice -p botseat-server --test voice_ws_loopback --test voice_local_integration --test voice_settings_and_privacy --test group_voice_streaming --test voice_cascaded_brain --test voice_live_screen_e2e --test voice_turn_controller -p botseat-worker --test group_voice_relay`
-  - 对应需求：`requirements.md` 全部功能需求（需求 1 ～ 5：`FP-067` ～ `FP-070`）与全部非功能需求（非功能需求 1：性能与实时性、非功能需求 2：可靠性与容错、非功能需求 3：可维护性与可观测性）
+    - `python3 docker/voice-local/test_voice_local.py && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo deny check licenses bans advisories && cargo test -p botseat-core --test voice_core && cargo test -p botseat-messaging --test voice_providers && cargo test -p botseat-server --test voice_turn_controller && bash scripts/test-db.sh -p botseat-db --test voice -p botseat-server --test voice_ws_loopback --test voice_local_integration --test voice_settings_and_privacy --test group_voice_streaming --test voice_cascaded_brain --test voice_live_screen_e2e -p botseat-worker --test group_voice_relay && (cd apps/desktop && pnpm run typecheck && pnpm exec vitest run src/test/voice-parity.test.tsx src/test/chat-mentions.test.tsx && pnpm run build)`
+  - 对应需求：`requirements.md` 全部功能需求（需求 1 ～ 6）与全部非功能需求（非功能需求 1 ～ 3）
   - 对应设计：`design.md` 全文

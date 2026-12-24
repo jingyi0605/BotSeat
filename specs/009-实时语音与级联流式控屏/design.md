@@ -1,6 +1,6 @@
 # 设计文档 - 实时语音与级联流式控屏
 
-状态：Ready for Review
+状态：Done
 
 ## 1. 概述
 
@@ -18,13 +18,16 @@
 - `requirements.md` 需求 3（`FP-069`）：群聊实时语音对话、多 Bot 发言权协调、边写边读与字幕音画同步
 - `requirements.md` 需求 4（`FP-070`）：实时语音控屏、Gemini Live 与“普通实时语音 + 默认 LLM”级联流式控屏
 - `requirements.md` 需求 5（跨 `FP-067` ～ `FP-070`）：企业空间模型治理、隐私零泄露与能力协商边界
+- `requirements.md` 需求 6（阶段 5 扩展复刻）：前后端全量复刻、三态统一语音转写（扩展 `Spec 008` `FP-065`）、单聊边写边读与慢工具旁白（`narrationModel`）、开场应答与多句问候、听写快捷键、真实本地推理与桌面端极简重构
 - `requirements.md` 非功能需求 1 ～ 3
 
 ### 1.3 技术约束
 
-- **后端主进程（`worker` 容器，`botseat-server` + `botseat-worker`）**：Rust Edition 2024、`tokio`、`axum`（HTTP/WS）、`tokio-tungstenite`（上游 WS 语音引擎客户端）、`reqwest`（`rustls-tls`，禁止重定向 `Policy::none()`）、`aes-gcm`（AES-256-GCM 密钥存储）、`libopus` 安全封装（48kHz 上行解码与 24kHz 下行编码，20ms 单声道帧）、`ort`（可选 ONNX Runtime 独立阻塞线程池运行 Silero VAD v5，模型文件通过只读卷 `botseat_voice_models:/voice-models:ro` 挂载，缺失或异常平滑降级 Energy VAD）。
+- **后端主进程（`worker` 容器，`botseat-server` + `botseat-worker`）**：Rust Edition 2024、`tokio`、`axum`（HTTP/WS）、`tokio-tungstenite`（上游 WS 语音引擎客户端）、`reqwest`（`rustls-tls`，禁止重定向 `Policy::none()`）、`aes-gcm`（AES-256-GCM 密钥存储）、`libopus` 安全封装（48kHz 上行解码与 24kHz 下行编码，20ms 单声道帧）、纯 Rust `tract-onnx`（`TractSileroScorer`，零 C++ 原生动态库依赖，在独立阻塞线程池运行 Silero VAD v5 的 `[1, 576]` 64 样本滚动上下文与 `[2, 1, 128]` LSTM 循环推理；模型文件通过只读卷 `botseat_voice_models:/voice-models:ro` 挂载，缺失/损坏/异常时平滑降级 Energy VAD）。
 - **虚拟电脑推理控制面（`computer` 容器，`botseat-computer` :8790）**：与 `Spec 007` 统一控制面契约并复用 `Spec 008` 四大 LLM 流式协议，统一暴露 `POST /v1/infer/stream`（`application/x-ndjson`，`BOTSEAT_CONTROL_TOKEN` Bearer 鉴权）供级联流式控屏调用，并承载 `SendToUserSpeech` 边写边读推流与 `voice-digest-silent` 记忆隔离模式。
-- **可选本地语音容器（`docker/voice-local`，Docker Compose `profile: ["voice-local"]`）**：属显式按需可选服务，核心默认部署严格为 `worker` + `computer` 2 容器；默认关闭、不暴露宿主端口，挂载读写共享卷 `botseat_voice_models:/models`（与 `worker` 的 `/voice-models:ro` 共享同一命名卷以向 `worker` 供给校验后的 Silero VAD 模型），通过 `BOTSEAT_VOICE_LOCAL_TOKEN` 鉴权，基于 `sherpa-onnx` 提供固定目录模型生命周期管理与 OpenAI 兼容 `/v1/audio/{transcriptions,speech}`。
+- **可选本地语音容器（`docker/voice-local`，Docker Compose `profile: ["voice-local"]` — 正式架构例外登记）**：
+  - **语言例外说明**：本仓库核心后端（`botseat-core`/`db`/`messaging`/`server`/`worker`/`computer`）与 Silero VAD 推理均严格采用纯 Rust 实现；仅显式按需可选的 `docker/voice-local/` 本地推理 Sidecar 容器采用 Python 3.12 + `sherpa-onnx` + `numpy`（`server.py`、`runtime.py`、`requirements.txt`）作为经用户确认的正式架构例外。原因是 `sherpa-onnx` 为 Linux `x86_64`/`arm64` 提供稳定的官方预编译 Python wheel 及 SenseVoice/Whisper/Kokoro 封装，可避免在主 Rust 镜像引入重型 C++/ONNX 交叉编译链。
+  - **隔离边界**：核心默认部署严格为 `worker` + `computer` 2 容器；`voice-local` 默认关闭、不暴露宿主端口、不持有聊天数据库或工作区权限，仅挂载读写共享卷 `botseat_voice_models:/models`（与 `worker` 的 `/voice-models:ro` 共享同一命名卷供给已校验 Silero VAD 模型），通过 `BOTSEAT_VOICE_LOCAL_TOKEN` 鉴权提供固定目录模型生命周期管理、流式下载（`2×` 磁盘余量校验 + 60s 停滞检测 + SHA-256 原子切换）、`InferenceSlotGate`（`1 活跃 + 2 排队`，2s 超时返回 `503 voice_model_busy`）与 OpenAI 兼容 `/v1/audio/{transcriptions,speech}`。
 - **数据存储**：严格引用 [Spec 002 83 表单一事实源](../002-核心领域模型与PG17数据库基座/docs/schema-and-migration.md) 锁定的 PG17 物理表 `72 voice_sessions`、`73 voice_turns`、`03 system_settings(namespace = 'voice')` 以及频道/群聊/运行表，禁止私自新增表或未登记物理列。
 - **企业与隐私约束**：企业空间隐藏模型与语音自定义配置，全部实时语音走 Hub 租约网关，禁用本机语音控屏与 `voice-local` 管理；全链路日志仅允许白名单元数据，严禁落盘或打印音频字节、转写正文、图片 base64、密码框正文与密钥。
 
@@ -87,12 +90,13 @@ flowchart LR
 | 模块（Crate / 路径） | 职责 | 输入 | 输出 |
 | --- | --- | --- | --- |
 | `crates/botseat-core/src/voice/` | 纯领域契约与零 IO 算法：18B `VoiceFrame` 编解码、`VoiceVad` / `SileroVad` 状态机、`CascadedStreamParser`、`resolve_voice_responders` / `resolve_relay_responders` / `is_addressed_turn`、`strip_voice_mentions` / `is_meaningful_transcript` / `unspoken_remainder`、`match_emergency_stop_phrase` / `parse_instant_screen_command`、`build_live_voice_seed_context` | 字节流、PCM 能量/概率、转写文本、LLM 增量片段 | 结构化帧、VAD 事件、`SAY`/`ACT`/`DONE` 回调、点名列表、预热上下文 |
-| `crates/botseat-db/src/voice.rs` | `voice_sessions`、`voice_turns`、`system_settings(namespace='voice')` 异步 `sqlx` 仓储与幂等消息写入 | 会话/话轮/设置领域对象 | 持久化记录与查询视图 |
+| `crates/botseat-db/src/repos/voice.rs` | `voice_sessions`、`voice_turns`、`system_settings(namespace='voice')` 异步 `sqlx` 仓储与幂等消息写入 | 会话/话轮/设置领域对象 | 持久化记录与查询视图 |
 | `crates/botseat-messaging/src/voice/` | `StreamingStt` / `StreamingTts` / `VoiceSttFactory` / `VoiceTtsFactory` / `VoiceProviderRegistry`、`Volcengine` / `Deepgram` / `Gemini` / `Compatible`（WAV/PCM 归一化与连续重采样）/ `Managed` 适配器与 `WarmTtsPool` | 16kHz PCM 或待合成文本 + 路由配置 | 实时/最终转写事件、24kHz 单声道 PCM 流 |
-| `crates/botseat-server/src/voice/` | HTTP/WS 路由、`VoiceService`、`VoiceSettingsService`、`VoiceLocalClient`、`VoiceSessionConnection`、`VoiceMediaQueue`、`OpusCodec`、`SileroVadEngine`、`VoiceTurnController`、`GeminiLiveSession`、`CascadedVoiceBrain`、`LiveVoiceCoordinator`、`LiveVoiceScreen`、`LiveVoicePlayback`、`LiveVoiceDigestService` | 客户端 HTTP/WS 帧、屏幕帧流、群聊结算回调 | WS 音频/控制消息、中继控屏请求、后台任务与静默消化任务 |
-| `crates/botseat-worker/src/voice/` | 群聊语音回合根消息判定、注入语音/交棒提示、设置 `voice_speech = true`、投递完成触发 `on_group_delivery_settled`、被点名兜底 `stage_addressed_fallback`、后台任务与 `voice-digest-silent` 调度 | `job_queue` / `channel_deliveries` | Computer 执行请求、Outbox 结算与语音播报触发 |
-| `crates/botseat-computer/src/infer_stream.rs` & `voice_speech.rs` | 控制面 `POST /v1/infer/stream`（NDJSON 多模态流与 `vision_unsupported` 识别）、`SendToUserSpeech` 边写边读分句推流、`voice-digest-silent` 工具裁剪与零回复保障 | 流式推理请求、Agent 流式工具参数 | NDJSON `delta`/`done`/`error`、服务端 `speak_chunk` 回调 |
-| `docker/voice-local/` | 可选本地离线语音容器：固定模型目录、下载校验原子切换、活跃租约、保留策略回收与 OpenAI 兼容 `/v1/audio/*` | 内网 Bearer 管理/推理请求 | 模型状态、转写 JSON、24kHz PCM/WAV |
+| `crates/botseat-server/src/voice/` | HTTP/WS 路由、`VoiceService`、`VoiceSettingsService`、`VoiceLocalClient`、`VoiceSessionConnection`、`VoiceMediaQueue`、`OpusCodec`、`TractSileroScorer`（`silero_vad.rs`）、`VoiceTurnController`、`GeminiLiveSession`、`CascadedVoiceBrain`、`LiveVoiceCoordinator`、`LiveVoiceScreen`、`LiveVoicePlayback`、`LiveVoiceDigestService` | 客户端 HTTP/WS 帧、屏幕帧流、群聊结算回调 | WS 音频/控制消息、中继控屏请求、后台任务与静默消化任务 |
+| `crates/botseat-worker/src/voice/` & `crates/botseat-worker/src/spec005/daemon_executor.rs` | 群聊语音回合根消息判定、单聊 `SlowToolVoiceNarrator`（`VoiceToolNarratorHook` + `narrationModel`）与边写边读回调、投递完成触发 `on_group_delivery_settled` / `on_reply_ready_with_run`、被点名兜底 `stage_addressed_fallback`、后台任务与 `voice-digest-silent` 调度 | `job_queue` / `channel_deliveries` | Computer 执行请求、Outbox 结算与语音播报触发 |
+| `crates/botseat-computer/src/infer_stream.rs` & `crates/botseat-computer/src/runtime/voice_stream.rs` | 控制面 `POST /v1/infer/stream`（NDJSON 多模态流与 `vision_unsupported` 识别）、`SendToUserSpeech` 边写边读分句推流、`voice-digest-silent` 工具裁剪与零回复保障 | 流式推理请求、Agent 流式工具参数 | NDJSON `delta`/`done`/`error`、服务端 `speak_chunk` 回调 |
+| `docker/voice-local/` | 可选本地离线语音 Sidecar 容器（Python + `sherpa-onnx` 正式例外）：固定模型目录与官方下载源、流式下载（2× 磁盘/60s 停滞/SHA-256 原子切换）、活跃租约、保留策略回收、`InferenceSlotGate` 与 OpenAI 兼容 `/v1/audio/*` | 内网 Bearer 管理/推理请求 | 模型状态、转写 JSON、24kHz PCM/WAV |
+| `apps/desktop/src/features/voice/` & `apps/desktop/src/features/settings/VoiceSection.tsx` | 极简渐进式语音设置页、多服务商音色选择器、`libopus-wasm` 全双工音频与 18B 帧传输层、单聊/群聊通话浮层、语音便签录制条与 `dictation` 听写快捷键 | 用户操作、麦克风音频、WS/HTTP 响应 | 语音设置持久化、全双工 Opus 流与转写输入 |
 
 ### 2.3 关键流程
 
@@ -212,7 +216,7 @@ sequenceDiagram
 
 ### 3.1 核心组件
 
-覆盖需求：1、2、3、4、5
+覆盖需求：1、2、3、4、5、6
 
 - `VoiceFrameCodec`（`botseat-core`）：18 字节二进制帧零拷贝编解码与边界验证。
 - `VoiceVadEngine`（`botseat-core` + `botseat-server`）：统一 Trait 封装 `EnergyVadEngine` 与 `SileroVadEngine`（含运行中故障轮间切换）。
@@ -224,7 +228,7 @@ sequenceDiagram
 
 ### 3.2 数据结构
 
-覆盖需求：1、2、3、4、5
+覆盖需求：1、2、3、4、5、6
 
 #### 3.2.1 `VoiceFrame` 二进制帧头（固定 18 字节，大端字节序）
 
@@ -439,16 +443,65 @@ NDJSON 响应事件：`{"type":"delta","text":"..."}`、`{"type":"done","text":"
 | `requirements.md` 需求 3（`FP-069`） | `design.md` §2.3.3、§4.1、§6.4 | 点名/接力/去 `@` 单测 + PG17 群聊语音回合、边写边读与 `onAudible` 同步集成测试 |
 | `requirements.md` 需求 4（`FP-070`） | `design.md` §2.3.4、§3.2.4、§4.2.3、§5.3、§6.5、§6.6 | `CascadedStreamParser` 单测 + `/v1/infer/stream` 与 `CascadedVoiceBrain` 级联控屏/无图降级/急停集成测试 |
 | `requirements.md` 需求 5（企业与隐私） | `design.md` §1.3、§5.3、§6.3、§6.6 | 企业双仓治理黑盒测试 + 日志隐私白名单审计测试 |
+| `requirements.md` 需求 6（阶段 5 全量复刻与桌面端极简重构） | `design.md` §1.3、§8.1、§8.2 | `voice_core` 开场/问候/协作选人单测 + 3 路并发 20ms 抖动 `< 15ms` 测试 + `voice_ws_loopback`/`voice_settings_and_privacy`/`voice_local_integration` + `docker/voice-local/test_voice_local.py` + `apps/desktop/src/test/voice-parity.test.tsx` + `pnpm run build` |
 
-## 8. 风险与待确认项
+## 8. 阶段 5 扩展设计：前后端全量复刻与桌面端极简重构
 
-### 8.1 风险
+### 8.1 Rust 后端与本地推理对齐设计
 
-- **Rust `libopus` 与 `ort`（ONNX Runtime）静态/跨平台构建体积与链接**：`libopus` 在 Linux musl/glibc 容器镜像中需固定构建参数防止动态库缺失；`ort` 仅用于可选 Silero VAD v5，应通过 Cargo feature 与运行时动态探测确保在缺少 ONNX 共享库或模型文件时零崩溃平滑降级 Energy VAD。
+1. **统一设置契约与兼容层（`crates/botseat-server/src/voice/settings.rs`）**
+   - `StoredProviderSecretBlock` 新增 `stt_url`、`tts_url` 字段（Volcengine 可选自定义 WS 地址）；`PublicProviderSecretView` 同时输出 `baseUrl`、`sttUrl`、`ttsUrl`、`sttResourceId`、`ttsResourceId`、`resourceId`、`configured`、`apiKeySuffix`、`stt: true`、`tts: true`，兼容新旧客户端。
+   - `save_settings` 同时解析嵌套 `providers.*` 与扁平顶层字段（`volcengineApiKey`/`geminiApiKey`/`deepgramApiKey`/`volcengineBaseUrl`/`volcengineSttUrl`/`volcengineTtsUrl`/`volcengineSttResourceId`/`volcengineTtsResourceId`/`deepgramBaseUrl`），确保密钥写入、删除（`null`）与保留（省略）语义与 `OutcomeGo` 100% 一致；切换 `routing.transcribeNotes` 从开到关时取消在途转写探测并保持合规通话不断开。
+   - `VoiceCapabilitiesView` 增加 `voice_transcription: bool`（个人空间恒为 `true`，表示支持统一语音转写能力；企业空间为 `false`），并将 `VoiceEffectiveRoute` 与 `VoiceRoutingView` 补齐 `localOnly`、`language`、兼容端点 `apiKeyConfigured`/`apiKeySuffix` 等前端所需字段。
+   - `crates/botseat-core/src/voice/text.rs` 提供纯函数 `resolve_voice_for_tts_route(bot_voice, tts_kind, route_default_voice)`：严格按当前 TTS 引擎类型过滤不兼容的跨服务商音色 ID（Volcengine `*_bigtts`/`BV*`、Deepgram `aura-*`、Gemini 30 音色、Managed Kokoro 白名单 `MANAGED_KOKORO_VOICES`），安全回落到当前路由默认音色。
+2. **统一语音转写三态委托管线（`crates/botseat-server/src/model_gateway/transcription.rs` + `crates/botseat-server/src/voice/service.rs`）**
+   - `VoiceService` 暴露 `note_transcription_state()`（返回 `Option<bool>`）与 `transcribe_note(bytes, mime, cancel)`：当个人空间且 `note_transcription_state() == Some(true)` 时，经既有沙箱化 FFmpeg 白名单解码为 16kHz 单声道 `s16le` PCM 并按 `<= 60s` 分段，逐段打开 `VoiceProviderRegistry::build_stt` 推送并拼接最终文本（保留并发 2、25MB、44B、120s 超时、100k 字符上限与 `422 no_speech` 约束）。
+   - 严格三态路由契约（与代码一致并交叉登记至 `Spec 008` `FP-065`）：
+     - `note_transcription_state() == None`：保持既有 `ModelSettingsRepo` 独立转写配置与接口 100% 向后兼容；
+     - `note_transcription_state() == Some(false)`：`GET /api/v0/server-settings/transcription` 返回合成关闭视图，`PUT /api/v0/server-settings/transcription` 返回 `409 voice_transcription_managed`，`POST /api/v0/transcriptions` 返回 `503 transcription_not_configured`；
+     - `note_transcription_state() == Some(true)`：`GET /api/v0/server-settings/transcription` 返回当前有效语音 STT 的合成视图，`PUT /api/v0/server-settings/transcription` 返回 `409 voice_transcription_managed`（引导在语音设置页统一修改），`POST /check` 与 `POST /api/v0/transcriptions` 自动委托 `VoiceService`。
+3. **单聊边写边读、慢工具旁白（`narrationModel`）与开场应答/多句问候**
+   - **开场应答与多句问候（`crates/botseat-core/src/voice/text.rs` + `crates/botseat-server/src/voice/connection.rs`）**：实现 `is_social_utterance`、`opening_language`、`pick_opening` / `pick_opening_with_seed`（区分 `ANSWERING` 寒暄句集与 `WORKING` 工作应答句集，同连接记录 `last_opening` 避免连续重复）与多句随机 `pick_greeting`；Classic 单聊用户话轮提交瞬间立即以 `messageId = "opening:<turnId>"` 播报开场应答，首次 `client_ready` 以 `messageId = "greeting:<sessionId>"` 播报随机问候。
+   - **单聊边写边读与慢工具旁白（`crates/botseat-server/src/voice/service.rs` + `crates/botseat-worker/src/agent_loop/loop_runner.rs` + `crates/botseat-worker/src/spec005/daemon_executor.rs` + `crates/botseat-worker/src/voice/group_relay.rs`）**：
+     - `EffectiveVoiceRuntimePlan` 与 `VoiceSessionSnapshot` 透传 `narration_model`；单聊 `BotWake` 负载附带 `voiceSpeech: true`、`voiceNarration: true` 与 `narrationModel`；
+     - `AgentLoopRunner` 新增 `VoiceToolNarratorHook` Trait，在工具调度外围自动启动/取消旁白计时器；`SlowToolVoiceNarrator` 执行 `3000ms` 沉默 + `1500ms` 开场预留窗口、单轮上限 `5` 条、`SaidLog` 去重与 `sanitize_voice_tool_label` 工具名脱敏，配置 `narrationModel` 时以 2.5s 超时调用轻量模型生成简短进展口播（失败自动回落安全中文短句）；
+     - `POST /api/internal/voice/reply-ready` 接受可选 `runId`，`VoiceService::on_assistant_reply_ready_with_run` 检测到该轮已有流式播报轨道（`has_stream_track`）即按 `unspoken_remainder` 补读剩余内容并以 `replaces: "stream:<runId>:fallback:<runId>"` 替换流式字幕。
+4. **Gemini 协议、全双工 PTT、租约续租与群语音协同（`botseat-messaging` / `botseat-core` / `botseat-server` / `botseat-worker`）**
+   - `GeminiTtsSession` 对齐官方 Interactions API 请求格式及 SSE `event_type == "step.delta"` + `delta.type == "audio"` 解析；`GeminiLiveSttFactory` 等待 `setupComplete` 后才发 `activityStart` 与音频，设置 `VERBATIM` 与 `interimInputTranscription`，`check_connection()` 仅验证 `setupComplete`。
+   - `GeminiLiveSession` 支持 `BOTSEAT_GEMINI_LIVE_MODEL`、`thinkingConfig`、`setupComplete` 后发送种子上下文、`end_input()`（`audioStreamEnd: true`）；`connection.rs` 在 Gemini Live 下支持 `input.mode`/`ptt.*` 缓冲、首连问候及 `managed` 租约 25s 保活续租。
+   - `group_routing.rs` + `service.rs` + `group_relay.rs` 实现 `resolve_coordinated_voice_responders`、记忆种子加载与 Bot 专属 `voice` 透传。
+5. **纯 Rust Silero VAD v5（`tract-onnx`）与 `docker/voice-local/` 真实 `sherpa-onnx` 运行时**
+   - `crates/botseat-server/src/voice/silero_vad.rs` 实现 `TractSileroScorer`：基于纯 Rust `tract-onnx` 加载只读卷 `silero_vad.onnx`（校验可选 SHA-256 清单），维护 64 样本滚动上下文（`input: [1, 576]`）与 `[2, 1, 128]` LSTM 状态执行 512 样本/32ms 窗口真实推理；模型缺失/损坏/运行异常时诚实降级 Energy VAD 并上报 `vadFallbackReason`。
+   - `docker/voice-local/`（`Dockerfile`、`requirements.txt`、`catalog.json`、`runtime.py`、`server.py`、`test_voice_local.py`）：内置 `sherpa-onnx` + `numpy` 依赖、`SherpaOnnxBackend`（SenseVoice/Whisper ASR 与 Kokoro TTS 14 音色映射）与 `k2-fsa/sherpa-onnx` / `snakers4/silero-vad` 官方下载地址；流式下载前校验 `2×` 磁盘余量（`507 voice_disk_full`）、60s 停滞超时（`503 voice_model_download_stalled`）、防路径穿越安全解压与原子目录切换；推理入口由 `InferenceSlotGate`（`1 活跃 + 2 排队`，超时 2s 返回 `503 voice_model_busy`）保护。
+
+### 8.2 桌面端极简架构设计（`apps/desktop`）
+
+1. **极简渐进式信息架构（语音设置页）**
+   - 顶层主卡片仅展示核心控制项（`启用实时语音`、`实时语音模式`、`语音服务商`、`启用语音转写`、当前在线服务商 API 密钥与外链/删除按钮、折叠的隐私与音频位置说明），避免冗余解释文字；
+   - 音色与连通性卡片展示 `默认音色`（随当前 TTS 服务商动态切换）与 `测试连接` / `试听音色`；
+   - `语音交互` 卡片包含 `默认输入模式（仅本设备）`、5 档停顿预设 + 自定义 ms、`说话检测`、`允许打断播报` 与 `误打断自动恢复`；
+   - 本地模型管理仅在选择 `managed` 本地语音时展开，低频参数（播报模型、自定义 URL/ResourceId）折叠在 `高级设置` 中；企业空间严格隐藏全部模型/服务商/密钥/音色控制项。
+2. **目录与模块划分**
+   - `apps/desktop/public/worklets/live-voice-capture.js`：极简 `AudioWorkletProcessor`（`botseat-voice-capture`）低延迟采集麦克风 PCM。
+   - `apps/desktop/src/lib/voice-catalog.ts`：完整 Volcengine 分组音色库、Gemini 30 音色、Deepgram Aura 2 音色、Managed Kokoro 14 音色、中文友好展示名与 `resolveBotVoicePickerState()`。
+   - `apps/desktop/src/lib/live-voice-transport.ts`：`LiveVoiceTransport`（WS `botseat-voice.v1` 控制信令 + 18B `0x4F56` 帧编解码 + `PttController` + `localStorage["botseat:voice-input-mode"]` `open`/`hold` 订阅）。
+   - `apps/desktop/src/lib/live-voice-audio.ts`：`LiveVoiceAudio`（`libopus-wasm` 48kHz 编码 / 24kHz 解码 + `PlaybackOutputScheduler` 无损暂停/恢复与 `playback.ack` + 麦克风权限/HTTPS 安全上下文能力评估）。
+   - `apps/desktop/src/i18n/voice.ts`：集中维护 100% 对称的中英文语音文案（前端业务组件零硬编码中文）。
+   - `apps/desktop/src/features/voice/useLiveVoice.ts`、`apps/desktop/src/features/voice/LiveVoiceLayer.tsx` 与 `apps/desktop/src/features/voice/live-voice.css`：单聊与群聊实时语音通话层，适配 `botseat-rs` 设计令牌。
+   - `apps/desktop/src/features/voice/useVoiceRecorder.ts`、`apps/desktop/src/features/voice/VoiceMemoLayer.tsx` 与 `apps/desktop/src/features/voice/voice-memo.css`：极简液态玻璃风格输入框录音条（Canvas 声波、计时、丢弃/发送、转写中与失败重试）。
+   - `apps/desktop/src/features/voice/VoicePickers.tsx`：`VolcengineVoiceSelect`、`ProviderVoiceSelect`、`BotProviderVoiceSelect`、`VoiceKeyLink`。
+   - `apps/desktop/src/features/settings/VoiceSection.tsx`：按极简渐进式层次重构，与 `apps/desktop/src/features/settings/SettingsUi.tsx` 原语无缝融合。
+   - 接入点与打包 CSP：`apps/desktop/src/app/WorkspaceShell.tsx`（监听 `dictation` 快捷键透传 `dictationSignal`）、`apps/desktop/src/features/chat/ChatView.tsx`（单聊/群聊顶部实时语音入口 + 输入框语音便签按钮、录制层与 `dictationSignal` 联动）、`apps/desktop/src/features/workspace/BotSettingsPanel.tsx`（`BotProviderVoiceSelect`）、`apps/desktop/src-tauri/tauri.conf.json`（CSP 增加 `script-src 'self' 'wasm-unsafe-eval';` 保障打包产物加载 `libopus-wasm`）。
+
+## 9. 风险与待确认项
+
+### 9.1 风险
+
+- **Rust `libopus` 动态库与纯 Rust `tract-onnx` CPU 推理开销**：`libopus` 在 Linux 容器镜像中需通过 `opus-dev`/`opus` 固定链接；`tract-onnx` 在独立阻塞线程池执行 32ms Silero VAD 窗口推理（每次 < 1ms），并保留运行期错误无缝降级 Energy VAD 机制。
 - **级联模式弱视觉或非协议遵循模型的输出漂移**：部分默认 LLM 可能忽略 `SAY:`/`ACT:` 前缀或包裹 Markdown 代码块；`CascadedStreamParser` 已内置围栏忽略与普通口语兜底，仍需在实测阶段用主流国内/海外模型集合验证 `ACT:` JSON 产出稳定性。
 - **慢批量 STT 与 2 秒候选暂停窗口的竞态**：批量 HTTP STT（兼容服务 / `voice-local`）无 `partial` 输出，若识别耗时超过 2000ms，候选暂停会先恢复外放再于 `final` 到达后停播；需在实测文档中记录不同本地模型的实测 P95 延迟以供后续调优。
 
-### 8.2 待确认项
+### 9.2 待确认项
 
-- **本地语音模型实机基准与 SHA-256 锁定**：`voice-local` 目录中的 `sensevoice-small-int8`、`whisper-large-v3-turbo-int8`、`kokoro-multi-lang-v1_1`、`silero-vad-v5` 需在目标 Linux `amd64`/`arm64` 硬件完成一次授权下载并固化准确 `sha256` 与 `verified = true` 标记。
-- **与 `Spec 007`/`Spec 008`/`Spec 013` 联调对齐**：`POST /v1/infer/stream` 复用 `Spec 008` 的四协议流式推理与账号池选槽；`LiveVoiceScreen` 依赖 `Spec 013` 的宿主机中继路径（`/screen/voice-session`、`/screen/ax-list`、`/screen/action`）与帧流服务，需在第三波与第五波联调时执行跨 Spec 契约对拍。
+- **本地语音模型可选 SHA-256 固定值与离线镜像包**：`docker/voice-local/catalog.json` 已内置官方 `k2-fsa/sherpa-onnx` 与 `snakers4/silero-vad` 下载地址，生产离线内网部署可通过 `VOICE_LOCAL_MIRROR_DIR` 或自定义 `manifest.sha256.json` 进一步锁定哈希值。
+- **打包后 Tauri WebKit 实机音频验收**：`apps/desktop/src-tauri/tauri.conf.json` 已补齐 `script-src 'self' 'wasm-unsafe-eval';`，发布桌面安装包前建议在 macOS/Windows 打包产物上实机验证一次 `libopus-wasm` 通话链路。

@@ -142,16 +142,16 @@
 | `FP-062` | 多服务商 OAuth 浏览器登录与多账号池/订阅认证（`provider-connections`、`account-pool`） | 基础 + 演进 | `KEEP` | OAuth 流程、Token 刷新与失效降级测试 | `DONE` |
 | `FP-063` | 网页搜索与网页抓取多提供商调度（`web-providers`：Bing/Brave/Exa/Firecrawl/Perplexity/Parallel 等配置、探测与自动回退） | 演进能力 | `KEEP` | 多提供商优先级调度、配额/超时回退黑盒测试 | `DONE` |
 | `FP-064` | 机器人生图能力（`/v1/image-generation/*`、OpenAI/OpenRouter 适配、垫图输入与大小限制） | 演进能力 | `KEEP` | 生图配置测试与多图输入产出附件验证 | `DONE` |
-| `FP-065` | 离线语音备忘录转写（`/api/v0/transcriptions`、自定义转写服务与模型检查） | 基础能力 | `KEEP` | 音频文件上传转写与模型探测黑盒测试 | `DONE` |
+| `FP-065` | 离线语音备忘录转写（`/api/v0/transcriptions`、自定义转写服务与模型检查；`Spec 009` 需求 6.2 扩展三态统一语音转写委托，接管后 `PUT /server-settings/transcription` 返回 `409 voice_transcription_managed`） | 基础能力 | `KEEP` | 音频文件上传转写、统一委托三态与模型探测黑盒测试 | `DONE` |
 | `FP-066` | 个人空间多维度模型 Token 用量统计（按 Bot/时间/模型统计 `model_usage_records`） | 演进能力 | `KEEP` | 推理调用准确入账与多维聚合查询测试 | `DONE` |
 
 ### `Spec 009`：实时语音对话、本地语音与级联流式控屏
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-067` | 单聊实时语音对话会话（`POST /api/v0/voice/sessions` + WS 原生 `libopus` 全双工音频流、Energy VAD〔Silero ONNX Runtime 待链接时诚实回落 Energy〕、打断 `barge-in`、字幕卡片） | 演进能力 | `KEEP` | WebSocket 模拟 Opus 音频流、打断与会话回收无泄漏测试 | `DONE` |
-| `FP-068` | 多语音引擎适配（Volcengine / Deepgram / Gemini Live / OpenAI 兼容协议）与本地语音容器 `voice-local` 控制面与按需联调（`sherpa-onnx`/Kokoro 权重与真实校验和待 Linux 实机打包，未装载时诚实返回 `503`） | 演进能力 | `KEEP` | 引擎切换、健康探测与本地模型管理接口测试 | `DONE` |
-| `FP-069` | 群聊实时语音对话（多 Bot 轮次协调、发言权切换、字幕归属与 HTTP 回调推流；生产执行器注入与字段透传待跨 Spec 联调） | 演进能力 | `KEEP` | 群聊多参与者语音会话轮次仲裁集成测试 | `DONE` |
+| `FP-067` | 单聊实时语音对话会话（`POST /api/v0/voice/sessions` + WS 原生 `libopus` 全双工音频流、Energy VAD 与纯 Rust `tract-onnx` Silero VAD v5、打断 `barge-in`、开场应答/多句问候、边写边读与慢工具旁白、桌面端极简语音层与听写快捷键） | 演进能力 | `KEEP` | WebSocket 模拟 Opus 音频流、3 路并发抖动 `<15ms`、打断与会话回收无泄漏测试 | `DONE` |
+| `FP-068` | 多语音引擎适配（Volcengine / Deepgram / Gemini Live / OpenAI 兼容协议）与可选本地语音容器 `voice-local`（Python + `sherpa-onnx` 正式例外、`catalog.json` 官方模型地址、流式 2× 磁盘/60s 停滞校验、租约与 `InferenceSlotGate` 限流） | 演进能力 | `KEEP` | 引擎切换、健康探测、本地推理/流式下载与模型管理接口测试 | `DONE` |
+| `FP-069` | 群聊实时语音对话（多 Bot 轮次协调、`coordinated` 协作群选人、按 Bot 音色安全回退播报、发言权切换、字幕归属、生产执行器注入与 HTTP 回调边写边读推流） | 演进能力 | `KEEP` | 群聊多参与者语音会话轮次仲裁与边写边读补播集成测试 | `DONE` |
 | `FP-070` | 实时语音控屏与“普通实时语音 + 默认 LLM”级联流式控屏（无图 AX 降级、逐行流式指令、路由协商与失败原因提示） | 演进能力 | `KEEP` | 流式多模态推理 `/v1/infer/stream` 与级联控屏闭环测试 | `DONE` |
 
 ---
