@@ -93,7 +93,15 @@ impl JobHandler for OutcomeQueueHandler {
         match kind {
             "triage" => {
                 if let Some(oid) = outcome_id {
-                    process_triage_job(&self.pool, &self.worker_id, oid, turn_id, actor_id).await?;
+                    process_triage_job(
+                        &self.pool,
+                        &self.worker_id,
+                        oid,
+                        turn_id,
+                        actor_id,
+                        self.executor.as_deref(),
+                    )
+                    .await?;
                     self.notify();
                 }
             }

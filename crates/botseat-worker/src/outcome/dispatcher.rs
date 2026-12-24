@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use botseat_core::enums::{
-    DecisionStatus, JobQueueName, LibraryEntryKind, LibraryOrigin, OutcomeKind, OutcomeOutputKind,
+    DecisionStatus, JobQueueName, LibraryEntryKind, LibraryOrigin, OutcomeOutputKind,
     SettingsNamespace, WorkItemExecutorType,
 };
 use botseat_core::event_topics;
@@ -115,103 +115,78 @@ pub struct DispatchPassReport {
     pub skipped_bot_capacity: usize,
 }
 
-/// Process a `triage` intake job (`FP-038` Req 1.2) while atomically enforcing
-/// the `planner + reviewer` concurrency cap of 5 (`P1-3`).
+/// Explicit prefixes remain deterministic. Free text must go through the planner.
 pub async fn process_triage_job(
     pool: &PgPool,
     worker_id: &str,
     outcome_id: Uuid,
     turn_id: Option<Uuid>,
     actor_id: &str,
+    executor: Option<&dyn OutcomeTurnExecutor>,
 ) -> Result<(), DbError> {
+    use botseat_db::repos::outcome::triage::{Classification, can_classify, classify};
     let repo = OutcomeRepo::new(pool.clone());
-    if !repo.try_claim_thread_turn_slot(turn_id).await? {
-        return Err(DbError::Core(botseat_core::CoreError::unavailable(
-            "planner_concurrency_limit",
-            "Planner/Reviewer concurrency limit (5) reached; job will retry",
-        )));
-    }
-
-    let mut tx = pool.begin().await?;
-    OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
-    let Some(mut outcome) = OutcomeRepo::get_outcome_in_tx(&mut tx, outcome_id).await? else {
-        tx.commit().await?;
+    let Some(source) = repo.get_outcome(outcome_id).await? else {
         return Ok(());
     };
-
-    // Acquire scoped lease if a lead_bot_id is bound (never blocks foreground chat)
-    let mut lease_info = None;
-    if let Some(bid) = outcome.lead_bot_id {
-        let scope = format!("outcome-thread:{outcome_id}");
-        if let Some(tok) = repo
-            .acquire_bot_scope_lease(bid, &scope, new_uuid_v7(), worker_id, 60)
+    if !can_classify(&source) {
+        if let Some(tid) = turn_id
+            && let Some(turn) = repo.get_turn(tid).await?
+            && matches!(turn.status.as_str(), "queued" | "running")
+        {
+            let mut tx = pool.begin().await?;
+            OutcomeRepo::update_turn_in_tx(
+                &mut tx,
+                tid,
+                "completed",
+                &json!({"planMode":"triage","skipped":true}),
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Ok(());
+    }
+    let text = source.metadata["intakeRawText"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ["todo:", "待办:", "待办："]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        classify(pool, outcome_id, source.revision, Classification::todo()).await?;
+        if let Some(tid) = turn_id {
+            let mut tx = pool.begin().await?;
+            OutcomeRepo::update_turn_in_tx(
+                &mut tx,
+                tid,
+                "completed",
+                &json!({"planMode":"triage","outcomeKind":"todo","outcomeStatus":"open"}),
+            )
+            .await?;
+            tx.commit().await?;
+        }
+        return Ok(());
+    }
+    let scope = format!("outcome-thread:{outcome_id}");
+    let lease = if let Some(bot) = source.lead_bot_id {
+        let token = repo
+            .acquire_bot_scope_lease(bot, &scope, new_uuid_v7(), worker_id, 300)
             .await?
-        {
-            lease_info = Some((bid, scope, tok));
-        }
+            .ok_or_else(|| {
+                botseat_core::CoreError::unavailable("planner_busy", "Planner lease in use")
+            })?;
+        Some((bot, token))
+    } else {
+        None
+    };
+    let result =
+        process_plan_turn_job(pool, outcome_id, turn_id, "triage", actor_id, executor).await;
+    if let Some((bot, token)) = lease {
+        repo.release_bot_scope_lease(bot, &scope, token).await?;
     }
-
-    if outcome.metadata.get("triageStatus").and_then(Value::as_str) == Some("pending") {
-        let text = outcome
-            .metadata
-            .get("intakeRawText")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let lower = text.to_ascii_lowercase();
-        if lower.starts_with("todo:") || lower.starts_with("待办：") || lower.starts_with("待办:")
-        {
-            // Req 1.2: intake-recognized todo MUST go straight to `open` (not `suggested`)
-            outcome.kind = OutcomeKind::Todo;
-            outcome.status = "open".to_owned();
-        }
-        if let Some(obj) = outcome.metadata.as_object_mut() {
-            obj.insert("triageStatus".to_owned(), json!("classified"));
-        }
-        let _ = OutcomeRepo::save_outcome_in_tx(&mut tx, &outcome, None).await?;
-    }
-
-    if let Some(tid) = turn_id {
-        let _ = OutcomeRepo::update_turn_in_tx(
-            &mut tx,
-            tid,
-            "completed",
-            &json!({
-                "planMode": "triage",
-                "status": "classified",
-                "outcomeKind": outcome.kind.as_str(),
-                "outcomeStatus": outcome.status,
-            }),
-        )
-        .await;
-    }
-
-    OutcomeRepo::emit_outcome_event_in_tx(
-        &mut tx,
-        &OutcomeEventMeta {
-            internal_topic: event_topics::OUTCOME_STATUS_CHANGED,
-            outcome_id,
-            contract_revision: Some(outcome.current_contract_revision),
-            work_item_id: None,
-            run_id: None,
-            actor_id,
-            correlation_id: None,
-            idempotency_key: None,
-            payload: json!({
-                "triageCompleted": true,
-                "kind": outcome.kind.as_str(),
-                "status": outcome.status,
-                "summary": format!("Intake triaged as {}", outcome.kind.as_str()),
-            }),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-
-    if let Some((bid, scope, tok)) = lease_info {
-        let _ = repo.release_bot_scope_lease(bid, &scope, tok).await;
-    }
-    Ok(())
+    result
 }
 
 /// Process a `plan_turn` job enforcing atomic `planner + reviewer` concurrency cap 5 (`P1-3`)
@@ -225,6 +200,25 @@ pub async fn process_plan_turn_job(
     executor: Option<&dyn OutcomeTurnExecutor>,
 ) -> Result<(), DbError> {
     let repo = OutcomeRepo::new(pool.clone());
+    // A job may be replayed after its transaction committed but before acknowledgment.
+    let original = if let Some(tid) = turn_id {
+        let (turn, owner, _) = repo
+            .get_turn_with_thread_info(tid)
+            .await?
+            .ok_or_else(botseat_core::outcome::OutcomeErrors::outcome_not_found)?;
+        if owner != outcome_id {
+            return Err(botseat_core::outcome::OutcomeErrors::invalid_request(
+                "Mismatched Outcome turn",
+            )
+            .into());
+        }
+        if matches!(turn.status.as_str(), "completed" | "cancelled") {
+            return Ok(());
+        }
+        Some(turn)
+    } else {
+        None
+    };
     if !repo.try_claim_thread_turn_slot(turn_id).await? {
         return Err(DbError::Core(botseat_core::CoreError::unavailable(
             "planner_concurrency_limit",
@@ -240,7 +234,23 @@ pub async fn process_plan_turn_job(
             actor_id: actor_id.to_owned(),
             access_mode: "research_readonly".to_owned(),
         };
-        match exec.execute_plan_turn(&ctx).await {
+        let result = exec.execute_plan_turn(&ctx).await;
+        let result = if plan_mode == "triage"
+            && result.is_ok()
+            && repo
+                .get_outcome(outcome_id)
+                .await?
+                .as_ref()
+                .is_some_and(botseat_db::repos::outcome::triage::can_classify)
+        {
+            Err(DbError::Core(botseat_core::CoreError::unavailable(
+                "triage_incomplete",
+                "Planner did not classify the intake",
+            )))
+        } else {
+            result
+        };
+        match result {
             Ok(outcome_res) => {
                 let mut tx = pool.begin().await?;
                 OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
@@ -263,19 +273,17 @@ pub async fn process_plan_turn_job(
             Err(err) => {
                 let mut tx = pool.begin().await?;
                 OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
-                if let Some(tid) = turn_id {
-                    let _ = OutcomeRepo::update_turn_in_tx(
-                        &mut tx,
-                        tid,
-                        "failed",
-                        &json!({
-                            "planMode": plan_mode,
-                            "accessMode": "research_readonly",
-                            "error": err.to_string(),
-                        }),
-                    )
-                    .await;
+                if plan_mode == "triage" {
+                    botseat_db::repos::outcome::triage::record_failure(&mut tx, outcome_id).await?;
                 }
+                if let Some(turn) = original {
+                    // Keep owner input and the plan mode intact across queue retries.
+                    let mut payload = turn.payload;
+                    payload["error"] = json!(err.to_string());
+                    OutcomeRepo::update_turn_in_tx(&mut tx, turn.id, "failed", &payload).await?;
+                }
+                OutcomeRepo::recompute_standard_outcome_status_in_tx(&mut tx, outcome_id, actor_id)
+                    .await?;
                 tx.commit().await?;
                 Err(err)
             }
@@ -285,6 +293,9 @@ pub async fn process_plan_turn_job(
         // when no Spec 007 `OutcomeTurnExecutor` is injected.
         let mut tx = pool.begin().await?;
         OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
+        if plan_mode == "triage" {
+            botseat_db::repos::outcome::triage::record_failure(&mut tx, outcome_id).await?;
+        }
         if let Some(tid) = turn_id {
             let _ = OutcomeRepo::update_turn_in_tx(
                 &mut tx,

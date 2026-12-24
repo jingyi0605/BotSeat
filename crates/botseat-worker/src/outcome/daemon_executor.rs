@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use botseat_core::enums::{
-    ContractRevisionStatus, DecisionStatus, EvidenceCredibility, JobQueueName, OutcomeKind,
-    OutcomeOutputKind, OutcomeThreadRole, ReviewResult, VerificationMethod, WorkItemExecutorType,
+    ContractRevisionStatus, DecisionStatus, EvidenceCredibility, JobQueueName, OutcomeOutputKind,
+    OutcomeThreadRole, ReviewResult, VerificationMethod, WorkItemExecutorType,
 };
 use botseat_core::event_topics;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{
-    EnqueueJob, Outcome, OutcomeContractRevision, OutcomeCriterion, OutcomeDecision,
-    OutcomeEvidence, OutcomeReview, OutcomeWorkItem,
+    EnqueueJob, OutcomeContractRevision, OutcomeCriterion, OutcomeDecision, OutcomeEvidence,
+    OutcomeReview, OutcomeWorkItem,
 };
 use botseat_core::outcome::{
     ExistingWorkItemLockInfo, FrozenDecisionOption, OutcomeErrors, OutcomeThreadTurnMode, PlanTask,
@@ -51,6 +51,7 @@ pub struct DaemonOutcomeTurnExecutor {
     plugin_policy_hook: Option<Arc<dyn EnterprisePluginPolicyHook>>,
     internal_server_url: Option<String>,
     control_token: Option<String>,
+    contract_saved: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
     wakeup: Option<WakeupCallback>,
 }
 
@@ -62,6 +63,7 @@ impl DaemonOutcomeTurnExecutor {
             plugin_policy_hook: None,
             internal_server_url: None,
             control_token: None,
+            contract_saved: None,
             wakeup: None,
         }
     }
@@ -78,6 +80,11 @@ impl DaemonOutcomeTurnExecutor {
     ) -> Self {
         self.internal_server_url = Some(internal_server_url);
         self.control_token = control_token;
+        self
+    }
+
+    pub fn with_contract_saved(mut self, callback: Arc<dyn Fn(Uuid) + Send + Sync>) -> Self {
+        self.contract_saved = Some(callback);
         self
     }
 
@@ -113,11 +120,11 @@ impl DaemonOutcomeTurnExecutor {
     }
 }
 
-fn nature_to_str(nature: WorkItemNature) -> &'static str {
-    match nature {
-        WorkItemNature::Action => "action",
-        WorkItemNature::Deliverable => "deliverable",
-    }
+fn outcome_rich_guidance() -> String {
+    format!(
+        "{}\nFor user-facing plan summaries and deliverable content, lead with a brief conclusion. Prefer a chart for comparisons or trends and a table for structured checks when helpful. Use only supplied or verified data. Label simulated values and never invent measurements. Keep titles, criterion statements and structured tool fields plain. Do not change required tool schemas.",
+        crate::spec005::internal_tool_bridge::rich_markdown_guidance(false)
+    )
 }
 
 fn resolve_role_and_mode(plan_mode: &str) -> (OutcomeThreadRole, OutcomeThreadTurnMode) {
@@ -149,7 +156,14 @@ fn outcome_thread_tool_schema(name: &str) -> Value {
                 "goalStatement": { "type": "string" },
                 "deliverables": { "type": "array", "items": { "type": "object" } },
                 "criteria": { "type": "array", "items": { "type": "object" } },
-                "tasks": { "type": "array", "items": { "type": "object" } }
+                "tasks": { "type": "array", "items": {
+                    "type":"object", "properties":{
+                        "key":{"type":"string"},"title":{"type":"string"},"instructions":{"type":"string"},
+                        "executorType":{"type":"string","enum":["agent","human"]},
+                        "dependsOn":{"type":"array","items":{"type":"string"}},
+                        "criterionOrdinals":{"type":"array","items":{"type":"integer","minimum":1}}
+                    }, "required":["key","title","criterionOrdinals"]
+                } }
             },
             "required": ["goalStatement"]
         }),
@@ -167,8 +181,13 @@ fn outcome_thread_tool_schema(name: &str) -> Value {
                 "targetKind": { "type": "string", "enum": ["todo", "standard", "tracked", "scheduled_once", "explore_idea", "note"] },
                 "title": { "type": "string" },
                 "description": { "type": "string" },
-                "botId": { "type": "string" },
-                "splitItems": { "type": "array", "items": { "type": "object" } }
+                "dueAt": { "type":"string", "format":"date-time" },
+                "scheduledAt": { "type":"string", "format":"date-time" },
+                "splitItems": { "type": "array", "items": { "type": "object", "properties": {
+                    "kind":{"type":"string","enum":["todo","standard","tracked","scheduled_once","explore_idea","note"]},
+                    "title":{"type":"string"}, "description":{"type":"string"},
+                    "dueAt":{"type":"string","format":"date-time"}, "scheduledAt":{"type":"string","format":"date-time"}
+                }, "required":["kind","title"] } }
             },
             "required": ["strategy"]
         }),
@@ -213,7 +232,9 @@ struct PlanTurnToolHandler {
     role: OutcomeThreadRole,
     mode: OutcomeThreadTurnMode,
     outcome_status: String,
+    revision: i32,
     executed_tools: Arc<Mutex<Vec<String>>>,
+    contract_saved: Option<Arc<dyn Fn(Uuid) + Send + Sync>>,
     wakeup: Option<WakeupCallback>,
 }
 
@@ -305,14 +326,21 @@ impl CustomToolHandler for PlanTurnToolHandler {
                     .cloned()
                     .unwrap_or_else(|| json!([]));
                 let raw_tasks = args.get("tasks").cloned().unwrap_or_else(|| json!([]));
-                let tasks: Vec<PlanTask> = serde_json::from_value(raw_tasks).unwrap_or_default();
+                let tasks: Vec<PlanTask> = serde_json::from_value(raw_tasks).map_err(|e| {
+                    OutcomeErrors::invalid_request(format!("Invalid plan tasks: {e}"))
+                })?;
+                if tasks.is_empty() && self.mode == OutcomeThreadTurnMode::ContractPlan {
+                    return Err(OutcomeErrors::invalid_request(
+                        "An executable contract needs at least one task",
+                    ));
+                }
 
                 let now = Utc::now();
                 let rev = OutcomeContractRevision {
                     id: new_uuid_v7(),
                     outcome_id: self.outcome_id,
                     revision: next_rev_num,
-                    status: ContractRevisionStatus::Draft,
+                    status: ContractRevisionStatus::PendingApproval,
                     plan_mode: "contract_plan".to_owned(),
                     goal_statement: goal_statement.clone(),
                     deliverables,
@@ -393,32 +421,13 @@ impl CustomToolHandler for PlanTurnToolHandler {
                 }
 
                 for (idx, task) in tasks.iter().enumerate() {
-                    let wi = OutcomeWorkItem {
-                        id: new_uuid_v7(),
-                        outcome_id: self.outcome_id,
-                        contract_revision_id: rev.id,
-                        ordinal: (idx as i32) + 1,
-                        plan_key: task.key.clone(),
-                        bot_id: task.bot_id.or(outcome.lead_bot_id),
-                        executor_type: task.executor_type,
-                        kind: nature_to_str(task.nature).to_owned(),
-                        title: task.title.clone(),
-                        instructions: task.instructions.clone(),
-                        status: "queued".to_owned(),
-                        status_reason: None,
-                        progress: 0,
-                        retry_count: 0,
-                        depends_on: json!(task.depends_on),
-                        required_isolation_rank: 0,
-                        target_computer_id: None,
-                        desktop_required: false,
-                        working_directory: None,
-                        scheduled_at: task.start_at,
-                        started_at: None,
-                        completed_at: None,
-                        created_at: now,
-                        updated_at: now,
-                    };
+                    let wi = OutcomeRepo::planned_work_item(
+                        task,
+                        &rev,
+                        idx as i32 + 1,
+                        outcome.lead_bot_id,
+                        now,
+                    );
                     OutcomeRepo::insert_work_item_in_tx(&mut tx, &wi)
                         .await
                         .map_err(|e| e.to_core_error())?;
@@ -451,6 +460,9 @@ impl CustomToolHandler for PlanTurnToolHandler {
                 tx.commit()
                     .await
                     .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
+                if let Some(cb) = &self.contract_saved {
+                    cb(self.outcome_id);
+                }
                 if let Some(cb) = &self.wakeup {
                     cb();
                 }
@@ -542,32 +554,13 @@ impl CustomToolHandler for PlanTurnToolHandler {
                         continue;
                     }
                     inserted += 1;
-                    let wi = OutcomeWorkItem {
-                        id: new_uuid_v7(),
-                        outcome_id: self.outcome_id,
-                        contract_revision_id: rev.id,
-                        ordinal: base_ordinal + (inserted as i32),
-                        plan_key: task.key.clone(),
-                        bot_id: task.bot_id.or(outcome.lead_bot_id),
-                        executor_type: task.executor_type,
-                        kind: nature_to_str(task.nature).to_owned(),
-                        title: task.title.clone(),
-                        instructions: task.instructions.clone(),
-                        status: "queued".to_owned(),
-                        status_reason: None,
-                        progress: 0,
-                        retry_count: 0,
-                        depends_on: json!(task.depends_on),
-                        required_isolation_rank: 0,
-                        target_computer_id: None,
-                        desktop_required: false,
-                        working_directory: None,
-                        scheduled_at: task.start_at,
-                        started_at: None,
-                        completed_at: None,
-                        created_at: now,
-                        updated_at: now,
-                    };
+                    let wi = OutcomeRepo::planned_work_item(
+                        task,
+                        &rev,
+                        base_ordinal + inserted as i32,
+                        outcome.lead_bot_id,
+                        now,
+                    );
                     OutcomeRepo::insert_work_item_in_tx(&mut tx, &wi)
                         .await
                         .map_err(|e| e.to_core_error())?;
@@ -608,200 +601,22 @@ impl CustomToolHandler for PlanTurnToolHandler {
                 json!({ "outcomes": items }).to_string()
             }
             "ClassifyOutcome" => {
-                let strategy = args
-                    .get("strategy")
-                    .and_then(Value::as_str)
-                    .unwrap_or("single_convert");
-                let mut tx = self
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
-                OutcomeRepo::lock_outcome_in_tx(&mut tx, self.outcome_id)
-                    .await
-                    .map_err(|e| e.to_core_error())?;
-                let mut source = OutcomeRepo::get_outcome_in_tx(&mut tx, self.outcome_id)
-                    .await
-                    .map_err(|e| e.to_core_error())?
-                    .ok_or_else(OutcomeErrors::outcome_not_found)?;
-
-                let resp_json = if strategy == "single_convert" {
-                    let raw_kind = args
-                        .get("targetKind")
-                        .or_else(|| args.get("target_kind"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            OutcomeErrors::invalid_request("single_convert requires targetKind")
-                        })?;
-                    let tk: OutcomeKind = raw_kind.parse().map_err(|_| {
-                        OutcomeErrors::invalid_request(format!("Invalid targetKind '{raw_kind}'"))
-                    })?;
-                    source.kind = tk;
-                    source.status = match tk {
-                        OutcomeKind::Todo => "open".to_owned(),
-                        OutcomeKind::Standard => "draft".to_owned(),
-                        OutcomeKind::Tracked => "running".to_owned(),
-                        OutcomeKind::ScheduledOnce => "scheduled".to_owned(),
-                        OutcomeKind::ExploreIdea => "draft".to_owned(),
-                        OutcomeKind::Note => "active".to_owned(),
-                    };
-                    if let Some(t) = args
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        source.title = t.to_owned();
-                    }
-                    if let Some(bid) = args
-                        .get("botId")
-                        .or_else(|| args.get("bot_id"))
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                    {
-                        source.lead_bot_id = Some(bid);
-                    }
-                    if let Some(obj) = source.metadata.as_object_mut() {
-                        obj.insert("triageStatus".to_owned(), json!("classified"));
-                        if let Some(d) = args.get("description").and_then(Value::as_str) {
-                            obj.insert("description".to_owned(), json!(d));
-                        }
-                        if let Some(s) = args.get("scheduledAt").and_then(Value::as_str) {
-                            obj.insert("scheduledAt".to_owned(), json!(s));
-                        }
-                    }
-                    let updated = OutcomeRepo::save_outcome_in_tx(&mut tx, &source, None)
-                        .await
-                        .map_err(|e| e.to_core_error())?;
-                    OutcomeRepo::emit_outcome_event_in_tx(
-                        &mut tx,
-                        &OutcomeEventMeta {
-                            internal_topic: event_topics::OUTCOME_STATUS_CHANGED,
-                            outcome_id: self.outcome_id,
-                            contract_revision: Some(updated.current_contract_revision),
-                            work_item_id: None,
-                            run_id: None,
-                            actor_id: &self.actor_id,
-                            correlation_id: None,
-                            idempotency_key: None,
-                            payload: json!({
-                                "strategy": "single_convert",
-                                "kind": updated.kind.as_str(),
-                                "status": updated.status,
-                            }),
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_core_error())?;
-                    json!({
-                        "strategy": "single_convert",
-                        "outcomeId": updated.id,
-                        "kind": updated.kind.as_str(),
-                        "status": updated.status,
-                        "title": updated.title,
-                    })
-                } else if strategy == "split_from_note" {
-                    let split_items = args
-                        .get("splitItems")
-                        .or_else(|| args.get("split_items"))
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    if split_items.is_empty() {
-                        return Err(OutcomeErrors::invalid_request(
-                            "split_from_note requires at least one split item",
-                        ));
-                    }
-                    let now = Utc::now();
-                    let mut child_ids = Vec::with_capacity(split_items.len());
-                    for item in &split_items {
-                        let raw_kind = item.get("kind").and_then(Value::as_str).unwrap_or("todo");
-                        let tk: OutcomeKind = raw_kind.parse().map_err(|_| {
-                            OutcomeErrors::invalid_request(format!(
-                                "Invalid split item kind '{raw_kind}'"
-                            ))
-                        })?;
-                        let title = item
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                OutcomeErrors::invalid_request("Split item requires title")
-                            })?;
-                        let bid = item
-                            .get("botId")
-                            .or_else(|| item.get("bot_id"))
-                            .and_then(Value::as_str)
-                            .and_then(|s| Uuid::parse_str(s).ok());
-                        let status = match tk {
-                            OutcomeKind::Todo => "open",
-                            OutcomeKind::Standard => "draft",
-                            OutcomeKind::Tracked => "running",
-                            OutcomeKind::ScheduledOnce => "scheduled",
-                            OutcomeKind::ExploreIdea => "draft",
-                            OutcomeKind::Note => "active",
-                        };
-                        let cid = new_uuid_v7();
-                        let child = Outcome {
-                            id: cid,
-                            owner_id: source.owner_id.clone(),
-                            owner_user_id: source.owner_user_id.clone(),
-                            enterprise_id: source.enterprise_id.clone(),
-                            kind: tk,
-                            status: status.to_owned(),
-                            urgency: "normal".to_owned(),
-                            executor: if bid.is_some() { "bot" } else { "human" }.to_owned(),
-                            lead_bot_id: bid.or(source.lead_bot_id),
-                            channel_id: source.channel_id,
-                            title: title.to_owned(),
-                            summary: item
-                                .get("description")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            revision: 1,
-                            current_contract_revision: 0,
-                            due_at: None,
-                            accepted_at: None,
-                            brief_cache: None,
-                            metadata: json!({
-                                "parentOutcomeId": source.id,
-                                "description": item.get("description"),
-                                "scheduledAt": item.get("scheduledAt"),
-                            }),
-                            created_at: now,
-                            updated_at: now,
-                            archived_at: None,
-                        };
-                        OutcomeRepo::insert_outcome_in_tx(&mut tx, &child)
-                            .await
-                            .map_err(|e| e.to_core_error())?;
-                        child_ids.push(cid);
-                    }
-                    if let Some(obj) = source.metadata.as_object_mut() {
-                        obj.insert("triageStatus".to_owned(), json!("split"));
-                    }
-                    let _ = OutcomeRepo::save_outcome_in_tx(&mut tx, &source, None)
-                        .await
-                        .map_err(|e| e.to_core_error())?;
-                    json!({
-                        "strategy": "split_from_note",
-                        "sourceOutcomeId": source.id,
-                        "childOutcomeIds": child_ids,
-                    })
-                } else {
-                    return Err(OutcomeErrors::invalid_request(
-                        "strategy must be 'single_convert' or 'split_from_note'",
-                    ));
-                };
-
-                tx.commit()
-                    .await
-                    .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
+                let input = serde_json::from_value(args.clone())
+                    .map_err(|e| OutcomeErrors::invalid_request(e.to_string()))?;
+                let (source, children) = botseat_db::repos::outcome::triage::classify(
+                    &self.pool,
+                    self.outcome_id,
+                    self.revision,
+                    input,
+                )
+                .await
+                .map_err(|e| e.to_core_error())?;
                 if let Some(cb) = &self.wakeup {
                     cb();
                 }
-                resp_json.to_string()
+                json!({"strategy":args["strategy"],"outcomeId":source.id,"sourceOutcomeId":source.id,
+                    "kind":source.kind,"title":source.title,"status":source.status,
+                    "childOutcomeIds":children.iter().map(|item|item.id).collect::<Vec<_>>()}).to_string()
             }
             "SavePlanAdvice" => {
                 let advice = args
@@ -1760,7 +1575,9 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             role,
             mode,
             outcome_status: outcome.status.clone(),
+            revision: outcome.revision,
             executed_tools: Arc::clone(&executed_tools),
+            contract_saved: self.contract_saved.clone(),
             wakeup: self.wakeup.clone(),
         });
 
@@ -1798,7 +1615,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             ..AgentTurnConfig::default()
         };
 
-        let prompt = format!(
+        let mut prompt = format!(
             "Outcome ID: {}\nTitle: {}\nKind: {}\nStatus: {}\nPlan Mode: {}\nMetadata: {}\n\nUse the allowed Outcome tools to complete this {} turn.",
             outcome.id,
             outcome.title,
@@ -1808,6 +1625,38 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
             outcome.metadata,
             ctx.plan_mode
         );
+
+        let owner_input = if let Some(turn_id) = ctx.turn_id {
+            let (turn, id, turn_role) = repo
+                .get_turn_with_thread_info(turn_id)
+                .await?
+                .ok_or_else(OutcomeErrors::outcome_not_found)?;
+            if id != ctx.outcome_id || turn_role != role {
+                return Err(OutcomeErrors::invalid_request("Mismatched Outcome turn").into());
+            }
+            turn.payload
+                .get("text")
+                .or_else(|| turn.payload.get("prompt"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if mode != OutcomeThreadTurnMode::Triage
+            && let Some(text) = &owner_input
+        {
+            prompt.push_str(&format!("\nOwner request: {text}"));
+        }
+        if mode != OutcomeThreadTurnMode::Triage {
+            prompt.push('\n');
+            prompt.push_str(&outcome_rich_guidance());
+        }
+        if mode == OutcomeThreadTurnMode::ContractPlan {
+            prompt.push_str("\nRead the current contract and the owner request. Save a proposed contract via SaveOutcomeContract with a goalStatement, required criteria (statement, required), and executable tasks. Each task needs a unique key, title, instructions and criterionOrdinals referring to the 1-based criteria. Cover all required criteria. Use the assigned bot. Never approve the contract.");
+        }
+        if mode == OutcomeThreadTurnMode::Triage {
+            prompt.push_str(&format!("\nIntake time {}. Interpret relative dates in the supplied timeZone when present. Call ClassifyOutcome exactly once. Use single_convert with targetKind for one intent. Use split_from_note with splitItems for independent intents. Choose todo for a personal action or reminder, standard for a deliverable delegated to a Bot, note for information, explore_idea for an idea, scheduled_once for a Bot job at a specified time. Include a concise title in the original language. Preserve explicit deadlines as RFC3339 dueAt. Use scheduledAt and description for scheduled_once. Do not invent dates, execute work, or assume unavailable attachment content.",outcome.created_at));
+        }
 
         let turn_res = agent_loop
             .run_turn(&cfg, &prompt, None, None, CancellationToken::new())
@@ -1823,6 +1672,7 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
                 "planMode": ctx.plan_mode,
                 "accessMode": ctx.access_mode,
                 "role": role.as_str(),
+                "text": owner_input,
                 "summary": turn_res.final_text,
                 "stepsExecuted": turn_res.steps_executed,
                 "toolsUsed": tools_used,
@@ -1847,7 +1697,10 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
         let (owner_user_id, bot_instructions, bot_model, inserted_run) = if let Some(bid) = bot_id {
             let bot = Spec005BotRepo::new(self.pool.clone()).get_bot(bid).await?;
             let (owner, instr, model, epoch) = match bot {
-                Some(b) => {
+                Some(b)
+                    if b.owner_user_id == outcome.owner_id
+                        && b.status == botseat_core::enums::BotStatus::Active =>
+                {
                     let m = b
                         .inference_config
                         .as_ref()
@@ -1856,7 +1709,12 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
                         .map(str::to_owned);
                     (b.owner_user_id, b.instructions, m, b.ownership_epoch)
                 }
-                None => (outcome.owner_id.clone(), String::new(), None, 1),
+                _ => {
+                    return Err(OutcomeErrors::outcome_bot_required(
+                        "Assigned Bot is no longer available to the Outcome owner",
+                    )
+                    .into());
+                }
             };
             let mut run =
                 build_running_run(run_id, bid, epoch, "outcome_work_item", None, None, None);
@@ -1915,8 +1773,9 @@ impl OutcomeTurnExecutor for DaemonOutcomeTurnExecutor {
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| "outcome-worker".to_owned()),
             system_prompt: Some(format!(
-                "{}\n\nYou are executing an approved Outcome work item. Use ReportOutcomeProgress and ProduceOutput to deliver verifiable results.",
-                bot_instructions
+                "{}\n\nYou are executing an approved Outcome work item. Use ReportOutcomeProgress and ProduceOutput to deliver verifiable results.\n{}",
+                bot_instructions,
+                outcome_rich_guidance()
             )),
             ..AgentTurnConfig::default()
         };

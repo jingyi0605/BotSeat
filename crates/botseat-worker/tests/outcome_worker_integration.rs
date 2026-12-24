@@ -41,6 +41,13 @@ impl OutcomeTurnExecutor for RunningStubExecutor {
         &self,
         ctx: &OutcomeTurnContext,
     ) -> Result<TurnExecutionOutcome, DbError> {
+        if ctx.plan_mode == "contract_plan" && ctx.actor_id == "unavailable-test" {
+            return Err(botseat_core::CoreError::unavailable(
+                "model_unavailable",
+                "Model unavailable",
+            )
+            .into());
+        }
         Ok(TurnExecutionOutcome {
             status: "completed".to_owned(),
             payload: json!({
@@ -1018,4 +1025,151 @@ async fn outcome_worker_p1_5_periodic_tick_and_p2_2_symlink_escape() {
         let escaped = repo.get_output(escape_out_id).await.unwrap().unwrap();
         assert!(escaped.asset_sha256.is_none());
     }
+}
+
+#[tokio::test]
+async fn free_text_intake_requires_real_classification_and_schedules_each_goal_once() {
+    use botseat_db::repos::outcome::triage::classify;
+    let pool = setup_worker_pool().await;
+    let owner = "intake-owner";
+    let bot = seed_owner_and_bot(&pool, owner, "Planner").await;
+    let repo = OutcomeRepo::new(pool.clone());
+    let now = Utc::now();
+    let id = new_uuid_v7();
+    let text = "Call the supplier and prepare a market report";
+    let note = Outcome {
+        id,
+        owner_id: owner.to_owned(),
+        owner_user_id: Some(owner.to_owned()),
+        enterprise_id: None,
+        kind: OutcomeKind::Note,
+        status: "active".into(),
+        urgency: "normal".into(),
+        executor: "human".into(),
+        lead_bot_id: Some(bot),
+        channel_id: None,
+        title: text.into(),
+        summary: None,
+        revision: 1,
+        current_contract_revision: 0,
+        due_at: None,
+        accepted_at: None,
+        brief_cache: None,
+        metadata: json!({"triageStatus":"pending","intakeRawText":text}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    repo.insert_outcome(&note).await.unwrap();
+    let handler = OutcomeQueueHandler::new(
+        pool.clone(),
+        "triage-test".into(),
+        TempDir::new().unwrap().path().to_owned(),
+        None,
+    )
+    .with_executor(Arc::new(RunningStubExecutor));
+    let job = JobQueueRepo::new(pool.clone())
+        .enqueue(&EnqueueJob::new(
+            JobQueueName::Outcome,
+            json!({"kind":"triage","outcomeId":id,"actorId":owner}),
+        ))
+        .await
+        .unwrap();
+    // A model that replies without invoking ClassifyOutcome must leave a retryable note.
+    assert!(handler.handle(&job).await.is_err());
+    let failed = repo.get_outcome(id).await.unwrap().unwrap();
+    assert_eq!(failed.metadata["triageStatus"], "failed");
+    let split = || {
+        serde_json::from_value(json!({"strategy":"split_from_note","splitItems":[
+            {"kind":"todo","title":"Call supplier","dueAt":"2027-01-02T03:00:00Z"},
+            {"kind":"standard","title":"Market report","botId":new_uuid_v7()}
+        ]}))
+        .unwrap()
+    };
+    assert!(classify(&pool, id, 1, split()).await.is_err());
+    let (source, items) = classify(&pool, id, failed.revision, split()).await.unwrap();
+    assert_eq!(source.metadata["intakeRawText"], text);
+    assert_eq!(source.metadata["triageStatus"], "split");
+    assert_eq!(items[0].status, "open");
+    assert!(items[0].due_at.is_some());
+    assert_eq!(items[1].lead_bot_id, Some(bot));
+    assert_eq!(items[1].status, "planning");
+    assert_eq!(items[1].metadata["parentOutcomeId"], json!(id));
+    let threads = repo.list_threads_for_outcome(items[1].id).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    let turns = repo.list_turns_for_thread(threads[0].id).await.unwrap();
+    assert_eq!(turns[0].payload["planMode"], "contract_plan");
+    assert_eq!(turns[0].status, "queued");
+    assert!(
+        process_plan_turn_job(
+            &pool,
+            items[1].id,
+            Some(turns[0].id),
+            "contract_plan",
+            "unavailable-test",
+            Some(&RunningStubExecutor)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        repo.get_outcome(items[1].id).await.unwrap().unwrap().status,
+        "draft"
+    );
+    let failed_plan = repo.get_turn(turns[0].id).await.unwrap().unwrap();
+    assert_eq!(failed_plan.status, "failed");
+    assert_eq!(failed_plan.payload["trigger"], "triage");
+    handler.handle(&job).await.unwrap();
+    assert!(classify(&pool, id, source.revision, split()).await.is_err());
+    assert_eq!(repo.list_outcomes_by_owner(owner).await.unwrap().len(), 3);
+    let second = Outcome {
+        id: new_uuid_v7(),
+        ..note
+    };
+    repo.insert_outcome(&second).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    botseat_db::repos::outcome::memory_sync::sync_note_library_in_tx(&mut tx, &second)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (single, _) = classify(
+        &pool,
+        second.id,
+        1,
+        serde_json::from_value(json!({
+            "strategy":"single_convert","targetKind":"standard","title":"Prepare report"
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(single.id, second.id);
+    assert_eq!(single.status, "planning");
+    let retired: bool = sqlx::query_scalar(
+        "SELECT trashed_at IS NOT NULL FROM library_entries WHERE owner_id=$1 AND dedupe_key=$2",
+    )
+    .bind(owner)
+    .bind(format!("note:{}", second.id))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(retired);
+    let foreign_bot = seed_owner_and_bot(&pool, "triage-other", "Other").await;
+    let (goal, rev) = seed_approved_outcome(&pool, owner, bot, "owner check").await;
+    let mut task = make_work_item(goal, rev, foreign_bot, 1, "one", "action", "queued", None);
+    assert!(repo.insert_work_item(&task).await.is_err());
+    task.bot_id = Some(bot);
+    task.executor_type = WorkItemExecutorType::Human;
+    task.kind = "human_action".into();
+    repo.insert_work_item(&task).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let card = OutcomeRepo::mark_human_card_started_in_tx(&mut tx, task.id, owner)
+        .await
+        .unwrap();
+    assert_eq!(card.started_by.as_deref(), Some(owner));
+    let resumed = OutcomeRepo::mark_human_card_started_in_tx(&mut tx, task.id, owner)
+        .await
+        .unwrap();
+    assert_eq!(resumed.started_at, card.started_at);
+    tx.commit().await.unwrap();
 }

@@ -1,13 +1,17 @@
 //! Repository operations for `outcome_work_items`, `outcome_human_action_cards`,
 //! `outcome_human_receipts`, `outcome_outputs`, work-threads listing, and transcripts.
 
-use botseat_core::enums::HumanReceiptStatus;
+use botseat_core::enums::{HumanReceiptStatus, WorkItemExecutorType};
+use botseat_core::ids::new_uuid_v7;
+use botseat_core::models::OutcomeContractRevision;
 use botseat_core::models::{
     OutcomeHumanActionCard, OutcomeHumanReceipt, OutcomeOutput, OutcomeWorkItem,
 };
+use botseat_core::outcome::{PlanTask, WorkItemNature};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use serde_json::json;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -48,10 +52,80 @@ pub struct WorkTranscriptItem {
 }
 
 impl OutcomeRepo {
+    /// Materialize the same initial task state for planner, chat, and owner-approved plans.
+    pub fn planned_work_item(
+        task: &PlanTask,
+        rev: &OutcomeContractRevision,
+        ordinal: i32,
+        default_bot: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> OutcomeWorkItem {
+        OutcomeWorkItem {
+            id: new_uuid_v7(),
+            outcome_id: rev.outcome_id,
+            contract_revision_id: rev.id,
+            ordinal,
+            plan_key: task.key.trim().to_owned(),
+            bot_id: task.bot_id.or(default_bot),
+            executor_type: task.executor_type,
+            kind: match (task.executor_type, task.nature) {
+                (WorkItemExecutorType::Human, _) => "human_action",
+                (_, WorkItemNature::Action) => "action",
+                (_, WorkItemNature::Deliverable) => "deliverable",
+            }
+            .to_owned(),
+            title: task.title.trim().to_owned(),
+            instructions: task.instructions.clone(),
+            status: if task.executor_type == WorkItemExecutorType::Human {
+                "ready"
+            } else {
+                "queued"
+            }
+            .to_owned(),
+            status_reason: None,
+            progress: 0,
+            retry_count: 0,
+            depends_on: json!(task.depends_on),
+            required_isolation_rank: 0,
+            target_computer_id: None,
+            desktop_required: false,
+            working_directory: None,
+            scheduled_at: task.start_at,
+            started_at: None,
+            completed_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+    pub async fn validate_work_item_bot_in_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        outcome_id: Uuid,
+        bot_id: Option<Uuid>,
+    ) -> Result<(), DbError> {
+        // Both chat tools and the planner can supply a task-specific Bot.
+        if let Some(bot_id) = bot_id {
+            let owned = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM outcomes o JOIN bots b ON b.owner_user_id = o.owner_id
+                 WHERE o.id = $1 AND b.id = $2 AND b.status = 'active')",
+            )
+            .bind(outcome_id)
+            .bind(bot_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !owned {
+                return Err(botseat_core::outcome::OutcomeErrors::outcome_bot_required(
+                    "Work item requires an active Bot owned by the Outcome owner",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
     pub async fn insert_work_item_in_tx(
         tx: &mut Transaction<'_, Postgres>,
         item: &OutcomeWorkItem,
     ) -> Result<(), DbError> {
+        Self::validate_work_item_bot_in_tx(tx, item.outcome_id, item.bot_id).await?;
         sqlx::query(
             r#"
             INSERT INTO outcome_work_items (

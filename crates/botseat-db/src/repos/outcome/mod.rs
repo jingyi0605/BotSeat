@@ -4,10 +4,12 @@
 pub mod auto_accept;
 pub mod decisions;
 pub mod inbox;
+pub mod memory_sync;
 pub mod recovery;
 pub mod reviews;
 pub mod revisions;
 pub mod threads;
+pub mod triage;
 pub mod work_items;
 
 use botseat_core::enums::{ContractRevisionStatus, OutcomeKind, WorkItemExecutorType};

@@ -35,9 +35,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
-use crate::outcome::memory_sync::{sync_note_library_in_tx, sync_note_memory_in_tx};
 use crate::outcome::owner::{load_task_policy, outcome_summary_json, require_outcome_owner};
 use crate::state::AppState;
+use botseat_db::repos::outcome::triage::{Classification, Target, classify};
 
 // ============================================================================
 // Tool Request Envelope (`POST /api/v0/outcomes/tools` & internal worker calls)
@@ -374,131 +374,51 @@ pub async fn execute_outcome_tool_with_context(
             description,
             split_items,
         } => {
-            let mut tx = state.pool.begin().await?;
-            OutcomeRepo::lock_outcome_in_tx(&mut tx, outcome_id).await?;
-            let mut source = OutcomeRepo::get_outcome_in_tx(&mut tx, outcome_id)
-                .await?
-                .ok_or_else(|| ApiError::from(OutcomeErrors::outcome_not_found()))?;
-            if source.owner_id != actor_user_id {
-                return Err(ApiError::from(OutcomeErrors::outcome_acceptance_forbidden(
-                    "Owner mismatch",
-                )));
-            }
-
-            if strategy == "single_convert" {
-                let tk = target_kind.ok_or_else(|| {
-                    ApiError::from(OutcomeErrors::invalid_request(
-                        "single_convert requires targetKind",
-                    ))
-                })?;
-                source.kind = tk;
-                // Req 1.2: intake-recognized `todo` MUST enter `open` directly, not `suggested`!
-                source.status = match tk {
-                    OutcomeKind::Todo => "open".to_owned(),
-                    OutcomeKind::Standard => "draft".to_owned(),
-                    OutcomeKind::Tracked => "running".to_owned(),
-                    OutcomeKind::ScheduledOnce => "scheduled".to_owned(),
-                    OutcomeKind::ExploreIdea => "draft".to_owned(),
-                    OutcomeKind::Note => "active".to_owned(),
-                };
-                if let Some(t) = title {
-                    source.title = t;
-                }
-                if bot_id.is_some() {
-                    source.lead_bot_id = bot_id;
-                }
-                if let Some(obj) = source.metadata.as_object_mut() {
-                    obj.insert("triageStatus".to_owned(), json!("classified"));
-                    if let Some(s) = scheduled_at {
-                        obj.insert("scheduledAt".to_owned(), json!(s));
-                    }
-                    if let Some(d) = description {
-                        obj.insert("description".to_owned(), json!(d));
-                    }
-                }
-                let updated = OutcomeRepo::save_outcome_in_tx(&mut tx, &source, None).await?;
-                sync_note_memory_in_tx(&mut tx, &updated).await?;
-                sync_note_library_in_tx(&mut tx, &updated).await?;
-                tx.commit().await?;
-                state.wakeup.notify();
-                return Ok(json!({
-                    "strategy": "single_convert",
-                    "outcome": outcome_summary_json(&updated),
-                }));
-            }
-
-            if strategy == "split_from_note" {
-                if split_items.is_empty() {
-                    return Err(ApiError::from(OutcomeErrors::invalid_request(
-                        "split_from_note requires at least one split item",
-                    )));
-                }
-                let now = Utc::now();
-                let mut children = Vec::with_capacity(split_items.len());
-                for item in split_items {
-                    let cid = new_uuid_v7();
-                    let status = match item.kind {
-                        OutcomeKind::Todo => "open",
-                        OutcomeKind::Standard => "draft",
-                        OutcomeKind::Tracked => "running",
-                        OutcomeKind::ScheduledOnce => "scheduled",
-                        OutcomeKind::ExploreIdea => "draft",
-                        OutcomeKind::Note => "active",
-                    };
-                    let child = Outcome {
-                        id: cid,
-                        owner_id: source.owner_id.clone(),
-                        owner_user_id: source.owner_user_id.clone(),
-                        enterprise_id: source.enterprise_id.clone(),
-                        kind: item.kind,
-                        status: status.to_owned(),
-                        urgency: "normal".to_owned(),
-                        executor: if item.bot_id.is_some() {
-                            "bot"
-                        } else {
-                            "human"
-                        }
-                        .to_owned(),
-                        lead_bot_id: item.bot_id.or(source.lead_bot_id),
-                        channel_id: source.channel_id,
-                        title: item.title.trim().to_owned(),
-                        summary: item.description.clone(),
-                        revision: 1,
-                        current_contract_revision: 0,
+            let source = target_outcome.ok_or_else(OutcomeErrors::outcome_not_found)?;
+            let input = match strategy.as_str() {
+                "single_convert" => Classification::SingleConvert {
+                    target: Target {
+                        kind: target_kind
+                            .ok_or_else(|| OutcomeErrors::invalid_request("Missing targetKind"))?,
+                        title,
+                        description,
+                        bot_id,
+                        scheduled_at,
                         due_at: None,
-                        accepted_at: None,
-                        brief_cache: None,
-                        metadata: json!({
-                            "parentOutcomeId": source.id,
-                            "description": item.description,
-                            "scheduledAt": item.scheduled_at,
-                            "syncToMemory": item.sync_to_memory.unwrap_or(false),
-                        }),
-                        created_at: now,
-                        updated_at: now,
-                        archived_at: None,
-                    };
-                    OutcomeRepo::insert_outcome_in_tx(&mut tx, &child).await?;
-                    sync_note_memory_in_tx(&mut tx, &child).await?;
-                    sync_note_library_in_tx(&mut tx, &child).await?;
-                    children.push(outcome_summary_json(&child));
+                        sync_to_memory: None,
+                    },
+                },
+                "split_from_note" => Classification::SplitFromNote {
+                    items: split_items
+                        .into_iter()
+                        .map(|item| Target {
+                            kind: item.kind,
+                            title: Some(item.title),
+                            description: item.description,
+                            bot_id: item.bot_id,
+                            scheduled_at: item.scheduled_at,
+                            due_at: None,
+                            sync_to_memory: item.sync_to_memory,
+                        })
+                        .collect(),
+                },
+                _ => {
+                    return Err(
+                        OutcomeErrors::invalid_request("Unknown classification strategy").into(),
+                    );
                 }
-                if let Some(obj) = source.metadata.as_object_mut() {
-                    obj.insert("triageStatus".to_owned(), json!("split"));
-                }
-                let updated_src = OutcomeRepo::save_outcome_in_tx(&mut tx, &source, None).await?;
-                tx.commit().await?;
-                state.wakeup.notify();
-                return Ok(json!({
-                    "strategy": "split_from_note",
-                    "sourceOutcome": outcome_summary_json(&updated_src),
-                    "children": children,
-                }));
+            };
+            let (updated, children) =
+                classify(&state.pool, outcome_id, source.revision, input).await?;
+            state.wakeup.notify();
+            if children.is_empty() {
+                Ok(json!({"strategy":strategy,"outcome":outcome_summary_json(&updated)}))
+            } else {
+                Ok(
+                    json!({"strategy":strategy,"sourceOutcome":outcome_summary_json(&updated),
+                    "children":children.iter().map(outcome_summary_json).collect::<Vec<_>>() }),
+                )
             }
-
-            Err(ApiError::from(OutcomeErrors::invalid_request(
-                "strategy must be 'single_convert' or 'split_from_note'",
-            )))
         }
 
         OutcomeToolCall::SavePlan {
@@ -581,6 +501,12 @@ pub async fn execute_outcome_tool_with_context(
                     let k = t.key.trim();
                     if let Some(ex) = existing_by_key.get(k) {
                         if ex.status == "queued" {
+                            OutcomeRepo::validate_work_item_bot_in_tx(
+                                &mut tx,
+                                outcome_id,
+                                t.bot_id.or(outcome.lead_bot_id),
+                            )
+                            .await?;
                             sqlx::query(
                                 r#"
                                 UPDATE outcome_work_items
@@ -602,42 +528,13 @@ pub async fn execute_outcome_tool_with_context(
                         next_ord += 1;
                         OutcomeRepo::insert_work_item_in_tx(
                             &mut tx,
-                            &OutcomeWorkItem {
-                                id: new_uuid_v7(),
-                                outcome_id,
-                                contract_revision_id: rev.id,
-                                ordinal: next_ord,
-                                plan_key: k.to_owned(),
-                                bot_id: t.bot_id.or(outcome.lead_bot_id),
-                                executor_type: t.executor_type,
-                                kind: match t.executor_type {
-                                    WorkItemExecutorType::Human => "human_action".to_owned(),
-                                    _ => match t.nature {
-                                        WorkItemNature::Action => "action".to_owned(),
-                                        WorkItemNature::Deliverable => "deliverable".to_owned(),
-                                    },
-                                },
-                                title: t.title.trim().to_owned(),
-                                instructions: t.instructions.clone(),
-                                status: if t.executor_type == WorkItemExecutorType::Human {
-                                    "ready".to_owned()
-                                } else {
-                                    "queued".to_owned()
-                                },
-                                status_reason: None,
-                                progress: 0,
-                                retry_count: 0,
-                                depends_on: json!(t.depends_on),
-                                required_isolation_rank: 0,
-                                target_computer_id: None,
-                                desktop_required: false,
-                                working_directory: None,
-                                scheduled_at: t.start_at,
-                                started_at: None,
-                                completed_at: None,
-                                created_at: now,
-                                updated_at: now,
-                            },
+                            &OutcomeRepo::planned_work_item(
+                                t,
+                                &rev,
+                                next_ord,
+                                outcome.lead_bot_id,
+                                now,
+                            ),
                         )
                         .await?;
                     }

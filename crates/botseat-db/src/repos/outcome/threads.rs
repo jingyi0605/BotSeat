@@ -247,7 +247,7 @@ impl OutcomeRepo {
                 SET status = 'running',
                     updated_at = now()
                 WHERE id = $1
-                  AND status IN ('queued', 'awaiting_runtime', 'running')
+                  AND status IN ('queued', 'awaiting_runtime', 'running', 'failed')
                 "#,
             )
             .bind(tid)

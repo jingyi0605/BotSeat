@@ -563,6 +563,11 @@ pub fn render_rich_output_guidance(
         return String::new();
     }
 
+    rich_markdown_guidance(include_html_preview)
+}
+
+/// Shared schema for rich Markdown rendered by chat and outcome detail.
+pub(crate) fn rich_markdown_guidance(include_html_preview: bool) -> String {
     let mut sections = vec![
         "<rich_output_guidance>".to_owned(),
         "BotSeat renders rich visual blocks directly inside your Markdown reply. Proactively use them whenever presenting numeric comparisons, trends, proportions, KPI summaries, or structured status/budget tables—even if the user did not explicitly ask for a chart or table. Always include a concise text conclusion before or after the visual block.".to_owned(),
