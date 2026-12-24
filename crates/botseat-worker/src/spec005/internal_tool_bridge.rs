@@ -231,7 +231,7 @@ pub fn build_internal_tool_plan(ctx: &InternalToolTurnContext) -> InternalToolPl
     }
     let computer_control_cat = InternalToolCategory {
         id: "computer_control",
-        description: "Request human takeover of the cloud computer (request_box_help), propose private LAN firewall rules (UpdateComputerNetworkPolicy), or list connected host machines (ListMachines).".to_owned(),
+        description: "Request human takeover of the cloud computer (request_box_help), propose private LAN firewall rules (UpdateComputerNetworkPolicy), or list the user's paired personal host devices such as Mac/Windows/mobile (ListMachines — separate from your built-in cloud computer sandbox).".to_owned(),
         tools: computer_control_tools,
     };
 
@@ -335,7 +335,10 @@ pub fn render_platform_tool_guidance(
     }
     if has_sandbox_tools {
         lines.push(
-            "- `browser`: Control the cloud computer sandbox browser (navigate, DOM snapshot, click, type, take screenshot).".to_owned(),
+            "- `browser`: Control your cloud computer's Chromium browser via all 18 `browser_*` CDP tools (navigate, DOM snapshot, click, type, tabs, screenshot, JS execution).".to_owned(),
+        );
+        lines.push(
+            "- `desktop`: Capture screenshots (`Screenshot`) and run mouse/keyboard/app GUI actions (`Computer`) on your cloud computer's XFCE desktop.".to_owned(),
         );
     }
 

@@ -1002,7 +1002,7 @@ impl Default for AgentTurnConfig {
             context_window_limit: None,
             compaction_reserve_tokens: 16_000,
             requested_max_output_tokens: None,
-            max_steps: 16,
+            max_steps: 32,
             system_prompt: None,
             initial_messages: Vec::new(),
             allowed_tools: None,
@@ -1476,6 +1476,47 @@ impl NativeAgentLoop {
             {
                 messages.push(AgentTurnMessage::new("system", reminder));
                 continue;
+            }
+        }
+
+        // If the turn exhausted `max_steps` while still executing tools (common in multi-step
+        // browser/desktop research), run one final tool-free wrap-up turn so the gathered findings
+        // are summarized for the user instead of failing with `empty_agent_reply`.
+        if final_text.trim().is_empty()
+            && !sent_to_user_in_turn
+            && !cancel.is_cancelled()
+            && steps_executed >= cfg.max_steps
+        {
+            messages.push(AgentTurnMessage::new(
+                "system",
+                "Tool step limit reached for this turn. Do not call any more tools; provide a clear final response summarizing what you accomplished and gathered so far.",
+            ));
+            if let Ok(wrap_out) = self
+                .model
+                .next_turn(&ModelTurnInput {
+                    messages: messages.clone(),
+                    available_tools: Vec::new(),
+                    max_output_tokens: cfg.requested_max_output_tokens,
+                })
+                .await
+            {
+                steps_executed += 1;
+                if let Some(txt) = wrap_out.assistant_text
+                    && !txt.trim().is_empty()
+                {
+                    final_text = txt.clone();
+                    messages.push(AgentTurnMessage::new("assistant", txt.clone()));
+                    sequence += 1;
+                    self.settle_run_item(
+                        None,
+                        cfg.run_id,
+                        sequence,
+                        RunItemKind::AgentMessage,
+                        "completed",
+                        json!({ "text": txt }),
+                    )
+                    .await;
+                }
             }
         }
 

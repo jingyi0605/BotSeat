@@ -203,7 +203,10 @@ impl DaemonBotRunExecutor {
                     task_target_computer_id: None,
                     bot_required_isolation_rank: bot.required_isolation_rank,
                     task_required_isolation_rank: 0,
-                    desktop_required: false,
+                    // Non-headless bots always resolve their assigned/default cloud computer so
+                    // sandbox shell, browser, and on-demand desktop tools are available; X11/XFCE
+                    // itself is still started lazily by `botseat-computer` only when GUI/VNC is used.
+                    desktop_required: true,
                     expected_policy_revision: None,
                     enterprise_hub_reachable: true,
                     computers: &computers,
