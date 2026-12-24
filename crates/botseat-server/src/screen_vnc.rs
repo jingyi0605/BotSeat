@@ -63,6 +63,7 @@ pub struct PendingVncTicket {
     pub expected_origin: Option<String>,
     pub upstream_ws_url: String,
     pub control_check_url: String,
+    pub control_token: Option<String>,
     pub control_id: Option<String>,
     pub generation: Option<u64>,
     pub issued_at: Instant,
@@ -82,6 +83,7 @@ pub trait VncControlAuthorizer: Send + Sync {
     async fn check_may_input(
         &self,
         control_check_url: &str,
+        control_token: Option<&str>,
         bot_id: &str,
         control_id: Option<&str>,
         generation: Option<u64>,
@@ -123,6 +125,7 @@ impl VncControlAuthorizer for HttpVncControlAuthorizer {
     async fn check_may_input(
         &self,
         control_check_url: &str,
+        control_token: Option<&str>,
         _bot_id: &str,
         control_id: Option<&str>,
         generation: Option<u64>,
@@ -134,7 +137,10 @@ impl VncControlAuthorizer for HttpVncControlAuthorizer {
             "controlId": control_id,
             "generation": generation,
         }));
-        if let Some(tok) = &self.control_token {
+        let effective_token = control_token
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.control_token.as_deref().filter(|s| !s.is_empty()));
+        if let Some(tok) = effective_token {
             req = req.bearer_auth(tok);
         }
         match req.send().await {
@@ -144,10 +150,32 @@ impl VncControlAuthorizer for HttpVncControlAuthorizer {
                         ControlAuthDecision::Allowed
                     }
                     Ok(_) => ControlAuthDecision::DeniedReadOnly,
-                    Err(_) => ControlAuthDecision::AuthChannelError,
+                    Err(err) => {
+                        tracing::warn!(
+                            url = %control_check_url,
+                            error = %err,
+                            "VNC control check returned invalid JSON"
+                        );
+                        ControlAuthDecision::AuthChannelError
+                    }
                 }
             }
-            Ok(_) | Err(_) => ControlAuthDecision::AuthChannelError,
+            Ok(resp) => {
+                tracing::warn!(
+                    url = %control_check_url,
+                    status = %resp.status(),
+                    "VNC control check rejected by computer control plane"
+                );
+                ControlAuthDecision::AuthChannelError
+            }
+            Err(err) => {
+                tracing::warn!(
+                    url = %control_check_url,
+                    error = %err,
+                    "VNC control check request failed"
+                );
+                ControlAuthDecision::AuthChannelError
+            }
         }
     }
 
@@ -250,6 +278,7 @@ impl ScreenVncProxy {
         request_origin: Option<&str>,
         upstream_ws_url: String,
         control_check_url: String,
+        control_token: Option<String>,
         viewer_password: String,
         control_id: Option<String>,
         generation: Option<u64>,
@@ -275,6 +304,7 @@ impl ScreenVncProxy {
             expected_origin: normalize_vnc_origin(request_origin),
             upstream_ws_url,
             control_check_url,
+            control_token,
             control_id,
             generation,
             issued_at: now,
@@ -615,6 +645,7 @@ impl ScreenVncProxy {
                         // if client disconnects (`C-4`).
                         let auth_fut = self.authorizer.check_may_input(
                             &ticket.control_check_url,
+                            ticket.control_token.as_deref(),
                             &ticket.bot_id,
                             ticket.control_id.as_deref(),
                             ticket.generation,
@@ -705,4 +736,61 @@ pub struct ViewerSlotGuard {
     pub conn_id: String,
     pub cancel: CancellationToken,
     pub proxy_conns_removed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn http_authorizer_prefers_per_ticket_control_token_over_global_none() {
+        let app = Router::new().route(
+            "/v1/screens/bot-1/control",
+            post(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok());
+                if auth == Some("Bearer per-computer-secret") {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({ "allowed": true })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({ "error": "unauthorized" })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("http://{addr}/v1/screens/bot-1/control");
+        let auth = HttpVncControlAuthorizer::new(None);
+
+        assert_eq!(
+            auth.check_may_input(
+                &url,
+                Some("per-computer-secret"),
+                "bot-1",
+                Some("ctrl-1"),
+                Some(1)
+            )
+            .await,
+            ControlAuthDecision::Allowed
+        );
+        assert_eq!(
+            auth.check_may_input(&url, None, "bot-1", Some("ctrl-1"), Some(1))
+                .await,
+            ControlAuthDecision::AuthChannelError
+        );
+    }
 }

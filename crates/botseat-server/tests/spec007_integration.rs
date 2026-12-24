@@ -58,6 +58,7 @@ impl VncControlAuthorizer for ChaosAuthorizer {
     async fn check_may_input(
         &self,
         _url: &str,
+        _control_token: Option<&str>,
         _bot_id: &str,
         _control_id: Option<&str>,
         _generation: Option<u64>,
@@ -575,6 +576,7 @@ async fn vnc_proxy_cumulative_backpressure_disconnects_slow_viewer_1013() {
             None,
             format!("ws://{flood_addr}/flood"),
             "http://127.0.0.1:1/unused".into(),
+            None,
             "pw123456".into(),
             None,
             None,
@@ -1183,4 +1185,142 @@ async fn network_policy_cas_bot_two_stage_approval_and_multi_computer_lifecycle_
     .unwrap();
     assert_eq!(v3_val["skippedStale"].as_array().unwrap().len(), 1);
     let _ = (ComputerLifecycleState::Ready, ComputerRole::Dedicated);
+}
+
+#[tokio::test]
+async fn default_computer_auto_seeding_is_idempotent_and_respects_space_and_provider_guards() {
+    assert!(
+        std::env::var("TEST_DATABASE_URL").is_ok(),
+        "TEST_DATABASE_URL must be set (run via `bash scripts/test-db.sh -p botseat-server --test spec007_integration`)"
+    );
+    let pool = common::create_isolated_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+    cfg.computer_base_url = Some("http://computer:8790".to_owned());
+    cfg.computer_control_token = Some("compose-shared-token".to_owned());
+    cfg.computer_name = Some("Bundled Cloud Computer".to_owned());
+    cfg.computer_viewer_port_base = Some(6400);
+
+    // 1. Enterprise space MUST NEVER auto-seed a personal default computer.
+    let mut ent_cfg = cfg.clone();
+    ent_cfg.space_env.space_type = botseat_core::SpaceType::Enterprise;
+    assert!(
+        botseat_server::ensure_default_computer_seeded(&pool, &ent_cfg, "u-ent")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. SandboxProviderKind::None MUST NEVER auto-seed a computer.
+    let mut none_cfg = cfg.clone();
+    none_cfg.space_env.sandbox_provider = botseat_core::SandboxProviderKind::None;
+    assert!(
+        botseat_server::ensure_default_computer_seeded(&pool, &none_cfg, "u-none")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Before any local owner exists (AuthMode::Required), startup seeding is a clean no-op.
+    assert!(
+        botseat_server::ensure_default_computer_seeded_for_personal_owner(&pool, &cfg)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. First owner setup (`POST /api/v0/auth/setup`) automatically seeds the default computer
+    //    so `GET /api/v0/execution-environments` is ready out of the box.
+    let state = AppState::new(
+        pool.clone(),
+        cfg.clone(),
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    );
+    let app = build_app(state);
+    let mut setup_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v0/auth/setup")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::ORIGIN, "http://127.0.0.1:8787")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "owner", "password": "StrongPassword123!" }).to_string(),
+        ))
+        .unwrap();
+    setup_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            51234,
+        ))));
+    let setup_resp = app.clone().oneshot(setup_req).await.unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::OK);
+    let setup_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(setup_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let token = setup_val["token"].as_str().unwrap().to_owned();
+
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v0/execution-environments")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_val: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let comps = list_val["computers"].as_array().unwrap();
+    assert_eq!(comps.len(), 1);
+    assert_eq!(comps[0]["name"], "Bundled Cloud Computer");
+    assert_eq!(comps[0]["endpointUrl"], "http://computer:8790");
+    assert_eq!(comps[0]["isDefault"], true);
+    assert_eq!(comps[0]["status"], "ready");
+    assert_eq!(comps[0]["viewerPortBase"], 6400);
+    assert_eq!(comps[0]["capabilities"]["autoSeeded"], true);
+
+    // 5. Encrypted token stored in DB decrypts cleanly back to the configured token,
+    //    and re-running startup seeding is strictly idempotent.
+    let seeded_id: uuid::Uuid = comps[0]["id"].as_str().unwrap().parse().unwrap();
+    let db_comp = botseat_db::ComputersRepo::new(pool.clone())
+        .get_by_id(seeded_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let decrypted = botseat_db::decrypt_secret(
+        &cfg.auth_secret,
+        db_comp.control_token_enc.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(decrypted).unwrap(),
+        "compose-shared-token"
+    );
+
+    assert!(
+        botseat_server::ensure_default_computer_seeded_for_personal_owner(&pool, &cfg)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let all_rows = botseat_db::ComputersRepo::new(pool.clone())
+        .list_all()
+        .await
+        .unwrap();
+    assert_eq!(all_rows.len(), 1);
 }

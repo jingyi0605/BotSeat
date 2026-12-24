@@ -12,9 +12,11 @@ use axum::Json;
 use axum::extract::{Extension, Path, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use botseat_core::enums::ComputerRole;
 use botseat_core::event_topics;
 use botseat_core::execution_env::BotEnvironmentMode;
 use botseat_core::models::NewEvent;
+use botseat_core::sandbox::SandboxCapabilitiesMetadata;
 use botseat_db::{ComputersRepo, EventLogRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,21 +58,21 @@ pub async fn post_vnc_ticket(
     // Strict Bot ownership check (`P1-1`): never issue VNC tickets for another user's bot!
     let mut binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
     binding.computer_id = req.computer_id.or(binding.computer_id);
-    let (computer_base, control_token) = resolve_owned_computer(&state, &auth, binding).await?;
+    let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
     let control_check_url = format!(
         "{}/v1/screens/{bot_id}/control",
-        computer_base.trim_end_matches('/')
+        resolved.base_url.trim_end_matches('/')
     );
 
     // Query trusted computer control plane `/v1/screens/:botId` to discover viewerPort & viewerPassword.
     let screen_url = format!(
         "{}/v1/screens/{bot_id}",
-        computer_base.trim_end_matches('/')
+        resolved.base_url.trim_end_matches('/')
     );
     let client = reqwest::Client::new();
     let mut http_req = client.get(&screen_url);
-    if let Some(tok) = control_token.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
         http_req = http_req.bearer_auth(tok);
     }
     let resp = http_req.send().await.map_err(|e| {
@@ -99,6 +101,7 @@ pub async fn post_vnc_ticket(
                 "Computer screen response missing viewerPort",
             )
         })?;
+    let reported_slot = data.get("slot").and_then(|v| v.as_u64());
     let viewer_password = data
         .get("viewerPassword")
         .and_then(|v| v.as_str())
@@ -111,11 +114,13 @@ pub async fn post_vnc_ticket(
         })?
         .to_owned();
 
-    let host = url::Url::parse(&computer_base)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "127.0.0.1".to_owned());
-    let upstream_ws_url = format!("ws://{host}:{viewer_port}");
+    let upstream_ws_url = resolve_upstream_vnc_ws_url(
+        &resolved.base_url,
+        resolved.viewer_host.as_deref(),
+        resolved.viewer_port_base,
+        viewer_port,
+        reported_slot,
+    );
 
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
@@ -128,6 +133,7 @@ pub async fn post_vnc_ticket(
             origin,
             upstream_ws_url,
             control_check_url,
+            resolved.control_token,
             viewer_password,
             req.control_id,
             req.generation,
@@ -183,15 +189,46 @@ pub async fn post_screen_takeover(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
-    let (computer_base, control_token) = resolve_owned_computer(&state, &auth, binding).await?;
+    let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
     let url = format!(
         "{}/v1/screens/{bot_id}/takeover",
-        computer_base.trim_end_matches('/')
+        resolved.base_url.trim_end_matches('/')
     );
     let client = reqwest::Client::new();
     let mut req = client.post(&url).json(&body);
-    if let Some(tok) = control_token.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ApiError::unavailable("computer_unreachable", e.to_string()))?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let data: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": "invalid_upstream_json" }));
+    Ok((status, Json(data)).into_response())
+}
+
+/// `POST /api/bots/{bot_id}/screen/clipboard`
+pub async fn post_screen_clipboard(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
+    let resolved = resolve_owned_computer(&state, &auth, binding).await?;
+
+    let url = format!(
+        "{}/v1/screens/{bot_id}/clipboard",
+        resolved.base_url.trim_end_matches('/')
+    );
+    let client = reqwest::Client::new();
+    let mut req = client.post(&url).json(&body);
+    if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
         req = req.bearer_auth(tok);
     }
     let resp = req
@@ -237,11 +274,11 @@ pub async fn post_computer_handoff(
 
     // Forward takeover/release to computer control plane when configured.
     let mut control_result = json!(null);
-    if let Ok((base, control_token)) = resolve_owned_computer(&state, &auth, binding).await {
+    if let Ok(resolved) = resolve_owned_computer(&state, &auth, binding).await {
         let active = req.action == "takeover";
         let url = format!(
             "{}/v1/screens/{}/takeover",
-            base.trim_end_matches('/'),
+            resolved.base_url.trim_end_matches('/'),
             req.bot_id
         );
         let client = reqwest::Client::new();
@@ -251,7 +288,7 @@ pub async fn post_computer_handoff(
             "generation": req.generation,
             "force": active,
         }));
-        if let Some(tok) = control_token.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
             http_req = http_req.bearer_auth(tok);
         }
         if let Ok(resp) = http_req.send().await
@@ -331,11 +368,59 @@ async fn verify_bot_ownership(
     })
 }
 
+const DEFAULT_CONTAINER_VIEWER_PORT_BASE: u64 = 6200;
+const DEFAULT_CONTAINER_VIEWER_PORT_SPAN: u64 = 100;
+
+struct ResolvedComputerEndpoint {
+    base_url: String,
+    control_token: Option<String>,
+    viewer_host: Option<String>,
+    viewer_port_base: Option<u16>,
+}
+
+fn resolve_upstream_vnc_ws_url(
+    computer_base: &str,
+    viewer_host: Option<&str>,
+    viewer_port_base: Option<u16>,
+    reported_viewer_port: u64,
+    reported_slot: Option<u64>,
+) -> String {
+    let host = viewer_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            url::Url::parse(computer_base)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+
+    let port = match viewer_port_base.filter(|&p| p > 0) {
+        Some(base) => {
+            if let Some(slot) = reported_slot {
+                u64::from(base).saturating_add(slot)
+            } else if (DEFAULT_CONTAINER_VIEWER_PORT_BASE
+                ..DEFAULT_CONTAINER_VIEWER_PORT_BASE + DEFAULT_CONTAINER_VIEWER_PORT_SPAN)
+                .contains(&reported_viewer_port)
+            {
+                u64::from(base)
+                    .saturating_add(reported_viewer_port - DEFAULT_CONTAINER_VIEWER_PORT_BASE)
+            } else {
+                reported_viewer_port
+            }
+        }
+        None => reported_viewer_port,
+    };
+
+    format!("ws://{host}:{port}")
+}
+
 async fn resolve_owned_computer(
     state: &AppState,
     auth: &AuthContext,
     binding: ScreenBinding,
-) -> ApiResult<(String, Option<String>)> {
+) -> ApiResult<ResolvedComputerEndpoint> {
     let unassigned = || {
         ApiError::not_found(
             "computer_not_assigned",
@@ -359,20 +444,29 @@ async fn resolve_owned_computer(
                 "Authenticated user does not own this computer",
             ));
         }
-        let token = c
-            .control_token_enc
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .and_then(|enc| botseat_db::decrypt_secret(&state.config.auth_secret, enc).ok())
-            .and_then(|raw| String::from_utf8(raw).ok())
-            .or_else(|| state.config.computer_control_token.clone());
-        return Ok((c.base_url, token));
+        return Ok(endpoint_from_computer(state, c));
+    }
+    if binding.mode == BotEnvironmentMode::DefaultShared {
+        let repo = ComputersRepo::new(state.pool.clone());
+        if let Some(default_comp) = repo
+            .list_for_owner(&auth.user_id, auth.enterprise_id.as_deref())
+            .await?
+            .into_iter()
+            .find(|c| c.role == ComputerRole::Default)
+        {
+            return Ok(endpoint_from_computer(state, default_comp));
+        }
     }
     if let Some(base) = &state.config.computer_base_url {
         if binding.mode != BotEnvironmentMode::DefaultShared {
             return Err(unassigned());
         }
-        return Ok((base.clone(), state.config.computer_control_token.clone()));
+        return Ok(ResolvedComputerEndpoint {
+            base_url: base.clone(),
+            control_token: state.config.computer_control_token.clone(),
+            viewer_host: None,
+            viewer_port_base: state.config.computer_viewer_port_base,
+        });
     }
     let has_computers: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM computers
@@ -389,6 +483,29 @@ async fn resolve_owned_computer(
         "computer_not_configured",
         "No virtual computer endpoint is configured",
     ))
+}
+
+fn endpoint_from_computer(
+    state: &AppState,
+    c: botseat_core::models::Computer,
+) -> ResolvedComputerEndpoint {
+    let token = c
+        .control_token_enc
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .and_then(|enc| botseat_db::decrypt_secret(&state.config.auth_secret, enc).ok())
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .or_else(|| state.config.computer_control_token.clone());
+    let meta: SandboxCapabilitiesMetadata =
+        serde_json::from_value(c.capabilities.clone()).unwrap_or_default();
+    ResolvedComputerEndpoint {
+        base_url: c.base_url,
+        control_token: token,
+        viewer_host: meta.viewer_host,
+        viewer_port_base: meta
+            .viewer_port_base
+            .or(state.config.computer_viewer_port_base),
+    }
 }
 
 fn map_ticket_error(err: TicketError) -> ApiError {
@@ -411,5 +528,62 @@ fn map_ticket_error(err: TicketError) -> ApiError {
             "vnc_origin_mismatch",
             "WebSocket Origin does not match ticket Origin",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_upstream_vnc_ws_url;
+
+    #[test]
+    fn resolves_default_host_and_port() {
+        assert_eq!(
+            resolve_upstream_vnc_ws_url("http://10.255.0.45:28790", None, None, 6203, Some(3)),
+            "ws://10.255.0.45:6203"
+        );
+    }
+
+    #[test]
+    fn remaps_port_using_slot_without_double_offset() {
+        assert_eq!(
+            resolve_upstream_vnc_ws_url(
+                "http://10.255.0.45:28790",
+                None,
+                Some(6400),
+                6202,
+                Some(2)
+            ),
+            "ws://10.255.0.45:6402"
+        );
+        // Even if the container already advertised 6402 via BOTSEAT_VIEWER_PUBLIC_PORT_BASE,
+        // using slot keeps the resolved port at 6402 (no double offset).
+        assert_eq!(
+            resolve_upstream_vnc_ws_url(
+                "http://10.255.0.45:28790",
+                None,
+                Some(6400),
+                6402,
+                Some(2)
+            ),
+            "ws://10.255.0.45:6402"
+        );
+    }
+
+    #[test]
+    fn remaps_port_without_slot_and_preserves_ephemeral_ports() {
+        assert_eq!(
+            resolve_upstream_vnc_ws_url(
+                "http://10.255.0.45:28790",
+                Some("vnc.internal"),
+                Some(6400),
+                6205,
+                None
+            ),
+            "ws://vnc.internal:6405"
+        );
+        assert_eq!(
+            resolve_upstream_vnc_ws_url("http://127.0.0.1:8790", None, Some(6400), 54321, None),
+            "ws://127.0.0.1:54321"
+        );
     }
 }
