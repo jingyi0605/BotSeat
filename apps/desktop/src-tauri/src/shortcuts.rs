@@ -67,6 +67,7 @@ pub fn default_bindings() -> BTreeMap<String, String> {
         "toggleInspector".to_string(),
         "CmdOrCtrl+Shift+I".to_string(),
     );
+    map.insert("quickCapture".to_string(), "CmdOrCtrl+Shift+G".to_string());
     map.insert("newChat".to_string(), "CmdOrCtrl+N".to_string());
     map.insert("openSettings".to_string(), "CmdOrCtrl+,".to_string());
     map.insert(
@@ -94,6 +95,7 @@ const KNOWN_ACTIONS: &[&str] = &[
     "globalSearch",
     "toggleSidebar",
     "toggleInspector",
+    "quickCapture",
     "newChat",
     "openSettings",
     "stopActiveBranch",

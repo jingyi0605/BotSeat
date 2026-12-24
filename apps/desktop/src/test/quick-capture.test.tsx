@@ -1,0 +1,242 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { QuickCapture, captureDraft } from "../features/outcomes/QuickCapture";
+import { OutcomesView } from "../features/outcomes/OutcomesView";
+import { DemoWorkspaceApi } from "../lib/demo-adapter";
+import { HttpWorkspaceApi } from "../lib/api-client";
+
+async function fixture() {
+  const api = new DemoWorkspaceApi("personal");
+  const bots = (await api.getClientBootstrap()).bots;
+  const props = {
+    open: true,
+    onClose: vi.fn(),
+    onCreated: vi.fn(),
+    onNavigate: vi.fn(),
+    api,
+    bots,
+    pending: 2,
+    paused: false,
+    anchor: null,
+    locale: "en-US" as const,
+  };
+  render(<QuickCapture {...props} />);
+  return { ...props, input: screen.getByRole("textbox") };
+}
+
+describe("Quick capture", () => {
+  it("focuses on open, preserves IME and line breaks and submits the original draft once", async () => {
+    const { input, api, onCreated, onClose } = await fixture();
+    const submit = vi.spyOn(api, "createOutcomeIntake");
+    expect(input).toHaveFocus();
+    expect(screen.getByRole("button", { name: "New Bot" })).toBeVisible();
+    fireEvent.change(input, { target: { value: "Prepare report\nCall supplier" } });
+    expect(screen.queryByRole("button", { name: "New Bot" })).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onCreated).toHaveBeenCalledWith({ outcomeId: (await submit.mock.results[0].value).id });
+    expect(submit).toHaveBeenCalledWith(
+      "Prepare report\nCall supplier",
+      expect.any(String),
+      [],
+      expect.objectContaining({ kind: "auto", botId: "bot-atlas" }),
+    );
+  });
+  it("keeps a failed draft and reuses its request id", async () => {
+    const { input, api, onCreated } = await fixture();
+    const submit = vi.spyOn(api, "createOutcomeIntake").mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(screen.getByRole("button", { name: "New to-do" }));
+    fireEvent.change(input, { target: { value: "Review budget" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    expect(input).toHaveValue("Review budget");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+    expect(submit.mock.calls[0]).toEqual(submit.mock.calls[1]);
+    expect(submit).toHaveBeenCalledWith(
+      "Review budget",
+      expect.any(String),
+      [],
+      expect.objectContaining({ kind: "todo" }),
+    );
+  });
+  it("selects the first mentioned bot and keeps unknown mentions and long text", async () => {
+    const { bots } = await fixture();
+    const body = "a".repeat(450) + " @nobody";
+    const draft = captureDraft("@" + bots[1].name.replace(/\s/g, "") + " " + body, bots);
+    expect(draft.bot.id).toBe(bots[1].id);
+    expect(draft.body).toEqual(body);
+  });
+  it.each([
+    ["Calendar", "calendar"],
+    ["Routines", "routines"],
+    ["Decision Inbox 2", "inbox"],
+    ["Library", "library"],
+  ])("opens %s from the plus menu", async (label, destination) => {
+    const { onNavigate } = await fixture();
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(onNavigate).toHaveBeenCalledWith(destination);
+  });
+  it("routes explicit creation separately from triage", async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ id: "one", status: "active", kind: "note", title: "Test" })),
+    );
+    const api = new HttpWorkspaceApi({
+      baseUrl: "https://example.invalid",
+      getToken: () => null,
+      fetchImpl,
+    });
+    for (const kind of ["standard", "todo", "auto"] as const) {
+      await api.createOutcomeIntake("First\nSecond", "Bot", [], { kind, clientRequestId: kind });
+      expect(fetchImpl).toHaveBeenLastCalledWith(
+        "https://example.invalid/api/v0/outcomes" + (kind === "auto" ? "/intake" : ""),
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining(kind === "auto" ? '"text"' : '"kind":"' + kind + '"'),
+        }),
+      );
+    }
+  });
+});
+
+describe("Goal navigation", () => {
+  it.each([
+    ["zh-CN", ["总览", "全部记录", "待我处理", "日历"]],
+    ["en-US", ["Overview", "All Records", "Needs me", "Calendar"]],
+  ] as const)("keeps only the four goal views in %s", async (locale, labels) => {
+    const api = new DemoWorkspaceApi("personal");
+    vi.spyOn(api, "listOutcomes").mockResolvedValue([]);
+    render(<OutcomesView api={api} enterprisePaused={false} locale={locale} />);
+    const nav = within(screen.getByRole("navigation"));
+    const buttons = nav.getAllByRole("button");
+    expect(buttons.map((button) => button.textContent)).toEqual(labels);
+    for (const button of buttons) {
+      fireEvent.click(button);
+      expect(button).toHaveAttribute("aria-pressed", "true");
+    }
+    await waitFor(() => expect(screen.getAllByRole("textbox")).toHaveLength(1));
+  });
+});
+
+describe("Outcome live API", () => {
+  const baseUrl = "https://example.invalid";
+  const item = {
+    id: "budget",
+    title: "Budget",
+    kind: "standard",
+    revision: 7,
+    status: "running",
+    currentContractRevision: 1,
+  };
+  it("updates an empty goal list on reconnect and window focus without a refresh button", async () => {
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL) => Response.json({ items: [] }));
+    const loads = () => fetchImpl.mock.calls.filter(([url]) => String(url).includes("/outcomes?"));
+    const api = new HttpWorkspaceApi({ baseUrl, getToken: () => null, fetchImpl });
+    render(<OutcomesView api={api} enterprisePaused={false} locale="en-US" />);
+    await waitFor(() => expect(loads()).toHaveLength(1));
+    fireEvent(window, new Event("online"));
+    await waitFor(() => expect(loads()).toHaveLength(2));
+    fireEvent.focus(window);
+    await waitFor(() => expect(loads()).toHaveLength(3));
+  });
+
+  it("requests archived items on every page and forwards opaque cursors unchanged", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const q = new URL(String(input)).searchParams;
+      expect(q.get("includeArchived")).toBe("true");
+      if (!q.has("cursor")) return Response.json({ items: [item], nextCursor: "ab+/==" });
+      expect(q.get("cursor")).toBe("ab+/==");
+      return Response.json({ items: [{ ...item, id: "note", kind: "note", status: "archived" }] });
+    });
+    const api = new HttpWorkspaceApi({ baseUrl, getToken: () => null, fetchImpl });
+    expect((await api.listOutcomes()).map((o) => o.id)).toEqual(["budget", "note"]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+  it("allows approval of the new contract while previous tasks are running", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.search) return Response.json({ items: [item] });
+      if (url.pathname.endsWith("/thread"))
+        return Response.json({ plannerTurns: [], reviewerTurns: [] });
+      if (url.pathname.endsWith("/revisions/2"))
+        return Response.json({
+          revision: { id: "new", revision: 2, status: "pending_approval", goal_statement: "v2" },
+          criteria: [],
+        });
+      if (url.pathname.endsWith("/revisions/1"))
+        return Response.json({ revision: { goal_statement: "v1" }, criteria: [] });
+      if (init?.method === "POST") return Response.json({});
+      return Response.json({
+        ...item,
+        revisionsCount: 2,
+        contractRevision: { id: "old", revision: 1, status: "approved", goalStatement: "v1" },
+        workItems: [
+          {
+            id: "old-item",
+            contractRevisionId: "old",
+            title: "Previous task",
+            status: "running",
+            executorType: "agent",
+          },
+          {
+            id: "new-item",
+            contractRevisionId: "new",
+            title: "New task",
+            status: "queued",
+            executorType: "agent",
+          },
+        ],
+      });
+    });
+    const api = new HttpWorkspaceApi({ baseUrl, getToken: () => null, fetchImpl });
+    render(<OutcomesView api={api} enterprisePaused={false} locale="en-US" />);
+    fireEvent.click(await screen.findByRole("button", { name: /Budget/ }));
+    const button = await screen.findByRole("button", { name: "Yes, approve" });
+    expect(screen.getByText("v1 is still running. Approving switches to v2.")).toBeVisible();
+    expect(screen.queryByText(/Previous task/)).toBeNull();
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(fetchImpl).toHaveBeenCalledWith(
+        baseUrl + "/api/v0/outcomes/budget/revisions/2/approve",
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining('"expectedRevision":7'),
+        }),
+      ),
+    );
+  });
+  it("resolves the server's frozen option id and revision", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("outcome-inbox"))
+        return Response.json({
+          items: [{ outcomeId: item.id, decisionId: "d", contractRevision: 2 }],
+        });
+      return Response.json({
+        ...item,
+        decisions: [
+          {
+            id: "d",
+            problem_summary: "Confirm?",
+            status: "open",
+            options: [{ optionId: "o1", label: "Yes" }],
+          },
+        ],
+      });
+    });
+    const api = new HttpWorkspaceApi({ baseUrl, getToken: () => null, fetchImpl });
+    const [decision] = await api.listDecisions();
+    await api.resolveDecision("d", ["Yes"], undefined, decision);
+    expect(fetchImpl).toHaveBeenLastCalledWith(
+      baseUrl + "/api/v0/decisions/d/resolve",
+      expect.objectContaining({
+        method: "POST",
+        body: expect.stringContaining('"optionId":"o1","expectedContractRevision":2'),
+      }),
+    );
+  });
+});

@@ -17,6 +17,7 @@ export const DEFAULT_IN_APP_SHORTCUTS: Record<string, string> = {
   globalSearch: "CmdOrCtrl+K",
   toggleSidebar: "CmdOrCtrl+\\",
   toggleInspector: "CmdOrCtrl+Shift+I",
+  quickCapture: "CmdOrCtrl+Shift+G",
   newChat: "CmdOrCtrl+N",
   openSettings: "CmdOrCtrl+,",
   stopActiveBranch: "CmdOrCtrl+Shift+.",

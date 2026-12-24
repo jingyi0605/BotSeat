@@ -20,6 +20,7 @@ const SHORTCUT_LABEL_KEYS: Record<string, AppMessageKey> = {
   globalSearch: "shortcutGlobalSearch",
   toggleSidebar: "shortcutToggleSidebar",
   toggleInspector: "shortcutToggleInspector",
+  quickCapture: "captureTitle",
   newChat: "shortcutNewChat",
   openSettings: "shortcutOpenSettings",
   stopActiveBranch: "shortcutStopActiveBranch",

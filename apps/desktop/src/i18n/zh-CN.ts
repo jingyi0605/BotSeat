@@ -322,7 +322,7 @@ export const ZH_CN = {
   captureSubmit: "提交",
   captureLimit: "最多 10 个附件，总计不超过 200 MiB",
   captureNeedsBot: "请先创建可用的机器人",
-  addMenuNewOutcome: "新建交付目标",
+  addMenuNewOutcome: "新建目标",
   calendarTooltip: "日历与例行任务",
   pinBot: "置顶",
   unpinBot: "取消置顶",

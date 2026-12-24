@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MarkdownText, TooltipProvider } from "../components/ui";
 import { ChatView } from "../features/chat/ChatView";
 import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
+import { QuickCapture } from "../features/outcomes/QuickCapture";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginsView } from "../features/workspace/PluginsView";
@@ -219,13 +220,16 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
   it("supports Outcome intake, contract approval, human-action receipt, evidence pre-approval and Decision Inbox", async () => {
     const api = new DemoWorkspaceApi("enterprise");
 
-    render(
+    const { rerender } = render(
       <TooltipProvider>
         <OutcomesView api={api} enterprisePaused={false} />
       </TooltipProvider>,
     );
 
-    // Wait for seeded outcomes
+    // Open the chosen goal from the overview.
+    fireEvent.click(await screen.findByRole("button", { name: "星河 ERP 升级 · Q4 终验交付包" }));
+    // Review opens directly with the decision, evidence and receipt controls.
+    expect(await screen.findByRole("button", { name: "验收通过" })).toBeVisible();
     await screen.findByText("Q4-交付验收报告.pdf");
 
     // 1. Pre-approve L3 evidence and submit human-action receipt
@@ -240,20 +244,43 @@ describe("Spec 012 Task 2.2 — Core Product Journeys", () => {
     await screen.findByText(/回执记录：预算追加 8,200 元已获财务总监签批/);
 
     // 2. Switch to contract_review outcome and approve contract
-    fireEvent.click(screen.getByText("2027 供应商框架协议风险审查"));
-    const approveBtn = await screen.findByRole("button", { name: "批准合同并启动执行" });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" }));
+    fireEvent.click(await screen.findByRole("button", { name: "2027 供应商框架协议风险审查" }));
+    const approveBtn = await screen.findByRole("button", { name: "是，批准" });
     fireEvent.click(approveBtn);
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: "批准合同并启动执行" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "是，批准" })).not.toBeInTheDocument();
     });
 
-    // 3. Create new outcome via intake
-    const intentInput = screen.getByPlaceholderText(/输入新交付目标意图/);
+    // 3. Capture from the plus menu and reopen the saved goal.
+    const onCreated = vi.fn();
+    rerender(
+      <QuickCapture
+        open
+        api={api}
+        locale="zh-CN"
+        bots={(await api.getClientBootstrap()).bots}
+        onCreated={onCreated}
+        onClose={() => {}}
+        onNavigate={() => {}}
+        paused={false}
+        pending={0}
+        anchor={null}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "新建目标" }));
+    const intentInput = screen.getByRole("textbox");
     fireEvent.change(intentInput, { target: { value: "自动整理 Q1 客户续约风险清单" } });
-    fireEvent.click(screen.getByRole("button", { name: "意图接单" }));
-    await waitFor(() => {
-      expect(screen.getAllByText("自动整理 Q1 客户续约风险清单").length).toBeGreaterThanOrEqual(1);
-    });
+    fireEvent.keyDown(intentInput, { key: "Enter" });
+    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+    rerender(
+      <OutcomesView
+        api={api}
+        enterprisePaused={false}
+        initialId={onCreated.mock.calls[0][0].outcomeId}
+      />,
+    );
+    await screen.findByRole("heading", { name: "自动整理 Q1 客户续约风险清单" });
 
     // 4. Decision Inbox resolve & withdraw
     render(

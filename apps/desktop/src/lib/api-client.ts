@@ -501,6 +501,7 @@ export interface WorkspaceApi {
 
   // Spec 005 Chat & Multi-Bot Relay endpoints
   getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot>;
+  createGroup?(name: string, memberBotIds: string[]): Promise<string>;
   getGroupActivityTasks?(channelId: string): Promise<ActivityLogTask[]>;
   listGroupRoutines?(channelId: string): Promise<BotRoutine[]>;
   listGroupLibrary?(channelId: string): Promise<LibraryItem[]>;
@@ -1403,6 +1404,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         ? raw.messages.map((m) => this.normalizeChatMessage(m, channelId))
         : [],
     };
+  }
+
+  async createGroup(name: string, memberBotIds: string[]): Promise<string> {
+    const { channel } = await this.request<{ channel: { id: string } }>("/api/v0/channels", {
+      method: "POST",
+      body: JSON.stringify({ name, memberBotIds }),
+    });
+    return channel.id;
   }
 
   async getGroupMemberBotIds(channelId: string, signal?: AbortSignal): Promise<string[]> {
