@@ -733,6 +733,10 @@ impl Spec010PluginRepo {
         tool_name: &str,
         call_id_hint: Option<&str>,
     ) -> Result<Option<(Uuid, Option<Uuid>)>, DbError> {
+        // A connection can be shared by multiple Bots. The latest call may belong to another owner.
+        let Some(call_id) = call_id_hint.filter(|id| !id.trim().is_empty()) else {
+            return Ok(None);
+        };
         let row = sqlx::query(
             r#"
             SELECT bot_id, run_id
@@ -740,14 +744,12 @@ impl Spec010PluginRepo {
             WHERE connection_id = $1
               AND tool_name = $2
               AND bot_id IS NOT NULL
-              AND ($3::text IS NULL OR call_id = $3)
-            ORDER BY created_at DESC
-            LIMIT 1
+              AND call_id = $3
             "#,
         )
         .bind(connection_id)
         .bind(tool_name)
-        .bind(call_id_hint)
+        .bind(call_id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.and_then(|r| {
@@ -770,7 +772,7 @@ impl Spec010PluginRepo {
         let mut tx = self.pool.begin().await?;
 
         let prev = sqlx::query(
-            "SELECT state, attention FROM plugin_work_items WHERE connection_id = $1 AND external_id = $2",
+            "SELECT * FROM plugin_work_items WHERE connection_id = $1 AND external_id = $2 FOR UPDATE",
         )
         .bind(item.connection_id)
         .bind(&item.external_id)
@@ -780,9 +782,21 @@ impl Spec010PluginRepo {
         let changed = match prev {
             None => true,
             Some(r) => {
-                let prev_state: String = r.try_get("state")?;
-                let prev_att: Option<String> = r.try_get("attention")?;
-                prev_state != item.state || prev_att != item.attention
+                let current = row_to_work_item(&r)?;
+                let version = u64::from(revision);
+                if current.summary["revision"]
+                    .as_u64()
+                    .is_some_and(|n| n > version)
+                    || (current.summary["acknowledgedRevision"].as_u64() == Some(version)
+                        && current.state == item.state
+                        && item.attention.is_some())
+                {
+                    tx.commit().await?;
+                    return Ok((current, false));
+                }
+                current.state != item.state
+                    || current.attention != item.attention
+                    || current.summary["revision"] != item.summary["revision"]
             }
         };
 

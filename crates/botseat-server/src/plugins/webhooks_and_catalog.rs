@@ -234,6 +234,9 @@ pub async fn receive_plugin_webhook(
             attention: reduced.attention.map(|a| a.as_str().to_owned()),
             summary: json!({
                 "title": raw_session.title,
+                "workspace": raw_session.extra.get("workspaceName").and_then(Value::as_str).or(raw_session.scope_id.as_deref()),
+                "detail": raw_session.extra.get("summary").and_then(Value::as_str),
+                "requestRunId": bot_attr.and_then(|(_,run)|run),
                 "revision": reduced.revision,
                 "attribution": if bot_attr.is_some() { "bot" } else { "external" },
                 "agentIconDataUrl": reduced.agent_icon_data_url,

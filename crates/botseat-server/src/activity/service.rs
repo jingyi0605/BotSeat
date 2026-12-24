@@ -31,13 +31,12 @@ pub struct ActivityQuery {
     pub recent_hours: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginWorkQuery {
     pub request_run_id: Option<Uuid>,
     pub outcome_id: Option<Uuid>,
     pub bot_id: Option<Uuid>,
-    #[allow(dead_code)]
     pub include_all: Option<bool>,
     #[allow(dead_code)]
     pub recent_hours: Option<i64>,
@@ -174,34 +173,17 @@ pub async fn get_activity_summary(
         })
         .collect::<Result<_, _>>()?;
 
-    let plugin_work_rows = sqlx::query(
-        r#"
-        SELECT id, connection_id, external_id, bot_id, state, attention, summary, updated_at
-        FROM plugin_work_items
-        WHERE ($1::uuid IS NULL OR bot_id = $1)
-        ORDER BY updated_at DESC
-        LIMIT 50
-        "#,
+    let plugin_work = visible_plugin_work(
+        state,
+        auth,
+        &PluginWorkQuery {
+            bot_id: query.bot_id,
+            ..Default::default()
+        },
+        50,
+        Some(&known),
     )
-    .bind(query.bot_id)
-    .fetch_all(&state.pool)
     .await?;
-
-    let plugin_work: Vec<Value> = plugin_work_rows
-        .iter()
-        .map(|r| -> Result<Value, sqlx::Error> {
-            Ok(json!({
-                "id": r.try_get::<Uuid, _>("id")?,
-                "connectionId": r.try_get::<Uuid, _>("connection_id")?,
-                "externalId": r.try_get::<String, _>("external_id")?,
-                "botId": r.try_get::<Option<Uuid>, _>("bot_id")?,
-                "state": r.try_get::<String, _>("state")?,
-                "attention": r.try_get::<Option<String>, _>("attention")?,
-                "summary": r.try_get::<Value, _>("summary")?,
-                "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
-            }))
-        })
-        .collect::<Result<_, _>>()?;
 
     // Derived Outcome work items (read-time only; never writes derived displayState back to DB)
     let wi_rows = sqlx::query(
@@ -796,71 +778,138 @@ async fn load_tasks_policy(state: &AppState) -> TaskPolicy {
 }
 
 /// `GET /api/v0/plugin-work`
-pub async fn get_plugin_work(state: &AppState, query: &PluginWorkQuery) -> ApiResult<Value> {
-    if query.request_run_id.is_none() && query.outcome_id.is_none() && query.bot_id.is_none() {
+pub async fn get_plugin_work(
+    state: &AppState,
+    auth: &AuthContext,
+    query: &PluginWorkQuery,
+) -> ApiResult<Value> {
+    if !query.include_all.unwrap_or(false)
+        && query.request_run_id.is_none()
+        && query.outcome_id.is_none()
+        && query.bot_id.is_none()
+    {
         return Err(ApiError::bad_request(
             "invalid_query_parameter",
-            "Specify requestRunId or outcomeId",
+            "Specify requestRunId, outcomeId, botId or includeAll",
         ));
     }
+    let items = visible_plugin_work(state, auth, query, 100, None).await?;
+    Ok(json!({ "items": items }))
+}
 
+async fn owns_external_work(state: &AppState, auth: &AuthContext) -> ApiResult<bool> {
+    if state.config.is_enterprise() {
+        return Ok(false);
+    }
+    Ok(IdentityRepo::new(state.pool.clone())
+        .get_local_owner()
+        .await?
+        .is_some_and(|owner| owner.id == auth.user_id))
+}
+
+// The trusted Bot attribution comes from local invocations, never from the external title or scope.
+async fn visible_plugin_work(
+    state: &AppState,
+    auth: &AuthContext,
+    query: &PluginWorkQuery,
+    limit: i64,
+    known: Option<&[String]>,
+) -> ApiResult<Vec<Value>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, connection_id, external_id, agent_type, bot_id, state, attention, summary, updated_at, created_at
-        FROM plugin_work_items
-        WHERE ($1::uuid IS NULL OR bot_id = $1)
-          AND ($2::text IS NULL OR summary->>'requestRunId' = $2)
-          AND ($3::text IS NULL OR summary->>'outcomeId' = $3)
-        ORDER BY updated_at DESC
-        LIMIT 100
+        SELECT w.*, c.plugin_key
+        FROM plugin_work_items w
+        JOIN plugin_connections c ON c.id = w.connection_id
+        LEFT JOIN bots b ON b.id = w.bot_id
+        WHERE ((w.bot_id IS NULL AND $7) OR (b.owner_user_id = $1 AND b.archived_at IS NULL AND b.status <> 'archived'
+          AND (b.space_type <> 'enterprise' OR (b.enterprise_lifecycle = 'active'
+               AND ($2::int IS NULL OR b.ownership_epoch = $2)))))
+          AND ($3::uuid IS NULL OR w.bot_id = $3)
+          AND ($4::text IS NULL OR w.summary->>'requestRunId' = $4)
+          AND ($5::text IS NULL OR w.summary->>'outcomeId' = $5)
+        ORDER BY (w.attention IS NOT NULL) DESC, (w.state = 'working') DESC, w.updated_at DESC, w.id
+        LIMIT $6
         "#,
     )
+    .bind(&auth.user_id)
+    .bind(auth.actor_ownership_epoch)
     .bind(query.bot_id)
     .bind(query.request_run_id.map(|u| u.to_string()))
     .bind(query.outcome_id.map(|u| u.to_string()))
+    .bind(limit)
+    .bind(owns_external_work(state,auth).await?)
     .fetch_all(&state.pool)
     .await?;
 
-    let items: Vec<Value> = rows
-        .iter()
-        .map(|r| -> Result<Value, sqlx::Error> {
-            Ok(json!({
-                "id": r.try_get::<Uuid, _>("id")?,
-                "connectionId": r.try_get::<Uuid, _>("connection_id")?,
-                "externalId": r.try_get::<String, _>("external_id")?,
-                "agentType": r.try_get::<Option<String>, _>("agent_type")?,
-                "botId": r.try_get::<Option<Uuid>, _>("bot_id")?,
-                "state": r.try_get::<String, _>("state")?,
-                "attention": r.try_get::<Option<String>, _>("attention")?,
-                "summary": r.try_get::<Value, _>("summary")?,
-                "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
-                "createdAt": r.try_get::<DateTime<Utc>, _>("created_at")?,
-            }))
-        })
-        .collect::<Result<_, _>>()?;
-
-    Ok(json!({ "items": items }))
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let loaded;
+    let known = match known {
+        Some(known) => known,
+        None => {
+            loaded = load_known_secrets(&state.pool, &state.config.auth_secret).await;
+            &loaded
+        }
+    };
+    let items = rows.iter().map(|r| -> Result<Value, sqlx::Error> {
+        let summary:Value = r.try_get("summary")?;
+        let text = |key:&str, limit| summary[key].as_str().map(|value|mask_line(value,limit,known));
+        Ok(json!({
+            "id": r.try_get::<Uuid, _>("id")?,
+            "connectionId": r.try_get::<Uuid, _>("connection_id")?,
+            "plugin":r.try_get::<String,_>("plugin_key")?,
+            "externalId": r.try_get::<String, _>("external_id")?,
+            "agentType": r.try_get::<Option<String>, _>("agent_type")?.map(|s|mask_line(&s,MAX_TITLE_CHARS,known)),
+            "botId": r.try_get::<Option<Uuid>, _>("bot_id")?,
+            "state": r.try_get::<String, _>("state")?,
+            "attention": r.try_get::<Option<String>, _>("attention")?,
+            "summary":{
+                "title":text("title",MAX_TITLE_CHARS),
+                "workspace":text("workspace",MAX_TITLE_CHARS).or_else(||text("scopeId",MAX_TITLE_CHARS)),
+                "needsMeVisible":summary["needsMeVisible"].as_bool(),
+                "detail":text("detail",MAX_DETAIL_CHARS),
+                "revision":summary["revision"].as_u64(),
+                "acknowledgedRevision":summary["acknowledgedRevision"].as_u64(),
+                "requestRunId":summary["requestRunId"],
+                "outcomeId":summary["outcomeId"],
+                "attribution":summary["attribution"],
+                "agentIconDataUrl":summary["agentIconDataUrl"],
+            },
+            "updatedAt": r.try_get::<DateTime<Utc>, _>("updated_at")?,
+            "createdAt": r.try_get::<DateTime<Utc>, _>("created_at")?,
+        }))
+    }).collect::<Result<_,_>>()?;
+    Ok(items)
 }
 
 /// `POST /api/v0/plugin-work/:workId/acknowledge`
 pub async fn acknowledge_plugin_work(
     state: &AppState,
+    auth: &AuthContext,
     work_id: Uuid,
     revision: u32,
 ) -> ApiResult<Value> {
+    let external = owns_external_work(state, auth).await?;
     let mut tx = state.pool.begin().await?;
     let updated = sqlx::query(
         r#"
-        UPDATE plugin_work_items
-        SET summary = jsonb_set(COALESCE(summary, '{}'::jsonb), '{acknowledgedRevision}', to_jsonb($2::int)),
-            attention = NULL,
-            updated_at = now()
-        WHERE id = $1
-        RETURNING id
+        UPDATE plugin_work_items w
+        SET summary = jsonb_set(w.summary, '{acknowledgedRevision}', to_jsonb($2::bigint)),
+            attention = NULL
+        WHERE w.id = $1 AND ((w.bot_id IS NULL AND $5) OR EXISTS (
+          SELECT 1 FROM bots b WHERE b.id = w.bot_id AND b.owner_user_id = $3 AND b.archived_at IS NULL AND b.status <> 'archived'
+          AND (b.space_type <> 'enterprise' OR (b.enterprise_lifecycle = 'active'
+               AND ($4::int IS NULL OR b.ownership_epoch = $4)))))
+          AND w.summary->'revision' = to_jsonb($2::bigint) AND w.attention IS NOT NULL
+        RETURNING w.id
         "#,
     )
     .bind(work_id)
-    .bind(revision as i32)
+    .bind(i64::from(revision))
+    .bind(&auth.user_id)
+    .bind(auth.actor_ownership_epoch)
+    .bind(external)
     .fetch_optional(&mut *tx)
     .await?;
 

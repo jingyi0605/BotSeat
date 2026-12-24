@@ -443,7 +443,7 @@ async fn external_messaging_dedup_conflict_uncertain_recovery_work_events_and_ap
                 bot_id: Some(bot_id),
                 state: "waiting_owner".to_owned(),
                 attention: Some("question".to_owned()),
-                summary: json!({"title": "PR Review"}),
+                summary: json!({"title": "PR Review", "revision": 1}),
                 updated_at: now,
                 created_at: now,
             },
@@ -454,6 +454,33 @@ async fn external_messaging_dedup_conflict_uncertain_recovery_work_events_and_ap
         .unwrap();
     assert!(changed);
     assert_eq!(wi.state, "waiting_owner");
+
+    // A poll may arrive after an acknowledgement, including an older revision.
+    let mut read = wi.clone();
+    read.attention = None;
+    read.summary["acknowledgedRevision"] = json!(1);
+    repo.upsert_work_item_and_emit_event(&read, "codex-host", 1)
+        .await
+        .unwrap();
+    for version in [1, 0] {
+        let mut replay = wi.clone();
+        replay.summary["revision"] = json!(version);
+        let (saved, changed) = repo
+            .upsert_work_item_and_emit_event(&replay, "codex-host", version)
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert!(saved.attention.is_none());
+        assert_eq!(saved.summary["acknowledgedRevision"], 1);
+    }
+    let mut next = wi;
+    next.summary["revision"] = json!(2);
+    let (saved, changed) = repo
+        .upsert_work_item_and_emit_event(&next, "codex-host", 2)
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(saved.attention.as_deref(), Some("question"));
 
     let window = EventLogRepo::new(pool.clone())
         .read_public_after(0, 50)

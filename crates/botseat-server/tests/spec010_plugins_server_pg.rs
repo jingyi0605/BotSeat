@@ -2506,6 +2506,12 @@ async fn external_drafts_oauth_device_link_file_transfers_bitwarden_and_webhooks
     .await
     .unwrap();
 
+    assert!(
+        repo.find_bot_attribution(dsh_conn_id, "start_session", None)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let wh_body = serde_json::to_vec(&json!({
         "eventId": "ev-dsh-100",
         "createdByTool": "start_session",
@@ -2513,6 +2519,8 @@ async fn external_drafts_oauth_device_link_file_transfers_bitwarden_and_webhooks
         "session": {
             "externalId": "dsh-sess-42",
             "title": "Fix clippy",
+            "scopeId": "test-workspace",
+            "agentType": "Test agent",
             "rawStatus": "waiting_owner",
             "hasPendingQuestion": true,
             "revision": 2
@@ -2588,6 +2596,41 @@ async fn external_drafts_oauth_device_link_file_transfers_bitwarden_and_webhooks
     let dup_val: Value =
         serde_json::from_slice(&to_bytes(dup_wh.into_body(), 1024 * 1024).await.unwrap()).unwrap();
     assert_eq!(dup_val["duplicate"], true);
+
+    let path = "/api/v0/plugin-work?includeAll=true";
+    let (status, feed) = send_json(&app, Method::GET, path, &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let work = &feed["items"][0];
+    assert_eq!(work["plugin"], "dsh-web");
+    assert_eq!(work["agentType"], "Test agent");
+    assert_eq!(work["botId"], json!(bot_id));
+    assert_eq!(work["summary"]["workspace"], "test-workspace");
+    assert_eq!(work["attention"], "question");
+    let ack = format!(
+        "/api/v0/plugin-work/{}/acknowledge",
+        work["id"].as_str().unwrap()
+    );
+    let other = create_user_and_login(&app, "s10-work-reader", "workreader").await;
+    let (_, invisible) = send_json(&app, Method::GET, path, &other, None).await;
+    assert_eq!(invisible["items"], json!([]));
+    for (session, revision, expected) in [
+        (&other, 2, StatusCode::NOT_FOUND),
+        (&cookie, 1, StatusCode::NOT_FOUND),
+        (&cookie, 2, StatusCode::OK),
+    ] {
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            &ack,
+            session,
+            Some(json!({"revision":revision})),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+    let (_, readback) = send_json(&app, Method::GET, path, &cookie, None).await;
+    assert!(readback["items"][0]["attention"].is_null());
+    assert_eq!(readback["items"][0]["summary"]["acknowledgedRevision"], 2);
 
     let ev_window = EventLogRepo::new(app.pool.clone())
         .read_public_after(0, 100)

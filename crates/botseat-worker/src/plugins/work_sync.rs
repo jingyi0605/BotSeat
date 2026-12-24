@@ -93,6 +93,9 @@ impl PluginWorkSyncer {
                 summary: json!({
                     "title": raw.title,
                     "scopeId": raw.scope_id,
+                    "workspace": raw.extra.get("workspaceName").and_then(|v| v.as_str()),
+                    "detail": raw.extra.get("summary").and_then(|v| v.as_str()),
+                    "requestRunId":bot_attr.and_then(|(_,run)|run),
                     "revision": reduced.revision,
                     "attribution": attribution,
                     "needsMeVisible": surface,

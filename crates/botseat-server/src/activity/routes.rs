@@ -68,18 +68,20 @@ pub async fn get_needs_me_handler(
 
 pub async fn get_plugin_work_handler(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(query): Query<PluginWorkQuery>,
 ) -> ApiResult<Response> {
-    Ok(no_store_json(get_plugin_work(&state, &query).await?))
+    Ok(no_store_json(get_plugin_work(&state, &auth, &query).await?))
 }
 
 pub async fn acknowledge_plugin_work_handler(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(work_id): Path<Uuid>,
     Json(req): Json<AcknowledgePluginWorkRequest>,
 ) -> ApiResult<Response> {
     Ok(no_store_json(
-        acknowledge_plugin_work(&state, work_id, req.revision).await?,
+        acknowledge_plugin_work(&state, &auth, work_id, req.revision).await?,
     ))
 }
 
