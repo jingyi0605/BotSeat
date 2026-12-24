@@ -60,6 +60,7 @@ export interface WorkspaceContextValue {
   channelEventSeq: Record<string, number>;
   clearedChannelSeq: Record<string, number>;
   routineEventSeq: number;
+  goalEventSeq: number;
   timeZoneEventSeq: number;
   latestTimeZone: UserTimeZoneView | null;
   setActiveSection: (section: WorkspaceNavSection) => void;
@@ -547,6 +548,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
   const [channelEventSeq, setChannelEventSeq] = useState<Record<string, number>>({});
   const [clearedChannelSeq, setClearedChannelSeq] = useState<Record<string, number>>({});
+  const [goalEventSeq, setGoalEventSeq] = useState(0);
   const [routineEventSeq, setRoutineEventSeq] = useState(0);
   const [timeZoneEventSeq, setTimeZoneEventSeq] = useState(0);
   const [latestTimeZone, setLatestTimeZone] = useState<UserTimeZoneView | null>(null);
@@ -1009,6 +1011,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             }
           }
 
+          if (events.some(({ topic }) => topic.startsWith("goal.") || topic === "plugin_work.changed")) {
+            setGoalEventSeq((n) => n + 1);
+          }
           if (routineChanged) {
             setRoutineEventSeq((n) => n + 1);
           }
@@ -1186,6 +1191,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       channelEventSeq,
       clearedChannelSeq,
       routineEventSeq,
+      goalEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
       setActiveSection,
@@ -1219,6 +1225,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       channelEventSeq,
       clearedChannelSeq,
       routineEventSeq,
+      goalEventSeq,
       timeZoneEventSeq,
       latestTimeZone,
       selectBot,

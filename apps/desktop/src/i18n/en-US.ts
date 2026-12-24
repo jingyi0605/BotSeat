@@ -325,7 +325,6 @@ export const EN_US: Record<AppMessageKey, string> = {
   captureLimit: "Up to 10 files, 200 MiB total",
   captureNeedsBot: "Create an active bot first",
   addMenuNewOutcome: "New goal",
-  calendarTooltip: "Calendar & Routines",
   pinBot: "Pin",
   unpinBot: "Unpin",
   sectionNew: "New section",

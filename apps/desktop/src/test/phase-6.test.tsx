@@ -208,8 +208,8 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
         expect(btn.className).toContain("bs-touch-target");
       }
 
-      // Clicking a navigation action (Routines / Calendar) on mobile (<768px) automatically closes the slide-over drawer
-      fireEvent.click(screen.getByRole("button", { name: "Routines" }));
+      // Clicking a navigation action (Goals) on mobile (<768px) automatically closes the slide-over drawer
+      fireEvent.click(screen.getByRole("button", { name: "Goals" }));
       await waitFor(() => {
         expect(screen.queryByTestId("workspace-sidebar")).toBeNull();
       });
@@ -297,10 +297,10 @@ describe("Phase 6 — Hosted Web Mode, Non-Secure HTTP Compatibility & Mobile 10
       expect(toggleAnchor?.getAttribute("data-desktop-host")).toBe("true");
       expect(toggleAnchor?.getAttribute("data-floating")).toBeNull();
 
-      // Outcome entry is removed from sidebar; top utility bar keeps Search / Calendar / Add without My Bots/Channels split
+      // No brand row; top utility bar keeps Search / Goals / Add without My Bots/Channels split
       expect(screen.queryByText("Outcome")).toBeNull();
       expect(screen.getByRole("button", { name: "Search chats, bots, or files" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Routines" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Goals" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "New" })).toBeTruthy();
       expect(screen.queryByText("My Bots")).toBeNull();
       expect(screen.queryByText("Channels")).toBeNull();

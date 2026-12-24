@@ -19,10 +19,7 @@ import slackLogo from "../assets/apps/slack.svg?url";
 import {
   AlertTriangle,
   BellOff,
-  Blocks,
-  Bot,
   Building2,
-  CalendarDays,
   Check,
   ChevronDown,
   ChevronRight,
@@ -72,6 +69,10 @@ import {
 import { translate, type AppMessageKey } from "../i18n";
 import { ChatView } from "../features/chat/ChatView";
 import { DecisionInboxView } from "../features/outcomes/DecisionInboxView";
+import type { DeepLinkRouteEvent } from "../lib/host-bridge";
+import { usePersonalSpaceName } from "../lib/space-names";
+import { QuickCapture } from "../features/outcomes/QuickCapture";
+import { useGoalBadge } from "../features/outcomes/useGoalBadge";
 import { OutcomesView } from "../features/outcomes/OutcomesView";
 import { AttachmentPreviewModal } from "../features/preview/AttachmentPreviewModal";
 import { RichMarkdown } from "../features/preview/RichMarkdown";
@@ -93,7 +94,6 @@ import {
   matchesShortcutBinding,
   type KeyboardShortcutsView,
 } from "../lib/shortcuts";
-import { usePersonalSpaceName } from "../lib/space-names";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../lib/types";
 import { useAuth } from "../stores/auth";
@@ -677,6 +677,7 @@ export function WorkspaceShell({
     channelEventSeq,
     clearedChannelSeq,
     routineEventSeq,
+    goalEventSeq,
     setActiveSection,
     selectBot,
     selectChannel,
@@ -695,6 +696,28 @@ export function WorkspaceShell({
     }
     return false;
   });
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [captureSeq, setCaptureSeq] = useState(0);
+  const goalRefresh = goalEventSeq + reconnectSeq;
+  const goalBadge = useGoalBadge(
+    enterprisePaused ? null : api, session?.authScope, activeSection === "outcomes", goalRefresh + captureSeq,
+  );
+  const [goalTarget, setGoalTarget] = useState<{id?:string|null; calendar?:boolean}>({});
+  const [captureSaved, setCaptureSaved] = useState<string | null>(null);
+  useEffect(() => {
+    if (!captureSaved) return;
+    const timer = window.setTimeout(() => setCaptureSaved(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [captureSaved, captureSeq]);
+  useEffect(() => {
+    if (activeSection !== "outcomes") setGoalTarget({});
+  }, [activeSection]);
+  const addButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    setCaptureOpen(false);
+    setCaptureSaved(null);
+    setGoalTarget({});
+  }, [session?.authScope]);
   const sidebarPresence = usePresence(!sidebarCollapsed, 340);
   const inspectorPresence = usePresence(inspectorOpen, 340);
   // The inspector is docked on wide viewports and a drawer on narrow ones. Mount only one of
@@ -810,6 +833,7 @@ export function WorkspaceShell({
   }, [contextMenu]);
 
   const t = (key: AppMessageKey) => translate(locale, key);
+  const goalHint = goalBadge.count ? `${t("goalNeedsMe")} · ${goalBadge.count}` : undefined;
 
   const isEnterprise =
     session?.spaceKind === "enterprise" ||
@@ -1178,12 +1202,7 @@ export function WorkspaceShell({
   // Subscribe to desktop deep links (`botseat://app/v1/...`) — also drain cold-start pending deep link
   useEffect(() => {
     if (isHostedWeb) return;
-    const handleRoute = (route: {
-      route: string;
-      section?: string;
-      panel?: string | null;
-      channelId?: string | null;
-    }) => {
+    const handleRoute = (route: DeepLinkRouteEvent) => {
       if (route.route === "settings") {
         setDeepLinkSettingsTab(resolveDeepLinkTab(route.section));
         setDeepLinkSettingsPanel(route.panel ?? null);
@@ -1192,6 +1211,7 @@ export function WorkspaceShell({
         if (route.channelId) selectChannel(route.channelId);
         setActiveSection("chat");
       } else if (route.route === "outcomes") {
+        setGoalTarget({id:route.outcomeId});
         setActiveSection("outcomes");
       }
     };
@@ -1219,7 +1239,10 @@ export function WorkspaceShell({
       if (shortcutRecording || shortcuts.recording) return;
 
       const b = shortcuts.bindings;
-      if (matchesShortcutBinding(event, b.globalSearch)) {
+      if (matchesShortcutBinding(event, b.quickCapture)) {
+        event.preventDefault();
+        setCaptureOpen(true);
+      } else if (matchesShortcutBinding(event, b.globalSearch)) {
         event.preventDefault();
         setSearchOpen(true);
       } else if (matchesShortcutBinding(event, b.toggleSidebar)) {
@@ -1409,7 +1432,7 @@ export function WorkspaceShell({
           className="bs-sidebar-panel relative flex flex-col px-3 pt-[max(6px,env(safe-area-inset-top))] select-none overflow-hidden bg-[var(--bg-window)] md:bg-transparent shadow-2xl md:shadow-none"
         >
           <div className="flex flex-col min-h-0 flex-1">
-            {/* macOS traffic-lights + sidebar toggle safe zone + top utility actions (Search / Calendar / Add Menu) */}
+            {/* macOS traffic-lights + sidebar toggle safe zone + top utility actions (Search / Goals / Add Menu) */}
             <div
               data-tauri-drag-region={desktopHost ? "" : undefined}
               className="h-12 shrink-0 flex items-center justify-end px-1"
@@ -1428,88 +1451,36 @@ export function WorkspaceShell({
                     <Search strokeWidth={1.75} />
                   </IconButton>
                 </Tooltip>
-                <Tooltip content={t("calendarTooltip")}>
+                <Tooltip content={goalHint ? `${t("navOutcomes")} · ${goalHint}` : t("navOutcomes")}>
                   <IconButton
-                    label={t("navRoutines")}
+                    label={t("navOutcomes")}
+                    aria-description={goalHint}
                     size="sm"
                     nativeTitle={false}
-                    aria-current={activeSection === "routines" ? "page" : undefined}
-                    className={
-                      activeSection === "routines"
-                        ? "bg-[var(--bg-surface-active)] text-[var(--text-primary)]"
-                        : undefined
-                    }
+                    aria-current={activeSection === "outcomes" ? "page" : undefined}
+                    className={activeSection === "outcomes" ? "relative bg-[var(--bg-surface-active)] text-[var(--text-primary)]" : "relative"}
                     onClick={() => {
-                      setActiveSection("routines");
+                      setGoalTarget({});
+                      setActiveSection("outcomes");
                       closeSidebarOnMobile();
                     }}
                   >
-                    <CalendarDays strokeWidth={1.75} />
+                    <Target strokeWidth={1.75} />
+                    {goalBadge.count > 0 && (
+                      <CountBadge
+                        count={goalBadge.count}
+                        size="sm"
+                        className="pointer-events-none absolute -top-0.5 -right-0.5 h-[13px] min-w-[13px] px-[3px] text-[9px]"
+                      />
+                    )}
                   </IconButton>
                 </Tooltip>
-                <DropdownMenu>
-                  <Tooltip content={t("addMenuLabel")}>
-                    <DropdownMenuTrigger asChild>
-                      <IconButton label={t("addMenuLabel")} size="sm" nativeTitle={false}>
-                        <Plus strokeWidth={1.75} />
-                      </IconButton>
-                    </DropdownMenuTrigger>
-                  </Tooltip>
-                  <DropdownMenuContent align="end" side="bottom">
-                    <DropdownMenuItem
-                      icon={<Bot strokeWidth={1.75} />}
-                      onSelect={() => {
-                        setCreateBotError(null);
-                        setCreateBotOpen(true);
-                        closeSidebarOnMobile();
-                      }}
-                    >
-                      {t("addMenuNewBot")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      icon={<Target strokeWidth={1.75} />}
-                      onSelect={() => {
-                        setActiveSection("outcomes");
-                        closeSidebarOnMobile();
-                      }}
-                    >
-                      {t("addMenuNewOutcome")}
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      icon={<Inbox strokeWidth={1.75} />}
-                      onSelect={() => {
-                        setActiveSection("inbox");
-                        closeSidebarOnMobile();
-                      }}
-                    >
-                      <span className="flex items-center justify-between gap-2 w-full">
-                        <span>{t("navInbox")}</span>
-                        {(activity?.needsMeCount ?? 0) > 0 && (
-                          <CountBadge count={activity!.needsMeCount} tone="warning" size="sm" />
-                        )}
-                      </span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      icon={<FolderOpen strokeWidth={1.75} />}
-                      onSelect={() => {
-                        setActiveSection("library");
-                        closeSidebarOnMobile();
-                      }}
-                    >
-                      {t("navLibrary")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      icon={<Blocks strokeWidth={1.75} />}
-                      onSelect={() => {
-                        setPluginsOpen(true);
-                        closeSidebarOnMobile();
-                      }}
-                    >
-                      {t("navPlugins")}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                <Tooltip content={t("captureTitle")} shortcut={formatBindingForDisplay(shortcuts.bindings.quickCapture)}>
+                  <IconButton ref={addButton} label={t("addMenuLabel")} size="sm" nativeTitle={false}
+                    aria-haspopup="dialog" aria-expanded={captureOpen} onClick={() => setCaptureOpen(true)}>
+                    <Plus strokeWidth={1.75} />
+                  </IconButton>
+                </Tooltip>
               </div>
             </div>
 
@@ -1912,6 +1883,34 @@ export function WorkspaceShell({
         </div>
       )}
 
+      <QuickCapture key={session?.authScope} open={captureOpen} onClose={() => setCaptureOpen(false)}
+        api={api} locale={locale} paused={enterprisePaused} bots={snapshot?.bots ?? []}
+        pending={activity?.needsMeCount ?? 0} anchor={addButton.current}
+        onNavigate={(destination) => {
+          if (destination === "bot") {
+            setCreateBotError(null);
+            setCreateBotOpen(true);
+          } else if (destination === "plugins") setPluginsOpen(true);
+          else if (destination === "calendar") {
+            setGoalTarget({calendar:true});
+            setActiveSection("outcomes");
+          } else setActiveSection(destination);
+          closeSidebarOnMobile();
+        }}
+        onCreated={({channelId, outcomeId}) => {
+          setCaptureSeq(n => n + 1);
+          setCaptureSaved(outcomeId ?? null);
+          if (outcomeId && activeSection === "outcomes") setGoalTarget({id:outcomeId});
+          if (channelId) {
+            void refreshSnapshot().then(() => selectChannel(channelId));
+          }
+          closeSidebarOnMobile();
+        }}
+      />
+
+      {captureSaved && <button role="status" className="bs-glass-overlay fixed bottom-6 left-1/2 -translate-x-1/2 z-[var(--z-toast)] rounded-full px-4 py-2 text-body-sm"
+        onClick={()=>{setGoalTarget({id:captureSaved});setCaptureSaved(null);setActiveSection("outcomes");}}>{t("goalCreated")}</button>}
+
       {/* Main Borderless Canvas */}
       <section
         data-sidebar-collapsed={!sidebarPresence.shown ? "true" : "false"}
@@ -1957,8 +1956,8 @@ export function WorkspaceShell({
               </button>
             )}
           </>
-        ) : (
-          /* Non-chat views keep a lightweight section header */
+        ) : activeSection === "outcomes" ? null : (
+          /* Goal navigation serves as its own draggable header. */
           <header
             data-tauri-drag-region={desktopHost ? "" : undefined}
             data-desktop-host={desktopHost ? "true" : undefined}
@@ -2121,11 +2120,29 @@ export function WorkspaceShell({
             )}
           />
         ) : activeSection === "outcomes" ? (
-          <OutcomesView api={api} locale={locale} enterprisePaused={enterprisePaused} />
+          <OutcomesView preview={{ appearance, bridge, onPreviewAttachment: setPreviewDoc }} key={[session?.authScope,captureSeq,goalTarget.id,goalTarget.calendar].join(":")}
+            refreshSeq={goalRefresh} onPendingChange={goalBadge.update}
+            api={api} locale={locale} enterprisePaused={enterprisePaused} bots={snapshot?.bots}
+            desktopHost={!!desktopHost} collapsed={!sidebarPresence.shown}
+            activity={snapshot?.activeRuns.filter(isVisibleActiveRun).flatMap(run => {
+              const bot = snapshot.bots.find(b => b.id === run.botId);
+              if (!bot || run.origin === "outcome") return [];
+              const channel = snapshot.channels.find(c => c.id === run.channelId);
+              return [{
+                id: run.id,
+                title: channel?.name || t("goActivity"),
+                bot: bot.name,
+                date: run.startedAt || run.createdAt,
+                open: () => channel ? selectChannel(channel.id) : selectBot(bot.id),
+              }];
+            })}
+            initialTab={goalTarget.calendar ? "goalCalendar" : "goalOverview"}
+            initialId={goalTarget.id} />
         ) : activeSection === "inbox" ? (
-          <DecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused} />
+          <DecisionInboxView api={api} locale={locale} enterprisePaused={enterprisePaused}
+            onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}} />
         ) : activeSection === "routines" ? (
-          <RoutinesView api={api} locale={locale} enterprisePaused={enterprisePaused} />
+          <RoutinesView bots={snapshot?.bots} api={api} locale={locale} enterprisePaused={enterprisePaused} />
         ) : activeSection === "library" ? (
           <LibraryView
             api={api}
@@ -2135,7 +2152,7 @@ export function WorkspaceShell({
             enterprisePaused={enterprisePaused}
             refreshSeq={libraryRefreshSeq}
             onPreviewDocument={setPreviewDoc}
-            onOpenOutcome={() => setActiveSection("outcomes")}
+            onOpenOutcome={(id) => {setGoalTarget({id});setActiveSection("outcomes");}}
             onOpenChannel={(channelId) => {
               selectChannel(channelId);
               setActiveSection("chat");
