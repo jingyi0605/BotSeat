@@ -55,11 +55,15 @@ pub struct ScreenSession {
     pub control_session: ControlSessionView,
 }
 
+const DESKTOP_CONFIG_ROOT: &str = "/usr/share/botseat-desktop/config";
+
 struct DesktopProcesses {
     xvfb: Option<Child>,
-    openbox: Option<Child>,
+    dbus: Option<Child>,
+    session_daemons: Vec<Child>,
     x11vnc: Option<Child>,
     vnc_passwd_file: Option<PathBuf>,
+    runtime_dir: Option<PathBuf>,
     ws_bridge_cancel: Option<CancellationToken>,
     rfb_ws_bridge_active: bool,
     live_x11: bool,
@@ -72,7 +76,15 @@ impl DesktopProcesses {
         }
         self.rfb_ws_bridge_active = false;
         self.live_x11 = false;
-        for proc_opt in [&mut self.x11vnc, &mut self.openbox, &mut self.xvfb] {
+        if let Some(mut child) = self.x11vnc.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for mut child in self.session_daemons.drain(..).rev() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for proc_opt in [&mut self.dbus, &mut self.xvfb] {
             if let Some(mut child) = proc_opt.take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -80,6 +92,9 @@ impl DesktopProcesses {
         }
         if let Some(pw_path) = self.vnc_passwd_file.take() {
             let _ = std::fs::remove_file(pw_path);
+        }
+        if let Some(rt_dir) = self.runtime_dir.take() {
+            let _ = std::fs::remove_dir_all(rt_dir);
         }
     }
 }
@@ -107,6 +122,7 @@ pub struct ScreenBroker {
     desktops_cgroup_dir: PathBuf,
     slot_memory_max_bytes: u64,
     spawn_real_desktop: bool,
+    viewer_public_port_base: u16,
 }
 
 impl ScreenBroker {
@@ -123,6 +139,11 @@ impl ScreenBroker {
             Ok(v) if v.eq_ignore_ascii_case("real") || v == "1" => true,
             _ => binary_exists("Xvfb"),
         };
+        let viewer_public_port_base = std::env::var("BOTSEAT_VIEWER_PUBLIC_PORT_BASE")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(VIEWER_PORT_BASE);
 
         Self {
             control_store,
@@ -131,7 +152,15 @@ impl ScreenBroker {
             desktops_cgroup_dir,
             slot_memory_max_bytes,
             spawn_real_desktop,
+            viewer_public_port_base,
         }
+    }
+
+    pub fn with_viewer_public_port_base(mut self, base: u16) -> Self {
+        if base > 0 {
+            self.viewer_public_port_base = base;
+        }
+        self
     }
 
     pub fn control_store(&self) -> &Arc<ComputerControlStore> {
@@ -187,6 +216,7 @@ impl ScreenBroker {
                 slot,
                 display_cfg.width,
                 display_cfg.height,
+                browser_profile_mode,
                 &viewer_password,
             ) {
                 Ok(p) => p,
@@ -198,9 +228,11 @@ impl ScreenBroker {
         } else {
             DesktopProcesses {
                 xvfb: None,
-                openbox: None,
+                dbus: None,
+                session_daemons: Vec::new(),
                 x11vnc: None,
                 vnc_passwd_file: None,
+                runtime_dir: None,
                 ws_bridge_cancel: None,
                 rfb_ws_bridge_active: false,
                 live_x11: false,
@@ -227,6 +259,7 @@ impl ScreenBroker {
         slot: u16,
         width: u32,
         height: u32,
+        browser_profile_mode: BrowserProfileMode,
         viewer_password: &str,
     ) -> Result<DesktopProcesses, CoreError> {
         let display_num = DISPLAY_BASE + slot;
@@ -307,25 +340,182 @@ impl ScreenBroker {
             ));
         }
 
-        // 2. Launch openbox window manager
-        let openbox = if binary_exists("openbox") {
+        // Prepare isolated per-slot runtime directory with XFCE4 desktop config, cache, and data.
+        let runtime_dir = PathBuf::from(format!("/tmp/botseat-screen-{slot}"));
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+        let config_dir = runtime_dir.join("config");
+        let cache_dir = runtime_dir.join("cache");
+        let data_dir = runtime_dir.join("data");
+        let _ = std::fs::create_dir_all(&config_dir);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _ = std::fs::create_dir_all(&data_dir);
+        let src_cfg = Path::new(DESKTOP_CONFIG_ROOT);
+        if src_cfg.is_dir()
+            && let Err(e) = copy_dir_recursive(src_cfg, &config_dir)
+        {
+            warn!(bot_id, error = %e, "Failed copying desktop config tree; continuing with defaults");
+        }
+        let bus_path = runtime_dir.join("bus");
+        let bus_addr = format!("unix:path={}", bus_path.display());
+        let workspace_cwd = std::env::var("BOTSEAT_WORKSPACE_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/workspace".to_owned());
+        let state_root = std::env::var("BOTSEAT_COMPUTER_STATE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/home/box/.botseat"));
+        let browser_profile_dir = match browser_profile_mode {
+            BrowserProfileMode::Isolated => state_root
+                .join("chrome-profiles")
+                .join("isolated")
+                .join(bot_id),
+            BrowserProfileMode::Shared => {
+                if slot == 0 {
+                    state_root.join("chrome-profiles").join("shared")
+                } else {
+                    state_root
+                        .join("chrome-profiles")
+                        .join(format!("shared-{}", slot + 1))
+                }
+            }
+        };
+        let _ = std::fs::create_dir_all(&browser_profile_dir);
+        for lock_name in ["SingletonCookie", "SingletonLock", "SingletonSocket"] {
+            let _ = std::fs::remove_file(browser_profile_dir.join(lock_name));
+        }
+        let browser_debug_port = BROWSER_DEBUG_PORT_BASE + slot;
+
+        let desktop_env: Vec<(&str, String)> = vec![
+            ("DISPLAY", x_disp.clone()),
+            ("BOTSEAT_DESKTOP_ID", bot_id.to_owned()),
+            ("XDG_RUNTIME_DIR", runtime_dir.display().to_string()),
+            ("DBUS_SESSION_BUS_ADDRESS", bus_addr.clone()),
+            ("XDG_CONFIG_HOME", config_dir.display().to_string()),
+            ("XDG_CACHE_HOME", cache_dir.display().to_string()),
+            ("XDG_DATA_HOME", data_dir.display().to_string()),
+            ("XDG_CURRENT_DESKTOP", "XFCE".to_owned()),
+            ("XDG_SESSION_DESKTOP", "xfce".to_owned()),
+            ("DESKTOP_SESSION", "xfce".to_owned()),
+            ("XDG_SESSION_TYPE", "x11".to_owned()),
+            ("GDK_BACKEND", "x11".to_owned()),
+            ("GTK_THEME", "Adwaita".to_owned()),
+            ("BOTSEAT_SCREEN_CWD", workspace_cwd.clone()),
+            (
+                "BOTSEAT_BROWSER_PROFILE",
+                browser_profile_dir.display().to_string(),
+            ),
+            ("BOTSEAT_BROWSER_DEBUG_PORT", browser_debug_port.to_string()),
+        ];
+
+        // 2. Launch per-slot D-Bus session daemon + XFCE4 desktop stack (wallpaper, WM, panel).
+        //    Gracefully falls back to openbox if XFCE4 binaries are absent.
+        let mut dbus: Option<Child> = None;
+        let mut session_daemons: Vec<Child> = Vec::new();
+        let has_xfce = binary_exists("dbus-daemon")
+            && binary_exists("xfwm4")
+            && binary_exists("xfdesktop")
+            && binary_exists("xfce4-panel");
+
+        if has_xfce {
+            let mut dbus_cmd = Command::new("dbus-daemon");
+            dbus_cmd
+                .args([
+                    "--session",
+                    &format!("--address={bus_addr}"),
+                    "--nofork",
+                    "--nopidfile",
+                ])
+                .envs(desktop_env.iter().map(|(k, v)| (*k, v.as_str())))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            attach_cgroup_pre_exec(&mut dbus_cmd, prepared_cgroup.as_ref());
+            match dbus_cmd.spawn() {
+                Ok(child) => {
+                    let bus_deadline = Instant::now() + Duration::from_secs(3);
+                    while !bus_path.exists() && Instant::now() < bus_deadline {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    dbus = Some(child);
+                }
+                Err(e) => {
+                    warn!(bot_id, error = %e, "Failed to spawn dbus-daemon for desktop slot");
+                }
+            }
+        }
+
+        if binary_exists("xsetroot") {
+            let _ = Command::new("xsetroot")
+                .args(["-solid", "#242629"])
+                .envs(desktop_env.iter().map(|(k, v)| (*k, v.as_str())))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        if has_xfce && bus_path.exists() {
+            if binary_exists("xfsettingsd") {
+                let mut cmd = Command::new("xfsettingsd");
+                cmd.arg("--replace")
+                    .envs(desktop_env.iter().map(|(k, v)| (*k, v.as_str())))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                attach_cgroup_pre_exec(&mut cmd, prepared_cgroup.as_ref());
+                if let Ok(c) = cmd.spawn() {
+                    session_daemons.push(c);
+                }
+            }
+            let mut wm_cmd = Command::new("xfwm4");
+            wm_cmd
+                .args(["--replace", "--compositor=on"])
+                .envs(desktop_env.iter().map(|(k, v)| (*k, v.as_str())))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            attach_cgroup_pre_exec(&mut wm_cmd, prepared_cgroup.as_ref());
+            match wm_cmd.spawn() {
+                Ok(c) => session_daemons.push(c),
+                Err(e) => warn!(bot_id, error = %e, "Failed to spawn xfwm4"),
+            }
+            std::thread::sleep(Duration::from_millis(350));
+
+            for (bin, args) in [
+                ("xfdesktop", &["--disable-wm-check"][..]),
+                ("xfce4-panel", &["--disable-wm-check"][..]),
+            ] {
+                let mut cmd = Command::new(bin);
+                cmd.args(args)
+                    .envs(desktop_env.iter().map(|(k, v)| (*k, v.as_str())))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                attach_cgroup_pre_exec(&mut cmd, prepared_cgroup.as_ref());
+                match cmd.spawn() {
+                    Ok(c) => session_daemons.push(c),
+                    Err(e) => {
+                        warn!(bot_id, bin, error = %e, "Failed to spawn XFCE desktop service")
+                    }
+                }
+            }
+        } else if binary_exists("openbox") {
             let mut ob_cmd = Command::new("openbox");
             ob_cmd
-                .env("DISPLAY", &x_disp)
+                .envs(desktop_env.iter().map(|(k, v)| (*k, v.as_str())))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             attach_cgroup_pre_exec(&mut ob_cmd, prepared_cgroup.as_ref());
             match ob_cmd.spawn() {
-                Ok(child) => Some(child),
+                Ok(child) => session_daemons.push(child),
                 Err(e) => {
                     warn!(bot_id, x11_display = %x_disp, error = %e, "Failed to spawn openbox; continuing with bare Xvfb");
-                    None
                 }
             }
-        } else {
-            None
-        };
+        }
 
         // 3. Launch x11vnc listening strictly on 127.0.0.1:(5900+slot) using a 0600 temp
         //    `-passwdfile` so the VNC password is NEVER exposed in `ps` argv (`P2-5`).
@@ -345,6 +535,13 @@ impl ScreenBroker {
                     "-forever",
                     "-shared",
                     "-noxdamage",
+                    "-nonap",
+                    "-wait",
+                    "10",
+                    "-defer",
+                    "10",
+                    "-repeat",
+                    "-quiet",
                     "-passwdfile",
                 ])
                 .arg(&pw_path)
@@ -395,6 +592,47 @@ impl ScreenBroker {
             None
         };
 
+        // Wait briefly for XFCE panel + first painted non-black desktop frame (matching OutcomeGo).
+        if has_xfce && binary_exists("xdotool") && binary_exists("import") {
+            let paint_deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < paint_deadline {
+                let panel_ok = Command::new("xdotool")
+                    .args(["search", "--onlyvisible", "--class", "xfce4-panel"])
+                    .env("DISPLAY", &x_disp)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if panel_ok
+                    && let Ok(out) = Command::new("import")
+                        .args([
+                            "-display",
+                            &x_disp,
+                            "-window",
+                            "root",
+                            "-format",
+                            "%[fx:mean]",
+                            "info:",
+                        ])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    && out.status.success()
+                {
+                    let mean_str = String::from_utf8_lossy(&out.stdout);
+                    if mean_str
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(|m| m.is_finite() && m > 0.0)
+                    {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+
         // 4. Spawn pure-Rust RFB TCP <-> WebSocket bridge on 0.0.0.0:(6200+slot)
         let mut ws_bridge_cancel = None;
         let mut rfb_ws_bridge_active = false;
@@ -433,9 +671,11 @@ impl ScreenBroker {
 
         Ok(DesktopProcesses {
             xvfb: Some(xvfb),
-            openbox,
+            dbus,
+            session_daemons,
             x11vnc,
             vnc_passwd_file,
+            runtime_dir: Some(runtime_dir),
             ws_bridge_cancel,
             rfb_ws_bridge_active,
             live_x11: true,
@@ -523,7 +763,7 @@ impl ScreenBroker {
             slot: entry.slot,
             display: format!(":{}", DISPLAY_BASE + entry.slot),
             rfb_port: RFB_PORT_BASE + entry.slot,
-            viewer_port: VIEWER_PORT_BASE + entry.slot,
+            viewer_port: self.viewer_public_port_base.saturating_add(entry.slot),
             browser_debug_port: BROWSER_DEBUG_PORT_BASE + entry.slot,
             viewer_password: entry.viewer_password.clone(),
             width: entry.width,
@@ -741,6 +981,21 @@ fn write_vnc_passwd_file_0600(slot: u16, password: &str) -> Result<PathBuf, Core
     Ok(path)
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dest_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dest_path)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), dest_path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Generate an 8-character base64url VNC password with full 48 bits of CSPRNG entropy (`§2.3`).
 pub fn generate_vnc_password_8char() -> String {
     let mut bytes = [0u8; 6];
@@ -787,5 +1042,35 @@ mod tests {
 
         cancel.cancel();
         rfb_server.await.unwrap();
+    }
+
+    #[test]
+    fn screen_broker_advertises_configured_public_viewer_port_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ComputerControlStore::open(dir.path()).unwrap());
+        let mut broker = ScreenBroker::new(store).with_viewer_public_port_base(6400);
+        broker.spawn_real_desktop = false;
+
+        let s0 = broker
+            .ensure_screen(
+                "bot-a",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+        let s1 = broker
+            .ensure_screen(
+                "bot-b",
+                ComputerDisplayConfig::default(),
+                BrowserProfileMode::Shared,
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(s0.slot, 0);
+        assert_eq!(s0.viewer_port, 6400);
+        assert_eq!(s1.slot, 1);
+        assert_eq!(s1.viewer_port, 6401);
     }
 }

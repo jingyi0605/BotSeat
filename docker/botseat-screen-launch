@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+
+screen_cwd=${BOTSEAT_SCREEN_CWD:-/workspace}
+browser_profile=${BOTSEAT_BROWSER_PROFILE:-/home/box/.botseat/chrome-profiles/shared}
+browser_debug_port=${BOTSEAT_BROWSER_DEBUG_PORT:-9300}
+chromium_bin=${BOTSEAT_CHROMIUM_BIN:-/usr/bin/chromium}
+
+case "${1:-}" in
+  chromium)
+    shift
+    for browser_arg do
+      case "$browser_arg" in
+        --headless|--headless=*)
+          exec "$chromium_bin" --no-sandbox --disable-dev-shm-usage "$@"
+          ;;
+      esac
+    done
+    if [ "$#" -eq 0 ]; then set -- about:blank; fi
+    exec "$chromium_bin" \
+      --no-sandbox \
+      --test-type \
+      --disable-dev-shm-usage \
+      --no-first-run \
+      --disable-default-apps \
+      --hide-crash-restore-bubble \
+      --disable-features=Translate \
+      --user-data-dir="$browser_profile" \
+      --remote-debugging-address=127.0.0.1 \
+      --remote-allow-origins='*' \
+      --remote-debugging-port="$browser_debug_port" \
+      --new-window "$@"
+    ;;
+  thunar)
+    exec thunar "$screen_cwd"
+    ;;
+  terminal)
+    cd "$screen_cwd"
+    exec xfce4-terminal --disable-server
+    ;;
+  editor)
+    shift
+    exec mousepad --disable-server "$@"
+    ;;
+  writer|calc|impress|draw)
+    office_profile_uri=$(/usr/bin/python3 -I -S -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).absolute().as_uri())' "${browser_profile}-office")
+    office_kind=$1
+    shift
+    exec libreoffice "-env:UserInstallation=$office_profile_uri" "--$office_kind" "$@"
+    ;;
+  *)
+    echo "usage: botseat-screen-launch chromium|thunar|terminal|editor|writer|calc|impress|draw" >&2
+    exit 2
+    ;;
+esac

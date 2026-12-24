@@ -28,28 +28,83 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        wget \
         tzdata \
         sudo \
+        git \
+        jq \
+        ripgrep \
+        file \
+        unzip \
+        zip \
+        dbus-x11 \
+        adwaita-icon-theme \
+        fonts-dejavu-core \
+        fonts-liberation \
+        fonts-noto-core \
+        fonts-noto-cjk \
+        fonts-noto-color-emoji \
+        fonts-wqy-zenhei \
+        fonts-wqy-microhei \
         xvfb \
+        x11-xserver-utils \
+        xfwm4 \
+        xfdesktop4 \
+        xfce4-panel \
+        xfce4-settings \
+        xfce4-terminal \
+        xfconf \
+        thunar \
+        mousepad \
         openbox \
         x11vnc \
         xdotool \
         xclip \
+        xdg-utils \
         scrot \
         ffmpeg \
         imagemagick \
         chromium \
+        libreoffice-writer \
+        libreoffice-calc \
+        libreoffice-impress \
+        libreoffice-draw \
+        poppler-utils \
+        tesseract-ocr \
+        tesseract-ocr-eng \
+        python3 \
+        python3-pip \
+        python3-venv \
+        python3-openpyxl \
+        python3-reportlab \
+        python-is-python3 \
+        nodejs \
+        npm \
         nftables \
         iproute2 \
         iptables \
         procps && \
     rm -rf /var/lib/apt/lists/* && \
+    pip install --no-cache-dir --break-system-packages \
+        python-pptx python-docx xlsxwriter pillow pandas && \
     groupadd -g 1000 box && \
     useradd -m -u 1000 -g 1000 -s /bin/bash box && \
-    mkdir -p /usr/lib/botseat /usr/share/botseat /workspace /workspace/slides \
+    mkdir -p /usr/lib/botseat /usr/share/botseat /usr/share/botseat-desktop \
+             /workspace /workspace/slides \
              /home/box/.botseat /home/box/sand-data /home/box/box-store \
              /usr/local/var/lib/botseat/apt/archives/partial \
              /usr/local/var/lib/botseat/apt/lists/partial && \
+    convert -size 1280x800 'gradient:#35383c-#151719' /tmp/botseat-wallpaper-base.png && \
+    convert -size 1280x800 xc:none \
+        -fill none \
+        -stroke 'rgba(220,222,224,0.20)' \
+        -strokewidth 150 \
+        -draw "path 'M -180,930 C 260,610 600,770 760,470 C 900,205 1040,130 1430,-80'" \
+        -blur 0x22 \
+        /tmp/botseat-wallpaper-ribbon.png && \
+    composite /tmp/botseat-wallpaper-ribbon.png /tmp/botseat-wallpaper-base.png \
+        /usr/share/botseat-desktop/wallpaper.png && \
+    rm -f /tmp/botseat-wallpaper-base.png /tmp/botseat-wallpaper-ribbon.png && \
     dpkg-query -W -f='${Package}\n' | sort -u > /usr/share/botseat/apt-baseline && \
     find /etc/apt/sources.list /etc/apt/sources.list.d -type f 2>/dev/null | sort > /usr/share/botseat/apt-sources-baseline && \
     printf '%s\n' "${BOTSEAT_BUILD_ID}" > /usr/lib/botseat/build-id
@@ -57,13 +112,19 @@ RUN apt-get update && \
 COPY --from=builder /src/target/release/botseat-box-init /usr/lib/botseat/botseat-box-init
 COPY --from=builder /src/target/release/botseat-computer /usr/lib/botseat/botseat-computer
 COPY --from=builder /src/target/release/botseat-installs /usr/lib/botseat/botseat-installs
+COPY docker/desktop /usr/share/botseat-desktop
+COPY docker/fonts/64-botseat-cjk-aliases.conf /etc/fonts/conf.d/64-botseat-cjk-aliases.conf
+COPY docker/botseat-screen-launch /usr/lib/botseat/botseat-screen-launch
 COPY docker/apt-keep-installs.conf /etc/apt/apt.conf.d/99-botseat-keep-installs
 COPY docker/dpkg-keep-installs.cfg /etc/dpkg/dpkg.cfg.d/99-botseat-keep-installs
 
 RUN ln -sf /usr/lib/botseat/botseat-installs /usr/bin/botseat-installs && \
+    ln -sf /usr/lib/botseat/botseat-screen-launch /usr/bin/botseat-screen-launch && \
+    chown -R box:box /usr/share/botseat-desktop && \
     chmod 0755 /usr/lib/botseat/botseat-box-init \
                /usr/lib/botseat/botseat-computer \
-               /usr/lib/botseat/botseat-installs
+               /usr/lib/botseat/botseat-installs \
+               /usr/lib/botseat/botseat-screen-launch
 
 ENV BOTSEAT_COMPUTER_PORT=8790 \
     BOTSEAT_AGENT_UID=1000 \

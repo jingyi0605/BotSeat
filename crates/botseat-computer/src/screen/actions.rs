@@ -2,6 +2,7 @@
 //! `open_app`, `wait`) via real `xdotool` with guaranteed modifier/button key-release guard
 //! preventing stuck keys (`FP-051`).
 
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,12 +51,22 @@ pub struct ScreenActionRequest {
     #[serde(default)]
     pub key: Option<String>,
     #[serde(default)]
+    pub keys: Option<Vec<String>>,
+    #[serde(default)]
     pub button: Option<u8>,
+    #[serde(default)]
+    pub count: Option<u8>,
+    #[serde(default)]
+    pub double: Option<bool>,
     #[serde(default)]
     pub delta_y: Option<i32>,
     #[serde(default)]
-    pub app: Option<String>,
+    pub direction: Option<String>,
     #[serde(default)]
+    pub amount: Option<u32>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default, alias = "durationMs", alias = "ms")]
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub control: Option<ControlCredential>,
@@ -146,7 +157,7 @@ pub fn execute_screen_action(
 ) -> Result<ScreenActionResult, CoreError> {
     if !matches!(
         req.action.as_str(),
-        "move" | "drag" | "type" | "click" | "key" | "scroll" | "open_app" | "wait"
+        "screenshot" | "move" | "drag" | "type" | "click" | "key" | "scroll" | "open_app" | "wait"
     ) {
         return Err(CoreError::validation(
             "invalid_screen_action",
@@ -210,6 +221,10 @@ pub fn execute_screen_action(
 }
 
 fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreError> {
+    if req.action == "screenshot" {
+        return Ok(());
+    }
+
     if req.action == "wait" {
         let ms = req.wait_ms.unwrap_or(100).min(10_000);
         std::thread::sleep(Duration::from_millis(ms));
@@ -220,10 +235,21 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
         let app = req
             .app
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| CoreError::validation("missing_app", "open_app requires 'app'"))?;
-        Command::new(app)
-            .env("DISPLAY", display)
+        let managed = matches!(
+            app,
+            "chromium" | "thunar" | "terminal" | "editor" | "writer" | "calc" | "impress" | "draw"
+        );
+        let mut cmd = if managed && binary_exists("botseat-screen-launch") {
+            let mut c = Command::new("botseat-screen-launch");
+            c.arg(app);
+            c
+        } else {
+            Command::new(app)
+        };
+        cmd.env("DISPLAY", display)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -244,6 +270,58 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
         ));
     }
 
+    // For non-ASCII / Unicode text (e.g. Chinese), paste via X11 clipboard + Ctrl+v so
+    // characters are never dropped or mangled by X11 keymap translation.
+    if req.action == "type" {
+        let text = req.text.as_deref().unwrap_or_default();
+        if text.is_empty() {
+            return Ok(());
+        }
+        if !text.is_ascii() && binary_exists("xclip") {
+            let mut clip = Command::new("xclip")
+                .env("DISPLAY", display)
+                .args(["-selection", "clipboard", "-in"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    CoreError::unavailable(
+                        "xclip_exec_failed",
+                        format!("Failed to launch xclip for Unicode typing: {e}"),
+                    )
+                })?;
+            if let Some(mut stdin) = clip.stdin.take() {
+                stdin.write_all(text.as_bytes()).map_err(|e| {
+                    CoreError::unavailable(
+                        "xclip_write_failed",
+                        format!("Failed writing Unicode text to xclip: {e}"),
+                    )
+                })?;
+            }
+            let _ = clip.wait();
+            std::thread::sleep(Duration::from_millis(30));
+            let paste = Command::new("xdotool")
+                .env("DISPLAY", display)
+                .args(["key", "--clearmodifiers", "ctrl+v"])
+                .output()
+                .map_err(|e| {
+                    CoreError::unavailable(
+                        "xdotool_exec_failed",
+                        format!("Failed to paste Unicode text on {display}: {e}"),
+                    )
+                })?;
+            if !paste.status.success() {
+                let stderr = String::from_utf8_lossy(&paste.stderr);
+                return Err(CoreError::unavailable(
+                    "xdotool_failed",
+                    format!("xdotool ctrl+v on {display} failed: {stderr}"),
+                ));
+            }
+            return Ok(());
+        }
+    }
+
     let mut args: Vec<String> = Vec::new();
     match req.action.as_str() {
         "move" => {
@@ -258,6 +336,10 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
         }
         "click" => {
             let btn = req.button.unwrap_or(1).clamp(1, 5);
+            let repeat = req
+                .count
+                .unwrap_or_else(|| if req.double == Some(true) { 2 } else { 1 })
+                .clamp(1, 3);
             if let (Some(x), Some(y)) = (req.x, req.y) {
                 args.extend([
                     "mousemove".into(),
@@ -266,7 +348,14 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
                     y.max(0).to_string(),
                 ]);
             }
-            args.extend(["click".into(), btn.to_string()]);
+            args.extend([
+                "click".into(),
+                "--repeat".into(),
+                repeat.to_string(),
+                "--delay".into(),
+                "40".into(),
+                btn.to_string(),
+            ]);
         }
         "drag" => {
             let btn = req.button.unwrap_or(1).clamp(1, 3);
@@ -300,17 +389,50 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
             ]);
         }
         "key" => {
-            let key = req
-                .key
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| CoreError::validation("missing_key", "key action requires 'key'"))?;
-            args.extend(["key".into(), "--".into(), key.to_owned()]);
+            let key_list: Vec<String> = if let Some(keys) = req.keys.as_ref()
+                && !keys.is_empty()
+            {
+                keys.iter()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            } else if let Some(k) = req.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                vec![k.to_owned()]
+            } else {
+                return Err(CoreError::validation(
+                    "missing_key",
+                    "key action requires 'key' or 'keys'",
+                ));
+            };
+            args.push("key".into());
+            args.push("--".into());
+            args.extend(key_list);
         }
         "scroll" => {
-            let delta = req.delta_y.unwrap_or(1);
-            let btn = if delta >= 0 { "5" } else { "4" };
-            let repeat = delta.unsigned_abs().clamp(1, 20);
+            let (btn, repeat) = if let Some(dir) = req.direction.as_deref() {
+                let b = match dir.trim().to_ascii_lowercase().as_str() {
+                    "up" => "4",
+                    "down" => "5",
+                    "left" => "6",
+                    "right" => "7",
+                    _ => "5",
+                };
+                let r = req.amount.unwrap_or(3).clamp(1, 20);
+                (b, r)
+            } else {
+                let delta = req.delta_y.unwrap_or(1);
+                let b = if delta >= 0 { "5" } else { "4" };
+                let r = delta.unsigned_abs().clamp(1, 20);
+                (b, r)
+            };
+            if let (Some(x), Some(y)) = (req.x, req.y) {
+                args.extend([
+                    "mousemove".into(),
+                    "--sync".into(),
+                    x.max(0).to_string(),
+                    y.max(0).to_string(),
+                ]);
+            }
             args.extend([
                 "click".into(),
                 "--repeat".into(),

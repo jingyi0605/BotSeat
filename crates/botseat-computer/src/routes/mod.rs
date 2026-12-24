@@ -127,10 +127,26 @@ impl ComputerAppState {
         let mut runtime_registry = RuntimeRegistry::new();
         runtime_registry.register(Arc::clone(&acp_adapter) as Arc<dyn AgentRuntimeAdapter>);
 
+        let display_server_url = std::env::var("BOTSEAT_WORKER_INTERNAL_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let display_computer_id = std::env::var("BOTSEAT_COMPUTER_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let display_token = if control_token.trim().is_empty() {
+            None
+        } else {
+            Some(control_token.clone())
+        };
+
         Ok(Self {
             control_token,
             telemetry: Arc::new(TelemetryCollector::new(workspace_root.clone())),
-            display_settings: Arc::new(DisplaySettingsCache::new(None, None, None)),
+            display_settings: Arc::new(DisplaySettingsCache::new(
+                display_server_url,
+                display_token,
+                display_computer_id,
+            )),
             box_clock: Arc::new(BoxClock::new(false)),
             shells: Arc::new(PtyShellManager::new()),
             screens,
@@ -1262,9 +1278,20 @@ async fn delete_screen(
 async fn get_screen_frame(
     State(state): State<ComputerAppState>,
     Path(bot_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     if let Err(e) = validate_safe_segment(&bot_id, "botId") {
         return core_error_response(e);
+    }
+
+    if state.screens.get_screen(&bot_id).is_none()
+        && let Ok(profile_mode) = header_browser_profile_mode(&headers)
+        && header_desktop_required(&headers)
+    {
+        let disp_cfg = state.display_settings.get().await;
+        let _ = state
+            .screens
+            .ensure_screen(&bot_id, disp_cfg, profile_mode, true);
     }
 
     let png = if let Some(session) = state.screens.get_screen(&bot_id)
@@ -1381,36 +1408,111 @@ async fn get_screen_stream(
 async fn post_screen_actions(
     State(state): State<ComputerAppState>,
     Path(bot_id): Path<String>,
-    Json(req): Json<ScreenActionRequest>,
+    headers: HeaderMap,
+    Json(raw_body): Json<Value>,
 ) -> Response {
     if let Err(e) = validate_safe_segment(&bot_id, "botId") {
         return core_error_response(e);
     }
-    if req.control.is_none() && state.screens.is_agent_paused(&bot_id) {
+
+    let batch_requests: Vec<ScreenActionRequest> =
+        if let Some(arr) = raw_body.get("actions").and_then(|v| v.as_array()) {
+            let shared_control: Option<crate::screen::actions::ControlCredential> = raw_body
+                .get("control")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok());
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                let mut req: ScreenActionRequest = match serde_json::from_value(item.clone()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return core_error_response(CoreError::validation(
+                            "invalid_screen_action",
+                            format!("Invalid action payload in batch: {e}"),
+                        ));
+                    }
+                };
+                if req.control.is_none() {
+                    req.control = shared_control.clone();
+                }
+                list.push(req);
+            }
+            list
+        } else {
+            match serde_json::from_value::<ScreenActionRequest>(raw_body) {
+                Ok(r) => vec![r],
+                Err(e) => {
+                    return core_error_response(CoreError::validation(
+                        "invalid_screen_action",
+                        format!("Invalid screen action payload: {e}"),
+                    ));
+                }
+            }
+        };
+
+    let is_agent = batch_requests.iter().all(|r| r.control.is_none());
+    if is_agent && state.screens.is_agent_paused(&bot_id) {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "screen_agent_paused" })),
         )
             .into_response();
     }
+
+    if state.screens.get_screen(&bot_id).is_none()
+        && let Ok(profile_mode) = header_browser_profile_mode(&headers)
+        && header_desktop_required(&headers)
+    {
+        let disp_cfg = state.display_settings.get().await;
+        let _ = state
+            .screens
+            .ensure_screen(&bot_id, disp_cfg, profile_mode, true);
+    }
+
     let live_display = state
         .screens
         .get_screen(&bot_id)
         .filter(|s| s.live_x11)
         .map(|s| s.display);
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let release_log = Arc::new(Mutex::new(Vec::new()));
-    match execute_screen_action(
-        &bot_id,
-        &req,
-        &state.control_store,
-        live_display.as_deref(),
-        interrupted,
-        release_log,
-    ) {
-        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
-        Err(e) => core_error_response(e),
+
+    if batch_requests.len() == 1 {
+        let req = &batch_requests[0];
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let release_log = Arc::new(Mutex::new(Vec::new()));
+        return match execute_screen_action(
+            &bot_id,
+            req,
+            &state.control_store,
+            live_display.as_deref(),
+            interrupted,
+            release_log,
+        ) {
+            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Err(e) => core_error_response(e),
+        };
     }
+
+    let mut results = Vec::with_capacity(batch_requests.len());
+    for req in &batch_requests {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let release_log = Arc::new(Mutex::new(Vec::new()));
+        match execute_screen_action(
+            &bot_id,
+            req,
+            &state.control_store,
+            live_display.as_deref(),
+            interrupted,
+            release_log,
+        ) {
+            Ok(res) => results.push(res),
+            Err(e) => return core_error_response(e),
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "results": results })),
+    )
+        .into_response()
 }
 
 async fn post_screen_clipboard(
