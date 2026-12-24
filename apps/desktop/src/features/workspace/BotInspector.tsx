@@ -4,6 +4,7 @@ import { useResolvedAvatarSrc } from "../../components/brand/BotAvatar";
 import { Badge, IconButton, SegmentedControl, Tooltip } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
 import type { BotSummary, InspectorTarget, PreviewDocumentTarget } from "../../lib/types";
 import { BotMemoryButton } from "../memory/BotMemoryButton";
@@ -114,6 +115,7 @@ export function BotInspector({
 
   const settingsTooltip = effectiveBot ? t("inspectorBotSettings") : t("inspectorGroupSettings");
   const infoTooltip = effectiveBot ? t("inspectorBotInfo") : t("inspectorGroupInfo");
+  const runLogActive = mode === "summary" && tab === "activity" && runLogOpen;
 
   return (
     <>
@@ -245,9 +247,14 @@ export function BotInspector({
             }}
           />
         ) : (
-          <div className="flex min-h-full flex-col gap-4 px-4 pt-3">
+          <div
+            className={cn(
+              "flex flex-col gap-4 px-4 pt-3",
+              runLogActive ? "h-full" : "min-h-full",
+            )}
+          >
             {groupTarget && (
-              <div className="flex flex-col items-center gap-1.5 pt-1 text-center">
+              <div className="flex shrink-0 flex-col items-center gap-1.5 pt-1 text-center">
                 <span className="bs-inspector-avatar !mb-0">
                   {resolvedGroupAvatarSrc ? (
                     <img
@@ -272,7 +279,7 @@ export function BotInspector({
                 )}
               </div>
             )}
-            <section>
+            <section className="shrink-0">
               {effectiveBot ? (
                 <VncTakeoverView
                   api={api}
@@ -296,11 +303,12 @@ export function BotInspector({
               ) : null}
             </section>
 
-            <section className="flex flex-1 flex-col">
+            <section className={cn("flex flex-1 flex-col", runLogActive && "min-h-0")}>
               <SegmentedControl<InspectorTab>
                 ariaLabel={target.name}
                 size="sm"
                 fullWidth
+                className="shrink-0"
                 value={tab}
                 onChange={setTab}
                 options={[

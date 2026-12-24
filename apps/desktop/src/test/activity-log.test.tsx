@@ -1,8 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { botRosterPreview, formatRosterTime } from "../app/WorkspaceShell";
+import { TooltipProvider } from "../components/ui";
 import { BotActivityLog, defaultOpId, opLabelKey } from "../features/activity/BotActivityLog";
 import { BotThinkingSlot } from "../features/chat/ChatTranscript";
+import { BotInspector } from "../features/workspace/BotInspector";
 import { describeRoutineSchedule } from "../features/workspace/InspectorActivity";
 import { translateVars } from "../i18n";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
@@ -150,6 +152,50 @@ describe("bot activity log", () => {
     );
     fireEvent.click(screen.getByTestId("bot-thinking-open"));
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("scrolls run log records inside the run log container while keeping the header pinned", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    render(
+      <TooltipProvider>
+        <BotInspector
+          api={api}
+          target={bot}
+          bots={[bot]}
+          locale="zh-CN"
+          enterprisePaused={false}
+          onClose={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    const body = screen.getByTestId("bot-inspector-body");
+    const summaryContainer = body.firstElementChild as HTMLElement;
+    expect(await screen.findByText("工作日 8:30")).toBeTruthy();
+    expect(summaryContainer.className).toContain("min-h-full");
+    expect(screen.queryByTestId("inspector-run-log-scroll")).toBeNull();
+
+    const toggle = screen.getByTestId("inspector-run-log-toggle");
+    fireEvent.click(toggle);
+
+    const scrollContainer = await screen.findByTestId("inspector-run-log-scroll");
+    const activityLog = await screen.findByTestId("bot-activity-log");
+    expect(await within(activityLog).findByText("每日 9:00 汇总预算消耗")).toBeTruthy();
+    expect(summaryContainer.className).toContain("h-full");
+    expect(scrollContainer.className).toContain("bs-inspector-run-log-scroll");
+    expect(scrollContainer.contains(activityLog)).toBe(true);
+    expect(scrollContainer.contains(toggle)).toBe(false);
+
+    // Switching to library or collapsing restores outer summary scroll sizing.
+    fireEvent.click(screen.getByRole("radio", { name: "资料库" }));
+    expect(summaryContainer.className).toContain("min-h-full");
+    fireEvent.click(screen.getByRole("radio", { name: "活动" }));
+    expect(summaryContainer.className).toContain("h-full");
+    expect(await within(screen.getByTestId("bot-activity-log")).findByText("每日 9:00 汇总预算消耗")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("inspector-run-log-toggle"));
+    expect(summaryContainer.className).toContain("min-h-full");
+    expect(screen.queryByTestId("inspector-run-log-scroll")).toBeNull();
+    expect(await screen.findByText("工作日 8:30")).toBeTruthy();
   });
 });
 

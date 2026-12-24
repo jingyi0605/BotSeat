@@ -1814,6 +1814,14 @@
     background: var(--status-success-dot);
     box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-success-dot) 22%, transparent);
   }
+  .bs-inspector-run-log-scroll {
+    flex: 1 1 0%;
+    min-height: 180px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin: 0 -4px;
+    padding: 8px 4px 12px;
+  }
 
   /* Bot computer: inline read-only preview; a click layer opens the full viewer */
   .bs-vnc-preview {

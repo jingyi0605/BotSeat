@@ -5,6 +5,7 @@ import { CalendarClock, ChevronRight, Plus } from "lucide-react";
 import { IconButton, Spinner } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
+import { cn } from "../../lib/cn";
 import type { Locale } from "../../lib/theme";
 import type { ActivityLogTask, BotRoutine, BotSummary, InspectorTarget } from "../../lib/types";
 import { BotActivityLog } from "../activity/BotActivityLog";
@@ -252,9 +253,9 @@ export function InspectorActivity({
   }, [api, group, id, logOpen, onTasks]);
 
   return (
-    <div className="flex flex-1 flex-col">
+    <div className={cn("flex flex-1 flex-col", logOpen && "min-h-0")}>
       {/* Opening the run log folds the scheduled tasks away so the log starts right under the
-          tab switcher; nothing above the tabs moves and no scrolling is involved. */}
+          tab switcher; nothing above the tabs moves and records scroll inside the log container. */}
       {!logOpen && (
         <RoutineList
           api={api}
@@ -265,11 +266,14 @@ export function InspectorActivity({
         />
       )}
 
-      <section className="mt-auto pt-4">
-        <div className="h-px bg-[var(--border-hairline)]" aria-hidden="true" />
+      <section
+        className={cn("pt-4", logOpen ? "flex min-h-0 flex-1 flex-col" : "mt-auto")}
+        data-testid="inspector-run-log-section"
+      >
+        <div className="h-px shrink-0 bg-[var(--border-hairline)]" aria-hidden="true" />
         <button
           type="button"
-          className="bs-inspector-disclosure"
+          className="bs-inspector-disclosure shrink-0"
           aria-expanded={logOpen}
           data-testid="inspector-run-log-toggle"
           onClick={() => onLogOpenChange(!logOpen)}
@@ -284,7 +288,7 @@ export function InspectorActivity({
           <ChevronRight className="bs-inspector-disclosure-chevron" strokeWidth={1.8} />
         </button>
         {logOpen && (
-          <div className="pt-2">
+          <div className="bs-inspector-run-log-scroll" data-testid="inspector-run-log-scroll">
             <BotActivityLog
               api={api}
               target={target}
