@@ -2967,6 +2967,148 @@ pub async fn post_internal_tool_call(
             Ok(Json(json!({ "ok": true, "result": out })))
         }
 
+        "request_box_help" => {
+            let channel_id = req.channel_id.ok_or_else(|| {
+                ApiError::bad_request(
+                    "channel_required",
+                    "request_box_help requires an active channelId",
+                )
+            })?;
+            let reason = req
+                .arguments
+                .get("reason")
+                .or_else(|| req.arguments.get("message"))
+                .or_else(|| req.arguments.get("prompt"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Please take control of the cloud computer to complete this step.");
+            let chat_repo = Spec005ChatRepo::new(state.pool.clone());
+            let metadata = json!({
+                "type": "computer_handoff",
+                "kind": "computer_handoff",
+                "botId": bot.id,
+                "runId": req.run_id,
+                "status": "pending",
+                "reason": reason,
+                "card": {
+                    "kind": "computer_handoff",
+                    "botId": bot.id,
+                    "status": "pending",
+                    "reason": reason,
+                },
+            });
+            let (msg, _) = chat_repo
+                .append_agent_message(channel_id, Some(bot.id), req.run_id, reason, None, metadata)
+                .await?;
+            let ev_repo = botseat_db::EventLogRepo::new(state.pool.clone());
+            let _ = ev_repo
+                .append(&botseat_core::models::NewEvent {
+                    topic: botseat_core::event_topics::CHANNEL_MESSAGE_CREATED.to_owned(),
+                    entity_id: Some(msg.id.to_string()),
+                    payload: json!({
+                        "channelId": channel_id,
+                        "messageId": msg.id,
+                        "botId": bot.id,
+                        "kind": "computer_handoff",
+                        "reason": reason,
+                    }),
+                })
+                .await;
+            state.wakeup.notify();
+            Ok(Json(json!({
+                "ok": true,
+                "result": {
+                    "messageId": msg.id,
+                    "status": "waiting_for_human",
+                    "reason": reason,
+                }
+            })))
+        }
+
+        "ListMachines" => {
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let machines = repo.list_host_machines(&bot.owner_user_id).await?;
+            let items: Vec<Value> = machines
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "machineId": m.machine_id,
+                        "name": m.display_name,
+                        "deviceKind": m.device_kind.as_str(),
+                        "enabled": m.enabled,
+                        "lastSeenAt": m.last_seen_at,
+                    })
+                })
+                .collect();
+            Ok(Json(json!({
+                "ok": true,
+                "result": { "machines": items }
+            })))
+        }
+
+        "UpdateComputerNetworkPolicy" => {
+            let channel_id = req.channel_id.ok_or_else(|| {
+                ApiError::bad_request(
+                    "channel_required",
+                    "UpdateComputerNetworkPolicy requires an active channelId",
+                )
+            })?;
+            let run_id = req.run_id.unwrap_or_else(new_uuid_v7);
+            let mode_str = req
+                .arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("allowlist");
+            let requested_mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+                "lan" => botseat_core::network_policy::ComputerNetworkPolicyMode::Lan,
+                _ => botseat_core::network_policy::ComputerNetworkPolicyMode::Allowlist,
+            };
+            let additional_rules: Vec<botseat_core::network_policy::ComputerNetworkPolicyRule> =
+                req.arguments
+                    .get("rules")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+            let computer_id = req
+                .arguments
+                .get("computerId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| bot.target_computer_id.map(|id| id.to_string()));
+            let source_call_id = req
+                .arguments
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("netpol-{}", new_uuid_v7().simple()));
+            let svc = crate::spec007::network_policy::BotNetworkPolicyApprovalService::new(
+                state.pool.clone(),
+            );
+            let approval = svc
+                .propose(&crate::spec007::network_policy::BotNetworkPolicyProposal {
+                    owner_user_id: bot.owner_user_id.clone(),
+                    bot_id: bot.id,
+                    run_id,
+                    channel_id,
+                    source_call_id,
+                    is_top_level_bot: !effective_is_subagent,
+                    computer_id,
+                    requested_mode,
+                    additional_rules,
+                })
+                .await?;
+            Ok(Json(json!({
+                "ok": true,
+                "result": {
+                    "approvalId": approval.id,
+                    "status": approval.status.as_str(),
+                    "kind": approval.kind.as_str(),
+                }
+            })))
+        }
+
         other => Err(ApiError::not_found(
             "tool_not_found",
             format!("Unknown or unsupported internal tool '{other}'"),

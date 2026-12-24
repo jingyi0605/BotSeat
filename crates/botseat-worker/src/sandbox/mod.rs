@@ -129,6 +129,33 @@ pub trait SandboxExecutionDriver: Send + Sync {
         args: &Value,
     ) -> Result<Value, CoreError>;
 
+    async fn screen_screenshot(
+        &self,
+        _handle: &SandboxInstanceHandle,
+    ) -> Result<Vec<u8>, CoreError> {
+        Err(CoreError::unavailable(
+            "screen_not_supported",
+            format!(
+                "Sandbox provider '{}' does not support graphical desktop screenshots",
+                self.provider_kind().as_str()
+            ),
+        ))
+    }
+
+    async fn screen_actions(
+        &self,
+        _handle: &SandboxInstanceHandle,
+        _payload: &Value,
+    ) -> Result<Value, CoreError> {
+        Err(CoreError::unavailable(
+            "screen_not_supported",
+            format!(
+                "Sandbox provider '{}' does not support graphical desktop actions",
+                self.provider_kind().as_str()
+            ),
+        ))
+    }
+
     async fn export_workspace(
         &self,
         handle: &SandboxInstanceHandle,

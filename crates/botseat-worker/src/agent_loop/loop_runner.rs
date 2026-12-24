@@ -272,7 +272,7 @@ impl DynamicToolCatalog {
 
         catalog.register_lazy_category(
             "browser",
-            "Control the cloud computer sandbox browser (navigate, DOM snapshot, click, type, take screenshot).",
+            "Control the cloud computer sandbox browser (all 18 CDP tools: navigate, back, tabs, snapshot, click, type, press_key, fill_form, select_option, hover, drag, find, file_upload, handle_dialog, console_messages, wait_for, take_screenshot, run_code).",
             vec![
                 ToolDescriptor {
                     name: "browser_navigate".into(),
@@ -287,6 +287,33 @@ impl DynamicToolCatalog {
                             }
                         },
                         "required": ["url"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_navigate_back".into(),
+                    namespace: "browser".into(),
+                    description: "Go back to the previous page in browser history".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_tabs".into(),
+                    namespace: "browser".into(),
+                    description: "List, create, select, or close browser tabs".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "new", "create", "close", "select"],
+                                "description": "Tab operation (default list)"
+                            },
+                            "url": { "type": "string", "description": "URL for new tab" },
+                            "targetId": { "type": "string", "description": "Target tab ID to close or select" }
+                        }
                     }),
                     requires_sandbox: true,
                     untrusted_output: true,
@@ -355,9 +382,166 @@ impl DynamicToolCatalog {
                     untrusted_output: true,
                 },
                 ToolDescriptor {
+                    name: "browser_press_key".into(),
+                    namespace: "browser".into(),
+                    description: "Press a keyboard key (e.g. Enter, Escape, Tab, ArrowDown) in the browser".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "description": "Key name to dispatch" }
+                        },
+                        "required": ["key"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_fill_form".into(),
+                    namespace: "browser".into(),
+                    description: "Fill multiple form fields on the current page in one call".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "fields": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "selector": { "type": "string" },
+                                        "ref": { "type": "string" },
+                                        "value": { "type": "string" }
+                                    }
+                                }
+                            }
+                        },
+                        "required": ["fields"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_select_option".into(),
+                    namespace: "browser".into(),
+                    description: "Select an option in a <select> dropdown element".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "selector": { "type": "string" },
+                            "ref": { "type": "string" },
+                            "value": { "type": "string", "description": "Option value or text to select" }
+                        },
+                        "required": ["value"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_hover".into(),
+                    namespace: "browser".into(),
+                    description: "Move pointer over an element to trigger hover menus or tooltips".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "selector": { "type": "string" },
+                            "ref": { "type": "string" }
+                        }
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_drag".into(),
+                    namespace: "browser".into(),
+                    description: "Drag from one page coordinate or element to another".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "fromX": { "type": "number" },
+                            "fromY": { "type": "number" },
+                            "toX": { "type": "number" },
+                            "toY": { "type": "number" },
+                            "startSelector": { "type": "string" },
+                            "endSelector": { "type": "string" }
+                        }
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_find".into(),
+                    namespace: "browser".into(),
+                    description: "Search for visible text or matching DOM elements on the current page".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string", "description": "Substring or query to find" },
+                            "selector": { "type": "string", "description": "Optional CSS selector filter" }
+                        }
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_file_upload".into(),
+                    namespace: "browser".into(),
+                    description: "Attach one or more local workspace files to a file input element".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "selector": { "type": "string" },
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Absolute or workspace-relative file paths"
+                            }
+                        },
+                        "required": ["files"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_handle_dialog".into(),
+                    namespace: "browser".into(),
+                    description: "Accept or dismiss a JavaScript alert, confirm, or prompt dialog".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "accept": { "type": "boolean" },
+                            "promptText": { "type": "string" }
+                        },
+                        "required": ["accept"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_console_messages".into(),
+                    namespace: "browser".into(),
+                    description: "Inspect recent browser console messages and errors".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_wait_for".into(),
+                    namespace: "browser".into(),
+                    description: "Wait for text, a selector, or a short duration on the current page".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string" },
+                            "selector": { "type": "string" },
+                            "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 30000 }
+                        }
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
                     name: "browser_take_screenshot".into(),
                     namespace: "browser".into(),
-                    description: "Take a screenshot of the current sandbox browser page".into(),
+                    description: "Take a screenshot of the current sandbox browser page (returned inline for visual inspection)".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -365,6 +549,99 @@ impl DynamicToolCatalog {
                                 "type": "boolean",
                                 "description": "Capture the full scrollable page"
                             }
+                        }
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "browser_run_code".into(),
+                    namespace: "browser".into(),
+                    description: "Run a JavaScript snippet in the active sandbox browser page context and return its JSON result".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "JavaScript expression or async IIFE to evaluate in the page"
+                            }
+                        },
+                        "required": ["code"]
+                    }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+            ],
+        );
+
+        catalog.register_lazy_category(
+            "desktop",
+            "Observe and control the cloud computer XFCE graphical desktop (Screenshot and Computer mouse/keyboard/app actions).",
+            vec![
+                ToolDescriptor {
+                    name: "Screenshot".into(),
+                    namespace: "desktop".into(),
+                    description: "Capture a live PNG screenshot of the cloud computer graphical desktop so you can inspect windows, icons, and dialogs.".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    requires_sandbox: true,
+                    untrusted_output: true,
+                },
+                ToolDescriptor {
+                    name: "Computer".into(),
+                    namespace: "desktop".into(),
+                    description: "Execute one or more graphical desktop actions (move, click, drag, type, key, scroll, open_app, wait, screenshot) on the cloud computer and return an updated desktop screenshot.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["screenshot", "move", "click", "drag", "type", "key", "scroll", "open_app", "wait"],
+                                "description": "Single action to execute (or use `actions` for a batch)"
+                            },
+                            "actions": {
+                                "type": "array",
+                                "description": "Ordered batch of graphical actions to run before capturing a screenshot",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "action": {
+                                            "type": "string",
+                                            "enum": ["screenshot", "move", "click", "drag", "type", "key", "scroll", "open_app", "wait"]
+                                        },
+                                        "x": { "type": "integer" },
+                                        "y": { "type": "integer" },
+                                        "toX": { "type": "integer" },
+                                        "toY": { "type": "integer" },
+                                        "button": { "type": "integer", "minimum": 1, "maximum": 3 },
+                                        "count": { "type": "integer", "minimum": 1, "maximum": 3 },
+                                        "double": { "type": "boolean" },
+                                        "text": { "type": "string" },
+                                        "key": { "type": "string" },
+                                        "keys": { "type": "array", "items": { "type": "string" } },
+                                        "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                                        "amount": { "type": "integer", "minimum": 1, "maximum": 20 },
+                                        "deltaY": { "type": "integer" },
+                                        "app": { "type": "string", "description": "chromium | thunar | terminal | editor | writer | calc | impress | draw" },
+                                        "waitMs": { "type": "integer", "minimum": 50, "maximum": 10000 }
+                                    },
+                                    "required": ["action"]
+                                }
+                            },
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "toX": { "type": "integer" },
+                            "toY": { "type": "integer" },
+                            "button": { "type": "integer", "minimum": 1, "maximum": 3 },
+                            "count": { "type": "integer", "minimum": 1, "maximum": 3 },
+                            "double": { "type": "boolean" },
+                            "text": { "type": "string" },
+                            "key": { "type": "string" },
+                            "keys": { "type": "array", "items": { "type": "string" } },
+                            "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                            "amount": { "type": "integer", "minimum": 1, "maximum": 20 },
+                            "deltaY": { "type": "integer" },
+                            "app": { "type": "string" },
+                            "waitMs": { "type": "integer", "minimum": 50, "maximum": 10000 }
                         }
                     }),
                     requires_sandbox: true,
@@ -1482,8 +1759,55 @@ impl NativeAgentLoop {
                     ))
                 }
             }
+            "Screenshot" => {
+                let png = self.sandbox.screen_screenshot(handle).await?;
+                format_inspected_image_output("Captured cloud computer desktop screenshot", &png)
+            }
+            "Computer" => {
+                let is_pure_screenshot = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| a == "screenshot")
+                    && args.get("actions").is_none();
+                if !is_pure_screenshot {
+                    let _ = self.sandbox.screen_actions(handle, args).await?;
+                    // Brief settle delay matching OutcomeGo (500ms) so UI animations/menus paint
+                    // before capturing the updated desktop screenshot.
+                    let final_action = args
+                        .get("actions")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.last())
+                        .and_then(|item| item.get("action"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| args.get("action").and_then(|v| v.as_str()));
+                    if !matches!(final_action, Some("wait" | "screenshot")) {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                let png = self.sandbox.screen_screenshot(handle).await?;
+                format_inspected_image_output(
+                    "Executed desktop action(s) and captured updated desktop screenshot",
+                    &png,
+                )
+            }
             name if name.starts_with("browser_") => {
                 let out = self.sandbox.browser_call(handle, name, args).await?;
+                if name == "browser_take_screenshot" {
+                    let b64_opt = out
+                        .get("data")
+                        .and_then(|d| d.get("data").or_else(|| d.get("base64")))
+                        .or_else(|| out.get("base64"))
+                        .and_then(|v| v.as_str());
+                    if let Some(b64) = b64_opt
+                        && let Ok(bytes) = B64.decode(b64.trim())
+                        && !bytes.is_empty()
+                    {
+                        return format_inspected_image_output(
+                            "Captured sandbox browser screenshot",
+                            &bytes,
+                        );
+                    }
+                }
                 Ok(ToolExecutionOutput::text(out.to_string()))
             }
             other => Err(CoreError::validation(
@@ -2088,12 +2412,36 @@ mod avatar_vision_tests {
             catalog.discover_categories(&["browser".to_owned()], true, None);
         assert!(not_found.is_empty());
         assert_eq!(unlocked.len(), 1);
-        assert_eq!(unlocked[0].1.len(), 5);
+        assert_eq!(unlocked[0].1.len(), 18);
         assert!(
             catalog
                 .visible_tools(true)
                 .iter()
                 .any(|t| t.name == "browser_navigate")
+        );
+        assert!(
+            catalog
+                .visible_tools(true)
+                .iter()
+                .any(|t| t.name == "browser_run_code")
+        );
+
+        let (desktop_unlocked, desktop_nf) =
+            catalog.discover_categories(&["desktop".to_owned()], true, None);
+        assert!(desktop_nf.is_empty());
+        assert_eq!(desktop_unlocked.len(), 1);
+        assert_eq!(desktop_unlocked[0].1.len(), 2);
+        assert!(
+            catalog
+                .visible_tools(true)
+                .iter()
+                .any(|t| t.name == "Computer")
+        );
+        assert!(
+            catalog
+                .visible_tools(true)
+                .iter()
+                .any(|t| t.name == "Screenshot")
         );
 
         // allowed_tools filtering preserves DiscoverTools only when an allowed tool sits in a lazy category

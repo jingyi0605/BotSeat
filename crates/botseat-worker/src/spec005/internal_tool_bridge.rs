@@ -224,12 +224,24 @@ pub fn build_internal_tool_plan(ctx: &InternalToolTurnContext) -> InternalToolPl
         tools: tasks_ui_tools,
     };
 
+    let mut computer_control_tools = vec![tool_list_machines()];
+    if ctx.channel_id.is_some() {
+        computer_control_tools.push(tool_request_box_help());
+        computer_control_tools.push(tool_update_computer_network_policy());
+    }
+    let computer_control_cat = InternalToolCategory {
+        id: "computer_control",
+        description: "Request human takeover of the cloud computer (request_box_help), propose private LAN firewall rules (UpdateComputerNetworkPolicy), or list connected host machines (ListMachines).".to_owned(),
+        tools: computer_control_tools,
+    };
+
     let mut lazy_categories = vec![
         memory_cat,
         workspace_admin_cat,
         profile_config_cat,
         collaboration_cat,
         tasks_ui_cat,
+        computer_control_cat,
     ];
 
     if is_group {
@@ -296,7 +308,9 @@ pub fn render_platform_tool_guidance(
         direct_summary.push("`SendToUser(type=file)` for real downloadable files without a sandbox. When asked for a file, use fileName plus content (md/txt/json/csv/html/docx), sheets (xlsx), or slides (pptx). Do not paste a code block as a substitute. For complex local generation or conversion in private chat, use SendToUser(type=desktop_job) with engine python or libreoffice. The app handles device selection and permission in the originating chat. Web users can approve an online desktop client. Do not request additional confirmation or paste the script. Never claim execution until the output is attached");
     }
     if has_sandbox_tools {
-        direct_summary.push("sandbox `Shell`/`ReadFile`/`WriteFile`/`ListDir`");
+        direct_summary.push(
+            "sandbox `Shell`/`ReadFile`/`WriteFile`/`ListDir` (plus on-demand `desktop` for `Screenshot`/`Computer` GUI actions and `browser` for all 18 `browser_*` CDP tools via `DiscoverTools`)",
+        );
     }
 
     let roster_rule = if ctx.is_primary_bot {
@@ -1343,6 +1357,70 @@ fn tool_update_group_memory() -> ToolDescriptor {
     )
 }
 
+fn tool_request_box_help() -> ToolDescriptor {
+    desc(
+        "request_box_help",
+        "computer_control",
+        "Ask the user to take over the cloud computer screen when a step requires manual interaction (e.g., CAPTCHA, 2FA, QR login, or visual verification).",
+        json!({
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Clear explanation of what you need the user to do on the cloud computer screen"
+                }
+            },
+            "required": ["reason"]
+        }),
+    )
+}
+
+fn tool_update_computer_network_policy() -> ToolDescriptor {
+    desc(
+        "UpdateComputerNetworkPolicy",
+        "computer_control",
+        "Propose a private LAN firewall policy update for the bot's cloud computer (triggers user approval before taking effect).",
+        json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["lan", "allowlist"],
+                    "description": "Requested private network mode"
+                },
+                "rules": {
+                    "type": "array",
+                    "description": "Private CIDR + TCP port range rules to allow",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "cidr": { "type": "string" },
+                            "portStart": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            "portEnd": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            "description": { "type": "string" }
+                        },
+                        "required": ["cidr", "portStart", "portEnd"]
+                    }
+                },
+                "computerId": {
+                    "type": "string",
+                    "description": "Optional target cloud computer UUID"
+                }
+            },
+            "required": ["mode"]
+        }),
+    )
+}
+
+fn tool_list_machines() -> ToolDescriptor {
+    desc(
+        "ListMachines",
+        "computer_control",
+        "List host desktop/mobile machines connected by the owner.",
+        json!({ "type": "object", "properties": {} }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,6 +1504,7 @@ mod tests {
 
         let primary_with_sandbox = render_platform_tool_guidance(&sample_dm_ctx(), true, false);
         assert!(primary_with_sandbox.contains("`browser`"));
+        assert!(primary_with_sandbox.contains("`desktop`"));
 
         let secondary_guidance = render_platform_tool_guidance(&secondary_ctx, false, false);
         assert!(secondary_guidance.contains("<available_tool_categories>"));
@@ -1444,11 +1523,16 @@ mod tests {
                 "workspace_admin",
                 "profile_config",
                 "collaboration",
-                "tasks_ui"
+                "tasks_ui",
+                "computer_control"
             ]
         );
         assert!(!plan.direct_tools.iter().any(|t| t.name == "UpdateAvatar"));
-        assert!(plan.all_tools().len() > 20);
+        let all = plan.all_tools();
+        assert!(all.len() > 20);
+        assert!(all.iter().any(|t| t.name == "request_box_help"));
+        assert!(all.iter().any(|t| t.name == "UpdateComputerNetworkPolicy"));
+        assert!(all.iter().any(|t| t.name == "ListMachines"));
     }
 
     #[test]

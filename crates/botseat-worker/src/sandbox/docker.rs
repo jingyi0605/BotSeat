@@ -181,6 +181,68 @@ impl SandboxExecutionDriver for DockerComputerDriver {
             .map_err(|e| CoreError::unavailable("docker_browser_decode", e.to_string()))
     }
 
+    async fn screen_screenshot(
+        &self,
+        handle: &SandboxInstanceHandle,
+    ) -> Result<Vec<u8>, CoreError> {
+        let url = format!(
+            "{}/v1/screens/{}/frame",
+            self.config.base_url.trim_end_matches('/'),
+            handle.bot_id
+        );
+        let resp = self
+            .apply_headers(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_screen_failed", e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::unavailable(
+                "docker_screen_failed",
+                format!(
+                    "GET /v1/screens/{}/frame returned HTTP {status}: {err_body}",
+                    handle.bot_id
+                ),
+            ));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| CoreError::unavailable("docker_screen_decode", e.to_string()))
+    }
+
+    async fn screen_actions(
+        &self,
+        handle: &SandboxInstanceHandle,
+        payload: &Value,
+    ) -> Result<Value, CoreError> {
+        let url = format!(
+            "{}/v1/screens/{}/actions",
+            self.config.base_url.trim_end_matches('/'),
+            handle.bot_id
+        );
+        let resp = self
+            .apply_headers(self.http.post(&url).json(payload))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_screen_action_failed", e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::unavailable(
+                "docker_screen_action_failed",
+                format!(
+                    "POST /v1/screens/{}/actions returned HTTP {status}: {err_body}",
+                    handle.bot_id
+                ),
+            ));
+        }
+        resp.json::<Value>()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_screen_action_decode", e.to_string()))
+    }
+
     /// Pull a filtered `.tar.gz` archive from remote `:8790` `GET /v1/workspace/archive/{bot_id}`
     /// and persist it into `AgentHomeStore` (`P0-4`).
     async fn export_workspace(
