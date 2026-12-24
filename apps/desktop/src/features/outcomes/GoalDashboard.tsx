@@ -1,5 +1,18 @@
 import { useState, useRef, type ReactNode } from "react";
-import { Check, ChevronDown, ChevronRight, FileText, Play } from "lucide-react";
+import {
+  CalendarDays,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  CirclePlay,
+  FileText,
+  Inbox,
+  Play,
+  Target,
+  type LucideIcon,
+} from "lucide-react";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { BotSummary, OutcomeRecord } from "../../lib/types";
 import type { Locale } from "../../lib/theme";
@@ -105,24 +118,42 @@ export function GoalRows({
             : date && dateKey(localDate(date)) === dateKey(shift(now, 1))
               ? t("goTomorrow")
               : "";
+        const tone =
+          overdue && todo
+            ? "danger"
+            : finished(o)
+              ? "muted"
+              : needsApproval(o)
+                ? "warm"
+                : "info";
+        const day = date ? localDate(date) : undefined;
+        const clock =
+          date && date.length > 10
+            ? day!.toLocaleTimeString(locale, {
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+              })
+            : "";
         return (
           <li key={o.id} className="go-row" data-upcoming={upcoming}>
+            {upcoming && day && (
+              <span
+                className="go-chip"
+                aria-hidden
+                data-today={relative === t("goToday") || undefined}
+              >
+                <small>{day.toLocaleDateString(locale, { month: "short" })}</small>
+                <b>{day.getDate()}</b>
+              </span>
+            )}
             <div className="go-row-content">
               <div className="go-row-heading">
-                <span
-                  className="go-tag"
-                  data-tone={
-                    overdue && todo
-                      ? "danger"
-                      : finished(o)
-                        ? "muted"
-                        : needsApproval(o)
-                          ? "warm"
-                          : "info"
-                  }
-                >
-                  {t(label)}
-                </span>
+                {(!upcoming || tone !== "info") && (
+                  <span className="go-tag" data-tone={tone}>
+                    {t(label)}
+                  </span>
+                )}
                 <button
                   className="go-title"
                   title={o.title}
@@ -132,6 +163,21 @@ export function GoalRows({
                 </button>
               </div>
               <div className="go-meta">
+                {upcoming && date && (
+                  <time
+                    className="go-when"
+                    dateTime={date}
+                    title={displayDate(date, locale)}
+                  >
+                    {[
+                      relative ||
+                        day!.toLocaleDateString(locale, { weekday: "long" }),
+                      clock,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </time>
+                )}
                 {overdue && !todo && (
                   <span className="go-tag" data-tone="danger">
                     {t("goLate")}
@@ -164,22 +210,14 @@ export function GoalRows({
                 {name && <span className="go-owner">{name}</span>}
               </div>
             </div>
-            {date && (
+            {date && !upcoming && (
               <time
                 className="go-date"
                 data-overdue={overdue || undefined}
                 dateTime={date}
                 title={todo ? t("outcomesScheduleLabel") : displayDate(date, locale)}
               >
-                {relative && upcoming && date.length > 10
-                  ? relative +
-                    " " +
-                    localDate(date).toLocaleTimeString(locale, {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                      hour12: false,
-                    })
-                  : displayDate(date, locale)}
+                {displayDate(date, locale)}
               </time>
             )}
             {upcoming ? (
@@ -343,33 +381,53 @@ export function GoalDashboard({
       <ChevronRight size={14} />
     </button>
   );
-  const metric = (key: AppMessageKey, count: number, fn: () => void) => (
-    <button onClick={fn} data-attention={key === "goAttention" && count > 0}>
+  const metric = (
+    key: AppMessageKey,
+    Icon: LucideIcon,
+    tone: string,
+    count: number,
+    fn: () => void,
+  ) => (
+    <button
+      onClick={fn}
+      data-tone={tone}
+      data-attention={key === "goAttention" && count > 0}
+    >
       <b>{count}</b>
-      {t(key)}
+      <span>{t(key)}</span>
+      <i className="go-metric-icon" aria-hidden>
+        <Icon size={16} strokeWidth={1.9} />
+      </i>
     </button>
   );
-  const empty = (key: AppMessageKey) => <p className="go-empty">{t(key)}</p>;
+  const empty = (key: AppMessageKey, Icon: LucideIcon, tone?: string) => (
+    <p className="go-empty" data-tone={tone}>
+      <Icon size={18} strokeWidth={1.7} aria-hidden />
+      {t(key)}
+    </p>
+  );
   return (
     <>
-      <div className="go-overview-head">
-        <div role="group" aria-label={t("goSummary")} className="go-metrics">
-          {metric("goAttention", attentionCount, () => navigate("goalNeedsMe"))}
-          {metric("goalWork", workCount, () => {
-            if (mixed) {
-              setShowWork(true);
-              progress.current?.scrollIntoView?.({ block: "nearest" });
-            } else navigate("goalRecords", "goalWork");
-          })}
-          {metric(
-            "goAccepted",
-            goals.filter((o) => o.status === "accepted").length,
-            () => navigate("goalRecords", "goAccepted"),
-          )}
-          {metric("goAllGoals", goals.length, () =>
-            navigate("goalRecords", "goAllGoals"),
-          )}
-        </div>
+      <div role="group" aria-label={t("goSummary")} className="go-metrics">
+        {metric("goAttention", Inbox, "warning", attentionCount, () =>
+          navigate("goalNeedsMe"),
+        )}
+        {metric("goalWork", CirclePlay, "info", workCount, () => {
+          if (mixed) {
+            setShowWork(true);
+            progress.current?.scrollIntoView?.({ block: "nearest" });
+          } else navigate("goalRecords", "goalWork");
+        })}
+        {metric(
+          "goAccepted",
+          CircleCheck,
+          "success",
+          goals.filter((o) => o.status === "accepted").length,
+          () => navigate("goalRecords", "goAccepted"),
+        )}
+        {metric("goAllGoals", Target, "accent", goals.length, () =>
+          navigate("goalRecords", "goAllGoals"),
+        )}
       </div>
       <section className="go-section go-attention">
         <Heading label={t("goAttention")} count={attentionCount}>
@@ -383,7 +441,7 @@ export function GoalDashboard({
           activity={external}
           items={external.attention.slice(0, Math.max(0, 5 - attention.length))}
         />
-        {!attentionCount && empty("goNoAttention")}
+        {!attentionCount && empty("goNoAttention", CheckCheck, "success")}
       </section>
       <div
         className="go-split"
@@ -433,7 +491,7 @@ export function GoalDashboard({
                 : external.running.slice(0, Math.max(0, 5 - localCount))
             }
           />
-          {!workCount && empty("goNoWork")}
+          {!workCount && empty("goNoWork", CirclePlay)}
         </section>
         <section className="go-section">
           <Heading label={t("goUpcoming")} count={upcoming.length}>
@@ -451,11 +509,11 @@ export function GoalDashboard({
               items={showUpcoming ? upcoming : upcoming.slice(0, 5)}
             />
           ) : (
-            empty("goNoDates")
+            empty("goNoDates", CalendarDays)
           )}
         </section>
       </div>
-      <section className="go-section go-recent-section">
+      <section className="go-section go-recent-section" data-expanded={expanded}>
         <Heading
           label={t("goRecent")}
           count={recent.length + externalRecent.length}
@@ -485,7 +543,9 @@ export function GoalDashboard({
           <>
             {recent.length > 0 && <GoalRows items={recent} ctx={ctx} />}
             <PluginCards ctx={ctx} activity={external} items={externalRecent} />
-            {!recent.length && !externalRecent.length && empty("goNoRecent")}
+            {!recent.length &&
+              !externalRecent.length &&
+              empty("goNoRecent", CircleCheck)}
           </>
         )}
       </section>

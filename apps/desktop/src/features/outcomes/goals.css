@@ -4,8 +4,13 @@
   --go-gutter: clamp(16px, 4cqi, 56px);
   --go-inset: max(var(--go-gutter), (100cqi - var(--go-width)) / 2);
   --go-top: clamp(12px, 1.6cqi, 20px);
-  --go-gap: 40px;
-  --go-radius: 12px;
+  --go-gap: 36px;
+  --go-radius: 14px;
+  --go-tile: var(--bg-surface-subtle);
+  --go-hover: var(--bg-surface-subtle);
+  /* Lists bleed into the gutter so their text aligns with the section titles
+     while the hover highlight keeps breathing room. */
+  --go-bleed: 12px;
   min-width: 0;
   color: var(--text-primary);
   display: flex;
@@ -92,6 +97,177 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   justify-content: flex-end;
   min-width: 0;
 }
+.go-guide-link {
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+.go-guide-link[aria-expanded="true"] {
+  color: var(--text-primary);
+  background: var(--bg-surface-active);
+}
+/* Segmented control, matching the native toolbar segments elsewhere. */
+.go-nav {
+  display: flex;
+  gap: 2px;
+  max-width: 100%;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--segment-track, var(--bg-surface-subtle));
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.go-nav::-webkit-scrollbar {
+  display: none;
+}
+.go-nav button {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition:
+    color 120ms ease-out,
+    background-color 160ms var(--ease-standard),
+    box-shadow 160ms var(--ease-standard);
+}
+.go-nav button:hover {
+  color: var(--text-primary);
+}
+.go-nav button[aria-pressed="true"] {
+  color: var(--text-primary);
+  font-weight: 500;
+  background: var(--segment-thumb, var(--bg-surface-card));
+  box-shadow: var(--shadow-segment-thumb);
+}
+.go-nav button svg {
+  pointer-events: none;
+  opacity: 0.8;
+}
+.go-nav button[aria-pressed="true"] svg {
+  opacity: 1;
+}
+
+.go-scroll {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.go-page {
+  padding: var(--go-top) var(--go-inset) 80px;
+}
+
+/* Shared flex helpers */
+.go-heading,
+.go-tools,
+.go-controls,
+.go-meta,
+.go-recent,
+.go-link,
+.go-due,
+.go-due label,
+.go-toggle,
+.go-toggle button,
+.go-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.go-title,
+.go-card strong {
+  font-weight: 500;
+}
+.go-link svg {
+  stroke-width: 1.75;
+  flex: none;
+  transition: transform 160ms var(--ease-standard);
+}
+.go-link[aria-expanded="true"] svg:last-child {
+  transform: rotate(180deg);
+}
+
+/* Overview metrics: four soft tiles, the number leads. */
+.go-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.go-metrics button {
+  --go-tone: var(--text-tertiary);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  padding: 16px 18px 15px;
+  border-radius: 16px;
+  background: var(--go-tile);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  text-align: left;
+  transition:
+    background-color 160ms var(--ease-standard),
+    transform 160ms var(--ease-standard);
+}
+.go-metrics button:hover {
+  background: var(--bg-surface-hover);
+}
+.go-metrics button:active {
+  transform: scale(0.985);
+}
+.go-metrics button[data-tone="warning"] { --go-tone: var(--status-warning-dot); }
+.go-metrics button[data-tone="info"] { --go-tone: var(--status-info-dot); }
+.go-metrics button[data-tone="success"] { --go-tone: var(--status-success-dot); }
+.go-metrics button[data-tone="accent"] { --go-tone: var(--accent); }
+.go-metrics b {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.go-metrics button > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: calc(100% - 36px);
+}
+.go-metric-icon {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  color: var(--go-tone);
+  background: color-mix(in srgb, var(--go-tone) 13%, transparent);
+}
+.go-metrics button[data-attention="true"] {
+  background: var(--status-warning-bg);
+}
+.go-metrics button[data-attention="true"]:hover {
+  background: color-mix(in srgb, var(--status-warning-dot) 18%, transparent);
+}
+.go-metrics button[data-attention="true"] b {
+  color: var(--status-warning-fg);
+}
+.go-metrics button[data-attention="true"] .go-metric-icon {
+  color: var(--bg-canvas-elevated);
+  background: var(--status-warning-dot);
+}
 .go-guide {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
@@ -144,14 +320,13 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   margin-top: var(--go-gap);
   min-width: 0;
 }
-.go-recent-section {
-  margin-top: calc(var(--go-gap) + 8px);
-  padding-top: 28px;
-  border-top: 1px solid var(--border-hairline);
+.go-recent-section[data-expanded="false"] > .go-heading {
+  margin-bottom: 0;
 }
 .go-heading {
   justify-content: space-between;
-  margin-bottom: 14px;
+  min-height: 30px;
+  margin-bottom: 12px;
 }
 .go-heading h2 {
   font-size: 15px;
@@ -159,11 +334,23 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   letter-spacing: -0.015em;
   line-height: 1.5;
 }
+.go-heading h2 {
+  display: flex;
+  align-items: center;
+}
 .go-heading h2 span {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
   margin-left: 8px;
-  color: var(--text-tertiary);
-  font-size: 13px;
-  font-weight: 400;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--bg-surface-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
   font-variant-numeric: tabular-nums;
 }
 .go-link {
@@ -187,8 +374,19 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
 }
 
 /* Lists, cards and empty states */
-.go-rows,
-.go-card,
+/* Lists sit straight on the canvas: rows are separated by rhythm, not rules
+   or fills; only the hovered row is highlighted. */
+.go-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 calc(-1 * var(--go-bleed));
+  padding: 0;
+  list-style: none;
+}
+.go-card {
+  border-radius: var(--go-radius);
+}
 .go-grid {
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface-card);
@@ -196,18 +394,29 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   overflow: hidden;
 }
 .go-empty {
+  --go-tone: var(--text-tertiary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
   color: var(--text-tertiary);
   font-size: 13px;
   text-align: center;
-  padding: 22px 20px;
-  border: 1px dashed var(--border-subtle);
-  border-radius: var(--go-radius);
+}
+.go-empty[data-tone="success"] {
+  --go-tone: var(--status-success-dot);
+}
+.go-empty svg {
+  flex: none;
+  color: var(--go-tone);
+  opacity: 0.85;
 }
 .go-page > .go-empty,
 .go-needs > .go-empty,
 .go-records > .go-empty,
 .go-calendar > .go-empty {
-  border: 0;
+  flex-direction: column;
+  justify-content: center;
   padding: 72px 20px;
   font-size: 14px;
 }
@@ -216,17 +425,13 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: start;
   gap: 5px 16px;
-  padding: 14px 18px;
+  padding: 12px var(--go-bleed);
+  border-radius: var(--go-radius);
   transition: background-color 0.14s;
 }
-.go-row + .go-row {
-  border-top: 1px solid var(--border-hairline);
+.go-row:hover {
+  background: var(--go-hover);
 }
-.go-attention .go-row,
-.go-needs .go-row {
-  box-shadow: inset 3px 0 0 var(--status-warning-dot);
-}
-.go-row:hover,
 .go-link:hover,
 .go-day:hover {
   background: var(--bg-surface-subtle);
@@ -374,18 +579,20 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 26px;
-  padding: 0 9px;
-  border-radius: 7px;
-  font-size: 12px;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--text-primary);
-  background: var(--bg-surface-hover);
+  background: var(--bg-control);
+  box-shadow: var(--shadow-control);
   white-space: nowrap;
   transition: background-color var(--duration-fast), color var(--duration-fast);
 }
 .go-action:hover:not(:disabled) {
-  background: var(--bg-surface-active);
+  background: var(--bg-control-hover);
+  box-shadow: var(--shadow-control-hover);
 }
 .go-action:active:not(:disabled) {
   background: var(--accent-soft);
@@ -540,7 +747,23 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
 .go-split[data-dense="true"] {
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
 }
+/* Side-by-side sections share a row height; an empty column centres its
+   placeholder in the space its neighbour's list occupies. */
+.go-split > .go-section {
+  display: flex;
+  flex-direction: column;
+}
+.go-split > .go-section > .go-empty {
+  flex: 1;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  min-height: 120px;
+  padding: 16px 0;
+  text-align: center;
+}
 .go-cards {
+  margin-inline: calc(-1 * var(--go-bleed));
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
   gap: 10px;
@@ -552,15 +775,17 @@ html:not([data-platform="windows"]):not([data-platform="linux"])
   gap: 6px;
   width: 100%;
   min-width: 0;
-  padding: 13px 15px 14px;
+  padding: 12px var(--go-bleed);
   overflow-wrap: anywhere;
   transition:
-    background-color 120ms,
-    border-color 120ms;
+    background-color 160ms var(--ease-standard),
+    transform 160ms var(--ease-standard);
 }
 button.go-card:hover {
-  border-color: var(--border-subtle);
-  background: var(--bg-surface-subtle);
+  background: var(--go-hover);
+}
+button.go-card:active {
+  transform: scale(0.99);
 }
 .go-card strong {
   font-size: 14px;
@@ -583,9 +808,54 @@ button.go-card:hover {
   font-size: 13px;
   -webkit-line-clamp: 3;
 }
+/* Upcoming rows lead with a small calendar chip; the row's own text gives
+   the weekday or "today/tomorrow" and the time. */
 .go-row[data-upcoming="true"] {
-  padding: 11px 10px 11px 16px;
-  gap: 4px 10px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 10px 6px 10px var(--go-bleed);
+}
+.go-row[data-upcoming="true"] .go-meta:not(:empty) {
+  margin-top: 1px;
+}
+.go-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.go-chip small {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--status-danger-fg);
+  letter-spacing: 0.02em;
+}
+.go-chip b {
+  margin-top: 5px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.go-chip[data-today] b {
+  color: var(--status-danger-fg);
+}
+.go-when {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.go-row > .go-chip {
+  grid-row: 1 / span 2;
+}
+.go-row[data-upcoming="true"] > .go-link {
+  width: 28px;
+  height: 28px;
+  justify-content: center;
+  padding: 0;
+  color: var(--text-tertiary);
 }
 
 /* Toolbar controls */
@@ -639,6 +909,7 @@ button.go-card:hover {
   flex: 0 1 280px;
   min-width: min(180px, 100%);
   padding: 0 8px 0 10px;
+  border-color: transparent;
   background: var(--bg-surface-subtle);
   color: var(--text-tertiary);
   transition:
@@ -721,7 +992,6 @@ button.go-card:hover {
 }
 .go-records .go-rows {
   margin: 0;
-  padding: 0;
 }
 .go-record {
   position: relative;
@@ -729,11 +999,9 @@ button.go-card:hover {
   grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
-  padding: 15px 16px;
+  padding: 13px 14px;
+  border-radius: var(--go-radius);
   transition: background-color 120ms;
-}
-.go-record + .go-record {
-  border-top: 1px solid var(--border-hairline);
 }
 .go-record-icon {
   display: grid;
@@ -753,7 +1021,7 @@ button.go-card:hover {
 }
 .go-record-kind {
   color: var(--text-secondary);
-  background: var(--bg-surface-subtle);
+  background: var(--bg-surface-hover);
   border-radius: 5px;
   padding: 1px 6px;
 }
@@ -1147,14 +1415,16 @@ button.go-card:hover {
   .go-split[data-dense="true"] {
     grid-template-columns: 1fr;
   }
+  .go-split > .go-section > .go-empty {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 8px;
+    min-height: 0;
+    padding: 6px 0;
+    text-align: left;
+  }
   .go-guide-label {
     display: none;
-  }
-  .go-metrics button {
-    padding-right: 24px;
-  }
-  .go-metrics button + button {
-    padding-left: 24px;
   }
   .go-search,
   .go-calendar .go-search {
@@ -1180,18 +1450,20 @@ button.go-card:hover {
     padding: 0 10px;
   }
   .go-metrics {
-    display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-    gap: 14px 16px;
+    gap: 10px;
   }
-  .go-metrics button,
-  .go-metrics button + button {
-    padding: 0;
-    border: 0;
+  .go-metrics button {
+    padding: 13px 14px 12px;
+  }
+  .go-metric-icon {
+    top: 12px;
+    right: 12px;
+    width: 26px;
+    height: 26px;
   }
   .go-metrics b {
-    font-size: 22px;
+    font-size: 24px;
   }
   .go-tools {
     gap: 8px;
@@ -1208,15 +1480,18 @@ button.go-card:hover {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 4px 10px;
   }
-  .go-row time {
+  .go-row > time {
     grid-column: 1;
     grid-row: 2;
+  }
+  .go-row[data-upcoming="true"] {
+    grid-template-columns: auto minmax(0, 1fr) auto;
   }
   .go-date {
     white-space: normal;
   }
   .go-row > .go-action,
-  .go-row > .go-link {
+  .go-row:not([data-upcoming="true"]) > .go-link {
     grid-row: 1;
     grid-column: 2;
   }
