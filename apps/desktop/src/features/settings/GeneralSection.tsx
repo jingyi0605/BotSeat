@@ -11,13 +11,16 @@ import {
   Mic,
   Monitor,
   Moon,
+  Pencil,
   Square,
+  X,
   Sun,
 } from "lucide-react";
 import { Badge, Button, SegmentedControl, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
+import { SPACE_NAME_MAX_LENGTH, usePersonalSpaceName } from "../../lib/space-names";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../../lib/theme";
 import type {
   BotMessageNotifyLevel,
@@ -123,6 +126,9 @@ export function GeneralSection({
   const [endpointVisible, setEndpointVisible] = useState(false);
   const [accountCopied, setAccountCopied] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [spaceName, setSpaceName] = usePersonalSpaceName(serverUrl);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
 
   // Timezone
   const [tz, setTz] = useState<UserTimeZoneView | null>(null);
@@ -223,6 +229,16 @@ export function GeneralSection({
     } catch {
       // ignore
     }
+  };
+
+  const startRename = () => {
+    setRenameDraft(spaceName);
+    setRenaming(true);
+  };
+
+  const commitRename = () => {
+    setSpaceName(renameDraft);
+    setRenaming(false);
   };
 
   const handleTimeZoneChange = async (value: string) => {
@@ -332,7 +348,61 @@ export function GeneralSection({
               </Badge>
             </div>
             <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
-              <span className="truncate">{accountDetail}</span>
+              {renaming ? (
+                <>
+                  <input
+                    autoFocus
+                    data-testid="settings-space-name-input"
+                    aria-label={t("settingsSpaceRename")}
+                    value={renameDraft}
+                    maxLength={SPACE_NAME_MAX_LENGTH}
+                    placeholder={t("settingsSpaceRenamePlaceholder")}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitRename();
+                      else if (e.key === "Escape") setRenaming(false);
+                    }}
+                    className="h-6 w-[200px] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="settings-space-name-save"
+                    aria-label={t("settingsSpaceRenameSave")}
+                    title={t("settingsSpaceRenameSave")}
+                    onClick={commitRename}
+                    className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Check className="size-3.5" strokeWidth={2} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("settingsSpaceRenameCancel")}
+                    title={t("settingsSpaceRenameCancel")}
+                    onClick={() => setRenaming(false)}
+                    className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="size-3.5" strokeWidth={2} />
+                  </button>
+                </>
+              ) : (
+                <>
+                  <span className="truncate" data-testid="settings-space-name">
+                    {accountDetail}
+                  </span>
+                  {!isEnterprise ? (
+                    <button
+                      type="button"
+                      data-testid="settings-space-rename"
+                      aria-label={t("settingsSpaceRename")}
+                      title={t("settingsSpaceRename")}
+                      onClick={startRename}
+                      className="inline-flex size-5 items-center justify-center rounded text-[var(--text-tertiary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Pencil className="size-3.5" strokeWidth={1.75} />
+                    </button>
+                  ) : null}
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => void handleCopyAccount()}

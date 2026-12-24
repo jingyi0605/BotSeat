@@ -8,6 +8,7 @@ import { BotSeatApiError, HttpWorkspaceApi } from "../lib/api-client";
 import { detectPreferredAudioFormat } from "../lib/audio-recorder";
 import { DemoWorkspaceApi } from "../lib/demo-adapter";
 import { DEFAULT_HOST_PREFS, type HostBridge } from "../lib/host-bridge";
+import { readPersonalSpaceName, writePersonalSpaceName } from "../lib/space-names";
 import {
   DEFAULT_IN_APP_SHORTCUTS,
   matchesShortcutBinding,
@@ -237,6 +238,56 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
     // Providers tab mounts Search & Fetch overview
     fireEvent.click(screen.getByTestId("settings-tab-providers"));
     await screen.findByTestId("settings-providers-panel");
+  });
+
+  it("renames the personal space locally and persists it per server", async () => {
+    writePersonalSpaceName("http://127.0.0.1:8787", "");
+    const bridge = createTestBridge();
+    const props = {
+      api: new DemoWorkspaceApi("personal"),
+      bridge,
+      locale: "zh-CN" as const,
+      appearance: "light" as const,
+      accent: "black" as const,
+      glassDisabled: false,
+      glassBackend: "liquid-glass" as const,
+      isEnterprise: false,
+      isHostedWeb: false,
+      enterprisePaused: false,
+      serverUrl: "http://127.0.0.1:8787",
+      accountDetail: "个人",
+      onChangeLocale: () => {},
+      onChangeAppearance: () => {},
+      onChangeAccent: () => {},
+      onToggleGlassDisabled: () => {},
+    };
+    const first = render(
+      <TooltipProvider>
+        <SettingsView {...props} />
+      </TooltipProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("settings-space-rename"));
+    const input = screen.getByTestId("settings-space-name-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "  家里的服务器  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(readPersonalSpaceName("http://127.0.0.1:8787")).toBe("家里的服务器");
+    expect(readPersonalSpaceName("http://10.0.0.9:8787")).toBe("");
+    first.unmount();
+
+    // A fresh mount reads the saved name back as the editing draft.
+    render(
+      <TooltipProvider>
+        <SettingsView {...props} />
+      </TooltipProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("settings-space-rename"));
+    expect((screen.getByTestId("settings-space-name-input") as HTMLInputElement).value).toBe(
+      "家里的服务器",
+    );
+    // Clearing restores the default label.
+    fireEvent.change(screen.getByTestId("settings-space-name-input"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("settings-space-name-save"));
+    expect(readPersonalSpaceName("http://127.0.0.1:8787")).toBe("");
   });
 
   it("never crashes across any tab when connected to a real botseat-server returning root sidebar settings", async () => {
