@@ -17,6 +17,7 @@ const TARGET_DIR = process.env.BOTSEAT_DEV_TARGET_DIR || path.join(ROOT, "target
 const DEBOUNCE_MS = Number(process.env.BOTSEAT_DEV_DEBOUNCE_MS || 800);
 const STOP_TIMEOUT_MS = 15_000;
 const BIN = path.join(TARGET_DIR, "debug", "botseat-daemon");
+const PRUNE_SCRIPT = path.join(ROOT, "scripts", "prune-target.mjs");
 const DAEMON_ARGS = ["--role", "all"];
 const WATCH_PATHS = ["crates", "Cargo.toml", "Cargo.lock"];
 const WATCH_EXT = new Set([".rs", ".toml", ".sql", ".lock"]);
@@ -30,6 +31,16 @@ let shuttingDown = false;
 let debounceTimer = null;
 
 const log = (msg) => console.log(`\x1b[36m[dev-backend]\x1b[0m ${msg}`);
+
+function maybePruneTargetCache() {
+  if (!existsSync(PRUNE_SCRIPT)) return;
+  const child = spawn(process.execPath, [PRUNE_SCRIPT, "--quiet"], {
+    cwd: ROOT,
+    env: process.env,
+    stdio: "inherit",
+  });
+  child.on("error", () => {});
+}
 
 function build() {
   return new Promise((resolve) => {
@@ -91,7 +102,10 @@ async function cycle() {
     }
     if (dirty) continue;
     await stopDaemon();
-    if (!shuttingDown) startDaemon();
+    if (!shuttingDown) {
+      startDaemon();
+      maybePruneTargetCache();
+    }
   } while (dirty && !shuttingDown);
 }
 
