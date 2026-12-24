@@ -2510,6 +2510,11 @@ export type ComputerNetworkPolicyMode = "lan" | "allowlist";
 
 }
 
+export interface ComputerDisplayConfigView {
+  width: number;
+  height: number;
+}
+
 export interface BotMemoryCurationView {
   botId: string;
   enabled: boolean;
@@ -2518,14 +2523,66 @@ export interface BotMemoryCurationView {
   nextRunAt?: string | null;
   activeRunId?: string | null;
   lastRunAt?: string | null;
-  runtime?: ComputerNetworkPolicyRuntimeView | null;
-}
-
-export interface ComputerDisplayConfigView {
-  width: number;
-  height: number;
+  lastStatus?: string | null;
   lastSkipReason?: string | null;
   lastError?: string | null;
+  /** Dream apply mode (Spec 005.2): `auto` applies edits now, `review` waits for the owner. */
+  applyMode?: BotDreamApplyMode;
+  /** Dream whose proposals still wait for review. */
+  pendingReviewRunId?: string | null;
+  /** Most recent dream journal entry, when the server supports dreams. */
+  lastDream?: BotDream | null;
+}
+
+export type BotDreamApplyMode = "auto" | "review";
+
+export type BotDreamOperationStatus =
+  | "applied"
+  | "proposed"
+  | "discarded"
+  | "skipped"
+  | "refused";
+
+export interface BotDreamOperation {
+  id: string;
+  action: "add" | "retire" | string;
+  logicalId?: string | null;
+  fact: string;
+  tier?: BotMemoryTier | string | null;
+  reason?: string | null;
+  status: BotDreamOperationStatus | string;
+}
+
+/** One dream: a reflective pass over recent conversations and memory (Spec 005.2). */
+export interface BotDream {
+  id: string;
+  botId: string;
+  status: "running" | "completed" | "partial" | "failed" | "cancelled" | string;
+  trigger: "scheduled" | "manual" | string;
+  applyMode: BotDreamApplyMode;
+  review?: "pending" | "applied" | "discarded" | null;
+  reviewedAt?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+  sessionsReviewed: number;
+  messagesReviewed: number;
+  factsBefore: number;
+  summary?: string | null;
+  operations: BotDreamOperation[];
+  preSnapshotId?: string | null;
+  preSnapshotExpiresAt?: string | null;
+  error?: string | null;
+}
+
+export interface BotDreamReviewInput {
+  decision: "apply" | "discard";
+  /** Apply only these operation IDs; omit to apply every proposal. */
+  operationIds?: string[];
+}
+
+export interface BotDreamReviewResult {
+  dream: BotDream;
+  curation?: BotMemoryCurationView;
 }
 
 export interface BotMemoryCurationRunResult {

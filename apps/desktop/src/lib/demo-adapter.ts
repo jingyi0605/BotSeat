@@ -9,6 +9,10 @@ import type {
   AutomationWebhookPublicUrlView,
   BotIdentityRevision,
   BotMemoryCreateInput,
+  BotDream,
+  BotDreamApplyMode,
+  BotDreamReviewInput,
+  BotDreamReviewResult,
   BotMemoryCurationRunResult,
   BotMemoryCurationView,
   BotMemoryEntry,
@@ -4724,6 +4728,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private demoMemories = new Map<string, BotMemoryEntry[]>();
   private demoMemorySnapshots = new Map<string, BotMemorySnapshotDetail[]>();
   private demoMemoryCuration = new Map<string, BotMemoryCurationView>();
+  private demoDreams = new Map<string, BotDream[]>();
   private demoGroupGoals = new Map<string, { title: string; criteria: string; status: string }>();
 
   async getBotDetail(botId: string): Promise<BotSummary> {
@@ -4977,6 +4982,9 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         enabled: true,
         scheduleTime: "03:00",
         timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+        applyMode: "auto",
+        pendingReviewRunId: null,
+        lastDream: null,
       };
       this.demoMemoryCuration.set(botId, cfg);
     }
@@ -4985,28 +4993,188 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async updateBotMemoryCuration(
     botId: string,
-    patch: { enabled?: boolean; scheduleTime?: string },
+    patch: { enabled?: boolean; scheduleTime?: string; applyMode?: BotDreamApplyMode },
   ): Promise<BotMemoryCurationView> {
     const cur = await this.getBotMemoryCuration(botId);
     const next: BotMemoryCurationView = {
       ...cur,
       ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
       ...(patch.scheduleTime !== undefined ? { scheduleTime: patch.scheduleTime } : {}),
+      ...(patch.applyMode !== undefined ? { applyMode: patch.applyMode } : {}),
     };
     this.demoMemoryCuration.set(botId, next);
     return structuredClone(next);
   }
 
+  private demoDreamSnapshot(botId: string, dreamId: string): string {
+    const list = this.ensureDemoMemories(botId);
+    const snaps = this.demoMemorySnapshots.get(botId) ?? [];
+    const facts = list.map((m) => ({ logicalId: m.logicalId, tier: m.tier, fact: m.fact, origin: m.origin }));
+    const id = `snap-dream-${dreamId}`;
+    snaps.unshift({
+      id,
+      seq: snaps.length + 1,
+      kind: "pre_curation",
+      source: "curation",
+      factCount: list.length,
+      changes: [],
+      facts,
+      currentActiveFacts: facts,
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+    });
+    this.demoMemorySnapshots.set(botId, snaps.slice(0, 37));
+    return id;
+  }
+
+  private demoApplyDreamOp(botId: string, op: BotDream["operations"][number]): void {
+    const list = this.ensureDemoMemories(botId);
+    if (op.action === "add") {
+      const now = new Date().toISOString();
+      const lid = `mem-dream-${Date.now()}-${op.id}`;
+      list.unshift({
+        id: lid,
+        logicalId: lid,
+        fact: op.fact,
+        factHash: `hash-${lid}`,
+        tier: op.tier === "log" ? "log" : "profile",
+        origin: "curation",
+        createdAt: now,
+        updatedAt: now,
+      });
+      op.logicalId = lid;
+    } else {
+      this.demoMemories.set(
+        botId,
+        list.filter((m) => m.logicalId !== op.logicalId),
+      );
+    }
+    op.status = "applied";
+  }
+
   async runBotMemoryCuration(botId: string): Promise<BotMemoryCurationRunResult> {
+    const cur = await this.getBotMemoryCuration(botId);
+    const dreams = this.demoDreams.get(botId) ?? [];
+    if (cur.pendingReviewRunId) {
+      const skipped: BotMemoryCurationView = {
+        ...cur,
+        lastRunAt: new Date().toISOString(),
+        lastStatus: "skipped",
+        lastSkipReason: "awaiting_review",
+      };
+      this.demoMemoryCuration.set(botId, skipped);
+      return { runId: "", status: "skipped", skipReason: "awaiting_review", curation: structuredClone(skipped) };
+    }
+    const mode: BotDreamApplyMode = cur.applyMode ?? "auto";
+    const id = `dream-${Date.now()}`;
+    const memories = this.ensureDemoMemories(botId);
+    const stale = memories.find((m) => m.origin !== "owner");
+    const operations: BotDream["operations"] = [
+      {
+        id: "op-1",
+        action: "add",
+        fact:
+          dreams.length % 2 === 0
+            ? "Owner reviews weekly plans every Monday morning."
+            : "Owner prefers Markdown tables when comparing options.",
+        tier: "profile",
+        reason: "Recent direct chat",
+        status: mode === "review" ? "proposed" : "applied",
+      },
+    ];
+    if (stale) {
+      operations.push({
+        id: "op-2",
+        action: "retire",
+        logicalId: stale.logicalId,
+        fact: stale.fact,
+        tier: stale.tier,
+        reason: "Superseded by a newer conversation",
+        status: mode === "review" ? "proposed" : "applied",
+      });
+    }
+    const now = new Date().toISOString();
+    const dream: BotDream = {
+      id,
+      botId,
+      status: "completed",
+      trigger: "manual",
+      applyMode: mode,
+      review: mode === "review" ? "pending" : null,
+      startedAt: now,
+      finishedAt: now,
+      sessionsReviewed: 2,
+      messagesReviewed: 14,
+      factsBefore: memories.length,
+      summary:
+        mode === "review"
+          ? "Replayed two recent chats and drafted a couple of memory updates for you to review."
+          : "Replayed two recent chats, kept one durable preference, and let an outdated note fade.",
+      operations,
+    };
+    if (mode === "auto") {
+      dream.preSnapshotId = this.demoDreamSnapshot(botId, id);
+      dream.preSnapshotExpiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+      for (const op of operations) this.demoApplyDreamOp(botId, op);
+    }
+    this.demoDreams.set(botId, [dream, ...dreams].slice(0, 30));
+    const next: BotMemoryCurationView = {
+      ...cur,
+      lastRunAt: now,
+      lastStatus: "completed",
+      lastSkipReason: null,
+      pendingReviewRunId: mode === "review" ? id : null,
+      lastDream: structuredClone(dream),
+    };
+    this.demoMemoryCuration.set(botId, next);
+    return { runId: id, status: "completed", curation: structuredClone(next) };
+  }
+
+  async listBotDreams(botId: string): Promise<BotDream[]> {
+    return structuredClone(this.demoDreams.get(botId) ?? []);
+  }
+
+  async getBotDream(botId: string, dreamId: string): Promise<BotDream> {
+    const found = (this.demoDreams.get(botId) ?? []).find((d) => d.id === dreamId);
+    if (!found) throw new BotSeatApiError({ code: "dream_not_found", message: "Dream not found", status: 404 });
+    return structuredClone(found);
+  }
+
+  async reviewBotDream(
+    botId: string,
+    dreamId: string,
+    input: BotDreamReviewInput,
+  ): Promise<BotDreamReviewResult> {
+    const dream = (this.demoDreams.get(botId) ?? []).find((d) => d.id === dreamId);
+    if (!dream) throw new BotSeatApiError({ code: "dream_not_found", message: "Dream not found", status: 404 });
+    if (dream.review !== "pending") {
+      throw new BotSeatApiError({ code: "dream_not_pending", message: "Not pending", status: 409 });
+    }
+    const selected = input.operationIds ? new Set(input.operationIds) : null;
+    let reviewedAsApply = false;
+    for (const op of dream.operations) {
+      if (op.status !== "proposed") continue;
+      if (input.decision === "apply" && (!selected || selected.has(op.id))) {
+        if (!dream.preSnapshotId) {
+          dream.preSnapshotId = this.demoDreamSnapshot(botId, dream.id);
+          dream.preSnapshotExpiresAt = new Date(Date.now() + 7 * 86_400_000).toISOString();
+        }
+        this.demoApplyDreamOp(botId, op);
+        reviewedAsApply = true;
+      } else {
+        op.status = "discarded";
+      }
+    }
+    dream.review = input.decision === "apply" && reviewedAsApply ? "applied" : "discarded";
+    dream.reviewedAt = new Date().toISOString();
     const cur = await this.getBotMemoryCuration(botId);
     const next: BotMemoryCurationView = {
       ...cur,
-      lastRunAt: new Date().toISOString(),
-      lastStatus: "completed",
-      lastSkipReason: null,
+      pendingReviewRunId: null,
+      lastDream: (this.demoDreams.get(botId) ?? [])[0] ?? null,
     };
     this.demoMemoryCuration.set(botId, next);
-    return { runId: `cur-${Date.now()}`, status: "completed", curation: structuredClone(next) };
+    return { dream: structuredClone(dream), curation: structuredClone(next) };
   }
 
   async updateGroupProfile(channelId: string, input: { name?: string; description?: string }): Promise<void> {

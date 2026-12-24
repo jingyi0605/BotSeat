@@ -207,7 +207,7 @@ export function MemorySnapshotHistory({
             className="inline-flex items-center gap-1 self-start rounded-[var(--radius-sm)] px-1.5 py-1 text-caption text-[var(--text-secondary)] hover:bg-[var(--bg-surface-subtle)] hover:text-[var(--text-primary)]"
           >
             <ChevronLeft size={14} />
-            {t("memoryTabHistory")}
+            {t("dreamJournalSnapshots")}
           </button>
 
           {!snapshot ? (

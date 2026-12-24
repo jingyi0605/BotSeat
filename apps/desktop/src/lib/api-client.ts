@@ -8,6 +8,11 @@ import type {
   AutomationWebhookPublicUrlView,
   BotIdentityRevision,
   BotMemoryCreateInput,
+  BotDream,
+  BotDreamApplyMode,
+  BotDreamOperation,
+  BotDreamReviewInput,
+  BotDreamReviewResult,
   BotMemoryCurationRunResult,
   BotMemoryCurationView,
   BotMemoryEntry,
@@ -988,9 +993,16 @@ export interface WorkspaceApi {
   getBotMemoryCuration?(botId: string): Promise<BotMemoryCurationView>;
   updateBotMemoryCuration?(
     botId: string,
-    patch: { enabled?: boolean; scheduleTime?: string },
+    patch: { enabled?: boolean; scheduleTime?: string; applyMode?: BotDreamApplyMode },
   ): Promise<BotMemoryCurationView>;
   runBotMemoryCuration?(botId: string): Promise<BotMemoryCurationRunResult>;
+  listBotDreams?(botId: string): Promise<BotDream[]>;
+  getBotDream?(botId: string, dreamId: string): Promise<BotDream>;
+  reviewBotDream?(
+    botId: string,
+    dreamId: string,
+    input: BotDreamReviewInput,
+  ): Promise<BotDreamReviewResult>;
   updateGroupProfile?(
     channelId: string,
     input: { name?: string; description?: string },
@@ -3978,7 +3990,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async updateBotMemoryCuration(
     botId: string,
-    patch: { enabled?: boolean; scheduleTime?: string },
+    patch: { enabled?: boolean; scheduleTime?: string; applyMode?: BotDreamApplyMode },
   ): Promise<BotMemoryCurationView> {
     const raw = await this.request<{ curation: unknown }>(
       `/api/v0/bots/${encodeURIComponent(botId)}/memory-curation`,
@@ -4007,6 +4019,37 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       skipReason: raw.skipReason ?? null,
       queued: raw.queued === true,
       curation: normalizeMemoryCuration(raw.curation, botId),
+    };
+  }
+
+  async listBotDreams(botId: string): Promise<BotDream[]> {
+    const raw = await this.request<{ dreams?: unknown[] }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/dreams`,
+      { method: "GET" },
+    );
+    return (raw.dreams ?? []).map((d) => normalizeBotDream(d, botId));
+  }
+
+  async getBotDream(botId: string, dreamId: string): Promise<BotDream> {
+    const raw = await this.request<{ dream?: unknown }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/dreams/${encodeURIComponent(dreamId)}`,
+      { method: "GET" },
+    );
+    return normalizeBotDream(raw.dream, botId);
+  }
+
+  async reviewBotDream(
+    botId: string,
+    dreamId: string,
+    input: BotDreamReviewInput,
+  ): Promise<BotDreamReviewResult> {
+    const raw = await this.request<{ dream?: unknown; curation?: unknown }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/dreams/${encodeURIComponent(dreamId)}/review`,
+      { method: "POST", body: JSON.stringify(input) },
+    );
+    return {
+      dream: normalizeBotDream(raw.dream, botId),
+      curation: raw.curation ? normalizeMemoryCuration(raw.curation, botId) : undefined,
     };
   }
 
@@ -4441,6 +4484,64 @@ function normalizeMemoryCuration(raw: unknown, fallbackBotId: string): BotMemory
         : typeof r.last_error === "string"
           ? r.last_error
           : null,
+    applyMode: (r.applyMode ?? r.apply_mode) === "review" ? "review" : "auto",
+    pendingReviewRunId:
+      typeof r.pendingReviewRunId === "string"
+        ? r.pendingReviewRunId
+        : typeof r.pending_review_run_id === "string"
+          ? r.pending_review_run_id
+          : null,
+    lastDream:
+      r.lastDream && typeof r.lastDream === "object"
+        ? normalizeBotDream(r.lastDream, fallbackBotId)
+        : null,
+  };
+}
+
+function normalizeDreamOperation(raw: unknown, index: number): BotDreamOperation {
+  const r = asRecord(raw);
+  const logicalId = r.logicalId ?? r.logical_id;
+  return {
+    id: typeof r.id === "string" && r.id ? r.id : `op-${index + 1}`,
+    action: typeof r.action === "string" ? r.action : "add",
+    logicalId: typeof logicalId === "string" ? logicalId : null,
+    fact: typeof r.fact === "string" ? r.fact : "",
+    tier: typeof r.tier === "string" ? r.tier : null,
+    reason: typeof r.reason === "string" ? r.reason : null,
+    status: typeof r.status === "string" ? r.status : "applied",
+  };
+}
+
+function normalizeBotDream(raw: unknown, fallbackBotId: string): BotDream {
+  const r = asRecord(raw);
+  const str = (...vals: unknown[]): string | null => {
+    for (const v of vals) if (typeof v === "string" && v) return v;
+    return null;
+  };
+  const num = (...vals: unknown[]): number => {
+    for (const v of vals) if (typeof v === "number" && Number.isFinite(v)) return v;
+    return 0;
+  };
+  const review = str(r.review);
+  return {
+    id: String(r.id ?? ""),
+    botId: str(r.botId, r.bot_id) ?? fallbackBotId,
+    status: str(r.status) ?? "completed",
+    trigger: str(r.trigger) ?? "scheduled",
+    applyMode: (r.applyMode ?? r.apply_mode) === "review" ? "review" : "auto",
+    review:
+      review === "pending" || review === "applied" || review === "discarded" ? review : null,
+    reviewedAt: str(r.reviewedAt, r.reviewed_at),
+    startedAt: str(r.startedAt, r.started_at, r.createdAt) ?? new Date(0).toISOString(),
+    finishedAt: str(r.finishedAt, r.finished_at),
+    sessionsReviewed: num(r.sessionsReviewed, r.sessions_reviewed),
+    messagesReviewed: num(r.messagesReviewed, r.messages_reviewed),
+    factsBefore: num(r.factsBefore, r.facts_before),
+    summary: str(r.summary),
+    operations: Array.isArray(r.operations) ? r.operations.map(normalizeDreamOperation) : [],
+    preSnapshotId: str(r.preSnapshotId, r.pre_snapshot_id),
+    preSnapshotExpiresAt: str(r.preSnapshotExpiresAt, r.pre_snapshot_expires_at),
+    error: str(r.error),
   };
 }
 

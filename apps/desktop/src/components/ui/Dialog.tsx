@@ -13,6 +13,8 @@ export interface ModalProps {
   footer?: React.ReactNode;
   /** Optional leading icon tile shown beside the title. */
   icon?: React.ReactNode;
+  /** Optional header action controls rendered immediately to the left of the close button. */
+  headerActions?: React.ReactNode;
   /** 400 / 480 (default) / 640 px maximum width. */
   size?: "sm" | "md" | "lg";
   /** Escape hatch for bespoke widths (overrides `size`). */
@@ -45,6 +47,7 @@ export function Modal({
   children,
   footer,
   icon,
+  headerActions,
   size = "md",
   maxWidthClass,
   closeLabel = "Close",
@@ -88,12 +91,17 @@ export function Modal({
                 </DialogPrimitive.Description>
               )}
             </div>
-            {!hideClose && (
-              <DialogPrimitive.Close asChild>
-                <IconButton label={closeLabel} size="sm" pill className="-mr-1.5 -mt-1">
-                  <X strokeWidth={1.75} />
-                </IconButton>
-              </DialogPrimitive.Close>
+            {(headerActions || !hideClose) && (
+              <div className="-mr-1.5 -mt-1 flex shrink-0 items-center gap-1">
+                {headerActions}
+                {!hideClose && (
+                  <DialogPrimitive.Close asChild>
+                    <IconButton label={closeLabel} size="sm" pill>
+                      <X strokeWidth={1.75} />
+                    </IconButton>
+                  </DialogPrimitive.Close>
+                )}
+              </div>
             )}
           </div>
           <div className={cn("min-h-0 flex-1 overflow-y-auto px-5 pt-4", footer ? "pb-5" : "pb-6")}>

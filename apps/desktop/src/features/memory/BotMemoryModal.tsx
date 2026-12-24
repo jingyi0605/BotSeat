@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, Info, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -9,6 +9,7 @@ import {
   SearchInput,
   SegmentedControl,
   Spinner,
+  Tooltip,
 } from "../../components/ui";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
@@ -23,8 +24,8 @@ import {
 } from "../../lib/memory-view";
 import type { Locale } from "../../lib/theme";
 import type { BotMemoryCreateInput, BotMemoryEntry, BotSummary } from "../../lib/types";
-import { MemoryCurationCard } from "./MemoryCurationCard";
-import { MemorySnapshotHistory } from "./MemorySnapshotHistory";
+import { DreamCard } from "./DreamCard";
+import { DreamJournal } from "./DreamJournal";
 
 type MemoryTab = "memories" | "history";
 
@@ -79,6 +80,7 @@ export function BotMemoryModal({
     pending: null,
   });
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [newIds, setNewIds] = useState<Set<string>>(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState<BotMemoryEntry | "all" | null>(null);
@@ -87,6 +89,7 @@ export function BotMemoryModal({
     draft: BotMemoryCreateInput;
   } | null>(null);
   const [duplicate, setDuplicate] = useState(false);
+  const [focusDreamId, setFocusDreamId] = useState<string | null>(null);
 
   const controllerRef = useRef<ReturnType<typeof createMemoryView> | null>(null);
 
@@ -94,7 +97,9 @@ export function BotMemoryModal({
     if (!open || !api?.listBotMemories) return;
     let previousIds: Set<string> | null = null;
     setTab("memories");
+    setFocusDreamId(null);
     setQuery("");
+    setSearchOpen(false);
     setSelectedId(null);
     setNewIds(new Set());
     setDeleteTarget(null);
@@ -229,8 +234,61 @@ export function BotMemoryModal({
         onOpenChange={(next) => {
           if (!state.pending) onOpenChange(next);
         }}
-        title={tv("memoryModalTitle", { name: bot.name })}
-        description={t("memoryModalSubtitle")}
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <span>{tv("memoryModalTitle", { name: bot.name })}</span>
+            <Tooltip content={t("memoryModalSubtitle")} side="bottom">
+              <span
+                aria-label={t("memoryModalSubtitle")}
+                data-testid="memory-modal-tips-btn"
+                className="inline-flex size-5 cursor-help items-center justify-center rounded-full text-[var(--text-tertiary)] transition-colors hover:bg-[var(--bg-surface-subtle)] hover:text-[var(--text-secondary)]"
+              >
+                <Info size={14} strokeWidth={1.8} />
+              </span>
+            </Tooltip>
+          </span>
+        }
+        headerActions={
+          tab === "memories" && !selectedEntry ? (
+            <>
+              <IconButton
+                label={t("memoryAddBtn")}
+                size="sm"
+                pill
+                disabled={Boolean(state.pending)}
+                onClick={() => openEditor()}
+                data-testid="memory-add-btn"
+              >
+                <Plus size={15} strokeWidth={1.8} />
+              </IconButton>
+              <IconButton
+                label={t("memoryRefreshBtn")}
+                size="sm"
+                pill
+                disabled={Boolean(state.pending)}
+                onClick={() => void controllerRef.current?.refresh()}
+              >
+                <RefreshCw size={14} strokeWidth={1.8} />
+              </IconButton>
+              <IconButton
+                label={t("memorySearchPlaceholder")}
+                variant={searchOpen ? "secondary" : "ghost"}
+                size="sm"
+                pill
+                aria-pressed={searchOpen}
+                onClick={() => {
+                  setSearchOpen((prev) => {
+                    if (prev) setQuery("");
+                    return !prev;
+                  });
+                }}
+                data-testid="memory-search-toggle-btn"
+              >
+                <Search size={14} strokeWidth={1.8} />
+              </IconButton>
+            </>
+          ) : undefined
+        }
         maxWidthClass="max-w-[680px]"
         closeLabel={t("close")}
         fullScreenOnMobile
@@ -243,7 +301,13 @@ export function BotMemoryModal({
             fullWidth
             value={tab}
             onChange={(next) => {
-              if (!state.pending) setTab(next);
+              if (!state.pending) {
+                setTab(next);
+                if (next !== "memories") {
+                  setSearchOpen(false);
+                  setQuery("");
+                }
+              }
             }}
             options={[
               { value: "memories", label: t("memoryTabMemories") },
@@ -252,12 +316,15 @@ export function BotMemoryModal({
           />
 
           {tab === "history" ? (
-            <MemorySnapshotHistory
+            <DreamJournal
               api={api}
               botId={bot.id}
               locale={locale}
               current={state.data}
               pending={Boolean(state.pending)}
+              focusDreamId={focusDreamId}
+              onFocusConsumed={() => setFocusDreamId(null)}
+              onMemoriesChanged={() => void controllerRef.current?.refresh()}
               onRestore={async (snapId) => {
                 const ok = await controllerRef.current?.restore(snapId);
                 if (ok) setSelectedId(null);
@@ -313,36 +380,28 @@ export function BotMemoryModal({
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col gap-3">
-              <MemoryCurationCard api={api} botId={bot.id} locale={locale} />
+              <DreamCard
+                api={api}
+                botId={bot.id}
+                locale={locale}
+                onMemoriesChanged={() => void controllerRef.current?.refresh()}
+                onOpenDream={(dreamId) => {
+                  if (state.pending) return;
+                  setFocusDreamId(dreamId);
+                  setTab("history");
+                }}
+              />
 
-              <div className="flex items-center gap-2">
-                <div className="min-w-0 flex-1">
-                  <SearchInput
-                    aria-label={t("memorySearchPlaceholder")}
-                    placeholder={t("memorySearchPlaceholder")}
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    onClear={() => setQuery("")}
-                  />
-                </div>
-                <IconButton
-                  label={t("memoryAddBtn")}
-                  size="sm"
-                  disabled={Boolean(state.pending)}
-                  onClick={() => openEditor()}
-                  data-testid="memory-add-btn"
-                >
-                  <Plus size={16} strokeWidth={1.8} />
-                </IconButton>
-                <IconButton
-                  label={t("memoryRefreshBtn")}
-                  size="sm"
-                  disabled={Boolean(state.pending)}
-                  onClick={() => void controllerRef.current?.refresh()}
-                >
-                  <RefreshCw size={14} strokeWidth={1.8} />
-                </IconButton>
-              </div>
+              {searchOpen && (
+                <SearchInput
+                  autoFocus
+                  aria-label={t("memorySearchPlaceholder")}
+                  placeholder={t("memorySearchPlaceholder")}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onClear={() => setQuery("")}
+                />
+              )}
 
               {state.loading ? (
                 <div className="flex flex-1 items-center justify-center py-10">

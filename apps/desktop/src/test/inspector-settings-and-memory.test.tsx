@@ -511,7 +511,7 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
     );
   });
 
-  it("drives memory CRUD, daily curation trigger, snapshot diff comparison and restore", async () => {
+  it("drives memory CRUD, dream trigger, snapshot diff comparison and restore", async () => {
     const bot = makeBot();
     const api = makeMockApi();
     render(
@@ -522,8 +522,19 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
 
     expect(await screen.findByText("Owner prefers Rust over Node for servers")).toBeTruthy();
 
-    // Trigger manual curation
-    fireEvent.click(screen.getByTestId("memory-curate-now-btn"));
+    // Subtitle collapsed to tips button; search input hidden by default until header search button is clicked
+    expect(screen.getByTestId("memory-modal-tips-btn")).toBeTruthy();
+    expect(screen.queryByPlaceholderText("Search saved memories")).toBeNull();
+    fireEvent.click(screen.getByTestId("memory-search-toggle-btn"));
+    const searchInput = await screen.findByPlaceholderText("Search saved memories");
+    fireEvent.change(searchInput, { target: { value: "no-match" } });
+    expect(screen.queryByText("Owner prefers Rust over Node for servers")).toBeNull();
+    fireEvent.click(screen.getByTestId("memory-search-toggle-btn"));
+    expect(screen.queryByPlaceholderText("Search saved memories")).toBeNull();
+    expect(screen.getByText("Owner prefers Rust over Node for servers")).toBeTruthy();
+
+    // Trigger a manual dream
+    fireEvent.click(screen.getByTestId("dream-now-btn"));
     await waitFor(() => expect(api.runBotMemoryCuration).toHaveBeenCalledWith(bot.id));
 
     // Add memory with reason
@@ -543,9 +554,10 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
       }),
     );
 
-    // Switch to Change history tab -> verify pre_curation badge + rolling snapshot diff + restore
-    fireEvent.click(screen.getByRole("radio", { name: "Change history" }));
-    expect(await screen.findByText("Before curation")).toBeTruthy();
+    // Dream journal tab on a server without dream endpoints falls back to memory snapshots
+    fireEvent.click(screen.getByRole("radio", { name: "Dream journal" }));
+    expect(await screen.findByTestId("dream-journal-snapshots")).toBeTruthy();
+    expect(await screen.findByText("Before dream")).toBeTruthy();
     fireEvent.click(screen.getByText(/Added 1/));
     expect(await screen.findByText(/Reason: Added manually/)).toBeTruthy();
 
@@ -556,6 +568,159 @@ describe("Spec 005.1 — Inspector 3-mode settings, group coordination, memory &
     fireEvent.click(screen.getByTestId("memory-snapshot-restore-btn"));
     fireEvent.click(await screen.findByRole("button", { name: "Restore" }));
     await waitFor(() => expect(api.restoreBotMemorySnapshot).toHaveBeenCalledWith(bot.id, "snap-1"));
+  });
+
+  it("organizes memory edits as dreams: pending review, partial apply, apply mode and undo", async () => {
+    const bot = makeBot();
+    const autoDream = {
+      id: "dream-1",
+      botId: "bot-1",
+      status: "completed",
+      trigger: "scheduled",
+      applyMode: "auto" as const,
+      review: null,
+      startedAt: "2026-12-23T19:00:00Z",
+      finishedAt: "2026-12-23T19:01:00Z",
+      sessionsReviewed: 3,
+      messagesReviewed: 18,
+      factsBefore: 2,
+      summary: "Replayed three chats and noted the owner's move to Hangzhou.",
+      operations: [
+        { id: "op-1", action: "add", fact: "Owner lives in Hangzhou", tier: "profile", status: "applied" },
+        { id: "op-2", action: "retire", logicalId: "l-old", fact: "Owner lives in Shanghai", reason: "Moved", status: "applied" },
+      ],
+      preSnapshotId: "snap-pre-dream-1",
+      preSnapshotExpiresAt: new Date(Date.now() + 5 * 86_400_000).toISOString(),
+    };
+    const reviewDream = {
+      ...autoDream,
+      id: "dream-2",
+      trigger: "manual",
+      applyMode: "review" as const,
+      review: "pending" as const,
+      startedAt: "2026-12-24T03:00:00Z",
+      summary: "Drafted two memory updates from today's chat.",
+      operations: [
+        { id: "op-1", action: "add", fact: "Owner prefers Longjing tea", tier: "profile", status: "proposed" },
+        { id: "op-2", action: "retire", logicalId: "l-coffee", fact: "Owner drinks coffee daily", status: "proposed" },
+      ],
+      preSnapshotId: null,
+      preSnapshotExpiresAt: null,
+    };
+    const curationView = {
+      botId: "bot-1",
+      enabled: true,
+      scheduleTime: "03:00",
+      timeZone: "Asia/Shanghai",
+      applyMode: "review" as const,
+      pendingReviewRunId: "dream-2",
+      lastRunAt: "2026-12-24T03:00:00Z",
+      lastStatus: "completed",
+      lastDream: reviewDream,
+    };
+    const reviewedDream = {
+      ...reviewDream,
+      review: "applied" as const,
+      operations: [
+        { ...reviewDream.operations[0], status: "applied" },
+        { ...reviewDream.operations[1], status: "discarded" },
+      ],
+    };
+    let currentDreams: Array<typeof reviewDream | typeof autoDream | typeof reviewedDream> = [
+      reviewDream,
+      autoDream,
+    ];
+    const api = makeMockApi({
+      getBotMemoryCuration: vi.fn().mockResolvedValue(curationView),
+      updateBotMemoryCuration: vi.fn().mockResolvedValue({ ...curationView, applyMode: "auto" }),
+      runBotMemoryCuration: vi.fn().mockResolvedValue({
+        runId: "dream-3",
+        status: "completed",
+        curation: {
+          ...curationView,
+          lastStatus: "partial",
+          lastDream: { ...autoDream, status: "partial" },
+        },
+      }),
+      listBotDreams: vi.fn(async () => currentDreams),
+      reviewBotDream: vi.fn(async () => {
+        currentDreams = [reviewedDream, autoDream];
+        return { dream: reviewedDream };
+      }),
+    });
+    render(
+      <TooltipProvider>
+        <BotMemoryModal api={api} bot={bot} locale="en-US" open onOpenChange={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    // Dream card: last dream stats, pending review prompt, apply-mode switch, synchronous run refresh & partial status
+    expect(await screen.findByText(/Replayed 3 chats · 2 edits to review/)).toBeTruthy();
+    expect(screen.getByTestId("dream-pending-review")).toBeTruthy();
+    const initialMemoryCalls = (api.listBotMemories as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.click(screen.getByTestId("dream-now-btn"));
+    await waitFor(() =>
+      expect((api.listBotMemories as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(
+        initialMemoryCalls,
+      ),
+    );
+    expect(await screen.findByText(/Hit edit limit/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "Apply automatically" }));
+    await waitFor(() =>
+      expect(api.updateBotMemoryCuration).toHaveBeenCalledWith(bot.id, { applyMode: "auto" }),
+    );
+
+    // Jump to the pending dream and apply only the first proposal; verify memory list refreshes
+    const callsBeforeApply = (api.listBotMemories as ReturnType<typeof vi.fn>).mock.calls.length;
+    fireEvent.click(within(screen.getByTestId("dream-pending-review")).getByRole("button", { name: "Review" }));
+    const detail = await screen.findByTestId("dream-detail");
+    expect(within(detail).getByText("Drafted two memory updates from today's chat.")).toBeTruthy();
+    fireEvent.click(within(detail).getByRole("checkbox", { name: /Faded: Owner drinks coffee daily/ }));
+    fireEvent.click(within(detail).getByTestId("dream-apply-btn"));
+    await waitFor(() =>
+      expect(api.reviewBotDream).toHaveBeenCalledWith(bot.id, "dream-2", {
+        decision: "apply",
+        operationIds: ["op-1"],
+      }),
+    );
+    await waitFor(() =>
+      expect((api.listBotMemories as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(
+        callsBeforeApply,
+      ),
+    );
+    expect(await within(detail).findByText("Discarded")).toBeTruthy();
+
+    // Back to the journal, open the auto dream and undo it via its pre-dream snapshot
+    fireEvent.click(within(detail).getByRole("button", { name: "Back to dream journal" }));
+    fireEvent.click(await screen.findByTestId("dream-item-dream-1"));
+    expect(await screen.findByText("Owner lives in Shanghai")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("dream-undo-btn"));
+    fireEvent.click(await screen.findByTestId("dream-undo-confirm"));
+    await waitFor(() =>
+      expect(api.restoreBotMemorySnapshot).toHaveBeenCalledWith(bot.id, "snap-pre-dream-1"),
+    );
+
+    // Memory snapshots remain reachable from the journal
+    fireEvent.click(screen.getByRole("button", { name: "Back to dream journal" }));
+    fireEvent.click(await screen.findByTestId("dream-snapshots-btn"));
+    expect(await screen.findByTestId("memory-snapshot-history")).toBeTruthy();
+  });
+
+  it("falls back silently to memory snapshots when server returns 404 for dreams endpoint", async () => {
+    const bot = makeBot();
+    const api = makeMockApi({
+      listBotDreams: vi.fn().mockRejectedValue({ status: 404, message: "Not Found" }),
+    });
+    render(
+      <TooltipProvider>
+        <BotMemoryModal api={api} bot={bot} locale="en-US" open onOpenChange={vi.fn()} />
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("radio", { name: "Dream journal" }));
+    expect(await screen.findByTestId("dream-journal-snapshots")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back to dream journal" })).toBeNull();
   });
 
   it("renders identity history diff from a chat identity-changed event and restores before change", async () => {
