@@ -594,7 +594,7 @@ export const ZH_CN = {
   vncTakeOverBtn: "接管控制",
   vncReleaseBtn: "释放交回 Bot",
   vncStreamDisconnectedTitle: "VNC 画面连接已断开",
-  vncCaption: "{name}的专用电脑",
+  vncCaption: "{name}的屏幕",
   vncOpenViewer: "点击放大查看，可接管控制",
   inspectorRoutinesTitle: "定时任务",
   inspectorRoutinesEmpty: "还没有定时任务。在对话里让机器人帮你安排例行工作即可。",

@@ -1850,6 +1850,16 @@
       0 0 0 1.5px var(--status-warning-fg),
       0 10px 24px -14px rgba(0, 0, 0, 0.35);
   }
+  .bs-vnc-preview[data-placeholder] {
+    background: var(--bg-subtle);
+    box-shadow: 0 0 0 1px var(--border-subtle);
+  }
+  .bs-vnc-preview[data-placeholder]::after {
+    box-shadow: none;
+  }
+  .bs-vnc-preview[data-placeholder]:hover {
+    box-shadow: 0 0 0 1px var(--border-strong);
+  }
   .bs-vnc-preview-hit {
     position: absolute;
     inset: 0;
@@ -1950,12 +1960,12 @@
   html[data-host-mode="desktop"][data-platform="macos"] .bs-vnc-viewer-bar {
     padding-left: var(--macos-traffic-lights-inset);
   }
-  [data-theme="dark"] .bs-vnc-preview:not([data-controlling]) {
+  [data-theme="dark"] .bs-vnc-preview:not([data-controlling]):not([data-placeholder]) {
     box-shadow:
       0 0 0 1px var(--border-strong),
       0 10px 24px -14px rgba(0, 0, 0, 0.6);
   }
-  [data-theme="dark"] .bs-vnc-preview:not([data-controlling]):hover {
+  [data-theme="dark"] .bs-vnc-preview:not([data-controlling]):not([data-placeholder]):hover {
     box-shadow:
       0 0 0 1px color-mix(in srgb, var(--text-primary) 28%, transparent),
       0 14px 28px -14px rgba(0, 0, 0, 0.7);

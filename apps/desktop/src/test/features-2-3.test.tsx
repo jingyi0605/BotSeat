@@ -453,8 +453,11 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
       expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
     }
     rerender(panel("offline"));
-    expect(await screen.findByText("VNC 画面连接已断开")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    const placeholder = await screen.findByTestId("vnc-placeholder");
+    expect(placeholder).toBeVisible();
+    expect(screen.queryByText("VNC 画面连接已断开")).toBeNull();
+    expect(screen.queryByText("Raw server detail")).toBeNull();
+    fireEvent.click(placeholder);
     expect(await screen.findByTestId("vnc-demo-desktop")).toBeVisible();
     expect(fetchImpl).toHaveBeenCalledTimes(5);
   });
@@ -569,7 +572,7 @@ describe("Spec 012 Task 2.3 — Settings Matrix, VNC Takeover, Live Voice, Short
 
     // The panel connects on open (read-only); the demo adapter renders a simulated desktop.
     await screen.findByTestId("vnc-demo-desktop");
-    expect(screen.getByText("项目管家 Atlas的专用电脑")).toBeTruthy();
+    expect(screen.getByText("项目管家 Atlas的屏幕")).toBeTruthy();
     // Inline controls are gone: take over / full screen only live in the viewer.
     expect(screen.queryByRole("button", { name: "接管控制" })).toBeNull();
     expect(screen.queryByText("仅观看")).toBeNull();

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ClipboardCopy, ClipboardPaste, Hand, Maximize2, Minimize2, Monitor, RefreshCw, Undo2 } from "lucide-react";
+import { ClipboardCopy, ClipboardPaste, Hand, Maximize2, Minimize2, Monitor, Undo2 } from "lucide-react";
 import { Badge, Button, IconButton, Spinner } from "../../components/ui";
 import { Tooltip } from "../../components/ui/Tooltip";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
@@ -215,7 +215,6 @@ export function VncTakeoverView({
   const t = (key: AppMessageKey) => translate(locale, key);
   const [grant, setGrant] = useState<ControlGrant | null>(null);
   const [canvasState, setCanvasState] = useState<CanvasState>("checking");
-  const [detail, setDetail] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [clipNotice, setClipNotice] = useState<string | null>(null);
@@ -228,9 +227,8 @@ export function VncTakeoverView({
   /** Bumped whenever the bot changes, so late takeover responses can be recognised as stale. */
   const epochRef = useRef(0);
 
-  const handleState = useCallback((state: CanvasState, info?: string) => {
+  const handleState = useCallback((state: CanvasState) => {
     setCanvasState(state);
-    setDetail(state === "unavailable" ? (info ?? null) : null);
   }, []);
 
   const release = useCallback(
@@ -303,56 +301,6 @@ export function VncTakeoverView({
     return () => window.removeEventListener("keydown", onKey);
   }, [fullscreen, exitFullscreen]);
 
-  if (missing) {
-    return (
-      <p role="status" className="text-center text-caption text-[var(--text-tertiary)]">
-        {t(canvasState === "notConfigured" ? "vncNotConfigured" : "vncUnassigned")}
-      </p>
-    );
-  }
-
-  const checking = canvasState === "checking" && !fullscreen;
-  const controlling = grant !== null;
-  const ready = canvasState === "connected";
-
-  const changeControl = async () => {
-    if (!api || enterprisePaused || pending) return;
-    setPending(true);
-    setError(null);
-    const epoch = epochRef.current;
-    try {
-      if (grant) {
-        // A failed release must not look like control was returned.
-        await api.setScreenTakeover(botId, {
-          active: false,
-          controlId: grant.controlId,
-          generation: grant.generation,
-        });
-        setGrant(null);
-      } else {
-        const controlId = controlIdRef.current;
-        const result = await api.setScreenTakeover(botId, {
-          active: true,
-          controlId,
-          force: true,
-        });
-        const taken = { controlId, generation: result.controlSession.generation };
-        if (epochRef.current !== epoch) {
-          // The bot changed (or the panel closed) while the request was in flight.
-          void api
-            .setScreenTakeover(botId, { active: false, ...taken })
-            .catch(() => undefined);
-          return;
-        }
-        setGrant(taken);
-      }
-    } catch (cause) {
-      setError(cause instanceof Error && cause.message ? cause.message : t("vncTakeoverFailed"));
-    } finally {
-      setPending(false);
-    }
-  };
-
   const copyFromBox = useCallback(async () => {
     if (!api?.screenClipboard || !grant || clipBusy) return;
     setClipBusy(true);
@@ -415,6 +363,56 @@ export function VncTakeoverView({
     return () => window.removeEventListener("paste", onPaste);
   }, [api, fullscreen, grant, pasteToBox]);
 
+  if (missing) {
+    return (
+      <p role="status" className="text-center text-caption text-[var(--text-tertiary)]">
+        {t(canvasState === "notConfigured" ? "vncNotConfigured" : "vncUnassigned")}
+      </p>
+    );
+  }
+
+  const checking = canvasState === "checking" && !fullscreen;
+  const controlling = grant !== null;
+  const ready = canvasState === "connected";
+
+  const changeControl = async () => {
+    if (!api || enterprisePaused || pending) return;
+    setPending(true);
+    setError(null);
+    const epoch = epochRef.current;
+    try {
+      if (grant) {
+        // A failed release must not look like control was returned.
+        await api.setScreenTakeover(botId, {
+          active: false,
+          controlId: grant.controlId,
+          generation: grant.generation,
+        });
+        setGrant(null);
+      } else {
+        const controlId = controlIdRef.current;
+        const result = await api.setScreenTakeover(botId, {
+          active: true,
+          controlId,
+          force: true,
+        });
+        const taken = { controlId, generation: result.controlSession.generation };
+        if (epochRef.current !== epoch) {
+          // The bot changed (or the panel closed) while the request was in flight.
+          void api
+            .setScreenTakeover(botId, { active: false, ...taken })
+            .catch(() => undefined);
+          return;
+        }
+        setGrant(taken);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error && cause.message ? cause.message : t("vncTakeoverFailed"));
+    } finally {
+      setPending(false);
+    }
+  };
+
   const statusBadge = (
     <Badge
       tone={canvasState === "unavailable" ? "danger" : controlling ? "warning" : "success"}
@@ -429,35 +427,32 @@ export function VncTakeoverView({
     </Badge>
   );
 
+  const isPlaceholder = canvasState === "unavailable";
+
   const overlay =
-    canvasState === "connected" ? null : (
+    canvasState === "connected" ? null : isPlaceholder ? (
       <div
-        className={`absolute inset-0 z-[2] flex flex-col items-center justify-center gap-2.5 px-4 text-center bg-[#1b1d1f]/85 text-white/70 ${
-          canvasState === "unavailable" ? "" : "pointer-events-none"
-        }`}
+        role="button"
+        tabIndex={0}
+        data-testid="vnc-placeholder"
+        aria-label={translateVars(locale, "vncCaption", { name: botName })}
+        onClick={() => setAttempt((n) => n + 1)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            setAttempt((n) => n + 1);
+          }
+        }}
+        className="absolute inset-0 z-[2] flex items-center justify-center bg-[var(--bg-subtle)] text-[var(--text-tertiary)] cursor-pointer outline-none"
       >
-        {canvasState === "unavailable" ? (
-          <>
-            <Monitor className="w-5 h-5 text-white/50" strokeWidth={1.5} />
-            <span className="text-caption text-white/80">{t("vncStreamDisconnectedTitle")}</span>
-            {detail && <span className="text-micro text-white/50 line-clamp-2">{detail}</span>}
-            <Button
-              variant="glass"
-              size="xs"
-              leftIcon={<RefreshCw strokeWidth={1.75} />}
-              onClick={() => setAttempt((n) => n + 1)}
-            >
-              {t("retry")}
-            </Button>
-          </>
-        ) : (
-          <>
-            <Spinner size={18} />
-            <span className="text-micro">
-              {canvasState === "reconnecting" ? t("vncReconnecting") : t("vncConnecting")}
-            </span>
-          </>
-        )}
+        <Monitor className="w-6 h-6 opacity-75" strokeWidth={1.5} />
+      </div>
+    ) : (
+      <div className="absolute inset-0 z-[2] flex flex-col items-center justify-center gap-2.5 px-4 text-center bg-[#1b1d1f]/85 text-white/70 pointer-events-none">
+        <Spinner size={18} />
+        <span className="text-micro">
+          {canvasState === "reconnecting" ? t("vncReconnecting") : t("vncConnecting")}
+        </span>
       </div>
     );
 
@@ -501,7 +496,8 @@ export function VncTakeoverView({
         hidden={checking}
         className="bs-vnc-preview"
         data-controlling={controlling || undefined}
-        style={{ background: SCREEN_BG }}
+        data-placeholder={isPlaceholder || undefined}
+        style={isPlaceholder ? undefined : { background: SCREEN_BG }}
       >
         {fullscreen ? (
           <div className="absolute inset-0 grid place-items-center text-micro text-white/60">

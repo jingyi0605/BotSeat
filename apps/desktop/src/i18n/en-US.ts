@@ -607,7 +607,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   vncTakeOverBtn: "Take Over",
   vncReleaseBtn: "Release to Bot",
   vncStreamDisconnectedTitle: "VNC Stream Disconnected",
-  vncCaption: "{name}'s dedicated computer",
+  vncCaption: "{name}'s screen",
   vncOpenViewer: "Click to expand and take control",
   inspectorRoutinesTitle: "Scheduled tasks",
   inspectorRoutinesEmpty: "No scheduled tasks yet. Ask the bot in chat to set up a recurring job.",
