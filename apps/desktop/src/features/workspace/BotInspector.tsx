@@ -33,6 +33,7 @@ export interface BotInspectorProps {
   /** Changes whenever the user asks to focus again; switches back to the activity tab. */
   focusSeq?: number;
   libraryRefreshSeq?: number;
+  routinesRefreshSeq?: number;
   onPreviewDocument?: (doc: PreviewDocumentTarget) => void;
   onSelectBot?: (botId: string) => void;
   onDeleteBot?: (bot: BotSummary) => void;
@@ -50,6 +51,7 @@ export function BotInspector({
   focusRunId,
   focusSeq = 0,
   libraryRefreshSeq,
+  routinesRefreshSeq: externalRoutinesRefreshSeq = 0,
   onPreviewDocument,
   onSelectBot,
   onDeleteBot,
@@ -326,7 +328,7 @@ export function BotInspector({
                   focusSeq={focusSeq}
                   logOpen={runLogOpen}
                   onLogOpenChange={setRunLogOpen}
-                  routinesRefreshSeq={routinesRefreshSeq}
+                  routinesRefreshSeq={routinesRefreshSeq + externalRoutinesRefreshSeq}
                   onOpenRoutine={openRoutine}
                 />
               ) : (

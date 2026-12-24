@@ -17,6 +17,14 @@ use crate::events::EventLogRepo;
 use crate::queue::JobQueueRepo;
 
 #[derive(Debug, Clone)]
+pub struct RoutineTimezoneRecalcUpdate {
+    pub routine_id: Uuid,
+    pub bot_id: Option<Uuid>,
+    pub channel_id: Option<Uuid>,
+    pub next_run_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct Spec005RoutineRepo {
     pool: PgPool,
 }
@@ -205,6 +213,79 @@ impl Spec005RoutineRepo {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_routine).collect()
+    }
+
+    /// List all cron routines configured to follow the user's global timezone (`timezone_mode IN ('user', 'owner_tz')`).
+    pub async fn list_user_tz_cron_routines(&self) -> Result<Vec<Routine>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, bot_id, channel_id, executor_bot_id, slug, name, prompt, schedule_kind,
+                   cron_expression, interval_seconds, timezone_mode, timezone, trigger_config,
+                   required_isolation_rank, target_computer_id, desktop_required, enabled,
+                   current_revision, next_run_at, created_at, updated_at
+            FROM routines
+            WHERE schedule_kind = 'cron'
+              AND timezone_mode IN ('user', 'owner_tz')
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_routine).collect()
+    }
+
+    /// Atomically apply recalculated `timezone` and `next_run_at` to user-timezone cron routines
+    /// and emit commit-ordered `routine.updated` events so all online clients refresh immediately.
+    pub async fn apply_user_timezone_recalculation(
+        &self,
+        new_timezone: &str,
+        updates: &[RoutineTimezoneRecalcUpdate],
+    ) -> Result<usize, DbError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut count = 0usize;
+        for upd in updates {
+            let affected = sqlx::query(
+                r#"
+                UPDATE routines
+                SET timezone = $2,
+                    next_run_at = $3,
+                    updated_at = now()
+                WHERE id = $1
+                  AND schedule_kind = 'cron'
+                  AND timezone_mode IN ('user', 'owner_tz')
+                "#,
+            )
+            .bind(upd.routine_id)
+            .bind(new_timezone)
+            .bind(upd.next_run_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if affected > 0 {
+                count += 1;
+                EventLogRepo::append_in_tx(
+                    &mut tx,
+                    &NewEvent {
+                        topic: event_topics::ROUTINE_UPDATED.to_owned(),
+                        entity_id: Some(upd.routine_id.to_string()),
+                        payload: json!({
+                            "routineId": upd.routine_id,
+                            "botId": upd.bot_id,
+                            "channelId": upd.channel_id,
+                            "reason": "user_time_zone_changed",
+                            "timezone": new_timezone,
+                            "nextRunAt": upd.next_run_at,
+                        }),
+                    },
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(count)
     }
 
     pub async fn update_routine(

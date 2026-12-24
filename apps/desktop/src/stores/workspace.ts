@@ -19,6 +19,7 @@ import type {
   ChannelSummary,
   ClientBootstrapSnapshot,
   SearchHit,
+  UserTimeZoneView,
   WireProductEvent,
 } from "../lib/types";
 import {
@@ -58,6 +59,9 @@ export interface WorkspaceContextValue {
   unreadByChannel: Record<string, number>;
   channelEventSeq: Record<string, number>;
   clearedChannelSeq: Record<string, number>;
+  routineEventSeq: number;
+  timeZoneEventSeq: number;
+  latestTimeZone: UserTimeZoneView | null;
   setActiveSection: (section: WorkspaceNavSection) => void;
   selectBot: (botId: string) => void;
   selectChannel: (channelId: string) => void;
@@ -543,6 +547,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
   const [channelEventSeq, setChannelEventSeq] = useState<Record<string, number>>({});
   const [clearedChannelSeq, setClearedChannelSeq] = useState<Record<string, number>>({});
+  const [routineEventSeq, setRoutineEventSeq] = useState(0);
+  const [timeZoneEventSeq, setTimeZoneEventSeq] = useState(0);
+  const [latestTimeZone, setLatestTimeZone] = useState<UserTimeZoneView | null>(null);
 
   const streamRef = useRef<EventStreamClient | null>(null);
   const snapshotRef = useRef<ClientBootstrapSnapshot | null>(null);
@@ -887,8 +894,45 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
           const seqUpdates: Record<string, number> = {};
           const unreadDelta: Record<string, number> = {};
           const clearedChannelIds = new Set<string>();
+          let routineChanged = false;
+          let timeZoneChanged = false;
+          let nextTimeZonePayload: UserTimeZoneView | null = null;
 
           for (const ev of events) {
+            if (
+              ev.topic === "routine.created" ||
+              ev.topic === "routine.updated" ||
+              ev.topic === "routine.paused" ||
+              ev.topic === "routine.resumed" ||
+              ev.topic === "routine.deleted" ||
+              ev.topic === "snapshot.required"
+            ) {
+              routineChanged = true;
+            }
+            if (ev.topic === "settings.time_zone.updated") {
+              timeZoneChanged = true;
+              const effectiveTz =
+                typeof ev.payload.timeZone === "string" && ev.payload.timeZone
+                  ? ev.payload.timeZone
+                  : "UTC";
+              nextTimeZonePayload = {
+                detectedTimeZone:
+                  typeof ev.payload.detectedTimeZone === "string"
+                    ? ev.payload.detectedTimeZone
+                    : null,
+                overrideTimeZone:
+                  typeof ev.payload.overrideTimeZone === "string"
+                    ? ev.payload.overrideTimeZone
+                    : null,
+                timeZone: effectiveTz,
+              };
+              if (Number(ev.payload.recalculatedRoutineCount ?? 0) > 0) {
+                routineChanged = true;
+              }
+            }
+            if (ev.topic === "snapshot.required") {
+              timeZoneChanged = true;
+            }
             if (
               ev.topic === "memory.changed" ||
               ev.topic === "memory.curation.changed" ||
@@ -965,6 +1009,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             }
           }
 
+          if (routineChanged) {
+            setRoutineEventSeq((n) => n + 1);
+          }
+          if (nextTimeZonePayload) {
+            setLatestTimeZone(nextTimeZonePayload);
+          }
+          if (timeZoneChanged) {
+            setTimeZoneEventSeq((n) => n + 1);
+          }
           if (Object.keys(seqUpdates).length > 0) {
             setChannelEventSeq((prev) => ({ ...prev, ...seqUpdates }));
           }
@@ -1132,6 +1185,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       unreadByChannel,
       channelEventSeq,
       clearedChannelSeq,
+      routineEventSeq,
+      timeZoneEventSeq,
+      latestTimeZone,
       setActiveSection,
       selectBot,
       selectChannel,
@@ -1162,6 +1218,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       unreadByChannel,
       channelEventSeq,
       clearedChannelSeq,
+      routineEventSeq,
+      timeZoneEventSeq,
+      latestTimeZone,
       selectBot,
       selectChannel,
       runSearch,
@@ -1181,4 +1240,8 @@ export function useWorkspace(): WorkspaceContextValue {
     throw new Error("useWorkspace must be used within WorkspaceProvider");
   }
   return ctx;
+}
+
+export function useOptionalWorkspace(): WorkspaceContextValue | null {
+  return useContext(WorkspaceContext);
 }

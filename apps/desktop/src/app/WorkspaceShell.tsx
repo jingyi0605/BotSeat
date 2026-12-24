@@ -296,6 +296,51 @@ function DesktopOverlayBridge({
   const latestRef = useRef({ api, session, snapshot, durableSend, selectBot, setActiveSection });
   latestRef.current = { api, session, snapshot, durableSend, selectBot, setActiveSection };
 
+  // Auto-detect OS/browser IANA timezone and sync `detectedTimeZone` to server (`user_time_zone`)
+  const lastSyncedTimeZoneRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!api?.patchTimeZone || !session) return;
+    let active = true;
+    const syncDetectedTimeZone = async () => {
+      let localTz = "";
+      try {
+        localTz = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim() ?? "";
+      } catch {
+        localTz = "";
+      }
+      if (!localTz) return;
+      const syncKey = `${session.authScope}:${localTz}`;
+      if (lastSyncedTimeZoneRef.current === syncKey) return;
+      try {
+        const current = api.getTimeZone ? await api.getTimeZone().catch(() => null) : null;
+        if (!active) return;
+        if (current?.detectedTimeZone === localTz) {
+          lastSyncedTimeZoneRef.current = syncKey;
+          return;
+        }
+        await api.patchTimeZone?.({ detectedTimeZone: localTz });
+        if (active) {
+          lastSyncedTimeZoneRef.current = syncKey;
+        }
+      } catch {
+        // Ignore transient network errors; next focus or settings load will retry.
+      }
+    };
+    void syncDetectedTimeZone();
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "visible") {
+        void syncDetectedTimeZone();
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+    };
+  }, [api, session]);
+
   // Publish active account roster & BotDock state to Rust host
   useEffect(() => {
     if (isHostedWeb || !session || !snapshot) return;
@@ -631,6 +676,7 @@ export function WorkspaceShell({
     unreadByChannel,
     channelEventSeq,
     clearedChannelSeq,
+    routineEventSeq,
     setActiveSection,
     selectBot,
     selectChannel,
@@ -1278,6 +1324,7 @@ export function WorkspaceShell({
       focusRunId={activityFocus?.runId ?? null}
       focusSeq={activityFocus?.seq ?? 0}
       libraryRefreshSeq={libraryRefreshSeq + (group ? channelEventSeq[group.id] ?? 0 : 0)}
+      routinesRefreshSeq={routineEventSeq}
       onPreviewDocument={setPreviewDoc}
       onSelectBot={(botId) => {
         selectBot(botId);

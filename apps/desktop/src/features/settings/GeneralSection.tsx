@@ -31,6 +31,7 @@ import type {
 } from "../../lib/types";
 import type { SettingsTabId } from "./settingsNavigation";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
+import { useOptionalWorkspace } from "../../stores/workspace";
 
 const MIC_STORAGE_KEY = "botseat:preferred-microphone";
 
@@ -131,9 +132,36 @@ export function GeneralSection({
   const [renameDraft, setRenameDraft] = useState("");
 
   // Timezone
+  const workspace = useOptionalWorkspace();
   const [tz, setTz] = useState<UserTimeZoneView | null>(null);
   const [tzSaving, setTzSaving] = useState(false);
   const allZones = useMemo(getSupportedTimeZones, []);
+  const localDetectedTz = useMemo(() => {
+    try {
+      return Intl.DateTimeFormat().resolvedOptions().timeZone?.trim() || null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // Live-sync timezone changes made from another online client via `settings.time_zone.updated`
+  useEffect(() => {
+    if (!workspace || workspace.timeZoneEventSeq === 0) return;
+    if (workspace.latestTimeZone) {
+      setTz(workspace.latestTimeZone);
+      return;
+    }
+    let active = true;
+    void api
+      ?.getTimeZone?.()
+      .then((fresh) => {
+        if (active && fresh) setTz(fresh);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [api, workspace?.timeZoneEventSeq, workspace?.latestTimeZone]);
 
   // Notifications
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferencesView | null>(null);
@@ -174,7 +202,15 @@ export function GeneralSection({
         bridge.readPrefs().catch(() => null),
       ]);
       if (!active) return;
-      if (tzRes) setTz(tzRes);
+      if (tzRes) {
+        setTz(tzRes);
+        if (localDetectedTz && tzRes.detectedTimeZone !== localDetectedTz && api?.patchTimeZone) {
+          const synced = await api
+            .patchTimeZone({ detectedTimeZone: localDetectedTz })
+            .catch(() => null);
+          if (active && synced) setTz(synced);
+        }
+      }
       if (notifRes) setNotifPrefs(notifRes);
       if (featRes) setFeatures(featRes);
       if (prefsRes && typeof prefsRes.botdockEnabled === "boolean") {
@@ -185,7 +221,7 @@ export function GeneralSection({
     return () => {
       active = false;
     };
-  }, [api, bridge]);
+  }, [api, bridge, localDetectedTz]);
 
   useEffect(() => {
     if (!micSupported) return;
@@ -240,6 +276,7 @@ export function GeneralSection({
     setTzSaving(true);
     try {
       const updated = await api.patchTimeZone({
+        ...(localDetectedTz ? { detectedTimeZone: localDetectedTz } : {}),
         overrideTimeZone: value === "auto" ? null : value,
       });
       setTz(updated);
@@ -485,7 +522,11 @@ export function GeneralSection({
               options={[
                 {
                   value: "auto",
-                  label: `${t("settingsTimezoneAuto")}${tz?.detectedTimeZone ? ` (${tz.detectedTimeZone})` : ""}`,
+                  label: `${t("settingsTimezoneAuto")}${
+                    tz?.detectedTimeZone || localDetectedTz
+                      ? ` (${tz?.detectedTimeZone || localDetectedTz})`
+                      : ""
+                  }`,
                 },
                 ...allZones.map((zone) => ({ value: zone, label: zone })),
               ]}

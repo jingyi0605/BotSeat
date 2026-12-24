@@ -65,7 +65,7 @@ pub const GOAL_PROGRESS_UPDATED: &str = "goal.progress.updated";
 pub const GOAL_THREAD_UPDATED: &str = "goal.thread.updated";
 pub const GOAL_SCHEDULE_CHANGED: &str = "goal.schedule.changed";
 
-// 5. Runs, queue, request progress & system (15)
+// 5. Runs, queue, request progress & system (16)
 pub const RUN_CANCELLED: &str = "run.cancelled";
 pub const RUN_CANCEL_REQUESTED: &str = "run.cancel_requested";
 pub const RUN_INTERRUPTED: &str = "run.interrupted";
@@ -80,6 +80,7 @@ pub const REQUEST_PROGRESS: &str = "request.progress";
 pub const REQUEST_STOPPED: &str = "request.stopped";
 pub const RUNTIME_RECOVERED: &str = "runtime.recovered";
 pub const ADMIN_BROADCAST_QUEUED: &str = "admin.broadcast.queued";
+pub const SETTINGS_TIME_ZONE_UPDATED: &str = "settings.time_zone.updated";
 
 // 6. Memory, todos & notifications (6)
 pub const MEMORY_CHANGED: &str = "memory.changed";
@@ -179,7 +180,7 @@ pub const OUTCOME_SCHEDULE_CHANGED: &str = "outcome.schedule.changed";
 pub const OUTCOME_CALENDAR_SYNC_WRITE: &str = "outcome.calendar_sync.write";
 pub const OUTCOME_OWNER_REASSIGNED: &str = "outcome.owner.reassigned";
 
-/// All 125 public stream topics (including `group_goal.*` and `snapshot.required`).
+/// All 126 public stream topics (including `group_goal.*` and `snapshot.required`).
 pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     // 1. Bot (17)
     BOT_CREATED,
@@ -250,6 +251,7 @@ pub const ALL_PUBLIC_EVENT_TOPICS: &[&str] = &[
     REQUEST_STOPPED,
     RUNTIME_RECOVERED,
     ADMIN_BROADCAST_QUEUED,
+    SETTINGS_TIME_ZONE_UPDATED,
     SNAPSHOT_REQUIRED_TOPIC,
     // 6. Memory, Todos & Notifications (6)
     MEMORY_CHANGED,
@@ -365,7 +367,7 @@ mod tests {
 
         assert_eq!(public_set.len(), ALL_PUBLIC_EVENT_TOPICS.len());
         assert_eq!(internal_set.len(), ALL_INTERNAL_OUTCOME_TOPICS.len());
-        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 125);
+        assert_eq!(ALL_PUBLIC_EVENT_TOPICS.len(), 126);
         assert_eq!(ALL_INTERNAL_OUTCOME_TOPICS.len(), 24);
 
         for topic in ALL_PUBLIC_EVENT_TOPICS {

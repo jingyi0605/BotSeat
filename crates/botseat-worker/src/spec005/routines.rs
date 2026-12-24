@@ -66,7 +66,11 @@ pub async fn dispatch_due_routines(pool: &PgPool) -> Result<usize, DbError> {
                     .await?;
             }
             RoutineScheduleKind::Cron => {
-                let tz = routine.timezone.as_deref().unwrap_or(&owner_tz);
+                let tz = if routine.timezone_mode == "fixed" {
+                    routine.timezone.as_deref().unwrap_or(&owner_tz)
+                } else {
+                    &owner_tz
+                };
                 let mut exprs: Vec<String> = routine
                     .trigger_config
                     .get("schedules")

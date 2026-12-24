@@ -66,7 +66,9 @@ pub use spec005_chat::{
 pub use spec005_dreams::{DreamEligibility, DreamReviewDecision, DreamRunRow, Spec005DreamRepo};
 pub use spec005_groups::{DelegationBatchResult, ReportWorkOutcome, Spec005GroupRepo};
 pub use spec005_memory::{AddMemoryInput, Spec005MemoryRepo, memory_revision_scope};
-pub use spec005_routines::{CreateRoutineInput, Spec005RoutineRepo, UpdateRoutineInput};
+pub use spec005_routines::{
+    CreateRoutineInput, RoutineTimezoneRecalcUpdate, Spec005RoutineRepo, UpdateRoutineInput,
+};
 pub use spec005_skills::{Spec005SkillRepo, normalize_skill_slug};
 pub use spec010_plugins::{InboundReceiptOutcome, Spec010PluginRepo};
 pub use spec011_assets::Spec011AssetsRepo;
