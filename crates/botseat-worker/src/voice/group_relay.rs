@@ -32,6 +32,30 @@ pub trait GroupVoiceSettlementNotifier: Send + Sync {
         speaker_bot_id: Uuid,
         full_text: &str,
     );
+
+    #[allow(clippy::too_many_arguments)]
+    async fn on_group_delivery_settled_with_voice(
+        &self,
+        session_id: Uuid,
+        turn_id: &str,
+        run_id: Uuid,
+        call_id: &str,
+        persisted_message_id: Uuid,
+        speaker_bot_id: Uuid,
+        full_text: &str,
+        _voice: Option<&str>,
+    ) {
+        self.on_group_delivery_settled(
+            session_id,
+            turn_id,
+            run_id,
+            call_id,
+            persisted_message_id,
+            speaker_bot_id,
+            full_text,
+        )
+        .await;
+    }
 }
 
 /// Callback notified whenever a single-chat voice user turn finishes with an assistant reply (`P0-3`).
@@ -47,6 +71,23 @@ pub trait VoiceReplyReadyNotifier: Send + Sync {
         message_id: &str,
         full_text: &str,
     );
+
+    #[allow(clippy::too_many_arguments)]
+    async fn on_reply_ready_with_run(
+        &self,
+        session_id: Option<Uuid>,
+        channel_id: Uuid,
+        bot_id: Uuid,
+        turn_id: Option<&str>,
+        _run_id: Option<Uuid>,
+        message_id: &str,
+        full_text: &str,
+    ) {
+        self.on_reply_ready(
+            session_id, channel_id, bot_id, turn_id, message_id, full_text,
+        )
+        .await;
+    }
 }
 
 /// Production HTTP notifier calling Server `POST /api/internal/voice/group-delivery-settled` (`P0-5`).
@@ -85,6 +126,30 @@ impl GroupVoiceSettlementNotifier for HttpGroupVoiceSettlementNotifier {
         speaker_bot_id: Uuid,
         full_text: &str,
     ) {
+        self.on_group_delivery_settled_with_voice(
+            session_id,
+            turn_id,
+            run_id,
+            call_id,
+            persisted_message_id,
+            speaker_bot_id,
+            full_text,
+            None,
+        )
+        .await;
+    }
+
+    async fn on_group_delivery_settled_with_voice(
+        &self,
+        session_id: Uuid,
+        turn_id: &str,
+        run_id: Uuid,
+        call_id: &str,
+        persisted_message_id: Uuid,
+        speaker_bot_id: Uuid,
+        full_text: &str,
+        voice: Option<&str>,
+    ) {
         let url = format!(
             "{}/api/internal/voice/group-delivery-settled",
             self.server_base_url
@@ -97,6 +162,7 @@ impl GroupVoiceSettlementNotifier for HttpGroupVoiceSettlementNotifier {
             "messageId": persisted_message_id.to_string(),
             "speakerBotId": speaker_bot_id,
             "fullText": full_text,
+            "voice": voice,
         }));
         if let Some(tok) = self.control_token.as_deref() {
             req = req.bearer_auth(tok);
@@ -156,12 +222,29 @@ impl VoiceReplyReadyNotifier for HttpVoiceReplyReadyNotifier {
         message_id: &str,
         full_text: &str,
     ) {
+        self.on_reply_ready_with_run(
+            session_id, channel_id, bot_id, turn_id, None, message_id, full_text,
+        )
+        .await;
+    }
+
+    async fn on_reply_ready_with_run(
+        &self,
+        session_id: Option<Uuid>,
+        channel_id: Uuid,
+        bot_id: Uuid,
+        turn_id: Option<&str>,
+        run_id: Option<Uuid>,
+        message_id: &str,
+        full_text: &str,
+    ) {
         let url = format!("{}/api/internal/voice/reply-ready", self.server_base_url);
         let mut req = self.http.post(&url).json(&json!({
             "sessionId": session_id,
             "channelId": channel_id,
             "botId": bot_id,
             "turnId": turn_id,
+            "runId": run_id.map(|u| u.to_string()),
             "messageId": message_id,
             "text": full_text,
         }));
@@ -405,7 +488,15 @@ pub async fn settle_group_voice_delivery(
     };
 
     if let Some(n) = notifier {
-        n.on_group_delivery_settled(
+        let speaker_voice: Option<String> =
+            sqlx::query_scalar::<_, Option<String>>("SELECT voice FROM bots WHERE id = $1")
+                .bind(bot_id)
+                .fetch_optional(pool)
+                .await?
+                .flatten()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+        n.on_group_delivery_settled_with_voice(
             ctx.session_id,
             &ctx.turn_id,
             run_id,
@@ -413,6 +504,7 @@ pub async fn settle_group_voice_delivery(
             msg_id,
             bot_id,
             &full_text,
+            speaker_voice.as_deref(),
         )
         .await;
     }

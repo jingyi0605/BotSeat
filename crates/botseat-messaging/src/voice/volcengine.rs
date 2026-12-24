@@ -183,7 +183,12 @@ impl VoiceSttFactory for VolcengineSttFactory {
         ),
         VoiceStageError,
     > {
-        let url = to_ws_url(&self.cfg.base_url, "/api/v3/sauc/bigmodel_async");
+        let url =
+            if self.cfg.base_url.starts_with("ws://") || self.cfg.base_url.starts_with("wss://") {
+                self.cfg.base_url.clone()
+            } else {
+                to_ws_url(&self.cfg.base_url, "/api/v3/sauc/bigmodel_async")
+            };
         let mut req = url.into_client_request().map_err(|e| {
             VoiceStageError::non_retryable(
                 "voice_stt_failed",
@@ -224,10 +229,15 @@ impl VoiceSttFactory for VolcengineSttFactory {
 
         let (mut sink, mut stream) = ws_stream.split();
         let lang = language.or(self.cfg.language.as_deref()).unwrap_or("zh-CN");
+        let model_name = if self.cfg.model.trim().is_empty() {
+            "bigmodel"
+        } else {
+            self.cfg.model.trim()
+        };
         let init_json = serde_json::to_vec(&json!({
             "audio": { "format": "pcm", "rate": 16000, "bits": 16, "channel": 1 },
             "request": {
-                "model_name": self.cfg.model,
+                "model_name": model_name,
                 "language": lang,
                 "enable_itn": true,
                 "enable_punc": true,
@@ -442,7 +452,12 @@ impl VoiceTtsFactory for VolcengineTtsFactory {
         ),
         VoiceStageError,
     > {
-        let url = to_ws_url(&self.cfg.base_url, "/api/v3/tts/unidirectional/stream");
+        let url =
+            if self.cfg.base_url.starts_with("ws://") || self.cfg.base_url.starts_with("wss://") {
+                self.cfg.base_url.clone()
+            } else {
+                to_ws_url(&self.cfg.base_url, "/api/v3/tts/unidirectional/stream")
+            };
         let mut req = url.into_client_request().map_err(|e| {
             VoiceStageError::non_retryable(
                 "voice_tts_failed",
@@ -479,7 +494,11 @@ impl VoiceTtsFactory for VolcengineTtsFactory {
         let (mut sink, mut stream) = ws_stream.split();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TtsCmd>();
         let (out_tx, out_rx) = mpsc::unbounded_channel::<Result<Vec<u8>, VoiceStageError>>();
-        let chosen_voice = voice.unwrap_or_else(|| self.default_voice()).to_owned();
+        let chosen_voice = voice
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.default_voice())
+            .to_owned();
         let secret = self.cfg.api_key.clone();
 
         tokio::spawn(async move {

@@ -15,12 +15,13 @@ use botseat_core::enums::{ChannelKind, JobQueueName, VoiceSessionStatus};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{EnqueueJob, VoiceSession, VoiceTurn};
 use botseat_core::voice::{
-    CreateVoiceSessionRequest, LiveVoiceSeedContext, LiveVoiceSeedInput,
+    CreateVoiceSessionRequest, GEMINI_VOICE_NAMES, LiveVoiceSeedContext, LiveVoiceSeedInput,
     MAX_GROUP_VOICE_PARTICIPANTS, VOICE_MAX_CONCURRENT_SESSIONS, VOICE_MAX_SESSION_MS,
     VOICE_SUBPROTOCOL, VOICE_TICKET_PREFIX, VoiceAudioConfig, VoiceCapabilitiesView,
     VoiceDataLocation, VoiceFeature, VoiceParticipant, VoiceProviderKind, VoiceRouteSummary,
     VoiceSessionLimits, VoiceSessionTicketView, build_live_voice_seed_context,
-    resolve_effective_realtime_engine, resolve_voice_responders, voice_turn_client_id,
+    resolve_coordinated_voice_responders, resolve_effective_realtime_engine,
+    resolve_voice_for_tts_route, resolve_voice_responders, voice_turn_client_id,
 };
 use botseat_db::{JobQueueRepo, Spec005BotRepo, Spec005ChatRepo, Spec005GroupRepo, VoiceRepo};
 use botseat_messaging::voice::{
@@ -63,7 +64,7 @@ use crate::voice::settings::{EffectiveVoiceRuntimePlan, VoiceSettingsService};
 const VOICE_TICKET_TTL: Duration = Duration::from_secs(60);
 const VOICE_MAX_PENDING_TICKETS: usize = 256;
 const DEFAULT_WS_CLOSE_GRACE_MS: u64 = 15_000;
-const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(25);
 
 /// In-memory session snapshot (holds resolved runtime keys & leases; NEVER written to DB).
 #[derive(Clone)]
@@ -84,6 +85,7 @@ pub struct VoiceSessionSnapshot {
     pub tts_stage: ResolvedVoiceStageConfig,
     pub gemini_api_key: Option<String>,
     pub gemini_base_url: String,
+    pub narration_model: Option<String>,
     pub interaction: botseat_core::voice::VoiceInteractionConfig,
     /// `(model_id, lease_id)` pairs acquired from `voice-local`.
     pub managed_model_leases: Vec<(String, String)>,
@@ -288,6 +290,20 @@ impl VoiceService {
             reclaimed += res.rows_affected() as usize;
         }
 
+        // Renew active `voice-local` leases so 60s TTL leases never expire mid-call
+        let active_leases: Vec<(String, String)> = {
+            let snaps = self.snapshots.lock().await;
+            snaps
+                .values()
+                .flat_map(|s| s.managed_model_leases.iter().cloned())
+                .collect()
+        };
+        for (model_id, lease_id) in active_leases {
+            if lease_id != model_id {
+                let _ = self.settings.local_client().renew_lease(&lease_id).await;
+            }
+        }
+
         // Prune expired single-use tickets
         let t_now = Instant::now();
         self.tickets
@@ -418,6 +434,154 @@ impl VoiceService {
         let plan = self.settings.resolve_effective_route(&stored);
         let cancel = self.probe_cancel.lock().await.child_token();
         run_voice_check(&plan, req, cancel).await
+    }
+
+    /// Returns `None` when the owner has not switched to unified voice transcription (keeps
+    /// legacy independent transcription settings active), `Some(false)` when unified mode is
+    /// disabled or STT route is unavailable, or `Some(true)` when ready to transcribe voice notes.
+    pub async fn note_transcription_state(&self) -> ApiResult<Option<bool>> {
+        if self.config.is_enterprise() {
+            return Ok(None);
+        }
+        let stored = self.settings.load_stored().await?;
+        let Some(flag) = stored.routing.as_ref().and_then(|r| r.transcribe_notes) else {
+            return Ok(None);
+        };
+        if !flag {
+            return Ok(Some(false));
+        }
+        let plan = self.settings.resolve_effective_route(&stored);
+        Ok(Some(plan.effective_route.stt.available))
+    }
+
+    /// Lightweight STT readiness check used by `POST /api/v0/server-settings/transcription/check`
+    /// when unified voice transcription is active.
+    pub async fn check_stt_ready_for_notes(&self) -> ApiResult<bool> {
+        let stored = self.settings.load_stored().await?;
+        let plan = self.settings.resolve_effective_route(&stored);
+        let Some(stt_cfg) = &plan.stt_stage else {
+            return Ok(false);
+        };
+        let factory = match VoiceProviderRegistry::build_stt(stt_cfg) {
+            Ok(f) => f,
+            Err(_) => return Ok(false),
+        };
+        let cancel = self.probe_cancel.lock().await.child_token();
+        Ok(
+            tokio::time::timeout(Duration::from_secs(10), factory.check_connection(cancel))
+                .await
+                .is_ok_and(|res| res.is_ok()),
+        )
+    }
+
+    /// Transcribe an uploaded voice note using the configured Voice STT engine (`routing.transcribeNotes`).
+    pub async fn transcribe_note(&self, audio_bytes: &[u8], mime: &str) -> ApiResult<String> {
+        if self.config.is_enterprise() || self.settings.is_switching() {
+            return Err(ApiError::conflict(
+                "voice_settings_changed",
+                "Voice settings changed. Retry the recording.",
+            ));
+        }
+        let stored = self.settings.load_stored().await?;
+        if stored.routing.as_ref().and_then(|r| r.transcribe_notes) != Some(true) {
+            return Err(ApiError::unavailable(
+                "transcription_not_configured",
+                "Enable transcription in Voice settings.",
+            ));
+        }
+        let plan = self.settings.resolve_effective_route(&stored);
+        let Some(stt_cfg) = &plan.stt_stage else {
+            return Err(ApiError::unavailable(
+                "transcription_not_configured",
+                "Check the recognition provider in Voice settings.",
+            ));
+        };
+        let overrides = self.overrides.lock().await.clone();
+        let factory = match overrides.stt_factory {
+            Some(f) => f,
+            None => VoiceProviderRegistry::build_stt(stt_cfg)
+                .map_err(|e| ApiError::unavailable(e.code, e.message))?,
+        };
+        let pcm_chunks =
+            crate::model_gateway::transcription::decode_audio_to_pcm_chunks_whitelisted(
+                audio_bytes,
+                mime,
+            )
+            .await
+            .map_err(|e| {
+                ApiError::custom(
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported_audio",
+                    e,
+                    false,
+                )
+            })?;
+        let cancel = self.probe_cancel.lock().await.child_token();
+        let language = stt_cfg.language.as_deref();
+        let partial_capable = factory.capabilities().partial;
+        let mut parts = Vec::with_capacity(pcm_chunks.len());
+
+        for pcm in pcm_chunks {
+            if cancel.is_cancelled() {
+                return Err(ApiError::conflict(
+                    "voice_settings_changed",
+                    "Voice settings changed. Retry the recording.",
+                ));
+            }
+            let (sess, mut rx) = factory
+                .open_session(language, cancel.child_token())
+                .await
+                .map_err(|e| ApiError::unavailable(e.code, e.message))?;
+            // 200ms frames (6,400 bytes @ 16kHz s16le) for streaming adapters, whole <=60s chunk for batch adapters
+            let step = if partial_capable {
+                6_400
+            } else {
+                pcm.len().max(1)
+            };
+            for slice in pcm.chunks(step) {
+                if let Err(err) = sess.send_pcm16_16k(slice).await {
+                    sess.abort().await;
+                    return Err(ApiError::unavailable(err.code, err.message));
+                }
+            }
+            if let Err(err) = sess.finish().await {
+                sess.abort().await;
+                return Err(ApiError::unavailable(err.code, err.message));
+            }
+            let mut latest_partial = String::new();
+            let mut final_piece = String::new();
+            while let Some(ev) = tokio::select! {
+                _ = cancel.cancelled() => None,
+                item = rx.recv() => item,
+            } {
+                match ev {
+                    botseat_messaging::voice::SttEvent::Partial(t) => {
+                        if !t.trim().is_empty() {
+                            latest_partial = t;
+                        }
+                    }
+                    botseat_messaging::voice::SttEvent::Final(t) => {
+                        final_piece = t;
+                        break;
+                    }
+                    botseat_messaging::voice::SttEvent::Error(err) => {
+                        sess.abort().await;
+                        return Err(ApiError::unavailable(err.code, err.message));
+                    }
+                }
+            }
+            sess.abort().await;
+            let chosen = if !final_piece.trim().is_empty() {
+                final_piece
+            } else {
+                latest_partial
+            };
+            let trimmed = chosen.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+        }
+        Ok(parts.join(" "))
     }
 
     pub async fn list_local_models(&self) -> ApiResult<Value> {
@@ -667,6 +831,7 @@ impl VoiceService {
             route_summary,
             gemini_api_key,
             gemini_base_url,
+            narration_model,
             interaction,
             managed_leases,
         ) = if self.config.is_enterprise() {
@@ -696,6 +861,7 @@ impl VoiceService {
                 summary,
                 None,
                 String::new(),
+                None,
                 botseat_core::voice::VoiceInteractionConfig::default(),
                 Vec::<(String, String)>::new(),
             )
@@ -756,19 +922,29 @@ impl VoiceService {
                     language: Some("zh-CN".to_owned()),
                     format: None,
                 });
-            let tts_stage = plan
-                .tts_stage
-                .clone()
-                .unwrap_or_else(|| ResolvedVoiceStageConfig {
-                    kind: VoiceProviderKind::Gemini,
-                    base_url: plan.gemini_base_url.clone(),
-                    api_key: plan.gemini_api_key.clone(),
-                    resource_id: None,
-                    model: "gemini-3.8-flash-tts".to_owned(),
-                    voice: Some("Kore".to_owned()),
-                    language: Some("zh-CN".to_owned()),
-                    format: Some("pcm".to_owned()),
-                });
+            let mut tts_stage =
+                plan.tts_stage
+                    .clone()
+                    .unwrap_or_else(|| ResolvedVoiceStageConfig {
+                        kind: VoiceProviderKind::Gemini,
+                        base_url: plan.gemini_base_url.clone(),
+                        api_key: plan.gemini_api_key.clone(),
+                        resource_id: None,
+                        model: "gemini-3.8-flash-tts".to_owned(),
+                        voice: Some("Kore".to_owned()),
+                        language: Some("zh-CN".to_owned()),
+                        format: Some("pcm".to_owned()),
+                    });
+            // Resolve bot-specific voice safely against the active TTS route
+            let route_default_voice = tts_stage.voice.clone().unwrap_or_default();
+            let resolved_bot_voice = resolve_voice_for_tts_route(
+                bot.voice.as_deref(),
+                tts_stage.kind,
+                &route_default_voice,
+            );
+            if !resolved_bot_voice.is_empty() {
+                tts_stage.voice = Some(resolved_bot_voice);
+            }
 
             // Acquire `voice-local` leases for managed models on session creation
             let mut leases: Vec<(String, String)> = Vec::new();
@@ -822,6 +998,7 @@ impl VoiceService {
                 summary,
                 plan.gemini_api_key,
                 plan.gemini_base_url,
+                plan.narration_model,
                 plan.interaction,
                 leases,
             )
@@ -869,6 +1046,7 @@ impl VoiceService {
         let session_capabilities = VoiceCapabilitiesView {
             realtime_voice: true,
             screen_control: screen_control_ok,
+            voice_transcription: !self.config.is_enterprise(),
             managed_models: !self.config.is_enterprise(),
             push_to_talk: true,
             pause_output: true,
@@ -894,6 +1072,7 @@ impl VoiceService {
             tts_stage,
             gemini_api_key,
             gemini_base_url,
+            narration_model,
             interaction,
             managed_model_leases: managed_leases,
             connected_once: false,
@@ -1031,6 +1210,7 @@ impl VoiceService {
         let reconnect_capabilities = VoiceCapabilitiesView {
             realtime_voice: true,
             screen_control: screen_control_ok,
+            voice_transcription: !snap.is_enterprise,
             managed_models: !snap.is_enterprise,
             push_to_talk: true,
             pause_output: true,
@@ -1218,15 +1398,23 @@ impl VoiceService {
                 if snap.engine == "gemini_live"
                     && let Some(gem_key) = snap.gemini_api_key.clone()
                 {
+                    let live_model = std::env::var("BOTSEAT_GEMINI_LIVE_MODEL")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "gemini-4-live".to_owned());
+                    let live_voice = snap
+                        .tts_stage
+                        .voice
+                        .as_deref()
+                        .filter(|v| GEMINI_VOICE_NAMES.contains(v))
+                        .unwrap_or("Kore")
+                        .to_owned();
                     let live = Arc::new(GeminiLiveSession::new(GeminiLiveConfig {
                         base_url: snap.gemini_base_url.clone(),
                         api_key: gem_key,
-                        model: "gemini-2.5-flash-native-audio-preview".to_owned(),
-                        voice: snap
-                            .tts_stage
-                            .voice
-                            .clone()
-                            .unwrap_or_else(|| "Kore".to_owned()),
+                        model: live_model,
+                        voice: live_voice,
                     }));
                     if screen_bridge_connected {
                         server_features.push(VoiceFeature::ScreenControl);
@@ -1413,6 +1601,31 @@ impl VoiceService {
         full_text: &str,
         voice_override: Option<&str>,
     ) -> ApiResult<bool> {
+        self.on_assistant_reply_ready_with_run(
+            session_id,
+            channel_id,
+            bot_id,
+            turn_id,
+            None,
+            message_id,
+            full_text,
+            voice_override,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn on_assistant_reply_ready_with_run(
+        &self,
+        session_id: Option<Uuid>,
+        channel_id: Uuid,
+        bot_id: Uuid,
+        turn_id: Option<&str>,
+        run_id: Option<&str>,
+        message_id: &str,
+        full_text: &str,
+        voice_override: Option<&str>,
+    ) -> ApiResult<bool> {
         if full_text.trim().is_empty() {
             return Ok(false);
         }
@@ -1434,16 +1647,48 @@ impl VoiceService {
             .map(str::to_owned)
             .unwrap_or_else(|| new_uuid_v7().to_string());
 
-        conn.speak_reply(
-            &effective_turn_id,
-            message_id,
-            full_text,
-            Some(bot_id),
-            voice_override,
-            None,
-        )
-        .await
-        .map_err(|e| ApiError::unavailable("voice_tts_failed", e))?;
+        let safe_voice = self
+            .resolve_safe_speaker_voice(conn.session_id, bot_id, voice_override)
+            .await;
+
+        if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let call_id = format!("fallback:{rid}");
+            if conn.has_stream_track(rid, &call_id).await {
+                conn.on_group_delivery_settled(
+                    &effective_turn_id,
+                    rid,
+                    &call_id,
+                    message_id,
+                    bot_id,
+                    full_text,
+                    safe_voice.as_deref(),
+                )
+                .await
+                .map_err(|e| ApiError::unavailable("voice_tts_failed", e))?;
+            } else {
+                conn.speak_reply(
+                    &effective_turn_id,
+                    message_id,
+                    full_text,
+                    Some(bot_id),
+                    safe_voice.as_deref(),
+                    None,
+                )
+                .await
+                .map_err(|e| ApiError::unavailable("voice_tts_failed", e))?;
+            }
+        } else {
+            conn.speak_reply(
+                &effective_turn_id,
+                message_id,
+                full_text,
+                Some(bot_id),
+                safe_voice.as_deref(),
+                None,
+            )
+            .await
+            .map_err(|e| ApiError::unavailable("voice_tts_failed", e))?;
+        }
 
         let gen_id = conn.media().current_generation().await;
         if let Ok(turn_uuid) = Uuid::parse_str(&effective_turn_id) {
@@ -1486,13 +1731,16 @@ impl VoiceService {
         voice_override: Option<&str>,
     ) -> ApiResult<()> {
         if let Some(conn) = self.get_active_connection(session_id).await {
+            let safe_voice = self
+                .resolve_safe_speaker_voice(session_id, speaker_bot_id, voice_override)
+                .await;
             conn.speak_group_chunk(
                 turn_id,
                 run_id,
                 call_id,
                 speaker_bot_id,
                 chunk,
-                voice_override,
+                safe_voice.as_deref(),
             )
             .await
             .map_err(|e| ApiError::unavailable("voice_tts_failed", e))?;
@@ -1514,6 +1762,9 @@ impl VoiceService {
         voice_override: Option<&str>,
     ) -> ApiResult<Option<String>> {
         if let Some(conn) = self.get_active_connection(session_id).await {
+            let safe_voice = self
+                .resolve_safe_speaker_voice(session_id, speaker_bot_id, voice_override)
+                .await;
             return conn
                 .on_group_delivery_settled(
                     turn_id,
@@ -1522,12 +1773,34 @@ impl VoiceService {
                     persisted_message_id,
                     speaker_bot_id,
                     full_text,
-                    voice_override,
+                    safe_voice.as_deref(),
                 )
                 .await
                 .map_err(|e| ApiError::unavailable("voice_tts_failed", e));
         }
         Ok(None)
+    }
+
+    async fn resolve_safe_speaker_voice(
+        &self,
+        session_id: Uuid,
+        speaker_bot_id: Uuid,
+        voice_override: Option<&str>,
+    ) -> Option<String> {
+        let snap = self.snapshots.lock().await.get(&session_id).cloned()?;
+        let route_default = snap.tts_stage.voice.as_deref().unwrap_or_default();
+        let candidate = match voice_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => Some(v.to_owned()),
+            None => Spec005BotRepo::new(self.pool.clone())
+                .get_bot(speaker_bot_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|b| b.voice),
+        };
+        let resolved =
+            resolve_voice_for_tts_route(candidate.as_deref(), snap.tts_stage.kind, route_default);
+        (!resolved.trim().is_empty()).then_some(resolved)
     }
 
     async fn close_session_internal(&self, session_id: Uuid, reason: &str) {
@@ -1657,11 +1930,30 @@ impl VoiceService {
             });
         }
 
+        let memory_rows = sqlx::query(
+            r#"
+            SELECT fact
+            FROM memory_facts
+            WHERE bot_id = $1 AND deleted_at IS NULL
+            ORDER BY importance DESC, updated_at DESC
+            LIMIT 20
+            "#,
+        )
+        .bind(bot_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let memory_items: Vec<String> = memory_rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("fact").ok())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+
         build_live_voice_seed_context(&LiveVoiceSeedInput {
             persona,
             capabilities_summary: "Realtime voice assistant with optional host screen control"
                 .to_owned(),
-            memory_items: Vec::new(),
+            memory_items,
             rules: "Keep spoken responses concise and clear.".to_owned(),
             recent_messages: recent,
             prefer_zh: true,
@@ -1751,8 +2043,42 @@ impl VoiceTurnCommitHandler for DefaultVoiceTurnCommitHandler {
         }
 
         if snap.is_group {
-            // Resolve group responders via pure voice router & supersede previous unfinished round
-            let responder_ids = resolve_voice_responders(&text, &snap.participants, snap.bot_id);
+            // Resolve group responders (supports `coordinated` group wakePolicy & coordinatorBotId)
+            let ch_coord = sqlx::query("SELECT group_mode, metadata FROM channels WHERE id = $1")
+                .bind(snap.channel_id)
+                .fetch_optional(&self.service.pool)
+                .await
+                .ok()
+                .flatten();
+            let responder_ids = if let Some(row) = ch_coord
+                && row
+                    .try_get::<Option<String>, _>("group_mode")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("coordinated")
+            {
+                let meta: Value = row
+                    .try_get::<Value, _>("metadata")
+                    .unwrap_or_else(|_| json!({}));
+                let coord_id = meta
+                    .get("coordinatorBotId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let wake_policy = meta
+                    .get("wakePolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("chief_first");
+                resolve_coordinated_voice_responders(
+                    &text,
+                    &snap.participants,
+                    coord_id,
+                    wake_policy,
+                    snap.bot_id,
+                )
+            } else {
+                resolve_voice_responders(&text, &snap.participants, snap.bot_id)
+            };
             let _ = sqlx::query(
                 "UPDATE channel_rounds SET status = 'completed', completed_at = now(), updated_at = now() WHERE channel_id = $1 AND status IN ('queued', 'running')",
             )
@@ -1780,7 +2106,7 @@ impl VoiceTurnCommitHandler for DefaultVoiceTurnCommitHandler {
                 return;
             }
         } else {
-            // Single DM: enqueue high-priority user turn
+            // Single DM: enqueue high-priority user turn with write-while-speaking + slow-tool narrator
             let queue = JobQueueRepo::new(self.service.pool.clone());
             let mut job = EnqueueJob::new(
                 JobQueueName::BotWake,
@@ -1791,6 +2117,9 @@ impl VoiceTurnCommitHandler for DefaultVoiceTurnCommitHandler {
                     "messageId": user_msg_id,
                     "voiceSessionId": session_id,
                     "voiceTurnId": turn_id,
+                    "voiceSpeech": true,
+                    "voiceNarration": true,
+                    "narrationModel": snap.narration_model,
                 }),
             );
             job.dedupe_key = Some(format!("voice-turn:{session_id}:{turn_id}"));

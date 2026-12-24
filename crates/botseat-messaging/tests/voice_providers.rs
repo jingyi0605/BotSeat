@@ -201,7 +201,13 @@ async fn mock_gemini_live_stt_ws(ws: WebSocketUpgrade, headers: HeaderMap) -> Re
     }
     ws.on_upgrade(|mut socket| async move {
         while let Some(Ok(AxumWsMsg::Text(txt))) = socket.next().await {
-            if txt.contains("activityEnd") {
+            if txt.contains("\"setup\"") {
+                let _ = socket
+                    .send(AxumWsMsg::Text(
+                        json!({ "setupComplete": {} }).to_string().into(),
+                    ))
+                    .await;
+            } else if txt.contains("activityEnd") {
                 let msg = json!({
                     "serverContent": {
                         "inputTranscription": { "text": "gemini live verbatim" },
@@ -226,7 +232,7 @@ async fn mock_gemini_sse_tts(headers: HeaderMap) -> Response {
     let pcm_b64 = STANDARD.encode(vec![0x44u8; 960]);
     let sse = format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({ "step": { "delta": { "type": "audio", "data": pcm_b64 } } })
+        json!({ "event_type": "step.delta", "delta": { "type": "audio", "data": pcm_b64 } })
     );
     (
         StatusCode::OK,

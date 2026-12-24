@@ -533,6 +533,8 @@ async fn full_duplex_opus_ws_ticket_replay_origin_fast_path_reconnect_and_concur
     let job_payload: Value = job_row.try_get("payload").unwrap();
     assert_eq!(job_payload["voiceSessionId"], sid);
     assert_eq!(job_payload["voiceTurnId"], committed_turn_id);
+    assert_eq!(job_payload["voiceSpeech"], true);
+    assert_eq!(job_payload["voiceNarration"], true);
 
     // Now invoke the real production internal callback `POST /api/internal/voice/reply-ready`
     // (as Worker does when the assistant finishes replying) -> triggers `speak_reply` TTS audio +
@@ -557,6 +559,7 @@ async fn full_duplex_opus_ws_ticket_replay_origin_fast_path_reconnect_and_concur
     assert_eq!(reply_cb_json["spoken"], true);
 
     let mut dec24 = OpusMonoDecoder::new_24k_output().unwrap();
+    let mut got_opening = false;
     let mut got_reply = false;
     let mut got_audio_started = false;
     let mut got_turn_completed_with_reply = false;
@@ -573,10 +576,15 @@ async fn full_duplex_opus_ws_ticket_replay_origin_fast_path_reconnect_and_concur
                     Some(Ok(WsMsg::Text(txt))) => {
                         let env: VoiceServerEnvelope = serde_json::from_str(&txt).unwrap();
                         match env.payload {
-                            VoiceServerPayload::ReplyMessage { text, generation, .. } => {
-                                assert_eq!(text, "你好，我是生产链路自动朗读回复。");
-                                last_gen = generation;
-                                got_reply = true;
+                            VoiceServerPayload::ReplyMessage { message_id, text, generation, .. } => {
+                                if message_id == format!("opening:{committed_turn_id}") {
+                                    assert!(!text.is_empty());
+                                    got_opening = true;
+                                } else if message_id == assistant_msg_id {
+                                    assert_eq!(text, "你好，我是生产链路自动朗读回复。");
+                                    last_gen = generation;
+                                    got_reply = true;
+                                }
                             }
                             VoiceServerPayload::AudioStarted { .. } => {
                                 got_audio_started = true;
@@ -599,12 +607,16 @@ async fn full_duplex_opus_ws_ticket_replay_origin_fast_path_reconnect_and_concur
                     }
                     _ => break,
                 }
-                if got_reply && got_audio_started && got_turn_completed_with_reply && got_audio_frames >= 3 {
+                if got_opening && got_reply && got_audio_started && got_turn_completed_with_reply && got_audio_frames >= 3 {
                     break;
                 }
             }
         }
     }
+    assert!(
+        got_opening,
+        "client must receive immediate opening:<turnId> reply.message"
+    );
     assert!(got_reply, "client must receive reply.message");
     assert!(got_audio_started, "client must receive audio.started");
     assert!(

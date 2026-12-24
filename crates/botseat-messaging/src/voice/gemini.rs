@@ -175,18 +175,23 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
         } else {
             self.cfg.model.as_str()
         };
-        let lang_hint = language.or(self.cfg.language.as_deref()).unwrap_or("zh-CN");
+        let lang_codes: Vec<&str> = language
+            .or(self.cfg.language.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
         let setup_msg = json!({
             "setup": {
                 "model": format!("models/{model_name}"),
                 "generationConfig": { "responseModalities": ["TEXT"] },
-                "systemInstruction": {
-                    "parts": [{ "text": format!("VERBATIM speech transcription only (language hint: {lang_hint}). Do not answer.") }]
-                },
                 "realtimeInputConfig": {
                     "automaticActivityDetection": { "disabled": true }
                 },
-                "inputAudioTranscription": {}
+                "inputAudioTranscription": {
+                    "mode": "VERBATIM",
+                    "languageCodes": lang_codes,
+                }
             }
         });
         sink.send(WsMsg::Text(setup_msg.to_string().into()))
@@ -197,14 +202,80 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
                     sanitize_voice_error_text(&e.to_string(), &[&self.cfg.api_key]),
                 )
             })?;
-        // Send explicit `activityStart`
-        let _ = sink
-            .send(WsMsg::Text(
-                json!({ "realtimeInput": { "activityStart": {} } })
-                    .to_string()
-                    .into(),
+
+        // Wait for `setupComplete` before returning the ready session (validates key & model).
+        let setup_wait = async {
+            while let Some(msg) = stream.next().await {
+                match msg {
+                    Ok(WsMsg::Text(txt)) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            if let Some(err_obj) = val.get("error") {
+                                return Err(VoiceStageError::non_retryable(
+                                    "voice_stt_failed",
+                                    sanitize_voice_error_text(
+                                        &err_obj.to_string(),
+                                        &[&self.cfg.api_key],
+                                    ),
+                                ));
+                            }
+                            if val.get("setupComplete").is_some() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Ok(WsMsg::Binary(bytes)) => {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(err_obj) = val.get("error") {
+                                return Err(VoiceStageError::non_retryable(
+                                    "voice_stt_failed",
+                                    sanitize_voice_error_text(
+                                        &err_obj.to_string(),
+                                        &[&self.cfg.api_key],
+                                    ),
+                                ));
+                            }
+                            if val.get("setupComplete").is_some() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Ok(WsMsg::Close(_)) => {
+                        return Err(VoiceStageError::retryable(
+                            "voice_stt_failed",
+                            "Gemini Live STT closed before setupComplete",
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(VoiceStageError::retryable(
+                            "voice_stt_failed",
+                            sanitize_voice_error_text(&e.to_string(), &[&self.cfg.api_key]),
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            Err(VoiceStageError::retryable(
+                "voice_stt_failed",
+                "Gemini Live STT stream ended before setupComplete",
             ))
-            .await;
+        };
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = sink.send(WsMsg::Close(None)).await;
+                return Err(VoiceStageError::retryable("voice_stt_failed", "Gemini Live STT cancelled"));
+            }
+            res = tokio::time::timeout(Duration::from_secs(10), setup_wait) => {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        let _ = sink.send(WsMsg::Close(None)).await;
+                        return Err(VoiceStageError::retryable("voice_stt_failed", "Gemini Live STT setup timed out"));
+                    }
+                }
+            }
+        }
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<GemSttCmd>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SttEvent>();
@@ -212,6 +283,7 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
 
         tokio::spawn(async move {
             let mut transcript_buf = String::new();
+            let mut activity_started = false;
             let mut activity_ended = false;
             loop {
                 tokio::select! {
@@ -222,6 +294,13 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(GemSttCmd::Audio(pcm)) => {
+                                if !activity_started {
+                                    activity_started = true;
+                                    let start_msg = json!({ "realtimeInput": { "activityStart": {} } });
+                                    if sink.send(WsMsg::Text(start_msg.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
                                 let b64 = STANDARD.encode(&pcm);
                                 let chunk = json!({
                                     "realtimeInput": {
@@ -236,6 +315,11 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
                                 }
                             }
                             Some(GemSttCmd::Finish) => {
+                                if !activity_started {
+                                    let _ = ev_tx.send(SttEvent::Final(transcript_buf.trim().to_owned()));
+                                    let _ = sink.send(WsMsg::Close(None)).await;
+                                    break;
+                                }
                                 if !activity_ended {
                                     activity_ended = true;
                                     let end = json!({ "realtimeInput": { "activityEnd": {} } });
@@ -249,28 +333,9 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
                         }
                     }
                     msg = stream.next() => {
-                        match msg {
-                            Some(Ok(WsMsg::Text(txt))) => {
-                                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                    if let Some(piece) = val
-                                        .pointer("/serverContent/inputTranscription/text")
-                                        .or_else(|| val.pointer("/serverContent/modelTurn/parts/0/text"))
-                                        .and_then(Value::as_str)
-                                        && !piece.is_empty()
-                                    {
-                                        transcript_buf.push_str(piece);
-                                        let _ = ev_tx.send(SttEvent::Partial(transcript_buf.clone()));
-                                    }
-                                    let turn_done = val
-                                        .pointer("/serverContent/turnComplete")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    if turn_done && activity_ended {
-                                        let _ = ev_tx.send(SttEvent::Final(transcript_buf.trim().to_owned()));
-                                        break;
-                                    }
-                                }
-                            }
+                        let parsed = match msg {
+                            Some(Ok(WsMsg::Text(txt))) => serde_json::from_str::<Value>(&txt).ok(),
+                            Some(Ok(WsMsg::Binary(bytes))) => serde_json::from_slice::<Value>(&bytes).ok(),
                             Some(Ok(WsMsg::Close(_))) | None => {
                                 if activity_ended {
                                     let _ = ev_tx.send(SttEvent::Final(transcript_buf.trim().to_owned()));
@@ -284,7 +349,44 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
                                 )));
                                 break;
                             }
-                            Some(Ok(_)) => {}
+                            Some(Ok(_)) => None,
+                        };
+                        if let Some(val) = parsed {
+                            if let Some(err_obj) = val.get("error") {
+                                let _ = ev_tx.send(SttEvent::Error(VoiceStageError::retryable(
+                                    "voice_stt_failed",
+                                    sanitize_voice_error_text(&err_obj.to_string(), &[&secret]),
+                                )));
+                                break;
+                            }
+                            if let Some(piece) = val
+                                .pointer("/serverContent/inputTranscription/text")
+                                .or_else(|| val.pointer("/serverContent/modelTurn/parts/0/text"))
+                                .and_then(Value::as_str)
+                                && !piece.is_empty()
+                            {
+                                transcript_buf.push_str(piece);
+                                let _ = ev_tx.send(SttEvent::Partial(transcript_buf.clone()));
+                            }
+                            if let Some(interim) = val
+                                .pointer("/serverContent/interimInputTranscription/text")
+                                .and_then(Value::as_str)
+                                && !interim.is_empty()
+                            {
+                                let _ = ev_tx.send(SttEvent::Partial(format!("{transcript_buf}{interim}")));
+                            }
+                            let turn_done = val
+                                .pointer("/serverContent/turnComplete")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                || val
+                                    .pointer("/serverContent/generationComplete")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            if turn_done && activity_ended {
+                                let _ = ev_tx.send(SttEvent::Final(transcript_buf.trim().to_owned()));
+                                break;
+                            }
                         }
                     }
                 }
@@ -292,6 +394,12 @@ impl VoiceSttFactory for GeminiLiveSttFactory {
         });
 
         Ok((Arc::new(GeminiLiveSttSession { cmd_tx }), ev_rx))
+    }
+
+    async fn check_connection(&self, cancel: CancellationToken) -> Result<(), VoiceStageError> {
+        let (session, _rx) = self.open_session(None, cancel).await?;
+        session.abort().await;
+        Ok(())
     }
 }
 
@@ -366,13 +474,20 @@ impl StreamingTtsSession for GeminiTtsSession {
             self.cfg.model.as_str()
         };
         let url = format!(
-            "{}/v1beta/interactions?alt=sse",
+            "{}/v1beta/interactions",
             self.cfg.base_url.trim_end_matches('/')
         );
         let body = json!({
             "model": model,
-            "input": trimmed,
-            "response_format": { "type": "audio", "voice": self.voice },
+            "input": [{
+                "type": "user_input",
+                "content": [{ "type": "text", "text": trimmed }]
+            }],
+            "response_format": { "type": "audio" },
+            "generation_config": {
+                "speech_config": [{ "voice": self.voice }]
+            },
+            "store": false,
             "stream": true
         });
 
@@ -424,9 +539,14 @@ impl StreamingTtsSession for GeminiTtsSession {
 
         let mut byte_stream = resp.bytes_stream();
         let mut parser = SseParser::new();
+        let mut total_pcm_bytes: usize = 0;
+        let mut aborted = false;
         loop {
             let next_chunk = tokio::select! {
-                _ = self.cancel.cancelled() => break,
+                _ = self.cancel.cancelled() => {
+                    aborted = true;
+                    break;
+                }
                 chunk = tokio::time::timeout(Duration::from_secs(10), byte_stream.next()) => chunk,
             };
             match next_chunk {
@@ -434,12 +554,42 @@ impl StreamingTtsSession for GeminiTtsSession {
                     let text_chunk = String::from_utf8_lossy(&bytes);
                     for frame in parser.push(&text_chunk) {
                         if frame.data == "[DONE]" {
+                            if total_pcm_bytes == 0 || (total_pcm_bytes & 1) != 0 {
+                                let err = VoiceStageError::retryable(
+                                    "voice_tts_failed",
+                                    "Gemini TTS returned empty or malformed PCM audio",
+                                );
+                                self.emit(Err(err.clone())).await;
+                                self.close_tx().await;
+                                return Err(err);
+                            }
                             self.close_tx().await;
                             return Ok(());
                         }
                         if let Ok(val) = serde_json::from_str::<Value>(&frame.data) {
-                            let delta = val.pointer("/step/delta").unwrap_or(&val);
-                            if delta.get("type").and_then(Value::as_str) == Some("audio")
+                            let event_type = val
+                                .get("event_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            if val.get("error").is_some()
+                                || event_type == "error"
+                                || event_type == "interaction.failed"
+                            {
+                                let err = VoiceStageError::retryable(
+                                    "voice_tts_failed",
+                                    "Gemini TTS rejected the request",
+                                );
+                                self.emit(Err(err.clone())).await;
+                                self.close_tx().await;
+                                return Err(err);
+                            }
+                            let delta = if event_type == "step.delta" {
+                                val.get("delta")
+                            } else {
+                                val.pointer("/step/delta").or_else(|| val.get("delta"))
+                            };
+                            if let Some(delta) = delta
+                                && delta.get("type").and_then(Value::as_str) == Some("audio")
                                 && let Some(b64) = delta
                                     .get("data")
                                     .or_else(|| delta.get("audio"))
@@ -447,6 +597,7 @@ impl StreamingTtsSession for GeminiTtsSession {
                                 && let Ok(pcm) = STANDARD.decode(b64)
                                 && !pcm.is_empty()
                             {
+                                total_pcm_bytes += pcm.len();
                                 self.emit(Ok(pcm)).await;
                             }
                         }
@@ -472,6 +623,15 @@ impl StreamingTtsSession for GeminiTtsSession {
                     return Err(err);
                 }
             }
+        }
+        if !aborted && (total_pcm_bytes == 0 || (total_pcm_bytes & 1) != 0) {
+            let err = VoiceStageError::retryable(
+                "voice_tts_failed",
+                "Gemini TTS returned empty or malformed PCM audio",
+            );
+            self.emit(Err(err.clone())).await;
+            self.close_tx().await;
+            return Err(err);
         }
         self.close_tx().await;
         Ok(())

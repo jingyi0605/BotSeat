@@ -26,23 +26,8 @@ pub const VOICE_LOCAL_ALLOWED_MODELS: &[&str] = &[
     "silero-vad-v5",
 ];
 
-/// Fixed Kokoro TTS voice whitelist.
-pub const KOKORO_ALLOWED_VOICES: &[&str] = &[
-    "zf_001",
-    "zf_002",
-    "zf_003",
-    "zf_004",
-    "zm_009",
-    "zm_010",
-    "zm_011",
-    "af_heart",
-    "af_bella",
-    "af_nicole",
-    "af_sarah",
-    "am_adam",
-    "am_michael",
-    "bf_emma",
-];
+/// Fixed Kokoro TTS voice whitelist (single source of truth in `botseat-core`).
+pub use botseat_core::voice::MANAGED_KOKORO_VOICES as KOKORO_ALLOWED_VOICES;
 
 /// Forbidden injection fields that MUST be rejected on `POST /models/actions`.
 pub const FORBIDDEN_MODEL_ACTION_FIELDS: &[&str] = &[

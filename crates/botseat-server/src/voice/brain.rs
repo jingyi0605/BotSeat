@@ -52,6 +52,8 @@ pub trait RealtimeVoiceBrain: Send + Sync {
 
     async fn send_audio_16k(&self, samples_16k: &[i16]);
 
+    async fn end_input(&self) {}
+
     async fn update_screen_frame(&self, jpeg_base64: String, ax_summary: String);
 
     async fn submit_tool_response(&self, resp: BrainToolResponse);

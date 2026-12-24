@@ -4,8 +4,10 @@ use botseat_core::voice::{
     EnergyVad, EnergyVadConfig, PcmPreroll, RealtimeVoiceMode, SileroVadConfig,
     SileroVadStateMachine, VOICE_FRAME_HEADER_BYTES, VOICE_FRAME_MAGIC, VOICE_MAX_FRAME_BYTES,
     VOICE_MAX_OPUS_PACKET_BYTES, VadEndReason, VadEvent, VoiceFeature, VoiceFrame, VoiceFrameError,
-    VoiceFrameKind, VoiceParticipant, intersect_features, is_addressed_turn,
-    is_meaningful_transcript, resolve_effective_realtime_engine, resolve_relay_responders,
+    VoiceFrameKind, VoiceParticipant, VoiceProviderKind, intersect_features, is_addressed_turn,
+    is_meaningful_transcript, is_social_utterance, opening_language, pick_greeting,
+    pick_opening_with_seed, resolve_coordinated_voice_responders,
+    resolve_effective_realtime_engine, resolve_relay_responders, resolve_voice_for_tts_route,
     resolve_voice_responders, split_tts_sentences, strip_voice_mentions, summarize_for_speech,
     unspoken_remainder, voice_turn_client_id,
 };
@@ -404,4 +406,144 @@ fn realtime_engine_negotiation_and_feature_intersection_match_spec_matrix() {
         ],
     );
     assert_eq!(negotiated, vec![VoiceFeature::PauseOutput]);
+}
+
+#[test]
+fn voice_catalog_sanitization_coordinated_routing_and_greeting_work() {
+    // Volcengine strips foreign voices (e.g., Gemini "Aoede")
+    assert_eq!(
+        resolve_voice_for_tts_route(
+            Some("Aoede"),
+            VoiceProviderKind::Volcengine,
+            "zh_female_vv_uranus_bigtts"
+        ),
+        "zh_female_vv_uranus_bigtts"
+    );
+    assert_eq!(
+        resolve_voice_for_tts_route(
+            Some("zh_male_rap_mars_bigtts"),
+            VoiceProviderKind::Volcengine,
+            "zh_female_vv_uranus_bigtts"
+        ),
+        "zh_male_rap_mars_bigtts"
+    );
+
+    // Gemini validates allowlist
+    assert_eq!(
+        resolve_voice_for_tts_route(Some("Kore"), VoiceProviderKind::Gemini, "Aoede"),
+        "Kore"
+    );
+    assert_eq!(
+        resolve_voice_for_tts_route(
+            Some("zh_female_vv_uranus_bigtts"),
+            VoiceProviderKind::Gemini,
+            "Aoede"
+        ),
+        "Aoede"
+    );
+
+    // Managed Kokoro validates allowlist
+    assert_eq!(
+        resolve_voice_for_tts_route(Some("zf_001"), VoiceProviderKind::Managed, "zm_001"),
+        "zf_001"
+    );
+    assert_eq!(
+        resolve_voice_for_tts_route(Some("Aoede"), VoiceProviderKind::Managed, "zm_001"),
+        "zm_001"
+    );
+
+    // Coordinated group routing
+    let chief = Uuid::now_v7();
+    let dev = Uuid::now_v7();
+    let qa = Uuid::now_v7();
+    let participants = vec![
+        VoiceParticipant {
+            bot_id: chief,
+            name: "主机".to_owned(),
+            ordinal: 0,
+        },
+        VoiceParticipant {
+            bot_id: dev,
+            name: "研发".to_owned(),
+            ordinal: 1,
+        },
+        VoiceParticipant {
+            bot_id: qa,
+            name: "测试".to_owned(),
+            ordinal: 2,
+        },
+    ];
+    // Unaddressed turn under chief_first routes to coordinator
+    assert_eq!(
+        resolve_coordinated_voice_responders(
+            "请评估这个上线方案",
+            &participants,
+            Some(chief),
+            "chief_first",
+            dev
+        ),
+        vec![chief]
+    );
+    // Explicit mention overrides chief_first
+    assert_eq!(
+        resolve_coordinated_voice_responders(
+            "研发来介绍一下改动",
+            &participants,
+            Some(chief),
+            "chief_first",
+            chief
+        ),
+        vec![dev]
+    );
+    // Collective phrase wakes everyone
+    assert_eq!(
+        resolve_coordinated_voice_responders(
+            "大家分别汇报一下进度",
+            &participants,
+            Some(chief),
+            "chief_first",
+            chief
+        ),
+        vec![chief, dev, qa]
+    );
+    // all_turns wakes everyone even without mention
+    assert_eq!(
+        resolve_coordinated_voice_responders(
+            "继续讨论",
+            &participants,
+            Some(chief),
+            "all_turns",
+            chief
+        ),
+        vec![chief, dev, qa]
+    );
+
+    // Greeting helper (multi-variant zh/en for DM & group)
+    assert!(!pick_greeting(Some("zh-CN"), false).is_empty());
+    assert!(!pick_greeting(Some("zh-CN"), true).is_empty());
+    assert!(!pick_greeting(Some("en-US"), false).is_empty());
+    assert!(!pick_greeting(Some("en-US"), true).is_empty());
+
+    // Social utterance detection & non-repeating opening phrases
+    assert!(is_social_utterance("你好"));
+    assert!(is_social_utterance("谢谢你！"));
+    assert!(is_social_utterance("Hello there!"));
+    assert!(!is_social_utterance("帮我查一下今天构建报错"));
+    assert!(!is_social_utterance("Please check the server logs"));
+
+    assert_eq!(opening_language("帮我查一下日志"), "zh");
+    assert_eq!(opening_language("Check the logs please"), "en");
+
+    let first_zh_work = pick_opening_with_seed("帮我查一下日志", None, 0);
+    let second_zh_work = pick_opening_with_seed("帮我查一下日志", Some(first_zh_work), 0);
+    assert!(!first_zh_work.is_empty());
+    assert_ne!(
+        first_zh_work, second_zh_work,
+        "opening phrase must avoid repeating previous phrase"
+    );
+
+    let first_en_social = pick_opening_with_seed("Hello!", None, 1);
+    let second_en_social = pick_opening_with_seed("Hello!", Some(first_en_social), 1);
+    assert!(!first_en_social.is_empty());
+    assert_ne!(first_en_social, second_en_social);
 }

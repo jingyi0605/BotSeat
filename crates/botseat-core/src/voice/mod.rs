@@ -26,8 +26,8 @@ pub use frame::{
     VoiceFrameKind,
 };
 pub use group_routing::{
-    MAX_GROUP_VOICE_PARTICIPANTS, VoiceParticipant, is_addressed_turn, resolve_relay_responders,
-    resolve_voice_responders,
+    MAX_GROUP_VOICE_PARTICIPANTS, VoiceParticipant, is_addressed_turn,
+    resolve_coordinated_voice_responders, resolve_relay_responders, resolve_voice_responders,
 };
 pub use infer_stream::{
     ComputerStreamInferenceEvent, ComputerStreamInferenceRequest, STREAM_INFER_DEFAULT_MAX_TOKENS,
@@ -60,7 +60,9 @@ pub use seed_context::{
     build_live_voice_seed_context,
 };
 pub use text::{
-    is_meaningful_transcript, split_tts_sentences, strip_voice_mentions, summarize_for_speech,
+    GEMINI_VOICE_NAMES, MANAGED_KOKORO_VOICES, is_meaningful_transcript, is_social_utterance,
+    opening_language, pick_greeting, pick_opening, pick_opening_with_seed,
+    resolve_voice_for_tts_route, split_tts_sentences, strip_voice_mentions, summarize_for_speech,
     unspoken_remainder,
 };
 pub use vad::{

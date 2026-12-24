@@ -280,25 +280,40 @@ async fn gemini_live_session_handles_go_away_resumption_seamlessly() {
                         *h_slot.lock().await = Some(h.to_owned());
                     }
                     if n == 1 {
-                        // Emit resumption handle then `goAway` to force seamless reconnect
+                        // Emit setupComplete, resumption handle, then `goAway` as Binary JSON frames
+                        // (matching real Google Gemini Live servers).
                         let _ = socket
-                            .send(AxumWsMsg::Text(
+                            .send(AxumWsMsg::Binary(
+                                json!({ "setupComplete": {} }).to_string().into_bytes().into(),
+                            ))
+                            .await;
+                        let _ = socket
+                            .send(AxumWsMsg::Binary(
                                 json!({
                                     "sessionResumptionUpdate": { "newHandle": "resume-handle-xyz" }
                                 })
                                 .to_string()
+                                .into_bytes()
                                 .into(),
                             ))
                             .await;
                         let _ = socket
-                            .send(AxumWsMsg::Text(
-                                json!({ "goAway": { "timeLeft": "1s" } }).to_string().into(),
+                            .send(AxumWsMsg::Binary(
+                                json!({ "goAway": { "timeLeft": "1s" } })
+                                    .to_string()
+                                    .into_bytes()
+                                    .into(),
                             ))
                             .await;
                     } else {
-                        // On resumed connection emit assistant text + turnComplete
+                        // On resumed connection emit setupComplete + assistant text + turnComplete as Binary frames
                         let _ = socket
-                            .send(AxumWsMsg::Text(
+                            .send(AxumWsMsg::Binary(
+                                json!({ "setupComplete": {} }).to_string().into_bytes().into(),
+                            ))
+                            .await;
+                        let _ = socket
+                            .send(AxumWsMsg::Binary(
                                 json!({
                                     "serverContent": {
                                         "outputTranscription": { "text": "续连成功，继续为您服务。" },
@@ -306,6 +321,7 @@ async fn gemini_live_session_handles_go_away_resumption_seamlessly() {
                                     }
                                 })
                                 .to_string()
+                                .into_bytes()
                                 .into(),
                             ))
                             .await;

@@ -36,6 +36,7 @@ pub struct GeminiLiveConfig {
 
 enum LiveCmd {
     Audio(Vec<u8>),
+    EndInput,
     ScreenFrame {
         jpeg_b64: String,
         ax_summary: String,
@@ -85,7 +86,7 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
         // Perform initial WS handshake synchronously so caller knows immediately if fallback to
         // Classic is needed (`live_brain_unavailable`).
         let setup_started = std::time::Instant::now();
-        let ws = open_gemini_live_ws(&self.cfg, &seed, None).await?;
+        let (ws, initial_msg) = open_gemini_live_ws(&self.cfg, &seed, None).await?;
         let setup_ms = setup_started.elapsed().as_millis() as u64;
         tracing::info!(
             setup_ms,
@@ -99,6 +100,7 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
 
         tokio::spawn(async move {
             let mut active_ws = ws;
+            let mut pending_first_msg = initial_msg;
             let mut latest_handle: Option<String> = None;
             let mut current_turn_id = new_uuid_v7().to_string();
 
@@ -107,202 +109,142 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
                 let mut need_resume = false;
 
                 loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            let _ = sink.send(WsMsg::Close(None)).await;
-                            break 'outer;
-                        }
-                        cmd = cmd_rx.recv() => {
-                            match cmd {
-                                Some(LiveCmd::Audio(pcm)) => {
-                                    let msg = json!({
-                                        "realtimeInput": {
-                                            "audio": {
-                                                "mimeType": "audio/pcm;rate=16000",
-                                                "data": STANDARD.encode(&pcm),
+                    let msg_opt = pending_first_msg.take().map(Ok);
+                    let incoming = if let Some(m) = msg_opt {
+                        Some(m)
+                    } else {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                let _ = sink.send(WsMsg::Close(None)).await;
+                                break 'outer;
+                            }
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    Some(LiveCmd::Audio(pcm)) => {
+                                        let msg = json!({
+                                            "realtimeInput": {
+                                                "audio": {
+                                                    "mimeType": "audio/pcm;rate=16000",
+                                                    "data": STANDARD.encode(&pcm),
+                                                }
                                             }
+                                        });
+                                        if sink.send(WsMsg::Text(msg.to_string().into())).await.is_err() {
+                                            break;
                                         }
-                                    });
-                                    if sink.send(WsMsg::Text(msg.to_string().into())).await.is_err() {
-                                        break;
                                     }
-                                }
-                                Some(LiveCmd::ScreenFrame { jpeg_b64, ax_summary }) => {
-                                    let frame_msg = json!({
-                                        "realtimeInput": {
-                                            "video": {
-                                                "mimeType": "image/jpeg",
-                                                "data": jpeg_b64,
+                                    Some(LiveCmd::EndInput) => {
+                                        let msg = json!({
+                                            "realtimeInput": {
+                                                "audioStreamEnd": true
                                             }
+                                        });
+                                        if sink.send(WsMsg::Text(msg.to_string().into())).await.is_err() {
+                                            break;
                                         }
-                                    });
-                                    let _ = sink.send(WsMsg::Text(frame_msg.to_string().into())).await;
-                                    if !ax_summary.is_empty() {
-                                        let ctx = json!({
+                                    }
+                                    Some(LiveCmd::ScreenFrame { jpeg_b64, ax_summary }) => {
+                                        let frame_msg = json!({
+                                            "realtimeInput": {
+                                                "video": {
+                                                    "mimeType": "image/jpeg",
+                                                    "data": jpeg_b64,
+                                                }
+                                            }
+                                        });
+                                        let _ = sink.send(WsMsg::Text(frame_msg.to_string().into())).await;
+                                        if !ax_summary.is_empty() {
+                                            let ctx = json!({
+                                                "clientContent": {
+                                                    "turns": [{
+                                                        "role": "user",
+                                                        "parts": [{ "text": format!("[controlsContext]\n{ax_summary}") }]
+                                                    }],
+                                                    "turnComplete": false
+                                                }
+                                            });
+                                            let _ = sink.send(WsMsg::Text(ctx.to_string().into())).await;
+                                        }
+                                    }
+                                    Some(LiveCmd::ToolResponse(resp)) => {
+                                        let msg = json!({
+                                            "toolResponse": {
+                                                "functionResponses": [{
+                                                    "id": resp.call_id,
+                                                    "name": resp.tool,
+                                                    "response": resp.result,
+                                                }]
+                                            }
+                                        });
+                                        if sink.send(WsMsg::Text(msg.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(LiveCmd::Announce(text)) => {
+                                        let msg = json!({
                                             "clientContent": {
                                                 "turns": [{
                                                     "role": "user",
-                                                    "parts": [{ "text": format!("[controlsContext]\n{ax_summary}") }]
+                                                    "parts": [{ "text": format!("[Background task finished, summarize aloud briefly]: {text}") }]
                                                 }],
-                                                "turnComplete": false
+                                                "turnComplete": true
                                             }
                                         });
-                                        let _ = sink.send(WsMsg::Text(ctx.to_string().into())).await;
+                                        let _ = sink.send(WsMsg::Text(msg.to_string().into())).await;
+                                    }
+                                    Some(LiveCmd::Interrupt) => {
+                                        let _ = ev_tx.send(BrainEvent::Interrupted);
+                                    }
+                                    Some(LiveCmd::Close) | None => {
+                                        let _ = sink.send(WsMsg::Close(None)).await;
+                                        break 'outer;
                                     }
                                 }
-                                Some(LiveCmd::ToolResponse(resp)) => {
-                                    let msg = json!({
-                                        "toolResponse": {
-                                            "functionResponses": [{
-                                                "id": resp.call_id,
-                                                "name": resp.tool,
-                                                "response": resp.result,
-                                            }]
-                                        }
-                                    });
-                                    if sink.send(WsMsg::Text(msg.to_string().into())).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Some(LiveCmd::Announce(text)) => {
-                                    let msg = json!({
-                                        "clientContent": {
-                                            "turns": [{
-                                                "role": "user",
-                                                "parts": [{ "text": format!("[Background task finished, summarize aloud briefly]: {text}") }]
-                                            }],
-                                            "turnComplete": true
-                                        }
-                                    });
-                                    let _ = sink.send(WsMsg::Text(msg.to_string().into())).await;
-                                }
-                                Some(LiveCmd::Interrupt) => {
-                                    let _ = ev_tx.send(BrainEvent::Interrupted);
-                                }
-                                Some(LiveCmd::Close) | None => {
+                                continue;
+                            }
+                            msg = stream.next() => msg,
+                        }
+                    };
+                    match incoming {
+                        Some(Ok(WsMsg::Text(txt))) => {
+                            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                handle_gemini_live_json(
+                                    &val,
+                                    &ev_tx,
+                                    &mut latest_handle,
+                                    &mut need_resume,
+                                    &mut current_turn_id,
+                                );
+                                if need_resume {
                                     let _ = sink.send(WsMsg::Close(None)).await;
-                                    break 'outer;
+                                    break;
                                 }
                             }
                         }
-                        msg = stream.next() => {
-                            match msg {
-                                Some(Ok(WsMsg::Text(txt))) => {
-                                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                        // 1. Track sessionResumption handle
-                                        if let Some(handle) = val
-                                            .pointer("/sessionResumptionUpdate/newHandle")
-                                            .and_then(Value::as_str)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            latest_handle = Some(handle.to_owned());
-                                        }
-
-                                        // 2. Seamless reconnect on `goAway`
-                                        if val.get("goAway").is_some() {
-                                            need_resume = true;
-                                            let _ = sink.send(WsMsg::Close(None)).await;
-                                            break;
-                                        }
-
-                                        // 3. Tool calls
-                                        if let Some(calls) = val
-                                            .pointer("/toolCall/functionCalls")
-                                            .and_then(Value::as_array)
-                                        {
-                                            for c in calls {
-                                                let call_id = c
-                                                    .get("id")
-                                                    .and_then(Value::as_str)
-                                                    .map(str::to_owned)
-                                                    .unwrap_or_else(|| new_uuid_v7().to_string());
-                                                let tool = c
-                                                    .get("name")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned();
-                                                let args = c.get("args").cloned().unwrap_or_else(|| json!({}));
-                                                if !tool.is_empty() {
-                                                    let _ = ev_tx.send(BrainEvent::ToolCall(BrainToolCall {
-                                                        call_id,
-                                                        tool,
-                                                        args,
-                                                    }));
-                                                }
-                                            }
-                                        }
-
-                                        // 4. Server content (user transcript, assistant text/audio, interrupt, turnComplete)
-                                        if let Some(sc) = val.get("serverContent") {
-                                            if sc.get("interrupted").and_then(Value::as_bool) == Some(true) {
-                                                let _ = ev_tx.send(BrainEvent::Interrupted);
-                                            }
-                                            if let Some(t) = sc
-                                                .pointer("/inputTranscription/text")
-                                                .and_then(Value::as_str)
-                                                && !t.is_empty()
-                                            {
-                                                let _ = ev_tx.send(BrainEvent::UserPartial {
-                                                    turn_id: current_turn_id.clone(),
-                                                    text: t.to_owned(),
-                                                });
-                                            }
-                                            if let Some(t) = sc
-                                                .pointer("/outputTranscription/text")
-                                                .and_then(Value::as_str)
-                                                && !t.is_empty()
-                                            {
-                                                let _ = ev_tx.send(BrainEvent::AssistantText {
-                                                    turn_id: current_turn_id.clone(),
-                                                    text: t.to_owned(),
-                                                });
-                                            }
-                                            if let Some(parts) = sc
-                                                .pointer("/modelTurn/parts")
-                                                .and_then(Value::as_array)
-                                            {
-                                                for p in parts {
-                                                    if let Some(txt) = p.get("text").and_then(Value::as_str)
-                                                        && !txt.is_empty()
-                                                    {
-                                                        let _ = ev_tx.send(BrainEvent::AssistantText {
-                                                            turn_id: current_turn_id.clone(),
-                                                            text: txt.to_owned(),
-                                                        });
-                                                    }
-                                                    if let Some(b64) = p
-                                                        .pointer("/inlineData/data")
-                                                        .and_then(Value::as_str)
-                                                        && let Ok(pcm) = STANDARD.decode(b64)
-                                                        && !pcm.is_empty()
-                                                    {
-                                                        let _ = ev_tx.send(BrainEvent::AssistantAudio24k {
-                                                            turn_id: current_turn_id.clone(),
-                                                            pcm_24k: pcm,
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                            if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
-                                                let _ = ev_tx.send(BrainEvent::TurnDone {
-                                                    turn_id: current_turn_id.clone(),
-                                                });
-                                                current_turn_id = new_uuid_v7().to_string();
-                                            }
-                                        }
-                                    }
+                        Some(Ok(WsMsg::Binary(bytes))) => {
+                            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                                handle_gemini_live_json(
+                                    &val,
+                                    &ev_tx,
+                                    &mut latest_handle,
+                                    &mut need_resume,
+                                    &mut current_turn_id,
+                                );
+                                if need_resume {
+                                    let _ = sink.send(WsMsg::Close(None)).await;
+                                    break;
                                 }
-                                Some(Ok(WsMsg::Close(_))) | None => break,
-                                Some(Err(_)) => break,
-                                Some(Ok(_)) => {}
                             }
                         }
+                        Some(Ok(WsMsg::Close(_))) | None => break,
+                        Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
                     }
                 }
 
                 if need_resume && !cancel.is_cancelled() {
                     let resume_started = std::time::Instant::now();
-                    if let Ok(reconnected) =
+                    if let Ok((reconnected, early_msg)) =
                         open_gemini_live_ws(&cfg, &seed, latest_handle.as_deref()).await
                     {
                         let count = resumptions.fetch_add(1, Ordering::SeqCst) + 1;
@@ -314,6 +256,7 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
                             "Gemini Live session resumed after goAway"
                         );
                         active_ws = reconnected;
+                        pending_first_msg = early_msg;
                         continue 'outer;
                     }
                 }
@@ -333,6 +276,12 @@ impl RealtimeVoiceBrain for GeminiLiveSession {
     async fn send_audio_16k(&self, samples_16k: &[i16]) {
         if let Some(tx) = self.cmd_tx.lock().await.as_ref() {
             let _ = tx.send(LiveCmd::Audio(pcm16_to_le_bytes(samples_16k)));
+        }
+    }
+
+    async fn end_input(&self) {
+        if let Some(tx) = self.cmd_tx.lock().await.as_ref() {
+            let _ = tx.send(LiveCmd::EndInput);
         }
     }
 
@@ -376,7 +325,12 @@ async fn open_gemini_live_ws(
     seed: &LiveVoiceSeedContext,
     resume_handle: Option<&str>,
 ) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Option<WsMsg>,
+    ),
     String,
 > {
     let path = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -394,14 +348,32 @@ async fn open_gemini_live_ws(
         .map_err(|_| "Gemini Live WS connect timeout".to_owned())?
         .map_err(|e| sanitize_voice_error_text(&e.to_string(), &[&cfg.api_key]))?;
 
+    let mut gen_cfg = json!({
+        "responseModalities": ["AUDIO"],
+        "speechConfig": {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": { "voiceName": cfg.voice }
+            }
+        }
+    });
+    if let Some(obj) = gen_cfg.as_object_mut() {
+        if cfg.model.starts_with("gemini-4") {
+            obj.insert(
+                "thinkingConfig".to_owned(),
+                json!({ "thinkingLevel": "MINIMAL" }),
+            );
+        } else if cfg.model.starts_with("gemini-2.5") || cfg.model.starts_with("gemini-3.1") {
+            obj.insert("thinkingConfig".to_owned(), json!({ "thinkingBudget": 0 }));
+        }
+    }
+
     let mut setup = json!({
         "model": format!("models/{}", cfg.model),
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": { "voiceName": cfg.voice }
-                }
+        "generationConfig": gen_cfg,
+        "realtimeInputConfig": {
+            "automaticActivityDetection": {
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                "silenceDurationMs": 500
             }
         },
         "systemInstruction": {
@@ -437,6 +409,57 @@ async fn open_gemini_live_ws(
         .await
         .map_err(|e| sanitize_voice_error_text(&e.to_string(), &[&cfg.api_key]))?;
 
+    // Wait for `setupComplete` (up to 8s on real Gemini Live servers) while preserving any
+    // immediate non-setupComplete JSON message from mock servers and failing fast on Close/Err.
+    let mut unhandled_first: Option<WsMsg> = None;
+    match tokio::time::timeout(Duration::from_secs(8), ws.next()).await {
+        Ok(Some(Ok(WsMsg::Close(frame)))) => {
+            let detail = frame
+                .map(|f| format!("{} {}", u16::from(f.code), f.reason))
+                .unwrap_or_else(|| "closed".to_owned());
+            return Err(sanitize_voice_error_text(
+                &format!("Gemini Live WS closed before setupComplete: {detail}"),
+                &[&cfg.api_key],
+            ));
+        }
+        Ok(Some(Err(e))) => {
+            return Err(sanitize_voice_error_text(&e.to_string(), &[&cfg.api_key]));
+        }
+        Ok(None) => {
+            return Err("Gemini Live WS closed before setupComplete".to_owned());
+        }
+        Ok(Some(Ok(first_msg))) => {
+            let txt_opt = match &first_msg {
+                WsMsg::Text(t) => Some(t.as_str().to_owned()),
+                WsMsg::Binary(b) => String::from_utf8(b.to_vec()).ok(),
+                _ => None,
+            };
+            let mut is_setup_complete = false;
+            if let Some(txt) = txt_opt
+                && let Ok(val) = serde_json::from_str::<Value>(&txt)
+            {
+                if let Some(err_obj) = val.get("error") {
+                    return Err(sanitize_voice_error_text(
+                        &err_obj.to_string(),
+                        &[&cfg.api_key],
+                    ));
+                }
+                if val.get("setupComplete").is_some()
+                    && val.get("serverContent").is_none()
+                    && val.get("toolCall").is_none()
+                {
+                    is_setup_complete = true;
+                }
+            }
+            if !is_setup_complete {
+                unhandled_first = Some(first_msg);
+            }
+        }
+        Err(_) => {
+            return Err("Gemini Live setupComplete timeout".to_owned());
+        }
+    }
+
     // Inject seed conversation turns only on fresh connect (not resumption) with `turnComplete: false`
     if resume_handle.is_none() && !seed.turns.is_empty() {
         let turns: Vec<Value> = seed
@@ -463,5 +486,146 @@ async fn open_gemini_live_ws(
         let _ = ws.send(WsMsg::Text(seed_msg.to_string().into())).await;
     }
 
-    Ok(ws)
+    Ok((ws, unhandled_first))
+}
+
+fn handle_gemini_live_json(
+    val: &Value,
+    ev_tx: &mpsc::UnboundedSender<BrainEvent>,
+    latest_handle: &mut Option<String>,
+    need_resume: &mut bool,
+    current_turn_id: &mut String,
+) {
+    // 1. Track sessionResumption handle
+    if let Some(handle) = val
+        .pointer("/sessionResumptionUpdate/newHandle")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        *latest_handle = Some(handle.to_owned());
+    }
+
+    // 2. Seamless reconnect on `goAway`
+    if val.get("goAway").is_some() {
+        *need_resume = true;
+        return;
+    }
+
+    // 3. Tool calls
+    if let Some(calls) = val
+        .pointer("/toolCall/functionCalls")
+        .and_then(Value::as_array)
+    {
+        for c in calls {
+            let call_id = c
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| new_uuid_v7().to_string());
+            let tool = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let args = c.get("args").cloned().unwrap_or_else(|| json!({}));
+            if !tool.is_empty() {
+                let _ = ev_tx.send(BrainEvent::ToolCall(BrainToolCall {
+                    call_id,
+                    tool,
+                    args,
+                }));
+            }
+        }
+    }
+
+    // 4. Server content (user transcript, assistant text/audio, interrupt, turnComplete)
+    if let Some(sc) = val.get("serverContent") {
+        if sc.get("interrupted").and_then(Value::as_bool) == Some(true) {
+            let _ = ev_tx.send(BrainEvent::Interrupted);
+        }
+        if let Some(t) = sc
+            .pointer("/inputTranscription/text")
+            .and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            let _ = ev_tx.send(BrainEvent::UserPartial {
+                turn_id: current_turn_id.clone(),
+                text: t.to_owned(),
+            });
+        }
+        if let Some(t) = sc
+            .pointer("/interimInputTranscription/text")
+            .and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            let _ = ev_tx.send(BrainEvent::UserPartial {
+                turn_id: current_turn_id.clone(),
+                text: t.to_owned(),
+            });
+        }
+        if let Some(t) = sc
+            .pointer("/outputTranscription/text")
+            .and_then(Value::as_str)
+        {
+            let cleaned = strip_gemini_ctrl_tokens(t);
+            if !cleaned.is_empty() {
+                let _ = ev_tx.send(BrainEvent::AssistantText {
+                    turn_id: current_turn_id.clone(),
+                    text: cleaned,
+                });
+            }
+        }
+        if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(Value::as_array) {
+            for p in parts {
+                if let Some(txt) = p.get("text").and_then(Value::as_str)
+                    && !txt.is_empty()
+                {
+                    let _ = ev_tx.send(BrainEvent::AssistantText {
+                        turn_id: current_turn_id.clone(),
+                        text: txt.to_owned(),
+                    });
+                }
+                if let Some(b64) = p.pointer("/inlineData/data").and_then(Value::as_str)
+                    && let Ok(pcm) = STANDARD.decode(b64)
+                    && !pcm.is_empty()
+                {
+                    let _ = ev_tx.send(BrainEvent::AssistantAudio24k {
+                        turn_id: current_turn_id.clone(),
+                        pcm_24k: pcm,
+                    });
+                }
+            }
+        }
+        if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
+            let _ = ev_tx.send(BrainEvent::TurnDone {
+                turn_id: current_turn_id.clone(),
+            });
+            *current_turn_id = new_uuid_v7().to_string();
+        }
+    }
+}
+
+fn strip_gemini_ctrl_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<ctrl") {
+            let mut j = i + 5;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 5 && j < bytes.len() && bytes[j] == b'>' {
+                i = j + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }

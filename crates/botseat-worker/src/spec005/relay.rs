@@ -549,11 +549,12 @@ impl BotWakeQueueHandler {
                     if let Some(reply_text) = text_opt.filter(|t| !t.trim().is_empty()) {
                         let msg_id = msg_id_opt.unwrap_or_else(|| new_uuid_v7().to_string());
                         notifier
-                            .on_reply_ready(
+                            .on_reply_ready_with_run(
                                 voice_session_id,
                                 channel_id,
                                 bot_id,
                                 voice_turn_id.as_deref(),
+                                Some(run_id),
                                 &msg_id,
                                 &reply_text,
                             )

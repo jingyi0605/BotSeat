@@ -547,6 +547,8 @@ pub struct VoiceStageEffectiveRoute {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -558,6 +560,8 @@ pub struct VoiceStageEffectiveRoute {
 #[serde(rename_all = "camelCase")]
 pub struct VoiceEffectiveRoute {
     pub available: bool,
+    #[serde(default)]
+    pub local_only: bool,
     pub stt: VoiceStageEffectiveRoute,
     pub tts: VoiceStageEffectiveRoute,
     pub data_location: VoiceDataLocation,
@@ -569,6 +573,8 @@ pub struct VoiceEffectiveRoute {
 pub struct VoiceCapabilitiesView {
     pub realtime_voice: bool,
     pub screen_control: bool,
+    #[serde(default)]
+    pub voice_transcription: bool,
     pub managed_models: bool,
     pub push_to_talk: bool,
     pub pause_output: bool,

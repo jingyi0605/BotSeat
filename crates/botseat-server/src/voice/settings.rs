@@ -34,6 +34,10 @@ pub struct StoredProviderSecretBlock {
     #[serde(default)]
     pub base_url: String,
     #[serde(default)]
+    pub stt_url: String,
+    #[serde(default)]
+    pub tts_url: String,
+    #[serde(default)]
     pub resource_id: String,
     #[serde(default)]
     pub tts_resource_id: String,
@@ -89,18 +93,24 @@ impl Default for StoredVoiceSettings {
             default_provider: "volcengine".to_owned(),
             volcengine: StoredProviderSecretBlock {
                 base_url: DEFAULT_VOLCENGINE_BASE_URL.to_owned(),
+                stt_url: String::new(),
+                tts_url: String::new(),
                 resource_id: "volc.seedasr.sauc.duration".to_owned(),
                 tts_resource_id: "seed-tts-2.0".to_owned(),
                 encrypted_api_key: None,
             },
             deepgram: StoredProviderSecretBlock {
                 base_url: DEFAULT_DEEPGRAM_BASE_URL.to_owned(),
+                stt_url: String::new(),
+                tts_url: String::new(),
                 resource_id: String::new(),
                 tts_resource_id: String::new(),
                 encrypted_api_key: None,
             },
             gemini: StoredProviderSecretBlock {
                 base_url: DEFAULT_GEMINI_BASE_URL.to_owned(),
+                stt_url: String::new(),
+                tts_url: String::new(),
                 resource_id: String::new(),
                 tts_resource_id: String::new(),
                 encrypted_api_key: None,
@@ -123,6 +133,8 @@ impl Default for StoredVoiceSettings {
 pub struct EffectiveVoiceRuntimePlan {
     pub enabled: bool,
     pub realtime_mode: RealtimeVoiceMode,
+    pub transcribe_notes: Option<bool>,
+    pub narration_model: Option<String>,
     pub local_only: bool,
     pub retention: VoiceRetentionPolicy,
     pub interaction: VoiceInteractionConfig,
@@ -141,10 +153,18 @@ pub struct EffectiveVoiceRuntimePlan {
 pub struct PublicProviderSecretView {
     pub base_url: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub stt_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tts_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub resource_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stt_resource_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tts_resource_id: String,
     pub configured: bool,
+    pub stt: bool,
+    pub tts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_suffix: Option<String>,
 }
@@ -279,6 +299,7 @@ impl VoiceSettingsService {
         let available = stt_view.available && tts_view.available;
         let effective_route = VoiceEffectiveRoute {
             available,
+            local_only,
             stt: stt_view,
             tts: tts_view,
             data_location: combined_loc,
@@ -287,6 +308,8 @@ impl VoiceSettingsService {
         EffectiveVoiceRuntimePlan {
             enabled: stored.enabled,
             realtime_mode: stored.realtime_mode,
+            transcribe_notes: stored.routing.as_ref().and_then(|r| r.transcribe_notes),
+            narration_model: non_empty_opt(&stored.narration_model),
             local_only,
             retention,
             interaction: stored.interaction.clone(),
@@ -319,6 +342,7 @@ impl VoiceSettingsService {
                     kind: cfg.kind,
                     model: cfg.model.clone().unwrap_or_default(),
                     voice: cfg.voice.clone(),
+                    language: cfg.language.clone(),
                     available: false,
                     reason: Some("local_only_requires_managed".to_owned()),
                     data_location: VoiceDataLocation::Cloud,
@@ -327,11 +351,34 @@ impl VoiceSettingsService {
             );
         }
 
+        let cfg_model = cfg
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cfg_voice = cfg
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cfg_language = cfg
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cfg_format = cfg
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         match cfg.kind {
             VoiceProviderKind::Volcengine => {
-                let model = cfg
-                    .model
-                    .clone()
+                let model = cfg_model
                     .or_else(|| {
                         if is_stt {
                             non_empty_opt(&stored.stt_model)
@@ -350,27 +397,34 @@ impl VoiceSettingsService {
                     None
                 } else {
                     Some(
-                        cfg.voice
-                            .clone()
+                        cfg_voice
                             .or_else(|| non_empty_opt(&stored.voice))
                             .unwrap_or_else(|| "zh_female_vv_uranus_bigtts".to_owned()),
                     )
                 };
+                let language = cfg_language
+                    .or_else(|| non_empty_opt(&stored.language))
+                    .or_else(|| Some("zh-CN".to_owned()));
                 let ok = volc_key.is_some();
                 let view = VoiceStageEffectiveRoute {
                     kind: VoiceProviderKind::Volcengine,
                     model: model.clone(),
                     voice: voice.clone(),
+                    language: language.clone(),
                     available: ok,
                     reason: (!ok).then(|| "volcengine_api_key_missing".to_owned()),
                     data_location: VoiceDataLocation::Cloud,
                 };
+                let custom_ws_url = if is_stt {
+                    non_empty_opt(&stored.volcengine.stt_url)
+                } else {
+                    non_empty_opt(&stored.volcengine.tts_url)
+                };
                 let stage = ok.then(|| ResolvedVoiceStageConfig {
                     kind: VoiceProviderKind::Volcengine,
-                    base_url: non_empty_or(
-                        &stored.volcengine.base_url,
-                        DEFAULT_VOLCENGINE_BASE_URL,
-                    ),
+                    base_url: custom_ws_url.unwrap_or_else(|| {
+                        non_empty_or(&stored.volcengine.base_url, DEFAULT_VOLCENGINE_BASE_URL)
+                    }),
                     api_key: volc_key.map(str::to_owned),
                     resource_id: Some(if is_stt {
                         non_empty_or(&stored.volcengine.resource_id, "volc.seedasr.sauc.duration")
@@ -379,37 +433,37 @@ impl VoiceSettingsService {
                     }),
                     model,
                     voice,
-                    language: cfg
-                        .language
-                        .clone()
-                        .or_else(|| non_empty_opt(&stored.language)),
+                    language,
                     format: Some("pcm".to_owned()),
                 });
                 (view, stage)
             }
             VoiceProviderKind::Deepgram => {
-                let model = cfg.model.clone().unwrap_or_else(|| {
+                let model = cfg_model.unwrap_or_else(|| {
                     if is_stt {
                         "nova-3".to_owned()
                     } else {
-                        "aura-2".to_owned()
+                        "aura-2-thalia-en".to_owned()
                     }
                 });
                 let voice = if is_stt {
                     None
                 } else {
                     Some(
-                        cfg.voice
-                            .clone()
+                        cfg_voice
                             .or_else(|| non_empty_opt(&stored.voice))
                             .unwrap_or_else(|| "aura-2-thalia-en".to_owned()),
                     )
                 };
+                let language = cfg_language
+                    .or_else(|| non_empty_opt(&stored.language))
+                    .or_else(|| Some("en-US".to_owned()));
                 let ok = dg_key.is_some();
                 let view = VoiceStageEffectiveRoute {
                     kind: VoiceProviderKind::Deepgram,
                     model: model.clone(),
                     voice: voice.clone(),
+                    language: language.clone(),
                     available: ok,
                     reason: (!ok).then(|| "deepgram_api_key_missing".to_owned()),
                     data_location: VoiceDataLocation::Cloud,
@@ -421,16 +475,13 @@ impl VoiceSettingsService {
                     resource_id: None,
                     model,
                     voice,
-                    language: cfg
-                        .language
-                        .clone()
-                        .or_else(|| non_empty_opt(&stored.language)),
+                    language,
                     format: Some("pcm".to_owned()),
                 });
                 (view, stage)
             }
             VoiceProviderKind::Gemini => {
-                let model = cfg.model.clone().unwrap_or_else(|| {
+                let model = cfg_model.unwrap_or_else(|| {
                     if is_stt {
                         "gemini-transcribe-live-1".to_owned()
                     } else {
@@ -440,13 +491,15 @@ impl VoiceSettingsService {
                 let voice = if is_stt {
                     None
                 } else {
-                    Some(cfg.voice.clone().unwrap_or_else(|| "Kore".to_owned()))
+                    Some(cfg_voice.unwrap_or_else(|| "Kore".to_owned()))
                 };
+                let language = cfg_language;
                 let ok = gem_key.is_some();
                 let view = VoiceStageEffectiveRoute {
                     kind: VoiceProviderKind::Gemini,
                     model: model.clone(),
                     voice: voice.clone(),
+                    language: language.clone(),
                     available: ok,
                     reason: (!ok).then(|| "gemini_api_key_missing".to_owned()),
                     data_location: VoiceDataLocation::Cloud,
@@ -458,22 +511,20 @@ impl VoiceSettingsService {
                     resource_id: None,
                     model,
                     voice,
-                    language: cfg
-                        .language
-                        .clone()
-                        .or_else(|| non_empty_opt(&stored.language)),
+                    language,
                     format: Some("pcm".to_owned()),
                 });
                 (view, stage)
             }
             VoiceProviderKind::Compatible => {
                 let base_url = cfg.base_url.clone().unwrap_or_default().trim().to_owned();
-                let model = cfg.model.clone().unwrap_or_default().trim().to_owned();
+                let model = cfg_model.unwrap_or_default();
                 let voice = if is_stt {
                     None
                 } else {
-                    Some(cfg.voice.clone().unwrap_or_else(|| "alloy".to_owned()))
+                    Some(cfg_voice.unwrap_or_else(|| "alloy".to_owned()))
                 };
+                let language = cfg_language.or_else(|| non_empty_opt(&stored.language));
                 let ok = !base_url.is_empty() && !model.is_empty();
                 let reason = if base_url.is_empty() {
                     Some("compatible_base_url_missing".to_owned())
@@ -486,6 +537,7 @@ impl VoiceSettingsService {
                     kind: VoiceProviderKind::Compatible,
                     model: model.clone(),
                     voice: voice.clone(),
+                    language: language.clone(),
                     available: ok,
                     reason,
                     data_location: VoiceDataLocation::CustomCompatible,
@@ -497,16 +549,13 @@ impl VoiceSettingsService {
                     resource_id: None,
                     model,
                     voice,
-                    language: cfg
-                        .language
-                        .clone()
-                        .or_else(|| non_empty_opt(&stored.language)),
-                    format: Some(cfg.format.clone().unwrap_or_else(|| "pcm".to_owned())),
+                    language,
+                    format: Some(cfg_format.unwrap_or_else(|| "pcm".to_owned())),
                 });
                 (view, stage)
             }
             VoiceProviderKind::Managed => {
-                let model = cfg.model.clone().unwrap_or_else(|| {
+                let model = cfg_model.unwrap_or_else(|| {
                     if is_stt {
                         "sensevoice-small-int8".to_owned()
                     } else {
@@ -516,8 +565,17 @@ impl VoiceSettingsService {
                 let voice = if is_stt {
                     None
                 } else {
-                    Some(cfg.voice.clone().unwrap_or_else(|| "zf_001".to_owned()))
+                    Some(cfg_voice.unwrap_or_else(|| "zf_001".to_owned()))
                 };
+                let language = cfg_language
+                    .or_else(|| non_empty_opt(&stored.language))
+                    .or_else(|| {
+                        Some(if is_stt {
+                            "zh".to_owned()
+                        } else {
+                            "zh-CN".to_owned()
+                        })
+                    });
                 let model_valid = is_allowed_catalog_model(&model);
                 let voice_valid = voice.as_deref().is_none_or(is_allowed_kokoro_voice);
                 let ok = model_valid && voice_valid;
@@ -532,6 +590,7 @@ impl VoiceSettingsService {
                     kind: VoiceProviderKind::Managed,
                     model: model.clone(),
                     voice: voice.clone(),
+                    language: language.clone(),
                     available: ok,
                     reason,
                     data_location: VoiceDataLocation::LocalManaged,
@@ -543,11 +602,8 @@ impl VoiceSettingsService {
                     resource_id: None,
                     model,
                     voice,
-                    language: cfg
-                        .language
-                        .clone()
-                        .or_else(|| non_empty_opt(&stored.language)),
-                    format: Some(cfg.format.clone().unwrap_or_else(|| "pcm".to_owned())),
+                    language,
+                    format: Some(cfg_format.unwrap_or_else(|| "pcm".to_owned())),
                 });
                 (view, stage)
             }
@@ -578,6 +634,7 @@ impl VoiceSettingsService {
             realtime_voice: stored.enabled
                 && (plan.effective_route.available || plan.gemini_api_key.is_some()),
             screen_control: stored.enabled && screen_control && screen_bridge_connected,
+            voice_transcription: true,
             managed_models: true,
             push_to_talk: true,
             pause_output: true,
@@ -585,6 +642,8 @@ impl VoiceSettingsService {
             effective_engine: engine.to_owned(),
         };
 
+        let compat_stt_plain = decrypt_opt(secret, stored.compat_stt_key_enc.as_deref());
+        let compat_tts_plain = decrypt_opt(secret, stored.compat_tts_key_enc.as_deref());
         let providers = json!({
             "volcengine": redact_provider(secret, &stored.volcengine),
             "deepgram": redact_provider(secret, &stored.deepgram),
@@ -593,6 +652,37 @@ impl VoiceSettingsService {
                 "stt": redact_key_only(secret, stored.compat_stt_key_enc.as_deref()),
                 "tts": redact_key_only(secret, stored.compat_tts_key_enc.as_deref()),
             }
+        });
+
+        let routing_view = stored.routing.as_ref().map(|r| {
+            let mut val = serde_json::to_value(r).unwrap_or(Value::Null);
+            if let Some(stt_obj) = val.get_mut("stt").and_then(Value::as_object_mut) {
+                stt_obj.insert(
+                    "apiKeyConfigured".to_owned(),
+                    Value::Bool(compat_stt_plain.is_some()),
+                );
+                stt_obj.insert(
+                    "apiKeySuffix".to_owned(),
+                    compat_stt_plain
+                        .as_deref()
+                        .map(|k| Value::String(mask_suffix_4(k)))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if let Some(tts_obj) = val.get_mut("tts").and_then(Value::as_object_mut) {
+                tts_obj.insert(
+                    "apiKeyConfigured".to_owned(),
+                    Value::Bool(compat_tts_plain.is_some()),
+                );
+                tts_obj.insert(
+                    "apiKeySuffix".to_owned(),
+                    compat_tts_plain
+                        .as_deref()
+                        .map(|k| Value::String(mask_suffix_4(k)))
+                        .unwrap_or(Value::Null),
+                );
+            }
+            val
         });
 
         Ok(json!({
@@ -607,7 +697,7 @@ impl VoiceSettingsService {
             "narrationModel": stored.narration_model,
             "capabilities": capabilities,
             "interaction": stored.interaction,
-            "routing": stored.routing,
+            "routing": routing_view,
             "effectiveRoute": plan.effective_route,
             "workspaceScope": "personal",
         }))
@@ -722,7 +812,7 @@ impl VoiceSettingsService {
             }
         }
 
-        // Provider secret updates (omit = keep, null = clear, non-empty = encrypt & replace)
+        // Provider secret updates (nested `providers.*` + flat OutcomeGo-compatible fields)
         if let Some(provs) = obj.get("providers").and_then(Value::as_object) {
             apply_provider_update(secret, provs.get("volcengine"), &mut next.volcengine)?;
             apply_provider_update(secret, provs.get("deepgram"), &mut next.deepgram)?;
@@ -740,6 +830,34 @@ impl VoiceSettingsService {
                 }
             }
         }
+        // Flat OutcomeGo-compatible provider fields (omit = keep, null = delete, string = update)
+        if let Some(v) = obj.get("volcengineApiKey") {
+            apply_key_mutation(secret, v, &mut next.volcengine.encrypted_api_key)?;
+        }
+        if let Some(v) = obj.get("geminiApiKey") {
+            apply_key_mutation(secret, v, &mut next.gemini.encrypted_api_key)?;
+        }
+        if let Some(v) = obj.get("deepgramApiKey") {
+            apply_key_mutation(secret, v, &mut next.deepgram.encrypted_api_key)?;
+        }
+        if let Some(v) = obj.get("volcengineBaseUrl").and_then(Value::as_str) {
+            next.volcengine.base_url = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("volcengineSttUrl").and_then(Value::as_str) {
+            next.volcengine.stt_url = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("volcengineTtsUrl").and_then(Value::as_str) {
+            next.volcengine.tts_url = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("volcengineSttResourceId").and_then(Value::as_str) {
+            next.volcengine.resource_id = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("volcengineTtsResourceId").and_then(Value::as_str) {
+            next.volcengine.tts_resource_id = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("deepgramBaseUrl").and_then(Value::as_str) {
+            next.deepgram.base_url = v.trim().to_owned();
+        }
 
         // Routing block (`null` restores legacy combination & clears compatible keys)
         if let Some(routing_val) = obj.get("routing") {
@@ -748,6 +866,51 @@ impl VoiceSettingsService {
                 next.compat_stt_key_enc = None;
                 next.compat_tts_key_enc = None;
             } else {
+                let parsed: VoiceRoutingConfig = serde_json::from_value(routing_val.clone())
+                    .map_err(|_| {
+                        ApiError::bad_request(
+                            "invalid_voice_settings",
+                            "Invalid independent STT/TTS routing configuration",
+                        )
+                    })?;
+
+                // Changing a compatible base URL clears the saved key unless a new key is provided.
+                let prev_stt_url = next
+                    .routing
+                    .as_ref()
+                    .and_then(|r| r.stt.base_url.as_deref())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let prev_tts_url = next
+                    .routing
+                    .as_ref()
+                    .and_then(|r| r.tts.base_url.as_deref())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let next_stt_url = parsed
+                    .stt
+                    .base_url
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                let next_tts_url = parsed
+                    .tts
+                    .base_url
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if parsed.stt.kind != VoiceProviderKind::Compatible || next_stt_url != prev_stt_url
+                {
+                    next.compat_stt_key_enc = None;
+                }
+                if parsed.tts.kind != VoiceProviderKind::Compatible || next_tts_url != prev_tts_url
+                {
+                    next.compat_tts_key_enc = None;
+                }
                 // Also support inline `stt.apiKey` / `tts.apiKey` inside `routing`
                 if let Some(r_obj) = routing_val.as_object() {
                     if let Some(k) = r_obj.get("stt").and_then(|s| s.get("apiKey")) {
@@ -757,13 +920,6 @@ impl VoiceSettingsService {
                         apply_key_mutation(secret, k, &mut next.compat_tts_key_enc)?;
                     }
                 }
-                let parsed: VoiceRoutingConfig = serde_json::from_value(routing_val.clone())
-                    .map_err(|_| {
-                        ApiError::bad_request(
-                            "invalid_voice_settings",
-                            "Invalid independent STT/TTS routing configuration",
-                        )
-                    })?;
 
                 // Hard privacy invariant: `localOnly = true` requires BOTH sides `managed`!
                 if parsed.local_only
@@ -776,9 +932,14 @@ impl VoiceSettingsService {
                     ));
                 }
 
-                // Validate managed catalog model IDs & voices
+                // Validate managed catalog model IDs & voices (ignoring empty strings that fall back to defaults)
                 if parsed.stt.kind == VoiceProviderKind::Managed
-                    && let Some(m) = parsed.stt.model.as_deref()
+                    && let Some(m) = parsed
+                        .stt
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                     && !is_allowed_catalog_model(m)
                 {
                     return Err(ApiError::bad_request(
@@ -787,7 +948,12 @@ impl VoiceSettingsService {
                     ));
                 }
                 if parsed.tts.kind == VoiceProviderKind::Managed {
-                    if let Some(m) = parsed.tts.model.as_deref()
+                    if let Some(m) = parsed
+                        .tts
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         && !is_allowed_catalog_model(m)
                     {
                         return Err(ApiError::bad_request(
@@ -795,7 +961,12 @@ impl VoiceSettingsService {
                             format!("Unsupported managed TTS model '{m}'"),
                         ));
                     }
-                    if let Some(v) = parsed.tts.voice.as_deref()
+                    if let Some(v) = parsed
+                        .tts
+                        .voice
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         && !is_allowed_kokoro_voice(v)
                     {
                         return Err(ApiError::bad_request(
@@ -846,7 +1017,17 @@ fn apply_provider_update(
     if let Some(u) = obj.get("baseUrl").and_then(Value::as_str) {
         target.base_url = u.trim().to_owned();
     }
-    if let Some(r) = obj.get("resourceId").and_then(Value::as_str) {
+    if let Some(u) = obj.get("sttUrl").and_then(Value::as_str) {
+        target.stt_url = u.trim().to_owned();
+    }
+    if let Some(u) = obj.get("ttsUrl").and_then(Value::as_str) {
+        target.tts_url = u.trim().to_owned();
+    }
+    if let Some(r) = obj
+        .get("sttResourceId")
+        .or_else(|| obj.get("resourceId"))
+        .and_then(Value::as_str)
+    {
         target.resource_id = r.trim().to_owned();
     }
     if let Some(r) = obj.get("ttsResourceId").and_then(Value::as_str) {
@@ -881,11 +1062,17 @@ fn apply_key_mutation(secret: &[u8], key_val: &Value, dest: &mut Option<String>)
 
 fn redact_provider(secret: &[u8], block: &StoredProviderSecretBlock) -> PublicProviderSecretView {
     let plain = decrypt_opt(secret, block.encrypted_api_key.as_deref());
+    let configured = plain.is_some();
     PublicProviderSecretView {
         base_url: block.base_url.clone(),
+        stt_url: block.stt_url.clone(),
+        tts_url: block.tts_url.clone(),
         resource_id: block.resource_id.clone(),
+        stt_resource_id: block.resource_id.clone(),
         tts_resource_id: block.tts_resource_id.clone(),
-        configured: plain.is_some(),
+        configured,
+        stt: configured,
+        tts: configured,
         api_key_suffix: plain.as_deref().map(mask_suffix_4),
     }
 }

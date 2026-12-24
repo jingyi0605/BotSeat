@@ -94,6 +94,103 @@ pub fn resolve_voice_responders(
     }
 }
 
+/// Resolve responder bot IDs in a `coordinated` group voice room:
+/// - Collective phrases wake all participants.
+/// - Explicitly named participants wake those participants.
+/// - Otherwise follow `wake_policy`: `"all_turns"` wakes all participants; `"chief_first"`
+///   wakes `coordinator_bot_id` (if participating) else falls back to `default_bot_id`.
+pub fn resolve_coordinated_voice_responders(
+    text: &str,
+    participants: &[VoiceParticipant],
+    coordinator_bot_id: Option<Uuid>,
+    wake_policy: &str,
+    default_bot_id: Uuid,
+) -> Vec<Uuid> {
+    if participants.is_empty() {
+        return Vec::new();
+    }
+    let mut ordered = participants.to_vec();
+    ordered.sort_by_key(|p| (p.ordinal, p.bot_id));
+
+    if contains_collective_address(text) {
+        return ordered.into_iter().map(|p| p.bot_id).collect();
+    }
+
+    // Check explicit participant mentions first (reusing the same matching logic).
+    let explicit = find_explicit_voice_matches(text, &ordered);
+    if !explicit.is_empty() {
+        return explicit;
+    }
+
+    if wake_policy == "all_turns" {
+        return ordered.into_iter().map(|p| p.bot_id).collect();
+    }
+
+    if let Some(coord_id) = coordinator_bot_id
+        && ordered.iter().any(|p| p.bot_id == coord_id)
+    {
+        return vec![coord_id];
+    }
+
+    if ordered.iter().any(|p| p.bot_id == default_bot_id) {
+        vec![default_bot_id]
+    } else {
+        vec![ordered[0].bot_id]
+    }
+}
+
+fn find_explicit_voice_matches(text: &str, ordered: &[VoiceParticipant]) -> Vec<Uuid> {
+    let folded_text = fold_zh_homophones(&strip_whitespace_and_punct(text));
+    let lower_text = text.to_lowercase();
+
+    let mut matched: Vec<(&VoiceParticipant, String, usize)> = Vec::new();
+    for p in ordered {
+        let name_trimmed = p.name.trim();
+        if name_trimmed.is_empty() {
+            continue;
+        }
+        let is_ascii_only = name_trimmed.is_ascii();
+        if is_ascii_only {
+            let lower_name = name_trimmed.to_ascii_lowercase();
+            if let Some(pos) = find_ascii_word_boundary(&lower_text, &lower_name) {
+                matched.push((p, lower_name, pos));
+            }
+        } else {
+            let folded_name = fold_zh_homophones(&strip_whitespace_and_punct(name_trimmed));
+            if !folded_name.is_empty()
+                && let Some(pos) = folded_text.find(&folded_name)
+            {
+                matched.push((p, folded_name, pos));
+            }
+        }
+    }
+
+    let filtered: Vec<(&VoiceParticipant, usize)> = matched
+        .iter()
+        .filter(|(cand, cand_key, _)| {
+            !matched.iter().any(|(other, other_key, _)| {
+                other.bot_id != cand.bot_id
+                    && other_key.chars().count() > cand_key.chars().count()
+                    && other_key.contains(cand_key.as_str())
+            })
+        })
+        .map(|(p, _, pos)| (*p, *pos))
+        .collect();
+
+    if filtered.is_empty() {
+        return Vec::new();
+    }
+    let mut by_order = filtered;
+    by_order.sort_by_key(|(p, pos)| (*pos, p.ordinal, p.bot_id));
+    let mut out = Vec::with_capacity(by_order.len());
+    for (p, _) in by_order {
+        if !out.contains(&p.bot_id) {
+            out.push(p.bot_id);
+        }
+    }
+    out
+}
+
 /// Resolve next relay responder(s) from a bot's group voice reply via `@mention` (`FP-069`).
 ///
 /// Excludes `sender_bot_id`. If there is exactly 1 other participant in the room and the reply

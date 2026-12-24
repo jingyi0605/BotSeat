@@ -1021,6 +1021,15 @@ pub struct AgentTurnOutcome {
     pub workspace_revision: Option<u64>,
 }
 
+/// Optional slow-tool voice narrator hook for single-chat DM voice turns (`Spec 009`, `FP-058`).
+/// Strictly receives ONLY `tool_name` (never arguments, file paths, commands, or output).
+#[async_trait]
+pub trait VoiceToolNarratorHook: Send + Sync {
+    /// Called immediately before a tool starts; returns a cancellation token that the loop
+    /// cancels as soon as the tool finishes so fast tools never speak unnecessary narration.
+    async fn on_tool_start(&self, tool_name: &str) -> CancellationToken;
+}
+
 /// Worker-side `NativeAgentLoop` driving `ModelTurnProvider` + `SandboxExecutionDriver` + `AgentHomeStore`.
 pub struct NativeAgentLoop {
     model: Arc<dyn ModelTurnProvider>,
@@ -1028,6 +1037,7 @@ pub struct NativeAgentLoop {
     web_search: Option<Arc<dyn WebSearchProvider>>,
     plugin_tools: Option<Arc<dyn PluginToolBridge>>,
     custom_tools: Option<Arc<dyn CustomToolHandler>>,
+    voice_narrator: Option<Arc<dyn VoiceToolNarratorHook>>,
     http: reqwest::Client,
     pool: Option<PgPool>,
     catalog: DynamicToolCatalog,
@@ -1049,6 +1059,7 @@ impl NativeAgentLoop {
             web_search: None,
             plugin_tools: None,
             custom_tools: None,
+            voice_narrator: None,
             http,
             pool: None,
             catalog: DynamicToolCatalog::with_defaults(),
@@ -1072,6 +1083,11 @@ impl NativeAgentLoop {
 
     pub fn with_custom_tool_handler(mut self, handler: Arc<dyn CustomToolHandler>) -> Self {
         self.custom_tools = Some(handler);
+        self
+    }
+
+    pub fn with_voice_tool_narrator(mut self, narrator: Arc<dyn VoiceToolNarratorHook>) -> Self {
+        self.voice_narrator = Some(narrator);
         self
     }
 
@@ -1357,6 +1373,11 @@ impl NativeAgentLoop {
                         }),
                     )
                     .await;
+                let narration_cancel = if let Some(ref narrator) = self.voice_narrator {
+                    Some(narrator.on_tool_start(&call.tool_name).await)
+                } else {
+                    None
+                };
                 let exec_res = self
                     .dispatch_tool(
                         &call.call_id,
@@ -1366,6 +1387,9 @@ impl NativeAgentLoop {
                         sandbox_handle,
                     )
                     .await;
+                if let Some(tok) = narration_cancel {
+                    tok.cancel();
+                }
 
                 match exec_res {
                     Ok(tool_out) => {

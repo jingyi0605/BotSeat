@@ -140,6 +140,7 @@ pub async fn build_enterprise_voice_settings_view(
         "capabilities": {
             "realtimeVoice": enabled,
             "screenControl": false,
+            "voiceTranscription": false,
             "managedModels": false,
             "pushToTalk": true,
             "pauseOutput": true,
@@ -155,6 +156,7 @@ pub async fn build_enterprise_voice_settings_view(
         "routing": null,
         "effectiveRoute": {
             "available": enabled,
+            "localOnly": false,
             "stt": {
                 "kind": "compatible",
                 "model": "hub_managed",

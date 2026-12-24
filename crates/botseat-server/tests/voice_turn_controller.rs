@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use botseat_core::voice::{
-    AudioStopReason, SILERO_VAD_WINDOW_SAMPLES, VoiceInputMode, VoiceInteractionConfig,
-    VoiceProviderKind, VoiceServerPayload, VoiceVadKind,
+    AudioStopReason, SILERO_VAD_WINDOW_SAMPLES, VoiceFrame, VoiceFrameKind, VoiceInputMode,
+    VoiceInteractionConfig, VoiceProviderKind, VoiceServerPayload, VoiceVadKind,
 };
 use botseat_messaging::voice::{
     StreamingSttSession, SttCapabilities, SttEvent, VoiceStageError, VoiceSttFactory,
 };
 use botseat_server::voice::media_queue::{OutboundWsItem, VoiceMediaQueue};
+use botseat_server::voice::opus::{OpusMonoDecoder, OpusMonoEncoder};
 use botseat_server::voice::silero_vad::{RuntimeVadDriver, SileroWindowScorer};
 use botseat_server::voice::turn_controller::{
     TurnControllerConfig, TurnTranscriptSink, VoiceTurnController,
@@ -361,9 +362,9 @@ async fn silero_vad_degrades_gracefully_on_missing_model_and_mid_turn_runtime_er
     assert_eq!(eff_kind, VoiceVadKind::Energy);
     assert_eq!(reason.as_deref(), Some("silero_model_missing"));
 
-    // 1b. Even when silero_vad.onnx + valid SHA-256 manifest exist on disk, without a real
-    // linked/injected ONNX Runtime scorer we MUST NOT fake `vadMode: silero` — honestly
-    // fall back to Energy VAD with `vadFallbackReason = "onnx_runtime_unavailable"`.
+    // 1b. When `silero_vad.onnx` exists with a valid manifest digest but contains invalid/corrupted
+    // non-ONNX bytes, real `TractSileroScorer` fails parsing and honestly falls back to Energy VAD
+    // with `vadFallbackReason = "silero_model_corrupted"`.
     let tmp = tempfile::TempDir::new().unwrap();
     let model_dir = tmp.path().join("silero-vad-v5");
     std::fs::create_dir_all(&model_dir).unwrap();
@@ -375,14 +376,14 @@ async fn silero_vad_degrades_gracefully_on_missing_model_and_mid_turn_runtime_er
         serde_json::json!({ "files": { "silero_vad.onnx": digest } }).to_string(),
     )
     .unwrap();
-    let (drv_no_onnx, eff_no_onnx, reason_no_onnx) =
+    let (drv_bad_onnx, eff_bad_onnx, reason_bad_onnx) =
         RuntimeVadDriver::build(VoiceVadKind::Silero, 650, Some(tmp.path()));
-    assert_eq!(eff_no_onnx, VoiceVadKind::Energy);
-    assert_eq!(drv_no_onnx.effective_kind(), VoiceVadKind::Energy);
-    assert_eq!(reason_no_onnx.as_deref(), Some("onnx_runtime_unavailable"));
+    assert_eq!(eff_bad_onnx, VoiceVadKind::Energy);
+    assert_eq!(drv_bad_onnx.effective_kind(), VoiceVadKind::Energy);
+    assert_eq!(reason_bad_onnx.as_deref(), Some("silero_model_corrupted"));
     assert_eq!(
-        drv_no_onnx.fallback_reason(),
-        Some("onnx_runtime_unavailable")
+        drv_bad_onnx.fallback_reason(),
+        Some("silero_model_corrupted")
     );
 
     // 2. Mid-turn Silero runtime failure -> finishes active turn via Energy VAD and stays degraded
@@ -423,4 +424,93 @@ async fn silero_vad_degrades_gracefully_on_missing_model_and_mid_turn_runtime_er
     assert!(ended);
     assert_eq!(drv.effective_kind(), VoiceVadKind::Energy);
     assert_eq!(drv.fallback_reason(), Some("silero_runtime_error"));
+}
+
+#[tokio::test]
+async fn three_concurrent_sessions_opus_frame_jitter_under_15ms() {
+    // Spec 009 NFR 1.3: 3 concurrent realtime voice sessions must keep 20ms Opus frame
+    // end-to-end processing jitter < 15ms with zero dropped frames.
+    const SESSIONS: usize = 3;
+    const FRAMES_PER_SESSION: usize = 25;
+
+    let mut handles = Vec::with_capacity(SESSIONS);
+    for session_idx in 0..SESSIONS {
+        handles.push(tokio::spawn(async move {
+            let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+            let media = VoiceMediaQueue::new(out_tx).expect("24kHz opus encoder");
+            let mut enc48 = OpusMonoEncoder::new_48k_input().expect("48kHz encoder");
+            let mut dec48 = OpusMonoDecoder::new_48k_input().expect("48kHz decoder");
+            let mut dec24 = OpusMonoDecoder::new_24k_output().expect("24kHz decoder");
+
+            let pcm48 = vec![((session_idx as i16) + 1) * 400; 960];
+            let pcm24 = vec![((session_idx as i16) + 1) * 300; 480];
+            let generation = media.current_generation().await;
+
+            let mut proc_times_ms = Vec::with_capacity(FRAMES_PER_SESSION);
+            let mut ticker = tokio::time::interval(Duration::from_millis(20));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            for seq in 1..=FRAMES_PER_SESSION as u32 {
+                ticker.tick().await;
+                let t0 = std::time::Instant::now();
+
+                // Uplink 48kHz Opus encode -> 18B VoiceFrame wire roundtrip -> decode
+                let pkt_in = enc48.encode_frame(&pcm48).expect("encode 48k");
+                let wire_in = VoiceFrame {
+                    kind: VoiceFrameKind::Input,
+                    generation: 0,
+                    sequence: seq,
+                    timestamp_ms: seq * 20,
+                    payload: pkt_in,
+                }
+                .encode()
+                .expect("encode wire frame");
+                let decoded_in = VoiceFrame::decode(&wire_in).expect("decode wire frame");
+                let pcm_decoded_in = dec48.decode_frame(&decoded_in.payload).expect("decode 48k");
+                assert_eq!(pcm_decoded_in.len(), 960);
+
+                // Downlink 24kHz queue encode -> 18B VoiceFrame -> decode
+                media
+                    .push_pcm24k_samples(generation, "jitter-turn", None, &pcm24)
+                    .await
+                    .expect("enqueue 24k frame");
+                let mut got_bin = false;
+                while let Ok(item) = out_rx.try_recv() {
+                    if let OutboundWsItem::AudioFrame(bytes) = item {
+                        let out_frame = VoiceFrame::decode(&bytes).expect("decode output wire");
+                        let pcm_out = dec24
+                            .decode_frame(&out_frame.payload)
+                            .expect("decode 24k output");
+                        assert_eq!(pcm_out.len(), 480);
+                        media.on_playback_ack(generation, out_frame.sequence).await;
+                        got_bin = true;
+                        break;
+                    }
+                }
+                assert!(
+                    got_bin,
+                    "each 20ms frame must emit an encoded 24kHz Opus packet"
+                );
+                proc_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            proc_times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p95 = proc_times_ms[(proc_times_ms.len() * 95) / 100];
+            let jitter_ms = proc_times_ms.last().copied().unwrap_or(0.0)
+                - proc_times_ms.first().copied().unwrap_or(0.0);
+            (p95, jitter_ms)
+        }));
+    }
+
+    for h in handles {
+        let (p95, jitter_ms) = h.await.expect("concurrent session task panicked");
+        assert!(
+            p95 < 15.0,
+            "3-way concurrent voice P95 frame processing ({p95:.2}ms) exceeded 15ms budget"
+        );
+        assert!(
+            jitter_ms < 15.0,
+            "3-way concurrent voice frame jitter ({jitter_ms:.2}ms) exceeded 15ms budget"
+        );
+    }
 }

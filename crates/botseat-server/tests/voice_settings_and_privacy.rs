@@ -27,6 +27,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_util::sync::CancellationToken;
 
+static VOICE_SETTINGS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn setup_pool() -> sqlx::PgPool {
     let url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL must be set (run via bash scripts/test-db.sh)");
@@ -39,6 +41,7 @@ async fn setup_pool() -> sqlx::PgPool {
 
 #[tokio::test]
 async fn voice_settings_encryption_local_only_zero_cloud_hot_switch_1008_and_wav_preview() {
+    let _guard = VOICE_SETTINGS_TEST_LOCK.lock().await;
     let pool = setup_pool().await;
     let tmp = TempDir::new().unwrap();
 
@@ -352,6 +355,7 @@ async fn voice_settings_encryption_local_only_zero_cloud_hot_switch_1008_and_wav
 
 #[tokio::test]
 async fn enterprise_space_redacts_settings_blocks_mutations_and_routes_voice_via_hub() {
+    let _guard = VOICE_SETTINGS_TEST_LOCK.lock().await;
     let pool = setup_pool().await;
     let tmp = TempDir::new().unwrap();
 
@@ -570,4 +574,230 @@ async fn enterprise_space_redacts_settings_blocks_mutations_and_routes_voice_via
             other => panic!("expected ScreenControlState, got {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn voice_flat_OutcomeGo_settings_and_unified_note_transcription_end_to_end() {
+    let _guard = VOICE_SETTINGS_TEST_LOCK.lock().await;
+    let pool = setup_pool().await;
+    let tmp = TempDir::new().unwrap();
+
+    // Mock compatible STT endpoint that returns a deterministic transcript
+    let stt_hits = Arc::new(AtomicUsize::new(0));
+    let stt_hits_clone = Arc::clone(&stt_hits);
+    let mock_stt = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move || {
+            let hits = Arc::clone(&stt_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "text": "统一语音转写链路测试通过" }))
+            }
+        }),
+    );
+    let stt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stt_addr = stt_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(stt_listener, mock_stt).await;
+    });
+
+    let mut cfg = ServerConfig::for_tests(tmp.path().to_path_buf());
+    cfg.space_env.auth_mode = AuthMode::Disabled;
+    let state = AppState::new(
+        pool.clone(),
+        cfg,
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    );
+    let app = build_app(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    tokio::spawn(async move {
+        use axum::ServiceExt;
+        let _ = axum::serve(listener, app.into_make_service()).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // 1. Save flat OutcomeGo-compatible fields + unified transcribeNotes = true
+    let put_res = http
+        .put(format!("{base}/api/v0/server-settings/voice"))
+        .json(&json!({
+            "enabled": true,
+            "realtimeMode": "auto",
+            "geminiApiKey": "AIzaSyFlatTestKey9988",
+            "volcengineSttUrl": "wss://custom.example/stt",
+            "volcengineTtsUrl": "wss://custom.example/tts",
+            "volcengineSttResourceId": "volc.seedasr.sauc.duration",
+            "volcengineTtsResourceId": "seed-tts-2.0",
+            "routing": {
+                "transcribeNotes": true,
+                "localOnly": false,
+                "retention": "balanced",
+                "stt": {
+                    "kind": "compatible",
+                    "baseUrl": format!("http://{stt_addr}/v1"),
+                    "model": "whisper-1",
+                    "language": "zh",
+                    "apiKey": "sk-compat-stt-7766"
+                },
+                "tts": {
+                    "kind": "compatible",
+                    "baseUrl": format!("http://{stt_addr}/v1"),
+                    "model": "kokoro",
+                    "voice": "default",
+                    "format": "pcm"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), StatusCode::OK);
+    let put_body: Value = put_res.json().await.unwrap();
+    assert_eq!(put_body["capabilities"]["voiceTranscription"], true);
+    assert_eq!(put_body["providers"]["gemini"]["configured"], true);
+    assert_eq!(put_body["providers"]["gemini"]["apiKeySuffix"], "9988");
+    assert_eq!(
+        put_body["providers"]["volcengine"]["sttUrl"],
+        "wss://custom.example/stt"
+    );
+    assert_eq!(
+        put_body["providers"]["volcengine"]["ttsUrl"],
+        "wss://custom.example/tts"
+    );
+    assert_eq!(put_body["routing"]["transcribeNotes"], true);
+    assert_eq!(put_body["routing"]["stt"]["apiKeySuffix"], "7766");
+
+    // 2. Delete flat geminiApiKey via null -> configured becomes false
+    let del_res: Value = http
+        .put(format!("{base}/api/v0/server-settings/voice"))
+        .json(&json!({ "geminiApiKey": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["providers"]["gemini"]["configured"], false);
+
+    // 3. GET /api/v0/server-settings/transcription delegates to unified voice STT
+    let tr_settings: Value = http
+        .get(format!("{base}/api/v0/server-settings/transcription"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr_settings["enabled"], true);
+    assert_eq!(tr_settings["configured"], true);
+
+    // PUT /api/v0/server-settings/transcription is rejected with 409 when managed by Voice settings
+    let tr_put_conflict = http
+        .put(format!("{base}/api/v0/server-settings/transcription"))
+        .json(&json!({
+            "enabled": true,
+            "provider": "openai",
+            "model": "whisper-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tr_put_conflict.status(), StatusCode::CONFLICT);
+    let tr_conflict_body: Value = tr_put_conflict.json().await.unwrap();
+    assert_eq!(
+        tr_conflict_body["error"]["code"],
+        "voice_transcription_managed"
+    );
+
+    // 4. POST /api/v0/server-settings/transcription/check delegates to voice STT check
+    let tr_check: Value = http
+        .post(format!("{base}/api/v0/server-settings/transcription/check"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tr_check["level"], "pass");
+    assert_eq!(tr_check["status"], "ready");
+    assert!(stt_hits.load(Ordering::SeqCst) >= 1);
+
+    // 5. POST /api/v0/transcriptions with valid 16kHz PCM WAV routes through Voice STT end-to-end
+    let mut wav = Vec::with_capacity(44 + 3200);
+    let data_len: u32 = 3200; // 100ms 16kHz mono 16-bit PCM
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&32000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0);
+
+    let tr_res = http
+        .post(format!("{base}/api/v0/transcriptions"))
+        .header("content-type", "audio/wav")
+        .body(wav)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tr_res.status(), StatusCode::OK);
+    let tr_json: Value = tr_res.json().await.unwrap();
+    assert_eq!(tr_json["text"], "统一语音转写链路测试通过");
+
+    // 6. P0-2 & P0-3 regressions: empty "" voice/model falls back to provider defaults, and canonical
+    //    Kokoro managed voices (`zm_001`, `af_maple`) pass validation cleanly.
+    let empty_auto_res: Value = http
+        .put(format!("{base}/api/v0/server-settings/voice"))
+        .json(&json!({
+            "volcengineApiKey": "volc-test-key-5544",
+            "routing": {
+                "localOnly": false,
+                "retention": "balanced",
+                "stt": { "kind": "volcengine", "model": "", "language": "" },
+                "tts": { "kind": "volcengine", "model": "", "voice": "", "language": "" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_auto_res["effectiveRoute"]["stt"]["model"], "bigmodel");
+    assert_eq!(
+        empty_auto_res["effectiveRoute"]["tts"]["voice"],
+        "zh_female_vv_uranus_bigtts"
+    );
+
+    let managed_kokoro_res = http
+        .put(format!("{base}/api/v0/server-settings/voice"))
+        .json(&json!({
+            "routing": {
+                "localOnly": true,
+                "retention": "balanced",
+                "stt": { "kind": "managed", "model": "" },
+                "tts": { "kind": "managed", "model": "", "voice": "zm_001" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(managed_kokoro_res.status(), StatusCode::OK);
+    let managed_body: Value = managed_kokoro_res.json().await.unwrap();
+    assert_eq!(
+        managed_body["effectiveRoute"]["stt"]["model"],
+        "sensevoice-small-int8"
+    );
+    assert_eq!(managed_body["effectiveRoute"]["tts"]["voice"], "zm_001");
 }

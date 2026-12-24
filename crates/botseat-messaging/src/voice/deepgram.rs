@@ -329,7 +329,10 @@ impl VoiceTtsFactory for DeepgramTtsFactory {
         ),
         VoiceStageError,
     > {
-        let chosen = voice.unwrap_or_else(|| self.default_voice());
+        let chosen = voice
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.default_voice());
         let enc_voice = utf8_percent_encode(chosen, NON_ALPHANUMERIC);
         let path = format!("/v1/speak?encoding=linear16&sample_rate=24000&model={enc_voice}");
         let url = to_ws_url(&self.cfg.base_url, &path);

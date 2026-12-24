@@ -16,11 +16,12 @@ use axum::extract::ws::{CloseFrame, Message as AxumWsMsg, WebSocket};
 use botseat_core::enums::VoiceSessionStatus;
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::voice::{
-    AudioStopReason, LiveVoiceSeedContext, ScreenControlStateKind, VOICE_INPUT_QUEUE_MAX_FRAMES,
-    VOICE_MAX_FRAME_BYTES, VOICE_PROTOCOL_VERSION, VoiceAudioConfig, VoiceClientEnvelope,
-    VoiceClientPayload, VoiceFeature, VoiceFrame, VoiceFrameKind, VoiceInputMode,
-    VoiceInteractionConfig, VoiceServerEnvelope, VoiceServerPayload, intersect_features,
-    strip_voice_mentions, unspoken_remainder,
+    AudioStopReason, LiveVoiceSeedContext, ScreenControlStateKind, VOICE_FRAME_MS,
+    VOICE_INPUT_QUEUE_MAX_FRAMES, VOICE_MAX_FRAME_BYTES, VOICE_MAX_TURN_MS, VOICE_PROTOCOL_VERSION,
+    VoiceAudioConfig, VoiceClientEnvelope, VoiceClientPayload, VoiceFeature, VoiceFrame,
+    VoiceFrameKind, VoiceInputMode, VoiceInteractionConfig, VoiceServerEnvelope,
+    VoiceServerPayload, intersect_features, pick_greeting, pick_opening, strip_voice_mentions,
+    unspoken_remainder,
 };
 use botseat_messaging::voice::{VoiceSttFactory, VoiceTtsFactory, WarmTtsPool};
 use futures_util::{SinkExt, StreamExt};
@@ -218,6 +219,11 @@ impl ActiveVoiceConnHandle {
             .flush_pcm_tail(gen_id, turn_id, speaker_str.as_deref())
             .await;
         Ok(())
+    }
+
+    pub async fn has_stream_track(&self, run_id: &str, call_id: &str) -> bool {
+        let key = (run_id.to_owned(), call_id.to_owned());
+        self.group_tracks.lock().await.contains_key(&key)
     }
 
     /// Group streaming write-while-speaking chunk handler (`SendToUserSpeech(to_room=true)`, `FP-069`).
@@ -492,6 +498,7 @@ struct OrderedSinkAdapter {
     commit_handler: Arc<dyn VoiceTurnCommitHandler>,
     live_coordinator: Option<Arc<LiveVoiceCoordinator>>,
     cascaded_brain: Option<Arc<CascadedVoiceBrain>>,
+    last_opening: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -514,6 +521,31 @@ impl TurnTranscriptSink for OrderedSinkAdapter {
                     .await;
                 return;
             }
+        }
+        // In Classic single-chat DM voice, immediately speak a short opening phrase
+        // (social reply vs working acknowledgement) so the caller never hears awkward silence
+        // while the model thinks or runs tools.
+        if !self.conn_handle.is_group {
+            let opening = {
+                let mut prev = self.last_opening.lock().await;
+                let chosen = pick_opening(text, prev.as_deref());
+                *prev = Some(chosen.to_owned());
+                chosen
+            };
+            let opening_handle = Arc::clone(&self.conn_handle);
+            let opening_turn_id = turn_id.to_owned();
+            tokio::spawn(async move {
+                let _ = opening_handle
+                    .speak_reply(
+                        &opening_turn_id,
+                        &format!("opening:{opening_turn_id}"),
+                        opening,
+                        Some(opening_handle.bot_id),
+                        None,
+                        None,
+                    )
+                    .await;
+            });
         }
         self.commit_handler
             .handle_classic_turn(
@@ -705,7 +737,11 @@ pub async fn run_voice_ws_connection<F>(
             }
         };
 
-        let mut negotiated_features: Vec<VoiceFeature>;
+        let mut negotiated_features: Vec<VoiceFeature> = Vec::new();
+        let mut direct_live_mode = VoiceInputMode::Open;
+        let mut direct_live_press: Option<(String, Vec<Vec<i16>>)> = None;
+        let mut greeted = runtime.is_reconnect;
+        let max_ptt_frames = (VOICE_MAX_TURN_MS / u64::from(VOICE_FRAME_MS)) as usize;
 
         while let Some(item) = tokio::select! {
             _ = ord_cancel.cancelled() => None,
@@ -745,7 +781,13 @@ pub async fn run_voice_ws_connection<F>(
 
                     negotiated_features = intersect_features(features.as_deref(), &server_feats);
                     let supports_pause = negotiated_features.contains(&VoiceFeature::PauseOutput);
-                    let eff_mode = input_mode.unwrap_or(VoiceInputMode::Open);
+                    let eff_mode = if negotiated_features.contains(&VoiceFeature::PushToTalk) {
+                        input_mode.unwrap_or(VoiceInputMode::Open)
+                    } else {
+                        VoiceInputMode::Open
+                    };
+                    direct_live_mode = eff_mode;
+                    direct_live_press = None;
 
                     let (vad_driver, vad_mode, vad_fallback_reason) = RuntimeVadDriver::build(
                         runtime.interaction.vad,
@@ -767,6 +809,7 @@ pub async fn run_voice_ws_connection<F>(
                         } else {
                             None
                         },
+                        last_opening: Mutex::new(None),
                     });
 
                     let vtc = Arc::new(VoiceTurnController::new(
@@ -811,26 +854,84 @@ pub async fn run_voice_ws_connection<F>(
                     );
                 }
                 OrderedInputItem::Control(VoiceClientPayload::ClientReady) => {
-                    // Reconnecting clients NEVER replay opening greeting (`Requirement 1.7`)
-                    let _ = runtime.is_reconnect;
+                    // Reconnecting clients and direct Gemini Live sessions never play the Classic greeting.
+                    if !greeted && ord_coord.lock().await.is_none() {
+                        greeted = true;
+                        let greeting = pick_greeting(runtime.language.as_deref(), runtime.is_group);
+                        let handle_clone = Arc::clone(&ord_handle);
+                        let msg_id = format!("greeting:{}", runtime.session_id);
+                        let bot_id = runtime.bot_id;
+                        tokio::spawn(async move {
+                            let _ = handle_clone
+                                .speak_reply("", &msg_id, greeting, Some(bot_id), None, None)
+                                .await;
+                        });
+                    }
                 }
                 OrderedInputItem::Control(VoiceClientPayload::InputMode { mode }) => {
-                    if let Some(vtc) = ord_vtc.lock().await.clone() {
+                    if !negotiated_features.contains(&VoiceFeature::PushToTalk) {
+                        ord_handle.send_control(VoiceServerPayload::InputModeAck {
+                            mode: VoiceInputMode::Open,
+                            accepted: false,
+                            reason: Some("unsupported".to_owned()),
+                        });
+                    } else if ord_direct_brain.lock().await.is_some() {
+                        direct_live_mode = mode;
+                        direct_live_press = None;
+                        ord_handle.send_control(VoiceServerPayload::InputModeAck {
+                            mode,
+                            accepted: true,
+                            reason: None,
+                        });
+                    } else if let Some(vtc) = ord_vtc.lock().await.clone() {
                         let _ = vtc.set_input_mode(mode).await;
                     }
                 }
                 OrderedInputItem::Control(VoiceClientPayload::PttStart { press_id }) => {
-                    if let Some(vtc) = ord_vtc.lock().await.clone() {
+                    if !negotiated_features.contains(&VoiceFeature::PushToTalk) {
+                        continue;
+                    }
+                    if ord_direct_brain.lock().await.is_some() {
+                        if direct_live_mode == VoiceInputMode::Hold && direct_live_press.is_none() {
+                            direct_live_press = Some((press_id, Vec::new()));
+                        }
+                    } else if let Some(vtc) = ord_vtc.lock().await.clone() {
                         vtc.ptt_start(&press_id).await;
                     }
                 }
                 OrderedInputItem::Control(VoiceClientPayload::PttEnd { press_id }) => {
-                    if let Some(vtc) = ord_vtc.lock().await.clone() {
+                    if !negotiated_features.contains(&VoiceFeature::PushToTalk) {
+                        continue;
+                    }
+                    if let Some(live_brain) = ord_direct_brain.lock().await.clone() {
+                        if let Some((active_id, frames)) = direct_live_press.take() {
+                            if active_id == press_id {
+                                if !frames.is_empty() {
+                                    for pcm in frames {
+                                        live_brain.send_audio_16k(&pcm).await;
+                                    }
+                                    live_brain.end_input().await;
+                                }
+                            } else {
+                                direct_live_press = Some((active_id, frames));
+                            }
+                        }
+                    } else if let Some(vtc) = ord_vtc.lock().await.clone() {
                         vtc.ptt_end(&press_id).await;
                     }
                 }
                 OrderedInputItem::Control(VoiceClientPayload::PttCancel { press_id }) => {
-                    if let Some(vtc) = ord_vtc.lock().await.clone() {
+                    if !negotiated_features.contains(&VoiceFeature::PushToTalk) {
+                        continue;
+                    }
+                    if ord_direct_brain.lock().await.is_some() {
+                        if direct_live_press
+                            .as_ref()
+                            .is_some_and(|(active_id, _)| *active_id == press_id)
+                        {
+                            direct_live_press = None;
+                        }
+                    } else if let Some(vtc) = ord_vtc.lock().await.clone() {
                         vtc.ptt_cancel(&press_id).await;
                     }
                 }
@@ -865,10 +966,28 @@ pub async fn run_voice_ws_connection<F>(
                     }
                     match opus_pipe.decode_uplink_to_16k(&frame.payload) {
                         Ok(pcm_16k) => {
-                            // If running direct Gemini Live duplex brain, stream PCM directly;
+                            // If running direct Gemini Live duplex brain, honor Open vs Hold (PTT) buffering;
                             // otherwise feed `VoiceTurnController` (Classic + Cascaded).
                             if let Some(live_brain) = ord_direct_brain.lock().await.clone() {
-                                live_brain.send_audio_16k(&pcm_16k).await;
+                                if direct_live_mode == VoiceInputMode::Open {
+                                    live_brain.send_audio_16k(&pcm_16k).await;
+                                } else if let Some((_, ref mut frames)) = direct_live_press {
+                                    frames.push(pcm_16k);
+                                    if frames.len() >= max_ptt_frames {
+                                        if let Some((_, flushed)) = direct_live_press.take() {
+                                            for pcm in flushed {
+                                                live_brain.send_audio_16k(&pcm).await;
+                                            }
+                                            live_brain.end_input().await;
+                                        }
+                                        ord_handle.send_control(VoiceServerPayload::Error {
+                                            code: "voice_turn_limit".to_owned(),
+                                            message: "Push-to-talk reached 60s limit and was sent."
+                                                .to_owned(),
+                                            retryable: true,
+                                        });
+                                    }
+                                }
                             } else if let Some(vtc) = ord_vtc.lock().await.clone() {
                                 vtc.push_pcm16_16k(&pcm_16k).await;
                             }

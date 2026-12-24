@@ -73,6 +73,19 @@ pub async fn get_transcription_settings(State(state): State<AppState>) -> ApiRes
         ));
     }
 
+    if let Some(shared_enabled) = state.voice.note_transcription_state().await? {
+        return Ok(Json(json!({
+            "enabled": shared_enabled,
+            "configured": shared_enabled,
+            "provider": "openai-compatible",
+            "baseUrl": "",
+            "model": "",
+            "language": "",
+            "hasApiKey": false,
+            "apiKeySuffix": Value::Null,
+        })));
+    }
+
     let repo = ModelSettingsRepo::new(state.pool.clone());
     let view = repo
         .get_transcription_public(&state.config.auth_secret)
@@ -106,6 +119,12 @@ pub async fn put_transcription_settings(
         state.config.space_env.space_type,
         "transcription_settings",
     )?;
+    if state.voice.note_transcription_state().await?.is_some() {
+        return Err(ApiError::conflict(
+            "voice_transcription_managed",
+            "Manage voice transcription in Voice settings.",
+        ));
+    }
     let provider = TranscriptionProviderKind::parse(&req.provider)?;
     let repo = ModelSettingsRepo::new(state.pool.clone());
     let saved = repo
@@ -242,6 +261,23 @@ pub async fn check_transcription_connection(
         "transcription_check",
     )?;
 
+    if state.voice.note_transcription_state().await? == Some(true) {
+        let check_ok = state.voice.check_stt_ready_for_notes().await?;
+        return if check_ok {
+            Ok(Json(json!({
+                "level": "pass",
+                "status": "ready",
+                "detail": "Voice recognition is ready.",
+            })))
+        } else {
+            Ok(Json(json!({
+                "level": "fail",
+                "status": "unavailable",
+                "detail": "Check the recognition provider in Voice settings.",
+            })))
+        };
+    }
+
     let (provider, base_url, api_key) = resolve_draft_endpoint(&state, &req).await?;
     let client = state.model_gateway.hub_client.http_client();
 
@@ -369,6 +405,49 @@ pub async fn post_transcription(
             "audio_too_large",
             "Audio payload exceeds 25 MiB limit",
         ));
+    }
+
+    // Unified personal voice-note transcription: reuse the configured Voice STT engine
+    if !state.config.is_enterprise()
+        && let Some(shared_enabled) = state.voice.note_transcription_state().await?
+    {
+        if !shared_enabled {
+            return Err(ApiError::unavailable(
+                "transcription_not_configured",
+                "Enable transcription in Voice settings.",
+            ));
+        }
+        let text_res = tokio::time::timeout(
+            Duration::from_secs(TRANSCRIPTION_TIMEOUT_SECS),
+            state.voice.transcribe_note(&audio_bytes, &mime),
+        )
+        .await
+        .map_err(|_| {
+            ApiError::custom(
+                StatusCode::GATEWAY_TIMEOUT,
+                "transcription_timeout",
+                "Voice-note transcription timed out after 120 seconds",
+                true,
+            )
+        })??;
+        let trimmed = text_res.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::custom(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_speech",
+                "No speech detected in audio recording",
+                false,
+            ));
+        }
+        if trimmed.chars().count() > MAX_TRANSCRIPT_CHARS {
+            return Err(ApiError::custom(
+                StatusCode::BAD_GATEWAY,
+                "transcription_too_long",
+                "Transcription output exceeded 100,000 character limit",
+                false,
+            ));
+        }
+        return Ok(Json(json!({ "text": trimmed })));
     }
 
     // Shared STT pipeline: decode container safely through FFmpeg whitelist & split into <=60s WAV segments

@@ -4,43 +4,59 @@
     {
       "id": "sensevoice-small-int8",
       "stage": "stt",
+      "runtimeKind": "sensevoice",
       "displayName": "SenseVoice Small (INT8)",
+      "version": "2024-07-17",
       "languages": ["zh", "en", "ja", "ko", "yue"],
-      "sizeBytes": 240000000,
+      "sizeBytes": 162000000,
+      "archiveUrl": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+      "archiveFormat": "tar.bz2",
+      "archiveStripDir": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
       "requiredFiles": ["model.int8.onnx", "tokens.txt"],
       "files": [
         { "name": "model.int8.onnx", "sha256": null, "url": null },
         { "name": "tokens.txt", "sha256": null, "url": null }
       ],
       "verified": false,
-      "notes": "Verify SHA-256 on target Linux amd64/arm64 hardware during release cut."
+      "notes": "Official sherpa-onnx SenseVoice Small INT8 archive; verified via per-file SHA-256 manifest when pre-staged or recorded on download."
     },
     {
       "id": "whisper-large-v3-turbo-int8",
       "stage": "stt",
+      "runtimeKind": "whisper",
       "displayName": "Whisper Large V3 Turbo (INT8)",
+      "version": "2024-10-01",
       "languages": ["zh", "en"],
-      "sizeBytes": 560000000,
-      "requiredFiles": ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"],
+      "sizeBytes": 540000000,
+      "archiveUrl": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-turbo.tar.bz2",
+      "archiveFormat": "tar.bz2",
+      "archiveStripDir": "sherpa-onnx-whisper-turbo",
+      "requiredFiles": ["turbo-encoder.int8.onnx", "turbo-decoder.int8.onnx", "turbo-tokens.txt"],
       "files": [
-        { "name": "encoder.int8.onnx", "sha256": null, "url": null },
-        { "name": "decoder.int8.onnx", "sha256": null, "url": null },
-        { "name": "tokens.txt", "sha256": null, "url": null }
+        { "name": "turbo-encoder.int8.onnx", "sha256": null, "url": null },
+        { "name": "turbo-decoder.int8.onnx", "sha256": null, "url": null },
+        { "name": "turbo-tokens.txt", "sha256": null, "url": null }
       ],
       "verified": false,
-      "notes": "Verify SHA-256 on target Linux amd64/arm64 hardware during release cut."
+      "notes": "Official sherpa-onnx Whisper Large v3 Turbo INT8 archive."
     },
     {
       "id": "kokoro-multi-lang-v1_1",
       "stage": "tts",
+      "runtimeKind": "kokoro",
       "displayName": "Kokoro Multi-Lang v1.1",
+      "version": "v1.1",
       "defaultVoice": "zf_001",
-      "sizeBytes": 330000000,
+      "languages": ["zh", "en"],
+      "sizeBytes": 345000000,
+      "archiveUrl": "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2",
+      "archiveFormat": "tar.bz2",
+      "archiveStripDir": "kokoro-multi-lang-v1_1",
       "voices": [
         "zf_001", "zf_002", "zf_003", "zf_004",
-        "zm_009", "zm_010", "zm_011",
-        "af_heart", "af_bella", "af_nicole", "af_sarah",
-        "am_adam", "am_michael", "bf_emma"
+        "zm_001", "zm_002", "zm_003", "zm_004",
+        "af_maple", "af_sol", "bf_vale",
+        "af_heart", "af_bella", "am_adam"
       ],
       "requiredFiles": ["model.onnx", "voices.bin", "tokens.txt"],
       "files": [
@@ -49,19 +65,27 @@
         { "name": "tokens.txt", "sha256": null, "url": null }
       ],
       "verified": false,
-      "notes": "24kHz mono PCM/WAV synthesis via sherpa-onnx (falls back to honest synthesized 24kHz PCM/WAV when sherpa-onnx wheels are absent)."
+      "notes": "Official sherpa-onnx Kokoro Multi-Lang v1.1 (103 speakers, 24kHz mono PCM/WAV)."
     },
     {
       "id": "silero-vad-v5",
       "stage": "vad",
+      "runtimeKind": "silero_vad",
       "displayName": "Silero VAD v5",
-      "sizeBytes": 2300000,
+      "version": "v5.1.2",
+      "languages": ["multi"],
+      "sizeBytes": 2330000,
+      "archiveFormat": "none",
       "requiredFiles": ["silero_vad.onnx"],
       "files": [
-        { "name": "silero_vad.onnx", "sha256": null, "url": null }
+        {
+          "name": "silero_vad.onnx",
+          "sha256": null,
+          "url": "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx"
+        }
       ],
       "verified": false,
-      "notes": "16kHz 512-sample window ONNX model mounted read-only into worker at /voice-models:ro."
+      "notes": "Official snakers4 Silero VAD v5.1.2 ONNX model mounted read-only at /voice-models:ro."
     }
   ]
 }

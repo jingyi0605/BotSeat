@@ -216,6 +216,8 @@ struct InternalVoiceReplyReadyReq {
     bot_id: Uuid,
     #[serde(default)]
     turn_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
     message_id: String,
     text: String,
     #[serde(default)]
@@ -228,11 +230,12 @@ async fn post_internal_voice_reply_ready(
 ) -> ApiResult<Response> {
     let spoken = state
         .voice
-        .on_assistant_reply_ready(
+        .on_assistant_reply_ready_with_run(
             req.session_id,
             req.channel_id,
             req.bot_id,
             req.turn_id.as_deref(),
+            req.run_id.as_deref(),
             &req.message_id,
             &req.text,
             req.voice.as_deref(),

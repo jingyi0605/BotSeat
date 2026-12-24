@@ -86,6 +86,7 @@ portable-pty = "0.9"
 calamine = "0.40"
 rust_xlsxwriter = "0.107"
 socket2 = { version = "0.6", features = ["all"] }
+tract-onnx = "0.23"
 
 # Faster dev rebuilds: keep line tables for backtraces in workspace crates,
 # drop full debuginfo (and all debuginfo for third-party deps).

@@ -16,6 +16,8 @@ use botseat_core::bot::{MAX_AVATAR_BYTES, sniff_avatar_image};
 use botseat_core::enums::{ChannelKind, GroupMode, MemoryScope, MemoryTier, MemoryVisibility};
 use botseat_core::execution_env::{
     BotEnvironmentMode, ExecutionEnvironmentRouter, RouteExecutionDecision, RouteExecutionRequest,
+    SaidLog, VOICE_NARRATION_MAX_PER_TURN, VOICE_NARRATION_OPENING_RESERVE_MS,
+    VOICE_NARRATION_SILENCE_MS, sanitize_voice_tool_label,
 };
 use botseat_core::memory::{CurationActionDecision, MemoryCurationGuardState};
 use botseat_core::models::{Bot, Computer};
@@ -36,8 +38,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agent_loop::{
-    AgentTurnConfig, AgentTurnMessage, CustomToolHandler, NativeAgentLoop, ToolDescriptor,
-    ToolExecutionOutput, WebSearchProvider, read_sandbox_binary_file,
+    AgentTurnConfig, AgentTurnMessage, CustomToolHandler, ModelTurnInput, ModelTurnProvider,
+    NativeAgentLoop, ToolDescriptor, ToolExecutionOutput, VoiceToolNarratorHook, WebSearchProvider,
+    read_sandbox_binary_file,
 };
 use crate::model_provider::{
     RoutedModelRuntime, TurnModelContext, VoiceSpeechStreamContext, post_group_speech_chunk,
@@ -479,6 +482,164 @@ impl TurnDelivery {
                 .any(|label| label == text || label == text.trim_matches('`'))
     }
 }
+struct SlowToolVoiceNarratorState {
+    started_at: std::time::Instant,
+    narrations_emitted: usize,
+    next_eligible_ms: u64,
+    said_log: SaidLog,
+}
+
+/// Slow-tool voice narrator for single-chat DM voice turns (`Spec 009`, `FP-058`).
+/// Only ever observes sanitized `tool_name` (never tool arguments, file paths, commands, or errors),
+/// respects the 3000ms silence + 1500ms opening reserve window and max 5 narrations per turn, and
+/// optionally generates concise narration copy through the configured `narrationModel`.
+struct SlowToolVoiceNarrator {
+    http: reqwest::Client,
+    base_ctx: VoiceSpeechStreamContext,
+    narration_provider: Option<Arc<dyn ModelTurnProvider>>,
+    state: Arc<Mutex<SlowToolVoiceNarratorState>>,
+    seq: Arc<AtomicUsize>,
+}
+
+impl SlowToolVoiceNarrator {
+    fn new(
+        base_ctx: VoiceSpeechStreamContext,
+        narration_provider: Option<Arc<dyn ModelTurnProvider>>,
+    ) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            base_ctx,
+            narration_provider,
+            state: Arc::new(Mutex::new(SlowToolVoiceNarratorState {
+                started_at: std::time::Instant::now(),
+                narrations_emitted: 0,
+                next_eligible_ms: VOICE_NARRATION_SILENCE_MS + VOICE_NARRATION_OPENING_RESERVE_MS,
+                said_log: SaidLog::default(),
+            })),
+            seq: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl VoiceToolNarratorHook for SlowToolVoiceNarrator {
+    async fn on_tool_start(&self, tool_name: &str) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let action_label = sanitize_voice_tool_label(tool_name).to_owned();
+        let wait_ms = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.narrations_emitted >= VOICE_NARRATION_MAX_PER_TURN {
+                return cancel;
+            }
+            let elapsed_ms = guard.started_at.elapsed().as_millis() as u64;
+            guard.next_eligible_ms.saturating_sub(elapsed_ms)
+        };
+
+        let task_cancel = cancel.clone();
+        let state = Arc::clone(&self.state);
+        let provider = self.narration_provider.clone();
+        let http = self.http.clone();
+        let base_ctx = self.base_ctx.clone();
+        let seq = Arc::clone(&self.seq);
+
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = task_cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms.max(250))) => {}
+            }
+            if task_cancel.is_cancelled() {
+                return;
+            }
+
+            let prior_said = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.narrations_emitted >= VOICE_NARRATION_MAX_PER_TURN {
+                    return;
+                }
+                let elapsed_ms = guard.started_at.elapsed().as_millis() as u64;
+                if elapsed_ms < guard.next_eligible_ms {
+                    return;
+                }
+                guard.said_log.entries().to_vec()
+            };
+
+            let mut spoken = format!("正在{action_label}，请稍等一下。");
+            if let Some(ref model) = provider {
+                let prior_hint = if prior_said.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Avoid repeating: {}", prior_said.join(" | "))
+                };
+                let input = ModelTurnInput {
+                    messages: vec![
+                        AgentTurnMessage {
+                            role: "system".to_owned(),
+                            content: format!(
+                                "Produce one short spoken progress update (under 18 words, plain speech only) \
+                                 telling the caller you are currently {action_label}.{prior_hint}"
+                            ),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_calls: Vec::new(),
+                            images: Vec::new(),
+                        },
+                        AgentTurnMessage {
+                            role: "user".to_owned(),
+                            content: format!("Current step: {action_label}"),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_calls: Vec::new(),
+                            images: Vec::new(),
+                        },
+                    ],
+                    available_tools: Vec::new(),
+                    max_output_tokens: Some(48),
+                };
+                let model_res = tokio::select! {
+                    _ = task_cancel.cancelled() => None,
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_millis(2500),
+                        model.next_turn(&input),
+                    ) => r.ok().and_then(Result::ok),
+                };
+                if let Some(out) = model_res
+                    && let Some(candidate) = out.assistant_text.as_deref().map(str::trim)
+                    && !candidate.is_empty()
+                    && candidate.chars().count() <= 80
+                {
+                    spoken = candidate.to_owned();
+                }
+            }
+
+            if task_cancel.is_cancelled() {
+                return;
+            }
+
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.narrations_emitted >= VOICE_NARRATION_MAX_PER_TURN {
+                    return;
+                }
+                let est = guard.said_log.record(spoken.clone());
+                guard.narrations_emitted += 1;
+                let elapsed_ms = guard.started_at.elapsed().as_millis() as u64;
+                guard.next_eligible_ms = elapsed_ms + est + VOICE_NARRATION_SILENCE_MS;
+            }
+
+            let idx = seq.fetch_add(1, Ordering::SeqCst);
+            let mut ctx = base_ctx;
+            ctx.call_id = format!("{}:{idx}", ctx.call_id);
+            post_group_speech_chunk(&http, &ctx, &spoken).await;
+        });
+
+        cancel
+    }
+}
+
 
 struct ChannelSendToUserHandler {
     pool: PgPool,
@@ -990,6 +1151,21 @@ impl CustomToolHandler for CurationMemoryToolHandler {
                             "invalid_tool_args",
                             "memory_retire requires logicalId",
                         )
+        let voice_narration = !is_silent_digest
+            && req.origin == "user"
+            && req
+                .payload
+                .get("voiceNarration")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let narration_model = req
+            .payload
+            .get("narrationModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
                     })?;
                 let reason = args
                     .get("reason")
@@ -1198,6 +1374,39 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 "UpdateMemory".to_owned(),
                 "memory_write".to_owned(),
                 "memory_search".to_owned(),
+        if voice_narration && let (Some(sid), Some(cb_url)) = (voice_session_id, voice_callback_url)
+        {
+            let narration_provider = if !self.model_runtime.is_enterprise()
+                && let Some(model_id) = narration_model
+            {
+                Some(self.model_runtime.provider_for_turn(TurnModelContext {
+                    owner_user_id: bot.owner_user_id.clone(),
+                    bot_id: Some(req.bot_id),
+                    run_id: Some(req.run_id),
+                    subagent_id: None,
+                    capability: "chat".to_owned(),
+                    run_origin: Some("voice_narration".to_owned()),
+                    has_routine_origin: false,
+                    model_override: Some(model_id),
+                    voice_stream: None,
+                    preview_publisher: None,
+                }))
+            } else {
+                None
+            };
+            agent_loop = agent_loop.with_voice_tool_narrator(Arc::new(SlowToolVoiceNarrator::new(
+                VoiceSpeechStreamContext::new(
+                    sid,
+                    voice_turn_id.clone(),
+                    req.run_id,
+                    req.bot_id,
+                    format!("narration:{}", req.run_id),
+                    cb_url,
+                    voice_callback_token,
+                ),
+                narration_provider,
+            )));
+        }
             ]
         });
         let digest_policy = apply_voice_digest_isolation(request_source, &candidate_tools);
@@ -1240,7 +1449,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .or_else(|| self.control_token.clone());
 
         let voice_stream = if voice_speech
-            && let (Some(sid), Some(cb_url)) = (voice_session_id, voice_callback_url)
+            && let (Some(sid), Some(cb_url)) = (voice_session_id, voice_callback_url.clone())
         {
             Some(VoiceSpeechStreamContext::new(
                 sid,
@@ -1249,7 +1458,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 req.bot_id,
                 format!("fallback:{}", req.run_id),
                 cb_url,
-                voice_callback_token,
+                voice_callback_token.clone(),
             ))
         } else {
             None
