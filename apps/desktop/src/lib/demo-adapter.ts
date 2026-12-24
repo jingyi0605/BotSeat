@@ -24,6 +24,8 @@ import type {
   GroupTasksSummaryView,
   RoutineExecutionView,
   UpdateBotInput,
+  BrowserNetworkEgressView,
+  BrowserNetworkQualityView,
   CalendarFeedConfig,
   CalendarFeedRecord,
   CalendarSyncAccountRecord,
@@ -35,6 +37,8 @@ import type {
   CloudComputerTelemetryItem,
   ComposioAppSummary,
   ComposioInitiateResult,
+  ComputerDisplayConfigView,
+  ComputerNetworkPolicyMode,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
   ConnectedInferenceProvider,
@@ -3471,6 +3475,22 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   // ---- First-run onboarding (in-memory, personal space only) ----
 
+  async screenClipboard(
+    _botId: string,
+    input: {
+      operation: "copy" | "paste" | "cut";
+      text?: string;
+      controlId?: string;
+      generation?: number;
+    },
+  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }> {
+    return {
+      operation: input.operation,
+      text: input.text ?? "",
+      selectionOwnerAlive: true,
+    };
+  }
+
   private demoInference: InferenceSelection | null = null;
 
   private assertPersonalModelSurface() {
@@ -3763,16 +3783,24 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   ];
 
   private demoBrowserNetwork: BrowserNetworkConfigView = {
-    mode: "direct",
+    mode: "ranked",
     sourceOrder: ["server"],
     revision: 1,
     byComputer: {},
-    runtime: { activeSource: "server" },
+    devices: [],
+    runtime: {
+      state: "server",
+      activeMachineId: null,
+      routeEpoch: "demo-epoch-1",
+      ipv4Ready: true,
+      ipv6Ready: false,
+      sources: [{ id: "server", online: true, applied: true, leased: true }],
+    },
   };
 
   private demoNetworkPolicy: ComputerNetworkPolicyView = {
-    mode: "block_private",
-    rules: [{ host: "10.0.0.10", port: 8080, note: "Internal Git" }],
+    mode: "lan",
+    rules: [{ cidr: "10.0.0.10/32", portStart: 8080, portEnd: 8080, description: "Internal Git" }],
     revision: 1,
   };
 
@@ -3827,6 +3855,17 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   private demoUpdateChannel: "stable" | "beta" = "stable";
 
   private demoWebProvidersFull: WebProvidersFullView = {
+    runtime: {
+      state: "applied",
+      appliedRevision: 1,
+      modelEndpointCount: 0,
+      error: null,
+    },
+  };
+
+  private demoComputerDisplay: ComputerDisplayConfigView = {
+    width: 1400,
+    height: 900,
     enterpriseManaged: false,
     search: { strategy: "failover", providers: ["tavily"], selected: "tavily", cursor: 0 },
     fetch: { strategy: "failover", providers: ["builtin"], selected: "builtin", cursor: 0 },
@@ -4147,7 +4186,8 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       controlToken?: string;
       browserProfileMode?: "shared" | "isolated";
       isDefault?: boolean;
-      notes?: string;
+      notes?: string | null;
+      viewerPortBase?: number | null;
     },
   ): Promise<ExecutionEnvironmentView> {
     if (patch.isDefault) {
@@ -4215,13 +4255,19 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async patchComputerNetworkPolicy(patch: {
-    mode: string;
+    mode: ComputerNetworkPolicyMode;
     rules: ComputerNetworkPolicyRule[];
   }): Promise<ComputerNetworkPolicyView> {
     this.demoNetworkPolicy = {
       mode: patch.mode,
       rules: patch.rules,
-      revision: this.demoNetworkPolicy.revision + 1,
+      revision: nextRev,
+      runtime: {
+        state: "applied",
+        appliedRevision: nextRev,
+        modelEndpointCount: 0,
+        error: null,
+      },
     };
     return structuredClone(this.demoNetworkPolicy);
   }
@@ -4265,6 +4311,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
       if (r.id !== id) return r;
       found = { ...r, ...patch };
       return found;
+    viewerPortBase?: number | null;
     });
     if (!found) throw new Error("Rule not found");
     return structuredClone(found);
@@ -4276,6 +4323,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async listCalendarFeeds(): Promise<CalendarFeedRecord[]> {
     return structuredClone(this.demoCalFeeds);
+      viewerPortBase: input.viewerPortBase ?? null,
   }
 
   async createCalendarFeed(name: string): Promise<CalendarFeedRecord> {
@@ -4356,6 +4404,29 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     return { channel: this.demoUpdateChannel };
   }
 
+  async probeBrowserNetworkEgress(): Promise<BrowserNetworkEgressView> {
+    return {
+      ip: "203.0.113.42",
+      location: "Tokyo, Japan",
+      country: "Japan",
+      city: "Tokyo",
+      latencyMs: 38,
+      cached: false,
+      epoch: this.demoBrowserNetwork.runtime?.routeEpoch ?? "demo-epoch-1",
+    };
+  }
+
+  async probeBrowserNetworkQuality(): Promise<BrowserNetworkQualityView> {
+    return {
+      latencyMs: 24,
+      medianLatencyMs: 24,
+      downloadMbps: 128.4,
+      uploadMbps: 42.6,
+      cached: false,
+      epoch: this.demoBrowserNetwork.runtime?.routeEpoch ?? "demo-epoch-1",
+    };
+  }
+
   async putUpdateChannel(channel: "stable" | "beta"): Promise<{ channel: "stable" | "beta" }> {
     this.demoUpdateChannel = channel;
     return { channel };
@@ -4364,6 +4435,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   async getSystemActivity(): Promise<SystemActivityView> {
     return {
       activeRuns: 1,
+    const nextRev = this.demoNetworkPolicy.revision + 1;
       activeRounds: 0,
       queuedJobs: 2,
       busy: true,
@@ -4372,6 +4444,18 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async getAutomationWebhookPublicUrl(): Promise<AutomationWebhookPublicUrlView> {
+  async getComputerDisplay(): Promise<ComputerDisplayConfigView> {
+    return structuredClone(this.demoComputerDisplay);
+  }
+
+  async saveComputerDisplay(input: {
+    width: number;
+    height: number;
+  }): Promise<ComputerDisplayConfigView> {
+    this.demoComputerDisplay = { width: input.width, height: input.height };
+    return structuredClone(this.demoComputerDisplay);
+  }
+
     return structuredClone(this.demoWebhookUrl);
   }
 

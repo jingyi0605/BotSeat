@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Hand, Maximize2, Minimize2, Monitor, RefreshCw, Undo2 } from "lucide-react";
+import { ClipboardCopy, ClipboardPaste, Hand, Maximize2, Minimize2, Monitor, RefreshCw, Undo2 } from "lucide-react";
 import { Badge, Button, IconButton, Spinner } from "../../components/ui";
 import { Tooltip } from "../../components/ui/Tooltip";
 import { translate, translateVars, type AppMessageKey } from "../../i18n";
@@ -218,6 +218,8 @@ export function VncTakeoverView({
   const [detail, setDetail] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [clipNotice, setClipNotice] = useState<string | null>(null);
+  const [clipBusy, setClipBusy] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const grantRef = useRef<ControlGrant | null>(null);
@@ -350,6 +352,68 @@ export function VncTakeoverView({
       setPending(false);
     }
   };
+
+  const copyFromBox = useCallback(async () => {
+    if (!api?.screenClipboard || !grant || clipBusy) return;
+    setClipBusy(true);
+    setError(null);
+    try {
+      const res = await api.screenClipboard(botId, {
+        operation: "copy",
+        controlId: grant.controlId,
+        generation: grant.generation,
+      });
+      if (res.text && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(res.text);
+      }
+      setClipNotice(t("vncCopiedNotice"));
+      window.setTimeout(() => setClipNotice(null), 2200);
+    } catch (err) {
+      setError((err as Error)?.message || t("vncClipboardFailed"));
+    } finally {
+      setClipBusy(false);
+    }
+  }, [api, botId, clipBusy, grant, locale]);
+
+  const pasteToBox = useCallback(
+    async (explicitText?: string) => {
+      if (!api?.screenClipboard || !grant || clipBusy) return;
+      setClipBusy(true);
+      setError(null);
+      try {
+        const text =
+          explicitText ??
+          (navigator.clipboard?.readText ? await navigator.clipboard.readText() : "");
+        if (!text) return;
+        await api.screenClipboard(botId, {
+          operation: "paste",
+          text,
+          controlId: grant.controlId,
+          generation: grant.generation,
+        });
+        setClipNotice(t("vncPastedNotice"));
+        window.setTimeout(() => setClipNotice(null), 2500);
+      } catch (err) {
+        setError((err as Error)?.message || t("vncClipboardFailed"));
+      } finally {
+        setClipBusy(false);
+      }
+    },
+    [api, botId, clipBusy, grant, locale],
+  );
+
+  // Sync local clipboard on paste events while holding fullscreen human control.
+  useEffect(() => {
+    if (!fullscreen || !grant || !api?.screenClipboard) return;
+    const onPaste = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) {
+        void pasteToBox(text);
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [api, fullscreen, grant, pasteToBox]);
 
   const statusBadge = (
     <Badge
@@ -501,7 +565,38 @@ export function VncTakeoverView({
                   </div>
                 </div>
               </div>
+              {clipNotice ? (
+                <span className="hidden md:inline max-w-[200px] truncate text-micro text-emerald-600 dark:text-emerald-400">
+                  {clipNotice}
+                </span>
+              ) : null}
               {statusBadge}
+              {controlling && api?.screenClipboard ? (
+                <>
+                  <Tooltip content={t("vncCopyFromBox")}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={clipBusy}
+                      leftIcon={<ClipboardCopy strokeWidth={1.75} />}
+                      onClick={() => void copyFromBox()}
+                    >
+                      <span className="hidden md:inline">{t("vncCopyFromBox")}</span>
+                    </Button>
+                  </Tooltip>
+                  <Tooltip content={t("vncPasteToBox")}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={clipBusy}
+                      leftIcon={<ClipboardPaste strokeWidth={1.75} />}
+                      onClick={() => void pasteToBox()}
+                    >
+                      <span className="hidden md:inline">{t("vncPasteToBox")}</span>
+                    </Button>
+                  </Tooltip>
+                </>
+              ) : null}
               {controlButton}
               <Tooltip content={t("vncExitFullscreen")}>
                 <IconButton
@@ -519,7 +614,7 @@ export function VncTakeoverView({
                 {error}
               </p>
             )}
-            <main className="flex min-h-0 flex-1 items-center justify-center p-3 sm:p-5 [container-type:size]">
+            <main className="relative flex min-h-0 flex-1 items-center justify-center p-3 sm:p-5 [container-type:size]">
               <div
                 className="bs-vnc-viewer-screen"
                 data-controlling={controlling || undefined}

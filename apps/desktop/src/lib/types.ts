@@ -1955,17 +1955,26 @@ export interface BrowserNetworkConfigView {
   sourceOrder: string[];
   revision: number;
   byComputer?: Record<string, string[]>;
-  runtime?: Record<string, unknown>;
+  devices?: BrowserNetworkDeviceView[];
+  runtime?: BrowserNetworkRuntimeView;
 }
 
 export interface ComputerNetworkPolicyRule {
-  host: string;
-  port: number;
-  note?: string;
+  cidr: string;
+  portStart: number;
+  portEnd: number;
+  description?: string | null;
+}
+
+export interface ComputerNetworkPolicyRuntimeView {
+  state: "applied" | "applying" | "pending" | "error" | "unavailable" | string;
+  appliedRevision?: number | null;
+  modelEndpointCount?: number | null;
+  error?: string | null;
 }
 
 export interface ComputerNetworkPolicyView {
-  mode: "block_private" | "allow_private" | string;
+  mode: ComputerNetworkPolicyMode;
   rules: ComputerNetworkPolicyRule[];
   revision: number;
 }
@@ -2170,6 +2179,7 @@ export interface BotMemoryUpdateInput {
 export interface BotMemoryMutationResult {
   memory?: BotMemoryEntry;
   duplicate?: boolean;
+  viewerPortBase?: number | null;
   snapshotId?: string | null;
 }
 
@@ -2197,15 +2207,64 @@ export interface BotMemorySnapshotSummary {
   seq: number;
   kind: "rolling" | "pre_curation" | string;
   source: string;
+export interface BrowserNetworkDeviceView {
+  machineId: string;
+  label: string;
+  connected: boolean;
+  enabled: boolean;
+  sharingAllowed: boolean;
+  working: boolean;
+}
+
+export interface BrowserNetworkRuntimeView {
+  state?: string;
+  activeMachineId?: string | null;
+  routeEpoch?: string;
+  streamWindow?: number;
+  ipv4Ready?: boolean;
+  ipv6Ready?: boolean;
+  sources?: Array<{
+    id: string;
+    online: boolean;
+    applied: boolean;
+    leased: boolean;
+  }>;
+}
+
   factCount: number;
   changes: MemorySnapshotChange[];
   createdAt: string;
+  machineId?: string | null;
   expiresAt?: string | null;
 }
 
 export interface BotMemorySnapshotDetail extends BotMemorySnapshotSummary {
   facts: MemorySnapshotFact[];
   currentActiveFacts: MemorySnapshotFact[];
+export interface BrowserNetworkEgressView {
+  ip: string;
+  location: string;
+  city?: string | null;
+  country?: string | null;
+  isp?: string | null;
+  latencyMs?: number | null;
+  secondaryReachable?: boolean;
+  cached?: boolean;
+  epoch?: string | null;
+}
+
+export interface BrowserNetworkQualityView {
+  latencyMs: number;
+  medianLatencyMs?: number;
+  latenciesMs?: number[];
+  downloadMbps: number;
+  uploadMbps: number;
+  cached?: boolean;
+  epoch?: string | null;
+}
+
+export type ComputerNetworkPolicyMode = "lan" | "allowlist";
+
 }
 
 export interface BotMemoryCurationView {
@@ -2216,6 +2275,12 @@ export interface BotMemoryCurationView {
   nextRunAt?: string | null;
   activeRunId?: string | null;
   lastRunAt?: string | null;
+  runtime?: ComputerNetworkPolicyRuntimeView | null;
+}
+
+export interface ComputerDisplayConfigView {
+  width: number;
+  height: number;
   lastSkipReason?: string | null;
   lastError?: string | null;
 }

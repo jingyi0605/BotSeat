@@ -18,6 +18,8 @@ import type {
   BotMemoryUpdateInput,
   BrowserNetworkConfigView,
   CreateOrUpdateRoutineInput,
+  BrowserNetworkEgressView,
+  BrowserNetworkQualityView,
   GroupCoordinationUpdateInput,
   GroupTasksSummaryView,
   MemorySnapshotChange,
@@ -42,6 +44,8 @@ import type {
   ComposioInitiateResult,
   ComputerNetworkPolicyRule,
   ComputerNetworkPolicyView,
+  ComputerDisplayConfigView,
+  ComputerNetworkPolicyMode,
   ConnectedInferenceProvider,
   ConnectComposioInput,
   ConnectInferenceProviderInput,
@@ -787,6 +791,15 @@ export interface WorkspaceApi {
   // Complete Settings Modal APIs (wired to real botseat-server routes)
   getTimeZone?(): Promise<UserTimeZoneView>;
   patchTimeZone?(patch: {
+  screenClipboard?(
+    botId: string,
+    input: {
+      operation: "copy" | "paste" | "cut";
+      text?: string;
+      controlId?: string;
+      generation?: number;
+    },
+  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }>;
     detectedTimeZone?: string;
     overrideTimeZone?: string | null;
   }): Promise<UserTimeZoneView>;
@@ -851,27 +864,32 @@ export interface WorkspaceApi {
       controlToken?: string;
       browserProfileMode?: "shared" | "isolated";
       isDefault?: boolean;
-      notes?: string;
+      notes?: string | null;
+      viewerPortBase?: number | null;
     },
   ): Promise<ExecutionEnvironmentView>;
-  deleteExecutionEnvironment?(id: string): Promise<void>;
+  deleteExecutionEnvironment?(
+    id: string,
+    opts?: { reassignToDefault?: boolean },
+  ): Promise<void>;
   testExecutionEnvironment?(id: string): Promise<ExecutionEnvironmentTestResult>;
   getExecutionEnvironmentsTelemetry?(): Promise<{ items: CloudComputerTelemetryItem[] }>;
   // Server-persisted sidebar layout (pins + sections), shared by every client of the account
   getSidebarLayout?(): Promise<SidebarLayoutSaved>;
   saveSidebarLayout?(write: SidebarLayoutWrite): Promise<SidebarLayoutSaved>;
-  getBrowserNetworkSettings?(): Promise<BrowserNetworkConfigView>;
+  getBrowserNetworkSettings?(computerId?: string): Promise<BrowserNetworkConfigView>;
   patchBrowserNetworkSettings?(patch: {
     mode?: string;
     sourceOrder?: string[];
     expectedRevision?: number;
+    viewerPortBase?: number | null;
     computerId?: string;
   }): Promise<BrowserNetworkConfigView>;
   retryBrowserNetwork?(): Promise<BrowserNetworkConfigView>;
   getComputerNetworkPolicy?(computerId?: string): Promise<ComputerNetworkPolicyView>;
   patchComputerNetworkPolicy?(patch: {
     computerId?: string;
-    mode: string;
+    mode: ComputerNetworkPolicyMode;
     rules: ComputerNetworkPolicyRule[];
     expectedRevision: number;
   }): Promise<ComputerNetworkPolicyView>;
@@ -886,11 +904,14 @@ export interface WorkspaceApi {
     id: string,
     patch: {
       name?: string;
+    machineId?: string | null;
       routineId?: string | null;
       botId?: string | null;
       sourceKind?: string | null;
       enabled?: boolean;
     },
+  probeBrowserNetworkEgress?(computerId?: string): Promise<BrowserNetworkEgressView>;
+  probeBrowserNetworkQuality?(computerId?: string): Promise<BrowserNetworkQualityView>;
   ): Promise<OutcomeAutoAcceptRuleView>;
   deleteOutcomeAutoAcceptRule?(id: string): Promise<void>;
   listCalendarFeeds?(): Promise<CalendarFeedRecord[]>;
@@ -898,6 +919,12 @@ export interface WorkspaceApi {
   deleteCalendarFeed?(id: string): Promise<void>;
   listCalendarSyncAccounts?(): Promise<CalendarSyncAccountRecord[]>;
   createCalendarSyncAccount?(label: string): Promise<CalendarSyncAccountRecord>;
+  getComputerDisplay?(computerId?: string): Promise<ComputerDisplayConfigView>;
+  saveComputerDisplay?(input: {
+    width: number;
+    height: number;
+    computerId?: string;
+  }): Promise<ComputerDisplayConfigView>;
   deleteCalendarSyncAccount?(id: string): Promise<void>;
   getSystemVersion?(): Promise<SystemVersionView>;
   getSystemUpdate?(): Promise<ServerUpdateView>;
@@ -3042,6 +3069,21 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     enabled: boolean;
     provider: string;
     baseUrl?: string | null;
+  async screenClipboard(
+    botId: string,
+    input: {
+      operation: "copy" | "paste" | "cut";
+      text?: string;
+      controlId?: string;
+      generation?: number;
+    },
+  ): Promise<{ operation: string; text: string; selectionOwnerAlive: boolean }> {
+    return this.request<{ operation: string; text: string; selectionOwnerAlive: boolean }>(
+      `/api/v0/bots/${encodeURIComponent(botId)}/screen/clipboard`,
+      { method: "POST", body: JSON.stringify(input) },
+    );
+  }
+
     model: string;
     language: string;
     apiKey?: string | null;
@@ -3096,10 +3138,20 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async listExecutionEnvironments(): Promise<{ computers: ExecutionEnvironmentView[] }> {
     const raw = await this.request<{
-      computers?: ExecutionEnvironmentView[];
-      items?: ExecutionEnvironmentView[];
+      computers?: Array<ExecutionEnvironmentView & { baseUrl?: string; role?: string }>;
+      environments?: Array<ExecutionEnvironmentView & { baseUrl?: string; role?: string }>;
+      items?: Array<ExecutionEnvironmentView & { baseUrl?: string; role?: string }>;
     }>("/api/v0/execution-environments", { method: "GET" });
-    return { computers: raw.computers ?? raw.items ?? [] };
+    const list = raw.computers ?? raw.environments ?? raw.items ?? [];
+    return {
+      computers: list.map((item) => ({
+        ...item,
+        status: item.status ?? item.lifecycleState,
+        endpointUrl: item.endpointUrl ?? item.baseUrl ?? null,
+        isDefault: item.isDefault ?? item.role === "default",
+        boundBotCount: item.boundBotCount ?? 0,
+      })),
+    };
   }
 
   async createExecutionEnvironment(input: {
@@ -3124,7 +3176,8 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       controlToken?: string;
       browserProfileMode?: "shared" | "isolated";
       isDefault?: boolean;
-      notes?: string;
+      notes?: string | null;
+      viewerPortBase?: number | null;
     },
   ): Promise<ExecutionEnvironmentView> {
     return this.request<ExecutionEnvironmentView>(
@@ -3133,10 +3186,17 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
   }
 
-  async deleteExecutionEnvironment(id: string): Promise<void> {
-    await this.request<unknown>(`/api/v0/execution-environments/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
+  async deleteExecutionEnvironment(
+    id: string,
+    opts?: { reassignToDefault?: boolean },
+  ): Promise<void> {
+    const query = opts?.reassignToDefault ? "?reassignToDefault=true" : "";
+    await this.request<unknown>(
+      `/api/v0/execution-environments/${encodeURIComponent(id)}${query}`,
+      {
+        method: "DELETE",
+      },
+    );
   }
 
   async testExecutionEnvironment(id: string): Promise<ExecutionEnvironmentTestResult> {
@@ -3165,10 +3225,14 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     });
   }
 
-  async getBrowserNetworkSettings(): Promise<BrowserNetworkConfigView> {
-    return this.request<BrowserNetworkConfigView>("/api/v0/server-settings/browser-network", {
-      method: "GET",
-    });
+  async getBrowserNetworkSettings(computerId?: string): Promise<BrowserNetworkConfigView> {
+    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
+    return this.request<BrowserNetworkConfigView>(
+      `/api/v0/server-settings/browser-network${query}`,
+      {
+        method: "GET",
+      },
+    );
   }
 
   async patchBrowserNetworkSettings(patch: {
@@ -3184,8 +3248,23 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async retryBrowserNetwork(): Promise<BrowserNetworkConfigView> {
-    return this.request<BrowserNetworkConfigView>(
-      "/api/v0/server-settings/browser-network/retry",
+    return this.request<BrowserNetworkConfigView>("/api/v0/server-settings/browser-network/retry", {
+      method: "POST",
+    });
+  }
+
+  async probeBrowserNetworkEgress(computerId?: string): Promise<BrowserNetworkEgressView> {
+    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
+    return this.request<BrowserNetworkEgressView>(
+      `/api/v0/server-settings/browser-network/egress${query}`,
+      { method: "POST" },
+    );
+  }
+
+  async probeBrowserNetworkQuality(computerId?: string): Promise<BrowserNetworkQualityView> {
+    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
+    return this.request<BrowserNetworkQualityView>(
+      `/api/v0/server-settings/browser-network/quality${query}`,
       { method: "POST" },
     );
   }
@@ -3200,7 +3279,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async patchComputerNetworkPolicy(patch: {
     computerId?: string;
-    mode: string;
+    mode: ComputerNetworkPolicyMode;
     rules: ComputerNetworkPolicyRule[];
     expectedRevision: number;
   }): Promise<ComputerNetworkPolicyView> {
@@ -3416,6 +3495,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     return this.request<WebProvidersFullView>("/api/v0/server-settings/web-providers", {
       method: "PATCH",
       body: JSON.stringify(patch),
+    viewerPortBase?: number | null;
     });
   }
 
@@ -3480,6 +3560,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     if (rootId) qs.set("rootId", rootId);
     return `${this.baseUrl}/api/plugin-connections/${encodeURIComponent(connectionId)}/storage/thumbnail?${qs.toString()}`;
   }
+    machineId?: string | null;
 
   async fetchStorageThumbnailBlobUrl(
     connectionId: string,
@@ -3517,6 +3598,26 @@ export class HttpWorkspaceApi implements WorkspaceApi {
         signal,
       },
     );
+  async getComputerDisplay(computerId?: string): Promise<ComputerDisplayConfigView> {
+    const query = computerId ? `?computerId=${encodeURIComponent(computerId)}` : "";
+    return this.request<ComputerDisplayConfigView>(
+      `/api/v0/server-settings/computer-display${query}`,
+      { method: "GET" },
+    );
+  }
+
+  async saveComputerDisplay(input: {
+    width: number;
+    height: number;
+    computerId?: string;
+  }): Promise<ComputerDisplayConfigView> {
+    const query = input.computerId ? `?computerId=${encodeURIComponent(input.computerId)}` : "";
+    return this.request<ComputerDisplayConfigView>(
+      `/api/v0/server-settings/computer-display${query}`,
+      { method: "PUT", body: JSON.stringify(input) },
+    );
+  }
+
   }
 
   async getStorageBotAccess(connectionId: string): Promise<StorageBotAccessSnapshot> {
