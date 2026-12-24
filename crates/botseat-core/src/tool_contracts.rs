@@ -387,6 +387,7 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "CreateChannel",
     "CreateTodo",
     "DisconnectChannel",
+    "DraftExternalMessage",
     "GetMcpServerStatus",
     "GetPlugin",
     "GetTokenUsage",

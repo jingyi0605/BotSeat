@@ -387,6 +387,45 @@ pub async fn connect_connection(
         }
     }
 
+    // Spec 010.3: Probe real native IMAP login for built-in email connections (unless HTTP gateway test mode)
+    if conn.plugin_key == "email"
+        && resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), &secrets).is_none()
+        && !email_uses_http_gateway(&cfg)
+    {
+        let empty = json!({});
+        let values = cfg.get("values").unwrap_or(&empty);
+        if let Err(err) = dispatch_builtin_connector_tool(
+            "email",
+            "verify_connection",
+            &json!({}),
+            values,
+            &secrets,
+        )
+        .await
+        {
+            let mut secret_vals: Vec<&str> = Vec::new();
+            if let Some(pw) = secrets
+                .get("EMAIL_PASSWORD")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                secret_vals.push(pw);
+            }
+            let safe_msg = redact_text(err.message(), &secret_vals);
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &cfg,
+                    None,
+                    Some(&safe_msg),
+                )
+                .await;
+            let safe_err = replace_core_error_message(err, safe_msg);
+            return Err(ApiError::from(safe_err));
+        }
+    }
+
     // If HTTP MCP endpoint is configured (explicitly or via built-in manifest endpoint with credentials),
     // run real initialize + tools/list probe and persist Error/NeedsAuth status on failure.
     if let Some(endpoint) = resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), &secrets) {
@@ -627,6 +666,44 @@ pub async fn test_connection(
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
+    if conn.plugin_key == "email"
+        && resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets).is_none()
+        && !email_uses_http_gateway(&conn.config)
+    {
+        let empty = json!({});
+        let values = conn.config.get("values").unwrap_or(&empty);
+        if let Err(err) = dispatch_builtin_connector_tool(
+            "email",
+            "verify_connection",
+            &json!({}),
+            values,
+            &secrets,
+        )
+        .await
+        {
+            let mut secret_vals: Vec<&str> = Vec::new();
+            if let Some(pw) = secrets
+                .get("EMAIL_PASSWORD")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                secret_vals.push(pw);
+            }
+            let safe_msg = redact_text(err.message(), &secret_vals);
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &conn.config,
+                    None,
+                    Some(&safe_msg),
+                )
+                .await;
+            let safe_err = replace_core_error_message(err, safe_msg);
+            return Err(ApiError::from(safe_err));
+        }
+    }
+
     if let Some(endpoint) = resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets) {
         let headers = build_http_mcp_headers(&secrets);
         let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
@@ -1283,12 +1360,28 @@ pub async fn invoke_plugin_tool(
     } else {
         // Real built-in connector dispatch (ZERO fake success stubs!)
         let empty_values = json!({});
-        let values = conn.config.get("values").unwrap_or(&empty_values);
+        let raw_values = conn.config.get("values").unwrap_or(&empty_values);
+        let enriched_values = if conn.plugin_key == "email" {
+            let mut out = if raw_values.is_object() {
+                raw_values.clone()
+            } else {
+                json!({})
+            };
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "BOTSEAT_PLUGIN_ACCOUNT_ID".to_owned(),
+                    json!(conn.id.to_string()),
+                );
+            }
+            out
+        } else {
+            raw_values.clone()
+        };
         dispatch_builtin_connector_tool(
             &conn.plugin_key,
             &req.tool_name,
             &req.arguments,
-            values,
+            &enriched_values,
             &secrets,
         )
         .await
@@ -1706,17 +1799,52 @@ fn resolve_http_mcp_endpoint(
     None
 }
 
+fn replace_core_error_message(
+    mut err: botseat_core::CoreError,
+    safe_msg: String,
+) -> botseat_core::CoreError {
+    match &mut err {
+        botseat_core::CoreError::Validation { message, .. }
+        | botseat_core::CoreError::Unauthorized { message, .. }
+        | botseat_core::CoreError::Forbidden { message, .. }
+        | botseat_core::CoreError::NotFound { message, .. }
+        | botseat_core::CoreError::Conflict { message, .. }
+        | botseat_core::CoreError::Unprocessable { message, .. }
+        | botseat_core::CoreError::UpgradeRequired { message, .. }
+        | botseat_core::CoreError::Unavailable { message, .. } => {
+            *message = safe_msg;
+        }
+    }
+    err
+}
+
 async fn load_connector_def(
     repo: &Spec010PluginRepo,
     plugin_key: &str,
 ) -> Option<PluginConnectorDef> {
+    if let Some(conn) =
+        find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+    {
+        return Some(conn);
+    }
     if let Ok(Some(inst)) = repo.get_installation(plugin_key).await
         && let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest)
         && let Some(conn) = manifest.connections.into_iter().next()
     {
         return Some(conn);
     }
-    find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+    None
+}
+
+pub(crate) fn email_uses_http_gateway(cfg: &Value) -> bool {
+    let Some(values) = cfg.get("values").and_then(Value::as_object) else {
+        return false;
+    };
+    values
+        .get("SMTP_GATEWAY_URL")
+        .or_else(|| values.get("SMTP_SERVER"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
 }
 
 pub(crate) fn validate_bitwarden_url(raw_url: &str, allow_local_test_http: bool) -> ApiResult<()> {

@@ -11,6 +11,7 @@ path = "src/bin/botseat-connector.rs"
 
 [dependencies]
 aes = { workspace = true }
+async-imap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 botseat-core = { workspace = true }
@@ -19,12 +20,16 @@ chrono = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+lettre = { workspace = true }
+mail-builder = { workspace = true }
+mail-parser = { workspace = true }
 percent-encoding = { workspace = true }
 quick-xml = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
+rustls = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
@@ -33,9 +38,11 @@ sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+webpki-roots = { workspace = true }
 yaml-rust2 = { workspace = true }
 zip = { workspace = true }
 

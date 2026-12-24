@@ -966,6 +966,7 @@ impl WorkerRuntime {
         match self.plugin_coordinator.run_periodic_pass().await {
             Ok(report) => {
                 if report.notifications_delivered > 0
+                    || report.event_routines_triggered > 0
                     || report.work_connections_synced > 0
                     || report.inbound_bindings_polled > 0
                 {

@@ -180,6 +180,7 @@ async fn feishu_dingtalk_and_email_connectors_e2e() {
         to: vec!["client@example.com".into()],
         subject: "Hi".into(),
         body: "Body".into(),
+        ..Default::default()
     };
     assert_eq!(
         email.verify_draft_route(&bad_draft).unwrap_err().code(),
@@ -191,6 +192,7 @@ async fn feishu_dingtalk_and_email_connectors_e2e() {
         to: vec!["client@example.com".into()],
         subject: "Report".into(),
         body: "Ready".into(),
+        ..Default::default()
     };
     let sent = email
         .send_reviewed_email("call-mail-1", &good_draft)

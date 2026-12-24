@@ -5219,6 +5219,210 @@ pub async fn post_internal_tool_call(
             })))
         }
 
+        "DraftExternalMessage" => {
+            if matches!(
+                effective_origin.as_deref(),
+                Some("routine" | "automation" | "curation" | "voice_digest_silent")
+            ) {
+                return Err(ApiError::forbidden(
+                    "draft_background_forbidden",
+                    "Background routines cannot post DraftExternalMessage cards directly; call WakeParent instead.",
+                ));
+            }
+            let platform = req
+                .arguments
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if platform != "email" {
+                return Err(ApiError::bad_request(
+                    "unsupported_draft_platform",
+                    format!(
+                        "DraftExternalMessage currently supports platform 'email', got '{platform}'"
+                    ),
+                ));
+            }
+            let body = req
+                .arguments
+                .get("body")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_draft", "DraftExternalMessage requires body")
+                })?
+                .to_owned();
+            let subject = req
+                .arguments
+                .get("subject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let to: Vec<String> = req
+                .arguments
+                .get("to")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if to.is_empty() {
+                return Err(ApiError::bad_request(
+                    "invalid_draft_recipients",
+                    "DraftExternalMessage requires at least one recipient in 'to'",
+                ));
+            }
+            let cc: Vec<String> = req
+                .arguments
+                .get("cc")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let provider_id = req
+                .arguments
+                .get("providerIdentifier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let plugins_repo = Spec010PluginRepo::new(state.pool.clone());
+            let email_conns = plugins_repo.list_connections(Some("email")).await?;
+            let requested_from = req
+                .arguments
+                .get("from")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            let matched_conn = email_conns
+                .into_iter()
+                .filter(|c| c.status == PluginConnectionStatus::Ready)
+                .filter(
+                    |c| match c.config.get("ownerUserId").and_then(Value::as_str) {
+                        Some(owner) if !owner.is_empty() => owner == bot.owner_user_id,
+                        _ => bot.space_type != SpaceType::Enterprise,
+                    },
+                )
+                .find(|c| {
+                    if let Some(pid) = provider_id {
+                        if c.id.to_string() == pid
+                            || c.account_label.eq_ignore_ascii_case(pid)
+                            || c.plugin_key.eq_ignore_ascii_case(pid)
+                        {
+                            return true;
+                        }
+                        if let Some(addr) = c
+                            .config
+                            .get("values")
+                            .and_then(|v| v.get("EMAIL_ADDRESS"))
+                            .and_then(Value::as_str)
+                            && addr.eq_ignore_ascii_case(pid)
+                        {
+                            return true;
+                        }
+                        return false;
+                    }
+                    if let Some(ref f) = requested_from {
+                        return c
+                            .config
+                            .get("values")
+                            .and_then(|v| v.get("EMAIL_ADDRESS"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|a| a.eq_ignore_ascii_case(f));
+                    }
+                    true
+                })
+                .ok_or_else(|| {
+                    ApiError::conflict(
+                        "draft_unavailable",
+                        "No ready email connection matches providerIdentifier / from",
+                    )
+                })?;
+
+            let from = requested_from.unwrap_or_else(|| {
+                matched_conn
+                    .config
+                    .get("values")
+                    .and_then(|v| v.get("EMAIL_ADDRESS"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            });
+
+            let draft_auth = crate::auth::AuthContext {
+                user_id: bot.owner_user_id.clone(),
+                username: None,
+                session_id: None,
+                source: botseat_core::enums::SessionSource::Local,
+                is_owner: true,
+                explicit_bearer: false,
+                enterprise_id: state.config.space_env.enterprise_id.clone(),
+                space_type: bot.space_type,
+                policy_state: botseat_core::enums::SpacePolicyState::Active,
+                actor_ownership_epoch: Some(bot.ownership_epoch),
+            };
+            let draft_req = crate::plugins::drafts_and_bitwarden::CreateExternalDraftRequest {
+                connection_id: matched_conn.id,
+                bot_id: bot.id,
+                channel_id: req.channel_id,
+                from,
+                to,
+                cc,
+                subject,
+                body,
+                html: req
+                    .arguments
+                    .get("htmlBody")
+                    .or_else(|| req.arguments.get("html"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                reply_to_message_id: req
+                    .arguments
+                    .get("replyToMessageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                forward_message_id: req
+                    .arguments
+                    .get("forwardMessageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                attachments: req
+                    .arguments
+                    .get("attachments")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                wait_for_review: req
+                    .arguments
+                    .get("waitForReview")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                source_call_id: req
+                    .arguments
+                    .get("sourceCallId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            let out = crate::plugins::drafts_and_bitwarden::create_external_draft_core(
+                &state,
+                &draft_auth,
+                draft_req,
+            )
+            .await?;
+            state.wakeup.notify();
+            Ok(Json(out))
+        }
+
         // --------------------------------------------------------------------
         // Enterprise Hub-Governed Templates & Skills (`Spec 011` / `Spec 004.2`)
         // (`SearchEnterpriseTemplates`, `GetEnterpriseTemplate`,

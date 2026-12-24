@@ -2,6 +2,7 @@
 //! Bitwarden per-read approval gate, signed webhooks, and Requirement 9 Platform Leverage.
 
 pub mod connections;
+pub mod dingtalk;
 pub mod drafts_and_bitwarden;
 pub mod lifecycle;
 pub mod managed_snapshot;
@@ -623,6 +624,11 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/plugin-management",
             get(lifecycle::get_plugin_management),
+        )
+        .route(
+            "/api/plugins/dingtalk-workspace/runtime",
+            get(dingtalk::get_dingtalk_workspace_runtime)
+                .post(dingtalk::post_dingtalk_workspace_runtime),
         )
         .route(
             "/api/plugins/composer",

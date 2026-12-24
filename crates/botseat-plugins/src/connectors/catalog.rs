@@ -496,54 +496,107 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
     list.push(PluginManifest {
         schema_version: 1,
         key: "dingtalk-workspace".to_owned(),
-        version: "1.0.0".to_owned(),
+        version: "1.1.0".to_owned(),
         name: PluginLocalizedText {
-            en: "DingTalk Workspace (dws)".to_owned(),
-            zh_cn: Some("钉钉个人工作区".to_owned()),
+            en: "DingTalk Workspace".to_owned(),
+            zh_cn: Some("钉钉工作区".to_owned()),
         },
         description: PluginLocalizedText {
-            en: "Personal DingTalk workspace skills powered by SHA-256 pinned dws CLI".to_owned(),
-            zh_cn: Some("基于 SHA-256 校验锁定 dws CLI 的钉钉个人待办、消息与网盘技能".to_owned()),
+            en: "Use DingTalk as the current authorized user to manage to-dos, messages, Drive files, and documents."
+                .to_owned(),
+            zh_cn: Some(
+                "使用当前已授权的钉钉个人身份管理待办、消息、钉盘文件和文档。".to_owned(),
+            ),
         },
         components: vec![ComponentKind::Skills],
         icon_data_url: None,
         personal_mode_only: false,
         author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
         connections: Vec::new(),
-        skills: vec![PluginSkillDef {
-            slug: "dingtalk-workspace".to_owned(),
-            name: "DingTalk Workspace".to_owned(),
-            description: Some("Read/write DingTalk personal todos, messages, and Drive via dws".to_owned()),
-            path: None,
-            content: Some("# DingTalk Workspace\nUse pinned `dws` CLI with QR OAuth login for todos, messages, and Drive.".to_owned()),
-            agents: Vec::new(),
-        }],
+        skills: vec![
+            PluginSkillDef {
+                slug: "dingtalk-setup".to_owned(),
+                name: "dingtalk-setup".to_owned(),
+                description: Some(
+                    "Install the pinned DingTalk Workspace CLI, manage the selected Computer's login state, import or export a one-time portable auth bundle, and diagnose connection failures."
+                        .to_owned(),
+                ),
+                path: Some("skills/dingtalk-setup/SKILL.md".to_owned()),
+                content: Some(
+                    include_str!("../../plugins/dingtalk-workspace/skills/dingtalk-setup/SKILL.md")
+                        .to_owned(),
+                ),
+                agents: Vec::new(),
+            },
+            PluginSkillDef {
+                slug: "dingtalk-workspace".to_owned(),
+                name: "dingtalk-workspace".to_owned(),
+                description: Some(
+                    "Use the current authorized DingTalk user to query and handle to-dos, messages, personal IM events, Drive files, and DingTalk documents."
+                        .to_owned(),
+                ),
+                path: Some("skills/dingtalk-workspace/SKILL.md".to_owned()),
+                content: Some(
+                    include_str!(
+                        "../../plugins/dingtalk-workspace/skills/dingtalk-workspace/SKILL.md"
+                    )
+                    .to_owned(),
+                ),
+                agents: Vec::new(),
+            },
+        ],
         setup_fields: Vec::new(),
         upstream: None,
-        runtime_assets: vec![RuntimeAssetPin {
-            name: "dws".to_owned(),
-            version: "0.4.2".to_owned(),
-            url: "https://releases.botseat.dev/runtime-assets/dws-0.4.2-linux-amd64.tar.gz".to_owned(),
-            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
-            max_bytes: 50 * 1024 * 1024,
-        }],
+        runtime_assets: vec![
+            RuntimeAssetPin {
+                name: "dws-darwin-arm64".to_owned(),
+                version: "v1.0.68".to_owned(),
+                url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-darwin-arm64.tar.gz".to_owned(),
+                sha256: "f517d980bdaf18bfc8b1ae92707419d8ddcbb876b4565bbf7ef235d7db79a0fb".to_owned(),
+                max_bytes: 50 * 1024 * 1024,
+            },
+            RuntimeAssetPin {
+                name: "dws-darwin-amd64".to_owned(),
+                version: "v1.0.68".to_owned(),
+                url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-darwin-amd64.tar.gz".to_owned(),
+                sha256: "92e49a50147d2295c129962db709ed906b88294d5975b963203eb5f72fd78c75".to_owned(),
+                max_bytes: 50 * 1024 * 1024,
+            },
+            RuntimeAssetPin {
+                name: "dws-linux-arm64".to_owned(),
+                version: "v1.0.68".to_owned(),
+                url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-linux-arm64.tar.gz".to_owned(),
+                sha256: "bdcc2eb51d7c5d29f0dd88a527eab2d54bb3c09f042c721c0adfb5dd641f7556".to_owned(),
+                max_bytes: 50 * 1024 * 1024,
+            },
+            RuntimeAssetPin {
+                name: "dws-linux-amd64".to_owned(),
+                version: "v1.0.68".to_owned(),
+                url: "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli/releases/download/v1.0.68/dws-linux-amd64.tar.gz".to_owned(),
+                sha256: "45be0f60c75a95d1287727ea0bfb8b2257a193106d9b008808813ce2ff167645".to_owned(),
+                max_bytes: 50 * 1024 * 1024,
+            },
+        ],
     });
 
     // 4. Email (IMAP / SMTP)
     list.push(PluginManifest {
         schema_version: 1,
         key: "email".to_owned(),
-        version: "1.0.0".to_owned(),
+        version: "2.0.3".to_owned(),
         name: PluginLocalizedText {
             en: "Email (IMAP/SMTP)".to_owned(),
             zh_cn: Some("邮箱（IMAP/SMTP）".to_owned()),
         },
         description: PluginLocalizedText {
-            en: "IMAP/SMTP email reader, inbox event poller, and owner-reviewed outbound drafts"
+            en: "Give your Bots an inbox over IMAP and SMTP: search threads, read conversations and attachments, reply through review cards, and run routines when mail arrives."
                 .to_owned(),
-            zh_cn: Some("IMAP/SMTP 邮件检索、新邮件事件轮询与经主人审阅的草稿外发".to_owned()),
+            zh_cn: Some(
+                "通过原生 IMAP/SMTP 为机器人提供收件箱：检索线程、阅读对话与附件、经审核卡片回复，并在新邮件到达时触发例程。"
+                    .to_owned(),
+            ),
         },
-        components: vec![ComponentKind::Mcp],
+        components: vec![ComponentKind::Mcp, ComponentKind::Skills],
         icon_data_url: None,
         personal_mode_only: false,
         author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
@@ -556,7 +609,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             args: vec!["email".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
- instructions_i18n: Default::default(),
+                instructions_i18n: Default::default(),
                 fields: vec![
                     field("EMAIL_ADDRESS", "Email Address", true, false),
                     field("EMAIL_PASSWORD", "App Password", true, true),
@@ -600,24 +653,118 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 instructions: None,
             }),
             tools: vec![
-                tool(
-                    "search_mail",
-                    "Search mailbox messages",
-                    ToolRisk::Read,
-                    false,
-                ),
-                tool(
-                    "read_mail",
-                    "Read an email message and attachments",
-                    ToolRisk::Read,
-                    false,
-                ),
-                tool(
-                    "create_draft",
-                    "Save an email draft in mailbox",
-                    ToolRisk::Write,
-                    false,
-                ),
+                PluginToolDef {
+                    name: "ListEmailInboxes".to_owned(),
+                    description: Some(
+                        "List connected email addresses you own for SearchEmailThreads and DraftExternalMessage."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Read,
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    read_only_hint: Some(true),
+                    host_only: false,
+                },
+                PluginToolDef {
+                    name: "SearchEmailThreads".to_owned(),
+                    description: Some(
+                        "Search mailbox conversations and return matching threads, newest activity and best match first."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Read,
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "minLength": 1, "maxLength": 1000 },
+                            "inbox_email": { "type": "string" },
+                            "from_address": { "type": "string" },
+                            "after": { "type": "string" },
+                            "before": { "type": "string" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 25 },
+                            "mode": { "type": "string", "enum": ["hybrid", "keyword", "semantic"] }
+                        },
+                        "required": ["query"]
+                    }),
+                    read_only_hint: Some(true),
+                    host_only: false,
+                },
+                PluginToolDef {
+                    name: "ReadEmailThread".to_owned(),
+                    description: Some(
+                        "Read one email conversation in full, oldest message first, by thread_id without marking mail read."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Read,
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "thread_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                            "max_messages": { "type": "integer", "minimum": 1, "maximum": 50 },
+                            "body_max_chars": { "type": "integer", "minimum": 1, "maximum": 50000 }
+                        },
+                        "required": ["thread_id"]
+                    }),
+                    read_only_hint: Some(true),
+                    host_only: false,
+                },
+                PluginToolDef {
+                    name: "ReadEmailAttachment".to_owned(),
+                    description: Some(
+                        "Open one email attachment by attachment_id listed by ReadEmailThread."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Read,
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "attachment_id": { "type": "string", "minLength": 1, "maxLength": 32 }
+                        },
+                        "required": ["attachment_id"]
+                    }),
+                    read_only_hint: Some(true),
+                    host_only: false,
+                },
+                PluginToolDef {
+                    name: "create_draft".to_owned(),
+                    description: Some(
+                        "Save an email draft directly in the mailbox Drafts folder (use DraftExternalMessage for owner-reviewed sending)."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Write,
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "to": { "type": "array", "items": { "type": "string" } },
+                            "cc": { "type": "array", "items": { "type": "string" } },
+                            "subject": { "type": "string" },
+                            "body": { "type": "string" },
+                            "html": { "type": "string" }
+                        }
+                    }),
+                    read_only_hint: Some(false),
+                    host_only: false,
+                },
+                PluginToolDef {
+                    name: "send_reviewed_email".to_owned(),
+                    description: Some(
+                        "Host-only: verify and send a reviewed DraftExternalMessage email card."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Write,
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    read_only_hint: Some(false),
+                    host_only: true,
+                },
+                PluginToolDef {
+                    name: "poll_new_mail".to_owned(),
+                    description: Some(
+                        "Host-only: collect new INBOX arrivals for email routine triggers."
+                            .to_owned(),
+                    ),
+                    risk: ToolRisk::Read,
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    read_only_hint: Some(true),
+                    host_only: true,
+                },
             ],
             events: Some(ConnectorEventsDef {
                 source: PluginEventSourceKind::Email,
@@ -635,7 +782,19 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             work_tracking: None,
             storage: None,
         }],
-        skills: Vec::new(),
+        skills: vec![PluginSkillDef {
+            slug: "email-mailbox".to_owned(),
+            name: "email-mailbox".to_owned(),
+            description: Some(
+                "When reading, answering, sending, or searching mail in a connected Email plugin inbox, or setting up a routine that watches one."
+                    .to_owned(),
+            ),
+            path: Some("skills/email-mailbox/SKILL.md".to_owned()),
+            content: Some(
+                include_str!("../../plugins/email/skills/email-mailbox/SKILL.md").to_owned(),
+            ),
+            agents: Vec::new(),
+        }],
         setup_fields: Vec::new(),
         upstream: None,
         runtime_assets: Vec::new(),
@@ -2589,6 +2748,215 @@ pub const FEATURED_PLUGIN_KEYS: &[&str] = &[
     "notion",
     "github",
 ];
+
+/// Usage tip recipe displayed on a plugin detail page that fills the main Bot composer.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUsageTip {
+    pub title: PluginLocalizedText,
+    pub prompt: PluginLocalizedText,
+}
+
+/// Embedded usage tips for built-in plugins (currently `dingtalk-workspace`, matching `OutcomeGo`).
+pub fn builtin_plugin_usage_tips(plugin_key: &str) -> Vec<PluginUsageTip> {
+    if plugin_key != "dingtalk-workspace" {
+        return Vec::new();
+    }
+    vec![
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Review pending to-dos".to_owned(),
+                zh_cn: Some("查看未完成待办".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "List all my unfinished DingTalk to-dos with a brief description of each item, including overdue status, due dates, roles, task IDs, and whether data.complete confirms that all pages were fetched. Do not modify anything.".to_owned(),
+                zh_cn: Some("列出我在钉钉的全部未完成待办，为每条待办提供简短内容描述，并包括逾期状态、截止时间、当前角色、任务 ID，以及说明 data.complete 是否确认已获取全部分页。不修改任何内容。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Plan today’s work".to_owned(),
+                zh_cn: Some("安排今天的工作".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Review my DingTalk to-dos due today and overdue tasks. Suggest a prioritized work plan without changing the tasks.".to_owned(),
+                zh_cn: Some("查看我在钉钉今天到期和已经逾期的待办，给出按优先级排列的工作计划，不修改任务。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Handle an approval".to_owned(),
+                zh_cn: Some("处理审批申请".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Find my pending DingTalk approval applications and summarize the applicant, dates, purpose, and current approval status. Let me choose which application to process.".to_owned(),
+                zh_cn: Some("查找钉钉中待我处理的审批申请，汇总申请人、日期、事由和当前审批状态，让我选择要处理的申请。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Find project documents".to_owned(),
+                zh_cn: Some("查找项目文档".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Search my authorized DingTalk documents and Drive files for [project keyword]. Summarize relevant documents with their original links.".to_owned(),
+                zh_cn: Some("在我有权限的钉钉文档和钉盘文件中搜索[项目关键词]，汇总相关文档并保留原始链接。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Update a document section".to_owned(),
+                zh_cn: Some("修改文档指定章节".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Read this authorized DingTalk document: [document link]. Update [section] with [new content], preserve other content, and read back the changed section to verify it.".to_owned(),
+                zh_cn: Some("读取这篇我有权限的钉钉文档：[文档链接]。将[章节]更新为[新内容]，保留其他内容，并重新读取修改后的章节进行验证。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Turn a document into tasks".to_owned(),
+                zh_cn: Some("从文档提取待办".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Read [DingTalk document link] and draft action items with owners and due dates. Show me the proposed to-dos before creating them.".to_owned(),
+                zh_cn: Some("读取[钉钉文档链接]，整理行动项、负责人和截止日期。在创建钉钉待办前，先展示建议清单。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Export a document".to_owned(),
+                zh_cn: Some("导出文档".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Export [DingTalk document link] to DOCX and provide the resulting file. Keep the original document unchanged.".to_owned(),
+                zh_cn: Some("将[钉钉文档链接]导出为 DOCX 并交付文件，保持原文档不变。".to_owned()),
+            },
+        },
+        PluginUsageTip {
+            title: PluginLocalizedText {
+                en: "Prepare a weekly summary".to_owned(),
+                zh_cn: Some("起草周报".to_owned()),
+            },
+            prompt: PluginLocalizedText {
+                en: "Use my DingTalk to-dos from [date range] and these authorized documents: [document links] to draft a weekly summary of completed work, blockers, and next steps. Show the draft before saving or sending it.".to_owned(),
+                zh_cn: Some("根据我在[日期范围]内的钉钉待办，以及这些有权限的文档：[文档链接]，起草周报，包含已完成工作、阻塞事项和下一步计划。保存或发送前先展示草稿。".to_owned()),
+            },
+        },
+    ]
+}
+
+/// Embedded static package files for built-in plugins that ship shell scripts / reference docs.
+pub fn builtin_plugin_package_files(
+    plugin_key: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut files = std::collections::BTreeMap::new();
+    match plugin_key {
+        "dingtalk-workspace" => {
+            files.insert(
+                "20261115-上游资产清单.json".to_owned(),
+                include_str!("../../plugins/dingtalk-workspace/20261115-上游资产清单.json")
+                    .to_owned(),
+            );
+            files.insert(
+                "LICENSE".to_owned(),
+                include_str!("../../plugins/dingtalk-workspace/LICENSE").to_owned(),
+            );
+            files.insert(
+                "NOTICE".to_owned(),
+                include_str!("../../plugins/dingtalk-workspace/NOTICE").to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/SKILL.md".to_owned(),
+                include_str!("../../plugins/dingtalk-workspace/skills/dingtalk-setup/SKILL.md")
+                    .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/ensure-dws.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/ensure-dws.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/dws.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/dws.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/dws-status.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/dws-status.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/dws-upgrade.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/dws-upgrade.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/dws-logout.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/dws-logout.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/dws-auth-export.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/dws-auth-export.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-setup/scripts/dws-auth-import.sh".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-setup/scripts/dws-auth-import.sh"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-workspace/SKILL.md".to_owned(),
+                include_str!("../../plugins/dingtalk-workspace/skills/dingtalk-workspace/SKILL.md")
+                    .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-workspace/references/20261115-待办操作.md".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-workspace/references/20261115-待办操作.md"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-workspace/references/20261115-消息操作.md".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-workspace/references/20261115-消息操作.md"
+                )
+                .to_owned(),
+            );
+            files.insert(
+                "skills/dingtalk-workspace/references/20261115-文档操作.md".to_owned(),
+                include_str!(
+                    "../../plugins/dingtalk-workspace/skills/dingtalk-workspace/references/20261115-文档操作.md"
+                )
+                .to_owned(),
+            );
+        }
+        "email" => {
+            files.insert(
+                "skills/email-mailbox/SKILL.md".to_owned(),
+                include_str!("../../plugins/email/skills/email-mailbox/SKILL.md").to_owned(),
+            );
+        }
+        _ => {}
+    }
+    files
+}
 
 /// Marketplace category of a plugin key; unknown keys fall back to `custom`.
 pub fn plugin_category(plugin_key: &str) -> &'static str {

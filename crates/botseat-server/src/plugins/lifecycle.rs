@@ -17,8 +17,8 @@ use botseat_core::models::{
 };
 use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::{
-    FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES, builtin_plugin_catalog, find_builtin_manifest,
-    plugin_category,
+    FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES, builtin_plugin_catalog, builtin_plugin_package_files,
+    builtin_plugin_usage_tips, find_builtin_manifest, plugin_category,
 };
 use botseat_plugins::custom_mcp::{
     CustomMcpTransport, ensure_stdio_confirmed, parse_custom_mcp_json,
@@ -243,6 +243,7 @@ fn plugin_card(
     .into_iter()
     .find(|s| statuses.contains(s));
     let storage_def = m.connections.iter().find_map(|c| c.storage.as_ref());
+    let usage_tips = builtin_plugin_usage_tips(&m.key);
     json!({
         "key": m.key,
         "version": m.version,
@@ -265,6 +266,7 @@ fn plugin_card(
         "connected": connection_status == Some(PluginConnectionStatus::Ready),
         "hasStorage": storage_def.is_some(),
         "storageCapabilities": storage_def.map(|s| s.effective_capabilities()),
+        "usageTips": usage_tips,
     })
 }
 
@@ -761,11 +763,13 @@ pub async fn get_plugin_package(
     let inst = repo.get_installation(&key).await?.ok_or_else(|| {
         ApiError::not_found("plugin_not_found", format!("Plugin '{key}' not installed"))
     })?;
+    let files = builtin_plugin_package_files(&inst.plugin_key);
     Ok(Json(json!({
         "pluginKey": inst.plugin_key,
         "version": inst.version,
         "sha256": inst.sha256,
         "manifest": inst.manifest,
+        "files": files,
     })))
 }
 

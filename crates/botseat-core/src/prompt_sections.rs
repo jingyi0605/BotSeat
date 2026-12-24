@@ -16,7 +16,7 @@ const MAX_LCS_CELLS: usize = 250_000;
 pub const MAX_REPLAY_TURNS_PER_EPOCH: usize = 40;
 /// Maximum retained characters per individual tool result stored in `modelReplayLog`
 /// (sized so full `FindTools` namespace responses replay byte-identically without prefix drift).
-pub const MAX_REPLAY_TOOL_OUTPUT_CHARS: usize = 65_536;
+pub const MAX_REPLAY_TOOL_OUTPUT_CHARS: usize = 98_304;
 
 /// Explicit cleared reminder emitted when the user/bot deletes the last active routine.
 pub const AUTOMATION_STATUS_CLEARED: &str = "<system_reminder>\n<automation_status>\nYou currently have no configured routines.\n</automation_status>\n</system_reminder>";

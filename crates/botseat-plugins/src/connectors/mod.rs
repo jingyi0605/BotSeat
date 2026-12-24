@@ -5,6 +5,7 @@ pub mod bitwarden;
 pub mod catalog;
 pub mod comm;
 pub mod dispatcher;
+pub mod email;
 mod locales;
 pub mod notify_shared;
 pub mod productivity;
@@ -12,7 +13,8 @@ pub mod productivity;
 pub use bitwarden::{BitwardenFetchedCredential, BitwardenVaultClient, BitwardenVaultConfig};
 pub use catalog::{
     ALL_BUILTIN_PLUGIN_KEYS, ALL_NOTIFICATION_PLUGIN_KEYS, FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES,
-    builtin_plugin_catalog, find_builtin_manifest, plugin_category, validate_builtin_catalog,
+    PluginUsageTip, builtin_plugin_catalog, builtin_plugin_package_files,
+    builtin_plugin_usage_tips, find_builtin_manifest, plugin_category, validate_builtin_catalog,
 };
 pub use comm::{
     DingTalkClient, EmailConnectorClient, FeishuClient, WechatDiskQueue, WechatIlinkClient,

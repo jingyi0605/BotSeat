@@ -284,6 +284,7 @@ pub fn build_internal_tool_plan_with_frozen(
     }
 
     // Plugin & MCP management (unified under `builtin` namespace)
+    push_builtin("DraftExternalMessage");
     push_builtin("SearchPlugins");
     push_builtin("GetPlugin");
     push_builtin("GetMcpServerStatus");

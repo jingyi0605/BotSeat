@@ -26,7 +26,9 @@ use botseat_core::storage::{
 };
 use botseat_core::{CoreError, DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook};
 use botseat_db::{IdentityRepo, Spec005BotRepo, Spec010PluginRepo};
-use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
+use botseat_plugins::connectors::dispatcher::{
+    builtin_connector_tools, dispatch_builtin_connector_tool,
+};
 use botseat_plugins::connectors::find_builtin_manifest;
 use botseat_plugins::external_messaging::ExternalMessageEnvelope;
 use botseat_plugins::host_gate::{
@@ -42,7 +44,10 @@ use botseat_plugins::manifest::{
     ConnectorStorageDef, PluginConnectorDef, PluginEventSourceKind, PluginManifest, ToolRisk,
     sha256_hex_bytes,
 };
-use botseat_plugins::mcp_client::{DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport};
+use botseat_plugins::mcp_client::{
+    DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpCallResult, McpClientError, McpInitializeResult,
+    McpTransport,
+};
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, OpenApiParsedSpec};
 use botseat_plugins::permission_gate::{ToolGateDecision, ToolPermissionGate, ToolPermissionMode};
 use botseat_plugins::work_tracking::RawExternalWorkSession;
@@ -98,17 +103,97 @@ fn build_http_mcp_client_for_connection(
     Ok(Some(client))
 }
 
+struct BuiltinConnectorTransport {
+    plugin_key: String,
+    values: Value,
+    secrets: Value,
+}
+
+#[async_trait]
+impl McpTransport for BuiltinConnectorTransport {
+    async fn initialize(&self) -> Result<McpInitializeResult, McpClientError> {
+        Ok(McpInitializeResult {
+            protocol_version: "2025-03-26".to_owned(),
+            server_name: Some(format!("botseat-connector:{}", self.plugin_key)),
+            server_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            capabilities: json!({ "tools": {} }),
+        })
+    }
+
+    async fn list_tools(&self) -> Result<Vec<DiscoveredMcpTool>, McpClientError> {
+        builtin_connector_tools(&self.plugin_key)
+            .map_err(|e| McpClientError::Transport(e.message().to_owned()))
+    }
+
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult, McpClientError> {
+        match dispatch_builtin_connector_tool(
+            &self.plugin_key,
+            tool_name,
+            &arguments,
+            &self.values,
+            &self.secrets,
+        )
+        .await
+        {
+            Ok(content) => Ok(McpCallResult {
+                raw: content.clone(),
+                content,
+                is_error: false,
+            }),
+            Err(err) if err.code() == "plugin_tool_not_found" => {
+                Err(McpClientError::MethodNotFound(tool_name.to_owned()))
+            }
+            Err(err) => Err(McpClientError::Transport(format!(
+                "{}: {}",
+                err.code(),
+                err.message()
+            ))),
+        }
+    }
+}
+
+fn build_transport_for_connection(
+    conn: &PluginConnection,
+    secrets: &Value,
+) -> Option<Box<dyn McpTransport>> {
+    if let Ok(Some(http)) = build_http_mcp_client_for_connection(conn, secrets) {
+        return Some(Box::new(http));
+    }
+    if find_builtin_manifest(&conn.plugin_key).is_some() {
+        let values = conn
+            .config
+            .get("values")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        return Some(Box::new(BuiltinConnectorTransport {
+            plugin_key: conn.plugin_key.clone(),
+            values,
+            secrets: secrets.clone(),
+        }));
+    }
+    None
+}
+
 async fn load_connector_def(
     repo: &Spec010PluginRepo,
     plugin_key: &str,
 ) -> Option<PluginConnectorDef> {
+    if let Some(conn) =
+        find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+    {
+        return Some(conn);
+    }
     if let Ok(Some(inst)) = repo.get_installation(plugin_key).await
         && let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest)
         && let Some(conn) = manifest.connections.into_iter().next()
     {
         return Some(conn);
     }
-    find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+    None
 }
 
 /// Real `OutboundTransport` dispatching outbound external messages over configured HTTP MCP
@@ -249,6 +334,7 @@ pub struct Spec010PeriodicPassReport {
     pub outbound_marked_uncertain: u64,
     pub reminders_sent: usize,
     pub event_connections_polled: usize,
+    pub event_routines_triggered: usize,
     pub inbound_bindings_polled: usize,
     pub work_connections_synced: usize,
 }
@@ -264,6 +350,8 @@ pub struct Spec010BackgroundCoordinator {
     work_syncer: PluginWorkSyncer,
     notification_dispatcher: PluginNotificationDispatcher,
     outbound_transport: LiveConnectorOutboundTransport,
+    last_event_poll_at: std::sync::Mutex<BTreeMap<Uuid, chrono::DateTime<Utc>>>,
+    enforce_event_poll_interval: bool,
 }
 
 impl Spec010BackgroundCoordinator {
@@ -283,9 +371,17 @@ impl Spec010BackgroundCoordinator {
                 pool.clone(),
                 auth_secret.clone(),
             ),
+            last_event_poll_at: std::sync::Mutex::new(BTreeMap::new()),
+            enforce_event_poll_interval: true,
             pool,
             auth_secret,
         }
+    }
+
+    /// Allow deterministic tests to bypass wall-clock interval throttling between consecutive passes.
+    pub fn with_event_poll_interval_enforced(mut self, enforce: bool) -> Self {
+        self.enforce_event_poll_interval = enforce;
+        self
     }
 
     /// Execute one non-blocking sweep across all Spec 010 background responsibilities.
@@ -343,7 +439,7 @@ impl Spec010BackgroundCoordinator {
                 .decrypt_connection_secrets(conn, &self.auth_secret)
                 .await
                 .unwrap_or_else(|_| json!({}));
-            let Ok(Some(mcp_client)) = build_http_mcp_client_for_connection(conn, &secrets) else {
+            let Some(transport) = build_transport_for_connection(conn, &secrets) else {
                 continue;
             };
             let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
@@ -351,32 +447,61 @@ impl Spec010BackgroundCoordinator {
             };
 
             if let Some(ref ev_def) = conn_def.events {
-                let source_str = match ev_def.source {
-                    PluginEventSourceKind::Email => "email",
-                    PluginEventSourceKind::Plugin => "plugin",
+                let min_interval_secs = i64::from(ev_def.interval_seconds.unwrap_or(0));
+                let should_poll = if self.enforce_event_poll_interval && min_interval_secs > 0 {
+                    let last = self
+                        .last_event_poll_at
+                        .lock()
+                        .expect("last_event_poll_at")
+                        .get(&conn.id)
+                        .copied();
+                    last.is_none_or(|prev| {
+                        now.signed_duration_since(prev).num_seconds() >= min_interval_secs
+                    })
+                } else {
+                    true
                 };
-                match self
-                    .event_poller
-                    .poll_connection_once(
-                        conn.id,
-                        &conn.plugin_key,
-                        &conn.account_label,
-                        source_str,
-                        &ev_def.poll_tool,
-                        &mcp_client,
-                        now,
-                    )
-                    .await
-                {
-                    Ok(_) => report.event_connections_polled += 1,
-                    Err(err) => {
-                        warn!(connection_id = %conn.id, plugin_key = %conn.plugin_key, error = %err, "Plugin event poll failed");
+                if should_poll {
+                    let source_str = match ev_def.source {
+                        PluginEventSourceKind::Email => "email",
+                        PluginEventSourceKind::Plugin => "plugin",
+                    };
+                    match self
+                        .event_poller
+                        .poll_connection_once(
+                            conn.id,
+                            &conn.plugin_key,
+                            &conn.account_label,
+                            source_str,
+                            &ev_def.poll_tool,
+                            transport.as_ref(),
+                            now,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            self.last_event_poll_at
+                                .lock()
+                                .expect("last_event_poll_at")
+                                .insert(conn.id, now);
+                            report.event_connections_polled += 1;
+                            if let crate::plugins::PollEventsOutcome::Dispatched {
+                                routines_triggered,
+                                ..
+                            } = outcome
+                            {
+                                report.event_routines_triggered += routines_triggered;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(connection_id = %conn.id, plugin_key = %conn.plugin_key, error = %err, "Plugin event poll failed");
+                        }
                     }
                 }
             }
 
             if let Some(ref wt_def) = conn_def.work_tracking {
-                match mcp_client.call_tool(&wt_def.list_tool, json!({})).await {
+                match transport.call_tool(&wt_def.list_tool, json!({})).await {
                     Ok(res) if !res.is_error => {
                         let raw_val = res
                             .content
@@ -1349,12 +1474,28 @@ impl DbPluginToolBridge {
             Ok(res.content.to_string())
         } else {
             let empty = json!({});
-            let values = conn.config.get("values").unwrap_or(&empty);
+            let raw_values = conn.config.get("values").unwrap_or(&empty);
+            let enriched_values = if conn.plugin_key == "email" {
+                let mut out = if raw_values.is_object() {
+                    raw_values.clone()
+                } else {
+                    json!({})
+                };
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "BOTSEAT_PLUGIN_ACCOUNT_ID".to_owned(),
+                        json!(conn.id.to_string()),
+                    );
+                }
+                out
+            } else {
+                raw_values.clone()
+            };
             let out = dispatch_builtin_connector_tool(
                 &conn.plugin_key,
                 tool_name,
                 &forwarded_args,
-                values,
+                &enriched_values,
                 &secrets,
             )
             .await?;

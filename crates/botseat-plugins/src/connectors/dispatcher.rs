@@ -214,68 +214,7 @@ pub async fn dispatch_builtin_connector_tool(
                 )),
             }
         }
-        "email" => {
-            let addr = get_cfg(values, secrets, "EMAIL_ADDRESS")
-                .ok_or_else(|| missing_cfg(plugin_key, "EMAIL_ADDRESS"))?;
-            let smtp_url = get_cfg(values, secrets, "SMTP_GATEWAY_URL")
-                .or_else(|| get_cfg(values, secrets, "SMTP_SERVER"))
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-            let owners = get_cfg(values, secrets, "OWNER_ADDRESSES")
-                .map(|s| {
-                    s.split(',')
-                        .map(|x| x.trim().to_owned())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let client = EmailConnectorClient::new(addr, owners, smtp_url)?;
-            match tool_name {
-                "send_reviewed_email" => {
-                    let draft: EmailDraftPayload = serde_json::from_value(
-                        args.get("draft").cloned().unwrap_or_else(|| args.clone()),
-                    )
-                    .map_err(|e| CoreError::validation("invalid_draft", e.to_string()))?;
-                    let call_id = args
-                        .get("callId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("email-send");
-                    let sent = client.send_reviewed_email(call_id, &draft).await?;
-                    Ok(serde_json::to_value(sent).unwrap_or_else(|_| json!({})))
-                }
-                "create_draft" => {
-                    let smtp_gw = get_cfg(values, secrets, "IMAP_DRAFT_URL")
-                        .or_else(|| get_cfg(values, secrets, "SMTP_GATEWAY_URL"))
-                        .ok_or_else(|| {
-                            missing_cfg(plugin_key, "IMAP_DRAFT_URL / SMTP_GATEWAY_URL")
-                        })?;
-                    let http = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_secs(15))
-                        .build()
-                        .map_err(|e| CoreError::unavailable("email_client_init", e.to_string()))?;
-                    let resp = http
-                        .post(&smtp_gw)
-                        .json(&json!({"action": "create_draft", "args": args}))
-                        .send()
-                        .await
-                        .map_err(|e| CoreError::unavailable("email_draft_failed", e.to_string()))?;
-                    if !resp.status().is_success() {
-                        return Err(CoreError::unavailable(
-                            "email_draft_failed",
-                            format!("Mailbox draft endpoint returned {}", resp.status()),
-                        ));
-                    }
-                    let msg = EmailConnectorClient::maybe_append_draft_reminder(
-                        "create_draft",
-                        "Draft saved in mailbox",
-                    );
-                    Ok(json!({ "content": msg }))
-                }
-                _ => Err(CoreError::unavailable(
-                    "connector_runtime_unavailable",
-                    format!("Email tool '{tool_name}' requires configured IMAP/SMTP runtime"),
-                )),
-            }
-        }
+        "email" => dispatch_email_connector_tool(tool_name, args, values, secrets).await,
         "webdav-nas" => {
             let base = get_cfg(values, secrets, "WEBDAV_BASE_URL")
                 .ok_or_else(|| missing_cfg(plugin_key, "WEBDAV_BASE_URL"))?;
@@ -457,6 +396,236 @@ pub async fn dispatch_builtin_connector_tool(
             format!(
                 "No native connector runtime available for '{other}' (configure MCP URL or stdio runtime)"
             ),
+        )),
+    }
+}
+
+/// Dispatch native IMAP/SMTP email tools (with HTTP gateway fallback when `SMTP_GATEWAY_URL` is set).
+async fn dispatch_email_connector_tool(
+    tool_name: &str,
+    args: &Value,
+    values: &Value,
+    secrets: &Value,
+) -> Result<Value, CoreError> {
+    use crate::connectors::email::{
+        MailCursor, Mailbox, ReviewedSendInput, SearchMailInput, load_settings,
+    };
+
+    let http_gateway = get_cfg(values, secrets, "SMTP_GATEWAY_URL")
+        .or_else(|| get_cfg(values, secrets, "SMTP_SERVER"))
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+
+    if let Some(ref gw_url) = http_gateway
+        && matches!(tool_name, "send_reviewed_email" | "create_draft")
+    {
+        let addr = get_cfg(values, secrets, "EMAIL_ADDRESS")
+            .ok_or_else(|| missing_cfg("email", "EMAIL_ADDRESS"))?;
+        let owners = get_cfg(values, secrets, "OWNER_ADDRESSES")
+            .map(|s| {
+                s.split(',')
+                    .map(|x| x.trim().to_owned())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let client = EmailConnectorClient::new(addr, owners, Some(gw_url.clone()))?;
+        return match tool_name {
+            "send_reviewed_email" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("send");
+                let draft: EmailDraftPayload = serde_json::from_value(
+                    args.get("draft").cloned().unwrap_or_else(|| args.clone()),
+                )
+                .map_err(|e| CoreError::validation("invalid_draft", e.to_string()))?;
+                if action == "verify" {
+                    client.verify_draft_route(&draft)?;
+                    return Ok(json!({
+                        "identity": client.account_address,
+                        "sendingAddresses": [client.account_address],
+                    }));
+                }
+                let call_id = args
+                    .get("callId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("email-send");
+                let sent = client.send_reviewed_email(call_id, &draft).await?;
+                Ok(serde_json::to_value(sent).unwrap_or_else(|_| json!({})))
+            }
+            "create_draft" => {
+                let draft_url =
+                    get_cfg(values, secrets, "IMAP_DRAFT_URL").unwrap_or_else(|| gw_url.clone());
+                let http = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| CoreError::unavailable("email_client_init", e.to_string()))?;
+                let resp = http
+                    .post(&draft_url)
+                    .json(&json!({"action": "create_draft", "args": args}))
+                    .send()
+                    .await
+                    .map_err(|e| CoreError::unavailable("email_draft_failed", e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(CoreError::unavailable(
+                        "email_draft_failed",
+                        format!("Mailbox draft endpoint returned {}", resp.status()),
+                    ));
+                }
+                let msg = EmailConnectorClient::maybe_append_draft_reminder(
+                    "create_draft",
+                    "Draft saved in mailbox",
+                );
+                Ok(json!({ "content": msg }))
+            }
+            _ => unreachable!(),
+        };
+    }
+
+    let settings = load_settings(|k| get_cfg(values, secrets, k)).await?;
+    let attachments_dir =
+        get_cfg(values, secrets, "EMAIL_ATTACHMENTS_DIR").map(std::path::PathBuf::from);
+    let mailbox = Mailbox::new(settings, attachments_dir);
+
+    match tool_name {
+        "verify_connection" => {
+            mailbox.verify().await?;
+            Ok(json!({
+                "connected": true,
+                "address": mailbox.settings().address,
+                "detectedBy": mailbox.settings().detected_by,
+            }))
+        }
+        "ListEmailInboxes" | "list_inboxes" => {
+            let pid = get_cfg(values, secrets, "BOTSEAT_PLUGIN_ACCOUNT_ID");
+            let text = mailbox.list_inboxes(pid.as_deref());
+            Ok(json!({
+                "content": text,
+                "inboxes": [{
+                    "address": mailbox.settings().address,
+                    "detectedBy": mailbox.settings().detected_by,
+                }]
+            }))
+        }
+        "SearchEmailThreads" | "search_mail" => {
+            let input: SearchMailInput = serde_json::from_value(args.clone())
+                .map_err(|e| CoreError::validation("invalid_args", e.to_string()))?;
+            let text = mailbox.search(&input).await?;
+            Ok(json!({ "content": text }))
+        }
+        "ReadEmailThread" | "read_mail" => {
+            let thread_id = args
+                .get("thread_id")
+                .or_else(|| args.get("threadId"))
+                .or_else(|| args.get("message_id"))
+                .or_else(|| args.get("messageId"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| CoreError::validation("invalid_args", "thread_id required"))?;
+            let max_messages = args
+                .get("max_messages")
+                .or_else(|| args.get("maxMessages"))
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let body_max_chars = args
+                .get("body_max_chars")
+                .or_else(|| args.get("bodyMaxChars"))
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let text = mailbox
+                .read_thread(thread_id, max_messages, body_max_chars)
+                .await?;
+            Ok(json!({ "content": text }))
+        }
+        "ReadEmailAttachment" | "read_attachment" => {
+            let att_id = args
+                .get("attachment_id")
+                .or_else(|| args.get("attachmentId"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| CoreError::validation("invalid_args", "attachment_id required"))?;
+            let text = mailbox.read_attachment(att_id).await?;
+            Ok(json!({ "content": text }))
+        }
+        "create_draft" => {
+            let to: Vec<String> = args
+                .get("to")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cc: Vec<String> = args
+                .get("cc")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let subject = args.get("subject").and_then(Value::as_str).unwrap_or("");
+            let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+            let html = args
+                .get("html")
+                .or_else(|| args.get("htmlBody"))
+                .and_then(Value::as_str);
+            let text = mailbox.create_draft(&to, &cc, subject, body, html).await?;
+            Ok(json!({ "content": text }))
+        }
+        "send_reviewed_email" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("send");
+            let draft: EmailDraftPayload =
+                serde_json::from_value(args.get("draft").cloned().unwrap_or_else(|| args.clone()))
+                    .map_err(|e| CoreError::validation("invalid_draft", e.to_string()))?;
+            if action == "verify" {
+                return mailbox
+                    .verify_draft(
+                        &draft.from,
+                        draft.reply_to_message_id.as_deref(),
+                        draft.forward_message_id.as_deref(),
+                    )
+                    .await;
+            }
+            // Always verify sender identity right before sending.
+            mailbox
+                .verify_draft(
+                    &draft.from,
+                    draft.reply_to_message_id.as_deref(),
+                    draft.forward_message_id.as_deref(),
+                )
+                .await?;
+            let sent = mailbox
+                .send(&ReviewedSendInput {
+                    to: draft.to,
+                    cc: draft.cc,
+                    subject: draft.subject,
+                    text: draft.body,
+                    html: draft.html,
+                    in_reply_to: draft.reply_to_message_id,
+                    forward_message_id: draft.forward_message_id,
+                    attachments: draft.attachments,
+                })
+                .await?;
+            Ok(serde_json::to_value(sent).unwrap_or_else(|_| json!({})))
+        }
+        "poll_new_mail" => {
+            let cursor: Option<MailCursor> = args.get("cursor").and_then(|v| {
+                if v.is_null() {
+                    None
+                } else if let Some(s) = v.as_str() {
+                    serde_json::from_str::<MailCursor>(s).ok()
+                } else {
+                    serde_json::from_value::<MailCursor>(v.clone()).ok()
+                }
+            });
+            let result = mailbox.poll(cursor.as_ref()).await?;
+            Ok(json!({
+                "events": result.events,
+                "cursor": result.cursor,
+                "nextCursor": result.cursor,
+            }))
+        }
+        _ => Err(CoreError::not_found(
+            "plugin_tool_not_found",
+            format!("Email connector tool '{tool_name}' is not supported"),
         )),
     }
 }

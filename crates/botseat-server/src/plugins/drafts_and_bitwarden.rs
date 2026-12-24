@@ -15,6 +15,8 @@ use botseat_core::models::{ApprovalRequest, PluginInvocation};
 use botseat_db::Spec010PluginRepo;
 use botseat_plugins::connectors::bitwarden::{BitwardenVaultClient, BitwardenVaultConfig};
 use botseat_plugins::connectors::comm::{EmailConnectorClient, EmailDraftPayload};
+use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
+use botseat_plugins::connectors::email::MailAttachmentInput;
 use botseat_plugins::manifest::sha256_hex_bytes;
 use botseat_plugins::url_guard::validate_ssrf_safe_url;
 use chrono::{DateTime, Duration, Utc};
@@ -25,7 +27,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
-use crate::plugins::connections::validate_bitwarden_url;
+use crate::plugins::connections::{email_uses_http_gateway, validate_bitwarden_url};
 use crate::plugins::{
     SecureFillLease, connection_visible_to, ensure_connection_owner, save_owner_tool_permission,
 };
@@ -46,8 +48,18 @@ pub struct CreateExternalDraftRequest {
     pub channel_id: Option<Uuid>,
     pub from: String,
     pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
     pub subject: String,
     pub body: String,
+    #[serde(default, alias = "htmlBody")]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub forward_message_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<MailAttachmentInput>,
     #[serde(default)]
     pub wait_for_review: bool,
     pub source_call_id: Option<String>,
@@ -63,6 +75,16 @@ pub async fn create_external_draft(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<CreateExternalDraftRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let body = create_external_draft_core(&state, &auth, req).await?;
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+/// Shared implementation for both `POST /api/external-drafts` and built-in `DraftExternalMessage`.
+pub async fn create_external_draft_core(
+    state: &AppState,
+    auth: &AuthContext,
+    req: CreateExternalDraftRequest,
+) -> ApiResult<Value> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let conn = repo
         .get_connection(req.connection_id)
@@ -70,32 +92,33 @@ pub async fn create_external_draft(
         .ok_or_else(|| {
             ApiError::conflict("draft_unavailable", "Email connection is not available")
         })?;
-    ensure_connection_owner(&conn, &auth)?;
+    ensure_connection_owner(&conn, auth)?;
     if conn.status != PluginConnectionStatus::Ready {
         return Err(ApiError::conflict(
             "draft_unavailable",
             "Email connection is not ready",
         ));
     }
-    state.plugins.check_policy(
-        &auth,
-        Some(&conn.plugin_key),
-        PluginPolicyAction::InvokeTool,
-    )?;
+    state
+        .plugins
+        .check_policy(auth, Some(&conn.plugin_key), PluginPolicyAction::InvokeTool)?;
 
     // Step 1: Pre-create route & sender verification (`drafts.tool(action="verify")`)
-    let email_client = build_email_client_from_conn(&conn)?;
     let draft_payload = EmailDraftPayload {
         from: req.from.clone(),
         to: req.to.clone(),
+        cc: req.cc.clone(),
         subject: req.subject.clone(),
         body: req.body.clone(),
+        html: req.html.clone(),
+        reply_to_message_id: req.reply_to_message_id.clone(),
+        forward_message_id: req.forward_message_id.clone(),
+        attachments: req.attachments.clone(),
     };
-    email_client.verify_draft_route(&draft_payload)?;
+    let verify_info = verify_email_draft_for_conn(state, &repo, &conn, &draft_payload).await?;
 
     // Step 2: Determine target owner `bot_dm` channel
-    let target_channel_id =
-        resolve_owner_bot_dm_channel(&state, req.bot_id, req.channel_id).await?;
+    let target_channel_id = resolve_owner_bot_dm_channel(state, req.bot_id, req.channel_id).await?;
 
     // Check owner's bot drafting policy (whitelist / skipReview)
     let drafting_policy: Option<Value> =
@@ -108,6 +131,7 @@ pub async fn create_external_draft(
         && req
             .to
             .iter()
+            .chain(req.cc.iter())
             .all(|r| whitelist.contains(&r.trim().to_ascii_lowercase()));
     let auto_send_allowed = !req.wait_for_review && (skip_review || all_recipients_whitelisted);
 
@@ -132,6 +156,7 @@ pub async fn create_external_draft(
         "botId": req.bot_id,
         "approvalId": approval_id,
         "draft": draft_payload,
+        "routeVerification": verify_info,
         "sendStartedAt": if auto_send_allowed { Some(now.to_rfc3339()) } else { None },
         "autoSendException": auto_send_allowed,
     });
@@ -189,28 +214,23 @@ pub async fn create_external_draft(
     if auto_send_allowed {
         // Mandatory SECOND verify right before calling send (even on whitelist auto-send exception!)
         let send_outcome =
-            execute_verified_draft_send(&state, msg_id, conn.id, &draft_payload).await?;
-        return Ok((
-            StatusCode::CREATED,
-            Json(json!({
-                "messageId": msg_id,
-                "channelId": target_channel_id,
-                "approvalId": approval_id,
-                "cardState": send_outcome["cardState"],
-                "delivery": send_outcome,
-            })),
-        ));
-    }
-
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
+            execute_verified_draft_send(state, msg_id, conn.id, &draft_payload).await?;
+        return Ok(json!({
             "messageId": msg_id,
             "channelId": target_channel_id,
             "approvalId": approval_id,
-            "cardState": "pending",
-        })),
-    ))
+            "cardState": send_outcome["cardState"],
+            "delivery": send_outcome,
+        }));
+    }
+
+    Ok(json!({
+        "messageId": msg_id,
+        "channelId": target_channel_id,
+        "approvalId": approval_id,
+        "cardState": "pending",
+        "routeVerification": verify_info,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,12 +427,11 @@ async fn execute_verified_draft_send(
     }
 
     // Mandatory SECOND verify right before calling `drafts.tool(action="send")`
-    let email_client = build_email_client_from_conn(&conn)?;
-    if let Err(err) = email_client.verify_draft_route(draft) {
+    if let Err(err) = verify_email_draft_for_conn(state, &repo, &conn, draft).await {
         if let Err(revert_err) = set_draft_card_state(state, msg_id, "pending").await {
             tracing::warn!(message_id = %msg_id, error = ?revert_err, "Failed reverting draft card state after verify error");
         }
-        return Err(ApiError::from(err));
+        return Err(err);
     }
 
     // Idempotent `callId = draft-send:<message_id>:send`
@@ -447,7 +466,8 @@ async fn execute_verified_draft_send(
         ));
     }
 
-    match email_client.send_reviewed_email(&call_id, draft).await {
+    let send_res = send_email_draft_for_conn(state, &repo, &conn, &call_id, draft).await;
+    match send_res {
         Ok(delivery) => {
             repo.finish_invocation(&call_id, PluginInvocationStatus::Completed, 10, None)
                 .await?;
@@ -486,6 +506,85 @@ async fn execute_verified_draft_send(
             }))
         }
     }
+}
+
+async fn verify_email_draft_for_conn(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &botseat_core::models::PluginConnection,
+    draft: &EmailDraftPayload,
+) -> ApiResult<Value> {
+    if email_uses_http_gateway(&conn.config) {
+        let email_client = build_email_client_from_conn(conn)?;
+        email_client.verify_draft_route(draft)?;
+        return Ok(json!({
+            "identity": email_client.account_address,
+            "sendingAddresses": [email_client.account_address],
+        }));
+    }
+
+    let empty = json!({});
+    let values = conn.config.get("values").unwrap_or(&empty);
+    let secrets = repo
+        .decrypt_connection_secrets(conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    if draft.to.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_draft_recipients",
+            "Email draft must specify at least one recipient",
+        ));
+    }
+    let out = dispatch_builtin_connector_tool(
+        "email",
+        "send_reviewed_email",
+        &json!({
+            "action": "verify",
+            "draft": draft,
+        }),
+        values,
+        &secrets,
+    )
+    .await?;
+    Ok(out)
+}
+
+async fn send_email_draft_for_conn(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &botseat_core::models::PluginConnection,
+    call_id: &str,
+    draft: &EmailDraftPayload,
+) -> Result<Value, botseat_core::CoreError> {
+    if email_uses_http_gateway(&conn.config) {
+        let email_client = build_email_client_from_conn(conn).map_err(|_| {
+            botseat_core::CoreError::validation(
+                "draft_unavailable",
+                "Email connection is not configured",
+            )
+        })?;
+        let sent = email_client.send_reviewed_email(call_id, draft).await?;
+        return Ok(serde_json::to_value(sent).unwrap_or_else(|_| json!({})));
+    }
+
+    let empty = json!({});
+    let values = conn.config.get("values").unwrap_or(&empty);
+    let secrets = repo
+        .decrypt_connection_secrets(conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    dispatch_builtin_connector_tool(
+        "email",
+        "send_reviewed_email",
+        &json!({
+            "action": "send",
+            "callId": call_id,
+            "draft": draft,
+        }),
+        values,
+        &secrets,
+    )
+    .await
 }
 
 fn build_email_client_from_conn(

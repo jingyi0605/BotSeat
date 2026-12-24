@@ -11,9 +11,10 @@ pub mod runtime_bridge;
 pub mod work_sync;
 
 pub use event_poller::{
-    MAX_EVENTS_PER_POLL_BATCH, PluginEventBatch, PluginEventPoller, PluginEventTriggerConfig,
-    PollEventsOutcome, QUIET_UNSUPPORTED_BACKOFF_SECS, RawPluginEvent, format_plugin_event_block,
-    namespace_plugin_event_id, validate_plugin_routine_trigger,
+    EmailEventTriggerConfig, MAX_EVENTS_PER_POLL_BATCH, PluginEventBatch, PluginEventPoller,
+    PluginEventTriggerConfig, PollEventsOutcome, QUIET_UNSUPPORTED_BACKOFF_SECS, RawPluginEvent,
+    format_email_event_block, format_plugin_event_block, namespace_plugin_event_id,
+    validate_plugin_routine_trigger,
 };
 pub use external_messaging::{
     ExternalDeliveryOutcome, ExternalDeliveryService, ExternalInboundPoller,

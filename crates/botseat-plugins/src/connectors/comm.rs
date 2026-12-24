@@ -429,13 +429,23 @@ impl DingTalkClient {
 
 pub const CONNECTOR_DRAFT_REMINDER_XML: &str = "<system_reminder>You saved a draft directly in the mailbox via create_draft. If the owner expects to review and send this email from BotSeat, present an in-app DraftExternalMessage review card or clearly state that a draft was saved in the mailbox.</system_reminder>";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmailDraftPayload {
     pub from: String,
     pub to: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<String>,
     pub subject: String,
     pub body: String,
+    #[serde(default, alias = "htmlBody", skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::connectors::email::MailAttachmentInput>,
 }
 
 #[derive(Debug, Clone)]
