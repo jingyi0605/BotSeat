@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import { Badge, Button, Switch } from "../../components/ui";
+import { Badge, Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -101,19 +101,15 @@ function PolicyFieldRow({
               onCheckedChange={(checked) => void commit(checked)}
             />
           ) : field.type === "enum" ? (
-            <select
+            <Select
               aria-label={t(field.titleKey)}
               disabled={disabled || saving}
               value={String(effective ?? field.options?.[0] ?? "")}
-              onChange={(e) => void commit(e.target.value)}
-              className="bs-settings-select w-[130px]"
-            >
-              {(field.options ?? []).map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
+              onValueChange={(next) => void commit(next)}
+              className="w-[130px]"
+              align="end"
+              options={(field.options ?? []).map((opt) => ({ value: opt, label: opt }))}
+            />
           ) : (
             <>
               <input
@@ -285,21 +281,18 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
             title={t("settingsGoalsPlannerBotTitle")}
             description={t("settingsGoalsPlannerBotDesc")}
             control={
-              <select
+              <Select
                 aria-label={t("settingsGoalsPlannerBotTitle")}
+                disabled={disabled}
                 value={features?.plannerBotId ?? ""}
-                onChange={(e) =>
-                  void patchFeatures({ plannerBotId: e.target.value || null })
-                }
-                className="bs-settings-select w-[200px]"
-              >
-                <option value="">{t("settingsGoalsUnset")}</option>
-                {bots.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+                onValueChange={(next) => void patchFeatures({ plannerBotId: next || null })}
+                className="w-[200px]"
+                align="end"
+                options={[
+                  { value: "", label: t("settingsGoalsUnset") },
+                  ...bots.map((b) => ({ value: b.id, label: b.name })),
+                ]}
+              />
             }
           />
           {!isEnterprise ? (
@@ -334,21 +327,18 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
             title={t("settingsGoalsReviewerBotTitle")}
             description={t("settingsGoalsReviewerBotDesc")}
             control={
-              <select
+              <Select
                 aria-label={t("settingsGoalsReviewerBotTitle")}
+                disabled={disabled}
                 value={features?.reviewerBotId ?? ""}
-                onChange={(e) =>
-                  void patchFeatures({ reviewerBotId: e.target.value || null })
-                }
-                className="bs-settings-select w-[200px]"
-              >
-                <option value="">{t("settingsGoalsUnset")}</option>
-                {bots.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </select>
+                onValueChange={(next) => void patchFeatures({ reviewerBotId: next || null })}
+                className="w-[200px]"
+                align="end"
+                options={[
+                  { value: "", label: t("settingsGoalsUnset") },
+                  ...bots.map((b) => ({ value: b.id, label: b.name })),
+                ]}
+              />
             }
           />
           {!isEnterprise ? (
@@ -641,9 +631,14 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
             unimplementedReasonKey="settingsUnimplementedBackendHint"
             locale={locale}
             control={
-              <select disabled className="bs-settings-select w-[160px]">
-                <option>{t("settingsUnavailable")}</option>
-              </select>
+              <Select
+                disabled
+                aria-label={t("settingsGoalsCalendarExternalTitle")}
+                value="__unavailable__"
+                onValueChange={() => {}}
+                className="w-[160px]"
+                options={[{ value: "__unavailable__", label: t("settingsUnavailable") }]}
+              />
             }
           />
         </SettingsGroup>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { BarChart3, Bot, Cpu, Monitor, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { Badge, Banner, Button, Input, Modal, Spinner, Switch } from "../../components/ui";
+import { Badge, Banner, Button, Input, Modal, Select, Spinner, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -457,18 +457,20 @@ export function ModelSection({
               </div>
             </div>
             <div className="flex items-center gap-1.5">
-              <select
+              <Select
                 aria-label={t("settingsUsageWindowLabel")}
                 value={usagePeriod}
-                onChange={(e) => setUsagePeriod(e.target.value as PersonalUsagePeriod)}
-                className="bs-settings-select h-7 text-[12px]"
-              >
-                <option value="today">{t("settingsUsagePeriodToday")}</option>
-                <option value="7d">{t("settingsUsagePeriod7d")}</option>
-                <option value="30d">{t("settingsUsagePeriod30d")}</option>
-                <option value="current_month">{t("settingsUsagePeriodMonth")}</option>
-                <option value="all">{t("settingsUsagePeriodAll")}</option>
-              </select>
+                onValueChange={(next) => setUsagePeriod(next as PersonalUsagePeriod)}
+                className="h-7 text-[12px]"
+                align="end"
+                options={[
+                  { value: "today", label: t("settingsUsagePeriodToday") },
+                  { value: "7d", label: t("settingsUsagePeriod7d") },
+                  { value: "30d", label: t("settingsUsagePeriod30d") },
+                  { value: "current_month", label: t("settingsUsagePeriodMonth") },
+                  { value: "all", label: t("settingsUsagePeriodAll") },
+                ]}
+              />
               <Button
                 variant="secondary"
                 size="xs"
@@ -529,26 +531,29 @@ export function ModelSection({
           description={t("settingsModelProviderRowDesc")}
           control={
             <div className="flex items-center gap-2">
-              <select
+              <Select
                 aria-label={t("settingsModelProviderRowTitle")}
                 value={selectedProviderId}
-                onChange={(e) => {
-                  const id = e.target.value;
+                onValueChange={(id) => {
                   setSelectedProviderId(id);
                   void api?.getInferenceSettings(id).then((next) => {
                     setInfView(next);
                     if (next.models[0]) setSelectedModelId(next.models[0].id);
                   });
                 }}
-                className="bs-settings-select w-[200px]"
-              >
-                <option value="">{t("onbProviderLabel")}</option>
-                {(infView?.providers ?? []).map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.displayName}
-                  </option>
-                ))}
-              </select>
+                className="w-[200px]"
+                searchable={(infView?.providers ?? []).length > 8}
+                searchPlaceholder={t("aiSearch")}
+                emptyText={t("aiNoMatches")}
+                options={[
+                  { value: "", label: t("onbProviderLabel") },
+                  ...(infView?.providers ?? []).map((p) => ({
+                    value: p.id,
+                    label: p.displayName,
+                    keywords: p.id,
+                  })),
+                ]}
+              />
               <Button
                 variant="secondary"
                 size="xs"
@@ -602,18 +607,21 @@ export function ModelSection({
           description={t("settingsModelModelRowDesc")}
           control={
             Array.isArray(infView?.models) && infView.models.length > 0 ? (
-              <select
+              <Select
                 aria-label={t("settingsModelModelRowTitle")}
                 value={selectedModelId}
-                onChange={(e) => setSelectedModelId(e.target.value)}
-                className="bs-settings-select w-[220px]"
-              >
-                {infView.models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name || m.id}
-                  </option>
-                ))}
-              </select>
+                onValueChange={setSelectedModelId}
+                className="w-[220px]"
+                searchable
+                searchPlaceholder={t("aiSearch")}
+                emptyText={t("aiNoMatches")}
+                options={infView.models.map((m) => ({
+                  value: m.id,
+                  label: m.name || m.id,
+                  description: m.name && m.name !== m.id ? m.id : undefined,
+                  keywords: m.id,
+                }))}
+              />
             ) : (
               <input
                 aria-label={t("settingsModelModelRowTitle")}
@@ -632,18 +640,19 @@ export function ModelSection({
           title={t("settingsModelReasoningRowTitle")}
           description={t("settingsModelReasoningRowDesc")}
           control={
-            <select
+            <Select
               aria-label={t("settingsModelReasoningRowTitle")}
               value={reasoning}
-              onChange={(e) => setReasoning(e.target.value)}
-              className="bs-settings-select w-[140px]"
-            >
-              <option value="off">Off</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="xhigh">Extra high</option>
-            </select>
+              onValueChange={setReasoning}
+              className="w-[140px]"
+              options={[
+                { value: "off", label: "Off" },
+                { value: "low", label: "Low" },
+                { value: "medium", label: "Medium" },
+                { value: "high", label: "High" },
+                { value: "xhigh", label: "Extra high" },
+              ]}
+            />
           }
         />
 
@@ -653,7 +662,7 @@ export function ModelSection({
           description={t("settingsModelContextLimitDesc")}
           control={
             <div className="flex items-center gap-2">
-              <select
+              <Select
                 aria-label={t("settingsModelContextLimitTitle")}
                 value={
                   CONTEXT_PRESETS.some((p) => String(p) === contextWindowLimit)
@@ -662,20 +671,20 @@ export function ModelSection({
                       ? "custom"
                       : ""
                 }
-                onChange={(e) => {
-                  if (e.target.value === "custom") setContextWindowLimit("128000");
-                  else setContextWindowLimit(e.target.value);
+                onValueChange={(next) => {
+                  if (next === "custom") setContextWindowLimit("128000");
+                  else setContextWindowLimit(next);
                 }}
-                className="bs-settings-select w-[150px]"
-              >
-                <option value="">{t("settingsModelContextModelMax")}</option>
-                {CONTEXT_PRESETS.map((n) => (
-                  <option key={n} value={String(n)}>
-                    {n / 1000}K ({n.toLocaleString()})
-                  </option>
-                ))}
-                <option value="custom">{t("settingsModelContextCustom")}</option>
-              </select>
+                className="w-[150px]"
+                options={[
+                  { value: "", label: t("settingsModelContextModelMax") },
+                  ...CONTEXT_PRESETS.map((n) => ({
+                    value: String(n),
+                    label: `${n / 1000}K (${n.toLocaleString()})`,
+                  })),
+                  { value: "custom", label: t("settingsModelContextCustom") },
+                ]}
+              />
               {contextWindowLimit ? (
                 <input
                   type="number"
@@ -696,25 +705,25 @@ export function ModelSection({
           description={t("settingsModelCompactionDesc")}
           control={
             <div className="flex items-center gap-2">
-              <select
+              <Select
                 aria-label={t("settingsModelCompactionTitle")}
                 value={
                   COMPACTION_PRESETS.some((p) => String(p) === compactionPercent)
                     ? compactionPercent
                     : "custom"
                 }
-                onChange={(e) => {
-                  if (e.target.value !== "custom") setCompactionPercent(e.target.value);
+                onValueChange={(next) => {
+                  if (next !== "custom") setCompactionPercent(next);
                 }}
-                className="bs-settings-select w-[120px]"
-              >
-                {COMPACTION_PRESETS.map((p) => (
-                  <option key={p} value={String(p)}>
-                    {p}%
-                  </option>
-                ))}
-                <option value="custom">{t("settingsModelContextCustom")}</option>
-              </select>
+                className="w-[120px]"
+                options={[
+                  ...COMPACTION_PRESETS.map((p) => ({
+                    value: String(p),
+                    label: `${p}%`,
+                  })),
+                  { value: "custom", label: t("settingsModelContextCustom") },
+                ]}
+              />
               <input
                 type="number"
                 min={30}
@@ -871,19 +880,19 @@ export function ModelSection({
           title={t("settingsModelImageGenModelTitle")}
           control={
             <div className="flex flex-wrap items-center gap-2">
-              <select
+              <Select
                 aria-label={`${t("settingsModelImageGenModelTitle")} · ${t("onbProviderLabel")}`}
                 value={imgProviderId}
-                onChange={(e) => setImgProviderId(e.target.value)}
-                className="bs-settings-select w-[140px]"
-              >
-                <option value="">{t("onbProviderLabel")}</option>
-                {(imgGen?.providers ?? []).map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.displayName}
-                  </option>
-                ))}
-              </select>
+                onValueChange={setImgProviderId}
+                className="w-[140px]"
+                options={[
+                  { value: "", label: t("onbProviderLabel") },
+                  ...(imgGen?.providers ?? []).map((p) => ({
+                    value: p.id,
+                    label: p.displayName,
+                  })),
+                ]}
+              />
               <input
                 aria-label={t("settingsModelImageGenModelTitle")}
                 value={imgModelId}
@@ -912,18 +921,16 @@ export function ModelSection({
             title={t("settingsModelImageGenEditModelTitle")}
             control={
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <Select
                   aria-label={`${t("settingsModelImageGenEditModelTitle")} · ${t("onbProviderLabel")}`}
                   value={editProviderId}
-                  onChange={(e) => setEditProviderId(e.target.value)}
-                  className="bs-settings-select w-[140px]"
-                >
-                  {(imgGen?.providers ?? []).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.displayName}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={setEditProviderId}
+                  className="w-[140px]"
+                  options={(imgGen?.providers ?? []).map((p) => ({
+                    value: p.id,
+                    label: p.displayName,
+                  }))}
+                />
                 <input
                   aria-label={t("settingsModelImageGenEditModelTitle")}
                   value={editModelId}
@@ -1041,18 +1048,20 @@ export function ModelSection({
                 </button>
               ))}
             </div>
-            <select
+            <Select
               aria-label={t("settingsUsageWindowLabel")}
               value={usagePeriod}
-              onChange={(e) => setUsagePeriod(e.target.value as PersonalUsagePeriod)}
-              className="bs-settings-select h-7 text-[12px]"
-            >
-              <option value="today">{t("settingsUsagePeriodToday")}</option>
-              <option value="7d">{t("settingsUsagePeriod7d")}</option>
-              <option value="30d">{t("settingsUsagePeriod30d")}</option>
-              <option value="current_month">{t("settingsUsagePeriodMonth")}</option>
-              <option value="all">{t("settingsUsagePeriodAll")}</option>
-            </select>
+              onValueChange={(next) => setUsagePeriod(next as PersonalUsagePeriod)}
+              className="h-7 text-[12px]"
+              align="end"
+              options={[
+                { value: "today", label: t("settingsUsagePeriodToday") },
+                { value: "7d", label: t("settingsUsagePeriod7d") },
+                { value: "30d", label: t("settingsUsagePeriod30d") },
+                { value: "current_month", label: t("settingsUsagePeriodMonth") },
+                { value: "all", label: t("settingsUsagePeriodAll") },
+              ]}
+            />
           </div>
 
           {usageLoading || !usageDetails ? (

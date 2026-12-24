@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
-import { Badge, Banner, Button, SegmentedControl } from "../../components/ui";
+import { Badge, Banner, Button, SegmentedControl, Select } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -196,15 +196,16 @@ export function ProvidersSection({
         <SettingsRow
           title={t("settingsProvidersStrategyTitle")}
           control={
-            <select
+            <Select
               aria-label={t("settingsProvidersStrategyTitle")}
               value={strategy}
-              onChange={(e) => setStrategy(e.target.value as WebToolStrategy)}
-              className="bs-settings-select"
-            >
-              <option value="failover">{t("settingsProvidersStrategyFailover")}</option>
-              <option value="round_robin">{t("settingsProvidersStrategyRoundRobin")}</option>
-            </select>
+              onValueChange={(next) => setStrategy(next as WebToolStrategy)}
+              align="end"
+              options={[
+                { value: "failover", label: t("settingsProvidersStrategyFailover") },
+                { value: "round_robin", label: t("settingsProvidersStrategyRoundRobin") },
+              ]}
+            />
           }
         />
 

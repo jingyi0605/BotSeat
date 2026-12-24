@@ -36,6 +36,7 @@ import {
   Modal,
   SearchInput,
   SegmentedControl,
+  Select,
   Spinner,
   Switch,
   Textarea,
@@ -1900,27 +1901,25 @@ function SkillEditorModal({
           placeholder={t("pcSkillDescPlaceholder")}
           onChange={(e) => setDescription(e.target.value)}
         />
-        <label className="block">
+        <div className="block">
           <span className="mb-1.5 block text-caption font-medium text-[var(--text-secondary)]">
             {t("pcSkillScope")}
           </span>
-          <select
-            className="bs-settings-select w-full"
+          <Select
+            aria-label={t("pcSkillScope")}
+            className="w-full"
             value={botId}
             disabled={Boolean(skill)}
-            onChange={(e) => setBotId(e.target.value)}
-          >
-            <option value="">{t("pcSkillScopeShared")}</option>
-            {bots.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: t("pcSkillScopeShared") },
+              ...bots.map((b) => ({ value: b.id, label: b.name })),
+            ]}
+            onValueChange={setBotId}
+          />
           {skill && (
             <span className="mt-1 block text-micro text-[var(--text-tertiary)]">{t("pcSkillScopeLocked")}</span>
           )}
-        </label>
+        </div>
         <Textarea
           label={t("pcSkillBody")}
           value={body}

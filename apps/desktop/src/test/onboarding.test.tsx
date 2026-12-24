@@ -56,9 +56,14 @@ const session = {
   messages: [],
 };
 
+function pickSelect(label: string, optionName: string | RegExp) {
+  fireEvent.click(screen.getByLabelText(label));
+  fireEvent.click(screen.getByRole("option", { name: optionName }));
+}
+
 async function choosePreset() {
   fireEvent.click(await screen.findByText("自定义服务"));
-  fireEvent.change(screen.getByLabelText("服务商"), { target: { value: preset.id } });
+  pickSelect("服务商", preset.name);
 }
 
 function makeApi(overrides: Partial<WorkspaceApi> = {}): WorkspaceApi {
@@ -265,7 +270,7 @@ describe("First-run onboarding", () => {
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
     fireEvent.click(await screen.findByRole("button", { name: "测试连接" }));
     fireEvent.click(await screen.findByRole("button", { name: "重新连接" }));
-    expect(screen.getByLabelText("服务商")).toHaveValue(preset.id);
+    expect(screen.getByLabelText("服务商")).toHaveTextContent(preset.name);
     expect(screen.getByPlaceholderText("粘贴你的 API Key")).toHaveValue("");
   });
 
@@ -323,10 +328,10 @@ describe("First-run onboarding", () => {
     const api = makeApi({ listInferencePresets: async () => [preset, local] });
     renderFlow(api);
     await choosePreset();
-    fireEvent.change(screen.getByLabelText("接口协议"), { target: { value: "anthropic-messages" } });
+    pickSelect("接口协议", "Anthropic Messages");
     expect(screen.getByLabelText("接口地址")).toHaveValue(preset.endpoints.anthropicMessages);
     fireEvent.change(screen.getByPlaceholderText("粘贴你的 API Key"), { target: { value: "never-send" } });
-    fireEvent.change(screen.getByLabelText("服务商"), { target: { value: "local" } });
+    pickSelect("服务商", "Ollama");
     expect(screen.queryByPlaceholderText("粘贴你的 API Key")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
     await screen.findByText(/已发现 2 个模型/);
@@ -344,7 +349,7 @@ describe("First-run onboarding", () => {
     fireEvent.click(await screen.findByText("自定义服务"));
     fireEvent.change(screen.getByLabelText("接口地址"), { target: { value: "https://example.com" } });
     fireEvent.change(screen.getByLabelText("服务名称"), { target: { value: "Test" } });
-    fireEvent.change(screen.getByLabelText("接口协议"), { target: { value: "openai-responses" } });
+    pickSelect("接口协议", "OpenAI Responses");
     expect(screen.getByLabelText("接口地址")).toHaveValue("https://example.com");
     expect(screen.getByRole("button", { name: "连接" })).toBeDisabled();
   });
@@ -537,9 +542,9 @@ describe("First-run onboarding", () => {
     renderFlow(api);
     await screen.findByText(/模型响应正常/);
     expect(api.selectInferenceModel).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "model-a" } });
+    pickSelect("模型", /model-a/);
     await screen.findByText(/模型响应正常/);
-    fireEvent.change(screen.getByLabelText("模型"), { target: { value: "model-b" } });
+    pickSelect("模型", /model-b/);
     await waitFor(() => expect(api.testInference).toHaveBeenCalledTimes(3));
     expect(api.selectInferenceModel).toHaveBeenLastCalledWith(inference, expect.any(AbortSignal));
   });

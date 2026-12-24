@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Folder, HardDrive, Lock, Pencil, Plus, Shield, Trash2, X } from "lucide-react";
-import { Badge, Banner, Button, IconButton, Modal, Spinner, Switch } from "../../components/ui";
+import { Badge, Banner, Button, IconButton, Modal, Select, Spinner, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -559,22 +559,18 @@ export function StorageAccessBlock({
                 {t("storageAccessSelectBotLabel")}
               </label>
               {editor.mode === "add" ? (
-                <select
+                <Select
                   id={`storage-grant-bot-select-${connection.id}`}
+                  variant="inspector"
+                  aria-label={t("storageAccessSelectBotLabel")}
                   value={editor.botId}
                   disabled={editor.saving}
-                  onChange={(e) =>
-                    setEditor((prev) => (prev ? { ...prev, botId: e.target.value, error: null } : prev))
-                  }
                   data-testid="storage-grant-bot-select"
-                  className="w-full h-9 px-3 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-body-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                >
-                  {availableBotsToAdd.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
+                  options={availableBotsToAdd.map((b) => ({ value: b.id, label: b.name }))}
+                  onValueChange={(nextBotId) =>
+                    setEditor((prev) => (prev ? { ...prev, botId: nextBotId, error: null } : prev))
+                  }
+                />
               ) : (
                 <div className="px-3 py-2 rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-body-sm font-medium text-[var(--text-primary)]">
                   {editorBotName}

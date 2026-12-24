@@ -13,6 +13,7 @@ import {
   IconButton,
   Input,
   Modal,
+  Select,
   Spinner,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -458,23 +459,18 @@ function CompactBotLibraryList({
               {t("libraryForwardNoBots")}
             </p>
           ) : (
-            <label className="block space-y-1">
+            <div className="block space-y-1">
               <span className="text-caption font-medium text-[var(--text-secondary)]">
                 {t("libraryForwardTargetLabel")}
               </span>
-              <select
+              <Select
+                variant="inspector"
                 aria-label={t("libraryForwardTargetLabel")}
                 value={selectedBotId}
-                onChange={(e) => setSelectedBotId(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-body-sm text-[var(--text-primary)] outline-none"
-              >
-                {forwardableBots.map((bot) => (
-                  <option key={bot.id} value={bot.id}>
-                    {bot.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={forwardableBots.map((bot) => ({ value: bot.id, label: bot.name }))}
+                onValueChange={setSelectedBotId}
+              />
+            </div>
           )}
 
           <Input

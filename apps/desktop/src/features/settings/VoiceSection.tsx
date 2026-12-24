@@ -12,7 +12,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { Badge, Button, Switch } from "../../components/ui";
+import { Badge, Button, Select, Switch } from "../../components/ui";
 import { tVoice, tVoiceVars, type VoiceMessageKey } from "../../i18n/voice";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { assessMicrophoneCapability } from "../../lib/live-voice-audio";
@@ -564,19 +564,21 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
     <SettingsRow
       title={tv("secDeviceInputMode")}
       control={
-        <select
+        <Select
           aria-label={tv("secDeviceInputMode")}
-          className="bs-settings-select w-[170px]"
+          className="w-[170px]"
+          align="end"
           value={inputModePref}
-          onChange={(event) => {
-            const next = event.target.value as VoiceInputMode;
+          onValueChange={(val) => {
+            const next = val as VoiceInputMode;
             setInputModePref(next);
             writeVoiceInputModePreference(next);
           }}
-        >
-          <option value="open">{tv("lvModeOpen")}</option>
-          <option value="hold">{tv("lvModeHold")}</option>
-        </select>
+          options={[
+            { value: "open", label: tv("lvModeOpen") },
+            { value: "hold", label: tv("lvModeHold") },
+          ]}
+        />
       }
     />
   );
@@ -1107,20 +1109,23 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               <SettingsRow
                 title={tv("secProvider")}
                 control={
-                  <select
-                    className="bs-settings-select w-[200px]"
+                  <Select
+                    aria-label={tv("secProvider")}
+                    className="w-[200px]"
+                    align="end"
                     value={legacyTr.provider}
-                    onChange={(e) =>
+                    onValueChange={(next) =>
                       setLegacyTr({
                         ...legacyTr,
-                        provider: e.target.value as TranscriptionProviderKind,
+                        provider: next as TranscriptionProviderKind,
                       })
                     }
-                  >
-                    <option value="openai">OpenAI</option>
-                    <option value="deepgram">Deepgram</option>
-                    <option value="openai-compatible">{tv("secCustomCompat")}</option>
-                  </select>
+                    options={[
+                      { value: "openai", label: "OpenAI" },
+                      { value: "deepgram", label: "Deepgram" },
+                      { value: "openai-compatible", label: tv("secCustomCompat") },
+                    ]}
+                  />
                 }
               />
               {legacyTr.provider === "openai-compatible" ? (
@@ -1211,17 +1216,19 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           <SettingsRow
             title={tv("secRealtimeMode")}
             control={
-              <select
+              <Select
                 aria-label={tv("secRealtimeMode")}
-                className="bs-settings-select w-[170px]"
+                className="w-[170px]"
+                align="end"
                 value={draft.localOnly && draft.realtimeMode === "live" ? "auto" : draft.realtimeMode}
-                onChange={(e) => set("realtimeMode", e.target.value as VoiceRealtimeMode)}
-              >
-                <option value="auto">{tv("secModeAuto")}</option>
-                {!draft.localOnly ? <option value="live">Gemini Live</option> : null}
-                <option value="cascaded">{tv("secModeCascaded")}</option>
-                <option value="classic">{tv("secModeClassic")}</option>
-              </select>
+                onValueChange={(next) => set("realtimeMode", next as VoiceRealtimeMode)}
+                options={[
+                  { value: "auto", label: tv("secModeAuto") },
+                  ...(!draft.localOnly ? [{ value: "live", label: "Gemini Live" }] : []),
+                  { value: "cascaded", label: tv("secModeCascaded") },
+                  { value: "classic", label: tv("secModeClassic") },
+                ]}
+              />
             }
           />
           {!draft.localOnly &&
@@ -1233,25 +1240,26 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           <SettingsRow
             title={tv("secVoiceProvider")}
             control={
-              <select
+              <Select
                 aria-label={tv("secVoiceProvider")}
                 disabled={draft.localOnly}
-                className="bs-settings-select w-[200px]"
+                className="w-[200px]"
+                align="end"
                 value={provider}
-                onChange={(e) => {
-                  const val = e.target.value;
+                onValueChange={(val) => {
                   if (val === "custom") setEditingCustom(true);
                   else chooseProvider(val as VoiceRouteKind, "both");
                 }}
-              >
-                <option value="volcengine">Volcengine</option>
-                <option value="deepgram">Deepgram</option>
-                <option value="gemini">Gemini Live Voice</option>
-                {saved.capabilities?.managedModels ? (
-                  <option value="managed">{tv("secRouteManaged")}</option>
-                ) : null}
-                <option value="custom">{tv("secCustomCombo")}</option>
-              </select>
+                options={[
+                  { value: "volcengine", label: "Volcengine" },
+                  { value: "deepgram", label: "Deepgram" },
+                  { value: "gemini", label: "Gemini Live Voice" },
+                  ...(saved.capabilities?.managedModels
+                    ? [{ value: "managed", label: tv("secRouteManaged") }]
+                    : []),
+                  { value: "custom", label: tv("secCustomCombo") },
+                ]}
+              />
             }
           />
           {provider !== "custom" ? transcriptionSwitch : null}
@@ -1317,19 +1325,15 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 <SettingsRow
                   title={tv("secSttProvider")}
                   control={
-                    <select
+                    <Select
                       aria-label={tv("secSttProvider")}
                       disabled={draft.localOnly}
-                      className="bs-settings-select w-[200px]"
+                      className="w-[200px]"
+                      align="end"
                       value={draft.sttKind}
-                      onChange={(e) => chooseProvider(e.target.value as VoiceRouteKind, "stt")}
-                    >
-                      {routeKinds.map((opt) => (
-                        <option key={opt} value={opt}>
-                          {routeKindLabel(opt)}
-                        </option>
-                      ))}
-                    </select>
+                      onValueChange={(next) => chooseProvider(next as VoiceRouteKind, "stt")}
+                      options={routeKinds.map((opt) => ({ value: opt, label: routeKindLabel(opt) }))}
+                    />
                   }
                 />
               ) : null}
@@ -1339,18 +1343,21 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
                 <SettingsRow
                   title={tv("secSttModel")}
                   control={
-                    <select
+                    <Select
                       aria-label={tv("secSttModel")}
-                      className="bs-settings-select w-[240px]"
+                      className="w-[240px]"
+                      align="end"
                       value={draft.sttStageModel || DEFAULT_MANAGED_STT_MODEL}
-                      onChange={(e) => set("sttStageModel", e.target.value)}
-                    >
-                      {MANAGED_STT_MODEL_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                      onValueChange={(next) => set("sttStageModel", next)}
+                      searchable
+                      searchPlaceholder={tv("pickerSearchPlaceholder")}
+                      emptyText={tv("pickerNoMatch")}
+                      options={MANAGED_STT_MODEL_OPTIONS.map((opt) => ({
+                        value: opt.id,
+                        label: opt.label,
+                        keywords: opt.id,
+                      }))}
+                    />
                   }
                 />
               ) : (
@@ -1464,19 +1471,15 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
             <SettingsRow
               title={tv("secTtsProvider")}
               control={
-                <select
+                <Select
                   aria-label={tv("secTtsProvider")}
                   disabled={draft.localOnly}
-                  className="bs-settings-select w-[200px]"
+                  className="w-[200px]"
+                  align="end"
                   value={draft.ttsKind}
-                  onChange={(e) => chooseProvider(e.target.value as VoiceRouteKind, "tts")}
-                >
-                  {routeKinds.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {routeKindLabel(opt)}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={(next) => chooseProvider(next as VoiceRouteKind, "tts")}
+                  options={routeKinds.map((opt) => ({ value: opt, label: routeKindLabel(opt) }))}
+                />
               }
             />
           ) : null}
@@ -1485,18 +1488,21 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
             <SettingsRow
               title={tv("secTtsModel")}
               control={
-                <select
+                <Select
                   aria-label={tv("secTtsModel")}
-                  className="bs-settings-select w-[240px]"
+                  className="w-[240px]"
+                  align="end"
                   value={draft.ttsStageModel || DEFAULT_MANAGED_TTS_MODEL}
-                  onChange={(e) => set("ttsStageModel", e.target.value)}
-                >
-                  {MANAGED_TTS_MODEL_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={(next) => set("ttsStageModel", next)}
+                  searchable
+                  searchPlaceholder={tv("pickerSearchPlaceholder")}
+                  emptyText={tv("pickerNoMatch")}
+                  options={MANAGED_TTS_MODEL_OPTIONS.map((opt) => ({
+                    value: opt.id,
+                    label: opt.label,
+                    keywords: opt.id,
+                  }))}
+                />
               }
             />
           ) : null}
@@ -1548,14 +1554,17 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               <SettingsRow
                 title={tv("secTtsFormat")}
                 control={
-                  <select
-                    className="bs-settings-select w-[140px]"
+                  <Select
+                    aria-label={tv("secTtsFormat")}
+                    className="w-[140px]"
+                    align="end"
                     value={draft.ttsStageFormat}
-                    onChange={(e) => set("ttsStageFormat", e.target.value as VoiceCompatibleTtsFormat)}
-                  >
-                    <option value="pcm">PCM (24 kHz)</option>
-                    <option value="wav">WAV</option>
-                  </select>
+                    onValueChange={(next) => set("ttsStageFormat", next as VoiceCompatibleTtsFormat)}
+                    options={[
+                      { value: "pcm", label: "PCM (24 kHz)" },
+                      { value: "wav", label: "WAV" },
+                    ]}
+                  />
                 }
               />
               <SettingsRow
@@ -1708,16 +1717,18 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
               <SettingsRow
                 title={tv("secRetentionTitle")}
                 control={
-                  <select
+                  <Select
                     aria-label={tv("secRetentionTitle")}
-                    className="bs-settings-select w-[190px]"
+                    className="w-[190px]"
+                    align="end"
                     value={draft.retention}
-                    onChange={(e) => set("retention", e.target.value as VoiceModelRetention)}
-                  >
-                    <option value="release">{tv("secRetentionRelease")}</option>
-                    <option value="balanced">{tv("secRetentionBalanced")}</option>
-                    <option value="resident">{tv("secRetentionResident")}</option>
-                  </select>
+                    onValueChange={(next) => set("retention", next as VoiceModelRetention)}
+                    options={[
+                      { value: "release", label: tv("secRetentionRelease") },
+                      { value: "balanced", label: tv("secRetentionBalanced") },
+                      { value: "resident", label: tv("secRetentionResident") },
+                    ]}
+                  />
                 }
               />
               {modelActionError ? (
@@ -1885,15 +1896,17 @@ export function VoiceSection({ api, locale, isEnterprise }: VoiceSectionProps) {
           <SettingsRow
             title={tv("secVoiceDetection")}
             control={
-              <select
+              <Select
                 aria-label={tv("secVoiceDetection")}
-                className="bs-settings-select w-[170px]"
+                className="w-[170px]"
+                align="end"
                 value={draft.vad}
-                onChange={(e) => set("vad", e.target.value as VoiceVadMode)}
-              >
-                <option value="energy">{tv("secVadEnergy")}</option>
-                <option value="silero">{tv("secVadSilero")}</option>
-              </select>
+                onValueChange={(next) => set("vad", next as VoiceVadMode)}
+                options={[
+                  { value: "energy", label: tv("secVadEnergy") },
+                  { value: "silero", label: tv("secVadSilero") },
+                ]}
+              />
             }
           />
 

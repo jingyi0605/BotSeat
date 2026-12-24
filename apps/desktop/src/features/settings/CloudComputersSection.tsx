@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
   Input,
   Modal,
+  Select,
   Switch,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -1274,14 +1275,16 @@ export function CloudComputersSection({
           />
           <div className="space-y-1">
             <label className="bs-field-label">{t("settingsCloudBrowserProfileLabel")}</label>
-            <select
+            <Select
+              aria-label={t("settingsCloudBrowserProfileLabel")}
               value={profileDraft}
-              onChange={(e) => setProfileDraft(e.target.value as "shared" | "isolated")}
-              className="bs-settings-select w-full"
-            >
-              <option value="shared">{t("settingsCloudProfileShared")}</option>
-              <option value="isolated">{t("settingsCloudProfileIsolated")}</option>
-            </select>
+              onValueChange={(next) => setProfileDraft(next as "shared" | "isolated")}
+              className="w-full"
+              options={[
+                { value: "shared", label: t("settingsCloudProfileShared") },
+                { value: "isolated", label: t("settingsCloudProfileIsolated") },
+              ]}
+            />
           </div>
           <Input
             label={t("settingsCloudViewerPortBaseLabel")}

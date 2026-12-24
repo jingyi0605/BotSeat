@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Send } from "lucide-react";
-import { Banner, Button, Switch } from "../../components/ui";
+import { Banner, Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -216,22 +216,26 @@ export function NotificationBlock({
           >
             {locale === "zh-CN" ? "机器人消息推送级别" : "Bot message level"}
           </label>
-          <select
+          <Select
             id={`notif-level-${connectionId}`}
-            className="bs-plugin-conn-input"
+            aria-label={locale === "zh-CN" ? "机器人消息推送级别" : "Bot message level"}
+            className="w-full"
             value={sub.messageLevel}
             disabled={disabled || busy || loading}
-            onChange={(e) =>
-              handleMessageLevelChange(e.target.value === "all" ? "all" : "final_only")
+            options={[
+              {
+                value: "final_only",
+                label: locale === "zh-CN" ? "仅最终结论" : "Only final conclusions",
+              },
+              {
+                value: "all",
+                label: locale === "zh-CN" ? "每条消息" : "Every message",
+              },
+            ]}
+            onValueChange={(next) =>
+              handleMessageLevelChange(next === "all" ? "all" : "final_only")
             }
-          >
-            <option value="final_only">
-              {locale === "zh-CN" ? "仅最终结论" : "Only final conclusions"}
-            </option>
-            <option value="all">
-              {locale === "zh-CN" ? "每条消息" : "Every message"}
-            </option>
-          </select>
+          />
         </div>
       )}
 

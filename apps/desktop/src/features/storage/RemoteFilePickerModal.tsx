@@ -21,6 +21,7 @@ import {
   Button,
   IconButton,
   Modal,
+  Select,
   Spinner,
 } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
@@ -760,16 +761,18 @@ export function RemoteFilePickerModal({
           )}
 
           <div className="flex items-center gap-1.5 ml-auto">
-            <select
+            <Select
               aria-label="Sort"
               value={browser.sortField}
-              onChange={(e) => browser.setSortField(e.target.value as StorageSortField)}
-              className="h-9 px-2.5 rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-caption text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-            >
-              <option value="name">{t("storagePickerSortName")}</option>
-              <option value="modified">{t("storagePickerSortModified")}</option>
-              <option value="size">{t("storagePickerSortSize")}</option>
-            </select>
+              align="end"
+              className="h-9 rounded-[10px]"
+              options={[
+                { value: "name", label: t("storagePickerSortName") },
+                { value: "modified", label: t("storagePickerSortModified") },
+                { value: "size", label: t("storagePickerSortSize") },
+              ]}
+              onValueChange={(next) => browser.setSortField(next as StorageSortField)}
+            />
 
             <div className="inline-flex items-center rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] p-0.5">
               <IconButton
@@ -1326,18 +1329,16 @@ export function RemoteFilePickerModal({
                 >
                   <span className="truncate max-w-[180px]">{sel.entry.name}</span>
                   {sel.entry.exportFormats && sel.entry.exportFormats.length > 1 && (
-                    <select
+                    <Select
                       aria-label={t("storagePickerExportFormatLabel")}
                       value={sel.exportMimeType ?? sel.entry.exportFormats[0]!.mimeType}
-                      onChange={(e) => updateExportFormat(sel.key, e.target.value)}
-                      className="text-micro bg-transparent border-none outline-none text-[var(--accent-primary)]"
-                    >
-                      {sel.entry.exportFormats.map((fmt) => (
-                        <option key={fmt.mimeType} value={fmt.mimeType}>
-                          {fmt.label}
-                        </option>
-                      ))}
-                    </select>
+                      className="h-6 border-none bg-transparent px-1.5 text-micro text-[var(--accent-primary)]"
+                      options={sel.entry.exportFormats.map((fmt) => ({
+                        value: fmt.mimeType,
+                        label: fmt.label,
+                      }))}
+                      onValueChange={(mime) => updateExportFormat(sel.key, mime)}
+                    />
                   )}
                   <button
                     type="button"

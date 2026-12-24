@@ -16,7 +16,7 @@ import {
   X,
   Sun,
 } from "lucide-react";
-import { Badge, Button, SegmentedControl, Switch } from "../../components/ui";
+import { Badge, Button, SegmentedControl, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
@@ -132,14 +132,8 @@ export function GeneralSection({
 
   // Timezone
   const [tz, setTz] = useState<UserTimeZoneView | null>(null);
-  const [tzQuery, setTzQuery] = useState("");
   const [tzSaving, setTzSaving] = useState(false);
   const allZones = useMemo(getSupportedTimeZones, []);
-  const filteredZones = useMemo(() => {
-    const q = tzQuery.trim().toLowerCase();
-    if (!q) return allZones.slice(0, 80);
-    return allZones.filter((z) => z.toLowerCase().includes(q)).slice(0, 80);
-  }, [allZones, tzQuery]);
 
   // Notifications
   const [notifPrefs, setNotifPrefs] = useState<NotificationPreferencesView | null>(null);
@@ -479,33 +473,23 @@ export function GeneralSection({
           title={t("settingsTimezoneTitle")}
           description={t("settingsTimezoneDesc")}
           control={
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="search"
-                aria-label={t("settingsTimezoneSearchPlaceholder")}
-                placeholder={t("settingsTimezoneSearchPlaceholder")}
-                value={tzQuery}
-                onChange={(e) => setTzQuery(e.target.value)}
-                className="bs-settings-input w-[160px]"
-              />
-              <select
-                aria-label={t("settingsTimezoneTitle")}
-                disabled={tzSaving}
-                value={tz?.overrideTimeZone ?? "auto"}
-                onChange={(e) => void handleTimeZoneChange(e.target.value)}
-                className="bs-settings-select max-w-[220px]"
-              >
-                <option value="auto">
-                  {t("settingsTimezoneAuto")}
-                  {tz?.detectedTimeZone ? ` (${tz.detectedTimeZone})` : ""}
-                </option>
-                {filteredZones.map((zone) => (
-                  <option key={zone} value={zone}>
-                    {zone}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <Select
+              aria-label={t("settingsTimezoneTitle")}
+              disabled={tzSaving}
+              value={tz?.overrideTimeZone ?? "auto"}
+              onValueChange={(next) => void handleTimeZoneChange(next)}
+              className="w-[240px] max-w-full"
+              align="end"
+              searchable
+              searchPlaceholder={t("settingsTimezoneSearchPlaceholder")}
+              options={[
+                {
+                  value: "auto",
+                  label: `${t("settingsTimezoneAuto")}${tz?.detectedTimeZone ? ` (${tz.detectedTimeZone})` : ""}`,
+                },
+                ...allZones.map((zone) => ({ value: zone, label: zone })),
+              ]}
+            />
           }
         />
       </SettingsGroup>
@@ -549,20 +533,21 @@ export function GeneralSection({
           title={t("settingsNotifBotLevelTitle")}
           description={t("settingsNotifBotLevelDesc")}
           control={
-            <select
+            <Select
               aria-label={t("settingsNotifBotLevelTitle")}
               disabled={notifSaving || !notifPrefs}
               value={notifPrefs?.botMessageLevel ?? "every_message"}
-              onChange={(e) =>
+              onValueChange={(next) =>
                 void handleNotifPrefUpdate({
-                  botMessageLevel: e.target.value as BotMessageNotifyLevel,
+                  botMessageLevel: next as BotMessageNotifyLevel,
                 })
               }
-              className="bs-settings-select"
-            >
-              <option value="every_message">{t("settingsNotifBotLevelEvery")}</option>
-              <option value="final_only">{t("settingsNotifBotLevelFinal")}</option>
-            </select>
+              align="end"
+              options={[
+                { value: "every_message", label: t("settingsNotifBotLevelEvery") },
+                { value: "final_only", label: t("settingsNotifBotLevelFinal") },
+              ]}
+            />
           }
         />
 
@@ -780,12 +765,12 @@ export function GeneralSection({
           title={t("settingsMicTitle")}
           description={!micSupported ? t("settingsMicUnsupported") : undefined}
           control={
-            <select
+            <Select
               aria-label={t("settingsMicTitle")}
               disabled={!micSupported}
               value={micSelected || "system-default"}
-              onChange={(e) => {
-                const next = e.target.value === "system-default" ? "" : e.target.value;
+              onValueChange={(val) => {
+                const next = val === "system-default" ? "" : val;
                 setMicSelected(next);
                 try {
                   localStorage.setItem(MIC_STORAGE_KEY, next);
@@ -793,15 +778,16 @@ export function GeneralSection({
                   // ignore
                 }
               }}
-              className="bs-settings-select max-w-[230px]"
-            >
-              <option value="system-default">{t("settingsMicSystemDefault")}</option>
-              {micDevices.map((d, idx) => (
-                <option key={d.deviceId || idx} value={d.deviceId}>
-                  {d.label || `${t("settingsMicTitle")} ${idx + 1}`}
-                </option>
-              ))}
-            </select>
+              className="w-[230px] max-w-full"
+              align="end"
+              options={[
+                { value: "system-default", label: t("settingsMicSystemDefault") },
+                ...micDevices.map((d, idx) => ({
+                  value: d.deviceId || `mic-${idx}`,
+                  label: d.label || `${t("settingsMicTitle")} ${idx + 1}`,
+                })),
+              ]}
+            />
           }
         />
         <SettingsRow

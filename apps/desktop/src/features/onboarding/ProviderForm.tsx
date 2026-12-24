@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { ExternalLink } from "lucide-react";
-import { Button, Input, Modal, PasswordInput } from "../../components/ui";
+import { Button, Input, Modal, PasswordInput, Select } from "../../components/ui";
 import { ProviderLink } from "./ProviderLink";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { InferenceProviderPreset } from "../../lib/types";
@@ -158,30 +158,32 @@ export function ProviderForm({ api, t, presets, fixed, draft, onClose, onReady }
             <OfferLimits offer={fixed.offer} t={t} />
           ) : (
             <>
-              <label>
+              <div>
                 <span className="bs-onb-label">{t("onbProviderLabel")}</span>
-                <select
+                <Select
+                  aria-label={t("onbProviderLabel")}
                   className="bs-onb-select"
                   value={preset?.id ?? ""}
-                  onChange={(e) => selectPreset(e.target.value)}
-                >
-                  <option value="">{t("aiCustomEndpoint")}</option>
-                  {groups.map(([group, label]) => {
-                    const options = presets.filter((p) => p.group === group && formats(p).length);
-                    return (
-                      options.length > 0 && (
-                        <optgroup key={group} label={t(label)}>
-                          {options.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {presetName(p, t)}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )
-                    );
-                  })}
-                </select>
-              </label>
+                  disabled={busy}
+                  searchable
+                  searchPlaceholder={t("aiSearch")}
+                  emptyText={t("aiNoMatches")}
+                  options={[
+                    { value: "", label: t("aiCustomEndpoint") },
+                    ...groups.flatMap(([group, label]) =>
+                      presets
+                        .filter((p) => p.group === group && formats(p).length)
+                        .map((p) => ({
+                          value: p.id,
+                          label: presetName(p, t),
+                          group: t(label),
+                          keywords: p.id,
+                        })),
+                    ),
+                  ]}
+                  onValueChange={selectPreset}
+                />
+              </div>
               <Input
                 label={t("onbProviderNameLabel")}
                 maxLength={100}
@@ -189,24 +191,21 @@ export function ProviderForm({ api, t, presets, fixed, draft, onClose, onReady }
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
-              <label>
+              <div>
                 <span className="bs-onb-label">{t("aiProtocol")}</span>
-                <select
+                <Select
+                  aria-label={t("aiProtocol")}
                   className="bs-onb-select"
                   value={protocol.format}
-                  onChange={(e) => {
-                    const next = protocols.find((p) => p.format === e.target.value)!;
+                  disabled={busy}
+                  options={formats(preset).map((p) => ({ value: p.format, label: p.name }))}
+                  onValueChange={(nextFormat) => {
+                    const next = protocols.find((p) => p.format === nextFormat)!;
                     setProtocol(next);
                     if (preset) setUrl(preset.endpoints[next.key] ?? "");
                   }}
-                >
-                  {formats(preset).map((p) => (
-                    <option key={p.key} value={p.format}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                />
+              </div>
               <Input
                 label={t("onbBaseUrlLabel")}
                 type="url"

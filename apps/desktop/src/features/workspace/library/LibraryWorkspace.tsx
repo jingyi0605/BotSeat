@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Modal } from "../../../components/ui";
+import { Button, Input, Modal, Select } from "../../../components/ui";
 import { formatAttachmentSize } from "../../../components/ui/FileGlyph";
 import { translate, type AppMessageKey } from "../../../i18n";
 import { BotSeatApiError, type WorkspaceApi } from "../../../lib/api-client";
@@ -839,23 +839,18 @@ export function LibraryWorkspace({
               {t("libraryForwardNoBots")}
             </p>
           ) : (
-            <label className="block space-y-1">
+            <div className="block space-y-1">
               <span className="text-caption font-medium text-[var(--text-secondary)]">
                 {t("libraryForwardTargetLabel")}
               </span>
-              <select
+              <Select
+                variant="inspector"
                 aria-label={t("libraryForwardTargetLabel")}
                 value={selectedBotId}
-                onChange={(e) => setSelectedBotId(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-body-sm text-[var(--text-primary)] outline-none"
-              >
-                {forwardableBots.map((bot) => (
-                  <option key={bot.id} value={bot.id}>
-                    {bot.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+                options={forwardableBots.map((bot) => ({ value: bot.id, label: bot.name }))}
+                onValueChange={setSelectedBotId}
+              />
+            </div>
           )}
 
           <Input

@@ -414,7 +414,8 @@ describe("Spec 017 Stage 5 — RemoteFilePickerModal, StorageAccessBlock & plugi
     // Click "Add permission" -> choose Beta -> select Read & Write -> Save
     fireEvent.click(screen.getByTestId("add-storage-grant-conn-1"));
     const botSelect = await screen.findByTestId("storage-grant-bot-select");
-    fireEvent.change(botSelect, { target: { value: "bot-2" } });
+    fireEvent.click(botSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Beta" }));
     fireEvent.click(screen.getByTestId("storage-grant-preset-rw"));
     fireEvent.click(screen.getByTestId("storage-grant-modal-save"));
 

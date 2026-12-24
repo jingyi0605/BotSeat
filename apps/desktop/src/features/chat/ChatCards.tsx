@@ -13,7 +13,7 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
-import { Badge, Button, Card, Input, PasswordInput, Textarea } from "../../components/ui";
+import { Badge, Button, Card, Input, PasswordInput, Select, Textarea } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import { translateRich } from "../../i18n/rich";
 import type { Locale } from "../../lib/theme";
@@ -656,24 +656,22 @@ export function ChatCardRenderer({
               if (field.type === "select" && field.options && field.options.length > 0) {
                 return (
                   <div key={fid} className="space-y-1">
-                    <label className="text-caption font-medium text-[var(--text-secondary)] block">
+                    <span className="text-caption font-medium text-[var(--text-secondary)] block">
                       {fieldLabel}
-                    </label>
-                    <select
-                      className="w-full h-9 px-2.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] text-body-sm text-[var(--text-primary)]"
+                    </span>
+                    <Select
+                      aria-label={fieldLabel}
+                      className="w-full h-9"
                       value={typeof rawVal === "string" ? rawVal : ""}
                       disabled={isLocked || disabled || busy}
-                      onChange={(e) =>
-                        setFormValues((prev) => ({ ...prev, [fid]: e.target.value }))
+                      options={[
+                        { value: "", label: "--" },
+                        ...field.options.map((opt) => ({ value: opt, label: opt })),
+                      ]}
+                      onValueChange={(nextVal) =>
+                        setFormValues((prev) => ({ ...prev, [fid]: nextVal }))
                       }
-                    >
-                      <option value="">--</option>
-                      {field.options.map((opt) => (
-                        <option key={opt} value={opt}>
-                          {opt}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 );
               }

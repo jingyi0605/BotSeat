@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Modal } from "../../components/ui";
+import { Button, Modal, Select } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -245,29 +245,30 @@ export function ComputerNetworkPolicyDialog({
       }
     >
       <div className="grid gap-3.5">
-        <label className="grid gap-1.5">
+        <div className="grid gap-1.5">
           <span className="text-[12px] text-[var(--text-secondary)]">
             {t("settingsCloudFirewallModeLabel")}
           </span>
-          <select
+          <Select
             aria-label={t("settingsCloudFirewallModeLabel")}
-            className="bs-settings-select w-full"
+            className="w-full"
             disabled={busy}
             value={mode}
-            onChange={(e) => {
+            onValueChange={(next) => {
               draftDirtyRef.current = true;
-              setMode(e.target.value === "allowlist" ? "allowlist" : "lan");
+              setMode(next === "allowlist" ? "allowlist" : "lan");
             }}
-          >
-            <option value="lan">{t("settingsCloudFirewallLanMode")}</option>
-            <option value="allowlist">{t("settingsCloudFirewallAllowlistMode")}</option>
-          </select>
+            options={[
+              { value: "lan", label: t("settingsCloudFirewallLanMode") },
+              { value: "allowlist", label: t("settingsCloudFirewallAllowlistMode") },
+            ]}
+          />
           <span className="text-[12px] leading-4 text-[var(--text-secondary)]">
             {mode === "allowlist"
               ? t("settingsCloudFirewallAllowlistDesc")
               : t("settingsCloudFirewallLanDesc")}
           </span>
-        </label>
+        </div>
 
         <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-3 py-2.5 text-[12px] leading-5">
           <div className="flex items-center justify-between gap-3">

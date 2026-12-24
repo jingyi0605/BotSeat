@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, CircleAlert, CircleCheck, Search } from "lucide-react";
-import { Button, Input, Modal } from "../../components/ui";
+import { Button, Input, Modal, Select } from "../../components/ui";
 import type { AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { setupError, type AiSummary, type ModelSource, type Translate } from "./providers";
@@ -229,23 +229,28 @@ export function ModelCheck({ api, source, t, onBack, onReconnect, onFinish, onSt
           )}
         </>
       ) : (
-        <label>
+        <div>
           <span className="bs-onb-label">{t("onbModelLabel")}</span>
-          <select
+          <Select
+            aria-label={t("onbModelLabel")}
             className="bs-onb-select"
             value={model}
             disabled={busy}
-            onChange={(e) => select(e.target.value)}
-          >
-            {!has(model) && <option value={model}>{model}</option>}
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.name || m.id}
-                {recommended.includes(m.id) && ` · ${t("aiRecommended")}`}
-              </option>
-            ))}
-          </select>
-        </label>
+            searchable
+            searchPlaceholder={t("aiSearch")}
+            emptyText={t("aiNoMatches")}
+            options={[
+              ...(!has(model) && model ? [{ value: model, label: model }] : []),
+              ...models.map((m) => ({
+                value: m.id,
+                label: `${m.name || m.id}${recommended.includes(m.id) ? ` · ${t("aiRecommended")}` : ""}`,
+                description: m.name && m.name !== m.id ? m.id : undefined,
+                keywords: m.id,
+              })),
+            ]}
+            onValueChange={select}
+          />
+        </div>
       )}
       {(missing || message || busy) && (
         <div
