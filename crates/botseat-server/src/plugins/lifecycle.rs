@@ -85,6 +85,11 @@ pub async fn list_plugins(
             .get(key)
             .is_some_and(|item| item.source_origin == "enterprise_mcp" || !item.enabled)
     };
+    let dingtalk_connected = installed_keys.contains("dingtalk-workspace")
+        && state
+            .dingtalk_runtime
+            .cached_status()
+            .is_some_and(|st| st.connection == "connected");
     let mut catalog: Vec<Value> = builtin
         .iter()
         .map(|m| {
@@ -93,6 +98,7 @@ pub async fn list_plugins(
                 installed_keys.contains(m.key.as_str()),
                 &connections,
                 is_locked(&m.key),
+                dingtalk_connected,
             )
         })
         .collect();
@@ -102,7 +108,13 @@ pub async fn list_plugins(
     {
         if let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest.clone()) {
             let locked = is_locked(&manifest.key);
-            catalog.push(plugin_card(&manifest, true, &connections, locked));
+            catalog.push(plugin_card(
+                &manifest,
+                true,
+                &connections,
+                locked,
+                dingtalk_connected,
+            ));
         }
     }
     let (lazy_cfg, perm_gate) = load_owner_tool_catalog_state(&state.pool, &auth.user_id).await?;
@@ -191,6 +203,7 @@ fn plugin_card(
     installed: bool,
     connections: &[PluginConnection],
     enterprise_locked: bool,
+    dingtalk_connected: bool,
 ) -> Value {
     let auth_kind = if m.connections.iter().any(|c| c.device_link.is_some()) {
         "qr"
@@ -229,7 +242,7 @@ fn plugin_card(
             .unwrap_or(0)
     };
     let statuses: Vec<PluginConnectionStatus> = own.iter().map(|c| c.status).collect();
-    let connection_status = [
+    let mut connection_status = [
         PluginConnectionStatus::Ready,
         PluginConnectionStatus::NeedsAuth,
         PluginConnectionStatus::Error,
@@ -238,6 +251,13 @@ fn plugin_card(
     ]
     .into_iter()
     .find(|s| statuses.contains(s));
+    if installed
+        && m.key == "dingtalk-workspace"
+        && connection_status.is_none()
+        && dingtalk_connected
+    {
+        connection_status = Some(PluginConnectionStatus::Ready);
+    }
     let storage_def = m.connections.iter().find_map(|c| c.storage.as_ref());
     let usage_tips = builtin_plugin_usage_tips(&m.key);
     json!({
@@ -1527,7 +1547,23 @@ mod author_tests {
     #[test]
     fn builtin_plugin_cards_expose_botseat_author() {
         let email = find_builtin_manifest("email").expect("built-in email plugin");
-        let card = plugin_card(&email, false, &[], false);
+        let card = plugin_card(&email, false, &[], false, false);
         assert_eq!(card["author"], "BotSeat");
+    }
+
+    #[test]
+    fn dingtalk_workspace_card_marks_connected_when_dws_is_connected() {
+        let dt = find_builtin_manifest("dingtalk-workspace").expect("built-in dingtalk-workspace");
+        let disconnected = plugin_card(&dt, true, &[], false, false);
+        assert_eq!(disconnected["connected"], false);
+        assert!(disconnected["connectionStatus"].is_null());
+
+        let connected = plugin_card(&dt, true, &[], false, true);
+        assert_eq!(connected["connected"], true);
+        assert_eq!(connected["connectionStatus"], "ready");
+
+        let uninstalled = plugin_card(&dt, false, &[], false, true);
+        assert_eq!(uninstalled["connected"], false);
+        assert!(uninstalled["connectionStatus"].is_null());
     }
 }
