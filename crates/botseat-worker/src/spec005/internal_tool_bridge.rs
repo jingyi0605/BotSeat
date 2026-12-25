@@ -44,9 +44,21 @@ impl InternalToolTurnContext {
     }
 
     pub fn to_frozen_tool_plan(&self, has_sandbox: bool, has_web_search: bool) -> FrozenToolPlan {
+        self.to_frozen_tool_plan_with_caps(has_sandbox, has_sandbox, has_sandbox, has_web_search)
+    }
+
+    pub fn to_frozen_tool_plan_with_caps(
+        &self,
+        has_sandbox: bool,
+        supports_browser: bool,
+        supports_screen: bool,
+        has_web_search: bool,
+    ) -> FrozenToolPlan {
         let is_group = self.channel_kind == Some(ChannelKind::Group);
         FrozenToolPlan {
             has_sandbox,
+            supports_browser: has_sandbox && supports_browser,
+            supports_screen: has_sandbox && supports_screen,
             has_web_search,
             has_channel: self.channel_id.is_some(),
             is_primary_bot: self.is_primary_bot,
@@ -390,6 +402,22 @@ pub fn render_dynamic_tool_catalog(
     has_sandbox_tools: bool,
     extra_namespaces: &[CatalogNamespaceSummary],
 ) -> String {
+    render_dynamic_tool_catalog_with_caps(
+        plan,
+        has_sandbox_tools,
+        has_sandbox_tools,
+        has_sandbox_tools,
+        extra_namespaces,
+    )
+}
+
+pub fn render_dynamic_tool_catalog_with_caps(
+    plan: &InternalToolPlan,
+    has_sandbox_tools: bool,
+    supports_browser: bool,
+    supports_screen: bool,
+    extra_namespaces: &[CatalogNamespaceSummary],
+) -> String {
     let mut ns_map: BTreeMap<String, CatalogNamespaceSummary> = BTreeMap::new();
     for cat in &plan.lazy_categories {
         let mut names: Vec<String> = cat.tools.iter().map(|t| t.name.clone()).collect();
@@ -408,38 +436,6 @@ pub fn render_dynamic_tool_catalog(
     }
     if has_sandbox_tools {
         ns_map.insert(
-            "browser".to_owned(),
-            CatalogNamespaceSummary {
-                name: "browser".to_owned(),
-                source: "builtin".to_owned(),
-                status: "ready".to_owned(),
-                status_message: None,
-                tools: vec![
-                    "browser_click",
-                    "browser_console_messages",
-                    "browser_drag",
-                    "browser_file_upload",
-                    "browser_fill_form",
-                    "browser_find",
-                    "browser_handle_dialog",
-                    "browser_hover",
-                    "browser_navigate",
-                    "browser_navigate_back",
-                    "browser_press_key",
-                    "browser_run_code",
-                    "browser_select_option",
-                    "browser_snapshot",
-                    "browser_tabs",
-                    "browser_take_screenshot",
-                    "browser_type",
-                    "browser_wait_for",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            },
-        );
-        ns_map.insert(
             "sandbox".to_owned(),
             CatalogNamespaceSummary {
                 name: "sandbox".to_owned(),
@@ -449,16 +445,52 @@ pub fn render_dynamic_tool_catalog(
                 tools: vec!["AwaitShell".to_owned()],
             },
         );
-        ns_map.insert(
-            "desktop".to_owned(),
-            CatalogNamespaceSummary {
-                name: "desktop".to_owned(),
-                source: "builtin".to_owned(),
-                status: "ready".to_owned(),
-                status_message: None,
-                tools: vec!["Computer".to_owned(), "Screenshot".to_owned()],
-            },
-        );
+        if supports_browser {
+            ns_map.insert(
+                "browser".to_owned(),
+                CatalogNamespaceSummary {
+                    name: "browser".to_owned(),
+                    source: "builtin".to_owned(),
+                    status: "ready".to_owned(),
+                    status_message: None,
+                    tools: vec![
+                        "browser_click",
+                        "browser_console_messages",
+                        "browser_drag",
+                        "browser_file_upload",
+                        "browser_fill_form",
+                        "browser_find",
+                        "browser_handle_dialog",
+                        "browser_hover",
+                        "browser_navigate",
+                        "browser_navigate_back",
+                        "browser_press_key",
+                        "browser_run_code",
+                        "browser_select_option",
+                        "browser_snapshot",
+                        "browser_tabs",
+                        "browser_take_screenshot",
+                        "browser_type",
+                        "browser_wait_for",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                },
+            );
+        }
+        if supports_screen {
+            ns_map.insert(
+                "desktop".to_owned(),
+                CatalogNamespaceSummary {
+                    name: "desktop".to_owned(),
+                    source: "builtin".to_owned(),
+                    status: "ready".to_owned(),
+                    status_message: None,
+                    tools: vec!["Computer".to_owned(), "Screenshot".to_owned()],
+                },
+            );
+        }
     }
     for extra in extra_namespaces {
         let mut entry = extra.clone();
@@ -533,6 +565,22 @@ pub fn render_platform_tool_guidance(
     has_sandbox_tools: bool,
     has_web_search: bool,
 ) -> String {
+    render_platform_tool_guidance_with_caps(
+        ctx,
+        has_sandbox_tools,
+        has_sandbox_tools,
+        has_sandbox_tools,
+        has_web_search,
+    )
+}
+
+pub fn render_platform_tool_guidance_with_caps(
+    ctx: &InternalToolTurnContext,
+    has_sandbox_tools: bool,
+    supports_browser: bool,
+    supports_screen: bool,
+    has_web_search: bool,
+) -> String {
     if ctx.is_silent_digest || ctx.is_subagent {
         return String::new();
     }
@@ -554,7 +602,15 @@ pub fn render_platform_tool_guidance(
             cap_lines.push("- Web search status: no search provider is currently configured; tell the user plainly if they ask for web search and never fabricate search results.".to_owned());
         }
         if has_sandbox_tools {
-            cap_lines.push("- Cloud computer: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available; use `FindTools(\"sandbox\")` + `CallTool(\"sandbox\", \"AwaitShell\", ...)` to poll or wait on backgrounded Shell jobs, and `FindTools(\"browser\")` / `FindTools(\"desktop\")` + `CallTool` for CDP browser and GUI desktop control.".to_owned());
+            if supports_browser && supports_screen {
+                cap_lines.push("- Cloud computer: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available; use `FindTools(\"sandbox\")` + `CallTool(\"sandbox\", \"AwaitShell\", ...)` to poll or wait on backgrounded Shell jobs, and `FindTools(\"browser\")` / `FindTools(\"desktop\")` + `CallTool` for CDP browser and GUI desktop control.".to_owned());
+            } else if supports_browser {
+                cap_lines.push("- Sandbox environment: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available; use `FindTools(\"sandbox\")` + `CallTool(\"sandbox\", \"AwaitShell\", ...)` to poll or wait on backgrounded Shell jobs, and `FindTools(\"browser\")` + `CallTool` for browser control.".to_owned());
+            } else if supports_screen {
+                cap_lines.push("- Sandbox environment: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available; use `FindTools(\"sandbox\")` + `CallTool(\"sandbox\", \"AwaitShell\", ...)` to poll or wait on backgrounded Shell jobs, and `FindTools(\"desktop\")` + `CallTool` for GUI desktop control.".to_owned());
+            } else {
+                cap_lines.push("- Local OS sandbox: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available inside the isolated workspace, and use `FindTools(\"sandbox\")` + `CallTool(\"sandbox\", \"AwaitShell\", ...)` to poll or wait on backgrounded Shell jobs. Managed cloud browser and GUI desktop tools are not enabled in this sandbox.".to_owned());
+            }
         }
         cap_lines.push("- Always call the matching direct tool or `FindTools` + `CallTool` instead of claiming you lack backend access.".to_owned());
         cap_lines.push("</platform_capabilities>".to_owned());
@@ -1022,5 +1078,56 @@ mod tests {
         digest_ctx.is_silent_digest = true;
         let digest_tools = build_internal_tool_descriptors(&digest_ctx);
         assert_eq!(digest_tools.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod os_sandbox_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn os_sandbox_capabilities_omit_browser_and_desktop_from_layer0_and_layer1() {
+        let ctx = InternalToolTurnContext {
+            bot_id: uuid::Uuid::now_v7(),
+            is_primary_bot: true,
+            is_enterprise: false,
+            run_id: Some(uuid::Uuid::now_v7()),
+            channel_id: Some(uuid::Uuid::now_v7()),
+            channel_kind: Some(ChannelKind::BotDm),
+            group_mode: None,
+            is_group_coordinator: false,
+            run_origin: "user".to_owned(),
+            is_subagent: false,
+            subagent_type: None,
+            is_silent_digest: false,
+            user_message_id: None,
+        };
+        let frozen = ctx.to_frozen_tool_plan_with_caps(true, false, false, true);
+        assert!(frozen.has_sandbox);
+        assert!(!frozen.supports_browser);
+        assert!(!frozen.supports_screen);
+
+        let plan = build_internal_tool_plan_with_frozen(&ctx, Some(&frozen));
+        let catalog = render_dynamic_tool_catalog_with_caps(
+            &plan,
+            frozen.has_sandbox,
+            frozen.supports_browser,
+            frozen.supports_screen,
+            &[],
+        );
+        assert!(catalog.contains("name=\"sandbox\""));
+        assert!(!catalog.contains("name=\"browser\""));
+        assert!(!catalog.contains("name=\"desktop\""));
+
+        let guidance = render_platform_tool_guidance_with_caps(
+            &ctx,
+            frozen.has_sandbox,
+            frozen.supports_browser,
+            frozen.supports_screen,
+            frozen.has_web_search,
+        );
+        assert!(guidance.contains("Local OS sandbox"));
+        assert!(!guidance.contains("FindTools(\"browser\")"));
+        assert!(!guidance.contains("FindTools(\"desktop\")"));
     }
 }

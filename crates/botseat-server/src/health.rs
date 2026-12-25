@@ -101,6 +101,7 @@ impl HealthProbeService {
 
         let computer_ok = match config.space_env.sandbox_provider {
             SandboxProviderKind::Docker => computer_status == "ready",
+            SandboxProviderKind::OsSandbox => computer_status == "ready",
             SandboxProviderKind::None => computer_status == "disabled",
             SandboxProviderKind::LocalVm
             | SandboxProviderKind::Wuying
@@ -170,6 +171,16 @@ async fn probe_computer(
 ) -> String {
     match config.space_env.sandbox_provider {
         SandboxProviderKind::None => "disabled".to_owned(),
+        SandboxProviderKind::OsSandbox => {
+            let report = tokio::task::spawn_blocking(botseat_os_sandbox::probe_os_sandbox)
+                .await
+                .ok();
+            if report.is_some_and(|r| r.available) {
+                "ready".to_owned()
+            } else {
+                "unavailable".to_owned()
+            }
+        }
         SandboxProviderKind::LocalVm
         | SandboxProviderKind::Wuying
         | SandboxProviderKind::E2b

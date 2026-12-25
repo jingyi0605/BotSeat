@@ -3,6 +3,7 @@
 //! (`FP-098`).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use botseat_core::host_bridge::{
     DEFAULT_SHELL_OUTPUT_LIMIT_BYTES, DEFAULT_SHELL_TIMEOUT_MS, HostShellJobRequest,
     HostShellJobStatus, HostShellJobView, MAX_AWAIT_SHELL_WAIT_MS,
 };
+use botseat_os_sandbox::{OsSandboxLauncher, OsSandboxSpawnSpec};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Notify};
@@ -25,6 +27,7 @@ struct JobRuntime {
     stderr: Vec<u8>,
     truncated: bool,
     pid: Option<u32>,
+    killer: Option<tokio::sync::oneshot::Sender<()>>,
     notify: Arc<Notify>,
 }
 
@@ -51,7 +54,8 @@ impl HostShellJobManager {
         self
     }
 
-    /// Spawn a host shell command in its own process group (`setsid` on Unix).
+    /// Spawn a host shell command in its own process group (`setsid` on Unix), or inside the
+    /// cross-platform OS-native sandbox when `req.sandbox_policy` is specified (`Spec 007.2`).
     pub async fn spawn_job(
         &self,
         job_id: Uuid,
@@ -62,6 +66,10 @@ impl HostShellJobManager {
                 "invalid_shell_command",
                 "Shell command must not be empty",
             ));
+        }
+
+        if let Some(policy) = &req.sandbox_policy {
+            return self.spawn_sandboxed_job(job_id, req, policy.clone()).await;
         }
 
         let mut cmd = build_platform_shell_command(&req.command);
@@ -109,6 +117,7 @@ impl HostShellJobManager {
             stderr: Vec::new(),
             truncated: false,
             pid,
+            killer: None,
             notify: Arc::clone(&notify),
         }));
 
@@ -149,6 +158,7 @@ impl HostShellJobManager {
             g.stderr = err_buf;
             g.truncated = out_trunc || err_trunc;
             g.pid = None;
+            g.killer = None;
             if g.status == HostShellJobStatus::Running {
                 if timed_out {
                     g.status = HostShellJobStatus::Failed;
@@ -159,6 +169,112 @@ impl HostShellJobManager {
                 } else if let Some(st) = exit_status {
                     g.exit_code = st.code();
                     g.status = if st.success() {
+                        HostShellJobStatus::Completed
+                    } else {
+                        HostShellJobStatus::Failed
+                    };
+                } else {
+                    g.status = HostShellJobStatus::Failed;
+                }
+            }
+            g.notify.notify_waiters();
+        });
+
+        Ok(HostShellJobView {
+            job_id,
+            machine_id: self.machine_id,
+            status: HostShellJobStatus::Running,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+        })
+    }
+
+    async fn spawn_sandboxed_job(
+        &self,
+        job_id: Uuid,
+        req: &HostShellJobRequest,
+        policy: botseat_core::os_sandbox::OsSandboxPolicy,
+    ) -> Result<HostShellJobView, CoreError> {
+        let spec = OsSandboxSpawnSpec {
+            command: req.command.clone(),
+            cwd: req
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            extra_env: req.env.clone(),
+            policy,
+        };
+        let mut child = OsSandboxLauncher::new().spawn(&spec).await?;
+        let stdout_pipe = child.take_stdout();
+        let stderr_pipe = child.take_stderr();
+        let notify = Arc::new(Notify::new());
+        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let rt = Arc::new(Mutex::new(JobRuntime {
+            machine_id: self.machine_id,
+            status: HostShellJobStatus::Running,
+            exit_code: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            truncated: false,
+            pid: None,
+            killer: Some(kill_tx),
+            notify: Arc::clone(&notify),
+        }));
+        self.jobs.lock().await.insert(job_id, Arc::clone(&rt));
+
+        let timeout_ms = req
+            .timeout_ms
+            .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
+            .clamp(50, 3_600_000);
+        let output_limit = self.output_limit_bytes;
+        let rt_clone = Arc::clone(&rt);
+
+        tokio::spawn(async move {
+            let stdout_task = tokio::spawn(read_bounded_stream(stdout_pipe, output_limit));
+            let stderr_task = tokio::spawn(read_bounded_stream(stderr_pipe, output_limit));
+
+            let (timed_out, cancelled, exit_code) = tokio::select! {
+                _ = kill_rx => {
+                    child.kill_tree().await;
+                    (false, true, None)
+                }
+                res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
+                    match res {
+                        Ok(Ok(code)) => (false, false, code),
+                        Ok(Err(_)) => (false, false, None),
+                        Err(_) => {
+                            child.kill_tree().await;
+                            (true, false, None)
+                        }
+                    }
+                }
+            };
+
+            let (out_buf, out_trunc) = stdout_task.await.unwrap_or_default();
+            let (err_buf, err_trunc) = stderr_task.await.unwrap_or_default();
+
+            let mut g = rt_clone.lock().await;
+            g.stdout = out_buf;
+            g.stderr = err_buf;
+            g.truncated = out_trunc || err_trunc;
+            g.pid = None;
+            g.killer = None;
+            if g.status == HostShellJobStatus::Running {
+                if cancelled {
+                    g.status = HostShellJobStatus::Cancelled;
+                } else if timed_out {
+                    g.status = HostShellJobStatus::Failed;
+                    if !g.stderr.is_empty() {
+                        g.stderr.push(b'\n');
+                    }
+                    g.stderr.extend_from_slice(b"shell job timed out");
+                } else if let Some(code) = exit_code {
+                    g.exit_code = Some(code);
+                    g.status = if code == 0 {
                         HostShellJobStatus::Completed
                     } else {
                         HostShellJobStatus::Failed
@@ -227,6 +343,9 @@ impl HostShellJobManager {
         if let Some(pid) = g.pid.take() {
             kill_process_group(pid);
         }
+        if let Some(tx) = g.killer.take() {
+            let _ = tx.send(());
+        }
         g.notify.notify_waiters();
         Ok(true)
     }
@@ -249,6 +368,9 @@ impl HostShellJobManager {
                 };
                 if let Some(pid) = g.pid.take() {
                     kill_process_group(pid);
+                }
+                if let Some(tx) = g.killer.take() {
+                    let _ = tx.send(());
                 }
                 g.notify.notify_waiters();
                 killed += 1;

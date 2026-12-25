@@ -61,9 +61,9 @@ pub use runtime::{
 pub use sandbox::{
     AgentHomeStore, BillingGuardrailAction, BoatConfig, BoatDriver, DaytonaConfig, DaytonaDriver,
     DockerComputerConfig, DockerComputerDriver, E2bConfig, E2bDriver, HomeStoreBackend,
-    LocalVmConfig, LocalVmDriver, LocalVolumeHomeBackend, NoneDriver, SandboxDriverRegistry,
-    SandboxExecutionDriver, SandboxInstanceHandle, WuyingConfig, WuyingDriver,
-    build_driver_from_computer, evaluate_billing_guardrails,
+    LocalVmConfig, LocalVmDriver, LocalVolumeHomeBackend, NoneDriver, OsSandboxConfig,
+    OsSandboxDriver, SandboxDriverRegistry, SandboxExecutionDriver, SandboxInstanceHandle,
+    WuyingConfig, WuyingDriver, build_driver_from_computer, evaluate_billing_guardrails,
 };
 pub use spec005::{
     BackgroundShellMonitor, DaemonBotRunExecutor, ShellCompletionRecordInput, ShellRevivalOutcome,

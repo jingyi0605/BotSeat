@@ -9,6 +9,7 @@ pub mod e2b;
 pub mod home_store;
 pub mod local_vm;
 pub mod none;
+pub mod os_sandbox;
 pub mod wuying;
 
 use std::collections::HashMap;
@@ -36,6 +37,7 @@ pub use e2b::{E2bConfig, E2bDriver};
 pub use home_store::{AgentHomeStore, HomeStoreBackend, LocalVolumeHomeBackend};
 pub use local_vm::{LocalVmConfig, LocalVmDriver};
 pub use none::NoneDriver;
+pub use os_sandbox::{OsSandboxConfig, OsSandboxDriver};
 pub use wuying::{WuyingConfig, WuyingDriver};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,10 +97,22 @@ pub fn evaluate_billing_guardrails(
 pub trait SandboxExecutionDriver: Send + Sync {
     fn provider_kind(&self) -> SandboxProviderKind;
 
-    /// Whether sandbox tools (`Shell`, `ReadFile`, `WriteFile`, `browser_*`, `screen_*`)
+    /// Whether sandbox tools (`Shell`, `ReadFile`, `WriteFile`, `ListDir`, `AwaitShell`)
     /// should be exposed in the `NativeAgentLoop` tool catalog.
     fn exposes_sandbox_tools(&self) -> bool {
         self.provider_kind() != SandboxProviderKind::None
+    }
+
+    /// Whether this sandbox provides a managed cloud/virtual browser (`browser_*` tools).
+    /// `NoneDriver` and `OsSandboxDriver` return `false` so browser tools are statically hidden.
+    fn supports_browser(&self) -> bool {
+        self.exposes_sandbox_tools() && self.provider_kind() != SandboxProviderKind::OsSandbox
+    }
+
+    /// Whether this sandbox provides a managed graphical desktop (`Screenshot`, `Computer` tools).
+    /// `NoneDriver` and `OsSandboxDriver` return `false` so desktop tools are statically hidden.
+    fn supports_screen(&self) -> bool {
+        self.exposes_sandbox_tools() && self.provider_kind() != SandboxProviderKind::OsSandbox
     }
 
     async fn health_status(&self) -> String;
@@ -288,6 +302,7 @@ pub fn build_driver_from_computer(
             control_token: secret_token,
             control_epoch: Some(computer.control_epoch.max(0) as u64),
         })),
+        SandboxProviderKind::OsSandbox => Arc::new(OsSandboxDriver::from_env()),
         SandboxProviderKind::LocalVm => Arc::new(LocalVmDriver::new(LocalVmConfig::default())),
         SandboxProviderKind::E2b => Arc::new(E2bDriver::new(E2bConfig {
             api_base_url: computer.base_url.clone(),

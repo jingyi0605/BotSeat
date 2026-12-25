@@ -27,7 +27,7 @@ use botseat_worker::{
     AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BackgroundShellMonitor,
     BotWakeMultiplexHandler, DaemonBotRunExecutor, DaemonOutcomeTurnExecutor, DbWebSearchProvider,
     DockerComputerConfig, DockerComputerDriver, EnterpriseSyncConfig, FcmClient, FcmConfig,
-    LocalVmConfig, LocalVmDriver, OutcomeQueueHandler, RoutedModelRuntime,
+    LocalVmConfig, LocalVmDriver, OsSandboxDriver, OutcomeQueueHandler, RoutedModelRuntime,
     RoutedModelRuntimeConfig, SandboxBillingWatchdog, SandboxDriverRegistry,
     SandboxExecutionDriver, WebSearchProvider, WorkerConfig, WorkerRuntime,
     build_driver_from_computer, enforce_startup_ownership_reconciliation_fail_closed,
@@ -106,6 +106,7 @@ fn build_sandbox_registry(config: &ServerConfig) -> SandboxDriverRegistry {
         control_epoch: None,
     })));
     registry.register(Arc::new(LocalVmDriver::new(LocalVmConfig::default())));
+    registry.register(Arc::new(OsSandboxDriver::from_env()));
     registry
 }
 

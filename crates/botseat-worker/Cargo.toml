@@ -11,11 +11,13 @@ base64 = { workspace = true }
 botseat-core = { workspace = true }
 botseat-db = { workspace = true }
 botseat-messaging = { workspace = true }
+botseat-os-sandbox = { workspace = true }
 botseat-plugins = { workspace = true }
 chrono = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+regex = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }

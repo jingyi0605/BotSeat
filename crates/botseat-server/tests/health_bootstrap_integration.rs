@@ -373,6 +373,34 @@ async fn health_adapts_to_none_and_cloud_sandbox_providers_and_acp_proxy_route_g
         assert_eq!(body_cloud["runtime"]["computer"], "on_demand");
     }
 
+    // 2b. SandboxProviderKind::OsSandbox reports real OS probe status (`ready` on macOS/supported hosts)
+    //     without needing an external :8790 computer endpoint.
+    let tmp_os = TempDir::new().unwrap();
+    let mut cfg_os = ServerConfig::for_tests(tmp_os.path().to_path_buf());
+    cfg_os.space_env.sandbox_provider = SandboxProviderKind::OsSandbox;
+    cfg_os.computer_base_url = None;
+    let app_os = TestApp::with_config(cfg_os, tmp_os).await;
+    app_os.computer.set_healthy(false);
+
+    let resp_os = app_os
+        .send(
+            Request::builder()
+                .uri("/api/v0/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    let body_os = response_json(resp_os).await;
+    let expected_os_computer = if botseat_os_sandbox::probe_os_sandbox().available {
+        "ready"
+    } else {
+        "unavailable"
+    };
+    assert_eq!(body_os["runtime"]["computer"], expected_os_computer);
+    if expected_os_computer == "ready" {
+        assert_eq!(body_os["status"], "ready");
+    }
+
     // 3. Internal ACP model proxy route: 401 unauthorized without token, 503 acp_model_proxy_not_configured with valid token
     let unauth_acp = app_none
         .send(

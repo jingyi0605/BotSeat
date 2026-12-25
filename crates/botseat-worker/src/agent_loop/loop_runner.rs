@@ -284,6 +284,13 @@ impl DynamicToolCatalog {
         self.lazy_namespaces.insert(ns, tools);
     }
 
+    /// Remove a lazy category before constructing the immutable turn tool catalog (e.g. hiding
+    /// `browser` and `desktop` categories when running on `OsSandboxDriver`, `Spec 007.2`).
+    pub fn remove_lazy_category(&mut self, namespace: &str) {
+        self.lazy_namespaces.remove(namespace);
+        self.lazy_namespace_meta.remove(namespace);
+    }
+
     pub fn is_mcp_namespace(&self, namespace: &str) -> bool {
         self.lazy_namespace_meta
             .get(namespace)
@@ -973,6 +980,12 @@ impl NativeAgentLoop {
         let sandbox_enabled = cfg
             .freeze_sandbox_tools
             .unwrap_or_else(|| self.sandbox.exposes_sandbox_tools());
+        if !self.sandbox.supports_browser() {
+            self.catalog.remove_lazy_category("browser");
+        }
+        if !self.sandbox.supports_screen() {
+            self.catalog.remove_lazy_category("desktop");
+        }
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()

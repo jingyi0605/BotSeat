@@ -30,6 +30,7 @@ async fn host_shell_executes_bounds_output_and_kills_entire_process_tree_on_revo
             cwd: None,
             env: BTreeMap::new(),
             timeout_ms: Some(10_000),
+            sandbox_policy: None,
         },
     )
     .await
@@ -55,6 +56,7 @@ async fn host_shell_executes_bounds_output_and_kills_entire_process_tree_on_revo
             cwd: None,
             env: BTreeMap::new(),
             timeout_ms: Some(30_000),
+            sandbox_policy: None,
         },
     )
     .await
@@ -184,4 +186,135 @@ async fn file_transfer_enforces_o_nofollow_limit_and_cleans_part_files_on_cancel
         .unwrap_err();
     assert_eq!(err.code(), "file_transfer_cancelled");
     assert!(!cancelled_dest.exists());
+}
+
+#[tokio::test]
+async fn host_shell_with_optional_os_sandbox_policy_confines_writes_and_revokes_tree() {
+    let report = botseat_os_sandbox::probe_os_sandbox();
+    if !report.available {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("allowed-ws");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let policy =
+        botseat_core::os_sandbox::OsSandboxPolicy::for_workspace(ws.to_string_lossy().to_string());
+    let mgr = HostShellJobManager::new(Uuid::now_v7());
+
+    // 1. Inside workspace write succeeds
+    let j_ok = Uuid::now_v7();
+    #[cfg(unix)]
+    let ok_cmd = "printf 'guarded' > ok.txt && cat ok.txt".to_owned();
+    #[cfg(windows)]
+    let ok_cmd = "echo guarded>ok.txt && type ok.txt".to_owned();
+    mgr.spawn_job(
+        j_ok,
+        &HostShellJobRequest {
+            bot_id: "bot-sb".into(),
+            scope_type: "bot".into(),
+            scope_id: "bot-sb".into(),
+            command: ok_cmd,
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: Some(10_000),
+            sandbox_policy: Some(policy.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let res_ok = mgr.await_job(j_ok, 5_000).await.unwrap();
+    assert_eq!(res_ok.status, HostShellJobStatus::Completed);
+    assert_eq!(res_ok.stdout.trim(), "guarded");
+
+    // 2. Outside workspace write is rejected by the OS kernel
+    let escaped = outside.join("nope.txt");
+    #[cfg(unix)]
+    let deny_cmd = format!("printf 'bad' > '{}'", escaped.display());
+    #[cfg(windows)]
+    let deny_cmd = format!("echo bad>\"{}\"", escaped.display());
+    let j_deny = Uuid::now_v7();
+    mgr.spawn_job(
+        j_deny,
+        &HostShellJobRequest {
+            bot_id: "bot-sb".into(),
+            scope_type: "bot".into(),
+            scope_id: "bot-sb".into(),
+            command: deny_cmd,
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: Some(10_000),
+            sandbox_policy: Some(policy.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    let res_deny = mgr.await_job(j_deny, 5_000).await.unwrap();
+    assert_eq!(res_deny.status, HostShellJobStatus::Failed);
+    assert!(!escaped.exists());
+
+    // 3. Revocation kills sandboxed background tree cleanly AND descendant actually exits (P0-1)
+    let j_kill = Uuid::now_v7();
+    #[cfg(unix)]
+    let pid_file = ws.join("descendant.pid");
+    #[cfg(unix)]
+    let kill_cmd = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+    #[cfg(windows)]
+    let kill_cmd = "ping -n 30 127.0.0.1 >nul".to_owned();
+    mgr.spawn_job(
+        j_kill,
+        &HostShellJobRequest {
+            bot_id: "bot-sb".into(),
+            scope_type: "bot".into(),
+            scope_id: "bot-sb".into(),
+            command: kill_cmd,
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: Some(30_000),
+            sandbox_policy: Some(policy),
+        },
+    )
+    .await
+    .unwrap();
+
+    #[cfg(unix)]
+    let child_pid = {
+        let mut found: Option<i32> = None;
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(p) = raw.trim().parse::<i32>()
+            {
+                found = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        found.expect("sandboxed descendant sleep process must have written its PID")
+    };
+    #[cfg(windows)]
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(mgr.abort_all(true).await, 1);
+    let view = mgr.await_job(j_kill, 2_000).await.unwrap();
+    assert_eq!(view.status, HostShellJobStatus::Revoked);
+
+    #[cfg(unix)]
+    {
+        let mut dead = false;
+        for _ in 0..40 {
+            let rc = unsafe { libc::kill(child_pid, 0) };
+            if rc == -1 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            dead,
+            "Sandboxed descendant PID {child_pid} MUST be terminated by abort_all(true)"
+        );
+    }
 }

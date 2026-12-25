@@ -66,8 +66,9 @@ use crate::spec005::executor::{
 };
 use crate::spec005::internal_tool_bridge::{
     CatalogNamespaceSummary, InternalToolTurnContext, InternalToolsHttpClient,
-    build_internal_tool_plan, build_internal_tool_plan_with_frozen, render_dynamic_tool_catalog,
-    render_platform_tool_guidance, render_rich_output_guidance,
+    build_internal_tool_plan, build_internal_tool_plan_with_frozen,
+    render_dynamic_tool_catalog_with_caps, render_platform_tool_guidance_with_caps,
+    render_rich_output_guidance,
 };
 use crate::spec005::memory_learning::{TurnMemoryExtractionRequest, run_turn_memory_extraction};
 use crate::spec005::preview_publisher::{PreviewPublisher, retract_preview_directly};
@@ -1561,6 +1562,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .await;
         }
         let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
+        let live_supports_browser = live_has_sandbox && sandbox.supports_browser();
+        let live_supports_screen = live_has_sandbox && sandbox.supports_screen();
 
         // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
         // disconnects never mutate top-level `tools` mid-epoch.
@@ -1568,7 +1571,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .as_ref()
             .map(|pf| pf.tool_plan.clone())
             .unwrap_or_else(|| {
-                internal_ctx.to_frozen_tool_plan(live_has_sandbox, self.web_search.is_some())
+                internal_ctx.to_frozen_tool_plan_with_caps(
+                    live_has_sandbox,
+                    live_supports_browser,
+                    live_supports_screen,
+                    self.web_search.is_some(),
+                )
             });
         let internal_plan =
             build_internal_tool_plan_with_frozen(&internal_ctx, Some(&frozen_tool_plan));
@@ -1594,9 +1602,11 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 }
             };
 
-        let live_dynamic_catalog = render_dynamic_tool_catalog(
+        let live_dynamic_catalog = render_dynamic_tool_catalog_with_caps(
             &internal_plan,
             frozen_tool_plan.has_sandbox,
+            frozen_tool_plan.supports_browser,
+            frozen_tool_plan.supports_screen,
             &plugin_ns_summaries,
         );
 
@@ -1610,9 +1620,11 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         // Layer 0 (static platform prompt + rich output guidance) + Layer 1 (Epoch-frozen identity & user_info)
         let mut layer0_parts = Vec::new();
         if internal_client.is_some() {
-            let guidance = render_platform_tool_guidance(
+            let guidance = render_platform_tool_guidance_with_caps(
                 &internal_ctx,
                 frozen_tool_plan.has_sandbox,
+                frozen_tool_plan.supports_browser,
+                frozen_tool_plan.supports_screen,
                 frozen_tool_plan.has_web_search,
             );
             if !guidance.is_empty() {
