@@ -186,6 +186,19 @@ pub async fn post_internal_tool_call(
         ));
     }
 
+    // Intentionally deferred features (`FP-093` iMessage / `FP-094` Contacts) return explicit unsupported.
+    if botseat_core::tool_contracts::is_deferred_unsupported_tool(&req.tool_name) {
+        return Err(ApiError::custom(
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "tool_unsupported",
+            format!(
+                "Tool '{}' is unsupported in this BotSeat deployment (macOS iMessage / Contacts bridge is deferred).",
+                req.tool_name
+            ),
+            false,
+        ));
+    }
+
     let bot_repo = Spec005BotRepo::new(state.pool.clone());
     let bot = bot_repo
         .get_bot(req.bot_id)

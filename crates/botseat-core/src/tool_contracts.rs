@@ -351,6 +351,30 @@ impl ToolContractRegistry {
     }
 }
 
+/// Deferred platform features (`FP-093` macOS iMessage bridge, `FP-094` macOS Contacts bridge)
+/// intentionally omitted from the active tool catalog. Any direct lookup or call must return
+/// an explicit `tool_unsupported` response rather than falling through to 404 or sandbox errors.
+pub const DEFERRED_UNSUPPORTED_TOOLS: &[&str] = &[
+    "ChatItems",
+    "CheckIMessagePermissions",
+    "FetchIMessageAttachment",
+    "FindContacts",
+    "FindIMessageChats",
+    "IMessageActivity",
+    "ReadIMessages",
+    "SearchIMessages",
+    "SendIMessage",
+];
+
+/// Return true if `tool_name` is one of the deferred built-in tools (`FP-093`/`FP-094`).
+///
+/// Only the exact bare name matches; a `ns:tool` string is not rewritten. Callers pass the tool
+/// name as the model wrote it, so an MCP tool that happens to share one of these names is blocked
+/// too: these names are reserved platform contracts.
+pub fn is_deferred_unsupported_tool(tool_name: &str) -> bool {
+    DEFERRED_UNSUPPORTED_TOOLS.contains(&tool_name.trim())
+}
+
 /// Authoritative list of all built-in tools implemented in `botseat-rs` (for static parity checks).
 pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     // Tier 1
@@ -382,6 +406,8 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "AuthenticateMcpServer",
     "CheckSubagent",
     "CloseOutcome",
+    "CopyFromBox",
+    "CopyToBox",
     "CreateAgent",
     "CreateBotShareJson",
     "CreateChannel",
@@ -391,6 +417,7 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "GetMcpServerStatus",
     "GetPlugin",
     "GetTokenUsage",
+    "HostScreen",
     "InstallPlugin",
     "ListAgents",
     "ListMachines",
@@ -400,6 +427,7 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "QueryOutcomes",
     "ReadAgentActivity",
     "ReadTranscript",
+    "RequestCookieOriginApproval",
     "RestartMcpServers",
     "RetireMemory",
     "SearchPlugins",
@@ -430,7 +458,8 @@ pub const IMPLEMENTED_BUILTIN_TOOLS: &[&str] = &[
     "InstallEnterpriseTemplate",
     "InvokeEnterpriseTemplate",
     "SearchEnterpriseTemplates",
-    // Tier 3 desktop & browser
+    // Tier 3 sandbox, desktop & browser
+    "AwaitShell",
     "Computer",
     "Screenshot",
     "browser_click",
@@ -469,6 +498,13 @@ mod tests {
             assert!(
                 reg.contract(name).is_some(),
                 "Implemented tool '{name}' must exist in embedded assets/tool_contracts.json"
+            );
+        }
+
+        for deferred in DEFERRED_UNSUPPORTED_TOOLS {
+            assert!(
+                reg.contract(deferred).is_none(),
+                "Deferred tool '{deferred}' (FP-093/FP-094) must NOT be embedded in assets/tool_contracts.json"
             );
         }
 

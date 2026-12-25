@@ -110,9 +110,23 @@ function buildToolContracts(upstreamRev) {
   const rawRef = JSON.parse(readFileSync(refPath, "utf8"));
   const tools = {};
 
+  const DEFERRED_UNSUPPORTED_TOOLS = new Set([
+    "ChatItems",
+    "CheckIMessagePermissions",
+    "FetchIMessageAttachment",
+    "FindContacts",
+    "FindIMessageChats",
+    "IMessageActivity",
+    "ReadIMessages",
+    "SearchIMessages",
+    "SendIMessage",
+  ]);
+
   for (const [name, entry] of Object.entries(rawRef)) {
     // Skip legacy dynamic tool names that are replaced by FindTools/CallTool
     if (name === "GetDynamicTools" || name === "CallDynamicTool") continue;
+    // Skip intentionally deferred FP-093 (macOS iMessage) & FP-094 (macOS Contacts) tools
+    if (DEFERRED_UNSUPPORTED_TOOLS.has(name)) continue;
     tools[name] = {
       name,
       description: normalizeModelVisibleText(entry.description || ""),
