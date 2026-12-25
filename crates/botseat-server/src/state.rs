@@ -5,7 +5,9 @@ use std::sync::Arc;
 use botseat_core::EnterprisePluginPolicyHook;
 use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_messaging::PiBridgeLeaseProvider;
-use botseat_plugins::{EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook};
+use botseat_plugins::{
+    DingTalkRuntime, EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook,
+};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +56,7 @@ pub struct AppState {
     pub sandbox_driver: Option<Arc<dyn SandboxDriver>>,
     pub spec005: Arc<Spec005State>,
     pub plugins: Arc<PluginServerState>,
+    pub dingtalk_runtime: Arc<DingTalkRuntime>,
     pub vnc_proxy: Arc<ScreenVncProxy>,
     pub acp_admission: Arc<AcpAdmissionService>,
     pub host_bridge: Arc<HostBridgeState>,
@@ -76,6 +79,26 @@ impl AppState {
             pool.clone(),
         ));
         let assets = Arc::new(AssetStore::new(config.asset_root.clone()));
+        let dingtalk_dir = std::env::var("BOTSEAT_DWS_STATE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let data_parent = config
+                    .asset_root
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("/data"));
+                data_parent.join("plugin-state").join("dingtalk-workspace")
+            });
+        let resolved_dt_dir = if std::fs::create_dir_all(&dingtalk_dir).is_ok() {
+            dingtalk_dir
+        } else {
+            let fallback = std::env::temp_dir().join("botseat-dingtalk-workspace");
+            let _ = std::fs::create_dir_all(&fallback);
+            fallback
+        };
+        let dingtalk_runtime = Arc::new(DingTalkRuntime::new(resolved_dt_dir));
         let config = Arc::new(config);
         let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
             config.effective_policy_state(),
@@ -126,6 +149,7 @@ impl AppState {
             plugins: Arc::new(PluginServerState::with_policy_hook(
                 default_plugin_policy_hook,
             )),
+            dingtalk_runtime,
             vnc_proxy,
             acp_admission: Arc::new(AcpAdmissionService::new()),
             host_bridge,

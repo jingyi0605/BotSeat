@@ -658,6 +658,7 @@ dependencies = [
  "futures-util",
  "hex",
  "lettre",
+ "libc",
  "mail-builder",
  "mail-parser",
  "percent-encoding",

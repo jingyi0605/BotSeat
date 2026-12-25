@@ -1,7 +1,7 @@
 //! Spec 010.3 PG17 integration tests (`botseat-server`):
 //! 1. Native IMAP/SMTP mailbox connect/test probe (auth failure redacts password; valid login -> Ready)
 //! 2. Bot built-in `DraftExternalMessage` tool (pre-create verify, pending card, owner Send -> second verify -> native SMTP + IMAP Sent append, replay blocked)
-//! 3. `GET/POST /api/v0/plugins/dingtalk-workspace/runtime` forwarding to real `botseat-computer` `DingTalkRuntime` (409 when uninstalled, 400 on invalid action, 200 status/install/authenticate/respond).
+//! 3. `GET/POST /api/v0/plugins/dingtalk-workspace/runtime` & `POST /api/internal/dingtalk/exec` running directly on the `botseat-server` host with ZERO `computer` container (409 when uninstalled, 400 on invalid action, 200 status/install/exec).
 
 mod common;
 
@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use botseat_computer::{ComputerAppState, build_computer_router};
 use botseat_core::enums::{BotStatus, EnterpriseLifecycle, PasswordAlgo, SpaceType};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{Bot, User};
@@ -506,32 +505,17 @@ async fn spec010_3_native_email_connect_draft_external_message_and_reviewed_smtp
 }
 
 #[tokio::test]
-async fn spec010_3_dingtalk_workspace_runtime_server_to_computer_e2e() {
-    // 1. Start a real in-process `botseat-computer` HTTP server
-    let tmp = tempfile::tempdir().unwrap();
-    let comp_state = ComputerAppState::initialize(
-        "comp-token-103".to_owned(),
-        tmp.path().join("ws"),
-        tmp.path().join("state"),
-        tmp.path().join("box"),
-    )
-    .unwrap();
-    let comp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let comp_addr = comp_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(comp_listener, build_computer_router(comp_state)).await;
-    });
-
-    // 2. Start `botseat-server` wired to that real `botseat-computer`
+async fn spec010_3_dingtalk_workspace_runtime_works_without_computer_container_e2e() {
+    // 1. Start `botseat-server` with ZERO `computer` container (`computer_base_url = None`)
     let mut app = TestApp::new_personal().await;
     let mut cfg = (*app.state.config).clone();
-    cfg.computer_base_url = Some(format!("http://{comp_addr}"));
-    cfg.computer_control_token = Some("comp-token-103".to_owned());
+    cfg.computer_base_url = None;
+    cfg.computer_control_token = None;
     app.state.config = Arc::new(cfg);
 
     let (_owner_id, cookie) = login_owner(&app.state).await;
 
-    // 3. Before installing dingtalk-workspace -> 409 dingtalk_not_enabled
+    // 2. Before installing dingtalk-workspace -> 409 dingtalk_not_enabled
     let (st_uninst, body_uninst) = send_json(
         &app.state,
         Method::GET,
@@ -543,7 +527,7 @@ async fn spec010_3_dingtalk_workspace_runtime_server_to_computer_e2e() {
     assert_eq!(st_uninst, StatusCode::CONFLICT, "got: {body_uninst}");
     assert_eq!(body_uninst["error"]["code"], "dingtalk_not_enabled");
 
-    // 4. Install dingtalk-workspace plugin -> syncs 2 skills + exposes 8 usageTips
+    // 3. Install dingtalk-workspace plugin -> syncs 2 skills + exposes 8 usageTips
     let (st_inst, inst_val) = send_json(
         &app.state,
         Method::POST,
@@ -566,7 +550,7 @@ async fn spec010_3_dingtalk_workspace_runtime_server_to_computer_e2e() {
         .expect("dingtalk-workspace must appear in catalog");
     assert_eq!(dt_item["usageTips"].as_array().unwrap().len(), 8);
 
-    // 5. Invalid action -> 400 dingtalk_action_invalid
+    // 4. Invalid action -> 400 dingtalk_action_invalid
     let (st_bad, bad_val) = send_json(
         &app.state,
         Method::POST,
@@ -578,19 +562,38 @@ async fn spec010_3_dingtalk_workspace_runtime_server_to_computer_e2e() {
     assert_eq!(st_bad, StatusCode::BAD_REQUEST);
     assert_eq!(bad_val["error"]["code"], "dingtalk_action_invalid");
 
-    // 6. GET runtime status -> real computer DingTalkRuntime executes ensure-dws.sh --check
+    // 5. GET runtime status -> runs directly on server host with ZERO computer container!
     let (st_get, status_val) = send_json(
         &app.state,
         Method::GET,
-        "/api/v0/plugins/dingtalk-workspace/runtime",
+        "/api/v0/plugins/dingtalk-workspace/runtime?force=1",
         &cookie,
         None,
     )
     .await;
     assert_eq!(st_get, StatusCode::OK, "status body: {status_val}");
-    assert_eq!(status_val["computer"], "bot");
     assert!(status_val["connection"].is_string());
     assert!(status_val["installed"].is_boolean());
+
+    // 6. Internal `/api/internal/dingtalk/exec` rejects interactive `auth login` cleanly
+    let exec_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/internal/dingtalk/exec")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::AUTHORIZATION,
+            format!(
+                "Bearer {}",
+                app.state.config.control_token.as_deref().unwrap_or("")
+            ),
+        )
+        .body(Body::from(json!({ "args": ["auth", "login"] }).to_string()))
+        .unwrap();
+    let exec_resp = botseat_server::build_app(app.state.clone())
+        .oneshot(exec_req)
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -941,26 +944,12 @@ async fn spec010_3_live_gmail_e2e_acceptance() {
 }
 
 #[tokio::test]
-#[ignore = "live acceptance test; installs real dws v1.0.68 in isolated temp HOME"]
+#[ignore = "live acceptance test; installs real dws v1.0.68 directly on server host without computer container"]
 async fn spec010_3_live_dingtalk_install_and_status_e2e() {
-    let tmp = tempfile::tempdir().unwrap();
-    let comp_state = ComputerAppState::initialize(
-        "comp-token-live-103".to_owned(),
-        tmp.path().join("ws"),
-        tmp.path().join("state"),
-        tmp.path().join("box"),
-    )
-    .unwrap();
-    let comp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let comp_addr = comp_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(comp_listener, build_computer_router(comp_state)).await;
-    });
-
     let mut app = TestApp::new_personal().await;
     let mut cfg = (*app.state.config).clone();
-    cfg.computer_base_url = Some(format!("http://{comp_addr}"));
-    cfg.computer_control_token = Some("comp-token-live-103".to_owned());
+    cfg.computer_base_url = None;
+    cfg.computer_control_token = None;
     app.state.config = Arc::new(cfg);
 
     let (_owner_id, cookie) = login_owner(&app.state).await;
@@ -974,7 +963,7 @@ async fn spec010_3_live_dingtalk_install_and_status_e2e() {
     .await;
     assert_eq!(st_inst, StatusCode::CREATED);
 
-    // Trigger real DWS install through Server -> Computer -> ensure-dws.sh --install
+    // Trigger real DWS install directly on server host (NO computer container!)
     let (st_act, act_val) = send_json(
         &app.state,
         Method::POST,
@@ -1005,10 +994,74 @@ async fn spec010_3_live_dingtalk_install_and_status_e2e() {
         final_status = g_val;
     }
     println!(
-        "[LIVE-DINGTALK] Runtime status after real install: {}",
+        "[LIVE-DINGTALK-NO-COMPUTER] Runtime status after real host install: {}",
         serde_json::to_string_pretty(&final_status).unwrap()
     );
     assert_eq!(final_status["installed"], true);
     assert_eq!(final_status["version"], "v1.0.68");
     assert_eq!(final_status["operation"]["status"], "succeeded");
+
+    // Verify direct host `/api/internal/dingtalk/exec` works with ZERO `computer` container
+    let exec_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/internal/dingtalk/exec")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::AUTHORIZATION,
+            format!(
+                "Bearer {}",
+                app.state.config.control_token.as_deref().unwrap_or("")
+            ),
+        )
+        .body(Body::from(
+            json!({ "args": ["auth", "status", "--readonly", "--format", "json"] }).to_string(),
+        ))
+        .unwrap();
+    let exec_resp = botseat_server::build_app(app.state.clone())
+        .oneshot(exec_req)
+        .await
+        .unwrap();
+    assert_eq!(exec_resp.status(), StatusCode::OK);
+    let exec_val: Value =
+        serde_json::from_slice(&to_bytes(exec_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(exec_val["ok"], true, "exec_val: {exec_val}");
+    println!(
+        "[LIVE-DINGTALK-NO-COMPUTER] /api/internal/dingtalk/exec auth status ok: authenticated={}",
+        exec_val["data"]["authenticated"]
+    );
+    if exec_val["data"]["authenticated"] == json!(true) {
+        let todo_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/internal/dingtalk/exec")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    app.state.config.control_token.as_deref().unwrap_or("")
+                ),
+            )
+            .body(Body::from(
+                json!({ "args": ["todo", "task", "list", "--limit", "2", "--format", "json"] })
+                    .to_string(),
+            ))
+            .unwrap();
+        let todo_resp = botseat_server::build_app(app.state.clone())
+            .oneshot(todo_req)
+            .await
+            .unwrap();
+        assert_eq!(todo_resp.status(), StatusCode::OK);
+        let todo_val: Value =
+            serde_json::from_slice(&to_bytes(todo_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(todo_val["ok"], true, "todo_val: {todo_val}");
+        assert_eq!(todo_val["data"]["success"], true);
+        println!(
+            "[LIVE-DINGTALK-NO-COMPUTER] /api/internal/dingtalk/exec todo list ok (count={})",
+            todo_val["data"]["result"]["todoCards"]
+                .as_array()
+                .map_or(0, Vec::len)
+        );
+    }
 }

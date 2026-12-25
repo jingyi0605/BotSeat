@@ -13,7 +13,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use botseat_core::enums::{
     ApprovalKind, ApprovalStatus, MessageSenderKind, MessageStatus, PluginConnectionStatus,
-    PluginInvocationStatus, SettingsNamespace, SpaceType,
+    PluginInstallationStatus, PluginInvocationStatus, SettingsNamespace, SpaceType,
 };
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{ApprovalRequest, PluginConnection, PluginInvocation};
@@ -24,12 +24,18 @@ use botseat_core::storage::{
     StorageOperation, StoragePermission, StorageTargetRef, canonical_storage_tool_name,
     evaluate_storage_bot_access, is_storage_tool_name,
 };
-use botseat_core::{CoreError, DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook};
+use botseat_core::{
+    CoreError, DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook, PluginPolicyAction,
+    PluginPolicyRequest,
+};
 use botseat_db::{IdentityRepo, Spec005BotRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::dispatcher::{
     builtin_connector_tools, dispatch_builtin_connector_tool, native_connection_tools,
 };
-use botseat_plugins::connectors::{find_builtin_manifest, inject_observed_peers};
+use botseat_plugins::connectors::{
+    builtin_plugin_package_files, find_builtin_manifest, inject_observed_peers,
+};
+use botseat_plugins::dingtalk_runtime::DingTalkRuntime;
 use botseat_plugins::external_messaging::ExternalMessageEnvelope;
 use botseat_plugins::host_gate::{
     DiscoveredMcpTool, McpToolAnnotations, ToolInvocationContext, filter_bot_visible_tools,
@@ -2127,6 +2133,53 @@ impl PluginToolBridge for DbPluginToolBridge {
             );
         }
 
+        // 2b. Expose host-managed `dingtalk-workspace:dws` tool whenever the plugin is installed
+        //     (works with ZERO `computer` container or sandbox Shell dependency).
+        if !by_ns.contains_key("dingtalk-workspace")
+            && let Ok(Some(inst)) = repo.get_installation("dingtalk-workspace").await
+            && inst.status == PluginInstallationStatus::Installed
+        {
+            let policy_req = PluginPolicyRequest::new(
+                self.space_type,
+                self.enterprise_id.clone(),
+                self.owner_user_id.clone(),
+                Some("dingtalk-workspace".to_owned()),
+                PluginPolicyAction::InvokeTool,
+            );
+            if self.policy_hook.authorize(&policy_req).is_ok() {
+                by_ns.insert(
+                    "dingtalk-workspace".to_owned(),
+                    PluginDynamicNamespace {
+                        name: "dingtalk-workspace".to_owned(),
+                        status: "ready".to_owned(),
+                        status_message: None,
+                        description:
+                            "DingTalk Workspace CLI (`dws`) hosted directly on BotSeat (no computer container required)."
+                                .to_owned(),
+                        tools: vec![ToolDescriptor {
+                            name: "dingtalk-workspace:dws".to_owned(),
+                            namespace: "plugin:dingtalk-workspace".to_owned(),
+                            description: "Run a DingTalk Workspace CLI (`dws`) command directly as the authorized DingTalk user (no cloud computer required). Pass CLI arguments as `args`, e.g. [\"todo\", \"task\", \"list\", \"--format\", \"json\"].".to_owned(),
+                            parameters: json!({
+                                "type": "object",
+                                "properties": {
+                                    "args": {
+                                        "type": "array",
+                                        "items": { "type": "string" },
+                                        "description": "Arguments passed directly to `dws` (e.g. [\"todo\", \"task\", \"list\", \"--format\", \"json\"])."
+                                    }
+                                },
+                                "required": ["args"],
+                                "additionalProperties": false
+                            }),
+                            requires_sandbox: false,
+                            untrusted_output: true,
+                        }],
+                    },
+                );
+            }
+        }
+
         Ok(by_ns.into_values().collect())
     }
 
@@ -2262,6 +2315,91 @@ impl PluginToolBridge for DbPluginToolBridge {
                     .execute_resolved_tool(call_id, plugin_target, inner_tool, &inner_args, cfg)
                     .await?;
                 Ok(Some(res))
+            }
+            "dingtalk-workspace:dws" => {
+                let policy_req = PluginPolicyRequest::new(
+                    self.space_type,
+                    self.enterprise_id.clone(),
+                    self.owner_user_id.clone(),
+                    Some("dingtalk-workspace".to_owned()),
+                    PluginPolicyAction::InvokeTool,
+                );
+                self.policy_hook.authorize(&policy_req)?;
+
+                let repo = Spec010PluginRepo::new(self.pool.clone());
+                let inst = repo
+                    .get_installation("dingtalk-workspace")
+                    .await
+                    .map_err(|e| e.to_core_error())?;
+                if !inst.is_some_and(|i| i.status == PluginInstallationStatus::Installed) {
+                    return Err(CoreError::conflict(
+                        "dingtalk_not_enabled",
+                        "Enable the DingTalk Workspace plugin first.",
+                    ));
+                }
+
+                let cli_args: Vec<String> = args
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if cli_args.is_empty() {
+                    return Err(CoreError::validation(
+                        "invalid_tool_args",
+                        "dingtalk-workspace:dws requires a non-empty string array in `args`.",
+                    ));
+                }
+
+                if let Some(ref base_url) = self.internal_server_url
+                    && !base_url.trim().is_empty()
+                {
+                    let url = format!(
+                        "{}/api/internal/dingtalk/exec",
+                        base_url.trim_end_matches('/')
+                    );
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(90))
+                        .build()
+                        .map_err(|e| CoreError::unavailable("dingtalk_http_error", e.to_string()))?;
+                    let mut req = client.post(&url).json(&json!({ "args": cli_args }));
+                    if let Some(ref tok) = self.control_token
+                        && !tok.trim().is_empty()
+                    {
+                        req = req.header("Authorization", format!("Bearer {tok}"));
+                    }
+                    let resp = req.send().await.map_err(|e| {
+                        CoreError::unavailable("dingtalk_exec_unreachable", e.to_string())
+                    })?;
+                    let status = resp.status();
+                    let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                    if !status.is_success() {
+                        let msg = body
+                            .get("error")
+                            .and_then(|e| {
+                                e.get("message")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| e.as_str())
+                            })
+                            .unwrap_or("DingTalk Workspace execution failed.");
+                        return Err(CoreError::unavailable("dingtalk_exec_failed", msg));
+                    }
+                    return Ok(Some(body.to_string()));
+                }
+
+                let state_dir = std::env::var("BOTSEAT_PLUGIN_STATE_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir().join("botseat-dingtalk-workspace"));
+                let rt = DingTalkRuntime::new(state_dir);
+                let pkg = builtin_plugin_package_files("dingtalk-workspace");
+                let out = rt
+                    .exec_dws(&pkg, &cli_args)
+                    .await
+                    .map_err(|msg| CoreError::unavailable("dingtalk_exec_failed", msg))?;
+                Ok(Some(out.to_string()))
             }
             other if other.contains(':') => {
                 let (plugin_target, inner_tool) = other.split_once(':').unwrap();

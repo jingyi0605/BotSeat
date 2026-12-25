@@ -7,6 +7,7 @@
 
 pub mod connectors;
 pub mod custom_mcp;
+pub mod dingtalk_runtime;
 pub mod enterprise_policy;
 pub mod external_messaging;
 pub mod host_gate;
@@ -23,6 +24,7 @@ pub mod url_guard;
 pub mod work_tracking;
 
 pub use botseat_core;
+pub use dingtalk_runtime::DingTalkRuntime;
 pub use enterprise_policy::{
     BuiltinPluginCatalogItem, EnterprisePluginHubConfig, EnterprisePluginPolicyService,
     HubEnterprisePluginPolicyHook, InstalledPrivatePackage, call_enterprise_mcp_jsonrpc,

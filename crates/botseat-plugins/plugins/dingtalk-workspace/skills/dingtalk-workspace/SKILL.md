@@ -11,15 +11,17 @@ description: 使用已授权的钉钉个人账号查看和处理待办，读取�
 
 ## 按需读取流程
 
-插件将 CLI 与用户登录留在选定的计算机上。默认使用 Bot Computer；用户指定本地电脑时，安装、登录和所有后续命令必须使用同一台电脑，不复制登录令牌。
+钉钉工作区运行时与登录态直接托管在 BotSeat 服务端宿主机上，**不依赖 Bot Computer 容器或 Shell 工具**。
 
-运行插件的包装脚本，不依赖 `dws` 是否在 PATH 中：
+优先通过插件工具直接执行 DWS 命令（无需启动或依赖云电脑）：
 
-```bash
-bash <this-skill>/../dingtalk-setup/scripts/dws.sh <DWS参数>
-```
+1. 先按需调用 `FindTools(namespace="dingtalk-workspace")` 获取 `dws` 工具契约；
+2. 再调用 `CallTool(namespace="dingtalk-workspace", tool="dws", arguments={"args": [...]})` 传入参数数组，例如：
+   - `{"args": ["todo", "task", "list", "--format", "json"]}`
+   - `{"args": ["calendar", "event", "list", "--format", "json"]}`
+   - `{"args": ["contact", "user", "self", "--format", "json"]}`
 
-下文用 `dws` 表示该包装入口。业务命令使用 `--format json`；监听使用 `--flatten --format ndjson`。首次连接或发生授权错误时检查身份；每个普通业务请求前不必重复检查。
+下文用 `dws <参数>` 表示对应的 `args` 数组。业务命令使用 `--format json`。首次连接或发生授权错误时检查身份（`["auth", "status", "--readonly", "--format", "json"]`）；每个普通业务请求前不必重复检查。若尚未安装或未登录，请提示用户在「设置 → 插件 → 钉钉工作区」中点击安装并扫码授权。
 
 | 用户目标 | 按需读取材料 |
 | --- | --- |

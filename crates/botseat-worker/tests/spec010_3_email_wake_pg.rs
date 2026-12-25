@@ -779,3 +779,60 @@ async fn spec010_3_live_gmail_new_mail_routine_wake_pg() {
         println!("[LIVE-WAKE] 4c/4 Verified real OWNER_SENDER banner on {auth_tid}");
     }
 }
+
+#[tokio::test]
+async fn spec010_3_dingtalk_workspace_dws_tool_exposed_without_computer_container() {
+    use botseat_core::enums::PluginInstallationStatus;
+    use botseat_core::models::PluginInstallation;
+    use botseat_worker::plugins::{DbPluginToolBridge, PluginToolBridge};
+
+    let pool = isolated_pg_pool().await;
+    let now = Utc::now();
+    let owner_id = new_uuid_v7().to_string();
+    let bridge = DbPluginToolBridge::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        owner_id.clone(),
+        SpaceType::Personal,
+        None,
+    );
+
+    // Before installation, dingtalk-workspace namespace is NOT exposed
+    let before = bridge.dynamic_plugin_namespaces("").await.unwrap();
+    assert!(
+        !before.iter().any(|ns| ns.name == "dingtalk-workspace"),
+        "dingtalk-workspace should not be exposed before install"
+    );
+
+    // Install dingtalk-workspace plugin (zero connections, zero computer container)
+    let plugin_repo = Spec010PluginRepo::new(pool.clone());
+    plugin_repo
+        .upsert_installation(&PluginInstallation {
+            id: new_uuid_v7(),
+            plugin_key: "dingtalk-workspace".to_owned(),
+            version: "1.1.0".to_owned(),
+            source_id: None,
+            status: PluginInstallationStatus::Installed,
+            manifest: json!({ "key": "dingtalk-workspace" }),
+            install_path: "plugins/dingtalk-workspace".to_owned(),
+            sha256: "test-sha".to_owned(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // After installation, Tier 3 namespace `dingtalk-workspace` exposes `dingtalk-workspace:dws`
+    // with `requires_sandbox = false` so Bots work with ZERO computer container.
+    let after = bridge.dynamic_plugin_namespaces("").await.unwrap();
+    let dt_ns = after
+        .iter()
+        .find(|ns| ns.name == "dingtalk-workspace")
+        .expect("dingtalk-workspace namespace must be exposed when installed");
+    assert_eq!(dt_ns.status, "ready");
+    assert_eq!(dt_ns.tools.len(), 1);
+    let dws_tool = &dt_ns.tools[0];
+    assert_eq!(dws_tool.name, "dingtalk-workspace:dws");
+    assert!(!dws_tool.requires_sandbox);
+    assert!(dws_tool.untrusted_output);
+}

@@ -943,4 +943,8 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/plugins/tool-catalog/threshold",
             put(webhooks_and_catalog::set_tool_catalog_threshold),
         )
+        .route(
+            "/api/internal/dingtalk/exec",
+            post(dingtalk::post_internal_dingtalk_exec),
+        )
 }

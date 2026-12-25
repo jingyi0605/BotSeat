@@ -18,7 +18,9 @@ writable_parent() {
 
 install_dir="${BOTSEAT_DWS_CLI_DIR:-$HOME/.local/share/botseat/dws/$version}"
 if [[ -z "${BOTSEAT_DWS_CLI_DIR:-}" ]] && ! writable_parent "$install_dir"; then
-  if [[ -d /workspace && -w /workspace ]]; then
+  if [[ -n "${BOTSEAT_DWS_STATE_DIR:-}" ]] && writable_parent "$BOTSEAT_DWS_STATE_DIR"; then
+    install_dir="$BOTSEAT_DWS_STATE_DIR/cli/$version"
+  elif [[ -d /workspace && -w /workspace ]]; then
     install_dir="/workspace/.local/share/botseat/dws/$version"
   fi
 fi
