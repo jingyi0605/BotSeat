@@ -1,14 +1,14 @@
 # 补充文档：全量功能对账总表（Feature Parity Matrix）
 
-> 状态：Ready for Review（全量 101 项 `FP-001` ～ `FP-101` 已裁决锁定）  
-> 维护规则：本表汇总现有 BotSeat 全量已上线能力，按唯一编号 `FP-001` ～ `FP-101` 逐条登记并 100% 映射到 `Spec 002` ～ `Spec 014`。  
+> 状态：Ready for Review（全量 102 项 `FP-001` ～ `FP-102` 已裁决锁定）  
+> 维护规则：本表汇总现有 BotSeat 全量已上线能力，按唯一编号 `FP-001` ～ `FP-102` 逐条登记并 100% 映射到 `Spec 002` ～ `Spec 014`。  
 > **零遗漏铁律**：任何现有能力要么挂靠到明确子 Spec 需求并绑定黑盒测试，要么经决策者明确标为 `DEFER`（延后/裁剪并注明原因），**绝不允许无声消失**。
 
 ---
 
 ## 处置策略说明
 
-- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 87 项；含 2026-12-22 升级由平台级生态杠杆承接的 `FP-075` 与 2026-12-25 拆出独立原生承接的个人 WhatsApp `FP-101`）。
+- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 88 项；含 2026-12-22 升级由平台级生态杠杆承接的 `FP-075`、2026-12-25 拆出独立原生承接的个人 WhatsApp `FP-101` 与可扩展外部插件平台 `FP-102`）。
 - **`SIMPLIFY`**：保留完整外部业务能力，但在底层架构上做轻量化收敛（默认双容器 `worker` + `computer`、单静态 Rust 二进制、PG17 83 表单一字典等，共 11 项）。
 - **`DEFER`**：已确认首期延后或交由外部 MCP / 二期独立扩展承接（共 3 项：`FP-076`、`FP-093`、`FP-094`）。
 
@@ -32,6 +32,7 @@
 | `FP-099` | `T3 Code` 插件个人模式集成 | **`Spec 010`** | **`KEEP`**（用户拍板保留） | 纳入 `Spec 010` 个人模式内置连接器清单 |
 | `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | **`Spec 012`** | **`KEEP`**（复核补齐） | 补齐现有桌面端完整本地辅助能力 |
 | `FP-101` | 个人 WhatsApp 账号原生连接器与可复用常驻连接器运行时（`botseat-worker` 保持轻量 `alpine:3.21` 零预置体积、零 `botseat-computer` 云电脑依赖，按连接监督长生命周期 stdio 进程/崩溃自动重启/私有状态目录 `/data/plugin-state`、安装插件时按需下载双层 SHA-256 校验 `openclaw/wacli v0.26.0` 与最小 Debian `libc6` 加载器、长轮询事件游标去重与例程唤醒、桌面端扫码配对、18 工具 + `read_result`、按联系人/聊天群组/全账号唤醒、企业离职交接严格隔离） | **`Spec 010.5`** | **`KEEP`**（原生恢复） | Pipedream/Composio 不支持个人 WhatsApp 扫码与新消息唤醒，2026-12-25 从 `FP-075` 独立拆出由 `Spec 010.5` 原生实现 |
+| `FP-102` | 可扩展外部插件平台与标准 MCP 运行时闭环（Streamable HTTP `Mcp-Session-Id`/legacy SSE 降级/`tools/list` 分页、普通与打包 `stdio` MCP 全链路执行、`package_archive` 持久化与内容寻址 `PluginPackageCache`、`${PLUGIN_ROOT}` 与 `skill.path` 同步、`.cursor-plugin`/`agent-plugin` 多格式导入与升级差异比对、`GET /api/plugins/schema`、通用 `ManagedRuntimeCache`、去硬编码 `notifications.deliverTool` 与 `messaging`、桌面端 `PluginStudio` 可运行模板及 GitHub `botseat-plugin` 社区市场发现） | **`Spec 010.6`** | **`KEEP`**（平台增强） | 2026-12-25 由 `Spec 010.6` 完整交付并通过 2 轮独立复核与 PG17 全链路验收 |
 
 ---
 
@@ -169,6 +170,7 @@
 | `FP-074` | 外部消息服务框架与核心原生连接器：微信 iLink、飞书 Bot/通知、钉钉 Bot、钉钉个人工作区（`Spec 010.3`：`dingtalk-workspace` `v1.0.68` 四平台真实资产与双技能、`botseat-computer` 真实 `DingTalkRuntime`、`GET/POST /api/plugins/dingtalk-workspace/runtime` 与桌面端 `DingTalkWorkspacePanel` / `usageTips`）、Email（`Spec 010.3`：纯 Rust 原生 IMAP/SMTP over TLS/STARTTLS 收发、线程检索、不标已读全文阅读、附件文本截断/落盘、主人 DMARC/DKIM 校验、`DraftExternalMessage` 审核发信与发前二次账号核验、新邮件去重事件触发例程唤醒 Bot，同时兼容 `SMTP_GATEWAY_URL`）、Bitwarden/Vaultwarden 与 1Password 凭据解密读取与零明文安全填充闭环（`Spec 010.4`：纯 Rust PBKDF2-SHA256/Argon2id + HKDF-Expand + EncString Type 0/2 + Per-Cipher Key 真解密与 RFC 6238 TOTP，复刻 1Password 插件支持官方 `op` CLI Service Account 与 Connect REST 双模式，统一 Tier 3 工具 `GetCredentialProviderStatus`/`ListCredentials`/`RequestCredentialReadApproval`/`ReadCredential` 与插件工具转发、跨轮与 Activity Panel 按次读审批门禁、服务端短时 `SecureFillLease` + Worker/Computer 真实 DOM 安全填充与主机名强校验）、Notion、GitHub、NAS/WebDAV、思源笔记（`Spec 010.2`：与原版对齐的 40 个工具 + 词法级只读 SQL 守卫）、HomeAssistant（`Spec 010.2`：24 个 Bot 工具 + `_host_events_poll`，三档权限、高风险域守卫、WebSocket 事件桥与持久化的运行时监视规则）、DSH-WEB（含会话去重）、CodexHost（`Spec 010.2`：26 个 Bot 工具 + 5 个 `_host_*`，Remote Web 与 External Client 双模式）、高德/OSM 地图（`Spec 010.2`：`SearchPlaces`/`SearchNearbyPlaces`/`RoutePlaces`）、微信/飞书/钉钉 `list_peers`/`connection_status`（飞书、钉钉入站接收为已声明的已知限制）、HA/CodexHost 内置事件经 `_host_events_poll` 唤醒 Routine、已延期的 iMessage/`FindContacts` 契约显式返回 `tool_unsupported`、全套外发通知（Bark/Gotify/Ntfy/PushPlus/ServerChan/SMTP/Telegram/Discord/WeCom） | 基础 + 演进 | `KEEP` | 核心连接器契约测试、原生 IMAP/SMTP 与 PG17 新邮件例程唤醒 E2E、钉钉工作区无 `computer` 容器宿主运行时与前端组件测试全通过；`Spec 010.4` 实机与集成验收已于 2026-12-25 全部通过（一次性本地真实 Vaultwarden `v1.38.0` Docker 容器 + 真实 `botseat-daemon` + `botseat-computer` + 真实 Chromium 登录表单填充提交 + 7 个面零明文泄漏审计全通过，含 `Bitwarden-Client-Version` 协议头实测修复、跨轮与 Activity Panel 审批、1Password Connect + 隔离 `op` CLI 读取测试与 `Spec 004.2` Parity/前缀稳定性回归；真实云端 `my.1password.com` Service Account、公网 `vault.bitwarden.com` 及 Bitwarden 组织 RSA-OAEP Type 3/4 密钥如实标注为未实机/已知边界，详见 `specs/010.4-Bitwarden凭据解密与读取闭环/docs/20261225-Bitwarden与1Password凭据闭环验收记录.md`）；`Spec 010.3` 全量实机验收已于 2026-12-25 全部通过（真实 Gmail IMAP 连接/检索/不标已读阅读/GB2312 中文与二进制附件落盘/DMARC·DKIM 认证/真实新邮件例程唤醒 Bot + 真实 `DraftExternalMessage` 经原生 SMTP 465 TLSv1.3 外发投递与回读确认，以及无 `computer` 容器的真实钉钉工作区安装/SHA-256 校验/设备流扫码授权/待办·通讯录·日程只读查询，详见 `Spec 010.3` 验收记录）；`Spec 010.2`：清单-分发一致性、SiYuan/HA/CodexHost/地图/外部消息 Mock 协议 E2E、HA 与 CodexHost PG17 事件唤醒及跨用户隔离 E2E、Tier 3 发现/多模态相机快照与延期工具守卫、2 轮独立复核全通过；已完成真实 SiYuan `v3.9.0`、真实 Home Assistant（REST+WS+`_host_events_poll`）、真实 CodexHost（`remote-web`）、真实 Amap（修复 v5 `show_fields=cost,polyline` 后全通）与真实 OpenStreetMap 的端到端 Bot 对话实机验收；真实环境写/删/控设备（保护真机）、WeChat/Feishu/DingTalk 真实账号与 CodexHost `external-client` 模式实机验收标注 `BLOCKED`/未实机（见 `Spec 010.2` 验收记录 `20261225-内置连接器工具补齐验收记录.md`） | `IN_PROGRESS` |
 | `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog` 平台杠杆承接，不手写单个原生插件；不含个人 WhatsApp 账号，详见 `FP-101`） | 平台生态杠杆 | `KEEP` | Pipedream/Composio 双轨、OpenAPI 3.x 解析与 SSRF 防护、智能 `LazyToolCatalog` 与读写审批测试 | `DONE` |
 | `FP-101` | 个人 WhatsApp 账号原生接入与可复用常驻连接器运行时（`Spec 010.5`：`botseat-worker`（保持轻量 `alpine:3.21`，零预置体积）内嵌 `PersistentConnectorSupervisor` 托管单连接长生命周期 stdio 进程监督与崩溃自动重启、零 `botseat-computer` 云电脑依赖、跨重启/升级 `0700` 账号私有状态目录 `/data/plugin-state`、安装插件时按需下载双层 SHA-256 校验的 `openclaw/wacli v0.26.0` 与最小 Debian `libc6` 加载器并附许可声明、`events.longPoll` 长轮询游标与去重唤醒、桌面端二维码扫码配对、全量 18 工具 + `read_result`、读取不发已读回执、不确定发送绝不自动重试、按联系人/聊天群组/单账号全量新消息唤醒，离职交接严格不携带个人账号状态、Portable Archive 导入重置配对态） | 演进能力 | `KEEP` | 常驻监督器与 WhatsApp 单测、Portable Archive/离职交接/企业策略/长轮询唤醒 PG17 集成测试、真实手机 WhatsApp 账号 6 项端到端实机验收 | `IN_PROGRESS` |
+| `FP-102` | 可扩展外部插件平台与标准 MCP 运行时闭环（`Spec 010.6`：`HttpMcpClient` Streamable HTTP `Mcp-Session-Id` + `notifications/initialized` + `404` 会话恢复 + 同源校验 legacy SSE 降级 + `tools/list` 分页容错；Server/Worker 普通与打包 `stdio` MCP 全链路执行并保留企业 `403 enterprise_stdio_forbidden`；`0008` 迁移持久化脱敏 `package_archive`/`previous_package_archive`、内容寻址 `PluginPackageCache`、`${PLUGIN_ROOT}`/`${FIELD}` 模板与默认值替换、`skill.path` 同步及完整升级回滚；`.cursor-plugin`/`agent-plugin` 多格式导入、升级差异比对与 `GET /api/plugins/schema`；通用 `ManagedRuntimeCache`、去硬编码 `notifications.deliverTool` 与 `messaging`、桌面端 `PluginStudio` 可运行 `connector/server.mjs` 模板及 GitHub `botseat-plugin` 社区目录发现） | 平台生态杠杆 | `KEEP` | `botseat-plugins` 92/92 单测与集成测、PG17 `plugins_pg` / `spec010_6_extensible_plugins_pg` / `spec010_6_plugins_worker_pg` 端到端测试、桌面端 `tsc` 与 14 项 Vitest 单测及 2 轮独立复核全部 `PASS`（详见 `specs/010.6-可扩展外部插件平台与标准MCP运行时闭环/docs/20261225-验收与复核记录.md`） | `DONE` |
 | `FP-076` | X 公开搜索插件（`x-search`） | 演进插件 | `DEFER` | 归入二期或外部插件仓 | `DEFER` |
 | `FP-099` | `T3 Code` 插件个人模式集成（按原有 `plugin.json` 能力接入） | 演进插件 | `KEEP` | 个人模式 `T3 Code` 连接、工具调用与单元测试回归 | `DONE` |
 
@@ -192,14 +194,14 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-083` | Tauri v2 轻量原生宿主与 **macOS 26 原生 `NSGlassEffectView` 液态玻璃**（仅作用于侧边栏/标题栏/窗体框架与独立浮窗 `NSPanel`，页内胶囊与弹窗采用 CSS 毛玻璃；macOS 14/15 自动降级 `NSVisualEffectView`；Windows Mica/Acrylic；Developer ID 签名 + 公证 DMG） | 新架构核心 | `SIMPLIFY` | macOS 26/27/15 & Windows 真机签名包视觉、安装包 `10–25 MB`、内存 `80–150 MB` 实测 | `TODO` |
-| `FP-084` | 核心业务完整界面：个人/企业双入口登录、聊天与多 Bot 群聊、Outcome 规划/看板/决策收件箱、例行任务、资料空间、插件与设置、VNC 接管视图、实时语音面板、中英文完整 i18n | 基础 + 演进 | `SIMPLIFY` | 桌面端核心用户旅程 E2E 冒烟与中英文词条零缺失检查 | `TODO` |
-| `FP-085` | 全格式富媒体与附件预览（流式 Markdown、KaTeX 公式、Mermaid 图表、Shiki 代码高亮、PDF 缩放、Excel 表格、图片与音频）及离线耐用发送队列（`durable-send-journal`） | 基础核心 | `KEEP` | 富媒体样例渲染冒烟与断网排队恢复补发测试 | `TODO` |
-| `FP-086` | `ScreenBot` 全局快捷键截屏问答与语音听写浮窗 | 基础能力 | `KEEP` | 全局快捷键呼出、框选截屏与直发指定 Bot 实测 | `TODO` |
-| `FP-087` | 悬浮 `BotDock` 常驻小窗与全局文件拖拽投放（适配 macOS 26 原生液态玻璃） | 基础能力 | `KEEP` | 悬浮窗液态玻璃显示、拖拽文件触发对话实测 | `TODO` |
-| `FP-088` | 桌面端一键本地部署与托盘服务管理（拉起本地 `botseat` CLI/托管引擎、断点续传下载与摘要/签名校验、系统代理同步、OAuth 深度链接回调、桌面端自动更新） | 演进能力 | `KEEP` | 本地部署向导、托盘启停、下载断点续传与更新校验实测 | `TODO` |
-| `FP-089` | 服务端托管 Web 端与免地址登录（同一套前端产物由 `worker` 容器托管，自动识别访问服务空间、适配移动浏览器 `dvh` 与安全区） | 演进能力 | `KEEP` | 桌面浏览器与 iOS Safari / Android Chrome 响应式验收 | `TODO` |
-| `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | 基础能力 | `KEEP` | Tailscale 设置 IPC 启停验证、图标缓存抓取与系统默认应用唤起实测 | `TODO` |
+| `FP-083` | Tauri v2 轻量原生宿主与 **macOS 26 原生 `NSGlassEffectView` 液态玻璃**（仅作用于侧边栏/标题栏/窗体框架与独立浮窗 `NSPanel`，页内胶囊与弹窗采用 CSS 毛玻璃；macOS 14/15 自动降级 `NSVisualEffectView`；Windows Mica/Acrylic；Developer ID 签名 + 公证 DMG） | 新架构核心 | `SIMPLIFY` | 阶段 1（壳体、液态玻璃 `GlassHost`、Electron 数据迁移）已完成；阶段 6.3 正式签名公证 CI 首跑与多平台真机视觉/体量验收进行中（见 `Spec 012` `tasks.md`） | `IN_PROGRESS` |
+| `FP-084` | 核心业务完整界面：个人/企业双入口登录、聊天与多 Bot 群聊、Outcome 规划/看板/决策收件箱、例行任务、资料空间、插件与设置、VNC 接管视图、实时语音面板、中英文完整 i18n | 基础 + 演进 | `SIMPLIFY` | 阶段 2（含 2 轮独立复核与 `Spec 012.1` 补齐）已完成；跨 Spec 真实 `worker`/`computer` 全旅程实机走查待最终检查点 6.4 归档 | `IN_PROGRESS` |
+| `FP-085` | 全格式富媒体与附件预览（流式 Markdown、KaTeX 公式、Mermaid 图表、Shiki 代码高亮、PDF 缩放、Excel 表格、图片与音频）及离线耐用发送队列（`durable-send-journal`） | 基础核心 | `KEEP` | 阶段 3（按需分包预览器 + Rust 双槽原子耐用发送队列 + 2 轮独立复核）已完成；真机 PDF 渲染与真实 `botseat-server` 强杀重启补发 E2E 待 6.4 补齐 | `IN_PROGRESS` |
+| `FP-086` | `ScreenBot` 全局快捷键截屏问答与语音听写浮窗 | 基础能力 | `KEEP` | 阶段 4.1 代码与 2 轮独立复核已完成；macOS 26 / Windows 11 真机全局快捷键与听写走查待 6.4 补齐 | `IN_PROGRESS` |
+| `FP-087` | 悬浮 `BotDock` 常驻小窗与全局文件拖拽投放（适配 macOS 26 原生液态玻璃） | 基础能力 | `KEEP` | 阶段 4.2 代码与 2 轮独立复核已完成；macOS 照片 `NSFilePromiseReceiver` 与双端真机拖拽走查待 6.4 补齐 | `IN_PROGRESS` |
+| `FP-088` | 桌面端一键本地部署与托盘服务管理（拉起本地 `botseat` CLI/托管引擎、断点续传下载与摘要/签名校验、系统代理同步、OAuth 深度链接回调、桌面端自动更新） | 演进能力 | `KEEP` | 阶段 5.1–5.3 代码与 2 轮独立复核有条件通过；待收口跨 Spec 项（发布公钥/签名清单对齐、服务端 `oauthCallbackMode=desktop`、更新签名密钥 CI 注入）与真机部署/托盘实测 | `IN_PROGRESS` |
+| `FP-089` | 服务端托管 Web 端与免地址登录（同一套前端产物由 `worker` 容器托管，自动识别访问服务空间、适配移动浏览器 `dvh` 与安全区） | 演进能力 | `KEEP` | 阶段 6.1–6.2 代码、2 轮独立复核及真实 `botseat-daemon` + PG17 + Chromium `1366×860`/`375×812` 11/11 E2E 已通过；物理 iOS Safari / Android Chrome 真机走查待 6.4 补齐 | `IN_PROGRESS` |
+| `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | 基础能力 | `KEEP` | 阶段 5.4 代码与 2 轮独立复核已完成；双端真机打开本地文档与外部 Docker Tailscale 实测待 6.4 补齐 | `IN_PROGRESS` |
 
 ### `Spec 013`：本机屏幕控制与宿主机桥接
 
@@ -221,4 +223,4 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-096` | 全新跨平台 iOS & Android 客户端（**Flutter + Rust Core via `flutter_rust_bridge` / `UniFFI`**）：功能完整参考现有 Android 客户端（个人/企业双入口登录、聊天与多 Bot 群聊、全功能 Outcome/决策收件箱、例行任务、资料库、插件管理、实时语音/Opus、云电脑 VNC 视图、APNs/FCM 推送、系统分享入口、移动网络出口、触觉反馈、签名更新与中英文 i18n），双端视觉统一采用 120fps iOS 26 液态玻璃（Liquid Glass）风格 | 移动核心 | `KEEP` | iOS 与 Android 真机全功能 E2E 对拍 + 双端液态玻璃视觉走查 | `TODO` |
+| `FP-096` | 全新跨平台 iOS & Android 客户端（**Flutter + Rust Core via `flutter_rust_bridge` / `UniFFI`**）：功能完整参考现有 Android 客户端（个人/企业双入口登录、聊天与多 Bot 群聊、全功能 Outcome/决策收件箱、例行任务、资料库、插件管理、实时语音/Opus、云电脑 VNC 视图、APNs/FCM 推送、系统分享入口、移动网络出口、触觉反馈、签名更新与中英文 i18n），双端视觉统一采用 120fps iOS 26 液态玻璃（Liquid Glass）风格 | 移动核心 | `KEEP` | 阶段 0 原型定稿与阶段 1 Rust Core FFI/服务端控屏兼容端点/桌面联调已完成（1.4/1.6 实机覆盖升级受缺实体手机 `BLOCKED`）；阶段 2 液态玻璃与阶段 3/4.1/5.3 Flutter 业务界面及组件单测开发中；实时语音（4.2）、VNC 控屏 UI（4.3）、移动网络共享（5.1）、APNs/FCM 推送与系统分享（5.2）及双端真机走查待完成 | `IN_PROGRESS` |
