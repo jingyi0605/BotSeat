@@ -2364,7 +2364,9 @@ impl PluginToolBridge for DbPluginToolBridge {
                     let client = reqwest::Client::builder()
                         .timeout(std::time::Duration::from_secs(90))
                         .build()
-                        .map_err(|e| CoreError::unavailable("dingtalk_http_error", e.to_string()))?;
+                        .map_err(|e| {
+                            CoreError::unavailable("dingtalk_http_error", e.to_string())
+                        })?;
                     let mut req = client.post(&url).json(&json!({ "args": cli_args }));
                     if let Some(ref tok) = self.control_token
                         && !tok.trim().is_empty()
