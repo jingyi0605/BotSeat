@@ -469,12 +469,14 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
     const card = await screen.findByTestId("plugin-connection-card-conn-github-1");
     expect(within(card).getByText("已配置")).toBeInTheDocument();
 
-    // Clear sole secret + save -> savedNotice remains visible AND "已配置" badge disappears!
+    // Clear sole secret + save -> floating toast shows saved notice AND "已配置" badge disappears!
     fireEvent.change(within(card).getByLabelText(/Organization/), { target: { value: "botseat" } });
     fireEvent.click(within(card).getByRole("button", { name: "清除" }));
     fireEvent.click(within(card).getByRole("button", { name: "保存配置" }));
 
-    await within(card).findByText("配置已保存");
+    const savedToast = await screen.findByTestId("plugin-toast");
+    expect(within(savedToast).getByText("配置已保存")).toBeInTheDocument();
+    expect(within(card).queryByText("配置已保存")).not.toBeInTheDocument();
     await waitFor(() => expect(within(card).queryByText("已配置")).toBeNull());
   });
 
@@ -507,10 +509,22 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
     const card = await screen.findByTestId("plugin-connection-card-conn-github-1");
     expect(within(card).getByText("已连接")).toBeInTheDocument();
 
-    // Two-step disconnect confirmation
+    // Two-step disconnect confirmation -> shows floating info toast
     fireEvent.click(within(card).getByRole("button", { name: "断开" }));
     fireEvent.click(within(card).getByRole("button", { name: "确认断开" }));
     await within(card).findByText("未连接");
+    const disconnectToast = await screen.findByTestId("plugin-toast");
+    expect(within(disconnectToast).getByText("已断开连接")).toBeInTheDocument();
+    expect(within(card).queryByText("已断开连接")).not.toBeInTheDocument();
+
+    // Rename account -> replaces previous toast with floating success toast ("账号名称已更新")
+    fireEvent.click(within(card).getByRole("button", { name: "重命名账号" }));
+    fireEvent.change(within(card).getByLabelText("重命名账号"), { target: { value: "团队 GitHub" } });
+    fireEvent.click(within(card).getByRole("button", { name: "保存名称" }));
+    await waitFor(() =>
+      expect(within(screen.getByTestId("plugin-toast")).getByText("账号名称已更新")).toBeInTheDocument(),
+    );
+    expect(within(card).queryByText("账号名称已更新")).not.toBeInTheDocument();
 
     // P2-9: test connection returning a ready connection merges status and triggers onChanged
     vi.spyOn(api, "testPluginConnection").mockResolvedValueOnce({
@@ -519,7 +533,7 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
       connection: {
         id: "conn-github-1",
         pluginKey: "github",
-        accountLabel: "GitHub Issues & PR",
+        accountLabel: "团队 GitHub",
         status: "ready",
         lastError: null,
         values: {},
@@ -529,7 +543,12 @@ describe("Spec 010.1 Stage 2 — useConnections, SetupForm & LifecycleBar", () =
     });
     const prevChangedCalls = onChanged.mock.calls.length;
     fireEvent.click(within(card).getByRole("button", { name: "测试连接" }));
-    await screen.findByText("Connection test succeeded");
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId("plugin-toast")).getByText("Connection test succeeded"),
+      ).toBeInTheDocument(),
+    );
+    expect(within(card).queryByText("Connection test succeeded")).not.toBeInTheDocument();
     await within(card).findByText("已连接");
     expect(onChanged.mock.calls.length).toBeGreaterThan(prevChangedCalls);
 
@@ -679,11 +698,19 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
       });
       expect((screen.getByAltText("扫码配对") as HTMLImageElement).src).toBe(qr3);
 
-      // Tick #3 -> ready stops polling timer completely
+      // Tick #3 -> ready stops polling timer completely and shows floating success toast
+      const pollsBeforeReady = pollCount;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000);
       });
-      expect(screen.getByText("扫码配对成功，连接已就绪")).toBeInTheDocument();
+      const qrSuccessToast = screen.getByTestId("plugin-toast");
+      expect(within(qrSuccessToast).getByText("扫码配对成功，连接已就绪")).toBeInTheDocument();
+      // Polling must not fire again; only the 4s toast auto-dismiss timer remains and clears cleanly
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4000);
+      });
+      expect(pollCount).toBe(pollsBeforeReady + 1);
+      expect(screen.queryByTestId("plugin-toast")).toBeNull();
       expect(vi.getTimerCount()).toBe(0);
 
       // Cancel flow on DeviceLinkBlock directly
@@ -739,7 +766,8 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
     fireEvent.change(codeInput, { target: { value: "lan-pair-secret-88" } });
     fireEvent.click(screen.getByRole("button", { name: "局域网一键配对" }));
 
-    await screen.findByText("DSH-WEB 配对成功，连接已就绪");
+    const dshToast = await screen.findByTestId("plugin-toast");
+    expect(within(dshToast).getByText("DSH-WEB 配对成功，连接已就绪")).toBeInTheDocument();
     expect(codeInput.value).toBe("");
     expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ status: "ready" }));
   });
@@ -835,7 +863,8 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
         state: tauriState,
       });
     });
-    await screen.findByText("授权完成，连接已就绪");
+    const oauthToast = await screen.findByTestId("plugin-toast");
+    expect(within(oauthToast).getByText("授权完成，连接已就绪")).toBeInTheDocument();
     expect(callbackSpy).toHaveBeenCalledWith(conn.id, {
       state: tauriState,
       code: "oauth-code-123",
@@ -971,10 +1000,13 @@ describe("Spec 010.1 Stage 3 — DeviceLink, OAuth, Notifications, Multi-Account
 
     const toggle = screen.getByRole("switch", { name: "启用外发通知推送" });
     fireEvent.click(toggle);
-    await screen.findByText("通知订阅设置已更新");
+    const notifSavedToast = await screen.findByTestId("plugin-toast");
+    expect(within(notifSavedToast).getByText("通知订阅设置已更新")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "发送测试通知" }));
-    await screen.findByText(/测试通知已发送/);
+    await waitFor(() =>
+      expect(within(screen.getByTestId("plugin-toast")).getByText(/测试通知已发送/)).toBeInTheDocument(),
+    );
 
     // P1-7(c): Non-`*-notify` plugins (e.g. feishu-bot) hide unsupported test notification button
     rerender(
