@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 
 import '../bridge/api.dart' as ffi;
+import '../bridge/error.dart' as ffi_err;
 import '../bridge/rust_loader.dart';
 import '../bridge/types.dart' as ffi_types;
 import '../design_system/design_system.dart';
@@ -35,6 +36,8 @@ class LiveBackendService extends ChangeNotifier {
   String? _lastError;
   String? _activeChannelId;
   final Set<String> _avatarInFlight = <String>{};
+  final Set<String> _assetInFlight = <String>{};
+  final Set<String> _assetFailed = <String>{};
 
   StreamSubscription<ffi_types.ProjectionDelta>? _projSub;
   StreamSubscription<ffi_types.SpacePolicySnapshot>? _policySub;
@@ -245,36 +248,185 @@ class LiveBackendService extends ChangeNotifier {
         method: 'GET',
         apiPath: '/api/v0/channels/$channelId/history?limit=100',
       );
-      final parsed = jsonDecode(raw);
-      final list = parsed is Map<String, dynamic>
-          ? (parsed['messages'] as List? ?? const <dynamic>[])
-          : (parsed is List ? parsed : const <dynamic>[]);
-      final mapped = <ChatMessage>[];
-      for (final item in list.whereType<Map<String, dynamic>>()) {
-        final id = (item['id'] ?? '').toString();
-        final content = (item['content'] ?? item['text'] ?? '').toString();
-        final senderType = (item['senderKind'] ?? item['senderType'] ?? item['role'] ?? 'assistant').toString().toLowerCase();
-        final role = switch (senderType) {
-          'user' || 'human' => ChatRole.user,
-          'tool' => ChatRole.tool,
-          'system' => ChatRole.system,
-          _ => ChatRole.assistant,
-        };
-        if (id.isEmpty && content.isEmpty) continue;
-        mapped.add(
-          ChatMessage(
-            id: id.isEmpty ? 'srv-${mapped.length}' : id,
-            conversationId: channelId,
-            role: role,
-            kind: role == ChatRole.tool ? ChatBlockKind.toolSummary : ChatBlockKind.text,
-            text: LocalizedText.same(content),
-          ),
-        );
-      }
-      controller.applyMessages(channelId, mapped);
+      final messages = parseChannelHistoryJson(channelId, raw);
+      controller.applyMessages(channelId, messages);
+      unawaited(_prefetchMessageImages(messages));
     } catch (err) {
       debugPrint('[LiveBackendService] loadChannelHistory($channelId) failed: $err');
     }
+  }
+
+  /// Fetches an authenticated binary asset once (e.g. `/api/v0/assets/{sha256}`)
+  /// and caches it in [AppController] so images render immediately on rebuilds.
+  Future<Uint8List?> fetchAssetBytes({required String cacheKey, required String apiPath}) async {
+    final cached = controller.assetBytesFor(cacheKey);
+    if (cached != null) return cached;
+    if (!controller.isLive || cacheKey.isEmpty || apiPath.isEmpty || _assetFailed.contains(cacheKey)) {
+      return null;
+    }
+    if (!_assetInFlight.add(cacheKey)) return null;
+    try {
+      final raw = await ffi.apiGetBytes(apiPath: apiPath);
+      if (raw.isNotEmpty) {
+        final bytes = Uint8List.fromList(raw);
+        controller.putAssetBytes(cacheKey, bytes);
+        return bytes;
+      }
+      _assetFailed.add(cacheKey);
+      return null;
+    } catch (err) {
+      _assetFailed.add(cacheKey);
+      debugPrint('[LiveBackendService] asset fetch ($apiPath) failed: $err');
+      return null;
+    } finally {
+      _assetInFlight.remove(cacheKey);
+    }
+  }
+
+  bool isAssetFailed(String cacheKey) => _assetFailed.contains(cacheKey);
+
+  Future<void> _prefetchMessageImages(List<ChatMessage> messages) async {
+    for (final msg in messages) {
+      final rawAtts = msg.data['attachments'];
+      if (rawAtts is! List) continue;
+      for (final raw in rawAtts.whereType<Map>()) {
+        final name = (raw['name'] ?? '').toString();
+        final mime = (raw['mimeType'] ?? '').toString().toLowerCase();
+        final isImage = mime.startsWith('image/') ||
+            RegExp(r'\.(png|jpe?g|gif|webp|bmp|avif|heic|tiff?)$', caseSensitive: false).hasMatch(name);
+        if (!isImage) continue;
+        final sha = raw['sha256']?.toString() ?? '';
+        final url = raw['url']?.toString() ?? '';
+        final key = sha.isNotEmpty ? sha : url;
+        final path = sha.isNotEmpty ? '/api/v0/assets/$sha' : url;
+        if (key.isEmpty || path.isEmpty) continue;
+        if (controller.assetBytesFor(key) != null || _assetFailed.contains(key)) continue;
+        unawaited(fetchAssetBytes(cacheKey: key, apiPath: path));
+      }
+    }
+  }
+
+  static final RegExp _assetRefRe = RegExp(r'^asset:([a-fA-F0-9]{64})$');
+
+  static List<Map<String, Object?>> _normalizeAttachments(Object? raw) {
+    if (raw is! List) return const <Map<String, Object?>>[];
+    final out = <Map<String, Object?>>[];
+    for (var i = 0; i < raw.length; i++) {
+      final entry = raw[i];
+      if (entry is! Map) continue;
+      final ref = entry['assetRef'] ?? entry['asset_ref'];
+      String? sha256;
+      for (final candidate in <Object?>[entry['sha256'], entry['assetSha256'], entry['asset_sha256']]) {
+        if (candidate is String && candidate.trim().isNotEmpty) {
+          sha256 = candidate.trim();
+          break;
+        }
+      }
+      if (sha256 == null && ref is String) {
+        sha256 = _assetRefRe.firstMatch(ref.trim())?.group(1);
+      }
+      final name = (entry['name'] ?? entry['fileName'] ?? entry['file_name'] ?? 'attachment').toString();
+      final mimeType = (entry['mimeType'] ?? entry['mime_type'] ?? 'application/octet-stream').toString();
+      final rawSize = entry['byteSize'] ?? entry['byte_size'] ?? entry['size'];
+      final byteSize = rawSize is num ? rawSize.toInt() : int.tryParse(rawSize?.toString() ?? '') ?? 0;
+      final url = entry['url'] is String && (entry['url'] as String).isNotEmpty
+          ? entry['url'] as String
+          : (sha256 != null ? '/api/v0/assets/$sha256' : null);
+      final id = (entry['id'] ?? sha256 ?? '$name-$i').toString();
+      out.add(<String, Object?>{
+        'id': id,
+        'name': name,
+        'mimeType': mimeType,
+        'byteSize': byteSize,
+        if (sha256 != null) 'sha256': sha256,
+        if (url != null) 'url': url,
+      });
+    }
+    return out;
+  }
+
+  static Map<String, Object?>? _normalizeReplyTo(Object? raw, Map<String, dynamic> metadata) {
+    final src = raw ?? metadata['replyTo'] ?? metadata['reply_to'];
+    if (src is Map) {
+      final id = (src['id'] ?? src['messageId'] ?? src['message_id'] ?? '').toString();
+      final senderName = (src['senderName'] ?? src['sender_name'] ?? src['author'] ?? '').toString();
+      final excerpt = (src['excerpt'] ?? src['content'] ?? src['text'] ?? '').toString();
+      if (id.isNotEmpty || excerpt.isNotEmpty) {
+        return <String, Object?>{
+          if (id.isNotEmpty) 'id': id,
+          if (senderName.isNotEmpty) 'senderName': senderName,
+          if (excerpt.isNotEmpty) 'excerpt': excerpt,
+        };
+      }
+    }
+    return null;
+  }
+
+  /// Parses `GET /api/v0/channels/{id}/history` JSON (handling both Rust
+  /// `ChannelMessage` snake_case fields like `sender_kind` / `created_at` /
+  /// `sender_bot_id` and camelCase variants) into ordered [ChatMessage] items.
+  @visibleForTesting
+  static List<ChatMessage> parseChannelHistoryJson(String channelId, String rawJson) {
+    final parsed = jsonDecode(rawJson);
+    final list = parsed is Map<String, dynamic>
+        ? (parsed['messages'] as List? ?? const <dynamic>[])
+        : (parsed is List ? parsed : const <dynamic>[]);
+    final rawItems = list.whereType<Map<String, dynamic>>().toList();
+    rawItems.sort((a, b) {
+      final sa = int.tryParse((a['sequence'] ?? '').toString());
+      final sb = int.tryParse((b['sequence'] ?? '').toString());
+      if (sa != null && sb != null) return sa.compareTo(sb);
+      final ta = (a['createdAt'] ?? a['created_at'] ?? '').toString();
+      final tb = (b['createdAt'] ?? b['created_at'] ?? '').toString();
+      return ta.compareTo(tb);
+    });
+    final mapped = <ChatMessage>[];
+    for (final item in rawItems) {
+      final id = (item['id'] ?? '').toString();
+      final content = (item['content'] ?? item['text'] ?? '').toString();
+      final senderType = (item['senderKind'] ??
+              item['sender_kind'] ??
+              item['senderType'] ??
+              item['sender_type'] ??
+              item['role'] ??
+              'assistant')
+          .toString()
+          .trim()
+          .toLowerCase();
+      final role = switch (senderType) {
+        'user' || 'human' => ChatRole.user,
+        'tool' => ChatRole.tool,
+        'system' => ChatRole.system,
+        _ => ChatRole.assistant,
+      };
+      final metadata = item['metadata'] is Map
+          ? Map<String, dynamic>.from(item['metadata'] as Map)
+          : const <String, dynamic>{};
+      final presentation = item['presentation'] ?? metadata['presentation'];
+      final attachments = _normalizeAttachments(item['attachments'] ?? metadata['attachments']);
+      final replyTo = _normalizeReplyTo(item['replyTo'] ?? item['reply_to'], metadata);
+      final createdAt = item['createdAt'] ?? item['created_at'];
+      final senderBotId = item['senderBotId'] ?? item['sender_bot_id'];
+      final data = <String, Object?>{
+        if (presentation is Map) 'presentation': Map<String, dynamic>.from(presentation),
+        if (attachments.isNotEmpty) 'attachments': attachments,
+        if (replyTo != null) 'replyTo': replyTo,
+        if (createdAt != null) 'createdAt': createdAt.toString(),
+        if (senderBotId != null) 'senderBotId': senderBotId.toString(),
+      };
+      if (id.isEmpty && content.isEmpty && data.isEmpty) continue;
+      mapped.add(
+        ChatMessage(
+          id: id.isEmpty ? 'srv-${mapped.length}' : id,
+          conversationId: channelId,
+          role: role,
+          kind: role == ChatRole.tool ? ChatBlockKind.toolSummary : ChatBlockKind.text,
+          text: LocalizedText.same(content),
+          data: data,
+        ),
+      );
+    }
+    return mapped;
   }
 
   void clearActiveChannel(String channelId) {
@@ -329,6 +481,218 @@ class LiveBackendService extends ChangeNotifier {
     try {
       await ffi.apiRequest(method: 'POST', apiPath: '/api/v0/channels/$channelId/read');
     } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // Bot Memory & Dream Review (`Spec 005.2`)
+  // ---------------------------------------------------------------------------
+
+  /// Loads active memories for [botId] from `GET /api/v0/bots/{id}/memories`.
+  Future<List<BotMemory>> loadBotMemories(String botId) async {
+    if (!controller.isLive) return controller.memoriesFor(botId);
+    final raw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/bots/$botId/memories?limit=500');
+    final decoded = jsonDecode(raw);
+    final list = decoded is Map
+        ? (decoded['memories'] as List? ?? const <dynamic>[])
+        : (decoded is List ? decoded : const <dynamic>[]);
+    final mapped = <BotMemory>[];
+    for (final item in list.whereType<Map>()) {
+      if (item['deleted_at'] != null || item['deletedAt'] != null) continue;
+      final id = (item['id'] ?? '').toString();
+      final fact = (item['fact'] ?? item['content'] ?? item['text'] ?? '').toString().trim();
+      if (id.isEmpty || fact.isEmpty) continue;
+      final tier = (item['tier'] ?? 'profile').toString().toLowerCase();
+      mapped.add(
+        BotMemory(
+          id: id,
+          botId: botId,
+          kind: _parseMemoryTier(tier),
+          text: LocalizedText.same(fact),
+        ),
+      );
+    }
+    controller.applyBotMemories(botId, mapped);
+    return mapped;
+  }
+
+  /// Creates a new memory fact via `POST /api/v0/bots/{id}/memories`.
+  Future<void> addBotMemory(String botId, {required String fact, required MemoryKind kind}) async {
+    final trimmed = fact.trim();
+    if (trimmed.isEmpty) return;
+    if (!controller.isLive) {
+      controller.addMemory(
+        BotMemory(
+          id: 'mem-${DateTime.now().microsecondsSinceEpoch}',
+          botId: botId,
+          kind: kind,
+          text: LocalizedText.same(trimmed),
+        ),
+      );
+      return;
+    }
+    final tier = switch (kind) {
+      MemoryKind.preference => 'profile',
+      MemoryKind.fact => 'log',
+      MemoryKind.rule => 'note',
+    };
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/bots/$botId/memories',
+      bodyJson: jsonEncode(<String, Object?>{'fact': trimmed, 'tier': tier}),
+    );
+    await loadBotMemories(botId);
+  }
+
+  /// Deletes a memory fact via `DELETE /api/v0/bots/{id}/memories/{mid}`.
+  Future<void> deleteBotMemory(String botId, String memoryId) async {
+    if (!controller.isLive) {
+      controller.removeMemory(memoryId);
+      return;
+    }
+    await ffi.apiRequest(method: 'DELETE', apiPath: '/api/v0/bots/$botId/memories/$memoryId');
+    controller.removeMemory(memoryId);
+  }
+
+  /// Loads curation config (`GET /api/v0/bots/{id}/memory-curation`) and dream
+  /// journal/pending review proposals (`GET /api/v0/bots/{id}/dreams`).
+  Future<LiveMemoryCurationState> loadMemoryCurationAndDreams(String botId) async {
+    if (!controller.isLive) return const LiveMemoryCurationState();
+    final results = await Future.wait<String>(<Future<String>>[
+      ffi.apiRequest(method: 'GET', apiPath: '/api/v0/bots/$botId/memory-curation'),
+      ffi.apiRequest(method: 'GET', apiPath: '/api/v0/bots/$botId/dreams?limit=10'),
+    ]);
+
+    var enabled = false;
+    var applyMode = 'auto';
+    String? scheduleTime;
+    String? lastStatus;
+    final curationRoot = jsonDecode(results[0]);
+    if (curationRoot is Map) {
+      final cur = curationRoot['curation'] is Map ? curationRoot['curation'] as Map : curationRoot;
+      enabled = cur['enabled'] == true;
+      applyMode = (cur['applyMode'] ?? cur['apply_mode'] ?? 'auto').toString().toLowerCase();
+      scheduleTime = (cur['scheduleTime'] ?? cur['time'])?.toString();
+      lastStatus = (cur['lastStatus'] ?? cur['last_status'])?.toString();
+    }
+
+    String? pendingDreamId;
+    final proposals = <LiveDreamProposal>[];
+    final recentDreams = <LiveDreamSummary>[];
+    final dreamsRoot = jsonDecode(results[1]);
+    final dreamsList = dreamsRoot is Map
+        ? (dreamsRoot['dreams'] as List? ?? const <dynamic>[])
+        : (dreamsRoot is List ? dreamsRoot : const <dynamic>[]);
+    for (final raw in dreamsList.whereType<Map>()) {
+      final id = (raw['id'] ?? '').toString();
+      final status = (raw['status'] ?? '').toString();
+      final review = raw['review']?.toString();
+      final summary = raw['summary']?.toString();
+      final opsRaw = (raw['operations'] as List? ?? const <dynamic>[]).whereType<Map>().toList();
+      if (pendingDreamId == null && review == 'pending') {
+        final pendingOps = <LiveDreamProposal>[];
+        for (final op in opsRaw) {
+          final opStatus = (op['status'] ?? '').toString().toLowerCase();
+          if (opStatus == 'proposed' || opStatus.isEmpty) {
+            final opId = (op['id'] ?? '').toString();
+            final opFact = (op['fact'] ?? '').toString().trim();
+            if (opId.isNotEmpty && opFact.isNotEmpty) {
+              pendingOps.add(
+                LiveDreamProposal(
+                  id: opId,
+                  action: (op['action'] ?? 'add').toString().toLowerCase(),
+                  fact: opFact,
+                  tier: op['tier']?.toString(),
+                  reason: op['reason']?.toString(),
+                ),
+              );
+            }
+          }
+        }
+        if (pendingOps.isNotEmpty && id.isNotEmpty) {
+          pendingDreamId = id;
+          proposals.addAll(pendingOps);
+        }
+      }
+      if (id.isNotEmpty) {
+        recentDreams.add(
+          LiveDreamSummary(
+            id: id,
+            status: status,
+            review: review,
+            summary: summary,
+            operationCount: opsRaw.length,
+            startedAt: _formatIsoShort(raw['startedAt']?.toString()),
+          ),
+        );
+      }
+    }
+
+    return LiveMemoryCurationState(
+      enabled: enabled,
+      reviewMode: applyMode == 'review',
+      scheduleTime: scheduleTime,
+      lastStatus: lastStatus,
+      pendingDreamId: pendingDreamId,
+      pendingProposals: proposals,
+      recentDreams: recentDreams,
+    );
+  }
+
+  /// Updates curation apply mode (`auto` vs `review`) via `PATCH /api/v0/bots/{id}/memory-curation`.
+  Future<void> setMemoryCurationApplyMode(String botId, {required bool reviewMode}) async {
+    if (!controller.isLive) return;
+    await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/bots/$botId/memory-curation',
+      bodyJson: jsonEncode(<String, Object?>{'applyMode': reviewMode ? 'review' : 'auto'}),
+    );
+  }
+
+  /// Triggers a manual memory curation / dream run via `POST /api/v0/bots/{id}/memory-curation/run`.
+  Future<String> runMemoryCurationNow(String botId) async {
+    if (!controller.isLive) return 'queued';
+    final raw = await ffi.apiRequest(method: 'POST', apiPath: '/api/v0/bots/$botId/memory-curation/run');
+    final decoded = jsonDecode(raw);
+    if (decoded is Map) {
+      final status = (decoded['status'] ?? 'queued').toString();
+      final skipReason = decoded['skipReason']?.toString();
+      if (status == 'skipped' && skipReason != null && skipReason.isNotEmpty) {
+        return 'skipped:$skipReason';
+      }
+      return status;
+    }
+    return 'queued';
+  }
+
+  /// Applies or discards a pending dream review via `POST /api/v0/bots/{id}/dreams/{rid}/review`.
+  Future<void> reviewDream(
+    String botId,
+    String dreamId, {
+    required String decision,
+    List<String>? operationIds,
+  }) async {
+    if (!controller.isLive) return;
+    final body = <String, Object?>{
+      'decision': decision,
+      if (operationIds != null) 'operationIds': operationIds,
+    };
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/bots/$botId/dreams/$dreamId/review',
+      bodyJson: jsonEncode(body),
+    );
+    await loadBotMemories(botId);
+  }
+
+  static MemoryKind _parseMemoryTier(String tier) {
+    switch (tier) {
+      case 'log':
+        return MemoryKind.fact;
+      case 'note':
+        return MemoryKind.rule;
+      default:
+        return MemoryKind.preference;
+    }
   }
 
   Future<void> saveDraftToCore(String channelId, String text) async {
@@ -1028,6 +1392,66 @@ class LiveBackendService extends ChangeNotifier {
   }
 }
 
+/// One proposed add/retire operation from a pending review-mode dream.
+@immutable
+class LiveDreamProposal {
+  const LiveDreamProposal({
+    required this.id,
+    required this.action,
+    required this.fact,
+    this.tier,
+    this.reason,
+  });
+
+  final String id;
+  final String action;
+  final String fact;
+  final String? tier;
+  final String? reason;
+}
+
+/// Summary of a historical dream run returned by `GET /api/v0/bots/{id}/dreams`.
+@immutable
+class LiveDreamSummary {
+  const LiveDreamSummary({
+    required this.id,
+    required this.status,
+    this.review,
+    this.summary,
+    this.operationCount = 0,
+    required this.startedAt,
+  });
+
+  final String id;
+  final String status;
+  final String? review;
+  final String? summary;
+  final int operationCount;
+  final LocalizedText startedAt;
+}
+
+/// Combined live memory curation config & dream review state for a bot.
+@immutable
+class LiveMemoryCurationState {
+  const LiveMemoryCurationState({
+    this.enabled = false,
+    this.reviewMode = true,
+    this.scheduleTime,
+    this.lastStatus,
+    this.pendingDreamId,
+    this.pendingProposals = const <LiveDreamProposal>[],
+    this.recentDreams = const <LiveDreamSummary>[],
+  });
+
+  final bool enabled;
+  final bool reviewMode;
+  final String? scheduleTime;
+  final String? lastStatus;
+  final String? pendingDreamId;
+  final List<LiveDreamProposal> pendingProposals;
+  final List<LiveDreamSummary> recentDreams;
+}
+
 /// Real Rust Core FFI implementation of [SignInDelegate] wired into [SignInScreen].
 class FfiSignInDelegate implements SignInDelegate {
   const FfiSignInDelegate(this.service);
@@ -1036,6 +1460,18 @@ class FfiSignInDelegate implements SignInDelegate {
 
   @override
   ConnectionMode get connectionMode => ConnectionMode.liveBackend;
+
+  static String formatMobileError(Object err) {
+    if (err is ffi_err.MobileError) {
+      final msg = err.userMessageZh.trim().isNotEmpty ? err.userMessageZh.trim() : err.userMessageEn.trim();
+      final detail = err.diagnosticContext?.trim();
+      if (detail != null && detail.isNotEmpty && !msg.contains(detail)) {
+        return '$msg（$detail）';
+      }
+      return msg.isNotEmpty ? msg : err.code;
+    }
+    return err.toString();
+  }
 
   @override
   Future<ServerProbeResult> probe(String url, {required bool enterprise}) async {
@@ -1052,7 +1488,7 @@ class FfiSignInDelegate implements SignInDelegate {
         enterpriseName: map['enterpriseName']?.toString(),
       );
     } catch (err) {
-      return ServerProbeResult(ok: false, error: err.toString());
+      return ServerProbeResult(ok: false, error: formatMobileError(err));
     }
   }
 
@@ -1084,7 +1520,7 @@ class FfiSignInDelegate implements SignInDelegate {
         needsAiSetup: false,
       );
     } catch (err) {
-      return SignInResult(error: err.toString());
+      return SignInResult(error: formatMobileError(err));
     }
   }
 

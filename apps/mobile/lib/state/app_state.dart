@@ -202,6 +202,8 @@ class AppController extends ChangeNotifier {
   Map<String, String> _sectionByChannel = const <String, String>{};
   List<String>? _serverPinnedIds;
   final Map<String, Uint8List> _avatarCache = <String, Uint8List>{};
+  final Map<String, Uint8List> _assetCache = <String, Uint8List>{};
+  static const int _kMaxAssetCacheEntries = 96;
 
   List<BotProfile> get bots => List<BotProfile>.unmodifiable(_bots);
   List<SidebarSectionSpec> get sidebarSections => List<SidebarSectionSpec>.unmodifiable(_sidebarSections);
@@ -213,6 +215,18 @@ class AppController extends ChangeNotifier {
   void putAvatarBytes(String url, Uint8List bytes) {
     if (url.isEmpty || bytes.isEmpty) return;
     _avatarCache[url] = bytes;
+    notifyListeners();
+  }
+
+  Uint8List? assetBytesFor(String? key) => (key == null || key.isEmpty) ? null : _assetCache[key];
+
+  void putAssetBytes(String key, Uint8List bytes) {
+    if (key.isEmpty || bytes.isEmpty) return;
+    _assetCache.remove(key);
+    _assetCache[key] = bytes;
+    while (_assetCache.length > _kMaxAssetCacheEntries) {
+      _assetCache.remove(_assetCache.keys.first);
+    }
     notifyListeners();
   }
 
@@ -285,9 +299,22 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void sendMessage(String conversationId, String text) {
+  void sendMessage(
+    String conversationId,
+    String text, {
+    List<Map<String, Object?>> attachments = const <Map<String, Object?>>[],
+    Map<String, Object?>? replyTo,
+  }) {
     final trimmed = text.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty && attachments.isEmpty) return;
+    final data = <String, Object?>{
+      if (attachments.isNotEmpty) 'attachments': attachments,
+      if (replyTo != null) 'replyTo': replyTo,
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+    };
+    final preview = trimmed.isNotEmpty
+        ? trimmed
+        : attachments.map((a) => (a['name'] ?? 'Attachment').toString()).join(', ');
     _messages = <ChatMessage>[
       ..._messages,
       ChatMessage(
@@ -296,9 +323,10 @@ class AppController extends ChangeNotifier {
         role: ChatRole.user,
         kind: ChatBlockKind.text,
         text: LocalizedText.same(trimmed),
+        data: data,
       ),
     ];
-    _replaceConversation(conversationId, (c) => c.copyWith(lastMessage: LocalizedText.same(trimmed)), notify: false);
+    _replaceConversation(conversationId, (c) => c.copyWith(lastMessage: LocalizedText.same(preview)), notify: false);
     notifyListeners();
   }
 
@@ -375,6 +403,9 @@ class AppController extends ChangeNotifier {
   void applyLibrary(List<LibraryEntry> value) => _set(() => _library = List<LibraryEntry>.of(value), true);
   void applyPlugins(List<PluginItem> value) => _set(() => _plugins = List<PluginItem>.of(value), true);
   void applyRoutines(List<RoutineItem> value) => _set(() => _routines = List<RoutineItem>.of(value), true);
+  void applyBotMemories(String botId, List<BotMemory> value) => _set(() {
+        _memories = <BotMemory>[..._memories.where((m) => m.botId != botId), ...value];
+      }, true);
   void applyTasks(List<ActiveTask> value) => _set(() => _tasks = List<ActiveTask>.of(value), true);
   void applyProviders(List<ModelProviderSummary> value) => _set(() => _providers = List<ModelProviderSummary>.of(value), true);
   void applyTokenUsage(TokenUsageSummary value) => _set(() => _tokenUsage = value, true);
