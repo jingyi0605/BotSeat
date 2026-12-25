@@ -14,16 +14,18 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::connectors::catalog::find_builtin_manifest;
+use crate::connectors::codex_host::{CodexHostClient, resolve_codex_host_config};
 use crate::connectors::comm::{
     DingTalkClient, EmailConnectorClient, EmailDraftPayload, FeishuClient, WechatIlinkClient,
+    list_external_peers, pick_notification_peer,
 };
+use crate::connectors::home_assistant::{HaConfig, HomeAssistantClient};
+use crate::connectors::maps::{AmapClient, OsmClient};
 use crate::connectors::notify_shared::{
     NotificationChannelKind, build_notification_channel_request, deliver_outbound_notification,
 };
-use crate::connectors::productivity::{
-    AmapClient, CodexHostClient, HomeAssistantClient, OsmClient, SiYuanClient, T3CodeClient,
-    WebDavClient,
-};
+use crate::connectors::productivity::{T3CodeClient, WebDavClient};
+use crate::connectors::siyuan::SiYuanClient;
 use crate::host_gate::{DiscoveredMcpTool, McpToolAnnotations};
 use crate::notifications::{NotificationCategory, PluginNotificationDeliveryInput};
 
@@ -74,6 +76,11 @@ pub fn builtin_connector_tools(plugin_key: &str) -> Result<Vec<DiscoveredMcpTool
             risk: Some(t.risk),
             annotations: Some(McpToolAnnotations {
                 read_only_hint: t.read_only_hint,
+                destructive_hint: if t.risk == crate::manifest::ToolRisk::Destructive {
+                    Some(true)
+                } else {
+                    None
+                },
                 ..Default::default()
             }),
             meta: if t.host_only {
@@ -83,6 +90,44 @@ pub fn builtin_connector_tools(plugin_key: &str) -> Result<Vec<DiscoveredMcpTool
             },
         })
         .collect())
+}
+
+/// Built-in connectors whose real tool list is discovered from the upstream service at runtime;
+/// their manifest `tools` are placeholders, so a stored `tool_snapshot` stays authoritative.
+const DYNAMIC_DISCOVERY_BUILTINS: &[&str] = &["t3-code"];
+
+/// Resolve the compiled tool list for a natively-dispatched built-in connection so rows saved
+/// before a catalog upgrade pick up new tools/schemas without reconnecting.
+///
+/// Returns `None` when the connection is backed by an external runtime (HTTP MCP URL, OpenAPI,
+/// managed provider), when the connector is a remote HTTP MCP server (e.g. `github`, `notion`) or
+/// discovers tools dynamically (`t3-code`), or when the manifest declares no tools; callers then
+/// fall back to the persisted `tool_snapshot`.
+pub fn native_connection_tools(plugin_key: &str, config: &Value) -> Option<Vec<DiscoveredMcpTool>> {
+    if DYNAMIC_DISCOVERY_BUILTINS.contains(&plugin_key) {
+        return None;
+    }
+    let is_external_runtime = config
+        .get("url")
+        .or_else(|| config.get("values").and_then(|v| v.get("MCP_URL")))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || config.get("openapiSpec").is_some()
+        || config.get("managedProvider").is_some();
+    if is_external_runtime {
+        return None;
+    }
+    let manifest = find_builtin_manifest(plugin_key)?;
+    if manifest
+        .connections
+        .first()
+        .is_none_or(|c| c.transport == crate::manifest::ConnectorTransport::Http)
+    {
+        return None;
+    }
+    builtin_connector_tools(plugin_key)
+        .ok()
+        .filter(|tools| !tools.is_empty())
 }
 
 /// Dispatch a real tool call for a built-in connector using configured `values` & decrypted `secrets`.
@@ -128,9 +173,26 @@ pub async fn dispatch_builtin_connector_tool(
 
     match plugin_key {
         "wechat" => {
-            let base = get_cfg(values, secrets, "WECHAT_ILINK_BASE_URL")
-                .ok_or_else(|| missing_cfg(plugin_key, "WECHAT_ILINK_BASE_URL"))?;
+            if tool_name == "list_peers" {
+                return Ok(list_external_peers(values, args));
+            }
+            let base = get_cfg(values, secrets, "WECHAT_ILINK_BASE_URL");
             let token = get_cfg(values, secrets, "WECHAT_BOT_TOKEN");
+            if tool_name == "connection_status" {
+                let peers_count = list_external_peers(values, &json!({}))
+                    .get("peers")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let linked = token.as_deref().is_some_and(|t| !t.trim().is_empty());
+                return Ok(json!({
+                    "status": if linked { "linked" } else { "unlinked" },
+                    "linked": linked,
+                    "receiving": linked,
+                    "knownPeers": peers_count,
+                    "baseUrl": base,
+                }));
+            }
+            let base = base.ok_or_else(|| missing_cfg(plugin_key, "WECHAT_ILINK_BASE_URL"))?;
             let client =
                 if base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost") {
                     WechatIlinkClient::for_simulator(base, token)?
@@ -139,6 +201,26 @@ pub async fn dispatch_builtin_connector_tool(
                 };
             match tool_name {
                 "device_link_start" => client.start_qr_link().await,
+                "device_link_finish" => {
+                    let sid = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            CoreError::validation("invalid_args", "sessionId required")
+                        })?;
+                    client.finish_qr_link(sid).await
+                }
+                "device_link_status" => client.qr_link_status().await,
+                "device_link_cancel" => {
+                    let sid = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            CoreError::validation("invalid_args", "sessionId required")
+                        })?;
+                    client.cancel_qr_link(sid).await
+                }
+                "device_link_remove" => client.remove_account().await,
                 "poll_messages" => {
                     let cursor = args.get("cursor").and_then(Value::as_str);
                     client.poll_updates(cursor).await
@@ -157,6 +239,9 @@ pub async fn dispatch_builtin_connector_tool(
             }
         }
         "feishu-bot" => {
+            if tool_name == "list_peers" {
+                return Ok(list_external_peers(values, args));
+            }
             let api_base = get_cfg(values, secrets, "FEISHU_API_BASE")
                 .unwrap_or_else(|| "https://open.feishu.cn".to_owned());
             let app_id = get_cfg(values, secrets, "FEISHU_APP_ID")
@@ -176,8 +261,59 @@ pub async fn dispatch_builtin_connector_tool(
                     let msg_id = client.send_direct_message(open_id, &text).await?;
                     Ok(json!({ "messageId": msg_id }))
                 }
+                "deliver_notification" => {
+                    let fallback_peer = pick_notification_peer(values);
+                    let owner_id = args
+                        .get("peerId")
+                        .or_else(|| args.get("openId"))
+                        .and_then(Value::as_str)
+                        .or(fallback_peer.as_deref())
+                        .ok_or_else(|| {
+                            CoreError::conflict(
+                                "not_paired",
+                                "No paired Feishu owner peer available",
+                            )
+                        })?;
+                    let title = args
+                        .get("title")
+                        .or_else(|| args.get("notification").and_then(|n| n.get("title")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("BotSeat Notification");
+                    let body = args
+                        .get("body")
+                        .or_else(|| args.get("notification").and_then(|n| n.get("body")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content =
+                        botseat_core::chat::render_plain_fallback(&format!("{title}\n{body}"));
+                    let msg_id = client.send_direct_message(owner_id, &content).await?;
+                    Ok(json!({ "status": "sent", "messageId": msg_id }))
+                }
+                "list_chats" => {
+                    let after = args.get("afterId").and_then(Value::as_str);
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                    client.list_chats(after, limit).await
+                }
                 "connection_status" => {
-                    Ok(json!({ "status": "configured", "appId": client.app_id }))
+                    let peers = list_external_peers(values, &json!({}));
+                    let known = peers
+                        .get("peers")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    Ok(json!({
+                        "status": "configured",
+                        "appId": client.app_id,
+                        "knownPeers": known,
+                        "paired": known > 0,
+                        "credentialsVerified": false,
+                        "receiving": false,
+                        "note": "Outbound delivery only: inbound Feishu messages/events are not received by BotSeat yet.",
+                    }))
+                }
+                "poll_messages" => Ok(json!({ "messages": [] })),
+                "poll_feishu_events" => {
+                    let cursor = args.get("cursor").cloned().unwrap_or(Value::Null);
+                    Ok(json!({ "events": [], "cursor": cursor }))
                 }
                 _ => Err(CoreError::not_found(
                     "plugin_tool_not_found",
@@ -186,12 +322,16 @@ pub async fn dispatch_builtin_connector_tool(
             }
         }
         "dingtalk-bot" => {
+            if tool_name == "list_peers" {
+                return Ok(list_external_peers(values, args));
+            }
             let api_base = get_cfg(values, secrets, "DINGTALK_API_BASE")
                 .unwrap_or_else(|| "https://api.dingtalk.com".to_owned());
             let cid = get_cfg(values, secrets, "DINGTALK_CLIENT_ID")
                 .ok_or_else(|| missing_cfg(plugin_key, "DINGTALK_CLIENT_ID"))?;
             let csec = get_cfg(values, secrets, "DINGTALK_CLIENT_SECRET")
                 .ok_or_else(|| missing_cfg(plugin_key, "DINGTALK_CLIENT_SECRET"))?;
+            let robot_code = get_cfg(values, secrets, "DINGTALK_ROBOT_CODE");
             let client = DingTalkClient::new(api_base, cid, csec)?;
             match tool_name {
                 "deliver_message" => {
@@ -202,11 +342,61 @@ pub async fn dispatch_builtin_connector_tool(
                         .ok_or_else(|| CoreError::validation("invalid_args", "peerId required"))?;
                     let raw_text = args.get("text").and_then(Value::as_str).unwrap_or("");
                     let text = botseat_core::chat::render_plain_fallback(raw_text);
-                    let key = client.send_stream_reply(conv_id, &text).await?;
+                    let key = client
+                        .send_stream_reply_with_robot(conv_id, &text, robot_code.as_deref())
+                        .await?;
                     Ok(json!({ "messageId": key }))
                 }
+                "deliver_notification" => {
+                    let fallback_peer = pick_notification_peer(values);
+                    let owner_id = args
+                        .get("peerId")
+                        .or_else(|| args.get("conversationId"))
+                        .and_then(Value::as_str)
+                        .or(fallback_peer.as_deref())
+                        .ok_or_else(|| {
+                            CoreError::conflict(
+                                "not_paired",
+                                "No paired DingTalk owner peer available",
+                            )
+                        })?;
+                    let title = args
+                        .get("title")
+                        .or_else(|| args.get("notification").and_then(|n| n.get("title")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("BotSeat Notification");
+                    let body = args
+                        .get("body")
+                        .or_else(|| args.get("notification").and_then(|n| n.get("body")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let content =
+                        botseat_core::chat::render_plain_fallback(&format!("{title}\n{body}"));
+                    let key = client
+                        .send_stream_reply_with_robot(owner_id, &content, robot_code.as_deref())
+                        .await?;
+                    Ok(json!({ "status": "sent", "messageId": key }))
+                }
                 "connection_status" => {
-                    Ok(json!({ "status": "configured", "clientId": client.client_id }))
+                    let peers = list_external_peers(values, &json!({}));
+                    let known = peers
+                        .get("peers")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    Ok(json!({
+                        "status": "configured",
+                        "clientId": client.client_id,
+                        "knownPeers": known,
+                        "paired": known > 0,
+                        "credentialsVerified": false,
+                        "receiving": false,
+                        "note": "Outbound delivery only: inbound DingTalk messages/events are not received by BotSeat yet.",
+                    }))
+                }
+                "poll_messages" => Ok(json!({ "messages": [] })),
+                "poll_dingtalk_events" => {
+                    let cursor = args.get("cursor").cloned().unwrap_or(Value::Null);
+                    Ok(json!({ "events": [], "cursor": cursor }))
                 }
                 _ => Err(CoreError::not_found(
                     "plugin_tool_not_found",
@@ -270,56 +460,46 @@ pub async fn dispatch_builtin_connector_tool(
                 .ok_or_else(|| missing_cfg(plugin_key, "SIYUAN_BASE_URL"))?;
             let token = get_cfg(values, secrets, "SIYUAN_API_TOKEN")
                 .ok_or_else(|| missing_cfg(plugin_key, "SIYUAN_API_TOKEN"))?;
-            let client = SiYuanClient::new(&base, token)?;
-            match tool_name {
-                "list_notebooks" => client.list_notebooks().await,
-                "sql_query" => {
-                    let stmt = args
-                        .get("stmt")
-                        .or_else(|| args.get("sql"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| CoreError::validation("invalid_args", "stmt required"))?;
-                    client.query_sql(stmt).await
-                }
-                _ => Err(CoreError::not_found("plugin_tool_not_found", tool_name)),
-            }
+            let default_notebook = get_cfg(values, secrets, "SIYUAN_DEFAULT_NOTEBOOK");
+            let client = SiYuanClient::new_with_default_notebook(&base, token, default_notebook)?;
+            client.dispatch_tool(tool_name, args).await
         }
         "home-assistant" => {
             let base = get_cfg(values, secrets, "HA_BASE_URL")
                 .ok_or_else(|| missing_cfg(plugin_key, "HA_BASE_URL"))?;
             let token = get_cfg(values, secrets, "HA_ACCESS_TOKEN")
                 .ok_or_else(|| missing_cfg(plugin_key, "HA_ACCESS_TOKEN"))?;
-            let client = HomeAssistantClient::new(&base, token)?;
-            match tool_name {
-                "list_entities" => client.list_states().await,
-                "call_service" => {
-                    let domain = args
-                        .get("domain")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| CoreError::validation("invalid_args", "domain required"))?;
-                    let service = args
-                        .get("service")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| CoreError::validation("invalid_args", "service required"))?;
-                    let payload = args.get("data").cloned().unwrap_or_else(|| json!({}));
-                    client.call_service(domain, service, payload).await
-                }
-                _ => Err(CoreError::not_found("plugin_tool_not_found", tool_name)),
-            }
+            let profile = get_cfg(values, secrets, "HA_ACCESS_PROFILE");
+            let allowed_hr = get_cfg(values, secrets, "HA_ALLOWED_HIGH_RISK_DOMAINS");
+            let watch_rules = get_cfg(values, secrets, "HA_WATCH_RULES");
+            let state_dir = get_cfg(values, secrets, "BOTSEAT_PLUGIN_STATE_DIR")
+                .or_else(|| get_cfg(values, secrets, "OUTCOMEGO_PLUGIN_STATE_DIR"));
+            let cfg = HaConfig::new(
+                &base,
+                token,
+                profile.as_deref(),
+                allowed_hr.as_deref(),
+                watch_rules.as_deref(),
+                state_dir.as_deref(),
+            )?;
+            let client = HomeAssistantClient::from_config(cfg)?;
+            client.dispatch_tool(tool_name, args).await
         }
         "codex-host" => {
-            let base = get_cfg(values, secrets, "CODEXHOST_BASE_URL")
-                .ok_or_else(|| missing_cfg(plugin_key, "CODEXHOST_BASE_URL"))?;
-            let token = get_cfg(values, secrets, "CODEXHOST_CLIENT_TOKEN")
-                .ok_or_else(|| missing_cfg(plugin_key, "CODEXHOST_CLIENT_TOKEN"))?;
-            let client = CodexHostClient::new(&base, token)?;
-            match tool_name {
-                "_host_work_sessions" | "list_threads" => client.list_work_sessions().await,
-                _ => Err(CoreError::unavailable(
-                    "connector_runtime_unavailable",
-                    format!("CodexHost tool '{tool_name}' requires live CodexHost RPC endpoint"),
-                )),
-            }
+            let login_link = get_cfg(values, secrets, "CODEXHOST_LOGIN_LINK");
+            let base = get_cfg(values, secrets, "CODEXHOST_BASE_URL");
+            let token = get_cfg(values, secrets, "CODEXHOST_CLIENT_TOKEN");
+            let prefixes = get_cfg(values, secrets, "TRACKED_PATH_PREFIXES");
+            let excluded = get_cfg(values, secrets, "EXCLUDED_WORKSPACES");
+            let cfg = resolve_codex_host_config(
+                login_link.as_deref(),
+                base.as_deref(),
+                token.as_deref(),
+                prefixes.as_deref(),
+                excluded.as_deref(),
+            )?;
+            let client = CodexHostClient::from_config(cfg)?;
+            client.dispatch_tool(tool_name, args).await
         }
         "amap" => {
             let base = get_cfg(values, secrets, "AMAP_API_BASE")
@@ -342,34 +522,20 @@ pub async fn dispatch_builtin_connector_tool(
                 })
                 .unwrap_or(false);
             let client = AmapClient::new(base, key, accepted)?;
-            match tool_name {
-                "search_places" => {
-                    let kw = args
-                        .get("keywords")
-                        .or_else(|| args.get("query"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            CoreError::validation("invalid_args", "keywords required")
-                        })?;
-                    client.search_places(kw).await
-                }
-                _ => Err(CoreError::not_found("plugin_tool_not_found", tool_name)),
-            }
+            client.dispatch_tool(tool_name, args).await
         }
         "openstreetmap" => {
-            let base = get_cfg(values, secrets, "OSM_NOMINATIM_BASE")
-                .unwrap_or_else(|| "https://nominatim.openstreetmap.org".to_owned());
-            let client = OsmClient::new(base)?;
-            match tool_name {
-                "search_places" => {
-                    let q = args
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| CoreError::validation("invalid_args", "query required"))?;
-                    client.search_places(q).await
-                }
-                _ => Err(CoreError::not_found("plugin_tool_not_found", tool_name)),
-            }
+            let nominatim_base = get_cfg(values, secrets, "OSM_NOMINATIM_BASE");
+            let geocoder_url = get_cfg(values, secrets, "OPENSTREETMAP_GEOCODER_URL");
+            let nearby_url = get_cfg(values, secrets, "OPENSTREETMAP_NEARBY_URL").or_else(|| {
+                nominatim_base
+                    .as_deref()
+                    .map(|b| format!("{}/search", b.trim_end_matches('/')))
+            });
+            let router_url = get_cfg(values, secrets, "OPENSTREETMAP_ROUTER_URL");
+            let client =
+                OsmClient::with_endpoints(geocoder_url, nearby_url, router_url, nominatim_base)?;
+            client.dispatch_tool(tool_name, args).await
         }
         "t3-code" => {
             let base = get_cfg(values, secrets, "T3_CODE_BASE_URL")

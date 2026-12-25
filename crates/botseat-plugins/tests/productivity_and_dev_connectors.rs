@@ -41,7 +41,7 @@ fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
     let count = validate_builtin_catalog().expect("entire built-in catalog must pass validation");
     assert_eq!(count, 40);
 
-    // Verify CodexHost exposes exactly 18 Bot-visible tools and hides all 5 `_host_*` tools
+    // Verify CodexHost exposes exactly 26 Bot-visible tools and hides all 5 `_host_*` tools
     let codex = find_builtin_manifest("codex-host").unwrap();
     let conn = &codex.connections[0];
     let discovered: Vec<DiscoveredMcpTool> = conn
@@ -61,7 +61,7 @@ fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
         })
         .collect();
     let visible = filter_bot_visible_tools(Some(conn), &discovered);
-    assert_eq!(visible.len(), 18);
+    assert_eq!(visible.len(), 26);
     assert!(visible.iter().all(|t| !t.name.starts_with("_host_")));
 
     // Verify SiYuan read-only SQL strictly rejects writes and multi-statements

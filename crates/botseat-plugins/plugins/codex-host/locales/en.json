@@ -1,12 +1,16 @@
 {
   "setup": {
     "fields": {
+      "CODEXHOST_LOGIN_LINK": {
+        "placeholder": "https://<host>/#token=... or http://10.x.x.x:4400/#token=...",
+        "description": "Login link copied from CodexHost Settings -> Remote Access (supports Remote Web and External Client mode)."
+      },
       "CODEXHOST_BASE_URL": {
         "placeholder": "http://192.168.1.10:8765",
-        "description": "URL of the CodexHost service."
+        "description": "URL of the CodexHost service (optional when CODEXHOST_LOGIN_LINK is provided)."
       },
       "CODEXHOST_CLIENT_TOKEN": {
-        "description": "Client token required to access CodexHost."
+        "description": "Client token required to access CodexHost (optional when CODEXHOST_LOGIN_LINK is provided)."
       },
       "TRACKED_PATH_PREFIXES": {
         "placeholder": "/Users/me/code",

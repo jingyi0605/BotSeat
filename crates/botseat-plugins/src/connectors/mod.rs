@@ -3,12 +3,16 @@
 
 pub mod bitwarden;
 pub mod catalog;
+pub mod codex_host;
 pub mod comm;
 pub mod dispatcher;
 pub mod email;
+pub mod home_assistant;
 mod locales;
+pub mod maps;
 pub mod notify_shared;
 pub mod productivity;
+pub mod siyuan;
 
 pub use bitwarden::{BitwardenFetchedCredential, BitwardenVaultClient, BitwardenVaultConfig};
 pub use catalog::{
@@ -16,18 +20,31 @@ pub use catalog::{
     PluginUsageTip, builtin_plugin_catalog, builtin_plugin_package_files,
     builtin_plugin_usage_tips, find_builtin_manifest, plugin_category, validate_builtin_catalog,
 };
+pub use codex_host::{
+    CodexHostClient, CodexHostConfig, CodexHostMode, ResolvedThreadRef, codex_host_tool_defs,
+    parse_codex_host_login_link, resolve_codex_host_config, resolve_thread_ref,
+};
 pub use comm::{
     DingTalkClient, EmailConnectorClient, FeishuClient, WechatDiskQueue, WechatIlinkClient,
-    WechatRateLimiter, wechat_aes128_ecb_decrypt, wechat_aes128_ecb_encrypt, wechat_split_chunks,
+    WechatRateLimiter, inject_observed_peers, list_external_peers, pick_notification_peer,
+    wechat_aes128_ecb_decrypt, wechat_aes128_ecb_encrypt, wechat_split_chunks,
 };
 pub use dispatcher::{
     build_connector_env_map, builtin_connector_tools, dispatch_builtin_connector_tool,
+    native_connection_tools,
+};
+pub use home_assistant::{
+    HaAccessProfile, HaConfig, HaEventBridge, HaWatchRule, HomeAssistantClient,
+    assert_service_call_allowed, home_assistant_tool_defs, parse_watch_rules,
+};
+pub use maps::{
+    AmapClient, OsmClient, amap_tool_defs, gcj02_to_wgs84, osm_tool_defs, wgs84_to_gcj02,
 };
 pub use notify_shared::{
     NotificationChannelKind, NotificationChannelRequest, build_notification_channel_request,
     deliver_outbound_notification,
 };
-pub use productivity::{
-    AmapClient, CodexHostClient, HomeAssistantClient, OsmClient, SiYuanClient, T3CodeClient,
-    WebDavClient, gcj02_to_wgs84, validate_siyuan_readonly_sql, wgs84_to_gcj02,
+pub use productivity::{T3CodeClient, WebDavClient};
+pub use siyuan::{
+    SiYuanClient, guard_siyuan_readonly_sql, siyuan_tool_defs, validate_siyuan_readonly_sql,
 };

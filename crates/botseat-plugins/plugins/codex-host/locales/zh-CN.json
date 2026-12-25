@@ -1,13 +1,17 @@
 {
   "setup": {
     "fields": {
+      "CODEXHOST_LOGIN_LINK": {
+        "label": "CodexHost 登录链接（推荐）",
+        "description": "从 CodexHost「设置 → 远程访问」复制的登录链接（含 #token=...，同时支持 Remote Web 与 External Client 模式）。"
+      },
       "CODEXHOST_BASE_URL": {
-        "label": "CodexHost 地址",
-        "description": "CodexHost 服务的访问地址。"
+        "label": "CodexHost 地址（可选）",
+        "description": "CodexHost 服务访问地址（已填写登录链接时可留空）。"
       },
       "CODEXHOST_CLIENT_TOKEN": {
-        "label": "客户端令牌",
-        "description": "访问 CodexHost 所需的客户端令牌。"
+        "label": "客户端令牌（可选）",
+        "description": "访问 CodexHost 所需的客户端令牌（已填写登录链接时可留空）。"
       },
       "TRACKED_PATH_PREFIXES": {
         "label": "跟踪的路径前缀（可选）",

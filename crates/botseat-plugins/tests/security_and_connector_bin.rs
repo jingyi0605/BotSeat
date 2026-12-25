@@ -102,11 +102,11 @@ async fn botseat_connector_binary_executes_real_stdio_mcp_against_mock_t3_code_a
             }),
         )
         .route(
-            "/v3/place/text",
+            "/v5/place/text",
             get(|| async {
                 Json(json!({
                     "status": "1",
-                    "pois": [{"name": "West Lake", "location": "120.1487,30.2429"}]
+                    "pois": [{"id": "B023B08Q11", "name": "West Lake", "location": "120.1487,30.2429"}]
                 }))
             }),
         );
@@ -137,10 +137,14 @@ async fn botseat_connector_binary_executes_real_stdio_mcp_against_mock_t3_code_a
     let amap_client =
         StdioMcpClient::new(bin, vec!["amap".into()], amap_env, Duration::from_secs(10));
     let amap_res = amap_client
-        .call_tool("search_places", json!({"keywords": "West Lake"}))
+        .call_tool("SearchPlaces", json!({"query": "West Lake"}))
         .await
         .unwrap();
-    assert!(amap_res.content["pois"][0].get("wgs84Location").is_some());
+    assert_eq!(
+        amap_res.content["places"][0]["place"]["id"],
+        "amap:B023B08Q11"
+    );
+    assert!(amap_res.content["places"][0]["place"]["latitude"].is_f64());
 
     // 3. Unconfigured connector honestly returns error instead of fake success
     let unconf = StdioMcpClient::new(

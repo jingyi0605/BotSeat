@@ -155,6 +155,11 @@ impl LazyToolCatalog {
         self.entries.get(tool_id)
     }
 
+    /// Return all registered tools in deterministic key order (used by Tier 3 `FindTools` catalog).
+    pub fn all_entries(&self) -> Vec<CatalogToolEntry> {
+        self.entries.values().cloned().collect()
+    }
+
     /// Compute the active direct vs deferred tool split for the current session task context.
     pub fn resolve_view(&self, task_context: &str, now: DateTime<Utc>) -> ResolvedCatalogView {
         let total = self.entries.len();

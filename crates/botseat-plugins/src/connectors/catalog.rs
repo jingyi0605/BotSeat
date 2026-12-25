@@ -16,7 +16,11 @@ use crate::manifest::{
 };
 use botseat_core::storage::{StorageCapabilities, StorageProviderKind};
 
+use super::codex_host::codex_host_tool_defs;
+use super::home_assistant::home_assistant_tool_defs;
 use super::locales::BUILTIN_LOCALE_FILES;
+use super::maps::{amap_tool_defs, osm_tool_defs};
+use super::siyuan::siyuan_tool_defs;
 
 pub const ALL_NOTIFICATION_PLUGIN_KEYS: &[&str] = &[
     "bark-notify",
@@ -139,6 +143,42 @@ fn tool(name: &str, desc: &str, risk: ToolRisk, host_only: bool) -> PluginToolDe
     }
 }
 
+fn tool_with_schema(
+    name: &str,
+    desc: &str,
+    risk: ToolRisk,
+    host_only: bool,
+    input_schema: serde_json::Value,
+) -> PluginToolDef {
+    PluginToolDef {
+        name: name.to_owned(),
+        description: Some(desc.to_owned()),
+        risk,
+        input_schema,
+        read_only_hint: Some(risk == ToolRisk::Read),
+        host_only,
+    }
+}
+
+fn list_peers_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "afterPeerId": {
+                "type": "string",
+                "description": "Optional cursor from previous nextAfterPeerId for pagination."
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Maximum peers to return (default 50, max 100)."
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn notify_manifest(
     key: &str,
@@ -252,17 +292,19 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             persistent_state: true,
             setup: None,
             tools: vec![
-                tool(
+                tool_with_schema(
                     "connection_status",
-                    "Check WeChat link status",
+                    "Inspect this WeChat account: whether it is linked and receiving, and known peers count.",
                     ToolRisk::Read,
                     false,
+                    json!({"type": "object", "properties": {}, "additionalProperties": false}),
                 ),
-                tool(
+                tool_with_schema(
                     "list_peers",
-                    "List linked WeChat direct peers",
+                    "List the WeChat contacts this account has observed or paired with, supporting afterPeerId and limit pagination.",
                     ToolRisk::Read,
                     false,
+                    list_peers_schema(),
                 ),
             ],
             events: None,
@@ -335,17 +377,33 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 ),
             }),
             tools: vec![
-                tool(
+                tool_with_schema(
                     "connection_status",
-                    "Check Feishu connection status",
+                    "Check Feishu app bot connection and owner pairing status.",
                     ToolRisk::Read,
                     false,
+                    json!({"type": "object", "properties": {}, "additionalProperties": false}),
                 ),
-                tool(
+                tool_with_schema(
                     "list_peers",
-                    "List bound Feishu peers",
+                    "List bound Feishu direct peers.",
                     ToolRisk::Read,
                     false,
+                    list_peers_schema(),
+                ),
+                tool_with_schema(
+                    "list_chats",
+                    "List Feishu group chats accessible to the bot for routine subscriptions.",
+                    ToolRisk::Read,
+                    false,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "afterId": { "type": "string", "description": "Pagination cursor from previous nextAfterId." },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum chats to return (default 20)." }
+                        },
+                        "additionalProperties": false
+                    }),
                 ),
             ],
             events: Some(ConnectorEventsDef {
@@ -432,17 +490,19 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 instructions: Some("Enable Stream mode in DingTalk developer console.".to_owned()),
             }),
             tools: vec![
-                tool(
+                tool_with_schema(
                     "connection_status",
-                    "Check DingTalk Stream status",
+                    "Check DingTalk Stream app bot connection and owner pairing status.",
                     ToolRisk::Read,
                     false,
+                    json!({"type": "object", "properties": {}, "additionalProperties": false}),
                 ),
-                tool(
+                tool_with_schema(
                     "list_peers",
-                    "List bound DingTalk peers",
+                    "List bound DingTalk direct peers.",
                     ToolRisk::Read,
                     false,
+                    list_peers_schema(),
                 ),
             ],
             events: Some(ConnectorEventsDef {
@@ -2119,19 +2179,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                 ],
                 instructions: None,
             }),
-            tools: vec![
-                tool("list_notebooks", "List SiYuan notebooks", ToolRisk::Read, false),
-                tool("sql_query", "Run read-only SQL SELECT query", ToolRisk::Read, false),
-                tool("get_block", "Read block markdown/kramdown", ToolRisk::Read, false),
-                tool("create_doc", "Create a document or daily note", ToolRisk::Write, false),
-                tool("update_block", "Update a block", ToolRisk::Write, false),
-                tool("upload_asset", "Upload an attachment asset", ToolRisk::Write, false),
-                tool("remove_notebook", "Remove a notebook", ToolRisk::Destructive, false),
-                tool("remove_doc", "Remove a document", ToolRisk::Destructive, false),
-                tool("delete_block", "Delete a block", ToolRisk::Destructive, false),
-                tool("remove_attribute_view_row", "Delete attribute view row", ToolRisk::Destructive, false),
-                tool("remove_asset", "Delete an uploaded asset", ToolRisk::Destructive, false),
-            ],
+            tools: siyuan_tool_defs(),
             events: None,
             drafts: None,
             notifications: None,
@@ -2200,16 +2248,12 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                         false,
                         false,
                         None,
-                        Some("Optional comma-separated entity=state rules for WebSocket wake-ups."),
+                        Some("Optional watch rules (comma-separated entity=state, domain.*=state, or a JSON array) that emit BotSeat Routine wake-up events over WebSocket."),
                     ),
                 ],
                 instructions: None,
             }),
-            tools: vec![
-                tool("list_entities", "List entity states", ToolRisk::Read, false),
-                tool("get_entity_history", "Query entity state history", ToolRisk::Read, false),
-                tool("call_service", "Call Home Assistant service with safety guardrails", ToolRisk::Write, false),
-            ],
+            tools: home_assistant_tool_defs(),
             events: Some(ConnectorEventsDef {
                 source: PluginEventSourceKind::Plugin,
                 poll_tool: "_host_events_poll".to_owned(),
@@ -2296,41 +2340,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         runtime_assets: Vec::new(),
     });
 
-    // 12. CodexHost (`codex-host`, 18 bot tools + 5 `_host_*` tools + agentIconsPath)
-    let codex_bot_tools: Vec<PluginToolDef> = [
-        ("list_devices", ToolRisk::Read),
-        ("list_projects", ToolRisk::Read),
-        ("list_harnesses", ToolRisk::Read),
-        ("list_threads", ToolRisk::Read),
-        ("get_thread", ToolRisk::Read),
-        ("read_thread_messages", ToolRisk::Read),
-        ("list_worktrees", ToolRisk::Read),
-        ("list_pending_questions", ToolRisk::Read),
-        ("read_mailbox", ToolRisk::Read),
-        ("list_artifacts", ToolRisk::Read),
-        ("delegate_start", ToolRisk::Write),
-        ("delegate_steer", ToolRisk::Write),
-        ("delegate_interrupt", ToolRisk::Write),
-        ("answer_question", ToolRisk::Write),
-        ("send_mailbox_message", ToolRisk::Write),
-        ("create_worktree", ToolRisk::Write),
-        ("transfer_artifact", ToolRisk::Write),
-        ("close_thread", ToolRisk::Write),
-    ]
-    .into_iter()
-    .map(|(n, r)| tool(n, &format!("CodexHost {n}"), r, false))
-    .chain(
-        [
-            "_host_events_poll",
-            "_host_work_scopes",
-            "_host_work_sessions",
-            "_host_work_questions",
-            "_host_work_history",
-        ]
-        .into_iter()
-        .map(|n| tool(n, &format!("Host-only {n}"), ToolRisk::Read, true)),
-    )
-    .collect();
+    // 12. CodexHost (`codex-host`, 26 bot tools + 5 `_host_*` tools + agentIconsPath)
+    let codex_bot_tools = codex_host_tool_defs();
 
     list.push(PluginManifest {
         schema_version: 1,
@@ -2341,8 +2352,8 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             zh_cn: Some("CodexHost 编码代理宿主".to_owned()),
         },
         description: PluginLocalizedText {
-            en: "Thin stdio adapter exposing 18 agent tools, 5 host-only tools, work tracking, and dynamic Harness icons".to_owned(),
-            zh_cn: Some("暴露 18 个外部客户端工具与 5 个宿主专属工具，支持工作项跟踪与动态 Harness Logo".to_owned()),
+            en: "Multi-harness coding orchestration exposing 26 agent tools, 5 host-only tools, Group Chats, workspace files, work tracking, and dynamic Harness icons".to_owned(),
+            zh_cn: Some("暴露 26 个代理工具与 5 个宿主专属工具，支持多 Harness 委派、群聊协作、工作区文件读取、工作项跟踪与动态 Harness Logo".to_owned()),
         },
         components: vec![ComponentKind::Mcp],
         icon_data_url: None,
@@ -2357,10 +2368,11 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             args: vec!["codex-host".to_owned()],
             persistent_state: false,
             setup: Some(ConnectorSetupDef {
- instructions_i18n: Default::default(),
+                instructions_i18n: Default::default(),
                 fields: vec![
-                    field("CODEXHOST_BASE_URL", "CodexHost Base URL", true, false),
-                    field("CODEXHOST_CLIENT_TOKEN", "Client Token", true, true),
+                    field("CODEXHOST_LOGIN_LINK", "CodexHost Login Link", false, true),
+                    field("CODEXHOST_BASE_URL", "CodexHost Base URL", false, false),
+                    field("CODEXHOST_CLIENT_TOKEN", "Client Token", false, true),
                     field("TRACKED_PATH_PREFIXES", "Tracked Path Prefixes", false, false),
                     field("EXCLUDED_WORKSPACES", "Excluded Workspaces", false, false),
                 ],
@@ -2432,15 +2444,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                     "Requires explicit acceptance of Amap Web Service terms.".to_owned(),
                 ),
             }),
-            tools: vec![
-                tool("search_places", "Search POI places", ToolRisk::Read, false),
-                tool(
-                    "plan_route",
-                    "Plan walking/cycling/driving route",
-                    ToolRisk::Read,
-                    false,
-                ),
-            ],
+            tools: amap_tool_defs(),
             events: None,
             drafts: None,
             notifications: None,
@@ -2479,15 +2483,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             args: vec!["openstreetmap".to_owned()],
             persistent_state: false,
             setup: None,
-            tools: vec![
-                tool(
-                    "search_places",
-                    "Search places via Nominatim",
-                    ToolRisk::Read,
-                    false,
-                ),
-                tool("plan_route", "Plan route via OSRM", ToolRisk::Read, false),
-            ],
+            tools: osm_tool_defs(),
             events: None,
             drafts: None,
             notifications: None,
