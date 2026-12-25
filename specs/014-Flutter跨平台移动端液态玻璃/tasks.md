@@ -1,6 +1,6 @@
 # 任务清单 - 跨平台移动端客户端（Flutter + Rust Core，iOS 26 液态玻璃风格）（人话版）
 
-状态：第 2 版已完成两轮独立复核（2026-12-25），界面原型待用户定稿。共 6 个阶段 26 个任务（阶段 0：2 个，阶段 1：6 个，阶段 2：4 个，阶段 3：6 个，阶段 4：4 个，阶段 5：4 个）。对应[需求](requirements.md)与[设计](design.md)；仅 `状态：DONE` 的任务可勾选。
+状态：IN_PROGRESS（2026-12-25 同步实况：阶段 0 原型已定稿；阶段 1 内核/FFI/服务端控屏兼容端点已完成，1.4/1.6 实机覆盖升级受缺实体手机 `BLOCKED`；阶段 2 液态玻璃设计系统、阶段 3 核心业务页与 4.1/5.3 已有大量 Flutter 代码与单测落盘并持续迭代中；实时语音 4.2、VNC 4.3、移动网络出口 5.1、推送/分享 5.2 及全部真机检查点尚未完成）。共 6 个阶段 26 个任务；仅 `状态：DONE` 的任务可勾选。
 
 ## 这份文档是干什么的
 
@@ -188,7 +188,7 @@
 ## 阶段 2：打造 Flutter Impeller 120fps iOS 26 液态玻璃设计系统与触觉规范
 
 - [ ] 2.1 实现液态玻璃折射 Fragment Shader（标准递增边界）与四级玻璃材质原语（`FP-096.2`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`shaders/liquid_glass.frag`、`liquid_glass_surface.dart`、`glass_budget_guard.dart` 及 `test/design_system/liquid_glass_test.dart` 已落地并迭代；待真机 120Hz Impeller Profile 帧率抽查与阶段检查点 2.4 验收）
   - 这一步到底做什么：编写 `shaders/liquid_glass.frag` 圆角 SDF 边缘折射与 Fresnel 镜面高光着色器（严格采用标准递增边界 `1.0 - smoothstep(0.0, uRimWidth, -sdf)` 消除 GLSL 未定义行为，统一 `uBackgroundTex`/`uSize`/`uDpr`/`uRadius`/`uRimWidth`/`uPressBoost` 物理像素 uniform），封装 `LiquidGlassSurface`（`subtle` / `card` / `floating` / `overlay` 四档材质）与 `BackdropGroup` 共享采样容器，并加入同屏活跃实时模糊表面 `≤ 3` 的调试断言守卫。
   - 做完你能看到什么：在真机和 Demo 画廊页上，悬浮玻璃卡片和胶囊有真实的 iOS 26 边缘光学折射、1px 镜面高光与通透感，列表滚动 120fps 丝滑不掉帧。
   - 先依赖什么：1.6、0.2（原型定稿）
@@ -211,7 +211,7 @@
   - 对应设计：`design.md` §3.2.1、§3.2.2、§6.3
 
 - [ ] 2.2 实现悬浮胶囊导航栏、滚动边缘羽化、弹性物理 Sheet 与对称抽屉转场（`FP-096.2`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`floating_capsule_bar.dart`、`liquid_glass_sheet.dart`、`spatial_transitions.dart` 及 `test/design_system/motion_and_gestures_test.dart` 已落地；待双端真机交互与阶段检查点 2.4 验收）
   - 这一步到底做什么：做出顶部悬浮液态胶囊栏（滚过 16dp 弹簧微缩）、底部悬浮分段胶囊栏（水滴滑动指示器）、列表上下边缘 `ShaderMask` 羽化、支持背景微缩景深与多档吸附的 `LiquidGlassSheet`、空间景深页面转场，以及目录页左右对称 72dp 滑动抽屉控制器。
   - 做完你能看到什么：列表内容自然滑入顶部和底部液态玻璃胶囊下方；弹出 Sheet 时主页面带景深优雅后退，跟手拖动阻尼回弹自然；左右滑手势互不冲突。
   - 先依赖什么：2.1
@@ -233,7 +233,7 @@
   - 对应设计：`design.md` §3.2.3、§3.2.4
 
 - [ ] 2.3 实现明暗自适应令牌、可访问性降级开关、9 级触觉服务与中英文 i18n 框架（`FP-096.2`、`FP-096.9`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`theme_tokens.dart`、`glass_quality_controller.dart`、`haptics.dart`、`l10n/app_strings.dart`、双端原生 `HapticsBridge` 及 `theme_accessibility_haptics_test.dart` 已落地；待全量 Golden 对比与最终 i18n 缺词审计）
   - 这一步到底做什么：落地 Obsidian（深色）/ Ceramic（浅色）双模式 × 4 强调色（黑/蓝/紫/绿）色彩令牌；接入系统无障碍特征 + 应用内“降低液态玻璃透明与动效”开关驱动 `LiquidFull → FrostedLite → SolidAccessible` 三级自动/手动切换；实现双端 9 级 `HapticEffect` 前台门禁播放器；搭好中英文实时无缝切换的 i18n 资源体系。
   - 做完你能看到什么：切外观、切强调色、切中英文或一键打开无障碍降级开关都能毫秒级瞬时生效，文字对比度达 WCAG AA，后台状态绝不误震。
   - 先依赖什么：2.1
@@ -279,7 +279,7 @@
 ## 阶段 3：落地核心对话、多 Bot 群聊、资料记忆与全功能 Outcome 工作台
 
 - [ ] 3.1 实现双空间三步引导登录、已保存空间切换与企业邀请深链（`FP-096.3`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`sign_in_screen.dart`、`account_screen.dart` 及 `sign_in_screen_test.dart` 已落地；待企业邀请深链冷启动与双空间真机联调闭环）
   - 这一步到底做什么：实现 `/login`（欢迎 → 服务器地址探测 + 勾选“连接到企业” → 凭据登录；个人空间未配置模型时按 `Spec 015` 引导首次配置 AI 服务）和 `/account`（多空间切换、退出企业与账号信息），支持解析 `botseat://app/v1/enterprise/join?hub=...&invite=...` 邀请深链，并落地企业断连 Fail-Closed 暂停提示条与强制升级阻断弹窗。`Spec 015` 首次配置引导须覆盖：订阅授权的取消与重试、免费模型限制提示、配置后模型实测、明确“跳过”与配置完成后进入机器人创建。
   - 做完你能看到什么：能顺滑登录个人自托管服务器或勾选接入企业 BotSeat Hub，能在多个已保存空间之间秒切且互不串数据；企业断连时明确提示暂停而绝不偷偷切回个人服务器。
   - 先依赖什么：1.6、2.4
@@ -301,7 +301,7 @@
   - 对应设计：`design.md` §2.3.5、§3.4、§4.2.4、§6.1
 
 - [ ] 3.2 实现会话目录、独立侧边栏管理（`/sidebar`）、独立全局消息搜索（`/message-search`）与新建/配置会话（`FP-096.4`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`directory_screen.dart`、`sidebar_screen.dart`、`message_search_screen.dart`、`create_conversation_screen.dart`、`conversation_profile_screen.dart` 及 `step2_shell_screens_test.dart` 已落地；待真机联调与全量交互验收）
   - 这一步到底做什么：实现 `/directory`（置顶/私聊/多 Bot 群聊/企业频道分组、未读角标、活跃脉冲、对称左右滑抽屉）、独立路由 `/sidebar`（自定义排序、置顶与隐藏持久化）、独立路由 `/message-search`（跨频道/消息/资料全文检索、筛选、高亮摘要与跳转精准定位消息）、`/conversation/create`（新建私聊/群聊）与 `/conversation/:id/profile`（群成员、群模式与免打扰设置）。
   - 对应原型：`docs/mockups/01-directory.html`（含深色版本）
   - 做完你能看到什么：登录后瞬间展示缓存目录并增量刷新；右滑直接进设置、左滑直接进 Outcome 工作台；可独立管理侧边栏显示顺序与隐藏项，也可在全局搜索页精准定位任意历史消息。
@@ -326,7 +326,7 @@
   - 对应设计：`design.md` §3.2.4、§3.4
 
 - [ ] 3.3 实现核心聊天画布、活动面板、离线发件箱、全格式富媒体卡片与相机/语音备忘录（`FP-096.4`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`features/chat/*`、`features/outbox/*`、`features/rich_media/*`、Spec 016 富文本/HTML 预览及 `step3_chat_media_test.dart`/`chat_rich_and_styles_test.dart` 已落地；待补齐完整活动面板实连、原生相机/语音备忘录转写、网盘多选导入与真机回归）
   - 这一步到底做什么：实现 `/chat/:id` 与 `/outbox`：自适应弹性输入胶囊（失焦折叠 / 聚焦展开）、草稿恢复、分页历史、已读回执、引用回复、即时停止生成按钮；顶部活动状态面板（活动任务详情、A2A Bot 交互窗、`NeedsMe` 聚合）；全格式流式 Markdown（高亮/表格/公式）与全套 Rich Message 交互卡片（提问卡、用户表单卡、敏感凭据安全输入卡 `process-secrets`、外部草稿审阅卡、控屏登录接管卡、富媒体/地图卡）；附件菜单（相册/文件/相机/已连接网盘 `Spec 017`）、原生相机拍照、离线语音备忘录录制与转写、全屏缩放画廊与 8 类有效文档预览（PDF/DOCX/表格/Markdown/JSON/文本/视频/音频）+ PPTX 预览（`Spec 018.1`）；对话内图表/指标卡/HTML 富内容（`Spec 016`）与流式平滑渲染（`Spec 016.1`）；机器人生成附件卡片与桌面文档作业状态卡（`Spec 018`）。具体用户操作须覆盖：`Spec 016` presentation 按块顺序渲染并隐藏重复的降级正文；`Spec 016.1` 流式时滚动跟随、用户上滑即暂停跟随；`Spec 017` 网盘目录多选导入与导入失败恢复；`Spec 018.1` 附件同名气泡去重、PPTX 内容预览、预览内回复/追问（有效预览类型为 8 种，原版 `DocumentPreview.kt` 的第 9 种 `None` 为不可预览降级）。服务端缺口：附件转发/保存（`/api/assets/{sha256}/forward`、`/save`）改用 `/api/library/files` 与 `/api/library/entries/{eid}/forward` 等价端点或补齐，演示图片（`GET /api/presentation-image?url=…`）按需补齐，结论登记到契约文档 §4.2。
   - 对应原型：`docs/mockups/05-chat.html`（含深色版本）、`docs/mockups/11-media-viewer.html`、`docs/mockups/12-document-viewer.html`
   - 做完你能看到什么：在手机上能完整与单个或多个 Bot 顺滑对话、中途叫停、填写表单/安全凭据卡、拍照片或录语音备忘录转文字发送、点开 PDF/图片缩放预览，弱网消息自动进发件箱管理。
@@ -350,7 +350,7 @@
   - 对应设计：`design.md` §2.3.2、§3.2.3、§3.4、§6.2
 
 - [ ] 3.4 实现全功能 Outcome 工作台、决策收件箱、人工动作与企业委派/模板逐操作协作子视图（`FP-096.5`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`features/outcomes/*` 主视图与基础子路由及 `step4_outcomes_bots_test.dart` 已落地；待补齐完整工作项/决策收件箱真后端交互、人工动作回执与企业委派/模板逐操作联调）
   - 这一步到底做什么：完整实现 `/outcomes` 底部三大主视图（目标[总览/全部记录/待我处理，对齐 `Spec 019`；智能收集快速输入；待办行内完成、延期与转为目标]、日历[日/周/月/日程]、资料库）及全部 6 个内部子路由：`NewOutcome`（规划向导 + 异步轮询草案）、`Outcome`（详情/合同修订与批准/启动运行/取消/工作项执行日志 Transcript 分页/5 级可信度证据评审/预审采纳/退回返工）、`Decision`（裁决/撤回）、`HumanAction`（开始/暂停/提交回执/知识检索与阅读）、`EnterpriseCollab`（逐操作落地企业委派命令：创建/列表/详情/接受/拒绝/提交进展/完成/取消，以及企业模板命令：浏览/同步/一键实例化/受限策略提示）；并支持推送与深链直达具体 Outcome 或 Decision。`Spec 019` 具体操作须覆盖：智能收集带附件、混合内容拆分为多条、重放幂等、组合筛选、延期不提前原期限、审批绑定合同版本与处理期间暂停批准；原版已实现的关联插件会话折叠、历史查看与按 `revision` 确认处理（原版 `OutcomeOverviewTab.kt`、`LiveFeatureGateway.kt`）同步承接；新增 `POST /api/outcomes/{id}/actions`、`GET /api/plugin-work` 与 `POST /api/plugin-work/{id}/acknowledge` 调用。
   - 对应原型：`docs/mockups/08-goals.html`、`docs/mockups/09-calendar.html`、`docs/mockups/10-library.html`
   - 做完你能看到什么：目录左滑直接进入液态玻璃 Outcome 工作台，在手机上就能独立走完从“发起规划 → 批准合同 → 裁决决策/完成人工步骤 → 验收通过或打回返工”以及企业委派与模板协作全闭环，再也没有“请去桌面端操作”的死胡同。
@@ -373,7 +373,7 @@
   - 对应设计：`design.md` §3.4、§5.3
 
 - [ ] 3.5 实现例行任务、日程同步设置及 Bot 详情/独立记忆/资料库/模板市场（`FP-096.5`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`features/routines/*`、`features/bot_details/*`（含真实记忆增删查与梦境复盘）、`features/marketplace/*` 及 `bot_details_screen_test.dart` 已落地；待补齐日历 CalDAV 真后端联调与单测验收）
   - 这一步到底做什么：实现 `/routines`、`/routines/editor`（Cron/Interval/Event 配置、暂停、恢复、试跑、执行历史）、`/calendar-settings`（iCal 订阅流与 CalDAV 同步）、`/bot/:id/details`（概览：快捷操作、记忆/资料库/定时任务/相关目标入口；`?tab=settings`：名称、描述、身份认知、图标/颜色/头像、专属模型与推理强度、音色、生图、通知、隐藏/归档/删除；企业空间隐藏全部模型选择、推理强度、语音模型与生图模型配置入口）、`/bot/:id/memory`（作用域/层级/可见性筛选与快照，服务端支持时含记忆整理与梦境复盘 `Spec 005.2`：自动/审阅两种模式、逐项采纳、放弃整场梦、入梦前快照）、`/bot/:id/library` 与 `/marketplace`（角色模板浏览与安装）。
   - 服务端缺口：复制机器人（`POST /api/bots/{id}/duplicate`）补齐或改用 `/api/channel-messages/{mid}/bot-template` 链路，结论登记到契约文档 §4.2；同时接入已有的 `POST /api/channels/{id}/routines`、`PATCH /api/time-zone`。
   - 对应原型：`docs/mockups/06-bot-details.html`、`docs/mockups/07-bot-settings.html`
@@ -419,7 +419,7 @@
 ## 阶段 4：落地全功能插件管理、实时语音（Opus）与云电脑 VNC 接管视图
 
 - [ ] 4.1 实现全功能插件中心、多账号连接（OAuth / 二维码）与插件工作区（`FP-096.6`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`features/plugins/plugins_screen.dart` 列表与基础交互已落地；待补齐多账号 OAuth/二维码连接配对、插件工作区自定义 MCP 及需求 10 缺失服务端端点）
   - 这一步到底做什么：实现全屏 `/plugins` 页面（推荐/分类/搜索、目录与已安装计数切换）、插件详情与多账号连接管理（字段与密钥配置、OAuth 浏览器回调与手动回调、二维码扫码配对、重连/断开/刷新、工具测试、更新/回滚/导出）以及插件工作区（插件源管理、私有技能 CRUD 与同步、URL/ZIP/清单草稿导入安装、自定义 MCP-JSON 添加）；联动企业空间插件策略并在离开页面或退后台时立刻停止轮询。
   - `Spec 017` 网盘连接须覆盖：连接级机器人读写权限设置、写/删操作审批与审批后恢复执行。
   - 服务端缺口（原版实际调用）：插件机器人可见性 `GET /api/plugins/{key}/bot-access`、插件启用 `POST /api/plugins/{key}/enablement`、按账号授权 `POST /api/plugin-connections/{id}/grant`（原版 iOS `PluginsView.swift`）、插件运行模式 `POST /api/plugins/{key}/mode`（原版 Android `PluginWorkspaceScreens.kt`、iOS `PluginManagementViews.swift`）补齐服务端端点（现有 `/api/plugin-connections/{id}/storage/bot-access` 只管网盘存储权限，不能替代），结论登记到契约文档 §4.2；同时接入已有的 `GET /api/plugin-management`、`POST /api/plugins/sync`、`GET /api/plugins/{key}/package`。
@@ -553,7 +553,7 @@
   - 对应设计：`design.md` §3.3.3、§3.4
 
 - [ ] 5.3 实现全局设置中心、企业逐入口配置隐藏、服务端更新/通道切换与 Android ECDSA 签名侧载更新（`FP-096.3`、`FP-096.9`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`features/settings/*` 基础设置页与只读用量页已落地；待补齐服务端更新/通道切换、Android ECDSA P-256 签名侧载更新与企业逐入口隐藏全量验收）
   - 这一步到底做什么：实现 `/settings` 及全部二级配置页：个人空间开放 `/providers`（服务端预设 + 自定义服务商）、`/image-generation`、`/personal-token-usage-details`、个人可写 `/web-providers` 与完整 `/realtime-voice`；企业空间逐入口严格隐藏 `/providers`、`/image-generation`、`/realtime-voice` 自定义模型/密钥配置与受限 `/web-providers` 写入口，仅显示 `/token-usage` 本人只读用量（非 `ready` 或缺失值严格显示“未知 / Unknown”）；落地 `/updates` 对接服务端更新与通道切换接口（`GET/POST /api/v0/system/update`、`GET/PUT /api/v0/system/update-channel`）、Android（延续 `com.botseat.android` 与既有 ECDSA P-256 公钥信任链）清单验签/SHA-256/证书摘要双重核验交 `PackageInstaller` 以及 iOS（延续 `dev.botseat.mobile` 构建号 `≥ 68`）版本检查提示。
   - 对应原型：`docs/mockups/02-settings.html`、`docs/mockups/03-settings-detail.html`、`docs/mockups/03b-token-usage-enterprise.html`
   - 做完你能看到什么：设置中心清晰整洁，企业空间所有模型、生图、语音自定义模型和受限网页提供者入口逐一隐藏锁死；支持在 App 内切换服务端更新通道与触发升级，Android 侧载更新任何篡改必拒。
