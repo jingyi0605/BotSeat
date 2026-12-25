@@ -31,7 +31,7 @@
 | `FP-098` | 宿主机 Shell 执行与文件互传（`ListMachines`/`CopyToBox`/`CopyFromBox`、`host/jobs`、`256 MiB` 上限） | **`Spec 013`** | **`KEEP`**（复核补齐） | 补齐现有已上线宿主机桥接工具链与授权门禁 |
 | `FP-099` | `T3 Code` 插件个人模式集成 | **`Spec 010`** | **`KEEP`**（用户拍板保留） | 纳入 `Spec 010` 个人模式内置连接器清单 |
 | `FP-100` | 桌面端 Tailscale 管理 IPC、链接图标抓取（`link-favicons`）与“用其他应用打开”（`open-asset`） | **`Spec 012`** | **`KEEP`**（复核补齐） | 补齐现有桌面端完整本地辅助能力 |
-| `FP-101` | 个人 WhatsApp 账号原生连接器与可复用常驻连接器运行时（`botseat-computer` 监督长生命周期 stdio 进程/崩溃自动重启/私有状态目录、长轮询事件游标去重与例程唤醒、`openclaw/wacli v0.26.0` 多架构 SHA-256 锁定、桌面端扫码配对、18 工具 + `read_result`、按联系人/聊天群组/全账号唤醒、企业离职交接严格隔离） | **`Spec 010.5`** | **`KEEP`**（原生恢复） | Pipedream/Composio 不支持个人 WhatsApp 扫码与新消息唤醒，2026-12-25 从 `FP-075` 独立拆出由 `Spec 010.5` 原生实现 |
+| `FP-101` | 个人 WhatsApp 账号原生连接器与可复用常驻连接器运行时（`botseat-worker` 保持轻量 `alpine:3.21` 零预置体积、零 `botseat-computer` 云电脑依赖，按连接监督长生命周期 stdio 进程/崩溃自动重启/私有状态目录 `/data/plugin-state`、安装插件时按需下载双层 SHA-256 校验 `openclaw/wacli v0.26.0` 与最小 Debian `libc6` 加载器、长轮询事件游标去重与例程唤醒、桌面端扫码配对、18 工具 + `read_result`、按联系人/聊天群组/全账号唤醒、企业离职交接严格隔离） | **`Spec 010.5`** | **`KEEP`**（原生恢复） | Pipedream/Composio 不支持个人 WhatsApp 扫码与新消息唤醒，2026-12-25 从 `FP-075` 独立拆出由 `Spec 010.5` 原生实现 |
 
 ---
 
