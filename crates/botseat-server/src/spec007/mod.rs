@@ -31,6 +31,27 @@ pub fn router() -> Router<AppState> {
             "/api/bots/{bot_id}/screen/clipboard",
             post(screen_routes::post_screen_clipboard),
         )
+        // Mobile screen compatibility endpoints (Spec 014 requirement 10.1)
+        .route(
+            "/api/bots/{bot_id}/screen",
+            get(screen_routes::get_screen_status),
+        )
+        .route(
+            "/api/bots/{bot_id}/screen/frame",
+            get(screen_routes::get_screen_frame),
+        )
+        .route(
+            "/api/bots/{bot_id}/screen/stream",
+            get(screen_routes::get_screen_stream),
+        )
+        .route(
+            "/api/bots/{bot_id}/screen/actions",
+            post(screen_routes::post_screen_actions),
+        )
+        .route(
+            "/api/bots/{bot_id}/screen/pause",
+            post(screen_routes::post_screen_pause),
+        )
         .route(
             "/api/channel-messages/{mid}/computer-handoff",
             post(screen_routes::post_computer_handoff),

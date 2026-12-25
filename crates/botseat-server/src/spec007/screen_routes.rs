@@ -191,25 +191,43 @@ pub async fn post_screen_takeover(
     let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
     let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
-    let url = format!(
-        "{}/v1/screens/{bot_id}/takeover",
-        resolved.base_url.trim_end_matches('/')
-    );
     let client = reqwest::Client::new();
-    let mut req = client.post(&url).json(&body);
-    if let Some(tok) = resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(tok);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ApiError::unavailable("computer_unreachable", e.to_string()))?;
+    let resp = authorize_upstream(
+        client
+            .post(screen_upstream_url(&resolved, &bot_id, "/takeover"))
+            .json(&body),
+        &resolved,
+    )
+    .send()
+    .await
+    .map_err(computer_unreachable)?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let data: Value = resp
         .json()
         .await
         .unwrap_or_else(|_| json!({ "error": "invalid_upstream_json" }));
-    Ok((status, Json(data)).into_response())
+    if !status.is_success() {
+        return Ok((status, Json(data)).into_response());
+    }
+    // The original mobile apps read the takeover response as the new screen status, while the
+    // desktop app reads the lease (`controlSession`, `ignored`); return both.
+    let session = fetch_screen_session(&client, &resolved, &bot_id)
+        .await
+        .unwrap_or_else(|_| data.clone());
+    let mut view = screen_status_view(&bot_id, &session);
+    if let (Some(view_obj), Some(lease)) = (view.as_object_mut(), data.as_object()) {
+        for (key, value) in lease {
+            view_obj.insert(key.clone(), value.clone());
+        }
+        if let Some(active) = lease
+            .get("controlSession")
+            .and_then(|c| c.get("active"))
+            .and_then(Value::as_bool)
+        {
+            view_obj.insert("humanTakeover".to_owned(), Value::Bool(active));
+        }
+    }
+    Ok((status, Json(view)).into_response())
 }
 
 /// `POST /api/bots/{bot_id}/screen/clipboard`
@@ -217,8 +235,15 @@ pub async fn post_screen_clipboard(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path(bot_id): Path<String>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> ApiResult<Response> {
+    // The original Android app sends `{action: "paste", text}`; the computer expects `operation`.
+    if let Some(obj) = body.as_object_mut()
+        && !obj.contains_key("operation")
+        && let Some(action) = obj.remove("action")
+    {
+        obj.insert("operation".to_owned(), action);
+    }
     let binding = verify_bot_ownership(&state, &bot_id, &auth.user_id).await?;
     let resolved = resolve_owned_computer(&state, &auth, binding).await?;
 
@@ -325,9 +350,468 @@ pub async fn post_computer_handoff(
     })))
 }
 
+// --- Mobile screen compatibility endpoints (Spec 014 requirement 10.1) ---
+//
+// The original mobile apps call `GET /screen`, `/screen/frame`, `/screen/stream`,
+// `POST /screen/actions` and `/screen/pause`. These proxy to the bot's computer but never
+// expose its internal `ScreenSession` (viewer password, ports, profile dirs).
+
+/// Upper bound for one upstream screen call; X11 capture can take a few seconds.
+const SCREEN_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Pacing of the compatibility MJPEG stream (about 4 frames per second).
+const SCREEN_STREAM_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Must match the computer's `FRAME_STREAM_BOUNDARY`; upstream parts are forwarded verbatim.
+const SCREEN_STREAM_BOUNDARY: &str = "botseat-frame";
+/// Owner id the computer assigns to takeovers that do not carry a `controlId`.
+const LEGACY_CONTROL_OWNER: &str = "__legacy__";
+const DEFAULT_SCREEN_APPS: [&str; 3] = ["chromium", "thunar", "terminal"];
+
+fn screen_upstream_url(resolved: &ResolvedComputerEndpoint, bot_id: &str, suffix: &str) -> String {
+    format!(
+        "{}/v1/screens/{bot_id}{suffix}",
+        resolved.base_url.trim_end_matches('/')
+    )
+}
+
+fn authorize_upstream(
+    req: reqwest::RequestBuilder,
+    resolved: &ResolvedComputerEndpoint,
+) -> reqwest::RequestBuilder {
+    match resolved.control_token.as_deref().filter(|s| !s.is_empty()) {
+        Some(tok) => req.bearer_auth(tok),
+        None => req,
+    }
+}
+
+fn computer_unreachable(err: reqwest::Error) -> ApiError {
+    ApiError::unavailable("computer_unreachable", err.to_string())
+}
+
+async fn screen_unavailable(resp: reqwest::Response) -> ApiError {
+    let status = resp.status();
+    let detail = resp.text().await.unwrap_or_default();
+    ApiError::unavailable(
+        "screen_unavailable",
+        format!("Computer screen endpoint returned HTTP {status}: {detail}"),
+    )
+}
+
+/// Resolve an owned, active bot's computer, or return the placeholder view for bots that are
+/// still provisioning or failed (same as the original server's `pendingView`).
+async fn resolve_screen_target(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: &str,
+) -> ApiResult<Result<ResolvedComputerEndpoint, Value>> {
+    let binding = verify_bot_ownership(state, bot_id, &auth.user_id).await?;
+    if binding.status != "active" {
+        let label = if binding.status == "failed" {
+            "failed"
+        } else {
+            "starting"
+        };
+        return Ok(Err(pending_screen_view(bot_id, label)));
+    }
+    Ok(Ok(resolve_owned_computer(state, auth, binding).await?))
+}
+
+fn pending_screen_view(bot_id: &str, label: &str) -> Value {
+    json!({
+        "botId": bot_id,
+        "state": label,
+        "width": 1280,
+        "height": 800,
+        "display": -1,
+        "humanTakeover": false,
+        "controlPending": false,
+        "controlSession": null,
+        "controlGeneration": 0,
+        "agentInputPaused": false,
+        "apps": DEFAULT_SCREEN_APPS,
+    })
+}
+
+/// Map the computer's `ScreenSession` (or a bare `{paused}` acknowledgement) onto the original
+/// `ScreenStatusView` subset the mobile apps read. Internal fields are intentionally dropped.
+pub fn screen_status_view(bot_id: &str, session: &Value) -> Value {
+    let control = session.get("controlSession");
+    let control_id = control
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let generation = control
+        .and_then(|c| c.get("generation"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let human_takeover = control
+        .and_then(|c| c.get("active"))
+        .and_then(Value::as_bool)
+        .unwrap_or(control_id.is_some());
+    let control_pending = control
+        .and_then(|c| c.get("controlPending"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let control_session = match control_id {
+        Some(id) if human_takeover => json!({ "id": id, "generation": generation }),
+        _ => Value::Null,
+    };
+    let is_session = session.get("display").is_some();
+    let live = session
+        .get("liveX11")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let display = session
+        .get("display")
+        .and_then(Value::as_str)
+        .and_then(|d| d.trim_start_matches(':').parse::<i64>().ok())
+        .unwrap_or(-1);
+    let paused = session
+        .get("agentPaused")
+        .or_else(|| session.get("paused"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    json!({
+        "botId": bot_id,
+        "state": if is_session && live { "ready" } else { "starting" },
+        "width": session.get("width").and_then(Value::as_u64).unwrap_or(1280),
+        "height": session.get("height").and_then(Value::as_u64).unwrap_or(800),
+        "display": display,
+        "humanTakeover": human_takeover,
+        "controlPending": control_pending,
+        "controlSession": control_session,
+        "controlGeneration": generation,
+        "agentInputPaused": paused,
+        "apps": DEFAULT_SCREEN_APPS,
+    })
+}
+
+async fn fetch_screen_session(
+    client: &reqwest::Client,
+    resolved: &ResolvedComputerEndpoint,
+    bot_id: &str,
+) -> ApiResult<Value> {
+    let resp = authorize_upstream(
+        client.get(screen_upstream_url(resolved, bot_id, "")),
+        resolved,
+    )
+    .timeout(SCREEN_UPSTREAM_TIMEOUT)
+    .send()
+    .await
+    .map_err(computer_unreachable)?;
+    if !resp.status().is_success() {
+        return Err(screen_unavailable(resp).await);
+    }
+    resp.json()
+        .await
+        .map_err(|e| ApiError::unavailable("invalid_screen_response", e.to_string()))
+}
+
+/// `GET /api/bots/{bot_id}/screen`
+pub async fn get_screen_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let resolved = match resolve_screen_target(&state, &auth, &bot_id).await? {
+        Ok(resolved) => resolved,
+        Err(pending) => return Ok(Json(pending)),
+    };
+    let session = fetch_screen_session(&reqwest::Client::new(), &resolved, &bot_id).await?;
+    Ok(Json(screen_status_view(&bot_id, &session)))
+}
+
+/// `GET /api/bots/{bot_id}/screen/frame`
+pub async fn get_screen_frame(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Response> {
+    let Ok(resolved) = resolve_screen_target(&state, &auth, &bot_id).await? else {
+        return Err(ApiError::unavailable(
+            "screen_unavailable",
+            "The bot's computer is not ready yet",
+        ));
+    };
+    let resp = authorize_upstream(
+        reqwest::Client::new().get(screen_upstream_url(&resolved, &bot_id, "/frame")),
+        &resolved,
+    )
+    .timeout(SCREEN_UPSTREAM_TIMEOUT)
+    .send()
+    .await
+    .map_err(computer_unreachable)?;
+    if !resp.status().is_success() {
+        return Err(screen_unavailable(resp).await);
+    }
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("image/png"));
+    let bytes = resp.bytes().await.map_err(computer_unreachable)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, max-age=0"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `GET /api/bots/{bot_id}/screen/stream`
+///
+/// The computer's `/stream` answers with a single MJPEG part per call, so the server keeps
+/// pulling parts and concatenates them into one `multipart/x-mixed-replace` response. The loop
+/// ends when the client disconnects (the body stream is dropped) or the computer stops answering.
+pub async fn get_screen_stream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Response> {
+    let Ok(resolved) = resolve_screen_target(&state, &auth, &bot_id).await? else {
+        return Err(ApiError::unavailable(
+            "screen_unavailable",
+            "The bot's computer is not ready yet",
+        ));
+    };
+    let client = reqwest::Client::new();
+    let url = screen_upstream_url(&resolved, &bot_id, "/stream");
+    let first = authorize_upstream(client.get(&url), &resolved)
+        .timeout(SCREEN_UPSTREAM_TIMEOUT)
+        .send()
+        .await
+        .map_err(computer_unreachable)?;
+    if !first.status().is_success() {
+        if first.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ApiError::custom(
+                StatusCode::NOT_IMPLEMENTED,
+                "screen_unavailable",
+                "Computer video is unavailable",
+                false,
+            ));
+        }
+        return Err(screen_unavailable(first).await);
+    }
+    let first_part = first.bytes().await.map_err(computer_unreachable)?;
+
+    let token = resolved.control_token.clone();
+    let parts = futures_util::stream::unfold(
+        (Some(first_part), client, url, token),
+        |(pending, client, url, token)| async move {
+            if let Some(part) = pending {
+                return Some((Ok::<_, std::io::Error>(part), (None, client, url, token)));
+            }
+            tokio::time::sleep(SCREEN_STREAM_FRAME_INTERVAL).await;
+            let mut req = client.get(&url).timeout(SCREEN_UPSTREAM_TIMEOUT);
+            if let Some(tok) = token.as_deref().filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let part = resp.bytes().await.ok()?;
+            Some((Ok(part), (None, client, url, token)))
+        },
+    );
+    let content_type = HeaderValue::from_str(&format!(
+        "multipart/x-mixed-replace; boundary={SCREEN_STREAM_BOUNDARY}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static("multipart/x-mixed-replace"));
+    let mut resp = Response::new(axum::body::Body::from_stream(parts));
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(resp)
+}
+
+/// How a human screen action proves it holds the control lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenActionLease {
+    /// Modern clients: top-level `controlId` + `generation` (or an already nested `control`).
+    Explicit,
+    /// Original mobile clients took over without a `controlId`; the computer records such
+    /// leases under `__legacy__` at the given generation.
+    Legacy(u64),
+}
+
+/// Convert the original top-level `controlId` / `generation` into the computer's nested
+/// `control` credential. Requests through this API always come from a human, so they are never
+/// forwarded without a credential (the computer would treat that as agent input).
+pub fn nest_screen_action_control(
+    body: &mut Value,
+    lease: &ScreenActionLease,
+) -> Result<(), ApiError> {
+    let Some(obj) = body.as_object_mut() else {
+        return Err(ApiError::bad_request(
+            "invalid_screen_action",
+            "Screen action body must be a JSON object",
+        ));
+    };
+    let control_id = obj.remove("controlId");
+    let generation = obj.remove("generation");
+    if obj.contains_key("control") {
+        return Ok(());
+    }
+    match (control_id.as_ref().and_then(Value::as_str), lease) {
+        (Some(id), _) => {
+            let Some(gen_val) = generation.as_ref().and_then(Value::as_u64) else {
+                return Err(ApiError::bad_request(
+                    "invalid_screen_control",
+                    "generation is required together with controlId",
+                ));
+            };
+            obj.insert(
+                "control".to_owned(),
+                json!({ "controlId": id, "generation": gen_val }),
+            );
+        }
+        (None, ScreenActionLease::Legacy(gen_val)) => {
+            obj.insert(
+                "control".to_owned(),
+                json!({ "controlId": LEGACY_CONTROL_OWNER, "generation": gen_val }),
+            );
+        }
+        (None, ScreenActionLease::Explicit) => {
+            return Err(ApiError::bad_request(
+                "invalid_screen_control",
+                "controlId is required",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/bots/{bot_id}/screen/actions`
+pub async fn post_screen_actions(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> ApiResult<Response> {
+    let Ok(resolved) = resolve_screen_target(&state, &auth, &bot_id).await? else {
+        return Err(ApiError::conflict(
+            "screen_unavailable",
+            "The bot's computer is not ready yet",
+        ));
+    };
+    let client = reqwest::Client::new();
+    let has_explicit_control =
+        body.get("controlId").and_then(Value::as_str).is_some() || body.get("control").is_some();
+    let lease = if has_explicit_control {
+        ScreenActionLease::Explicit
+    } else {
+        let session = fetch_screen_session(&client, &resolved, &bot_id).await?;
+        let control = session.get("controlSession");
+        let legacy = control
+            .and_then(|c| c.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == LEGACY_CONTROL_OWNER);
+        if !legacy {
+            return Err(ApiError::conflict(
+                "screen_control_required",
+                "Take control of the screen before sending input",
+            ));
+        }
+        ScreenActionLease::Legacy(
+            control
+                .and_then(|c| c.get("generation"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
+    };
+    nest_screen_action_control(&mut body, &lease)?;
+
+    let resp = authorize_upstream(
+        client
+            .post(screen_upstream_url(&resolved, &bot_id, "/actions"))
+            .json(&body),
+        &resolved,
+    )
+    .timeout(SCREEN_UPSTREAM_TIMEOUT)
+    .send()
+    .await
+    .map_err(computer_unreachable)?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let data: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": "invalid_upstream_json" }));
+    if !status.is_success() {
+        // The computer reports `{error: "<code>", message}`; surface it in the server's
+        // `{error: {code, message}}` shape (e.g. `409 stale_control_generation`).
+        let code = data
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("screen_action_rejected");
+        let message = data
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("The computer rejected the screen action");
+        return Err(ApiError::custom(status, code, message, false));
+    }
+    Ok((status, Json(data)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScreenPauseRequest {
+    pub paused: bool,
+}
+
+/// `POST /api/bots/{bot_id}/screen/pause`
+pub async fn post_screen_pause(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(bot_id): Path<String>,
+    Json(req): Json<ScreenPauseRequest>,
+) -> ApiResult<Json<Value>> {
+    let Ok(resolved) = resolve_screen_target(&state, &auth, &bot_id).await? else {
+        return Err(ApiError::conflict(
+            "screen_control_rejected",
+            "The bot's computer is not ready yet",
+        ));
+    };
+    // The computer only records the flag on an existing session; create it first.
+    let client = reqwest::Client::new();
+    fetch_screen_session(&client, &resolved, &bot_id).await?;
+    let resp = authorize_upstream(
+        client
+            .post(screen_upstream_url(&resolved, &bot_id, "/pause"))
+            .json(&json!({ "paused": req.paused })),
+        &resolved,
+    )
+    .timeout(SCREEN_UPSTREAM_TIMEOUT)
+    .send()
+    .await
+    .map_err(computer_unreachable)?;
+    if !resp.status().is_success() {
+        let detail = resp.text().await.unwrap_or_default();
+        return Err(ApiError::conflict("screen_control_rejected", detail));
+    }
+    let session: Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::unavailable("invalid_screen_response", e.to_string()))?;
+    if session.get("display").is_none() {
+        return Err(ApiError::conflict(
+            "screen_control_rejected",
+            "The computer did not keep the pause state; retry once the screen is ready",
+        ));
+    }
+    Ok(Json(screen_status_view(&bot_id, &session)))
+}
+
 struct ScreenBinding {
     computer_id: Option<Uuid>,
     mode: BotEnvironmentMode,
+    /// `bots.status` (`provisioning` / `active` / `failed`); archived bots never resolve.
+    status: String,
 }
 
 async fn verify_bot_ownership(
@@ -338,7 +822,7 @@ async fn verify_bot_ownership(
     let parsed_id = Uuid::parse_str(bot_id)
         .map_err(|_| ApiError::not_found("bot_not_found", format!("Bot '{bot_id}' not found")))?;
     let row = sqlx::query(
-        "SELECT owner_user_id, target_computer_id, environment_mode
+        "SELECT owner_user_id, target_computer_id, environment_mode, status
          FROM bots WHERE id = $1 AND archived_at IS NULL",
     )
     .bind(parsed_id)
@@ -365,6 +849,7 @@ async fn verify_bot_ownership(
         computer_id: row.try_get("target_computer_id")?,
         // Legacy 'box' bots use the shared default, as in worker dispatch.
         mode: BotEnvironmentMode::parse(row.try_get("environment_mode")?).unwrap_or_default(),
+        status: row.try_get("status")?,
     })
 }
 
