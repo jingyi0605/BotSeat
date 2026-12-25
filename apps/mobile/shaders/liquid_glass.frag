@@ -76,25 +76,24 @@ void main() {
   float bgB = sampleBackdrop(refracted - split).b;
   vec4 color = vec4(bgR, bgG.g, bgB, bgG.a);
 
-  // Tint the refraction band slightly so the lens edge reads as material.
-  float tintEdge = clamp(uTintColor.a * edgeFactor * mix(0.30, 0.22, uIsDark), 0.0, 1.0);
+  // Subtle edge tint so the lens bevel never creates a foggy milky halo inside the capsule.
+  float tintEdge = clamp(uTintColor.a * edgeFactor * edgeFactor * mix(0.06, 0.04, uIsDark), 0.0, 1.0);
   color.rgb = color.rgb * (1.0 - tintEdge) + uTintColor.rgb * tintEdge;
   color.a = color.a * (1.0 - tintEdge) + tintEdge;
 
-  // Fresnel specular rim: strongest on the edge facing the light source,
-  // softer ambient reflection on the opposite edge.
+  // Crisp Fresnel specular rim: concentrated on the outermost crystalline edge.
   vec2 toLight = vec2(-cos(uSpecularAngle), sin(uSpecularAngle));
   float facing = dot(normal, normalize(toLight));
-  float fresnel = pow(edgeFactor, 1.6);
+  float fresnel = pow(edgeFactor, 4.2);
   float boost = 1.0 + 0.8 * clamp(uPressBoost, 0.0, 1.0);
-  float keyLight = fresnel * (0.35 + 0.65 * max(facing, 0.0)) * uRimHighlightAlpha * boost;
-  float bounce = fresnel * max(-facing, 0.0) * uRimHighlightAlpha * mix(0.45, 0.35, uIsDark);
+  float keyLight = fresnel * (0.22 + 0.78 * max(facing, 0.0)) * uRimHighlightAlpha * boost;
+  float bounce = fresnel * max(-facing, 0.0) * uRimHighlightAlpha * mix(0.28, 0.20, uIsDark);
   float highlight = clamp(keyLight + bounce, 0.0, 1.0);
   color.rgb = color.rgb * (1.0 - highlight) + vec3(highlight);
   color.a = color.a * (1.0 - highlight) + highlight;
 
-  // Thin inner shade just inside the rim adds lens thickness in light mode.
-  float shade = edgeFactor * (1.0 - edgeFactor) * mix(0.10, 0.04, uIsDark);
+  // Whisper-thin inner depth just inside the rim.
+  float shade = edgeFactor * (1.0 - edgeFactor) * mix(0.025, 0.015, uIsDark);
   color.rgb *= (1.0 - shade);
 
   // Output must be premultiplied; the composition above keeps rgb <= a only

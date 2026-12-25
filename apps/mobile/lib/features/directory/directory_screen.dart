@@ -624,65 +624,70 @@ class _PinnedRow extends StatelessWidget {
     final theme = BotSeatTheme.of(context);
     final s = S.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final itemWidth = constraints.maxWidth / 5;
+          const double itemWidth = 90;
           return SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            child: Row(
-              children: <Widget>[
-                for (final bot in bots)
-                  SizedBox(
-                    width: itemWidth,
-                    child: GestureDetector(
-                      key: ValueKey<String>('pinned-${bot.id}'),
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () {
-                        playHaptic(HapticEffect.lightTap);
-                        onTap(bot);
-                      },
-                      onLongPress: () {
-                        playHaptic(HapticEffect.heavyImpact);
-                        onLongPress(bot);
-                      },
-                      child: Column(
-                        children: <Widget>[
-                          SizedBox(
-                            width: BotSeatMetrics.pinnedAvatar + 12,
-                            height: BotSeatMetrics.pinnedAvatar + 8,
-                            child: Stack(
-                              clipBehavior: Clip.none,
-                              alignment: Alignment.center,
-                              children: <Widget>[
-                                BotAvatar(
-                                  spec: bot.avatar,
-                                  size: BotSeatMetrics.pinnedAvatar,
-                                  active: bot.working,
-                                  semanticLabel: s.text(bot.name),
-                                  imageBytes: controller.avatarBytesFor(bot.avatarUrl),
-                                ),
-                                if ((controller.conversationForBot(bot.id)?.unread ?? 0) > 0)
-                                  Positioned(
-                                    top: 0,
-                                    right: 2,
-                                    child: CountBadge(count: controller.conversationForBot(bot.id)!.unread),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minWidth: constraints.maxWidth),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  for (final bot in bots)
+                    SizedBox(
+                      width: itemWidth,
+                      child: GestureDetector(
+                        key: ValueKey<String>('pinned-${bot.id}'),
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          playHaptic(HapticEffect.lightTap);
+                          onTap(bot);
+                        },
+                        onLongPress: () {
+                          playHaptic(HapticEffect.heavyImpact);
+                          onLongPress(bot);
+                        },
+                        child: Column(
+                          children: <Widget>[
+                            SizedBox(
+                              width: BotSeatMetrics.pinnedAvatar + 12,
+                              height: BotSeatMetrics.pinnedAvatar + 8,
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                alignment: Alignment.center,
+                                children: <Widget>[
+                                  BotAvatar(
+                                    spec: bot.avatar,
+                                    size: BotSeatMetrics.pinnedAvatar,
+                                    active: bot.working,
+                                    semanticLabel: s.text(bot.name),
+                                    imageBytes: controller.avatarBytesFor(bot.avatarUrl),
                                   ),
-                              ],
+                                  if ((controller.conversationForBot(bot.id)?.unread ?? 0) > 0)
+                                    Positioned(
+                                      top: 0,
+                                      right: 2,
+                                      child: CountBadge(count: controller.conversationForBot(bot.id)!.unread),
+                                    ),
+                                ],
+                              ),
                             ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            s.text(bot.name),
-                            style: theme.typography.caption.copyWith(color: theme.palette.text2, fontSize: 11.5),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ],
+                            const SizedBox(height: 6),
+                            Text(
+                              s.text(bot.name),
+                              style: theme.typography.caption.copyWith(color: theme.palette.text2, fontSize: 12.5),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           );
         },

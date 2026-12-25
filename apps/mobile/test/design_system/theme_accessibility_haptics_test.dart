@@ -77,7 +77,7 @@ void main() {
       expect(BotSeatMetrics.pagePaddingX, 16);
       expect(BotSeatMetrics.cardInset, 14);
       expect(BotSeatMetrics.listAvatar, 42);
-      expect(BotSeatMetrics.pinnedAvatar, 48);
+      expect(BotSeatMetrics.pinnedAvatar, 64);
       expect(BotSeatMetrics.groupedRowMinHeight, 44);
       expect(BotSeatMetrics.minTouchTarget, 44);
       final t = BotSeatTypography.of(BotSeatPalette.light);

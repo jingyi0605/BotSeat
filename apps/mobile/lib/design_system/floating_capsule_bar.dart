@@ -751,15 +751,17 @@ class ScrollEdgeFeather extends StatelessWidget {
     this.bottomInset = 0,
   });
 
-  /// Feathers sized to sit under the floating top / bottom bars.
+  /// Feathers sized to sit under the floating top / bottom bars (matching `glass.css` `.edge-top` / `.edge-bottom`).
   factory ScrollEdgeFeather.underBars(BuildContext context, {Key? key, required Widget child, bool hasBottomBar = true}) {
     final safe = MediaQuery.paddingOf(context);
     return ScrollEdgeFeather(
       key: key,
-      topInset: safe.top,
-      top: BotSeatMetrics.topBarSafeGap + BotSeatMetrics.topBarHeight * 0.6,
-      bottomInset: hasBottomBar ? safe.bottom : 0,
-      bottom: hasBottomBar ? BotSeatMetrics.bottomBarHeight * 0.75 : BotSeatMetrics.bottomEdgeFeather,
+      topInset: safe.top + 6,
+      top: BotSeatMetrics.topBarSafeGap + BotSeatMetrics.topBarHeight + 16,
+      bottomInset: hasBottomBar ? safe.bottom + 12 : 0,
+      bottom: hasBottomBar
+          ? BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 18
+          : BotSeatMetrics.bottomEdgeFeather,
       child: child,
     );
   }

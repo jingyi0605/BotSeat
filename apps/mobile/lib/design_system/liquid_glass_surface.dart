@@ -323,6 +323,7 @@ class _LiquidGlassSurfaceState extends State<LiquidGlassSurface> {
         top: g.rimTop,
         mid: g.rimMid,
         bottom: g.rimBottom,
+        hairline: theme.isDark ? const Color(0x14FFFFFF) : const Color(0x0D000000),
         pressBoost: widget.pressBoost,
         shader: useShader
             ? _ShaderSpec(dpr: dpr, tokens: g, isDark: theme.isDark, pressBoost: widget.pressBoost)
@@ -446,6 +447,7 @@ class _GlassRimPainter extends CustomPainter {
     required this.top,
     required this.mid,
     required this.bottom,
+    required this.hairline,
     required this.pressBoost,
     this.shader,
   });
@@ -454,6 +456,7 @@ class _GlassRimPainter extends CustomPainter {
   final Color top;
   final Color mid;
   final Color bottom;
+  final Color hairline;
   final double pressBoost;
   final _ShaderSpec? shader;
 
@@ -476,6 +479,15 @@ class _GlassRimPainter extends CustomPainter {
         s.dispose();
       }
     }
+    // Crisp 0.5px outer ceramic hairline matching mockup `--glass-inset` so light
+    // capsules stay clearly defined over `#FCFCFC` canvas without heavy shadows.
+    canvas.drawRRect(
+      rrect.deflate(0.25),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.5
+        ..color = hairline,
+    );
     final boost = pressBoost.clamp(0.0, 1.0);
     final topColor = Color.lerp(top, const Color(0xFFFFFFFF), boost * 0.4)!;
     final rect = Offset.zero & size;
@@ -488,7 +500,7 @@ class _GlassRimPainter extends CustomPainter {
         colors: <Color>[topColor, mid, mid, bottom],
         stops: const <double>[0, 0.38, 0.62, 1],
       ).createShader(rect);
-    canvas.drawRRect(rrect.deflate(0.5), paint);
+    canvas.drawRRect(rrect.deflate(0.75), paint);
   }
 
   @override
@@ -497,6 +509,7 @@ class _GlassRimPainter extends CustomPainter {
       oldDelegate.top != top ||
       oldDelegate.mid != mid ||
       oldDelegate.bottom != bottom ||
+      oldDelegate.hairline != hairline ||
       oldDelegate.pressBoost != pressBoost ||
       oldDelegate.shader != shader;
 }

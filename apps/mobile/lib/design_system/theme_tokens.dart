@@ -257,21 +257,21 @@ class AccentTokens {
           dropIndicator: dark ? const Color(0x21FFFFFF) : const Color(0x12000000),
         );
       case AccentColor.blue:
-        return _tinted(accent, dark, const Color(0xFF1769E0), const Color(0xFF60A5FA));
+        return _tinted(accent, dark, const Color(0xFF1769E0), const Color(0xFF60A5FA), const Color(0xFF1D64D4));
       case AccentColor.purple:
-        return _tinted(accent, dark, const Color(0xFF7B4FD1), const Color(0xFFA78BFA));
+        return _tinted(accent, dark, const Color(0xFF7B4FD1), const Color(0xFFA78BFA), const Color(0xFF6D44C2));
       case AccentColor.green:
-        return _tinted(accent, dark, const Color(0xFF1A7F54), const Color(0xFF34D399));
+        return _tinted(accent, dark, const Color(0xFF1A7F54), const Color(0xFF34D399), const Color(0xFF18754D));
     }
   }
 
-  static AccentTokens _tinted(AccentColor accent, bool dark, Color light, Color darkColor) {
+  static AccentTokens _tinted(AccentColor accent, bool dark, Color light, Color darkColor, Color darkBubble) {
     final color = dark ? darkColor : light;
     return AccentTokens(
       accent: accent,
       color: color,
       onColor: dark ? const Color(0xFF000000) : const Color(0xFFFFFFFF),
-      userBubble: dark ? Color.lerp(darkColor, const Color(0xFF141414), 0.55)! : light,
+      userBubble: dark ? darkBubble : light,
       userBubbleText: const Color(0xFFFFFFFF),
       dropIndicator: color.withValues(alpha: dark ? 0.24 : 0.14),
     );
@@ -332,54 +332,54 @@ class GlassMaterialTokens {
   final Color scrim;
 
   static const GlassMaterialTokens ceramic = GlassMaterialTokens(
-    floatingTint: Color(0x7AFFFFFF), // rgba(255,255,255,0.48)
-    floatingTintStrong: Color(0xBDFFFFFF), // rgba(255,255,255,0.74)
-    overlayTint: Color(0xD1FAFAFB),
+    floatingTint: Color(0xC2FFFFFF), // luminous ceramic veil preventing muddy text bleed
+    floatingTintStrong: Color(0xDEFFFFFF),
+    overlayTint: Color(0xE0FAFAFB),
     solidFill: Color(0xF7F7F7F8),
     solidOutline: Color(0x59000000),
-    rimTop: Color(0xF2FFFFFF),
+    rimTop: Color(0xFFFFFFFF),
     rimMid: Color(0x00FFFFFF),
-    rimBottom: Color(0x8CFFFFFF),
+    rimBottom: Color(0x80FFFFFF),
     sheen: Color(0x59FFFFFF),
-    floatingSigma: 22,
+    floatingSigma: 20,
     overlaySigma: 28,
     frostedSigma: 12,
-    saturation: 1.18,
+    saturation: 1.16,
     brightnessScale: 1.04,
-    rimWidthLogical: 11,
-    refractionStrength: 0.018,
-    chromaticAberration: 0.0020,
+    rimWidthLogical: 4,
+    refractionStrength: 0.015,
+    chromaticAberration: 0.0014,
     specularAngle: -0.7854,
-    rimHighlightAlpha: 0.88,
+    rimHighlightAlpha: 0.45,
     shaderTint: Color(0xA8FFFFFF),
-    nearShadow: BoxShadow(color: Color(0x0A000000), blurRadius: 1.5, offset: Offset(0, 1)),
-    farShadow: BoxShadow(color: Color(0x16000000), blurRadius: 24, offset: Offset(0, 8)),
+    nearShadow: BoxShadow(color: Color(0x08000000), blurRadius: 2, offset: Offset(0, 1)),
+    farShadow: BoxShadow(color: Color(0x10000000), blurRadius: 20, offset: Offset(0, 6)),
     scrim: Color(0x47000000),
   );
 
   static const GlassMaterialTokens obsidian = GlassMaterialTokens(
-    floatingTint: Color(0x8A2C2C30), // rgba(44,44,48,0.54)
-    floatingTintStrong: Color(0xC22C2C30), // rgba(44,44,48,0.76)
-    overlayTint: Color(0xD9242428),
+    floatingTint: Color(0x9E26262A),
+    floatingTintStrong: Color(0xC726262A),
+    overlayTint: Color(0xE0222226),
     solidFill: Color(0xF72A2A2D),
     solidOutline: Color(0x66FFFFFF),
-    rimTop: Color(0x57FFFFFF),
+    rimTop: Color(0x45FFFFFF),
     rimMid: Color(0x00FFFFFF),
-    rimBottom: Color(0x1FFFFFFF),
-    sheen: Color(0x1AFFFFFF),
-    floatingSigma: 26,
+    rimBottom: Color(0x16FFFFFF),
+    sheen: Color(0x14FFFFFF),
+    floatingSigma: 24,
     overlaySigma: 32,
     frostedSigma: 12,
-    saturation: 1.18,
-    brightnessScale: 0.92,
-    rimWidthLogical: 12,
-    refractionStrength: 0.024,
-    chromaticAberration: 0.0028,
+    saturation: 1.16,
+    brightnessScale: 0.94,
+    rimWidthLogical: 4,
+    refractionStrength: 0.018,
+    chromaticAberration: 0.0018,
     specularAngle: -0.7854,
-    rimHighlightAlpha: 0.26,
+    rimHighlightAlpha: 0.16,
     shaderTint: Color(0x8F232327),
-    nearShadow: BoxShadow(color: Color(0x4D000000), blurRadius: 2, offset: Offset(0, 1)),
-    farShadow: BoxShadow(color: Color(0x70000000), blurRadius: 26, offset: Offset(0, 10)),
+    nearShadow: BoxShadow(color: Color(0x3D000000), blurRadius: 2, offset: Offset(0, 1)),
+    farShadow: BoxShadow(color: Color(0x52000000), blurRadius: 22, offset: Offset(0, 8)),
     scrim: Color(0x66000000),
   );
 
@@ -401,7 +401,7 @@ abstract final class BotSeatMetrics {
   static const double topBarSafeGap = 6;
   static const double bottomBarSafeGap = 8;
   static const double listAvatar = 42;
-  static const double pinnedAvatar = 48;
+  static const double pinnedAvatar = 64;
   static const double rowVerticalPadding = 8;
   static const double groupedRowMinHeight = 44;
   static const double minTouchTarget = 44;
@@ -631,6 +631,7 @@ abstract final class BotSeatIcons {
   static const IconData checkCircle = IconData(0xf634, fontFamily: _f);
   static const IconData circle = IconData(0xf00d8, fontFamily: _f);
   static const IconData arrowUp = IconData(0xf57e, fontFamily: _f);
+  static const IconData arrowDown = IconData(0xf575, fontFamily: _f);
   static const IconData stop = IconData(0xf01dc, fontFamily: _f);
   static const IconData clip = IconData(0xf58e, fontFamily: _f);
   static const IconData photo = IconData(0xf29e, fontFamily: _f);
