@@ -33,3 +33,4 @@ output/
 # Local development docs
 /AGENTS.md
 docs/development/
+specs/014-Flutter跨平台移动端液态玻璃/docs/mockups/

@@ -1,6 +1,6 @@
 # 补充文档：移动端 29 顶层路由对齐矩阵、FFI 契约与液态玻璃参数规范
 
-状态：Ready for Review
+状态：修订中（第 2 版，2026-12-25：§1 路由 14 按 `Spec 019` 修订，§4 按 Rust 服务端实际路由重写并登记缺口）
 
 > 本文档为 `Spec 014`（`FP-096`）的工程落地速查手册，提供全量 **29 个顶层主路由** + Outcome 6 子路由映射、`crates/botseat-mobile-ffi` 异步与 C-ABI 音频环形缓冲直连签名、跨 Kotlin/Rust/Swift 设备 ID 固定测试向量、Liquid Glass Shader 令牌参数以及移动端消费后端 `/api/v0/*` 接口的完整清单。
 
@@ -23,11 +23,11 @@
 | 11 | `/plugins` | 全功能插件中心 | 全屏液态玻璃页；推荐/分类/搜索、目录 vs 已安装（按插件计数）、详情与多账号连接（OAuth/手动回调/二维码/字段与密钥/测试/更新回滚导出）、工作区（插件源/私有技能/URL与ZIP草稿/自定义MCP）；离页停轮询 |
 | 12 | `/routines` | 例行任务列表 | 展示 Cron/Interval/Event 例行任务状态、启停开关、立即试跑与执行历史 |
 | 13 | `/routines/editor` | 例行任务编辑器 | 新建/编辑触发规则、时区感知 Cron、关联 Bot/频道与提示词 |
-| 14 | `/outcomes` | 全功能 Outcome 工作台（含 6 子路由） | 三主标签：`Overview`（待处理/全部目标/探索）、`Library`、`Calendar`（月/日视图）；子路由：`Root`、`NewOutcome`（规划向导+草案轮询）、`Outcome(:id)`（详情/修订/批准/运行/取消/Transcript/评审/预审采纳/返工）、`Decision(:id)`（裁决/撤回）、`HumanAction(:id)`（启停/回执/知识检索阅读）、`EnterpriseCollab`（企业委派创建/列表/详情/接受/拒绝/进展/完成/取消与企业模板浏览/同步/实例化/策略受限提示）；工作台根右滑回目录 |
+| 14 | `/outcomes` | 全功能 Outcome 工作台（含 6 子路由） | 底部三主视图：目标（总览/全部记录/待我处理，`Spec 019`；智能收集与待办延期）、日历（日/周/月/日程）、资料库；子路由：`Root`、`NewOutcome`（规划向导+草案轮询）、`Outcome(:id)`（详情/修订/批准/运行/取消/Transcript/评审/预审采纳/返工）、`Decision(:id)`（裁决/撤回）、`HumanAction(:id)`（启停/回执/知识检索阅读）、`EnterpriseCollab`（企业委派创建/列表/详情/接受/拒绝/进展/完成/取消与企业模板浏览/同步/实例化/策略受限提示）；工作台根右滑回目录 |
 | 15 | `/settings` | 全局设置中心 | 外观、4 强调色、**液态玻璃降级开关**、语言切换（中/英）、触觉总开关、通知偏好及按空间过滤的服务端设置入口；根部左滑回目录 |
-| 16 | `/updates` | 更新管理页 | 服务端更新（`/api/v0/system/update`）与通道切换（`/api/v0/system/update-channel`） + **Android（延续 `com.botseat.android` 信任链）ECDSA P-256 签名清单侧载更新**（校验包名/HTTPS/SHA-256/证书摘要后交 `PackageInstaller`）+ iOS（延续 `dev.botseat.mobile`，build > 67）版本检查提示 |
+| 16 | `/updates` | 更新管理页 | 服务端更新（`/api/v0/system/update`）与通道切换（`/api/v0/system/update-channel`） + **Android（延续 `com.botseat.android` 信任链）ECDSA P-256 签名清单侧载更新**（校验包名/HTTPS/SHA-256/证书摘要后交 `PackageInstaller`）+ iOS（延续 `dev.botseat.mobile`，build ≥ 68）版本检查提示 |
 | 17 | `/network-sharing-details` | 移动网络共享详情 | 显式服务器同意开关、字节级 SHA-256 截断置版本位 `machineId` 状态、租约/活跃流监控、Android 前台服务提示 / iOS 仅前台说明 |
-| 18 | `/providers` | AI 模型提供者（仅个人空间） | 38 预设 + 自定义服务商 CRUD、OAuth/API Key 与连通性探测；**企业空间绝对隐藏且 FFI 拒写** |
+| 18 | `/providers` | AI 模型提供者（仅个人空间） | 服务端预设 + 自定义服务商 CRUD、OAuth/API Key 与连通性探测；**企业空间绝对隐藏且 FFI 拒写** |
 | 19 | `/token-usage` | 企业只读 Token 用量（仅企业空间） | 本人在当前企业只读汇总，非 `ready` 或缺失值严格显示“未知 / Unknown”绝不显示 `0` |
 | 20 | `/personal-token-usage-details` | 个人 Token 用量明细（仅个人空间） | 按 Bot / 时间窗口 / 模型多维统计 |
 | 21 | `/web-providers` | 网页搜索与抓取提供者 | 个人空间提供者优先级配置与连通性测试；**企业空间按策略逐入口隐藏或只读锁禁写（FFI 拒写）** |
@@ -162,13 +162,47 @@ void   botseat_voice_ring_release(uint64_t ring_handle);
 
 ---
 
-## 4. 移动端依赖后端 `/api/v0/*` 端点总览（严格零私有分叉）
+## 4. 移动端依赖后端端点总览（按 Rust 服务端实际路由，2026-12-25 核对）
 
-| 能力域 | 依赖端点 |
+> **前缀约定**：客户端沿用原版的 `/api/v0/*` 前缀；Rust 服务端 `ApiV0NormalizeLayer`（`crates/botseat-server/src/router.rs`）把 `/api/v0/*` 统一映射到 `/api/*`，下表按服务端实际路径（省略 `v0`）列出。核对方法：从 `crates/botseat-server/src` 抽取全部 `.route(...)` 共 447 条（含方法），与原版 Android、iOS 的调用按“方法 + 归一化路径”逐一比对；字符串拼接出的动态路径（如 `path + "/mode"`）单独追踪。路由存在但处理器明确禁用（返回 `404`）的不算可用。
+
+### 4.1 已存在的端点
+
+| 能力域 | 端点（`/api` 前缀） |
 | --- | --- |
-| 认证、引导与企业空间 | `GET /api/auth/config`、`POST /api/auth/login`、`POST /api/auth/sign-out`、`GET /api/v0/client-bootstrap`、`GET /api/v0/client-runtime`、`GET /api/v0/workspace/{model-policy,token-usage,token-usage/details}` |
-| 实时事件流与在线感知 | `GET /api/v0/events`、`GET /api/v0/events/poll`、`POST /api/v0/notification-devices`、`GET/PATCH /api/v0/notification-preferences`、`POST /api/v0/notification-presence`（兼容 `PUT`） |
-| 会话、活动面板与附件 | `GET/POST /api/v0/bots`、`GET/POST /api/v0/channels`、`GET /api/v0/channels/:id/history`、`POST /api/v0/channels/:id/messages`、`POST /api/v0/channels/:id/branches/:bid/stop`、`POST /api/v0/channel-messages/:mid/{widget-response,widget-dismiss,secret,external-draft,user-form,computer-handoff}`、`GET /api/v0/activity/{,panel}`、`GET /api/v0/needs-me`、`GET/POST /api/v0/assets`、`GET /api/v0/search`、`POST /api/v0/transcriptions` |
-| Outcome、决策、资料与例行任务 | `/api/v0/outcomes/*`、`/api/v0/outcome-inbox`、`/api/v0/decisions/:id/{resolve,withdraw}`、`/api/v0/work-items/:wid/{start,pause,receipts}`、`/api/v0/explore/*`、`/api/v0/library/*`、`/api/v0/routines/*`、`/api/v0/schedule`、`/api/v0/calendar/feeds`、`/api/v0/enterprise/collab/*` |
-| 插件、语音、VNC 与网络出口 | `/api/v0/plugins/*`、`/api/v0/plugin-sources`、`/api/v0/plugin-drafts/*`、`/api/v0/plugin-connections/status`、`POST /api/v0/voice/sessions`、`WS /api/v0/voice/sessions/:id/stream`、`WS /api/v0/bots/:botId/screen/vnc`、`POST /api/v0/machines/enroll`、`POST /api/v0/machines/channel/connect`、`GET /api/v0/machines/channel/browser-network-identity`、`WS /api/v0/machines/channel/browser-network` |
-| 服务商与服务端更新 | `GET /api/v0/inference-provider-presets`、`GET/POST/DELETE /api/v0/inference-providers`、`GET/PATCH /api/v0/server-settings/*`、`GET /api/v0/system/version`、`GET/POST /api/v0/system/update`、`GET/PUT /api/v0/system/update-channel` |
+| 认证与引导 | `GET auth/config`、`POST auth/login`（原版实际调用的登录入口；`POST auth/sign-in/username` 虽注册但由 `disabled_auth_path` 返回 `404`，不可用）、`POST auth/sign-out`、`GET client-bootstrap`、`GET client-runtime`、`GET settings`、`GET/PATCH settings/sidebar`、`GET/PATCH time-zone`、`GET/PATCH feature-settings`、`GET system/busy-bots` |
+| 企业空间 | `GET workspace/model-policy`、`GET workspace/token-usage`、`GET workspace/token-usage/details`、`GET enterprise/me/computers`、`/enterprise/collab/*`（委派 `delegations/{id}/{acceptance,decision,deliver,forward,progress}`、`directory`、`channels`、`auto-accept-rules`、`outbox/flush`）、`/enterprise/templates/*`（`catalog`、`{id}/instantiate-outcome`、`{id}/import-bot`、`{id}/preflight`、`directives/pull`、`permissions`）、`/enterprise/skills/*` |
+| 事件流与通知 | `GET events`、`GET events/poll`、`POST notification-devices`、`DELETE notification-devices/{installation_id}`、`GET/PATCH notification-preferences`、`POST/PUT notification-presence`、`GET notification-state` |
+| 机器人 | `GET/POST bots`、`GET/PATCH/DELETE bots/{id}`、`POST bots/{id}/archive`、`GET/PUT/DELETE bots/{id}/avatar`、`POST bots/{id}/{clear-history,retry,stop}`、`GET bots/{id}/transcript`、`GET/POST bots/{id}/routines`、`bots/{id}/memories*`、`bots/{id}/memory-snapshots*`、`bots/{id}/memory-curation*`、`bots/{id}/dreams*`、`bots/{id}/identity/revisions*` |
+| 会话与消息 | `GET/POST channels`、`GET/DELETE channels/{id}`、`GET channels/{id}/history`、`POST channels/{id}/messages`、`GET channels/{id}/message-deliveries/{client_id}`、`POST channels/{id}/read`、`GET channels/{id}/reply-preview`、`PATCH channels/{id}/{name,profile,hidden,notification-mute,coordination}`、`PUT channels/{id}/members`、`POST channels/{id}/branches/{bid}/stop`、`POST channels/{id}/round/stop`、`GET channels/{id}/{branches,activity,library,routines,tasks,client-state}`、`GET/PUT/DELETE channels/{id}/avatar`、`GET groups`、`GET conversations/{id}`、`POST conversations/{id}/messages` |
+| 消息交互卡片 | `POST channel-messages/{mid}/{widget-response,widget-dismiss,secret,external-draft,user-form,user-form/prefill,computer-handoff,reaction,bot-template}`、`POST channel-messages/{mid}/desktop-job/{action}`、`GET channel-messages/{mid}/context` |
+| 活动面板与待办 | `GET activity`、`GET activity/panel`、`GET activity/panel/{bots,groups,tasks}/{id}`、`POST activity/panel/tasks/{task_id}/dismiss`、`POST activity/panel/approvals/{id}/{approve,reject}`、`GET/POST activity/requests/{id}[/stop]`、`GET needs-me`、`POST approvals/{id}/{approve,deny}` |
+| 附件、搜索与转写 | `POST assets`、`GET assets/{sha256}`、`GET search`、`POST transcriptions` |
+| 目标管理 | `GET/POST outcomes`、`POST outcomes/intake`（智能收集）、`GET outcome-inbox`、`GET/PATCH outcomes/{id}`、`outcomes/{id}/{plan,runs,cancel,acceptance,reviews,reviews/adopt-prereview,rework,revisions,revisions/{n}/approve,work-items,work-items/{wid}/transcript,knowledge/search,knowledge/read,due,convert,thread,thread/messages,attachments,brief,metrics}`、`GET/POST decisions/{id}[/resolve,/withdraw]`、`GET work-items/{wid}`、`POST work-items/{wid}/{start,pause,receipts}`、`POST work-items/{wid}/receipts/{rid}/decide`、`POST outcomes/{id}/actions`、`GET plugin-work`、`POST plugin-work/{work_id}/acknowledge` |
+| 日历与例行任务 | `GET schedule`、`GET schedule/external[/calendars]`、`GET calendar/capabilities`、`GET/POST calendar/feeds`、`DELETE calendar/feeds/{id}`、`POST calendar/feeds/{id}/rotate`、`GET/POST calendar/sync-accounts`、`PATCH/DELETE calendar/sync-accounts/{id}`、`POST calendar/sync-accounts/{id}/rotate`、`GET/POST channels/{id}/routines`、`GET/PATCH/DELETE routines/{id}`、`POST routines/{id}/{pause,resume,test}`、`GET routines/{id}/executions` |
+| 资料库 | `GET library/entries`、`GET library/entries/recent`、`PATCH/DELETE library/entries/{eid}`、`POST library/entries/{eid}/{forward,links,materialize,open,pin,restore,trash}`、`POST library/files`、`GET/PUT library/preferences` |
+| 插件 | `GET plugins`、`GET plugins/{catalog,installed,composer,online-directory}`、`POST plugins/install`、`POST plugins/{plugin_key}/{install,connections,invoke}`、`DELETE plugins/{key}`、`POST plugins/{key}/{update,rollback}`、`GET plugins/{key}/export`、`POST plugins/custom-mcp[/preview]`、`plugin-connections/{id}/*`（`authenticate*`、`device-link/poll`、`configure`、`connect`、`disconnect`、`test`、`accounts`、`storage/*`）、`GET plugin-connections/status`、`GET plugin-management`、`POST plugins/sync`、`GET plugins/{key}/package`、`GET/POST plugin-sources`、`PUT/DELETE plugin-sources/{id}`、`POST plugin-sources/{id}/refresh`、`GET/POST plugin-skills`、`PUT/DELETE plugin-skills/{id}`、`POST plugin-drafts/{url,archive,import}`、`PUT/DELETE plugin-drafts/{id}`、`POST plugin-drafts/{id}/install` |
+| 语音与云电脑 | `POST voice/sessions`、`GET/DELETE voice/sessions/{id}`、`POST voice/sessions/{id}/tickets`、`WS voice/sessions/{id}/stream`、`POST bots/{bot_id}/screen/vnc-ticket`、`WS bots/{bot_id}/screen/vnc`、`POST bots/{bot_id}/screen/{takeover,clipboard}`（已按原版移动端改造，见 `design.md` §2.3.7） |
+| 位置共享 | `GET/PUT/DELETE location`、`PUT location/sharing`（原版 iOS `LocationSharing.swift`，任务 3.3 地图与位置卡承接） |
+| 网络出口 | `POST machines/enroll`、`POST machines/channel/{connect,disconnect,heartbeat}`、`GET machines/channel/browser-network-identity`、`WS machines/channel/browser-network`、`GET/PATCH server-settings/browser-network`、`POST server-settings/browser-network/quality`、`GET server-settings/machines`、`PATCH/DELETE server-settings/machines/{machine_id}`、`POST server-settings/machines/cleanup`（任务 5.1） |
+| 服务商与设置 | `GET inference-provider-presets`、`POST inference-providers`、`DELETE inference-providers/{id}`、`POST inference-providers/{id}/auth-sessions`、`inference-provider-auth-sessions/{sid}[/respond]`、`DELETE inference-custom-providers/{id}`、`GET server-settings`、`PATCH server-settings/inference`、`POST server-settings/inference/test`、`GET/PUT server-settings/image-generation`、`POST server-settings/image-generation/test`、`GET/PATCH server-settings/web-providers`、`POST server-settings/web-providers/check`、`GET/PUT server-settings/voice`、`POST server-settings/voice/check`、`GET server-settings/voice/models`、`POST server-settings/voice/models/actions`、`GET/PUT server-settings/transcription`、`POST server-settings/transcription/{check,models}`、`GET feature-settings` |
+| 服务端更新 | `GET system/version`、`GET/POST system/update`、`GET/PUT system/update-channel` |
+
+### 4.2 缺口登记（原版移动端在用、Rust 服务端不存在）
+
+| 原版端点 | 原版调用方 | 处置 | 负责任务 | 状态 |
+| --- | --- | --- | --- | --- |
+| `GET /api/bots/{id}/screen` | Android `AppViewModel.kt`、iOS `ComputerView.swift` | 补齐，代理 `computer` `GET /v1/screens/{id}` 后构造原版 `ScreenStatusView`（不透传内部字段，见 `design.md` §2.3.7） | 1.1 | 已实施 |
+| `GET /api/bots/{id}/screen/frame` | 原版服务端 `bot.ts` 提供，原版移动端未直接调用；新客户端用作云电脑页预览帧 | 补齐，代理 `/v1/screens/{id}/frame` | 1.1 | 已实施 |
+| `GET /api/bots/{id}/screen/stream` | 原版服务端 `bot.ts` 提供，原版移动端未直接调用；新客户端用作 VNC 不可用时的连续帧兜底 | 补齐，代理 `/v1/screens/{id}/stream` | 1.1 | 已实施 |
+| `POST /api/bots/{id}/screen/actions` | Android `AppViewModel.kt`、iOS `ComputerView.swift`（`open_app`） | 补齐，代理 `/v1/screens/{id}/actions`，顶层 `controlId`/`generation` 转嵌套 `control` | 1.1 | 已实施 |
+| `POST /api/bots/{id}/screen/pause` | Android `AppViewModel.kt` | 补齐，代理 `/v1/screens/{id}/pause` | 1.1 | 已实施 |
+| `GET /api/auth/get-session` | Android `HttpMobileGateway.kt`、iOS `AppStore.swift` | 不补齐；客户端改用 `GET /api/client-bootstrap` 校验会话（`401` 即失效） | 1.5 | 已决定 |
+| `POST /api/bots/{id}/duplicate` | Android `AppViewModel.kt` | 补齐或改走 `channel-messages/{mid}/bot-template`，实施时定 | 3.5 | 待定 |
+| `POST /api/assets/{sha256}/forward`、`/save` | Android `LiveFeatureGateway.kt` | 优先改用 `library/files` 与 `library/entries/{eid}/forward`，不满足时补齐 | 3.3 | 待定 |
+| `GET /api/presentation-image?url=…` | iOS `Core/API.swift` | 演示消息远程图片代理，实施时确认是否需要 | 3.3 | 待定 |
+| `GET /api/plugins/{key}/bot-access` | iOS `PluginsView.swift` | 补齐（现有 `plugin-connections/{id}/storage/bot-access` 只管网盘存储权限，不能替代） | 4.1 | 待定 |
+| `POST /api/plugins/{key}/enablement` | iOS `PluginsView.swift` | 补齐 | 4.1 | 待定 |
+| `POST /api/plugin-connections/{id}/grant` | iOS `PluginsView.swift`（按账号授权） | 补齐 | 4.1 | 待定 |
+| `POST /api/plugins/{key}/mode` | Android `PluginWorkspaceScreens.kt`、iOS `PluginManagementViews.swift` | 补齐（插件运行模式切换） | 4.1 | 待定 |
+| `GET /api/explore/*` | 第 1 版计划误列，原版移动端未调用 | 删除，不实现 | — | 已决定 |

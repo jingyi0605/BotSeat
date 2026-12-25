@@ -1,6 +1,21 @@
 # 需求文档 - 跨平台移动端客户端（Flutter + Rust Core，iOS 26 液态玻璃风格）
 
-状态：Ready for Review
+状态：第 2 版（2026-12-25）。已按当前 Rust 服务端接口与原版 Android / iOS 实现复核，完成两轮独立复核，待界面原型定稿。参见[设计](design.md)、[任务](tasks.md)与[主要界面原型说明](docs/20261225-主要界面原型说明.md)。
+
+## 修订记录（第 2 版）
+
+| 编号 | 问题（第 1 版） | 修订后 | 依据 |
+| --- | --- | --- | --- |
+| R1 | 端点全部写作 `/api/v0/*`，未核对 Rust 服务端实际路由 | 客户端继续发送原版使用的 `/api/v0/*`；Rust 服务端经 `ApiV0NormalizeLayer` 统一映射到 `/api/*`。端点清单按实际路由重写并标注缺口 | `crates/botseat-server/src/router.rs`、`docs/screen-and-ffi-contract.md` §4 |
+| R2 | 未识别 Rust 服务端缺失的原版移动端依赖端点 | 新增需求 10：补齐 `/api/bots/{id}/screen`（状态）、`/screen/frame`、`/screen/stream`、`/screen/actions`、`/screen/pause`，并逐项处置复制机器人、附件转发/保存、插件机器人授权/启用、演示图片与会话校验缺口 | 原版 `apps/server/src/routes/bot.ts`、`AppViewModel.kt`、`API.swift` |
+| R3 | iOS 最低版本写作 16+，扩展包标识未锁定 | iOS 最低 `18.0`（与原版 `IPHONEOS_DEPLOYMENT_TARGET` 一致）；扩展沿用 `dev.botseat.mobile.notifications` 与 `dev.botseat.mobile.share`；新版构建号 `≥ 68`（原版 `release.json` 为 `67`） | 原版 `BotSeatNative.xcodeproj`、`apps/ios/release.json` |
+| R4 | 存量迁移只写了概念，未指明旧数据真实位置；iOS 只迁钥匙串，漏了草稿与发件箱 | Android 指明 `EncryptedSharedPreferences` 文件 `conversation-drafts` / `mobile-outbox` 的键格式；iOS 增加 `DiskStore` JSON（`drafts` / `outbox`）与钥匙串服务 `dev.botseat.mobile.swift.session`、`dev.botseat.mobile.swift.network-provider` | 原版 `DraftStore.kt`、`OutboxStore.kt`、`Persistence.swift`、`SecureSession.swift` |
+| R5 | Outcome 工作台包含“探索想法”，但 Rust 服务端无 `/explore` 路由，原版移动端也未调用 | 删除探索想法；目标管理按 `Spec 019` 改为“总览 / 全部记录 / 待我处理 / 日历”与智能收集快速输入、待办延期 | `Spec 019` 需求 2、3 |
+| R6 | 未覆盖第 1 版之后服务端新增能力 | 对话内图表与 HTML 富内容（`Spec 016`）、流式平滑渲染（`Spec 016.1`）、网盘文件来源（`Spec 017`）、机器人生成附件与桌面文档作业卡片（`Spec 018`）、附件预览（`Spec 018.1`）、首次配置 AI 服务引导（`Spec 015`）、记忆整理与梦境复盘（`Spec 005.2`）纳入移动端承接范围 | `specs/015` ～ `specs/019` |
+| R7 | 视觉令牌为自拟配色，与原版 iOS 单色调设计不一致 | 视觉基准改为原版 iOS `NativePalette` 单色调 + 定稿原型；新增需求 11“界面原型先行与镜像开发” | 原版 `NativeDesign.swift`、用户 2026-12-25 要求 |
+| R8 | 任务总数在 README 写作 24，实际为 23；阶段 1 未包含服务端缺口与真机验收 | 新增阶段 0（计划复核与原型定稿）；阶段 1 增加服务端控屏端点任务，检查点改为真机验收 | `tasks.md` |
+| R9 | 第 2 版独立复核第 1 轮：控屏状态原样透传会泄露内部字段、动作租约字段层级不对；iOS 迁移漏附件与恢复字段；Android 漏旧分区身份来源；缺口清单漏插件模式/账号授权且方法写错；阶段 1 真机检查点缺业务入口；新增 Spec 的具体用户操作未进验收 | 控屏改为显式状态 DTO 与租约字段转换；iOS 连同 `.attachments/` 与 `deliveryUnconfirmed`/`uploadedFileIDs` 一起迁移；Android 读取 `mobile-sessions` 并兼容旧键；补齐并更正缺口清单；1.5 增加真机联调页与一次性联调服务端；各阶段任务补齐 Spec 015～019、005.2 的具体操作 | `docs/20261225-计划复核记录.md` |
+| R10 | 第 2 版独立复核第 2 轮：`computer` 连续帧实际只给一帧；原版 takeover/clipboard/无凭据动作不兼容；Android 旧键可能串入企业分区；iOS 重新注册条件写错；端点清单仍有遗漏；企业用量原型超出本人范围 | 服务端循环拼接连续帧；takeover 合并状态、clipboard 字段兼容、动作租约规则；旧键只归个人空间；ID 沿用但凭据失效可用同 ID 重注册；补齐端点清单；删除“企业配额” | `docs/20261225-计划复核记录.md` |
 
 ## 简介
 
@@ -8,11 +23,13 @@
 
 本 Spec 对应 `Spec 001` 全量功能对账总表中的 **`FP-096`**，旨在基于 **Flutter + Rust Core（`crates/botseat-mobile-ffi`）** 打造全新的统一跨平台移动端客户端（iOS 与 Android）：
 
-- **功能完整零遗漏与存量平滑衔接**：以现有移动端全部 **29 个顶层主路由**、Outcome 工作台 6 个子路由及全部底层平台能力为完整功能基准，锁定 Android 延续 `com.botseat.android` 包名/签名证书/ECDSA 更新公钥信任链与旧 `DraftStore`/`OutboxStore` 可重入迁移，锁定 iOS 延续 `dev.botseat.mobile` 包身份、递增构建号（> 67）、钥匙串迁移及首期保留 Notification Service Extension，确保老用户覆盖升级无任何工作流或草稿丢失；
+- **功能完整零遗漏与存量平滑衔接**：以现有移动端全部 **29 个顶层主路由**、Outcome 工作台 6 个子路由及全部底层平台能力为完整功能基准，锁定 Android 延续 `com.botseat.android` 包名/签名证书/ECDSA 更新公钥信任链与旧 `DraftStore`/`OutboxStore` 可重入迁移，锁定 iOS 延续 `dev.botseat.mobile` 包身份、递增构建号（≥ 68）、钥匙串迁移及首期保留 Notification Service Extension，确保老用户覆盖升级无任何工作流或草稿丢失；
 - **视觉双端高度统一**：以 **iOS 26 液态玻璃（Liquid Glass）** 为双端统一美学标杆，借助 Flutter Impeller 120fps 渲染引擎与自定义折射着色器，在 iOS 与 Android 上呈现一致的通透折射质感、悬浮胶囊交互、弹性物理动效与精细触觉；
 - **协议与领域单一事实源**：移动端核心业务逻辑直接链接主仓 `crates/botseat-core`，并由 `crates/botseat-mobile-ffi` 统一承载网络同步、离线发件箱、Opus 编解码、签名更新校验与移动网络出口协议，大幅降低双端回归成本。
 
 本能力服务于所有使用 iPhone、iPad 与 Android 手机的个人自托管用户及企业空间员工。
+
+**开发流程约束**：先由界面原型定稿（需求 11），再按定稿原型镜像开发；原版功能以 `OutcomeGo` 仓库 `apps/android`（功能完成度基准）与 `apps/ios`（视觉基准）为准，接口以本仓库 Rust 服务端实际路由为准。
 
 ## 术语表
 
@@ -28,13 +45,16 @@
 
 ### In Scope
 
-- `crates/botseat-mobile-ffi` Rust 共享核心与 `apps/mobile` Flutter 跨平台工程（同时支持 iOS 16+ 与 Android 8.0 / API 26+，推荐 120Hz 高刷设备完整启用 Impeller 液态玻璃），严格延续 Android `com.botseat.android`（既有签名证书与 ECDSA P-256 更新公钥信任链 + 旧 `DraftStore`/`OutboxStore` 一次性可重入迁移）与 iOS `dev.botseat.mobile`（构建号严格 `> 67` + 钥匙串迁移 + **首期保留 Notification Service Extension**）；
+- `crates/botseat-mobile-ffi` Rust 共享核心与 `apps/mobile` Flutter 跨平台工程（同时支持 iOS 18.0+ 与 Android 8.0 / API 26+，`targetSdk 35`、`compileSdk 36`，推荐 120Hz 高刷设备完整启用 Impeller 液态玻璃），严格延续 Android `com.botseat.android`（既有签名证书与 ECDSA P-256 更新公钥信任链 + 旧 `DraftStore`/`OutboxStore` 一次性可重入迁移）与 iOS `dev.botseat.mobile`（构建号 `≥ 68` + 钥匙串、`DiskStore` 草稿与发件箱迁移 + **首期保留 Notification Service Extension `dev.botseat.mobile.notifications`** 与 Share Extension `dev.botseat.mobile.share`）；
+- 11 个主要界面（机器人列表、设置、设置详情、插件、机器人对话、机器人详情、机器人设置、目标管理、日历、资料库、媒体与文档查看器）的高保真原型定稿，以及按定稿原型镜像开发与截图对照验收（需求 11）；
+- 补齐原版移动端依赖、Rust 服务端缺失的兼容端点，首批为 `/api/bots/{id}/screen*` 控屏 5 个端点（需求 10）；
+- 承接第 1 版之后服务端新增的用户可见能力：对话内图表/指标卡/HTML 富内容（`Spec 016`）、流式平滑渲染（`Spec 016.1`）、网盘文件来源（`Spec 017`，按服务端开关降级）、机器人生成附件与桌面文档作业卡片（`Spec 018`）、附件预览（`Spec 018.1`）、首次配置 AI 服务引导（`Spec 015`）、目标管理与智能收集（`Spec 019`）、记忆整理与梦境复盘（`Spec 005.2`）；
 - 完整的 Flutter Impeller 120fps iOS 26 液态玻璃设计系统（标准递增边界折射 Shader、`BackdropFilter` 四层分层、悬浮胶囊导航栏、弹性物理 Sheet、对称左右滑抽屉、明暗自适应、4 强调色、可访问性/性能降级开关、9 级跨平台触觉反馈）；
 - 全部 **29 个顶层主路由**（含独立的 `/sidebar` 与 `/message-search`）及 Outcome 工作台 6 个子路由的 100% 功能对齐：
   - 个人/企业双入口三步引导登录、全端统一空间分区键（含 `spaceKind + origin + enterprise + user`）隔离、已保存空间快捷切换、深链企业邀请、企业断连 Fail-Closed 保护与退出/升级提示；
   - 会话目录、独立全局消息搜索（`/message-search`）、独立侧边栏管理（`/sidebar`）、新建会话/群聊、对话资料配置；
   - 聊天主画布、多 Bot 群聊接力、发送即时终止、活动状态面板（含 A2A 交互窗与 NeedsMe 待办）、离线耐用发件箱、草稿持久化、相册/文件/原生相机、语音备忘录录制与转写、全格式流式 Markdown 与 Rich Message 交互卡片、原生文档与缩放画廊预览；
-  - 全功能 Outcome 工作台（总览/待处理收件箱/探索想法/资料库/日程 + 新建规划向导/目标详情与合同修订批准/运行取消/工作项执行日志 Transcript/验收评审与预审采纳/退回返工/决策卡片裁决/人工动作启停与回执/知识检索/企业委派与模板逐操作协作）、例行任务与 CalDAV/iCal 日程设置；
+  - 全功能目标管理工作台（`Spec 019` 导航：总览/全部记录/待我处理/日历，另有资料库；智能收集快速输入与待办延期 + 新建规划向导/目标详情与合同修订批准/运行取消/工作项执行日志 Transcript/验收评审与预审采纳/退回返工/决策卡片裁决/人工动作启停与回执/知识检索/企业委派与模板逐操作协作）、例行任务与 CalDAV/iCal 日程设置；
   - Bot 详情、Bot 独立分层记忆、Bot 资料库、Bot 模板市场；
   - 全功能插件管理（目录/分类搜索/已安装/详情/多账号 OAuth 与扫码连接/连接测试与更新回滚/工作区插件源/私有技能/URL 与 ZIP 草稿导入/自定义 MCP-JSON）；
   - 单聊与群聊实时语音通话（原生音频采集/播放 ↔ Rust 无锁环形缓冲区直连 + 静态编译 `libopus` 48kHz/24kHz 全双工、`botseat-voice.v1` 18 字节帧、VAD 尾静音预设与 PTT、候选打断/抢话、发光声纹光环、可拖拽迷你悬浮胶囊、语音引擎设置）；
@@ -45,9 +65,10 @@
 
 ### Out of Scope
 
-- **iOS Siri / App Intents / Spotlight 集成（二期演进）**：首期不实现 Siri 快捷指令、App Intents 动作扩展与系统 Spotlight 索引，留待二期演进；
+- **iOS Siri / App Intents / Spotlight 集成（二期演进）**：原版 iOS 已有 `SiriMessaging.swift`、`TeamIntents.swift`，首期明确不迁移（属于有意的功能回退，需在发布说明中写明），留待二期演进；
+- “探索想法”（Explore）：Rust 服务端无对应路由，原版移动端也未调用，不实现；
 - iOS 系统级 VPN / Packet Tunnel / 长期后台网络出口扩展（需独立评估 Network Extension 权限与审核，本 Spec 明确限定 iOS 前台活跃共享）；
-- 修改后端既有 `/api/v0/*` 核心业务语义或新增服务端数据库表（严格复用 `Spec 002` ～ `Spec 011` 既定契约）；
+- 修改后端既有核心业务语义或新增服务端数据库表（严格复用 `Spec 002` ～ `Spec 019` 既定契约）；仅允许按需求 10 补齐原版移动端已在用、Rust 服务端缺失的兼容端点；
 - 桌面端 Tauri v2 或托管 Web 端 UI（已由 `Spec 012` 覆盖）；
 - 手机端对本机其他应用的系统级跨应用无障碍控屏（移动端仅作为云电脑 VNC 观测/接管端与网络出口端）。
 
@@ -62,7 +83,9 @@
 1. WHEN 构建跨平台移动端工程 THEN System SHALL 通过 `crates/botseat-mobile-ffi` 复用 `crates/botseat-core` 的领域模型、错误码与状态机，并通过 `flutter_rust_bridge` v2 生成类型安全的 Dart 异步接口与 `StreamSink` 事件流，成功交叉编译产出 iOS `xcframework`（真机 + 模拟器）与 Android `.so`（`arm64-v8a` / `armeabi-v7a` / `x86_64`）。
 2. WHEN 访问受保护数据（会话 Token、机器凭据、空间配置、离线草稿、发件箱与事件游标）或从存量移动端版本覆盖升级 THEN System SHALL：
    - 由 Rust Core 直接复用 `botseat-core::SpacePartitionKey`（个人空间 `enterpriseId` 占位符固定为 `__personal__`、本机无登录用户 `userId` 占位符固定为 `__local__`，对齐 `Spec 011`），按全端统一空间分区键 `hex(SHA-256("<spaceKind>|<normalizedServerOrigin>|<enterpriseIdOr__personal__>|<userIdOr__local__>"))` 执行 AES-256-GCM 本地加密持久化（包含 `origin + enterprise + user`，彻底防止同服换号或同企换人串缓存/草稿），主密钥由平台原生硬件安全区（iOS Keychain / Android Keystore）托管，日志与诊断信息绝不输出明文凭据；
-   - 在 Android 延续 `com.botseat.android` 覆盖升级首次启动时执行一次性可重入迁移，将旧版 `DraftStore` 与 `OutboxStore` 无损迁入新分区加密库；在 iOS 延续 `dev.botseat.mobile`（构建号严格 `> 67`）首次启动时完成既有 Keychain 凭据与硬件指纹条目可重入迁移。
+   - 在 Android 延续 `com.botseat.android` 覆盖升级首次启动时执行一次性可重入迁移：由 Kotlin 经 `androidx.security.crypto` 读取旧版 `EncryptedSharedPreferences` 文件 `conversation-drafts`（键 `<partitionHash>|<conversationId>`，值为草稿正文）与 `mobile-outbox`（键 `outbox:<partitionHash>`，值为 `PendingSend{id, channelId, content, attachments, failure, replyToMessageId}` JSON 数组），交给 Rust Core 按原分区哈希无损迁入新加密库（`PendingSend.id` 即 `clientId`，原样保留防重复投递）；
+   - 在 iOS 延续 `dev.botseat.mobile`（构建号 `≥ 68`）首次启动时执行一次性可重入迁移：钥匙串服务 `dev.botseat.mobile.swift.session`（`current`、`active-partition`、`partition:<hash>`）与 `dev.botseat.mobile.swift.network-provider`（`machine-id`、`credential:<server>|<machineId>`、`consent:<server>|<deploymentId>`）条目，以及每个分区的 `DiskStore` JSON 文件（`Library/Application Support/BotSeat/`，文件名规则见 `design.md` §2.3.6，字段 `drafts`、`outbox`）中的草稿与待发消息和同名 `.attachments/` 目录中的暂存附件，保留 `deliveryUnconfirmed`、`uploadedFileIDs` 等恢复字段；已有 `machine-id` 的设备沿用原值；
+   - 迁移旧分区哈希前，Rust Core 须用同一组输入验证 `botseat-core::SpacePartitionKey` 与原版 Kotlin/Swift 计算结果逐字节一致；不一致时按旧哈希建立映射，不得丢弃数据。
 3. WHEN 建立服务端增量同步 THEN System SHALL 由 Rust Core 优先维持 SSE（`/api/v0/events`）连接并在受限网络自动降级为长轮询（`/api/v0/events/poll`，单批 64 条、`waitMs` 0–25000ms），严格按单调 `sequence` 推进持久化游标；收到 `snapshot.required` 时自动触发全量快照重建并重置游标。
 4. WHEN 平台原生能力需要操作系统 API（Keychain/Keystore、音频采集播放、相机/相册、APNs/FCM、Android 前台服务、系统分享与包安装器） THEN System SHALL 通过显式定义的平台适配器接口解耦接入，确保 Rust Core 在无真机环境下可通过 `cargo test` 独立执行全部协议与状态机测试。
 
@@ -72,6 +95,7 @@
 
 #### 验收标准
 
+0. WHEN 设计或实现任何页面 THEN System SHALL 以原版 iOS 单色调视觉（`NativeDesign.swift` 的 `NativePalette`：浅色画布 `#FCFCFC`、深色画布 `#141414`、用户气泡浅色 `#1C1C1C` / 深色白 18%、助手气泡 `#F2F2F2` / `#202020`、链接 `#016CEC`）与需求 11 定稿原型为视觉基准，采用面向主流 6.7″–6.9″ 旗舰屏的高信息密度排版（顶栏 `44dp`、底栏 `48dp`、正文 `14–14.5sp`、会话行紧凑排布且所有可点控件热区 ≥ `44×44dp`），强调色仅用于激活态与少量状态点缀。
 1. WHEN 应用运行于支持 Flutter Impeller（iOS Metal / Android Vulkan）的设备 THEN System SHALL 通过自定义液态玻璃折射 Fragment Shader 与 `BackdropFilter` 分层渲染四级材质（`subtle`、`card`、`floating`、`overlay`），呈现圆角边缘折射、1px 镜面 Fresnel 高光描边与微弱环境光反射，并在 120Hz 高刷屏上维持流畅滚动与过渡。
 2. WHEN 展示顶部导航栏、底部主导航/输入器胶囊与列表滚动区域 THEN System SHALL 采用悬浮液态玻璃胶囊形态与滚动边缘羽化遮罩（`ShaderMask`），滚动内容自然潜入玻璃胶囊下方；底部输入胶囊未聚焦且无草稿时保持紧凑单行，聚焦或有草稿/附件时以 Spring 物理弹性展开为多行输入区与工具栏。
 3. WHEN 弹出模态面板（附件菜单、选择器、审批卡、插件详情、语音控制等）或页面切换 THEN System SHALL 使用物理阻尼弹性 Sheet（支持跟手拖拽微缩背景与速度惯性吸附）与空间景深转场；目录页支持对称水平滑动手势（右滑 ≥72dp 呼出设置，左滑 ≥72dp 呼出 Outcome 工作台，反向滑动平滑返回）。
@@ -99,8 +123,8 @@
 1. WHEN 用户进入主目录（`DIRECTORY`） THEN System SHALL 按置顶、私聊、多 Bot 群聊与企业频道分组呈现会话列表，展示未读计数、静默标识、活跃状态脉冲与最近摘要，支持进入全局消息搜索（`MESSAGE_SEARCH`）、侧边栏排序与隐藏管理（`SIDEBAR`）、新建私聊/群聊（`CREATE`）与对话资料配置（`PROFILE`）。
 2. WHEN 用户在对话页（`CHAT`）发送文本、引用回复或附件 THEN System SHALL 以唯一 `clientId` 立即渲染乐观消息，网络不可用时自动持久化至离线耐用发件箱（`OUTBOX`）并在恢复后幂等补发去重；支持保存每个会话的本地草稿、向上分页拉取历史、自动上报已读回执，以及在 Bot 流式回复或工具执行中途点击“立即停止”中断当前轮次。
 3. WHEN Bot 正在后台并发执行任务或开展多 Bot 协作 THEN System SHALL 在对话顶栏提供活动状态面板入口（`ActivityPanel`），支持查看实时运行任务列表、任务详情、Bot 间点对点协作窗口（`AgentExchangeWindow`）以及“需要我处理”待办聚合（`NeedsMe`）。
-4. WHEN 对话包含结构化富媒体或交互卡片 THEN System SHALL 完整渲染流式 Markdown（代码块高亮、表格、数学公式）、提问选择卡（`widget-response` / `widget-dismiss`）、用户表单卡（`user-form` + `prefill`）、敏感凭据安全输入卡（`process-secrets`，绝不落明文缓存）、外部草稿审阅卡（`external-draft`）、云电脑人工登录接管卡（`computer-handoff`）以及富媒体/地图地点卡片。
-5. WHEN 用户添加或预览多媒体附件 THEN System SHALL 支持系统相册/文件选取、原生相机即拍即发、离线语音备忘录录制与服务端转写（`/api/v0/transcriptions`），以及支持手势缩放与滑动关闭的全屏图片画廊、PDF/DOCX/表格/音视频原生预览。
+4. WHEN 对话包含结构化富媒体或交互卡片 THEN System SHALL 完整渲染流式 Markdown（代码块高亮、表格、数学公式，流式增量按 `Spec 016.1` 逐帧平滑显示、持久化消息原位接管）、对话内图表/增强数据表/指标卡片与受限 HTML 富内容（`Spec 016`）、机器人生成的文件附件卡片与桌面文档作业状态卡片（`Spec 018`，移动端只展示状态与结果，不执行桌面作业）、提问选择卡（`widget-response` / `widget-dismiss`）、用户表单卡（`user-form` + `prefill`）、敏感凭据安全输入卡（`process-secrets`，绝不落明文缓存）、外部草稿审阅卡（`external-draft`）、云电脑人工登录接管卡（`computer-handoff`）以及富媒体/地图地点卡片。
+5. WHEN 用户添加或预览多媒体附件 THEN System SHALL 支持系统相册/文件选取、已连接网盘多选文件（`Spec 017`，服务端未启用时隐藏入口）、原生相机即拍即发、离线语音备忘录录制与服务端转写（`/api/v0/transcriptions`），以及支持手势缩放与滑动关闭的全屏图片画廊、PDF/DOCX/表格/Markdown/JSON/纯文本/音视频预览（与原版 Android `DocumentPreview.kt` 一致：8 类有效预览 + 不可预览降级，另按 `Spec 018.1` 增加 PPTX 内容预览，过大文件仅显示开头并提示下载），查看器提供保存、分享、转发到对话与“用其他应用打开”。
 
 ### 需求 5：全功能 Outcome 工作台、决策收件箱、例行任务、资料库与 Bot 详情/记忆
 
@@ -108,10 +132,10 @@
 
 #### 验收标准
 
-1. WHEN 用户从目录页左滑或通过深链/角标进入 Outcome 工作台（`OUTCOMES`） THEN System SHALL 呈现三大主视图标签——**总览（Overview：待处理收件箱 / 全部目标 / 探索想法）**、**资料空间（Library：全量/筛选笔记与关联文件）**与**日程（Calendar：月/日视图与到期联动）**，并在企业空间提供企业协作视图（`EnterpriseCollab`）。
-2. WHEN 用户在移动端管理 Outcome 全生命周期与企业协作 THEN System SHALL 完整支持：发起新建规划向导（含异步规划草案轮询与确认创建）、查看与发起契约修订、批准合同版本、启动/取消目标运行、分页阅读工作项执行日志（Transcript）、逐条验收评审（按 5 级可信度展示证据与输出、支持预审采纳与打回返工）、在探索想法页创建/生成提案/丢弃想法、在决策卡片与人工动作页完成裁决/撤回、开始/暂停人工任务、提交回执与检索阅读知识资料；在企业空间 `EnterpriseCollab` 中完整支持企业委派（创建、列表、详情、接受、拒绝、汇报进展、完成、取消）与企业模板（浏览、同步、实例化、受限策略提示）逐操作命令（绝不出现“请在桌面端完成”阻塞提示）。
+1. WHEN 用户从目录页左滑、目录顶栏目标按钮或深链/角标进入目标管理工作台（`OUTCOMES`） THEN System SHALL 以底部悬浮分段胶囊呈现三大主视图——**目标**（`Spec 019` 导航：总览 / 全部记录 / 待我处理；总览依次展示四项统计、需要我处理、进行中、近期安排、最近完成）、**日历**（日 / 周 / 月 / 日程四种视图，按机器人与日程类型筛选，覆盖定时任务、目标截止、人工任务、待办、外部日历）与**资料库**（按类型/机器人/来源筛选、置顶、标签、回收站与关联目标），并在企业空间提供企业协作视图（`EnterpriseCollab`）。顶栏“＋”提供智能收集快速输入（回车提交、中文输入法与粘贴安全、失败不丢稿、可指定机器人）与新建目标。
+2. WHEN 用户在移动端管理 Outcome 全生命周期与企业协作 THEN System SHALL 完整支持：发起新建规划向导（含异步规划草案轮询与确认创建）、查看与发起契约修订、批准合同版本、启动/取消目标运行、分页阅读工作项执行日志（Transcript）、逐条验收评审（按 5 级可信度展示证据与输出、支持预审采纳与打回返工）、待办行内完成与延期（明天 / 3 天后 / 下周 / 下个月 / 自定义，不得提前现有期限）、待办转为目标、在决策卡片与人工动作页完成裁决/撤回、开始/暂停人工任务、提交回执与检索阅读知识资料；在企业空间 `EnterpriseCollab` 中完整支持企业委派（创建、列表、详情、接受、拒绝、汇报进展、完成、取消）与企业模板（浏览、同步、实例化、受限策略提示）逐操作命令（绝不出现“请在桌面端完成”阻塞提示）。
 3. WHEN 用户管理自动化与日程 THEN System SHALL 提供例行任务列表与编辑器（`ROUTINES` / `ROUTINE_EDITOR`，支持 `cron` / `interval` / `event` 触发配置、暂停、恢复、立即试跑与执行历史），以及日程订阅与 CalDAV 同步配置页（`CALENDAR_SETTINGS`）。
-4. WHEN 用户打开 Bot 详情、记忆、资料库或模板市场 THEN System SHALL 支持编辑 Bot 名称/指令/头像/配色/音色/通知级别与归档（`BOT_DETAILS`）、按作用域与可见性查看/搜索/管理 Bot 独立记忆与快照（`BOT_MEMORY`）、浏览 Bot 专属资料库（`BOT_LIBRARY`）以及从模板市场浏览并一键安装角色模板（`MARKETPLACE`，遵循单所有者独占原则）。
+4. WHEN 用户打开 Bot 详情、记忆、资料库或模板市场 THEN System SHALL 在机器人详情页（`BOT_DETAILS` 概览）展示头像、描述、状态、快捷操作（对话、实时语音、云电脑、复制机器人）与记忆/资料库/定时任务/相关目标入口，在机器人设置页（`BOT_DETAILS?tab=settings`）编辑名称、描述、身份认知（角色指令）、图标/颜色/自定义头像、专属模型与推理强度（或跟随全局）、实时语音音色、图片生成开关、消息免打扰与通知、从侧边栏隐藏、归档与删除，按作用域与可见性查看/搜索/管理 Bot 独立记忆与快照，服务端支持时提供记忆整理与梦境复盘（`Spec 005.2`）（`BOT_MEMORY`）、浏览 Bot 专属资料库（`BOT_LIBRARY`）以及从模板市场浏览并一键安装角色模板（`MARKETPLACE`，遵循单所有者独占原则）。
 
 ### 需求 6：全功能插件中心、连接管理与插件工作区
 
@@ -141,7 +165,7 @@
 
 #### 验收标准
 
-1. WHEN 用户在“网络共享详情（`NETWORK_SHARING_DETAILS`）”中为当前服务器显式开启移动网络共享 THEN System SHALL 使用基于设备硬件指纹（Android `ANDROID_ID` / iOS Keychain 持久化指纹）沿用现有**字节级 SHA-256 截断置版本位与变体位算法**派生的确定性 `machineId`（跨 Kotlin/Rust/Swift 固定测试向量一致）完成 `/api/v0/machines/enroll`（`deviceKind = "mobile"`），保存加密机器凭据并建立 `/api/v0/machines/channel/browser-network` 认证 WebSocket。
+1. WHEN 用户在“网络共享详情（`NETWORK_SHARING_DETAILS`）”中为当前服务器显式开启移动网络共享 THEN System SHALL 使用基于设备硬件指纹（Android `ANDROID_ID` / iOS 由 Keychain 持久化的 `machine-id` 现算指纹；从原版升级的设备直接沿用已有 `machine-id`）沿用现有**字节级 SHA-256 截断置版本位与变体位算法**派生的确定性 `machineId`（跨 Kotlin/Rust/Swift 固定测试向量一致）完成 `/api/v0/machines/enroll`（`deviceKind = "mobile"`），保存加密机器凭据并建立 `/api/v0/machines/channel/browser-network` 认证 WebSocket。
 2. WHEN 移动网络出口运行于 Rust Core 引擎 THEN System SHALL 严格执行 2 秒租约续租（6 秒超时判不可用）、Route Epoch 变化立即栅栏清理旧流、128/256 KiB 单流窗口与 16 MiB 总队列流控，以及公共单播 TCP 白名单策略（坚决拒绝 loopback、RFC1918 私网、link-local、metadata 及非单播地址，绝不暴露手机局域网或本机文件）。
 3. WHEN 平台生命周期或网络路径变化 THEN System SHALL 在 Android 上由显式 Foreground Service 持有连接并展示含“立即停止”按钮的常驻通知（切网/切 VPN 自动 fence 重建，Doze 限流后诚实标为不可用）；在 iOS 上严格限定前台活跃期间运行，进入 inactive/background 时立即停止连接并标为不可用，返回前台且用户仍授权时自动重连。
 4. WHEN 服务端触发提醒或用户从外部应用分享内容 THEN System SHALL 分别通过 iOS APNs（**首期保留原生 Notification Service Extension** 处理富内容推送解码与附件预处理，不启动 Flutter Engine）与 Android FCM 注册推送令牌（`/api/v0/notification-devices`），在线活跃时通过 `notification-presence` 抑制重复推送，无 FCM 的 Android 设备在前台同步服务存活期间自动使用本地通知兜底；同时支持 Android `ACTION_SEND`/`ACTION_SEND_MULTIPLE` 与 iOS 精简独立链接目标 Share Extension（流式上传 + App Group 临时文件即时/启动回收，绝不拉起 Flutter Engine）将文本、网页链接、图片与多文件投放至目标 Bot/频道（`SHARE` 路由），以及通过 `botseat://` 深链直达指定会话、消息、Outcome 或决策卡片。
@@ -152,10 +176,30 @@
 
 #### 验收标准
 
-1. WHEN 用户打开设置中心（`SETTINGS`） THEN System SHALL 按空间策略动态呈现入口：通用设置（外观模式、强调色、液态玻璃降级开关、语言实时切换中/英、触觉反馈开关、推送与通知偏好）、个人空间专属项（AI 模型与 38 预设/自定义服务商 `PROVIDERS`、生图设置 `IMAGE_GENERATION`、个人 Token 用量明细 `PERSONAL_TOKEN_USAGE_DETAILS`、个人可写网页搜索提供者 `WEB_PROVIDERS` 与个人完整实时语音模型设置 `REALTIME_VOICE`）、企业空间专属项（只读企业 Token 用量 `TOKEN_USAGE`，且绝不渲染模型与生图入口，同步隐藏实时语音自定义模型/密钥项并按企业策略隐藏或锁定 `WEB_PROVIDERS` 写入口）、公共服务端项（网络共享 `NETWORK_SHARING_DETAILS`、日历同步 `CALENDAR_SETTINGS`、插件中心 `PLUGINS`、发件箱 `OUTBOX`、更新管理 `UPDATES`、账号与空间管理 `ACCOUNT`）。
-2. WHEN 用户在更新管理页（`UPDATES`）检查或安装更新 THEN System SHALL 支持通过 `/api/v0/system/update` 与 `/api/v0/system/update-channel` 查看、切换通道与触发已连接 BotSeat 服务端更新；同时在 Android 端锁定延续现有 **`com.botseat.android`** 包名、签名证书与内嵌 ECDSA P-256 更新清单公钥信任链，由 Rust Core 校验 `android-update.json` 规范签名载荷、包名一致与 HTTPS 地址，下载后双重核验 APK SHA-256 与签名证书摘要再移交系统 `PackageInstaller`（任一校验失败坚决拒装）；在 iOS 端锁定延续 **`dev.botseat.mobile`** 与递增构建号（`> 67`），检查版本清单并引导至合规分发渠道（TestFlight / App Store / 企业分发页）。
+1. WHEN 用户打开设置中心（`SETTINGS`） THEN System SHALL 按空间策略动态呈现入口：通用设置（外观模式、强调色、液态玻璃降级开关、语言实时切换中/英、触觉反馈开关、推送与通知偏好、时区、流式显示 Bot 回复、整理会话 `SIDEBAR`）、个人空间专属项（AI 模型与 服务端预设（`GET /api/inference-provider-presets`，不在客户端写死数量）/自定义服务商 `PROVIDERS`、生图设置 `IMAGE_GENERATION`、个人 Token 用量明细 `PERSONAL_TOKEN_USAGE_DETAILS`、个人可写网页搜索提供者 `WEB_PROVIDERS` 与个人完整实时语音模型设置 `REALTIME_VOICE`）、企业空间专属项（只读企业 Token 用量 `TOKEN_USAGE`，且绝不渲染模型与生图入口，同步隐藏实时语音自定义模型/密钥项并按企业策略隐藏或锁定 `WEB_PROVIDERS` 写入口）、公共服务端项（网络共享 `NETWORK_SHARING_DETAILS`、日历同步 `CALENDAR_SETTINGS`、插件中心 `PLUGINS`、发件箱 `OUTBOX`、更新管理 `UPDATES`、账号与空间管理 `ACCOUNT`）。
+2. WHEN 用户在更新管理页（`UPDATES`）检查或安装更新 THEN System SHALL 支持通过 `/api/v0/system/update` 与 `/api/v0/system/update-channel` 查看、切换通道与触发已连接 BotSeat 服务端更新；同时在 Android 端锁定延续现有 **`com.botseat.android`** 包名、签名证书与内嵌 ECDSA P-256 更新清单公钥信任链，由 Rust Core 校验 `android-update.json` 规范签名载荷、包名一致与 HTTPS 地址，下载后双重核验 APK SHA-256 与签名证书摘要再移交系统 `PackageInstaller`（任一校验失败坚决拒装）；在 iOS 端锁定延续 **`dev.botseat.mobile`** 与递增构建号（`≥ 68`），检查版本清单并引导至合规分发渠道（TestFlight / App Store / 企业分发页）。
 3. WHEN 用户在应用中执行按钮按压、滑块切换、发送消息、语音启停、裁决确认或遇到校验错误 THEN System SHALL 通过统一 9 级触觉语义词表（`Selection` / `Light` / `Medium` / `Rigid` / `Soft` / `Heavy` / `Success` / `Warning` / `Error`）触发对应平台的原生精细震动反馈；仅在用户开启触觉开关且应用处于前台活跃态时触发，后台异步回执保持静默。
 4. WHEN 用户在运行时切换界面语言（简体中文 / English） THEN System SHALL 立即更新全部 29 个顶层主路由页面、弹窗、系统提示与错误消息文案，不丢弃当前输入草稿或导航栈，且双语词条零缺失、无硬编码混杂。
+
+### 需求 10：补齐原版移动端依赖、Rust 服务端缺失的兼容端点
+
+**用户故事：** 作为从原版移动端升级的用户，我希望新客户端连接 Rust 服务端后，云电脑画面、复制机器人、附件转发等原有功能仍然可用，而不是出现 404。
+
+#### 验收标准
+
+1. WHEN 客户端请求 `GET /api/bots/{id}/screen`（状态）、`GET /api/bots/{id}/screen/frame`（单帧图像）、`GET /api/bots/{id}/screen/stream`（`multipart/x-mixed-replace` 连续帧）、`POST /api/bots/{id}/screen/actions`（顶层携带 `controlId` 与 `generation` 的控屏动作）、`POST /api/bots/{id}/screen/pause`（`{"paused": bool}`） THEN Rust 服务端 SHALL 按原版 `apps/server/src/routes/bot.ts` 语义，经 `computer_client` 代理到 `computer` 的 `/v1/screens/{id}`、`/frame`、`/stream`、`/actions`、`/pause`，沿用现有控屏路由（`/screen/takeover`、`/screen/clipboard`）的机器人所有者与企业空间守卫；状态与暂停响应按原版 `ScreenStatusView` 字段构造，不暴露 `computer` 内部的查看密码、端口与目录；动作请求把顶层租约字段转为 `computer` 的嵌套 `control`，租约代次过期时返回 `409`，不执行动作。
+2. WHEN 客户端调用原版其余缺口端点（`POST /api/bots/{id}/duplicate`、`POST /api/assets/{sha256}/forward`、`POST /api/assets/{sha256}/save`、`GET /api/plugins/{key}/bot-access`、`POST /api/plugins/{key}/enablement`、`POST /api/plugins/{key}/mode`、`POST /api/plugin-connections/{id}/grant`、`GET /api/presentation-image?url=…`、`GET /api/auth/get-session`） THEN 在对应功能所在阶段 SHALL 逐项给出处置：补齐服务端端点，或改用 Rust 服务端已有的等价端点（如会话校验改用 `GET /api/client-bootstrap`，`401` 视为会话失效），处置结果写入 `docs/screen-and-ffi-contract.md` §4。
+3. WHEN 新增或修改服务端端点 THEN System SHALL 通过 `scripts/test-db.sh` 临时 PG17 集成测试验证；控屏端点另须在远端调试专用 `computer`（`http://10.255.0.45:28790`）上走真实链路，其余端点在所属功能的业务场景中验收。
+
+### 需求 11：界面原型先行与按定稿原型镜像开发
+
+**用户故事：** 作为产品负责人，我希望先确认主要界面的高保真原型，再让开发严格照原型实现，避免返工。
+
+#### 验收标准
+
+1. WHEN 进入阶段 2（设计系统）之前 THEN System SHALL 交付 11 个主要界面的高保真原型（机器人列表、设置、设置详情、插件、机器人对话、机器人详情、机器人设置、目标管理、日历、资料库、媒体与文档查看器），同时提供当前主流旗舰分辨率的 iPhone 16/17 Pro Max（`440×956 pt` / `1320×2868 px` @3x）与主流安卓旗舰（`412×915 dp` / `1236×2745 px` @3x）双套预览，采用高信息密度排版，浅色为主并附关键页面深色版本，原型内容必须对应原版 Android 已实现功能与 Rust 服务端真实可用接口，并经用户确认定稿。
+2. WHEN 实现原型覆盖的页面 THEN System SHALL 以定稿原型为视觉基准（布局、间距、圆角、字号、玻璃层级、图标与文案），在同尺寸设备上截图与原型并排对照，差异须在验收记录中逐项说明；原型修改须先更新原型再改代码。
+3. WHEN 原型未覆盖的页面（例如登录引导、发件箱、网络共享详情） THEN System SHALL 复用定稿原型的组件与令牌，不另起视觉风格。
 
 ## 非功能需求
 
@@ -181,8 +225,10 @@
 
 ## 成功定义
 
+- 11 个主要界面原型经用户定稿，实现页面与原型截图对照差异逐项说明；
+- 需求 10 的服务端兼容端点全部补齐或明确改用等价端点，原版移动端依赖接口在 Rust 服务端零 404；
 - `crates/botseat-mobile-ffi` 编译通过 iOS `xcframework` 与 Android 3 架构 `.so`，复用 `crates/botseat-core` 且协议/Opus 环形缓冲/验签/网络出口/跨端设备 ID 固定测试向量单元测试覆盖率 ≥ 90%；
 - 全部 **29 个顶层主路由**（含独立 `/sidebar` 与 `/message-search`）+ Outcome 工作台 6 个子路由（含企业委派与模板逐操作命令）在 iOS 与 Android 真机上完成功能对拍，100% 覆盖 `FP-096` 全部细分能力，无“请回桌面端完成”阻断；
-- Android 延续 `com.botseat.android` 信任链且旧 `DraftStore`/`OutboxStore` 迁移零丢稿；iOS 延续 `dev.botseat.mobile`（构建号 > 67）、完成钥匙串迁移、首期保留 Notification Service Extension，且 Siri/App Intents/Spotlight 明确归入 Out of Scope；
+- Android 延续 `com.botseat.android` 信任链且旧 `DraftStore`/`OutboxStore` 迁移零丢稿；iOS 延续 `dev.botseat.mobile`（构建号 ≥ 68）、完成钥匙串与 `DiskStore` 草稿/发件箱迁移、首期保留 Notification Service Extension，且 Siri/App Intents/Spotlight 明确归入 Out of Scope；
 - iOS 与 Android 真机完成 120fps iOS 26 液态玻璃视觉走查（浅色/深色 × 4 强调色 × 降级开关），Impeller 滚动帧率与 Share Extension 真机峰值内存达标；
 - 企业双仓边界（逐入口隐藏 AI 模型/生图/企业托管语音模型/受限网页写配置、只读用量未知值保护、断连不回退）、原生 ↔ Rust 环形缓冲直连 Opus 实时语音、VNC 只读/代次接管、移动网络出口公共 TCP 隔离、APNs/FCM 推送、流式系统分享、服务端更新与通道切换以及 Android ECDSA 签名更新全部通过真机黑盒验收。
