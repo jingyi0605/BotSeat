@@ -1129,16 +1129,26 @@ mod tests {
         if primary.id != "WinDisc" {
             let frame = capture_display_rgba(&primary.id)
                 .expect("Win32 GDI BitBlt/GetDIBits capture should succeed in interactive session");
+            let non_black_pixels = frame
+                .rgba
+                .chunks_exact(4)
+                .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+                .count();
             eprintln!(
-                "[Windows-live] real capture_display_rgba: {}x{} ({} bytes)",
+                "[Windows-live] real capture_display_rgba: {}x{} ({} bytes, non_black_pixels={})",
                 frame.width,
                 frame.height,
-                frame.rgba.len()
+                frame.rgba.len(),
+                non_black_pixels
             );
             assert!(frame.width > 0 && frame.height > 0);
             assert_eq!(
                 frame.rgba.len(),
                 (frame.width as usize) * (frame.height as usize) * 4
+            );
+            assert!(
+                non_black_pixels > 0,
+                "Interactive desktop BitBlt capture should contain visible non-black pixels"
             );
         } else {
             eprintln!(
@@ -1163,14 +1173,99 @@ mod tests {
         let (nx, ny) = to_abs_virtual_coords(primary.bounds.x, primary.bounds.y);
         assert!((0..=65535).contains(&nx) && (0..=65535).contains(&ny));
 
-        // Verify real low-level hook installation & clean teardown
-        let (tx, _rx) = mpsc::unbounded_channel();
+        // Verify real low-level hook installation, SendInput injection + BOTSEAT_INJECTION_TAG
+        // filtering, and WDA_EXCLUDEFROMCAPTURE on a real Win32 window in interactive sessions.
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let hook_handle =
             install_input_monitor(tx).expect("WH_KEYBOARD_LL + WH_MOUSE_LL hooks should install");
         eprintln!(
             "[Windows-live] WH_KEYBOARD_LL/WH_MOUSE_LL monitor thread_id={}",
             hook_handle.thread_id
         );
+
+        if primary.id != "WinDisc" {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetCursorPos, GetWindowDisplayAffinity,
+                SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow, WINDOW_DISPLAY_AFFINITY,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            };
+            use windows::core::w;
+
+            // 1. Verify SendInput moves the real cursor and our hook filters BOTSEAT_INJECTION_TAG
+            let mut orig_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut orig_pt) };
+            let target_x =
+                (primary.bounds.x + 180.0).min(primary.bounds.x + primary.bounds.width - 20.0);
+            let target_y =
+                (primary.bounds.y + 180.0).min(primary.bounds.y + primary.bounds.height - 20.0);
+            drive_move(target_x, target_y).expect("SendInput drive_move should succeed");
+            release_all_inputs();
+            std::thread::sleep(Duration::from_millis(80));
+            let mut moved_pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut moved_pt) };
+            eprintln!(
+                "[Windows-live] SendInput drive_move ({},{}) -> actual cursor ({},{}) (orig ({},{}))",
+                target_x as i32, target_y as i32, moved_pt.x, moved_pt.y, orig_pt.x, orig_pt.y
+            );
+            assert!(
+                (moved_pt.x - target_x.round() as i32).abs() <= 4
+                    && (moved_pt.y - target_y.round() as i32).abs() <= 4,
+                "SendInput drive_move must move real cursor to target (got {},{} expected {},{})",
+                moved_pt.x,
+                moved_pt.y,
+                target_x as i32,
+                target_y as i32
+            );
+            let mut false_events = 0usize;
+            while rx.try_recv().is_ok() {
+                false_events += 1;
+            }
+            eprintln!(
+                "[Windows-live] WH_MOUSE_LL/WH_KEYBOARD_LL injected-event false positives={false_events}"
+            );
+            assert_eq!(
+                false_events, 0,
+                "Low-level hooks must ignore BOTSEAT_INJECTION_TAG injected SendInput events"
+            );
+            // Restore cursor position gently
+            let _ = drive_move(orig_pt.x as f64, orig_pt.y as f64);
+
+            // 2. Verify WDA_EXCLUDEFROMCAPTURE on a real top-level Win32 window
+            const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x0000_0011;
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("BotSeatCaptureProofTest"),
+                    WS_POPUP,
+                    primary.bounds.x as i32 + 40,
+                    primary.bounds.y as i32 + 40,
+                    120,
+                    48,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("CreateWindowExW should create real Win32 test window");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(WDA_EXCLUDEFROMCAPTURE_VAL))
+                    .expect(
+                        "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) must succeed on Win10/11",
+                    );
+                let mut queried = 0u32;
+                GetWindowDisplayAffinity(hwnd, &mut queried)
+                    .expect("GetWindowDisplayAffinity should succeed");
+                let _ = DestroyWindow(hwnd);
+                eprintln!(
+                    "[Windows-live] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) verified: affinity=0x{queried:08x}"
+                );
+                assert_eq!(queried, WDA_EXCLUDEFROMCAPTURE_VAL);
+            }
+        }
+
         uninstall_input_monitor(hook_handle);
     }
 }

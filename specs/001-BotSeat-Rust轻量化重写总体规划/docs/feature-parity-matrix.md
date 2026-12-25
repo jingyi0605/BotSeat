@@ -205,7 +205,7 @@
 
 | 编号 | 能力名称与外部范围 | 类别 | 处置 | 黑盒验收方式 | 实现状态 |
 | --- | --- | --- | --- | --- | --- |
-| `FP-090` | 本机屏幕控制闭环（共享纯 Rust 引擎、服务端帧流与 `Spec 013.1` Tauri v2 桌面端 macOS/Windows 原生实现、防截屏边框浮窗、倒计时确认窗与真实对话 `HostScreen` 工具均已落地；macOS 真机全量实测通过，Windows 11 真机已完成原生编译及钩子/窗口/桥接实测，交互式桌面会话待补测） | 演进能力 | `KEEP` | macOS 原生抓屏/TCC/AX/窗口枚举、Windows 11（`10.255.0.85`）原生编译/钩子与全链路 PG17 E2E 已验收（见 `Spec 013.1` 验收记录）；Windows 交互式桌面 `BitBlt`/`SendInput`/`WDA_EXCLUDEFROMCAPTURE` 保持 `BLOCKED` 待 Console/RDP 登录后实测 | `IN_PROGRESS` |
+| `FP-090` | 本机屏幕控制闭环（共享纯 Rust 引擎、服务端帧流与 `Spec 013.1` Tauri v2 桌面端 macOS/Windows 原生实现、防截屏边框浮窗、倒计时确认窗与真实对话 `HostScreen` 工具均已落地，macOS 与 Windows 11 交互式桌面实机全量通过） | 演进能力 | `KEEP` | macOS 原生抓屏/TCC/AX/窗口枚举、Windows 11（`10.255.0.85` 交互式 RDP Session 2）GDI `BitBlt`/`SendInput`/`WH_KEYBOARD_LL`/`WH_MOUSE_LL`/`WDA_EXCLUDEFROMCAPTURE` 与全链路 PG17 E2E 全部验收通过（见 `Spec 013.1` 验收记录） | `DONE` |
 | `FP-091` | 宿主机注册、硬件指纹稳定 `machineId`（防重装重复记录）、Tauri v2 桌面端自动注册/心跳/出站长轮询、手动连接电脑桥接地址（`POST /api/v0/machines` + 设置页表单）、设备类型区分、一键清理离线重复设备与 `HostMachineGrant` 权限授予/吊销 | 基础 + 演进 | `KEEP` | 同机重注册去重、Tauri 桌面自动注册与手动桥接直连、授权范围校验与实时吊销黑盒测试（`Spec 013` + `Spec 013.1`） | `DONE` |
 | `FP-092` | 移动设备与宿主机浏览器网络出口注册及状态协同（Tauri v2 桌面端 `BrowserNetworkProviderEngine` + `NetworkConsentStore` + 5 秒网卡监听 + 设置页“共享此电脑的网络连接”开关已实装；移动端归 `Spec 014`） | 演进能力 | `KEEP` | 桌面端开关 UI 单测 + `botseat-browser-network.v1` 12 字节帧隧道 PG17 端到端验收（`Spec 013` + `Spec 013.1`） | `DONE` |
 | `FP-093` | macOS iMessage 白名单收发桥接（`imessage-bridge`） | 基础桥接 | `DEFER` | 首期延后，作为二期/可选插件能力 | `DEFER` |

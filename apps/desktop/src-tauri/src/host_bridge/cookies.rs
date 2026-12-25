@@ -208,8 +208,29 @@ mod tests {
                 Ok(_) => panic!("Unexpected non-AES-256-GCM key on Windows"),
                 Err(e) => {
                     eprintln!(
-                        "[Windows-live] Real Chrome Local State DPAPI check (non-interactive SSH S4U expected class {:?}): {}",
+                        "[Windows-live] Real Chrome Local State DPAPI check (expected class {:?}): {}",
                         e.class, e.message
+                    );
+                }
+            }
+            let collector = botseat_host_bridge::chrome_cookies::ChromeCookieCollector::new(
+                real_root,
+                std::sync::Arc::new(DesktopCookieKeyProvider),
+            );
+            let res = collector.handle_request(
+                &botseat_core::host_bridge::RequestCookieOriginApprovalInput { origins: vec![] },
+            );
+            match res {
+                botseat_core::host_bridge::CookieApprovalResult::Listed { items } => {
+                    eprintln!(
+                        "[Windows-live] Real ChromeCookieCollector enumerate PASS (origin_count={})",
+                        items.len()
+                    );
+                }
+                other => {
+                    eprintln!(
+                        "[Windows-live] Real ChromeCookieCollector enumerate returned variant: {:?}",
+                        std::mem::discriminant(&other)
                     );
                 }
             }
