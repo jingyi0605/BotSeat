@@ -12,5 +12,6 @@ export 'grouped_section.dart';
 export 'haptics.dart';
 export 'liquid_glass_sheet.dart';
 export 'liquid_glass_surface.dart';
+export 'robot_looks.dart';
 export 'spatial_transitions.dart';
 export 'theme_tokens.dart';

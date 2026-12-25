@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 
 import 'glass_quality_controller.dart';
+import 'robot_looks.dart';
 import 'theme_tokens.dart';
 
 /// Robot head shapes (mockup `kit.js`, original iOS `BotGlyph.swift`).
@@ -56,13 +57,61 @@ extension BotAvatarColorX on BotAvatarColor {
   }
 }
 
-/// Shape + color pair, serialisable as `"coral:bulb"`.
+/// Inherited resolver that lets any [BotAvatar] / [StackedGroupAvatar] read
+/// downloaded server avatar bytes automatically without coupling `design_system`
+/// to `AppController`.
+class BotAvatarImageScope extends InheritedWidget {
+  const BotAvatarImageScope({
+    super.key,
+    required this.version,
+    required this.resolve,
+    required super.child,
+  });
+
+  final int version;
+  final Uint8List? Function(String? url) resolve;
+
+  static Uint8List? resolveOf(BuildContext context, String? url) {
+    if (url == null || url.isEmpty) return null;
+    final scope = context.dependOnInheritedWidgetOfExactType<BotAvatarImageScope>();
+    return scope?.resolve(url);
+  }
+
+  @override
+  bool updateShouldNotify(BotAvatarImageScope oldWidget) =>
+      oldWidget.version != version || oldWidget.resolve != resolve;
+}
+
+/// Shape + color pair, serialisable as `"coral:bulb"`, optionally carrying
+/// desktop-unified `robot-v1-*` / custom `robotIcon`, 16-color `robotColor`,
+/// `fallbackName`, and uploaded `avatarUrl` so desktop and mobile render
+/// identical bot avatars.
 @immutable
 class BotAvatarSpec {
-  const BotAvatarSpec(this.color, this.shape);
+  const BotAvatarSpec(
+    this.color,
+    this.shape, {
+    this.robotIcon,
+    this.robotColor,
+    this.fallbackName,
+    this.avatarUrl,
+  });
 
   final BotAvatarColor color;
   final BotAvatarShape shape;
+
+  /// Persisted server `icon` (e.g. `robot-v1-bunny-1203`, emoji, or image URL).
+  final String? robotIcon;
+
+  /// Persisted server `color` from desktop's 16-color robot palette.
+  final String? robotColor;
+
+  /// Bot display name used ONLY for deterministic desktop `robotLook(name)`
+  /// when both uploaded `avatarUrl` and explicit `robotIcon` are unset.
+  final String? fallbackName;
+
+  /// Authenticated server avatar path/URL (e.g. `/api/v0/bots/{id}/avatar`).
+  final String? avatarUrl;
 
   factory BotAvatarSpec.parse(String raw) {
     final parts = raw.split(':');
@@ -73,16 +122,91 @@ class BotAvatarSpec {
     return BotAvatarSpec(color, shape);
   }
 
+  /// Builds a desktop-parity avatar spec from server `bots` JSON fields.
+  factory BotAvatarSpec.fromServer({
+    String? icon,
+    String? color,
+    String? fallbackName,
+    String? avatarUrl,
+  }) {
+    final trimmedIcon = icon?.trim();
+    final trimmedColor = color?.trim();
+    final trimmedName = fallbackName?.trim();
+    final trimmedUrl = avatarUrl?.trim();
+    final iconAsUrl = (trimmedIcon != null &&
+            (trimmedIcon.startsWith('/') ||
+                trimmedIcon.startsWith('http://') ||
+                trimmedIcon.startsWith('https://') ||
+                trimmedIcon.startsWith('data:image/')))
+        ? trimmedIcon
+        : null;
+    final resolvedUrl = (trimmedUrl != null && trimmedUrl.isNotEmpty) ? trimmedUrl : iconAsUrl;
+    final effectiveColorName = isRobotPaletteColor(trimmedColor)
+        ? trimmedColor!
+        : (trimmedName != null && trimmedName.isNotEmpty ? deriveRobotLook(trimmedName).color : 'indigo');
+    return BotAvatarSpec(
+      _legacyColorForPalette(effectiveColorName),
+      BotAvatarShape.round,
+      robotIcon: iconAsUrl != null ? null : (trimmedIcon != null && trimmedIcon.isNotEmpty ? trimmedIcon : null),
+      robotColor: trimmedColor != null && trimmedColor.isNotEmpty ? trimmedColor : null,
+      fallbackName: trimmedName != null && trimmedName.isNotEmpty ? trimmedName : null,
+      avatarUrl: resolvedUrl,
+    );
+  }
+
+  static BotAvatarColor _legacyColorForPalette(String name) {
+    switch (name) {
+      case 'amber':
+      case 'gold':
+      case 'citrus':
+        return BotAvatarColor.amber;
+      case 'teal':
+      case 'lagoon':
+        return BotAvatarColor.cyan;
+      case 'indigo':
+      case 'orchid':
+      case 'lilac':
+        return BotAvatarColor.purple;
+      case 'mint':
+        return BotAvatarColor.green;
+      case 'sky':
+        return BotAvatarColor.blue;
+      case 'coral':
+      case 'copper':
+        return BotAvatarColor.coral;
+      case 'rose':
+        return BotAvatarColor.pink;
+      case 'slate':
+      case 'graphite':
+      case 'pearl':
+        return BotAvatarColor.slate;
+      default:
+        return BotAvatarColorX.parse(name);
+    }
+  }
+
   String get wire => '${color.name}:${shape.name}';
 
   @override
-  bool operator ==(Object other) => other is BotAvatarSpec && other.color == color && other.shape == shape;
+  bool operator ==(Object other) =>
+      other is BotAvatarSpec &&
+      other.color == color &&
+      other.shape == shape &&
+      other.robotIcon == robotIcon &&
+      other.robotColor == robotColor &&
+      other.fallbackName == fallbackName &&
+      other.avatarUrl == avatarUrl;
 
   @override
-  int get hashCode => Object.hash(color, shape);
+  int get hashCode => Object.hash(color, shape, robotIcon, robotColor, fallbackName, avatarUrl);
 }
 
-/// Crisp vector robot avatar painted from the 64×64 `kit.js` artwork.
+/// Unified bot avatar matching desktop `BotAvatar.tsx` priority order:
+/// 1) Uploaded custom photo (`imageBytes` or resolved `spec.avatarUrl`, `object-top`),
+/// 2) Explicit persisted `robot-v1-*` vector robot (`RobotArtPainter`),
+/// 2b) Explicit custom emoji/symbol `robotIcon` badge,
+/// 3) Deterministic name-based `deriveRobotLook(fallbackName)` robot,
+/// 4) Legacy 5-shape plastic robot for preview fixtures without desktop fields.
 class BotAvatar extends StatelessWidget {
   const BotAvatar({
     super.key,
@@ -116,9 +240,60 @@ class BotAvatar extends StatelessWidget {
   /// Real uploaded avatar image bytes fetched from the server (when present).
   final Uint8List? imageBytes;
 
+  Widget _buildVectorOrGlyph() {
+    // Priority 2: Explicit persisted `robot-v1-*` icon (never recomputed from name).
+    final explicitRobot = decodeRobotIcon(spec.robotIcon);
+    if (explicitRobot != null) {
+      return CustomPaint(
+        painter: RobotArtPainter(parts: explicitRobot, color: spec.robotColor),
+        isComplex: true,
+      );
+    }
+
+    // Priority 2b: Explicit user-specified symbol/emoji in `robotIcon`.
+    final customIcon = spec.robotIcon?.trim();
+    if (customIcon != null && customIcon.isNotEmpty) {
+      final badgeColor = robotPaletteFor(spec.robotColor).dark;
+      return Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(color: badgeColor, shape: BoxShape.circle),
+        alignment: Alignment.center,
+        child: Text(
+          customIcon,
+          maxLines: 1,
+          style: TextStyle(
+            inherit: false,
+            fontSize: math.max(12, (size * 0.52).roundToDouble()),
+            fontWeight: FontWeight.w600,
+            color: const Color(0xFFFFFFFF),
+            height: 1.0,
+          ),
+        ),
+      );
+    }
+
+    // Priority 3: Deterministic name-based robot ONLY when both photo and icon are unset.
+    final name = spec.fallbackName?.trim();
+    if (name != null && name.isNotEmpty) {
+      final derived = deriveRobotLook(name);
+      final resolvedColor = isRobotPaletteColor(spec.robotColor) ? spec.robotColor : derived.color;
+      return CustomPaint(
+        painter: RobotArtPainter(parts: derived.parts, color: resolvedColor),
+        isComplex: true,
+      );
+    }
+
+    // Legacy 5-shape plastic robot fallback (preview seeds & legacy callers).
+    return CustomPaint(painter: BotAvatarPainter(spec), isComplex: true);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final bytes = imageBytes;
+    final bytes = (imageBytes != null && imageBytes!.isNotEmpty)
+        ? imageBytes
+        : BotAvatarImageScope.resolveOf(context, spec.avatarUrl);
+    final fallback = _buildVectorOrGlyph();
     Widget avatar = SizedBox.square(
       dimension: size,
       child: bytes != null && bytes.isNotEmpty
@@ -128,11 +303,12 @@ class BotAvatar extends StatelessWidget {
                 width: size,
                 height: size,
                 fit: BoxFit.cover,
+                alignment: Alignment.topCenter,
                 gaplessPlayback: true,
-                errorBuilder: (_, __, ___) => CustomPaint(painter: BotAvatarPainter(spec), isComplex: true),
+                errorBuilder: (_, __, ___) => fallback,
               ),
             )
-          : CustomPaint(painter: BotAvatarPainter(spec), isComplex: true),
+          : fallback,
     );
     if (showStateDot) {
       final p = BotSeatTheme.of(context).palette;
@@ -331,7 +507,7 @@ class StackedGroupAvatar extends StatelessWidget {
               top: layout[i][1] * size + size * 0.04,
               width: layout[i][2] * size,
               height: layout[i][2] * size,
-              child: CustomPaint(painter: BotAvatarPainter(shown[i])),
+              child: BotAvatar(spec: shown[i], size: layout[i][2] * size),
             ),
         ],
       ),

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
@@ -319,6 +321,92 @@ void main() {
       expect(BotAvatarSpec.parse('yellow:square').color, BotAvatarColor.amber);
       expect(BotAvatarSpec.parse('violet:capsule').wire, 'purple:capsule');
       await tester.pumpWidget(const SizedBox());
+    });
+
+    test('deriveRobotLook matches desktop robotLooks.ts golden vectors bit-for-bit', () {
+      const vectors = <String, ({String icon, String color})>{
+        '雪兔': (icon: 'robot-v1-bunny-2503', color: 'copper'),
+        '寻风': (icon: 'robot-v1-wings-1433', color: 'lagoon'),
+        '青禾': (icon: 'robot-v1-sprout-1030', color: 'amber'),
+        '拾音': (icon: 'robot-v1-headphones-1100', color: 'teal'),
+        '小灶': (icon: 'robot-v1-crown-3201', color: 'gold'),
+        '青团': (icon: 'robot-v1-sprout-1011', color: 'sky'),
+        '野径': (icon: 'robot-v1-fin-1221', color: 'rose'),
+        '折页': (icon: 'robot-v1-crown-0112', color: 'slate'),
+        '铁力': (icon: 'robot-v1-horns-3132', color: 'gold'),
+        '墨白': (icon: 'robot-v1-bear-3211', color: 'pearl'),
+        'Atlas': (icon: 'robot-v1-orbit-2023', color: 'amber'),
+        'Researcher': (icon: 'robot-v1-headphones-0431', color: 'indigo'),
+      };
+      for (final entry in vectors.entries) {
+        final actual = deriveRobotLook(entry.key);
+        expect(actual.icon, entry.value.icon, reason: 'icon mismatch for ${entry.key}');
+        expect(actual.color, entry.value.color, reason: 'color mismatch for ${entry.key}');
+        expect(decodeRobotIcon(actual.icon), actual.parts);
+      }
+    });
+
+    testWidgets('renders all 16 desktop motifs, priority order and BotAvatarImageScope uploads', (tester) async {
+      usePhoneViewport(tester);
+      final samplePng = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+      );
+      await tester.pumpWidget(glassTestApp(
+        home: BotAvatarImageScope(
+          version: 1,
+          resolve: (url) => url == '/api/v0/bots/b1/avatar' ? samplePng : null,
+          child: Wrap(
+            children: <Widget>[
+              // Priority 1: uploaded avatar resolved automatically via BotAvatarImageScope
+              BotAvatar(
+                key: const ValueKey<String>('avatar-uploaded'),
+                spec: BotAvatarSpec.fromServer(
+                  icon: 'robot-v1-bunny-2503',
+                  color: 'copper',
+                  fallbackName: '雪兔',
+                  avatarUrl: '/api/v0/bots/b1/avatar',
+                ),
+                size: 40,
+              ),
+              // Priority 2: persisted robot-v1-* icon renders RobotArtPainter
+              for (var i = 0; i < RobotMotif.values.length; i++)
+                BotAvatar(
+                  spec: BotAvatarSpec.fromServer(
+                    icon: 'robot-v1-${RobotMotif.values[i].name}-${i % 4}${i % 8}${i % 4}${i % 4}',
+                    color: kRobotPaletteNames[i % kRobotPaletteNames.length],
+                  ),
+                  size: 36,
+                ),
+              // Priority 2b: custom symbol/emoji badge
+              BotAvatar(
+                key: const ValueKey<String>('avatar-emoji'),
+                spec: BotAvatarSpec.fromServer(icon: '⚡', color: 'orchid', fallbackName: 'Spark'),
+                size: 36,
+              ),
+              // Priority 3: name-derived robot when both avatarUrl & icon are unset
+              BotAvatar(
+                key: const ValueKey<String>('avatar-derived'),
+                spec: BotAvatarSpec.fromServer(fallbackName: '雪兔'),
+                size: 36,
+              ),
+            ],
+          ),
+        ),
+      ));
+
+      final uploadedImage = tester.widget<Image>(
+        find.descendant(of: find.byKey(const ValueKey<String>('avatar-uploaded')), matching: find.byType(Image)),
+      );
+      expect(uploadedImage.alignment, Alignment.topCenter);
+      expect(find.descendant(of: find.byKey(const ValueKey<String>('avatar-emoji')), matching: find.text('⚡')), findsOneWidget);
+      final derivedPainter = tester
+          .widget<CustomPaint>(
+            find.descendant(of: find.byKey(const ValueKey<String>('avatar-derived')), matching: find.byType(CustomPaint)),
+          )
+          .painter as RobotArtPainter;
+      expect(derivedPainter.parts.motif, RobotMotif.bunny);
+      expect(derivedPainter.color, 'copper');
+      expect(tester.takeException(), isNull);
     });
   });
 

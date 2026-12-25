@@ -124,6 +124,11 @@ class LiveBackendService extends ChangeNotifier {
       final snap = await ffi.bootstrapActiveSpace();
       _applyBootstrapJson(snap);
 
+      // Start fetching real uploaded bot & channel avatars immediately so the
+      // directory and chat headers show custom photos without waiting for
+      // secondary panel endpoints.
+      unawaited(_prefetchAvatars());
+
       // Hydrate sidebar layout, group members, secondary panels, and real settings concurrently.
       await Future.wait<void>(<Future<void>>[
         _syncSidebarLayout(),
@@ -143,7 +148,7 @@ class LiveBackendService extends ChangeNotifier {
         syncOutboxFromCore(),
       ]);
 
-      // Fetch real uploaded bot & channel avatars in the background without blocking UI.
+      // Catch any newly discovered group avatars after `_syncGroups`.
       unawaited(_prefetchAvatars());
 
       final activeChannel = _activeChannelId;
@@ -851,7 +856,6 @@ class LiveBackendService extends ChangeNotifier {
     final botsRaw = (root['bots'] as List? ?? const <dynamic>[]).whereType<Map<String, dynamic>>();
     final dmToBot = <String, String>{};
     final bots = <BotProfile>[];
-    var colorIdx = 0;
     for (final b in botsRaw) {
       final id = (b['id'] ?? '').toString();
       if (id.isEmpty) continue;
@@ -862,17 +866,21 @@ class LiveBackendService extends ChangeNotifier {
       final status = (b['status'] ?? '').toString().toLowerCase();
       final colorRaw = b['color']?.toString();
       final iconRaw = b['icon']?.toString();
-      final avatarUrl = b['hasAvatar'] == true ? b['avatarUrl']?.toString() : null;
-      final color = colorRaw != null && colorRaw.isNotEmpty
-          ? BotAvatarColorX.parse(colorRaw)
-          : BotAvatarColor.values[colorIdx % BotAvatarColor.values.length];
-      final shape = _parseShape(iconRaw, colorIdx);
-      colorIdx++;
+      final rawAvatarUrl = b['avatarUrl']?.toString().trim();
+      final avatarUrl = (rawAvatarUrl != null && rawAvatarUrl.isNotEmpty && b['hasAvatar'] != false)
+          ? rawAvatarUrl
+          : null;
+      final avatarSpec = BotAvatarSpec.fromServer(
+        icon: iconRaw,
+        color: colorRaw,
+        fallbackName: name,
+        avatarUrl: avatarUrl,
+      );
       bots.add(
         BotProfile(
           id: id,
           name: LocalizedText.same(name),
-          avatar: BotAvatarSpec(color, shape),
+          avatar: avatarSpec,
           description: LocalizedText.same(desc.isEmpty ? name : desc),
           roleTag: b['title'] is String && (b['title'] as String).isNotEmpty
               ? LocalizedText.same(b['title'] as String)
@@ -880,7 +888,7 @@ class LiveBackendService extends ChangeNotifier {
           pinned: false,
           working: runningBotIds.contains(id) || status == 'working' || status == 'running',
           model: b['model']?.toString() ?? '',
-          avatarUrl: avatarUrl,
+          avatarUrl: avatarSpec.avatarUrl,
           dmChannelId: dmId,
         ),
       );
@@ -1342,16 +1350,6 @@ class LiveBackendService extends ChangeNotifier {
     if (count >= 1000000) return '${(count / 1000000).toStringAsFixed(1)}M';
     if (count >= 1000) return '${(count / 1000).toStringAsFixed(1)}K';
     return '$count';
-  }
-
-  static BotAvatarShape _parseShape(String? raw, int fallbackIdx) {
-    final s = (raw ?? '').toLowerCase();
-    if (s.contains('bulb')) return BotAvatarShape.bulb;
-    if (s.contains('visor')) return BotAvatarShape.visor;
-    if (s.contains('round')) return BotAvatarShape.round;
-    if (s.contains('square')) return BotAvatarShape.square;
-    if (s.contains('capsule')) return BotAvatarShape.capsule;
-    return BotAvatarShape.values[fallbackIdx % BotAvatarShape.values.length];
   }
 
   static NeedsMeKind _parseNeedsMeKind(String raw) {
