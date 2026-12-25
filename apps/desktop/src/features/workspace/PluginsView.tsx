@@ -66,6 +66,7 @@ import { PLUGIN_CATEGORIES, categoryMeta } from "../plugins/pluginCategories";
 import { builtinPluginIcon } from "../plugins/pluginIcons";
 import { ConnectionPanel } from "../plugins/ConnectionPanel";
 import { DingTalkWorkspacePanel } from "../plugins/DingTalkWorkspacePanel";
+import { PluginToastContext, usePluginToast } from "../plugins/PluginToast";
 import {
   formatOnlineCount,
   isOnlineStatsCapped,
@@ -132,6 +133,7 @@ export function PluginsView({
   onUseRecipe,
 }: PluginsViewProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const { showToast, dismissToast, toastPortal, contextValue } = usePluginToast(locale);
   const [view, setView] = useState<PluginCenterView>(initialView);
   useEffect(() => {
     setView(initialView);
@@ -140,7 +142,6 @@ export function PluginsView({
   const [plugins, setPlugins] = useState<PluginItem[] | null>(null);
   const [skills, setSkills] = useState<PluginSkillSummary[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [focusSetup, setFocusSetup] = useState(false);
@@ -233,13 +234,13 @@ export function PluginsView({
   const mutate = async (key: string, action: () => Promise<unknown>) => {
     if (busy || enterprisePaused) return false;
     setBusy(key);
-    setActionError(null);
+    dismissToast();
     try {
       await action();
       await reload();
       return true;
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
       return false;
     } finally {
       setBusy(null);
@@ -949,7 +950,7 @@ export function PluginsView({
   const attentionCount = installedList.filter((p) => ATTENTION_STATES.has(p.connectionStatus ?? "")).length;
 
   return (
-    <>
+    <PluginToastContext.Provider value={contextValue}>
       <nav className="bs-settings-rail bs-plugin-rail" aria-label={t("pcTitle")}>
         <div className="bs-plugin-rail-brand">
           <span className="bs-plugin-rail-logo" aria-hidden="true">
@@ -1041,14 +1042,9 @@ export function PluginsView({
         </header>
 
         <div className="bs-settings-scroll bs-plugin-scroll">
-          {(enterprisePaused || actionError) && (
-            <div className="mb-4 space-y-2">
-              {enterprisePaused && <Banner tone="warning">{t("pcPaused")}</Banner>}
-              {actionError && (
-                <Banner tone="danger" onDismiss={() => setActionError(null)} dismissLabel={t("close")}>
-                  {actionError}
-                </Banner>
-              )}
+          {enterprisePaused && (
+            <div className="mb-4">
+              <Banner tone="warning">{t("pcPaused")}</Banner>
             </div>
           )}
           <div key={searching ? "search" : view} className="bs-settings-view-enter">
@@ -1112,11 +1108,9 @@ export function PluginsView({
         bridge={bridge}
         locale={locale}
         busy={busy === "online-install"}
-        installError={actionError}
         onOpenChange={(open) => {
           if (!open) {
             setOnlineSelected(null);
-            setActionError(null);
           }
         }}
         onInstall={async (target, values, confirmLocalPackage, platform) => {
@@ -1210,7 +1204,8 @@ export function PluginsView({
           }
         }}
       />
-    </>
+      {toastPortal}
+    </PluginToastContext.Provider>
   );
 }
 
@@ -2024,6 +2019,7 @@ function CustomConnectorModal({
   onSubmitComposio: (input: ConnectComposioInput) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const [tab, setTab] = useState<ConnectorTab>("mcp");
 
   // MCP fields (simple Name + URL by default; JSON mode optional)
@@ -2046,8 +2042,6 @@ function CustomConnectorModal({
   // Managed catalog config (.env auto-read + saved UI credentials)
   const [managedCfg, setManagedCfg] = useState<ManagedCatalogConfigView | null>(null);
   const [credSaving, setCredSaving] = useState(false);
-  const [credNotice, setCredNotice] = useState<string | null>(null);
-  const [credError, setCredError] = useState<string | null>(null);
 
   // Pipedream fields (credentials & guide default collapsed)
   const [pdCredOpen, setPdCredOpen] = useState(false);
@@ -2103,8 +2097,6 @@ function CustomConnectorModal({
     setOaHeaderName("X-API-Key");
     setOaSecret("");
     setOaAllowPrivate(false);
-    setCredNotice(null);
-    setCredError(null);
     setPdCredOpen(false);
     setPdGuideOpen(false);
     setPdAppSlug("");
@@ -2136,13 +2128,12 @@ function CustomConnectorModal({
   const handleClearPipedreamCreds = async () => {
     if (!api?.saveManagedCatalogConfig) return;
     setCredSaving(true);
-    setCredError(null);
-    setCredNotice(null);
+    dismissToast();
     try {
       const next = await api.saveManagedCatalogConfig({ pipedream: { clear: true } });
       applyManagedConfig(next);
     } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
     } finally {
       setCredSaving(false);
     }
@@ -2151,12 +2142,12 @@ function CustomConnectorModal({
   const handleSearchPipedreamApps = async () => {
     if (!api?.listPipedreamApps) return;
     setPdSearching(true);
-    setCredError(null);
+    dismissToast();
     try {
       const apps = await api.listPipedreamApps(pdSearch);
       setPdApps(apps);
     } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
     } finally {
       setPdSearching(false);
     }
@@ -2165,16 +2156,15 @@ function CustomConnectorModal({
   const handlePipedreamBrowserAuth = async () => {
     if (!api?.createPipedreamConnectToken) return;
     setPdAuthBusy(true);
-    setCredError(null);
-    setCredNotice(null);
+    dismissToast();
     try {
       const res = await api.createPipedreamConnectToken(pdAppSlug.trim() || undefined);
       if (res.connectLinkUrl) {
         openExternal(res.connectLinkUrl);
-        setCredNotice(t("pcPipedreamAuthOpened"));
+        showToast("info", t("pcPipedreamAuthOpened"));
       }
     } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
     } finally {
       setPdAuthBusy(false);
     }
@@ -2183,13 +2173,12 @@ function CustomConnectorModal({
   const handleClearComposioCreds = async () => {
     if (!api?.saveManagedCatalogConfig) return;
     setCredSaving(true);
-    setCredError(null);
-    setCredNotice(null);
+    dismissToast();
     try {
       const next = await api.saveManagedCatalogConfig({ composio: { clear: true } });
       applyManagedConfig(next);
     } catch (err) {
-      setCredError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
     } finally {
       setCredSaving(false);
     }
@@ -2346,8 +2335,6 @@ function CustomConnectorModal({
             value={tab}
             onChange={(next) => {
               setTab(next);
-              setCredError(null);
-              setCredNotice(null);
             }}
             options={[
               { value: "mcp", label: t("pcConnectorTabMcp") },
@@ -2366,17 +2353,6 @@ function CustomConnectorModal({
             </button>
           </Tooltip>
         </div>
-
-        {credError && (
-          <Banner tone="danger" onDismiss={() => setCredError(null)} dismissLabel={t("close")}>
-            {credError}
-          </Banner>
-        )}
-        {credNotice && (
-          <Banner tone="info" onDismiss={() => setCredNotice(null)} dismissLabel={t("close")}>
-            {credNotice}
-          </Banner>
-        )}
 
         {tab === "mcp" && (
           <div className="space-y-3">
@@ -2826,6 +2802,7 @@ function CustomConnectorModal({
           </div>
         )}
       </div>
+      {toastPortal}
     </Modal>
   );
 }
@@ -2881,7 +2858,6 @@ function OnlineAppInstallModal({
   bridge,
   locale,
   busy,
-  installError,
   onOpenChange,
   onInstall,
 }: {
@@ -2890,7 +2866,6 @@ function OnlineAppInstallModal({
   bridge?: HostBridge;
   locale: Locale;
   busy: boolean;
-  installError?: string | null;
   onOpenChange: (open: boolean) => void;
   onInstall: (
     app: OnlineDirectoryApp,
@@ -2900,11 +2875,10 @@ function OnlineAppInstallModal({
   ) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const [values, setValues] = useState<Record<string, string>>({});
   const [confirmLocal, setConfirmLocal] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
-  const [oauthNotice, setOauthNotice] = useState<string | null>(null);
-  const [oauthError, setOauthError] = useState<string | null>(null);
   // ModelScope list cards only carry display data; the install recipe comes from the detail call.
   const [resolved, setResolved] = useState<OnlineDirectoryApp | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -2917,8 +2891,6 @@ function OnlineAppInstallModal({
 
   useEffect(() => {
     setConfirmLocal(false);
-    setOauthNotice(null);
-    setOauthError(null);
     setResolved(null);
     setDetailError(null);
     setValues(listApp ? onlineFieldDefaults(listApp) : {});
@@ -2989,8 +2961,7 @@ function OnlineAppInstallModal({
 
   const handleOAuthLogin = async () => {
     setOauthBusy(true);
-    setOauthError(null);
-    setOauthNotice(null);
+    dismissToast();
     try {
       if (platformMissing && platformPayload && api?.saveManagedCatalogConfig) {
         const updated = await api.saveManagedCatalogConfig(platformPayload);
@@ -3000,7 +2971,7 @@ function OnlineAppInstallModal({
         const res = await api.createPipedreamConnectToken(app.appSlug ?? undefined);
         if (res.connectLinkUrl) {
           openExternal(res.connectLinkUrl);
-          setOauthNotice(t("pcOnlineOAuthOpened"));
+          showToast("info", t("pcOnlineOAuthOpened"));
         }
       } else if (
         app.installKind === "composio_oauth" &&
@@ -3010,14 +2981,14 @@ function OnlineAppInstallModal({
         const res = await api.initiateComposioConnection(app.appSlug);
         if (res.redirectUrl) {
           openExternal(res.redirectUrl);
-          setOauthNotice(t("pcOnlineOAuthOpened"));
+          showToast("info", t("pcOnlineOAuthOpened"));
         }
       } else if (app.websiteUrl) {
         openExternal(app.websiteUrl);
-        setOauthNotice(t("pcOnlineOAuthOpened"));
+        showToast("info", t("pcOnlineOAuthOpened"));
       }
     } catch (err) {
-      setOauthError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
     } finally {
       setOauthBusy(false);
     }
@@ -3155,11 +3126,6 @@ function OnlineAppInstallModal({
 
           <div className="bs-plugin-detail-scroll">
             <div className="bs-plugin-detail-inner">
-              {installError && (
-                <Banner tone="danger" data-testid="online-install-error">
-                  {installError}
-                </Banner>
-              )}
               <div className="bs-plugin-detail-hero">
                 <div className="flex items-start gap-4 min-w-0 flex-1">
                   <OnlineAppIcon app={app} size="lg" />
@@ -3217,21 +3183,6 @@ function OnlineAppInstallModal({
                 <div className="mt-4">
                   <Banner tone="info" data-testid="online-app-unsupported">
                     {t("pcOnlineUnsupportedNote")}
-                  </Banner>
-                </div>
-              )}
-
-              {oauthError && (
-                <div className="mt-4">
-                  <Banner tone="danger" onDismiss={() => setOauthError(null)} dismissLabel={t("close")}>
-                    {oauthError}
-                  </Banner>
-                </div>
-              )}
-              {oauthNotice && (
-                <div className="mt-4">
-                  <Banner tone="info" onDismiss={() => setOauthNotice(null)} dismissLabel={t("close")}>
-                    {oauthNotice}
                   </Banner>
                 </div>
               )}
@@ -3364,6 +3315,7 @@ function OnlineAppInstallModal({
               </DetailSection>
             </div>
           </div>
+          {toastPortal}
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
