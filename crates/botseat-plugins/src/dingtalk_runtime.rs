@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -21,9 +21,15 @@ use uuid::Uuid;
 pub const DINGTALK_CLI_ACCESS_DOC_URL: &str = "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli#admin-enable-cli-access-for-your-organization";
 
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
-const STATUS_CACHE_WINDOW: Duration = Duration::from_secs(5);
+/// Cache healthy DWS account status for 10 minutes; explicit `?force=1` bypasses this cache.
+const STATUS_CACHE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Keep transient error/unknown status cached briefly so repeated opens do not hammer failing scripts.
+const ERROR_STATUS_CACHE_WINDOW: Duration = Duration::from_secs(30);
+/// Cache GitHub update checks separately for 6 hours so normal status refreshes stay fast.
+const UPDATE_CHECK_CACHE_WINDOW: Duration = Duration::from_secs(6 * 60 * 60);
+const STATUS_CACHE_FILE_NAME: &str = "status-cache.json";
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
-const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const INSTALL_OR_UPGRADE_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(26 * 60);
 
@@ -321,6 +327,27 @@ pub fn failure_message(output: &str) -> String {
     redacted.chars().take(1000).collect()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatusCacheFile {
+    status: DingTalkStatus,
+    checked_at_epoch_secs: u64,
+    #[serde(default)]
+    update_checked_at_epoch_secs: Option<u64>,
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn instant_from_epoch_secs(epoch_secs: u64) -> Option<Instant> {
+    let age = now_epoch_secs().saturating_sub(epoch_secs);
+    Instant::now().checked_sub(Duration::from_secs(age))
+}
+
 struct RuntimeInner {
     state: DingTalkStatus,
     operation: Option<DingTalkOperation>,
@@ -330,6 +357,11 @@ struct RuntimeInner {
     prompt_text: String,
     auth_output: String,
     checked_at: Option<Instant>,
+    checked_at_epoch_secs: Option<u64>,
+    update_checked_at: Option<Instant>,
+    update_checked_at_epoch_secs: Option<u64>,
+    has_cached_state: bool,
+    background_refreshing: bool,
 }
 
 impl RuntimeInner {
@@ -343,7 +375,39 @@ impl RuntimeInner {
             prompt_text: String::new(),
             auth_output: String::new(),
             checked_at: None,
+            checked_at_epoch_secs: None,
+            update_checked_at: None,
+            update_checked_at_epoch_secs: None,
+            has_cached_state: false,
+            background_refreshing: false,
         }
+    }
+
+    fn from_cache_file(cache: StatusCacheFile) -> Self {
+        let mut inner = Self::new();
+        let mut status = cache.status;
+        status.operation = None;
+        inner.state = status;
+        inner.checked_at_epoch_secs = Some(cache.checked_at_epoch_secs);
+        inner.checked_at = instant_from_epoch_secs(cache.checked_at_epoch_secs);
+        inner.update_checked_at_epoch_secs = cache.update_checked_at_epoch_secs;
+        inner.update_checked_at = cache
+            .update_checked_at_epoch_secs
+            .and_then(instant_from_epoch_secs);
+        inner.has_cached_state = true;
+        inner
+    }
+
+    fn is_cache_fresh(&self) -> bool {
+        let Some(checked_at) = self.checked_at else {
+            return false;
+        };
+        let ttl = if self.state.connection == "unknown" || self.state.error.is_some() {
+            ERROR_STATUS_CACHE_WINDOW
+        } else {
+            STATUS_CACHE_WINDOW
+        };
+        checked_at.elapsed() < ttl
     }
 
     fn snapshot(&self) -> DingTalkStatus {
@@ -366,11 +430,54 @@ pub struct DingTalkRuntime {
 impl DingTalkRuntime {
     pub fn new(agent_data_root: impl Into<PathBuf>) -> Self {
         let state_dir = agent_data_root.into();
+        let cache_path = state_dir.join(STATUS_CACHE_FILE_NAME);
+        let initial = std::fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<StatusCacheFile>(&raw).ok())
+            .map(RuntimeInner::from_cache_file)
+            .unwrap_or_else(RuntimeInner::new);
         Self {
             packages_dir: state_dir.join("dingtalk-packages"),
             state_dir,
-            inner: Arc::new(Mutex::new(RuntimeInner::new())),
+            inner: Arc::new(Mutex::new(initial)),
             inspect_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Return the last cached DWS status snapshot without spawning any subprocesses.
+    pub fn cached_status(&self) -> Option<DingTalkStatus> {
+        let guard = self.inner.lock().expect("dingtalk inner");
+        guard.has_cached_state.then(|| guard.snapshot())
+    }
+
+    /// Clear in-memory and on-disk status cache (for example after `dws auth logout`).
+    pub fn invalidate_cache(&self) {
+        {
+            let mut guard = self.inner.lock().expect("dingtalk inner");
+            guard.checked_at = None;
+            guard.checked_at_epoch_secs = None;
+            guard.has_cached_state = false;
+            guard.state = DingTalkStatus::default();
+        }
+        let _ = std::fs::remove_file(self.state_dir.join(STATUS_CACHE_FILE_NAME));
+    }
+
+    async fn persist_cache(&self, cache: StatusCacheFile) {
+        let path = self.state_dir.join(STATUS_CACHE_FILE_NAME);
+        let tmp_path = self.state_dir.join(format!(
+            ".{STATUS_CACHE_FILE_NAME}.{}.tmp",
+            Uuid::new_v4().simple()
+        ));
+        let Ok(payload) = serde_json::to_vec(&cache) else {
+            return;
+        };
+        if tokio::fs::create_dir_all(&self.state_dir).await.is_err() {
+            return;
+        }
+        if tokio::fs::write(&tmp_path, payload).await.is_ok()
+            && tokio::fs::rename(&tmp_path, &path).await.is_err()
+        {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
         }
     }
 
@@ -389,6 +496,13 @@ impl DingTalkRuntime {
         for (rel, content) in package_files {
             validate_rel_path(rel)?;
             let target = self.packages_dir.join(rel);
+            if tokio::fs::read(&target)
+                .await
+                .ok()
+                .is_some_and(|existing| existing == content.as_bytes())
+            {
+                continue;
+            }
             if let Some(parent) = target.parent() {
                 tokio::fs::create_dir_all(parent)
                     .await
@@ -419,19 +533,95 @@ impl DingTalkRuntime {
                     .operation
                     .as_ref()
                     .is_some_and(|op| op.status == "running")
-                    || guard
-                        .checked_at
-                        .is_some_and(|t| t.elapsed() < STATUS_CACHE_WINDOW))
+                    || guard.is_cache_fresh())
             {
                 return guard.snapshot();
             }
         }
 
+        // Stale-while-revalidate: when a non-forced check has a previously cached status
+        // (for example loaded from disk after restart or older than STATUS_CACHE_WINDOW),
+        // return the cached snapshot immediately and refresh once in the background.
+        if !force {
+            let stale_snapshot = {
+                let mut guard = self.inner.lock().expect("dingtalk inner");
+                if guard.has_cached_state && !guard.is_cache_fresh() {
+                    let should_spawn = !guard.background_refreshing;
+                    if should_spawn {
+                        guard.background_refreshing = true;
+                    }
+                    Some((guard.snapshot(), should_spawn))
+                } else {
+                    None
+                }
+            };
+            if let Some((snapshot, should_spawn)) = stale_snapshot {
+                if should_spawn {
+                    let runtime = self.clone();
+                    let files = package_files.clone();
+                    tokio::spawn(async move {
+                        let _guard = runtime.inspect_lock.lock().await;
+                        let needs_refresh = {
+                            let inner = runtime.inner.lock().expect("dingtalk inner");
+                            !inner.is_cache_fresh()
+                                && inner
+                                    .operation
+                                    .as_ref()
+                                    .is_none_or(|op| op.status != "running")
+                        };
+                        if needs_refresh {
+                            let _ = runtime.inspect(&files, false).await;
+                        }
+                        let mut inner = runtime.inner.lock().expect("dingtalk inner");
+                        inner.background_refreshing = false;
+                    });
+                }
+                return snapshot;
+            }
+        }
+
         let _inspect_guard = self.inspect_lock.lock().await;
-        self.inspect(package_files).await
+        if !force {
+            let guard = self.inner.lock().expect("dingtalk inner");
+            if guard
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.status == "running")
+                || guard.is_cache_fresh()
+            {
+                return guard.snapshot();
+            }
+        }
+        self.inspect(package_files, force).await
     }
 
-    async fn inspect(&self, package_files: &BTreeMap<String, String>) -> DingTalkStatus {
+    async fn inspect(
+        &self,
+        package_files: &BTreeMap<String, String>,
+        force: bool,
+    ) -> DingTalkStatus {
+        let cached_update = if !force {
+            let guard = self.inner.lock().expect("dingtalk inner");
+            if guard
+                .update_checked_at
+                .is_some_and(|t| t.elapsed() < UPDATE_CHECK_CACHE_WINDOW)
+                && guard.state.installed
+            {
+                Some((
+                    guard.state.version.clone(),
+                    guard.state.latest_version.clone(),
+                    guard.state.update_available,
+                    guard.state.update_check.clone(),
+                    guard.state.update_error.clone(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut update_checked_now = false;
         let next_state = match self.materialize_scripts(package_files).await {
             Ok(scripts) => {
                 let binary = run_script(
@@ -463,30 +653,54 @@ impl DingTalkRuntime {
                         }
                     }
                     Ok(_) => {
-                        let ver = run_script(
-                            &scripts.join("dws.sh"),
-                            &["--version"],
-                            &self.state_dir,
-                            true,
-                            DEFAULT_CMD_TIMEOUT,
-                        )
-                        .await;
-                        let auth = run_script(
-                            &scripts.join("dws-status.sh"),
-                            &[],
-                            &self.state_dir,
-                            true,
-                            DEFAULT_CMD_TIMEOUT,
-                        )
-                        .await;
-                        let upd = run_script(
-                            &scripts.join("dws.sh"),
-                            &["upgrade", "--check", "--format", "json"],
-                            &self.state_dir,
-                            false,
-                            UPDATE_CHECK_TIMEOUT,
-                        )
-                        .await;
+                        let ver_script = scripts.join("dws.sh");
+                        let auth_script = scripts.join("dws-status.sh");
+                        let need_update_check = cached_update.is_none();
+                        let (ver, auth, upd_opt) = if need_update_check {
+                            update_checked_now = true;
+                            let (ver, auth, upd) = tokio::join!(
+                                run_script(
+                                    &ver_script,
+                                    &["--version"],
+                                    &self.state_dir,
+                                    true,
+                                    DEFAULT_CMD_TIMEOUT,
+                                ),
+                                run_script(
+                                    &auth_script,
+                                    &[],
+                                    &self.state_dir,
+                                    true,
+                                    DEFAULT_CMD_TIMEOUT,
+                                ),
+                                run_script(
+                                    &ver_script,
+                                    &["upgrade", "--check", "--format", "json"],
+                                    &self.state_dir,
+                                    false,
+                                    UPDATE_CHECK_TIMEOUT,
+                                )
+                            );
+                            (ver, auth, Some(upd))
+                        } else {
+                            let (ver, auth) = tokio::join!(
+                                run_script(
+                                    &ver_script,
+                                    &["--version"],
+                                    &self.state_dir,
+                                    true,
+                                    DEFAULT_CMD_TIMEOUT,
+                                ),
+                                run_script(
+                                    &auth_script,
+                                    &[],
+                                    &self.state_dir,
+                                    true,
+                                    DEFAULT_CMD_TIMEOUT,
+                                )
+                            );
+                            (ver, auth, None)
+                        };
 
                         let version_str = ver.ok().and_then(|r| {
                             VERSION_RE
@@ -538,40 +752,89 @@ impl DingTalkRuntime {
                             None
                         };
 
-                        let (upd_code, upd_stdout) = match upd {
-                            Ok(r) => (r.code, r.stdout),
-                            Err(_) => (Some(1), String::new()),
-                        };
-                        let upd_status = if upd_code == Some(0) {
-                            update_status_from_output(&upd_stdout)
-                        } else {
-                            None
-                        };
+                        let (latest_version, update_available, update_check, update_error) =
+                            if let Some(upd) = upd_opt {
+                                let (upd_code, upd_stdout) = match upd {
+                                    Ok(r) => (r.code, r.stdout),
+                                    Err(_) => (Some(1), String::new()),
+                                };
+                                let upd_status = if upd_code == Some(0) {
+                                    update_status_from_output(&upd_stdout)
+                                } else {
+                                    None
+                                };
+                                (
+                                    upd_status.as_ref().map(|u| u.latest_version.clone()),
+                                    upd_status.as_ref().is_some_and(|u| u.update_available),
+                                    upd_status
+                                        .as_ref()
+                                        .map(|u| u.update_check.clone())
+                                        .unwrap_or_else(|| "unavailable".to_owned()),
+                                    if upd_status.is_none() && upd_code != Some(0) {
+                                        Some("Could not check for a newer DWS version.".to_owned())
+                                    } else {
+                                        None
+                                    },
+                                )
+                            } else if let Some((
+                                prev_ver,
+                                prev_latest,
+                                prev_avail,
+                                prev_check,
+                                prev_err,
+                            )) = cached_update
+                                && prev_ver == version_str
+                            {
+                                (prev_latest, prev_avail, prev_check, prev_err)
+                            } else {
+                                update_checked_now = true;
+                                let upd = run_script(
+                                    &ver_script,
+                                    &["upgrade", "--check", "--format", "json"],
+                                    &self.state_dir,
+                                    false,
+                                    UPDATE_CHECK_TIMEOUT,
+                                )
+                                .await;
+                                let (upd_code, upd_stdout) = match upd {
+                                    Ok(r) => (r.code, r.stdout),
+                                    Err(_) => (Some(1), String::new()),
+                                };
+                                let upd_status = if upd_code == Some(0) {
+                                    update_status_from_output(&upd_stdout)
+                                } else {
+                                    None
+                                };
+                                (
+                                    upd_status.as_ref().map(|u| u.latest_version.clone()),
+                                    upd_status.as_ref().is_some_and(|u| u.update_available),
+                                    upd_status
+                                        .as_ref()
+                                        .map(|u| u.update_check.clone())
+                                        .unwrap_or_else(|| "unavailable".to_owned()),
+                                    if upd_status.is_none() && upd_code != Some(0) {
+                                        Some("Could not check for a newer DWS version.".to_owned())
+                                    } else {
+                                        None
+                                    },
+                                )
+                            };
 
                         DingTalkStatus {
                             computer: "bot".to_owned(),
                             installed: true,
                             version: version_str,
                             connection,
-                            latest_version: upd_status.as_ref().map(|u| u.latest_version.clone()),
-                            update_available: upd_status
-                                .as_ref()
-                                .is_some_and(|u| u.update_available),
-                            update_check: upd_status
-                                .as_ref()
-                                .map(|u| u.update_check.clone())
-                                .unwrap_or_else(|| "unavailable".to_owned()),
+                            latest_version,
+                            update_available,
+                            update_check,
                             account,
                             error: if auth_code != Some(0) {
                                 Some(failure_message(&format!("{auth_out}{auth_err}")))
                             } else {
                                 None
                             },
-                            update_error: if upd_status.is_none() && upd_code != Some(0) {
-                                Some("Could not check for a newer DWS version.".to_owned())
-                            } else {
-                                None
-                            },
+                            update_error,
                             operation: None,
                         }
                     }
@@ -589,10 +852,37 @@ impl DingTalkRuntime {
             },
         };
 
-        let mut guard = self.inner.lock().expect("dingtalk inner");
-        guard.state = next_state;
-        guard.checked_at = Some(Instant::now());
-        guard.snapshot()
+        let now_instant = Instant::now();
+        let now_secs = now_epoch_secs();
+        let (snapshot, cache_to_persist) = {
+            let mut guard = self.inner.lock().expect("dingtalk inner");
+            guard.state = next_state;
+            guard.checked_at = Some(now_instant);
+            guard.checked_at_epoch_secs = Some(now_secs);
+            guard.has_cached_state = true;
+            if update_checked_now {
+                guard.update_checked_at = Some(now_instant);
+                guard.update_checked_at_epoch_secs = Some(now_secs);
+            }
+            let persist = if guard.state.connection == "connected"
+                || (guard.state.connection == "disconnected" && guard.state.error.is_none())
+            {
+                let mut persisted_status = guard.state.clone();
+                persisted_status.operation = None;
+                Some(StatusCacheFile {
+                    status: persisted_status,
+                    checked_at_epoch_secs: now_secs,
+                    update_checked_at_epoch_secs: guard.update_checked_at_epoch_secs,
+                })
+            } else {
+                None
+            };
+            (guard.snapshot(), persist)
+        };
+        if let Some(cache) = cache_to_persist {
+            self.persist_cache(cache).await;
+        }
+        snapshot
     }
 
     pub async fn action(
@@ -1010,6 +1300,13 @@ impl DingTalkRuntime {
             .take(32_768)
             .collect::<String>();
         let ok = out.code == Some(0);
+        if args.first().is_some_and(|a| a.eq_ignore_ascii_case("auth"))
+            && args
+                .get(1)
+                .is_some_and(|a| !a.eq_ignore_ascii_case("status"))
+        {
+            self.invalidate_cache();
+        }
 
         Ok(serde_json::json!({
             "ok": ok,
@@ -1344,5 +1641,98 @@ Enter a number between 0 and 2: ";
             }
         }
         assert!(connected, "authenticate should transition to connected");
+    }
+
+    #[tokio::test]
+    async fn status_is_cached_in_memory_and_persisted_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counter_file = tmp.path().join("status-calls.log");
+        let cf = counter_file.display().to_string();
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "skills/dingtalk-setup/scripts/ensure-dws.sh".to_owned(),
+            "#!/usr/bin/env bash\necho /mock/dws\nexit 0\n".to_owned(),
+        );
+        files.insert(
+            "skills/dingtalk-setup/scripts/dws.sh".to_owned(),
+            "#!/usr/bin/env bash\n\
+             if [[ \"$1\" == \"--version\" ]]; then echo 'dws version v1.0.68 (abc)'; exit 0; fi\n\
+             if [[ \"$1\" == \"upgrade\" ]]; then echo '{\"latest_version\":\"v1.0.74\",\"needs_upgrade\":true}'; exit 0; fi\n\
+             if [[ \"$1\" == \"auth\" && \"$2\" == \"logout\" ]]; then echo '{\"ok\":true}'; exit 0; fi\n\
+             exit 0\n"
+                .to_owned(),
+        );
+        files.insert(
+            "skills/dingtalk-setup/scripts/dws-status.sh".to_owned(),
+            format!(
+                "#!/usr/bin/env bash\n\
+                 echo 1 >> \"{cf}\"\n\
+                 echo '{{\"authenticated\":true,\"token_valid\":true,\"user_name\":\"Zhang\",\"corp_name\":\"Acme\"}}'\n"
+            ),
+        );
+
+        let rt = DingTalkRuntime::new(tmp.path());
+        assert!(rt.cached_status().is_none());
+
+        // First status call inspects scripts once and populates cache + disk file.
+        let s1 = rt.status(&files, false).await;
+        assert_eq!(s1.connection, "connected");
+        assert_eq!(s1.account.as_ref().unwrap().user_name, "Zhang");
+        assert_eq!(
+            std::fs::read_to_string(&counter_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Second non-forced call hits memory cache without running scripts.
+        let s2 = rt.status(&files, false).await;
+        assert_eq!(s2.connection, "connected");
+        assert_eq!(
+            std::fs::read_to_string(&counter_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // New runtime instance loads persisted disk cache immediately without running scripts.
+        let rt_restarted = DingTalkRuntime::new(tmp.path());
+        let cached = rt_restarted
+            .cached_status()
+            .expect("disk cache should be restored on startup");
+        assert_eq!(cached.connection, "connected");
+        assert_eq!(cached.account.as_ref().unwrap().user_name, "Zhang");
+
+        let s3 = rt_restarted.status(&files, false).await;
+        assert_eq!(s3.connection, "connected");
+        assert_eq!(
+            std::fs::read_to_string(&counter_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Forced refresh bypasses cache and runs scripts again.
+        let s4 = rt_restarted.status(&files, true).await;
+        assert_eq!(s4.connection, "connected");
+        assert_eq!(
+            std::fs::read_to_string(&counter_file)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+
+        // Running `dws auth logout` invalidates both memory and disk cache.
+        let _ = rt_restarted
+            .exec_dws(&files, &["auth".to_owned(), "logout".to_owned()])
+            .await
+            .unwrap();
+        assert!(rt_restarted.cached_status().is_none());
+        assert!(DingTalkRuntime::new(tmp.path()).cached_status().is_none());
     }
 }
