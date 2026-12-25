@@ -100,6 +100,8 @@ pub struct RawPluginEvent {
     #[serde(default)]
     pub actor: Option<String>,
     #[serde(default)]
+    pub actor_aliases: Vec<String>,
+    #[serde(default)]
     pub authenticated_user: Option<bool>,
     #[serde(default)]
     pub text: Option<String>,
@@ -370,6 +372,7 @@ impl PluginEventPoller {
                 "resourceId": raw_ev.resource_id,
                 "channel": raw_ev.channel.clone().or_else(|| conn_inbox.clone()),
                 "actor": raw_ev.actor,
+                "actorAliases": raw_ev.actor_aliases,
                 "messageId": raw_ev.message_id,
                 "authenticatedUser": raw_ev.authenticated_user,
                 "text": raw_ev.text,
@@ -627,6 +630,7 @@ fn matches_plugin_trigger(
             event_type: &ev.event_type,
             resource_id: ev.resource_id.as_deref(),
             actor: ev.actor.as_deref(),
+            actor_aliases: &ev.actor_aliases,
         },
     )
 }

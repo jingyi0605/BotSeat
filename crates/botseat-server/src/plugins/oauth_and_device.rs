@@ -1251,9 +1251,31 @@ async fn drive_live_persistent_device_link(
             // `finish_link` is invoked in the background. Kick off `finish_tool` immediately so
             // the desktop 2-second `poll` loop converges to `ready` once approved on the phone.
             if conn.plugin_key == "signal" {
-                let _ = transport
+                match transport
                     .call_tool(&dl_def.finish_tool, json!({ "sessionId": sid }))
-                    .await;
+                    .await
+                {
+                    Ok(res) if !res.is_error => {}
+                    Ok(res) => {
+                        let _ = transport
+                            .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                            .await;
+                        let msg = res
+                            .content
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|i| i.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Failed to start awaiting Signal device approval");
+                        return Err(ApiError::unavailable("plugin_device_link_failed", msg));
+                    }
+                    Err(err) => {
+                        let _ = transport
+                            .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                            .await;
+                        return Err(ApiError::from(err.to_core_error()));
+                    }
+                }
             }
             let qr = start_payload
                 .get("qrCodeDataUrl")

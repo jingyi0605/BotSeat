@@ -374,10 +374,10 @@ pub async fn dispatch_signal_tool(
 
     let text = serde_json::to_string(&result_val)
         .map_err(|e| CoreError::unavailable("signal_serialize_error", e.to_string()))?;
-    if text.len() > MAX_SIGNAL_TOOL_RESPONSE_CHARS {
+    if text.chars().count() > MAX_SIGNAL_TOOL_RESPONSE_CHARS {
         return Err(CoreError::validation(
             "signal_response_too_large",
-            "Result exceeds this connector's 75,000-character encoded response limit. Reduce page size or fetch a smaller attachment.",
+            "Encoded response exceeds the 75,000-character limit; request a smaller page or attachment.",
         ));
     }
     Ok(json!({

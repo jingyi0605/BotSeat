@@ -69,7 +69,9 @@ flowchart LR
 1. **事件来源与入队条件（严格防误唤醒）**：
    - 仅当 `SignalStore::capture(params)` 收到一条**新到达的他人普通消息**时才向 `SignalInboundEvents` 写入事件：
      - 信封归属必须匹配当前绑定账号（`account.aci` 或 `account.number`）；
-     - **排除**本人发出的同步消息（`envelope.syncMessage.sentMessage` 仍写入 `SignalStore` 供 `list_messages` 查阅，但**不**产生 `message.received` 唤醒事件）；
+     - **排除**本人发出的同步消息（`envelope.syncMessage.sentMessage`）以及本人发出的 Note-to-Self 普通消息（`sender == account.aci`，含 `notifySelf: true`）：均仍写入 `SignalStore` 供 `list_messages` 查阅，但**绝不**产生 `message.received` 唤醒事件以防止自循环；
+     - **顺序与可重放性**：所有 `receive` 信封经单一 FIFO 有序通道串行处理；先基于候选副本 `stage_capture` 并先写入 `SignalInboundEvents`（持久化先于内存变更），再将 `store.json` 经 `spawn_blocking` 原子提交；若出站队列写入失败，记录脱敏告警且不提交 `store.json`，保证重放可完整恢复；`close()` 时先排空待处理入站队列再关闭；
+     - **损坏备份与过期游标自愈**：若 `inbound-events.json` 损坏则自动备份为 `inbound-events.json.corrupt-<ts>` 后开启新纪元；若 PG 持有高于本地 `last_seq` 的旧游标（`after_seq > last_seq`），绝不删除新入队条目，直接从 `0` 投递并返回新游标（依赖 PG 去重键保证幂等）。
      - **排除**编辑消息（`editMessage`）、撤回/管理员删除（`remoteDelete` / `adminDelete` / `deleteForMe`）、回执/输入状态/表情反应/动态/头像/贴纸、配置变更事件（`isExpirationUpdate` / `isEndSession` / `isProfileKeyUpdate`）；
      - **排除**阅后即焚（`expiresInSeconds > 0`）与单次查看（`viewOnce == true`）消息；
      - 必须包含非空正文或至少一个有效附件（无正文但有附件时合成 `[attachment]` 或 `[attachment: <filename>]` 预览文本，统一截断至 2,000 字符）；
@@ -79,6 +81,7 @@ flowchart LR
    - `kind`：`"message.received"`
    - `resourceId`：规范化 `chat`——私聊为 `"contact:<canonical_sender>"`，群聊为 `"group:<groupId>"`
    - `actor`：规范化发送者标识 `<canonical_sender>`（优先 ACI UUID，缺失时回退 E.164 号码；本人号码规范化为自身 ACI）
+   - `actorAliases`：当信封同时携带 ACI 与 E.164 手机号时附加另一侧已验证标识，使 `actors` 同时支持按 ACI 或按手机号精确匹配
    - `messageId`：同 `id`
    - `text`：截断至 2,000 字符的正文或附件占位文本
    - `occurredAt`：由消息毫秒时间戳转换的 RFC3339 UTC 时间
@@ -105,9 +108,13 @@ flowchart LR
      - `LIBSIGNAL`（`optional: true`）：`exquo/signal-libs-build` `libsignal_jni.so v0.106.1`（`linux-x64` / `linux-arm64` 各自锁定精确 URL、字节数与 SHA-256；macOS 直接使用 `signal-cli` JAR 内置 `libsignal_jni.dylib`）
    - 复用 `Spec 010.6` 的 `ManagedRuntimeCache` 在 `<BOTSEAT_PLUGIN_STATE_DIR>/_runtime/managed/` 下载、校验、防路径穿越解压并缓存，启动子进程时注入 `BOTSEAT_RUNTIME_SIGNAL_CLI`、`BOTSEAT_RUNTIME_JAVA`、`BOTSEAT_RUNTIME_LIBSIGNAL`；
    - 同时支持 `SIGNAL_CLI_PATH`（绝对路径）覆盖，供单元测试、临时 PG17 集成测试或自定义环境使用；若通过 `restore_persisted()` 独立拉起而未预注入环境变量，连接器自动调用 `ManagedRuntimeCache` 解析缓存资产。
-   - **不复制原版 GPLv3 Java 补丁**：直接运行未修改的上游 `signal-cli v0.14.10`（JVM `bin/signal-cli` 或 `JAVA` + `lib/*` 启动 `org.asamk.signal.Main`）。原生支持 `remoteDelete`、`adminDelete`、编辑链与普通消息接收；本地存储同时防御性支持 `deleteForMe` 结构（若未来上游原生输出即自动生效），但不在仓库中夹带或复制 GPLv3 修改源码。
+   - **运行平台与默认 `alpine:3.21` 容器边界（显式快速失败）**：
+     - 上游 `OpenJDK25U-jre_*_linux_hotspot` 与 `exquo/signal-libs-build` `libsignal_jni.so` 均为 glibc 动态链接产物，**不能在默认的 `alpine:3.21`（musl）`botseat-worker` 容器中开箱运行**；
+     - 在 Server `resolve_plugin_runtime_env`、Worker `resolve_worker_plugin_runtime_env` 及连接器 `resolve_signal_launch_spec` 均在下载 ~198 MB 资产**之前**调用 `ensure_signal_host_compatible` 检测系统 glibc 动态链接器（`/lib64/ld-linux-x86-64.so.2` 等）；若为无 glibc 的 musl 容器且未设置自定义 `SIGNAL_CLI_PATH`，立即返回结构化错误码 `signal_glibc_required` 并向前端/状态透出清晰指引（提示运行在 glibc Linux、macOS `darwin-arm64` 或配置兼容 `SIGNAL_CLI_PATH`）；
+     - 目前实机下载与启动已在 `darwin-arm64` 完成验证；glibc Linux（`linux-x64` / `linux-arm64`）尚未在真实 Linux 宿主机实测。
+   - **缓存性能与回收**：`ManagedRuntimeCache` 增加进程内 `(len, mtime)` 校验记忆（避免每次轮询/调用重复哈希 ~10–30 MB 二进制）及单飞下载锁（合并并发冷下载）；卸载插件时清理不再被其他已安装插件引用的 `_runtime/managed/<hash>` 缓存目录。
 2. **许可证与第三方声明**：
-   - 在 `crates/botseat-plugins/plugins/signal/` 随包附带 `NOTICE.md`、`THIRD-PARTY-NOTICES.md`、`release.json`、`skills/signal/SKILL.md` 及 `locales/{en,zh-CN}.json`，明确标注 BotSeat 自研连接器与上游 GPLv3 (`signal-cli`)、GPLv2+CE (Temurin JRE)、AGPLv3 (`libsignal`) 及 MIT/Apache-2.0 (`qrcode`/`flate2`) 的独立边界。
+   - 在 `crates/botseat-plugins/plugins/signal/` 随包附带 `NOTICE.md`、`THIRD-PARTY-NOTICES.md`、`release.json`、`skills/signal/SKILL.md` 及 `locales/{en,zh-CN}.json`，并同步打入 `docker/worker.Dockerfile` 的 `/usr/share/botseat/licenses/signal/`。
 
 ### 2.4 模块职责
 
@@ -312,7 +319,7 @@ flowchart LR
 
 - 本机环境未配置可用于实机测试的真实手机 Signal 账号，涉及真机扫码授权、真实 Signal 网络投递与真机新消息推送的端到端项将标记 `BLOCKED`，待提供真实测试账号后补测。
 - 上游未修改版 `signal-cli v0.14.10` 原生支持 `remoteDelete` 与 `adminDelete`，但不主动投射 `syncMessage.deleteForMe`；已在需求与设计文档中明确记录。
-- Alpine musl Linux 容器中运行 glibc 链接的 Temurin JRE / `libsignal_jni.so` 时需宿主机具备 glibc 兼容层或使用 `SIGNAL_CLI_PATH` / 对应平台 JRE；macOS arm64 与 glibc Linux 可直接运行固定下载的运行时资产。
+- 默认 `alpine:3.21`（musl）`botseat-worker` 容器不含 glibc 动态链接器，因此 Signal 的固定 Temurin JRE + `libsignal_jni.so` 不会在默认 Alpine 容器中开箱运行；系统已在下载前检测并返回 `signal_glibc_required` 明确指引，实际运行需 macOS `darwin-arm64`（已验证）、glibc Linux 宿主机或自定义兼容 `SIGNAL_CLI_PATH`。
 
 ### 8.2 待确认项
 

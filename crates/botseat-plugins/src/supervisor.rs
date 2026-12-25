@@ -372,6 +372,7 @@ impl PersistentConnectorSupervisor {
         remove_tool: Option<&str>,
         spec: Option<&PersistentConnectorSpec>,
     ) -> Result<bool, CoreError> {
+        const REMOVE_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
         let (_, state_dir) = self.account_state_dir(plugin_key, connection_id)?;
 
         if let Some(tool) = remove_tool.map(str::trim).filter(|s| !s.is_empty()) {
@@ -379,22 +380,40 @@ impl PersistentConnectorSupervisor {
                 let map = self.connectors.lock().await;
                 map.get(connection_id).cloned()
             };
-            if let Some(m) = existing {
+            let target_managed = if let Some(m) = existing {
                 let has_child = m.inner.lock().await.child.is_some();
                 if has_child {
-                    let _ = self
-                        .rpc_call(
-                            &m,
-                            "tools/call",
-                            json!({ "name": tool, "arguments": {} }),
-                            Duration::from_secs(5),
-                        )
-                        .await;
+                    Some(m)
+                } else if let Some(s) = spec
+                    && state_dir.is_dir()
+                {
+                    tokio::time::timeout(REMOVE_TOOL_TIMEOUT, self.ensure_started(s))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                } else {
+                    None
                 }
             } else if let Some(s) = spec
                 && state_dir.is_dir()
             {
-                let _ = s;
+                tokio::time::timeout(REMOVE_TOOL_TIMEOUT, self.ensure_started(s))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+
+            if let Some(m) = target_managed {
+                let _ = self
+                    .rpc_call(
+                        &m,
+                        "tools/call",
+                        json!({ "name": tool, "arguments": {} }),
+                        REMOVE_TOOL_TIMEOUT,
+                    )
+                    .await;
             }
         }
 
@@ -1513,5 +1532,79 @@ for line in sys.stdin:
         let st_removed = sup2.status(&spec.connection_id, "whatsapp").await.unwrap();
         assert!(!st_removed.running);
         assert!(!st_removed.state_dir_exists);
+    }
+
+    #[tokio::test]
+    async fn remove_state_transiently_spawns_disconnected_connector_for_remote_unregister() {
+        let td = tempfile::tempdir().unwrap();
+        let state_dir = td.path().join("plugin-state");
+        let media_dir = td.path().join("plugin-media");
+        let marker = td.path().join("unregister-called.marker");
+        let script = td.path().join("fake-unregister-connector.py");
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
+    elif method == "tools/call" and (req.get("params") or {{}}).get("name") == "remove_account":
+        with open({marker:?}, "w") as f:
+            f.write("unregistered")
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "{{\"removed\": true}}"}}], "isError": False}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [], "isError": False}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            marker = marker.display().to_string()
+        );
+        fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sup =
+            Arc::new(PersistentConnectorSupervisor::new(state_dir.clone(), media_dir).unwrap());
+        let spec = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000777".to_owned(),
+            plugin_key: "signal".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            runtime_generation: 1,
+            media_root: None,
+        };
+        let (_, acct_dir) = sup
+            .account_state_dir("signal", &spec.connection_id)
+            .unwrap();
+        fs::create_dir_all(&acct_dir).unwrap();
+        set_mode_0700(&acct_dir).unwrap();
+
+        // Connector is completely disconnected (never started in this supervisor instance):
+        // remove_state MUST transiently spawn it, invoke remove_account, stop it, and wipe acct_dir.
+        let removed = sup
+            .remove_state(
+                &spec.connection_id,
+                "signal",
+                Some("remove_account"),
+                Some(&spec),
+            )
+            .await
+            .unwrap();
+        assert!(removed);
+        assert!(
+            marker.is_file(),
+            "remove_account must be invoked even when account is disconnected"
+        );
+        assert!(!acct_dir.exists());
     }
 }

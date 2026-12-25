@@ -473,9 +473,34 @@ pub async fn connect_connection(
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4().simple()));
                     if conn.plugin_key == "signal" {
-                        let _ = transport
+                        match transport
                             .call_tool(&dl_def.finish_tool, json!({ "sessionId": sid }))
-                            .await;
+                            .await
+                        {
+                            Ok(res) if !res.is_error => {}
+                            Ok(res) => {
+                                let _ = transport
+                                    .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                                    .await;
+                                let msg = res
+                                    .content
+                                    .as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|i| i.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Failed to start awaiting Signal device approval");
+                                return Err(ApiError::unavailable(
+                                    "plugin_device_link_failed",
+                                    msg,
+                                ));
+                            }
+                            Err(err) => {
+                                let _ = transport
+                                    .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+                                    .await;
+                                return Err(ApiError::from(err.to_core_error()));
+                            }
+                        }
                     }
                     let now = Utc::now();
                     let dl_state = json!({

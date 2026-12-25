@@ -414,6 +414,10 @@ pub async fn resolve_plugin_runtime_env(
     {
         return Ok(BTreeMap::new());
     }
+    if m.key == "signal" {
+        let host_env: BTreeMap<String, String> = std::env::vars().collect();
+        botseat_plugins::connectors::signal::ensure_signal_host_compatible(&host_env)?;
+    }
     let cache = botseat_plugins::package_cache::ManagedRuntimeCache::from_state_root(
         state.connector_supervisor.plugin_state_root(),
     );

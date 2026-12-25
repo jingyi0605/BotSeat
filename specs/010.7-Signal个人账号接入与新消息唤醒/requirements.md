@@ -21,7 +21,7 @@
 ### In Scope
 
 - 纯 Rust 实现的 `botseat-connector signal` 常驻 stdio MCP 连接器，零 Bun 依赖，复用 `Spec 010.5` 的 `PersistentConnectorSupervisor`、`SupervisedConnectorTransport`、`LongPollSupervisor` 与 `DeviceLinkBlock`。
-- 按需下载并 SHA-256 校验上游固定版本 `AsamK/signal-cli v0.14.10` 及其配套运行资产（Eclipse Temurin JRE `25.0.5+8`、Linux `libsignal_jni.so v0.106.1`），附带完整许可证与第三方声明；同时支持 `SIGNAL_CLI_PATH` 绝对路径覆盖以便本地/CI 校验。
+- 按需下载并 SHA-256 校验上游固定版本 `AsamK/signal-cli v0.14.10` 及其配套运行资产（Eclipse Temurin JRE `25.0.5+8`、Linux `libsignal_jni.so v0.106.1`），适用于 `darwin-arm64`（已实机验证）及 glibc Linux 宿主机，附带完整许可证与第三方声明；在默认 `alpine:3.21`（musl）无 glibc 宿主机上，必须在下载 ~198 MB 资产前快速检测并返回可操作错误码 `signal_glibc_required`（显式配置兼容 `SIGNAL_CLI_PATH` 除外）。
 - 桌面端二维码设备关联闭环：启动关联生成本地 PNG 二维码（≤70 KB，不调用外部二维码服务）、后台异步等待手机批准、状态轮询收敛至 `ready`、取消与过期处理。
 - 业务核心能力：
   - 普通消息本地收集（仅连接后到达的普通消息；排除阅后即焚与单次查看消息；支持编辑修订链与撤回/删除墓碑更新；按到达序倒序分页及区分大小写字面子串检索）；
@@ -87,7 +87,7 @@
 
 #### 验收标准
 
-1. WHEN 下载或启动上游 `signal-cli v0.14.10`（及配套 Temurin JRE `25.0.5+8`、Linux `libsignal_jni.so v0.106.1`） THEN System SHALL 按固定 HTTPS URL、字节数与 SHA-256 校验完整性，拒绝运行篡改文件，并在插件目录保留完整许可证与第三方声明。
+1. WHEN 下载或启动上游 `signal-cli v0.14.10`（及配套 Temurin JRE `25.0.5+8`、Linux `libsignal_jni.so v0.106.1`） THEN System SHALL 在 musl Linux 且缺少系统 glibc 动态链接器（且未设置 `SIGNAL_CLI_PATH`）时于下载前直接返回 `signal_glibc_required`；在受支持的 `darwin-arm64` 或 glibc Linux 上按固定 HTTPS URL、字节数与 SHA-256 校验完整性（带进程内结果记忆与单飞下载合并），拒绝运行篡改文件，并在插件目录与 `worker` 镜像 `/usr/share/botseat/licenses/signal/` 保留完整许可证与第三方声明，卸载插件时回收 `_runtime/managed` 对应缓存。
 2. WHEN 执行 `Portable Archive` 导出与导入 THEN `/data/plugin-state/signal/**` 位于 `/data/assets` 之外绝不被打包；导入 `plugin_connections` 中的 `signal` 连接时自动重置 `status = 'needs_auth'`、清空 `device_link_state` / `poll_lease_*` 并移除 `config.event_cursor`。
 3. WHEN 执行企业离职交接（`FP-080`） THEN 交接包绝不包含个人 Signal 连接或私有状态目录，并剥离暂停例程中的 `accountKey` 且标记 `requiresRebind: true`；在企业空间同时受 `FP-082` 企业插件策略管控。
 4. WHEN Signal 工具接入机器人对话 THEN 全部 6 个 Bot 可见工具（`connection_status`、`list_contacts`、`list_groups`、`list_messages`、`send_message`、`read_attachment`）均通过 `DbPluginToolBridge` 落入 Tier 3 `signal` 命名空间并标记 `untrusted_output: true`；6 个宿主工具被 `HostOnlyToolSet` 严格隔离（`HostOnlyToolSet ∩ BotVisibleTools == ∅`）；同 Compaction Epoch 顶层 `tools` 字节级零漂移。

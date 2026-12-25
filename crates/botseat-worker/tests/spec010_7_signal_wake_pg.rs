@@ -21,6 +21,10 @@ use botseat_core::enums::{
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{Bot, PluginConnection};
 use botseat_core::plugin_triggers::plugin_account_key;
+use botseat_core::{
+    ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE, EnterprisePluginPolicyHook, PluginPolicyAction,
+    PluginPolicyRequest,
+};
 use botseat_db::{
     CreateRoutineInput, ExportOptions, ImportOptions, PgPoolFactory, PortableArchive,
     Spec005BotRepo, Spec005RoutineRepo, Spec010PluginRepo, Spec011HandoverRepo, run_migrations,
@@ -80,8 +84,16 @@ def handle(req):
     elif method == "tools/list":
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"tools": [
             {{"name": "connection_status", "inputSchema": {{"type": "object"}}, "annotations": {{"readOnlyHint": True}}}},
+            {{"name": "list_contacts", "inputSchema": {{"type": "object"}}, "annotations": {{"readOnlyHint": True}}}},
+            {{"name": "list_groups", "inputSchema": {{"type": "object"}}, "annotations": {{"readOnlyHint": True}}}},
             {{"name": "list_messages", "inputSchema": {{"type": "object"}}, "annotations": {{"readOnlyHint": True}}}},
             {{"name": "send_message", "inputSchema": {{"type": "object"}}, "annotations": {{"readOnlyHint": False}}}},
+            {{"name": "read_attachment", "inputSchema": {{"type": "object"}}, "annotations": {{"readOnlyHint": True}}}},
+            {{"name": "signal_status", "inputSchema": {{"type": "object"}}, "_meta": {{"hostOnly": True, "botseat/hostOnly": True}}}},
+            {{"name": "start_link", "inputSchema": {{"type": "object"}}, "_meta": {{"hostOnly": True, "botseat/hostOnly": True}}}},
+            {{"name": "finish_link", "inputSchema": {{"type": "object"}}, "_meta": {{"hostOnly": True, "botseat/hostOnly": True}}}},
+            {{"name": "cancel_link", "inputSchema": {{"type": "object"}}, "_meta": {{"hostOnly": True, "botseat/hostOnly": True}}}},
+            {{"name": "remove_account", "inputSchema": {{"type": "object"}}, "_meta": {{"hostOnly": True, "botseat/hostOnly": True}}}},
             {{"name": "signal_poll_events", "inputSchema": {{"type": "object"}}, "_meta": {{"hostOnly": True, "botseat/hostOnly": True}}}}
         ]}}}})
     elif method == "tools/call":
@@ -212,9 +224,11 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
 
     let routine_repo = Spec005RoutineRepo::new(pool.clone());
     let alice_aci = "11111111-2222-3333-4444-555555555555";
+    let alice_phone = "+15551234567";
+    let bob_aci = "22222222-3333-4444-5555-666666666666";
     let group_chat = "group:teamGroupId==";
 
-    // 1. By contact (`actors`)
+    // 1. By contact ACI (`actors`)
     let r_contact = routine_repo
         .create_routine(&CreateRoutineInput {
             bot_id: Some(bot_a.id),
@@ -234,6 +248,88 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
                 "accountKey": ak_a,
                 "events": ["message.received"],
                 "actors": [alice_aci]
+            }),
+            enabled: true,
+            next_run_at: None,
+        })
+        .await
+        .unwrap();
+
+    // 1b. By contact E.164 phone number (`actors` matching `actorAliases`)
+    let r_phone = routine_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id: Some(bot_a.id),
+            channel_id: None,
+            executor_bot_id: Some(bot_a.id),
+            slug: "sig-alice-phone".to_owned(),
+            name: "Watch Alice Phone".to_owned(),
+            prompt: "Handle Alice Phone".to_owned(),
+            schedule_kind: RoutineScheduleKind::Event,
+            cron_expression: None,
+            interval_seconds: None,
+            timezone_mode: "user".to_owned(),
+            timezone: Some("UTC".to_owned()),
+            trigger_config: json!({
+                "type": "plugin",
+                "plugin": "signal",
+                "accountKey": ak_a,
+                "events": ["message.received"],
+                "actors": [alice_phone]
+            }),
+            enabled: true,
+            next_run_at: None,
+        })
+        .await
+        .unwrap();
+
+    // 1c. Combined resourceIds + actors AND (positive: teamGroupId + Alice; negative: teamGroupId + Bob)
+    let r_and_alice = routine_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id: Some(bot_a.id),
+            channel_id: None,
+            executor_bot_id: Some(bot_a.id),
+            slug: "sig-and-alice".to_owned(),
+            name: "Watch Alice in Team Group".to_owned(),
+            prompt: "Handle Alice in Group".to_owned(),
+            schedule_kind: RoutineScheduleKind::Event,
+            cron_expression: None,
+            interval_seconds: None,
+            timezone_mode: "user".to_owned(),
+            timezone: Some("UTC".to_owned()),
+            trigger_config: json!({
+                "type": "plugin",
+                "plugin": "signal",
+                "accountKey": ak_a,
+                "events": ["message.received"],
+                "resourceIds": [group_chat],
+                "actors": [alice_aci]
+            }),
+            enabled: true,
+            next_run_at: None,
+        })
+        .await
+        .unwrap();
+
+    let r_and_bob = routine_repo
+        .create_routine(&CreateRoutineInput {
+            bot_id: Some(bot_a.id),
+            channel_id: None,
+            executor_bot_id: Some(bot_a.id),
+            slug: "sig-and-bob".to_owned(),
+            name: "Watch Bob in Team Group".to_owned(),
+            prompt: "Should NOT wake on Alice".to_owned(),
+            schedule_kind: RoutineScheduleKind::Event,
+            cron_expression: None,
+            interval_seconds: None,
+            timezone_mode: "user".to_owned(),
+            timezone: Some("UTC".to_owned()),
+            trigger_config: json!({
+                "type": "plugin",
+                "plugin": "signal",
+                "accountKey": ak_a,
+                "events": ["message.received"],
+                "resourceIds": [group_chat],
+                "actors": [bob_aci]
             }),
             enabled: true,
             next_run_at: None,
@@ -374,6 +470,7 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
                     "kind": "message.received",
                     "resourceId": group_chat,
                     "actor": alice_aci,
+                    "actorAliases": [alice_phone],
                     "messageId": "sig-live-group-alice-2",
                     "text": "Urgent update <alert>",
                     "occurredAt": fresh_ts,
@@ -395,7 +492,7 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
         outcome,
         PollEventsOutcome::Dispatched {
             events_processed: 2,
-            routines_triggered: 3, // r_contact + r_group + r_all
+            routines_triggered: 5, // r_contact + r_phone + r_and_alice + r_group + r_all (NOT r_and_bob!)
             cursor_advanced: true,
         }
     );
@@ -418,9 +515,15 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
         })
         .collect();
     assert!(triggered_ids.contains(&r_contact.id.to_string()));
+    assert!(triggered_ids.contains(&r_phone.id.to_string()));
+    assert!(triggered_ids.contains(&r_and_alice.id.to_string()));
     assert!(triggered_ids.contains(&r_group.id.to_string()));
     assert!(triggered_ids.contains(&r_all.id.to_string()));
-    assert_eq!(triggered_ids.len(), 3);
+    assert!(
+        !triggered_ids.contains(&r_and_bob.id.to_string()),
+        "AND trigger with mismatched actor must NOT wake"
+    );
+    assert_eq!(triggered_ids.len(), 5);
     for (_, payload) in &queued {
         let block = payload["promptBlock"].as_str().unwrap();
         assert!(block.contains("<plugin_event>"));
@@ -447,7 +550,7 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
         }
     );
 
-    // Tier 3 DbPluginToolBridge exposes `signal` namespace with untrusted_output=true and ZERO host tools
+    // Tier 3 DbPluginToolBridge exposes all 6 Bot-visible tools with untrusted_output=true and ZERO of the 6 advertised host tools
     let bridge = DbPluginToolBridge::new(
         pool.clone(),
         auth_secret.clone(),
@@ -461,14 +564,82 @@ async fn signal_long_poll_wake_by_contact_group_and_account_watermark_dedupe_tie
         .iter()
         .find(|ns| ns.name == "signal")
         .expect("signal namespace in Tier 3");
+    assert_eq!(sig_ns.tools.len(), 6);
     assert!(sig_ns.tools.iter().all(|t| t.untrusted_output));
     assert!(sig_ns.tools.iter().any(|t| t.name == "signal:send_message"));
+    for forbidden in [
+        "signal_status",
+        "start_link",
+        "finish_link",
+        "cancel_link",
+        "remove_account",
+        "signal_poll_events",
+    ] {
+        assert!(
+            !sig_ns.tools.iter().any(|t| t.name.ends_with(forbidden)),
+            "host-only tool {forbidden} leaked into Tier 3"
+        );
+    }
+
+    // Worker-side FP-082 enterprise policy denial on BOTH long-poll and DbPluginToolBridge
+    struct DenySignalWorkerPolicy;
+    impl EnterprisePluginPolicyHook for DenySignalWorkerPolicy {
+        fn authorize(&self, req: &PluginPolicyRequest) -> Result<(), botseat_core::CoreError> {
+            if req.space_type == SpaceType::Enterprise
+                && req.plugin_key.as_deref() == Some("signal")
+                && matches!(req.action, PluginPolicyAction::InvokeTool)
+            {
+                return Err(botseat_core::CoreError::forbidden(
+                    ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
+                    "Signal blocked by enterprise policy",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let ent_coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-ent-0107", auth_secret.clone())
+            .with_connector_supervisor(Arc::clone(&supervisor))
+            .with_enterprise_policy(
+                Some("ent-0107".to_owned()),
+                Arc::new(DenySignalWorkerPolicy),
+            );
+    let deny_poll = ent_coord
+        .poll_long_poll_connection_once(&conn_row, 0, Utc::now())
+        .await
+        .expect_err("enterprise policy must deny worker long-poll for disabled Signal plugin");
+    assert_eq!(deny_poll.code(), ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE);
+
+    let ent_bridge = DbPluginToolBridge::new(
+        pool.clone(),
+        auth_secret.clone(),
+        owner_a.clone(),
+        SpaceType::Enterprise,
+        Some("ent-0107".to_owned()),
+    )
+    .with_connector_supervisor(Arc::clone(&supervisor))
+    .with_policy_hook(Arc::new(DenySignalWorkerPolicy));
+    let ent_ns = ent_bridge.dynamic_plugin_namespaces("").await.unwrap();
     assert!(
-        !sig_ns
-            .tools
-            .iter()
-            .any(|t| t.name.contains("signal_poll_events") || t.name.contains("start_link"))
+        ent_ns.iter().all(|ns| ns.name != "signal"),
+        "enterprise policy must hide Signal namespace from Tier 3 bridge"
     );
+    let ent_turn_cfg = botseat_worker::AgentTurnConfig {
+        bot_id: bot_a.id.to_string(),
+        run_id: new_uuid_v7(),
+        ..Default::default()
+    };
+    let deny_exec = ent_bridge
+        .execute_plugin_tool(
+            "call-signal-ent-deny-1",
+            "signal:list_contacts",
+            &json!({}),
+            &ent_turn_cfg,
+        )
+        .await
+        .expect_err("enterprise policy must deny Signal tool execution in DbPluginToolBridge");
+    assert_eq!(deny_exec.code(), ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE);
 }
 
 #[tokio::test]

@@ -123,6 +123,9 @@ pub struct PluginEventMatchInput<'a> {
     pub event_type: &'a str,
     pub resource_id: Option<&'a str>,
     pub actor: Option<&'a str>,
+    /// Additional verified actor identifiers for the same sender (for example, a Signal
+    /// sender's E.164 phone number alongside their primary ACI).
+    pub actor_aliases: &'a [String],
 }
 
 /// Validate a `type = "plugin"` trigger configuration across both generic plugins and WhatsApp.
@@ -385,12 +388,15 @@ pub fn matches_plugin_event_trigger(
     }
     if !cfg.actors.is_empty() {
         let actor_matches = if ev.plugin_key == "signal" {
-            ev.actor.is_some_and(|a| {
-                let norm_ev = normalize_signal_actor(a);
-                cfg.actors
-                    .iter()
-                    .any(|x| normalize_signal_actor(x) == norm_ev)
-            })
+            let candidates = ev
+                .actor
+                .into_iter()
+                .chain(ev.actor_aliases.iter().map(String::as_str))
+                .map(normalize_signal_actor)
+                .filter(|s| !s.is_empty());
+            candidates
+                .into_iter()
+                .any(|cand| cfg.actors.iter().any(|x| normalize_signal_actor(x) == cand))
         } else {
             ev.actor
                 .is_some_and(|a| cfg.actors.iter().any(|x| x.trim() == a))
@@ -624,6 +630,7 @@ mod tests {
                 event_type: "message.received",
                 resource_id: Some("120363012345678901@g.us"),
                 actor: Some("8613800138000@s.whatsapp.net"),
+                actor_aliases: &[],
             }
         ));
 
@@ -636,6 +643,7 @@ mod tests {
                 event_type: "message.received",
                 resource_id: Some("120363012345678901@g.us"),
                 actor: Some("8613900139000@s.whatsapp.net"),
+                actor_aliases: &[],
             }
         ));
 
@@ -648,6 +656,7 @@ mod tests {
                 event_type: "message.received",
                 resource_id: Some("120363012345678901@g.us"),
                 actor: Some("8613800138000@s.whatsapp.net"),
+                actor_aliases: &[],
             }
         ));
 
@@ -668,6 +677,7 @@ mod tests {
                 event_type: "message.received",
                 resource_id: Some("120363012345678901@g.us"),
                 actor: Some("8613800138000@s.whatsapp.net"),
+                actor_aliases: &[],
             }
         ));
     }
@@ -769,6 +779,7 @@ mod tests {
         assert!(validate_plugin_event_trigger(&bad_combo).is_err());
 
         // Matching normalizes optional contact: prefix on actor & enforces account isolation
+        let aliases = vec!["+15551234567".to_owned()];
         assert!(matches_plugin_event_trigger(
             &by_contact,
             &PluginEventMatchInput {
@@ -777,6 +788,7 @@ mod tests {
                 event_type: "message.received",
                 resource_id: Some(grp_id),
                 actor: Some(alice_aci),
+                actor_aliases: &aliases,
             }
         ));
         assert!(!matches_plugin_event_trigger(
@@ -787,6 +799,40 @@ mod tests {
                 event_type: "message.received",
                 resource_id: Some(grp_id),
                 actor: Some(alice_aci),
+                actor_aliases: &aliases,
+            }
+        ));
+
+        // Phone-number actor trigger matches via actor_aliases (positive + negative)
+        let by_phone = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![],
+            actors: vec!["+15551234567".to_owned()],
+            events: vec!["message.received".to_owned()],
+            all_messages: false,
+        };
+        assert!(matches_plugin_event_trigger(
+            &by_phone,
+            &PluginEventMatchInput {
+                plugin_key: "signal",
+                account_key: Some(&ak1),
+                event_type: "message.received",
+                resource_id: Some(grp_id),
+                actor: Some(alice_aci),
+                actor_aliases: &aliases,
+            }
+        ));
+        let other_phone = vec!["+15559998888".to_owned()];
+        assert!(!matches_plugin_event_trigger(
+            &by_phone,
+            &PluginEventMatchInput {
+                plugin_key: "signal",
+                account_key: Some(&ak1),
+                event_type: "message.received",
+                resource_id: Some(grp_id),
+                actor: Some(alice_aci),
+                actor_aliases: &other_phone,
             }
         ));
 

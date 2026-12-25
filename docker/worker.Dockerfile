@@ -67,7 +67,8 @@ RUN apk add --no-cache \
     rm -rf /usr/share/doc /usr/share/man /var/cache/apk/* && \
     mkdir -p /data/postgres /data/assets /data/plugin-state /data/plugin-media \
              /run/postgresql /run/botseat /app/pi-model-bridge /app/web \
-             /usr/share/botseat/licenses/whatsapp && \
+             /usr/share/botseat/licenses/whatsapp \
+             /usr/share/botseat/licenses/signal && \
     chmod 700 /run/botseat /data/plugin-state && \
     chown -R postgres:postgres /data/postgres /run/postgresql
 
@@ -81,6 +82,9 @@ COPY crates/botseat-plugins/plugins/whatsapp/LICENSE /usr/share/botseat/licenses
 COPY crates/botseat-plugins/plugins/whatsapp/NOTICE.md /usr/share/botseat/licenses/whatsapp/NOTICE.md
 COPY crates/botseat-plugins/plugins/whatsapp/THIRD-PARTY-NOTICES.txt /usr/share/botseat/licenses/whatsapp/THIRD-PARTY-NOTICES.txt
 COPY crates/botseat-plugins/plugins/whatsapp/release.json /usr/share/botseat/licenses/whatsapp/release.json
+COPY crates/botseat-plugins/plugins/signal/NOTICE.md /usr/share/botseat/licenses/signal/NOTICE.md
+COPY crates/botseat-plugins/plugins/signal/THIRD-PARTY-NOTICES.md /usr/share/botseat/licenses/signal/THIRD-PARTY-NOTICES.md
+COPY crates/botseat-plugins/plugins/signal/release.json /usr/share/botseat/licenses/signal/release.json
 
 ENV BOTSEAT_SERVER_HOST=0.0.0.0 \
     BOTSEAT_PORT=8787 \

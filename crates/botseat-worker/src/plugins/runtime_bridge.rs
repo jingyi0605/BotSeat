@@ -114,6 +114,10 @@ async fn resolve_worker_plugin_runtime_env(
     {
         return Ok(BTreeMap::new());
     }
+    if m.key == "signal" {
+        let host_env: BTreeMap<String, String> = std::env::vars().collect();
+        botseat_plugins::connectors::signal::ensure_signal_host_compatible(&host_env)?;
+    }
     let cache = ManagedRuntimeCache::from_state_root(supervisor.plugin_state_root());
     cache.resolve(&m.runtime_assets).await
 }
@@ -1473,6 +1477,16 @@ impl DbPluginToolBridge {
                         .get("ownerUserId")
                         .and_then(Value::as_str)
                         .is_none_or(|o| o.is_empty() || o == self.owner_user_id)
+                    && self
+                        .policy_hook
+                        .authorize(&PluginPolicyRequest::new(
+                            self.space_type,
+                            self.enterprise_id.clone(),
+                            self.owner_user_id.clone(),
+                            Some(conn.plugin_key.clone()),
+                            PluginPolicyAction::InvokeTool,
+                        ))
+                        .is_ok()
             })
             .collect();
 
@@ -2686,6 +2700,19 @@ impl PluginToolBridge for DbPluginToolBridge {
                 .and_then(Value::as_str)
                 .is_none_or(|o| o.is_empty() || o == self.owner_user_id);
             if !owner_ok || conn.status == PluginConnectionStatus::Ready {
+                continue;
+            }
+            if self
+                .policy_hook
+                .authorize(&PluginPolicyRequest::new(
+                    self.space_type,
+                    self.enterprise_id.clone(),
+                    self.owner_user_id.clone(),
+                    Some(conn.plugin_key.clone()),
+                    PluginPolicyAction::InvokeTool,
+                ))
+                .is_err()
+            {
                 continue;
             }
             // Do not expose unauthorized storage connections

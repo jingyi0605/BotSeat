@@ -1,9 +1,9 @@
 //! Core Signal account state machine (`Spec 010.7`).
 //!
-//! Coordinates `signal-cli jsonRpc` connection supervision, QR device linking (`start_link`,
-//! background `finish_link`, `signal_status`, `cancel_link`), account removal, directory reads,
-//! message collection, idempotent text sending (never auto-retrying uncertain outcomes), small
-//! attachment retrieval, and durable inbound wake events (`signal_poll_events`).
+//! Coordinates `signal-cli jsonRpc` connection supervision, single-flight QR device linking
+//! (`start_link`, background `finish_link`, `signal_status`, `cancel_link`), account removal,
+//! directory reads, ordered replayable message collection + wake event recording, idempotent text
+//! sending (persisting `unknown` before RPC and never auto-retrying), and small attachment reads.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,8 @@ use botseat_core::{CoreError, sha256_hex};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::connectors::signal::directory::directory_page;
@@ -24,7 +25,8 @@ use crate::connectors::whatsapp::qr_png::pairing_png_data_url;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const FINISH_LINK_TIMEOUT: Duration = Duration::from_secs(90);
-const LINK_CHALLENGE_TTL_MS: i64 = 60_000;
+/// Align QR challenge lifetime with the 90 s `finishLink` window so polling does not flicker.
+const LINK_CHALLENGE_TTL_MS: i64 = 90_000;
 const LINK_SESSION_TTL_MS: i64 = 600_000;
 const MAX_RECONNECT_DELAY_MS: u64 = 30_000;
 const MAX_SEND_MESSAGE_CHARS: usize = 16_000;
@@ -58,6 +60,11 @@ struct CanonicalSendPayload<'a> {
     recipient: Option<&'a str>,
 }
 
+enum InboundWork {
+    Envelope(Value),
+    Flush(oneshot::Sender<()>),
+}
+
 struct ServiceInner {
     rpc: Option<Arc<dyn SignalRpcBackend>>,
     account: Option<SignalAccount>,
@@ -80,7 +87,9 @@ pub struct SignalService {
     base_reconnect_ms: u64,
     inner: Mutex<ServiceInner>,
     connect_lock: Mutex<()>,
+    start_link_lock: Mutex<()>,
     reconnect_cancel: Notify,
+    inbound_tx: mpsc::UnboundedSender<InboundWork>,
 }
 
 impl SignalService {
@@ -101,6 +110,53 @@ impl SignalService {
         base_reconnect_ms: u64,
     ) -> Arc<Self> {
         let had_linked = store.has_bound_identity();
+        let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<InboundWork>();
+
+        // Single ordered FIFO consumer for all incoming `receive` notifications:
+        // 1. Stage capture onto candidate store (no disk/memory mutation yet)
+        // 2. Durably record any wake event into `SignalInboundEvents` first (idempotent by id)
+        // 3. Commit staged `store.json` off-reactor — if step 2 fails, store is NOT marked
+        //    captured so replay cleanly recovers both store and outbox.
+        let worker_store = Arc::clone(&store);
+        let worker_inbound = Arc::clone(&inbound);
+        tokio::spawn(async move {
+            while let Some(item) = inbound_rx.recv().await {
+                match item {
+                    InboundWork::Envelope(params) => match worker_store.stage_capture(&params) {
+                        Ok(Some(mut staged)) => {
+                            if let Some(ev) = staged.incoming.take() {
+                                let ev_id = ev.id.clone();
+                                if let Err(err) = worker_inbound.record(ev).await {
+                                    warn!(
+                                        event_id = %ev_id,
+                                        error_code = %err.code(),
+                                        "Failed recording Signal wake event; deferring store commit so replay remains recoverable"
+                                    );
+                                    continue;
+                                }
+                            }
+                            if let Err(err) = worker_store.commit_staged_async(staged).await {
+                                warn!(
+                                    error_code = %err.code(),
+                                    "Failed persisting Signal message store update"
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(
+                                error_code = %err.code(),
+                                "Failed staging Signal incoming envelope"
+                            );
+                        }
+                    },
+                    InboundWork::Flush(done_tx) => {
+                        let _ = done_tx.send(());
+                    }
+                }
+            }
+        });
+
         Arc::new(Self {
             store,
             inbound,
@@ -121,7 +177,9 @@ impl SignalService {
                 reconnect_scheduled: false,
             }),
             connect_lock: Mutex::new(()),
+            start_link_lock: Mutex::new(()),
             reconnect_cancel: Notify::new(),
+            inbound_tx,
         })
     }
 
@@ -137,6 +195,14 @@ impl SignalService {
         &self.account_key
     }
 
+    /// Wait until all previously enqueued incoming `receive` envelopes have been processed in order.
+    pub async fn flush_pending_inbound(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.inbound_tx.send(InboundWork::Flush(tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+        }
+    }
+
     /// Establish a `signal-cli jsonRpc` connection, load any existing bound account, and subscribe
     /// to live incoming messages.
     pub async fn connect(self: &Arc<Self>) -> Result<(), CoreError> {
@@ -146,7 +212,7 @@ impl SignalService {
             if inner.stopped {
                 return Err(CoreError::unavailable(
                     "signal_stopped",
-                    "Signal connector is stopped.",
+                    "Signal connector has been shut down.",
                 ));
             }
             if inner.rpc.as_ref().is_some_and(|r| r.is_connected()) {
@@ -169,14 +235,10 @@ impl SignalService {
     }
 
     async fn initialize_rpc(self: &Arc<Self>) -> Result<(), CoreError> {
-        let store_cb = Arc::clone(&self.store);
-        let inbound_cb = Arc::clone(&self.inbound);
+        let inbound_tx = self.inbound_tx.clone();
         let on_receive: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |params| {
-            if let Ok(Some(incoming)) = store_cb.capture(&params) {
-                let outbox = Arc::clone(&inbound_cb);
-                tokio::spawn(async move {
-                    let _ = outbox.record(incoming).await;
-                });
+            if inbound_tx.send(InboundWork::Envelope(params)).is_err() {
+                warn!("Dropping Signal receive notification after connector shutdown");
             }
         });
 
@@ -296,7 +358,7 @@ impl SignalService {
         if accounts.len() > 1 {
             return Err(CoreError::validation(
                 "signal_multiple_accounts",
-                "Use a private signal-cli data directory containing at most one account.",
+                "Each Signal connection state directory may hold at most one account.",
             ));
         }
 
@@ -305,13 +367,13 @@ impl SignalService {
             if had_linked {
                 return Err(CoreError::unavailable(
                     "signal_account_unavailable",
-                    "The Signal account is unavailable. Reconnect, or link it again if the device was revoked.",
+                    "Linked Signal account is currently unavailable; reconnect or re-link this device if it was unlinked on your phone.",
                 ));
             }
             return Ok(());
         };
 
-        self.store.bind(&candidate)?;
+        self.store.bind_async(&candidate).await?;
         let acct_id = candidate
             .number
             .as_deref()
@@ -328,7 +390,7 @@ impl SignalService {
         if !rpc.is_connected() || !inner.rpc.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, rpc)) {
             return Err(CoreError::unavailable(
                 "signal_disconnected",
-                "Signal disconnected during account initialization.",
+                "Signal runtime disconnected while activating the linked account.",
             ));
         }
         inner.account = Some(candidate);
@@ -376,11 +438,11 @@ impl SignalService {
                     rpc.close().await;
                     return Err(CoreError::conflict(
                         "signal_identity_changed",
-                        "Signal account identity changed. Remove this account and link it again.",
+                        "Signal account ACI changed unexpectedly; delete this account connection and pair again.",
                     ));
                 }
                 if let Some(first) = accounts.into_iter().next() {
-                    self.store.bind(&first)?;
+                    self.store.bind_async(&first).await?;
                     let mut inner = self.inner.lock().await;
                     inner.account = Some(first);
                 } else {
@@ -388,7 +450,7 @@ impl SignalService {
                         let mut inner = self.inner.lock().await;
                         inner.account = None;
                         inner.link_error = Some(
-                            "The Signal account is unavailable. Reconnect, or link it again if the device was revoked.".to_owned(),
+                            "Linked Signal account is currently unavailable; reconnect or re-link this device if it was unlinked on your phone.".to_owned(),
                         );
                     }
                     rpc.close().await;
@@ -471,8 +533,10 @@ impl SignalService {
         }))
     }
 
-    /// Start QR device linking (`start_link`). Renders PNG Data URL locally.
+    /// Single-flight QR device linking (`start_link`). Coalesces concurrent calls and renders
+    /// PNG Data URL locally.
     pub async fn start_link(self: &Arc<Self>) -> Result<Value, CoreError> {
+        let _sf = self.start_link_lock.lock().await;
         let had_stored_identity = self.store.has_bound_identity();
         let epoch = self.inner.lock().await.link_epoch;
         let attempt = self.start_link_attempt().await;
@@ -513,13 +577,7 @@ impl SignalService {
             if inner.account.is_some() {
                 return Err(CoreError::conflict(
                     "signal_already_linked",
-                    "This Signal account directory is already linked.",
-                ));
-            }
-            if inner.finishing_session_id.is_some() {
-                return Err(CoreError::conflict(
-                    "signal_link_pending",
-                    "Device approval is still pending. Wait for it to complete or cancel it first.",
+                    "This Signal connection is already paired to an active account.",
                 ));
             }
             let now_ms = Utc::now().timestamp_millis();
@@ -534,7 +592,12 @@ impl SignalService {
                     "qrCodeDataUrl": existing.qr_code_data_url,
                 }));
             }
-            // Explicit settings action: clear previous revocation recovery loop so a fresh link can start.
+            if inner.finishing_session_id.is_some() {
+                return Err(CoreError::conflict(
+                    "signal_link_pending",
+                    "A Signal pairing approval is already in progress; finish or cancel it before starting a new code.",
+                ));
+            }
             inner.had_linked_account = false;
             inner.link_error = None;
         }
@@ -546,7 +609,7 @@ impl SignalService {
             if inner.account.is_some() {
                 return Err(CoreError::conflict(
                     "signal_already_linked",
-                    "This Signal account directory is already linked.",
+                    "This Signal connection is already paired to an active account.",
                 ));
             }
             inner.rpc.clone().ok_or_else(|| {
@@ -564,7 +627,7 @@ impl SignalService {
             .ok_or_else(|| {
                 CoreError::unavailable(
                     "signal_invalid_link_uri",
-                    "Signal returned an invalid device-link URI.",
+                    "Signal runtime returned an unexpected device-link URI.",
                 )
             })?
             .to_owned();
@@ -604,13 +667,13 @@ impl SignalService {
             let Some(ref link) = inner.link else {
                 return Err(CoreError::validation(
                     "signal_link_expired",
-                    "This linking session expired. Start linking again.",
+                    "Pairing session is no longer active; start QR linking again.",
                 ));
             };
             if link.id != session_id || link.expires_at_ms <= now_ms {
                 return Err(CoreError::validation(
                     "signal_link_expired",
-                    "This linking session expired or belongs to another connection. Start linking again.",
+                    "Pairing session expired or does not match the active QR code; start QR linking again.",
                 ));
             }
             let uri = link.uri.clone();
@@ -642,7 +705,7 @@ impl SignalService {
                 if !has_acct {
                     return Err(CoreError::unavailable(
                         "signal_link_no_account",
-                        "Signal linking completed without an account. Start linking again.",
+                        "Device approval finished without registering a Signal account; start QR linking again.",
                     ));
                 }
                 Ok::<(), CoreError>(())
@@ -678,7 +741,7 @@ impl SignalService {
             {
                 return Err(CoreError::conflict(
                     "signal_link_replaced",
-                    "A newer linking session replaced this code.",
+                    "This QR code was superseded by a newer pairing session.",
                 ));
             }
             inner.link_epoch = inner.link_epoch.saturating_add(1);
@@ -696,7 +759,10 @@ impl SignalService {
     /// Best-effort remote unregister + clean shutdown (`remove_account`).
     pub async fn remove_account(self: &Arc<Self>) -> Result<Value, CoreError> {
         let mut remote_stopped = false;
-        if self.connect().await.is_ok() {
+        if tokio::time::timeout(Duration::from_secs(10), self.connect())
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
             let (rpc_opt, acct_opt) = {
                 let inner = self.inner.lock().await;
                 (inner.rpc.clone(), inner.account.clone())
@@ -720,7 +786,7 @@ impl SignalService {
         Ok(json!({
             "removed": true,
             "remoteStopped": remote_stopped,
-            "instructions": "Also remove this linked device in Signal's Linked Devices settings on your phone.",
+            "instructions": "Remember to also unlink BotSeat Signal under Linked Devices on your phone.",
         }))
     }
 
@@ -735,7 +801,7 @@ impl SignalService {
             let Some(acct) = inner.account.clone() else {
                 return Err(CoreError::validation(
                     "signal_not_linked",
-                    "Link a Signal account first.",
+                    "Pair a Signal account via QR code before invoking this tool.",
                 ));
             };
             let Some(rpc) = inner.rpc.clone() else {
@@ -792,7 +858,8 @@ impl SignalService {
     }
 
     /// Idempotent text send keyed by `request_id`.
-    /// Persists `state = "unknown"` to disk BEFORE invoking `signal-cli send` and NEVER auto-retries.
+    /// Persists `state = "unknown"` to disk off-reactor BEFORE invoking `signal-cli send`
+    /// and NEVER auto-retries uncertain outcomes.
     pub async fn send(
         self: &Arc<Self>,
         request_id: &str,
@@ -816,7 +883,7 @@ impl SignalService {
         if dest_count != 1 {
             return Err(CoreError::validation(
                 "signal_invalid_destination",
-                "Specify exactly one of recipient, groupId, or noteToSelf: true.",
+                "Provide exactly one target: recipient, groupId, or noteToSelf: true.",
             ));
         }
         if recipient.is_some_and(|s| s.trim().is_empty() || s.len() > 256)
@@ -824,7 +891,7 @@ impl SignalService {
         {
             return Err(CoreError::validation(
                 "signal_invalid_destination",
-                "Destination identifier must be a non-empty string up to 256 characters.",
+                "Target identifier must be a non-empty string of at most 256 characters.",
             ));
         }
         if message.trim().is_empty() || message.chars().count() > MAX_SEND_MESSAGE_CHARS {
@@ -856,7 +923,7 @@ impl SignalService {
             let Some(acct) = inner.account.clone() else {
                 return Err(CoreError::validation(
                     "signal_not_linked",
-                    "Link a Signal account first.",
+                    "Pair a Signal account via QR code before sending messages.",
                 ));
             };
             let Some(rpc) = inner.rpc.clone() else {
@@ -868,12 +935,15 @@ impl SignalService {
             (rpc, acct)
         };
 
-        let begin = self.store.begin_send(request_id, &fingerprint)?;
+        // Serialized off-reactor persist-before-mutate: concurrent identical requestIds coalesce cleanly.
+        let begin = self
+            .store
+            .begin_send_async(request_id, &fingerprint)
+            .await?;
         if begin.existing {
             return Ok(begin);
         }
 
-        // Durable `unknown` record is now fsynced. Issue exactly ONE RPC call; never auto-retry.
         let acct_id = account.number.as_deref().unwrap_or(&account.aci);
         let mut params = json!({
             "message": message,
@@ -891,7 +961,9 @@ impl SignalService {
         }
 
         let result = rpc.request("send", params, DEFAULT_RPC_TIMEOUT).await?;
-        self.store.finish_send(request_id, result.clone())?;
+        self.store
+            .finish_send_async(request_id, result.clone())
+            .await?;
         Ok(SendOutcome {
             existing: false,
             state: "sent".to_owned(),
@@ -912,7 +984,6 @@ impl SignalService {
             json!({ "id": attachment_id, "recipient": known.sender })
         };
         let result = self.account_request("getAttachment", params).await?;
-        // Re-verify message/attachment wasn't tombstoned while fetching.
         self.store.attachment(message_id, attachment_id)?;
         Ok(result)
     }
@@ -926,6 +997,7 @@ impl SignalService {
         self.inbound.poll(cursor, wait_seconds).await
     }
 
+    /// Gracefully stop the RPC child, drain any in-flight ordered inbound writes, and close outbox.
     pub async fn close(&self) {
         let rpc_opt = {
             let mut inner = self.inner.lock().await;
@@ -933,10 +1005,11 @@ impl SignalService {
             inner.rpc.take()
         };
         self.reconnect_cancel.notify_waiters();
-        self.inbound.close();
         if let Some(rpc) = rpc_opt {
             rpc.close().await;
         }
+        self.flush_pending_inbound().await;
+        self.inbound.close();
     }
 }
 
@@ -951,7 +1024,7 @@ fn parse_accounts_list(val: &Value) -> Result<Vec<SignalAccount>, CoreError> {
     let Some(arr) = val.as_array() else {
         return Err(CoreError::unavailable(
             "signal_invalid_accounts",
-            "Signal returned a malformed listAccounts response.",
+            "Signal runtime returned an unexpected listAccounts payload.",
         ));
     };
     let mut out = Vec::with_capacity(arr.len());
@@ -963,7 +1036,7 @@ fn parse_accounts_list(val: &Value) -> Result<Vec<SignalAccount>, CoreError> {
             .ok_or_else(|| {
                 CoreError::unavailable(
                     "signal_missing_aci",
-                    "Signal returned an account without an ACI.",
+                    "Signal runtime returned an account record missing its ACI identifier.",
                 )
             })?;
         let number = item

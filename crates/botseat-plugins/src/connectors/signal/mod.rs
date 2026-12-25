@@ -22,8 +22,9 @@ pub mod tools;
 pub use directory::directory_page;
 pub use inbound_events::{IncomingSignalEvent, SignalInboundEvents};
 pub use release::{
-    RECOMMENDED_SIGNAL_CLI_VERSION, SignalLaunchSpec, recommended_signal_cli_version,
-    resolve_signal_launch_spec, signal_runtime_assets,
+    RECOMMENDED_SIGNAL_CLI_VERSION, SIGNAL_GLIBC_REQUIRED_CODE, SignalLaunchSpec,
+    ensure_signal_host_compatible, is_musl_without_glibc, is_musl_without_glibc_for,
+    recommended_signal_cli_version, resolve_signal_launch_spec, signal_runtime_assets,
 };
 pub use rpc::{RealSignalRpc, SignalReceiveCallback, SignalRpcBackend, SignalRpcFactory};
 pub use server::{run_signal_stdio_server, serve_signal_over_stdio};
@@ -256,7 +257,7 @@ mod tests {
                 }
             }
         }));
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        svc.flush_pending_inbound().await;
 
         let msgs =
             dispatch_signal_tool(&svc, "list_messages", &json!({ "chat": "group:grp-xyz==" }))
@@ -474,6 +475,7 @@ for line in sys.stdin:
 
         // Wait for background finishLink + subscribeReceive notification
         tokio::time::sleep(Duration::from_millis(120)).await;
+        svc.flush_pending_inbound().await;
         let polled = dispatch_signal_tool(
             &svc,
             "signal_poll_events",
@@ -510,6 +512,175 @@ for line in sys.stdin:
             serde_json::from_str(s2["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(s2_val["existing"], json!(true));
         assert_eq!(s2_val["result"]["sendCount"], json!(1));
+
+        svc.close().await;
+    }
+
+    #[tokio::test]
+    async fn burst_receive_ordering_replay_recovery_and_concurrent_start_and_send() {
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SignalStore::open(td.path()).unwrap());
+        let inbound = Arc::new(SignalInboundEvents::open(td.path()).unwrap());
+        let linked = Arc::new(AtomicBool::new(false));
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let start_link_calls = Arc::new(AtomicUsize::new(0));
+        let fail_timeout = Arc::new(AtomicBool::new(false));
+        let unregister_called = Arc::new(AtomicBool::new(false));
+        let last_rpc: Arc<std::sync::Mutex<Option<Arc<MockSignalRpc>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        struct CountingRpc {
+            inner: Arc<MockSignalRpc>,
+            start_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl SignalRpcBackend for CountingRpc {
+            async fn request(
+                &self,
+                method: &str,
+                params: Value,
+                timeout: Duration,
+            ) -> Result<Value, CoreError> {
+                if method == "startLink" {
+                    self.start_calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                self.inner.request(method, params, timeout).await
+            }
+            fn is_connected(&self) -> bool {
+                self.inner.is_connected()
+            }
+            fn exit_receiver(&self) -> watch::Receiver<bool> {
+                self.inner.exit_receiver()
+            }
+            async fn close(&self) {
+                self.inner.close().await
+            }
+        }
+
+        let linked_f = Arc::clone(&linked);
+        let send_f = Arc::clone(&send_calls);
+        let start_f = Arc::clone(&start_link_calls);
+        let timeout_f = Arc::clone(&fail_timeout);
+        let unreg_f = Arc::clone(&unregister_called);
+        let last_f = Arc::clone(&last_rpc);
+
+        let factory: SignalRpcFactory = Arc::new(move |cb| {
+            let inner = MockSignalRpc::new(
+                Arc::clone(&linked_f),
+                Arc::clone(&send_f),
+                Arc::clone(&timeout_f),
+                Arc::clone(&unreg_f),
+                cb,
+            );
+            *last_f.lock().unwrap() = Some(Arc::clone(&inner));
+            Ok(Arc::new(CountingRpc {
+                inner,
+                start_calls: Arc::clone(&start_f),
+            }) as Arc<dyn SignalRpcBackend>)
+        });
+
+        let svc = SignalService::new(store, inbound, plugin_account_key("burst-conn"), factory);
+
+        // 1. Concurrent start_link calls coalesce to a SINGLE startLink RPC
+        let (a, b) = tokio::join!(svc.start_link(), svc.start_link());
+        let va = a.unwrap();
+        let vb = b.unwrap();
+        assert_eq!(va["sessionId"], vb["sessionId"]);
+        assert_eq!(start_link_calls.load(Ordering::SeqCst), 1);
+
+        // Link the account
+        let sid = va["sessionId"].as_str().unwrap().to_owned();
+        svc.begin_finish_link(&sid).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = svc.status().await.unwrap();
+
+        // 2. Concurrent identical-requestId send_message calls send at most ONCE
+        let futs: Vec<_> = (0..5)
+            .map(|_| {
+                let s = Arc::clone(&svc);
+                async move {
+                    s.send(
+                        "concurrent-req-99",
+                        SignalSendDestination {
+                            recipient: Some("alice-aci-1".to_owned()),
+                            ..Default::default()
+                        },
+                        "Exactly once",
+                    )
+                    .await
+                    .unwrap()
+                }
+            })
+            .collect();
+        let outcomes = futures_util::future::join_all(futs).await;
+        assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(outcomes.iter().filter(|o| !o.existing).count(), 1);
+        assert_eq!(outcomes.iter().filter(|o| o.existing).count(), 4);
+
+        // 3. Burst of 20 incoming messages arrives in strict FIFO order with monotonic seq 1..=20
+        let rpc_handle = last_rpc.lock().unwrap().clone().unwrap();
+        for idx in 1..=20i64 {
+            (rpc_handle.receive_cb)(json!({
+                "account": "+15550009999",
+                "envelope": {
+                    "sourceUuid": "alice-aci-1",
+                    "sourceNumber": "+15551110000",
+                    "dataMessage": {
+                        "timestamp": 1700002000000i64 + idx,
+                        "message": format!("burst-{idx}")
+                    }
+                }
+            }));
+        }
+        svc.flush_pending_inbound().await;
+
+        let batch = svc.poll_events(None, 0).await.unwrap();
+        let evs = batch["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 20);
+        for (i, ev) in evs.iter().enumerate() {
+            assert_eq!(ev["text"], json!(format!("burst-{}", i + 1)));
+        }
+        assert_eq!(batch["cursor"], json!(20));
+
+        // 4. Replay recovery: if outbox write fails (read-only dir), store commit is deferred
+        //    so replaying the same envelope after disk recovers writes BOTH store and outbox!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let replay_env = json!({
+                "account": "+15550009999",
+                "envelope": {
+                    "sourceUuid": "alice-aci-1",
+                    "dataMessage": {
+                        "timestamp": 1700002999999i64,
+                        "message": "replay-recoverable-msg"
+                    }
+                }
+            });
+            std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+            (rpc_handle.receive_cb)(replay_env.clone());
+            svc.flush_pending_inbound().await;
+
+            // Restore writability -> neither store nor outbox has lost the event permanently
+            std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let before_replay = svc
+                .list_messages(None, Some("replay-recoverable-msg"), None, Some(10))
+                .unwrap();
+            assert_eq!(before_replay["messages"].as_array().unwrap().len(), 0);
+
+            (rpc_handle.receive_cb)(replay_env);
+            svc.flush_pending_inbound().await;
+
+            let after_replay = svc
+                .list_messages(None, Some("replay-recoverable-msg"), None, Some(10))
+                .unwrap();
+            assert_eq!(after_replay["messages"].as_array().unwrap().len(), 1);
+            let batch2 = svc.poll_events(Some(20), 0).await.unwrap();
+            assert_eq!(batch2["events"].as_array().unwrap().len(), 1);
+            assert_eq!(batch2["events"][0]["text"], json!("replay-recoverable-msg"));
+        }
 
         svc.close().await;
     }

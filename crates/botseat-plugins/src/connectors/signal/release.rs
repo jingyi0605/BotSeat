@@ -1,9 +1,11 @@
-//! Pinned `AsamK/signal-cli v0.14.10` runtime asset descriptors and launch command resolution
-//! (`Spec 010.7`).
+//! Pinned `AsamK/signal-cli v0.14.10` runtime asset descriptors, host compatibility checks,
+//! and launch command resolution (`Spec 010.7`).
 //!
-//! Uses `ManagedRuntimeCache` for mandatory HTTPS + exact size + SHA-256 verification of the
-//! unmodified upstream `signal-cli`, Eclipse Temurin JRE 25, and optional Linux `libsignal_jni.so`
-//! archives. Also supports explicit `SIGNAL_CLI_PATH` overrides for tests and custom environments.
+//! - Detects musl/Alpine Linux hosts lacking a system glibc dynamic linker BEFORE attempting the
+//!   ~198 MB runtime download and fails fast with `signal_glibc_required`.
+//! - Uses `ManagedRuntimeCache` for mandatory HTTPS + exact size + SHA-256 verification of the
+//!   unmodified upstream `signal-cli`, Eclipse Temurin JRE 25, and optional Linux `libsignal_jni.so`.
+//! - Supports explicit `SIGNAL_CLI_PATH` overrides for tests and custom environments.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +20,16 @@ use crate::package_cache::ManagedRuntimeCache;
 const RELEASE_JSON: &str = include_str!("../../../plugins/signal/release.json");
 
 pub const RECOMMENDED_SIGNAL_CLI_VERSION: &str = "0.14.10";
+pub const SIGNAL_GLIBC_REQUIRED_CODE: &str = "signal_glibc_required";
+
+const GLIBC_LD_PATHS_X64: &[&str] = &[
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+];
+const GLIBC_LD_PATHS_ARM64: &[&str] = &[
+    "/lib/ld-linux-aarch64.so.1",
+    "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +52,42 @@ pub fn signal_runtime_assets() -> Vec<RuntimeAssetPin> {
     SIGNAL_RELEASE.assets.clone()
 }
 
+/// Pure platform compatibility check: returns true on Linux x86_64/aarch64 when no system glibc
+/// dynamic linker exists (for example, the default `alpine:3.21` musl worker image).
+pub fn is_musl_without_glibc_for(os: &str, arch: &str, system_glibc_ld_exists: bool) -> bool {
+    os == "linux" && matches!(arch, "x86_64" | "aarch64") && !system_glibc_ld_exists
+}
+
+/// Inspect the current host OS and dynamic linker paths to detect musl Linux without glibc.
+pub fn is_musl_without_glibc() -> bool {
+    let ld_paths: &[&str] = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => GLIBC_LD_PATHS_X64,
+        ("linux", "aarch64") => GLIBC_LD_PATHS_ARM64,
+        _ => return false,
+    };
+    let exists = ld_paths.iter().any(|p| Path::new(p).exists());
+    is_musl_without_glibc_for(std::env::consts::OS, std::env::consts::ARCH, exists)
+}
+
+/// Fail fast with `signal_glibc_required` BEFORE downloading ~198 MB of glibc runtime assets
+/// when running inside a musl Linux container without a custom `SIGNAL_CLI_PATH`.
+pub fn ensure_signal_host_compatible(env_map: &BTreeMap<String, String>) -> Result<(), CoreError> {
+    if env_map
+        .get("SIGNAL_CLI_PATH")
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(());
+    }
+    if is_musl_without_glibc() {
+        return Err(CoreError::unavailable(
+            SIGNAL_GLIBC_REQUIRED_CODE,
+            "Signal's pinned Temurin JRE and libsignal runtime require a glibc Linux host or macOS arm64. This Alpine/musl container lacks a system glibc loader; run BotSeat on a glibc Linux host or macOS arm64, or configure a compatible SIGNAL_CLI_PATH.",
+        ));
+    }
+    Ok(())
+}
+
 /// Concrete launch specification for spawning `signal-cli jsonRpc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalLaunchSpec {
@@ -52,8 +100,9 @@ pub struct SignalLaunchSpec {
 ///
 /// Priority:
 /// 1. Explicit `SIGNAL_CLI_PATH` (must be an absolute path; used by tests and custom installs).
-/// 2. Pre-resolved `BOTSEAT_RUNTIME_SIGNAL_CLI` (+ optional `BOTSEAT_RUNTIME_JAVA` / `BOTSEAT_RUNTIME_LIBSIGNAL`).
-/// 3. On-demand download & SHA-256 verification via `ManagedRuntimeCache::from_state_root(state_root)`.
+/// 2. Host glibc check (`ensure_signal_host_compatible`) BEFORE downloading ~198 MB assets.
+/// 3. Pre-resolved `BOTSEAT_RUNTIME_SIGNAL_CLI` (+ optional `BOTSEAT_RUNTIME_JAVA` / `BOTSEAT_RUNTIME_LIBSIGNAL`).
+/// 4. On-demand download & SHA-256 verification via `ManagedRuntimeCache::from_state_root(state_root)`.
 pub async fn resolve_signal_launch_spec(
     env_map: &BTreeMap<String, String>,
     plugin_state_root: &Path,
@@ -67,7 +116,7 @@ pub async fn resolve_signal_launch_spec(
         if !path.is_absolute() {
             return Err(CoreError::validation(
                 "signal_cli_path_invalid",
-                "SIGNAL_CLI_PATH must be an absolute executable path",
+                "SIGNAL_CLI_PATH must be an absolute path to an executable.",
             ));
         }
         let mut child_env = BTreeMap::new();
@@ -95,6 +144,8 @@ pub async fn resolve_signal_launch_spec(
             env: child_env,
         });
     }
+
+    ensure_signal_host_compatible(env_map)?;
 
     let mut signal_cli_path = env_map
         .get("BOTSEAT_RUNTIME_SIGNAL_CLI")
@@ -124,14 +175,14 @@ pub async fn resolve_signal_launch_spec(
     let Some(cli_str) = signal_cli_path else {
         return Err(CoreError::unavailable(
             "signal_runtime_missing",
-            "Signal managed runtime is not available. Reconnect from plugin settings.",
+            "Signal managed runtime is not installed yet. Reconnect from plugin settings.",
         ));
     };
     let cli_path = PathBuf::from(&cli_str);
     if !cli_path.is_absolute() {
         return Err(CoreError::validation(
             "signal_cli_path_invalid",
-            "Resolved signal-cli path must be absolute",
+            "Resolved signal-cli executable path must be absolute.",
         ));
     }
 
@@ -159,7 +210,7 @@ pub(crate) fn build_launch_spec_from_paths(
         if !java_bin.is_absolute() {
             return Err(CoreError::validation(
                 "signal_java_path_invalid",
-                "Resolved Java executable path must be absolute",
+                "Resolved Java executable path must be absolute.",
             ));
         }
         if let Some(java_home) = java_bin.parent().and_then(Path::parent) {
@@ -231,6 +282,15 @@ mod tests {
             }
         }
         assert!(assets[2].optional);
+    }
+
+    #[test]
+    fn musl_detection_flags_linux_without_glibc_and_allows_glibc_and_macos() {
+        assert!(is_musl_without_glibc_for("linux", "x86_64", false));
+        assert!(is_musl_without_glibc_for("linux", "aarch64", false));
+        assert!(!is_musl_without_glibc_for("linux", "x86_64", true));
+        assert!(!is_musl_without_glibc_for("linux", "aarch64", true));
+        assert!(!is_musl_without_glibc_for("macos", "aarch64", false));
     }
 
     #[tokio::test]

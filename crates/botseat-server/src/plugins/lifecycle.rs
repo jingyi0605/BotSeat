@@ -682,14 +682,17 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
     repo: &Spec010PluginRepo,
     key: &str,
 ) {
-    let uninstall_def = repo
+    let manifest = repo
         .get_installation(key)
         .await
         .ok()
         .flatten()
         .and_then(|inst| serde_json::from_value::<PluginManifest>(inst.manifest).ok())
-        .or_else(|| find_builtin_manifest(key))
-        .and_then(|m| m.connections.into_iter().next());
+        .or_else(|| find_builtin_manifest(key));
+    let uninstall_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
     let remove_tool = uninstall_def
         .as_ref()
         .and_then(|d| d.device_link.as_ref())
@@ -727,6 +730,28 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
             .plugin_state_root()
             .join("_runtime");
         botseat_plugins::connectors::whatsapp::remove_whatsapp_runtime(&runtime_root);
+    } else if let Some(ref m) = manifest
+        && !m.runtime_assets.is_empty()
+    {
+        let mut keep_keys = std::collections::BTreeSet::new();
+        if let Ok(all_inst) = repo.list_installations().await {
+            for other in all_inst {
+                if other.plugin_key == key {
+                    continue;
+                }
+                if let Ok(om) = serde_json::from_value::<PluginManifest>(other.manifest) {
+                    keep_keys.extend(
+                        botseat_plugins::package_cache::ManagedRuntimeCache::asset_source_keys(
+                            &om.runtime_assets,
+                        ),
+                    );
+                }
+            }
+        }
+        botseat_plugins::package_cache::ManagedRuntimeCache::from_state_root(
+            state.connector_supervisor.plugin_state_root(),
+        )
+        .remove_assets(&m.runtime_assets, &keep_keys);
     }
 }
 

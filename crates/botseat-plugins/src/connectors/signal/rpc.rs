@@ -4,7 +4,7 @@
 //! - Uses `env_clear()` with an explicit safe environment allowlist so host secrets never leak
 //! - Runs child in its own process group (`setpgid`) and binds Linux `PR_SET_PDEATHSIG`
 //! - Enforces a 16 MiB frame ceiling and discards stderr without logging private message data
-//! - Fails all pending requests promptly on disconnect/timeout with an uncertain-send warning
+//! - Preserves non-secret OS spawn error diagnostics and fails pending RPCs promptly on exit
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -131,10 +131,18 @@ impl RealSignalRpc {
             });
         }
 
-        let mut child = cmd.spawn().map_err(|_| {
+        let mut child = cmd.spawn().map_err(|err| {
+            let prog_name = launch
+                .program
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("signal-cli");
             CoreError::unavailable(
                 "signal_spawn_failed",
-                "Could not launch signal-cli. Check its configured executable and runtime.",
+                format!(
+                    "Unable to start Signal runtime '{prog_name}' ({:?}: {err}). Verify the managed runtime installation or SIGNAL_CLI_PATH.",
+                    err.kind()
+                ),
             )
         })?;
 
@@ -169,7 +177,7 @@ impl RealSignalRpc {
                         &pending_writer,
                         CoreError::unavailable(
                             "signal_input_closed",
-                            "Signal process input closed. A pending send may have succeeded; inspect its requestId before sending again.",
+                            "Signal runtime stdin pipe closed unexpectedly; inspect any in-flight requestId before retrying a send.",
                         ),
                     )
                     .await;
@@ -208,7 +216,7 @@ impl RealSignalRpc {
                                 &pending_reader,
                                 CoreError::unavailable(
                                     "signal_frame_too_large",
-                                    "Signal response exceeded the 16 MiB frame limit.",
+                                    "Signal JSON-RPC frame exceeded the 16 MiB transport cap.",
                                 ),
                             )
                             .await;
@@ -245,7 +253,7 @@ impl RealSignalRpc {
                                         Err(CoreError::unavailable(
                                             "signal_rpc_rejected",
                                             format!(
-                                                "Signal rejected the request (RPC {code}). Check account status, identity trust, or rate limits."
+                                                "Signal runtime returned JSON-RPC error code {code}; verify account registration, safety numbers, or rate limits."
                                             ),
                                         ))
                                     } else if let Some(res) = frame.get("result") {
@@ -253,7 +261,7 @@ impl RealSignalRpc {
                                     } else {
                                         Err(CoreError::unavailable(
                                             "signal_rpc_empty",
-                                            "Signal returned a response without a result.",
+                                            "Signal runtime replied with neither result nor error payload.",
                                         ))
                                     };
                                     let _ = tx.send(outcome);
@@ -265,7 +273,7 @@ impl RealSignalRpc {
                                     &pending_reader,
                                     CoreError::unavailable(
                                         "signal_invalid_frame",
-                                        "Signal returned an invalid frame. Reconnect the account.",
+                                        "Signal runtime emitted a malformed JSON-RPC frame; reconnect this account.",
                                     ),
                                 )
                                 .await;
@@ -301,7 +309,7 @@ impl RealSignalRpc {
                 &pending_exit,
                 CoreError::unavailable(
                     "signal_disconnected",
-                    "Signal process disconnected. A pending send may have succeeded. Inspect its requestId before sending again.",
+                    "Signal runtime exited unexpectedly; any in-flight send has an unknown outcome and must be inspected by requestId before resending.",
                 ),
             )
             .await;
@@ -329,7 +337,7 @@ impl SignalRpcBackend for RealSignalRpc {
         if !self.is_connected() {
             return Err(CoreError::unavailable(
                 "signal_disconnected",
-                "Signal process disconnected. A pending send may have succeeded. Inspect its requestId before sending again.",
+                "Signal runtime is not connected; inspect any pending requestId before sending again.",
             ));
         }
         let id = Uuid::new_v4().to_string();
@@ -346,7 +354,7 @@ impl SignalRpcBackend for RealSignalRpc {
             self.pending.lock().await.remove(&id);
             return Err(CoreError::unavailable(
                 "signal_input_closed",
-                "Signal process input closed. A pending send may have succeeded; inspect its requestId before sending again.",
+                "Signal runtime stdin pipe closed unexpectedly; inspect any in-flight requestId before retrying a send.",
             ));
         }
 
@@ -354,13 +362,13 @@ impl SignalRpcBackend for RealSignalRpc {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(CoreError::unavailable(
                 "signal_disconnected",
-                "Signal process disconnected. A pending send may have succeeded. Inspect its requestId before sending again.",
+                "Signal runtime exited unexpectedly; inspect any in-flight requestId before resending.",
             )),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
                 Err(CoreError::unavailable(
                     "signal_rpc_timeout",
-                    "Signal request timed out. A send may have succeeded. Reuse its requestId to inspect the recorded outcome.",
+                    "Signal runtime call timed out; if this was a send, re-query the same requestId rather than sending a new message.",
                 ))
             }
         }

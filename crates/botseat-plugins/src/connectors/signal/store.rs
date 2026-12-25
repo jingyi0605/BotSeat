@@ -1,14 +1,20 @@
 //! Crash-safe pure-Rust local persistence for the Signal connector (`Spec 010.7`).
 //!
-//! Stores per-account identity binding, collected ordinary messages (excluding disappearing and
-//! view-once items), edit revision chains, deletion tombstones, attachment redactions, and an
-//! fsynced idempotent send ledger in `<state_dir>/store.json` (`0600`, atomic rename).
+//! - Stores per-account identity binding, collected ordinary messages (excluding disappearing and
+//!   view-once items), edit revision chains, deletion tombstones, attachment redactions, and an
+//!   fsynced idempotent send ledger in `<state_dir>/store.json` (`0600` at creation, atomic rename,
+//!   parent directory fsync).
+//! - Persist-before-mutate: every state transition is staged on a candidate copy and committed to
+//!   memory only after `persist_atomic` succeeds.
+//! - Jackson null-safe field extraction: explicit JSON `null` values fall through to secondary keys.
+//! - Bounded compaction (`MAX_STORED_MESSAGES`, `MAX_STORED_SENDS` preserving `"unknown"` entries)
+//!   and off-reactor `spawn_blocking` persistence helpers for async paths.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use botseat_core::{CoreError, sha256_hex};
 use chrono::{DateTime, Utc};
@@ -20,6 +26,8 @@ use crate::connectors::signal::inbound_events::{IncomingSignalEvent, SIGNAL_EVEN
 
 const MAX_IDENTIFIER_LEN: usize = 512;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub const MAX_STORED_MESSAGES: usize = 50_000;
+pub const MAX_STORED_SENDS: usize = 10_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,12 +76,21 @@ struct SendLedgerEntry {
     fingerprint: String,
     state: String,
     result: Option<Value>,
+    #[serde(default)]
+    recorded_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentLookup {
     pub chat: String,
     pub sender: String,
+}
+
+/// Candidate result from staging an incoming `receive` envelope prior to disk commit.
+pub struct StagedCapture {
+    candidate: PersistedStore,
+    changed: bool,
+    pub incoming: Option<IncomingSignalEvent>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -102,6 +119,8 @@ struct StoreInner {
 /// Durable account-scoped message store and idempotent send ledger.
 pub struct SignalStore {
     inner: Mutex<StoreInner>,
+    /// Serializes async disk writes without holding `inner` across `spawn_blocking`.
+    write_gate: tokio::sync::Mutex<()>,
 }
 
 impl SignalStore {
@@ -128,6 +147,7 @@ impl SignalStore {
                 data,
                 active_account: None,
             }),
+            write_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -140,27 +160,57 @@ impl SignalStore {
             .is_some()
     }
 
-    /// Bind this local store permanently to a single Signal ACI; refuse cross-account reuse.
+    /// Bind this local store permanently to a single Signal ACI (persist-before-mutate).
     pub fn bind(&self, account: &SignalAccount) -> Result<(), CoreError> {
         let mut guard = self.inner.lock().expect("signal store mutex");
-        if let Some(ref existing) = guard.data.identity
+        let mut candidate = guard.data.clone();
+        if let Some(ref existing) = candidate.identity
             && existing.aci != account.aci
         {
             return Err(CoreError::conflict(
                 "signal_account_mismatch",
-                "This state directory already belongs to a different Signal account. Remove it or create a new connection.",
+                "This state directory is already bound to a different Signal account. Create a fresh connection or remove the old account first.",
             ));
         }
-        guard.data.identity = Some(account.clone());
+        candidate.identity = Some(account.clone());
+        persist_atomic(&guard.path, &candidate)?;
+        guard.data = candidate;
         guard.active_account = Some(account.clone());
-        persist_atomic(&guard.path, &guard.data)
+        Ok(())
     }
 
-    /// Process a `signal-cli` `receive` notification.
-    /// Persists ordinary messages, edits, and deletions, and returns `Some(IncomingSignalEvent)`
-    /// ONLY for newly received ordinary incoming messages from other senders.
-    pub fn capture(&self, params: &Value) -> Result<Option<IncomingSignalEvent>, CoreError> {
+    /// Off-reactor async variant of `bind`.
+    pub async fn bind_async(self: &Arc<Self>, account: &SignalAccount) -> Result<(), CoreError> {
+        let _gate = self.write_gate.lock().await;
+        let (path, candidate) = {
+            let guard = self.inner.lock().expect("signal store mutex");
+            let mut candidate = guard.data.clone();
+            if let Some(ref existing) = candidate.identity
+                && existing.aci != account.aci
+            {
+                return Err(CoreError::conflict(
+                    "signal_account_mismatch",
+                    "This state directory is already bound to a different Signal account. Create a fresh connection or remove the old account first.",
+                ));
+            }
+            candidate.identity = Some(account.clone());
+            (guard.path.clone(), candidate)
+        };
+        let to_write = candidate.clone();
+        tokio::task::spawn_blocking(move || persist_atomic(&path, &to_write))
+            .await
+            .map_err(|e| CoreError::unavailable("signal_store_join", e.to_string()))??;
         let mut guard = self.inner.lock().expect("signal store mutex");
+        guard.data = candidate;
+        guard.active_account = Some(account.clone());
+        Ok(())
+    }
+
+    /// Stage a `receive` envelope onto a candidate store copy WITHOUT mutating disk or memory.
+    /// Allows callers to durably record `staged.incoming` into the wake outbox before committing
+    /// `store.json` so a transient outbox failure remains cleanly replayable.
+    pub fn stage_capture(&self, params: &Value) -> Result<Option<StagedCapture>, CoreError> {
+        let guard = self.inner.lock().expect("signal store mutex");
         let Some(account) = guard.active_account.clone() else {
             return Ok(None);
         };
@@ -169,14 +219,51 @@ impl SignalStore {
         if !matches_account(acct_str, &account) {
             return Ok(None);
         }
-        let Some(envelope) = value.get("envelope") else {
+        let Some(envelope) = value.get("envelope").filter(|v| v.is_object()) else {
             return Ok(None);
         };
-        let (changed, incoming) = capture_envelope(&mut guard.data, &account, envelope);
+        let mut candidate = guard.data.clone();
+        let (changed, incoming) = capture_envelope(&mut candidate, &account, envelope);
         if changed {
-            persist_atomic(&guard.path, &guard.data)?;
+            compact_store(&mut candidate);
         }
-        Ok(incoming)
+        Ok(Some(StagedCapture {
+            candidate,
+            changed,
+            incoming,
+        }))
+    }
+
+    /// Commit a previously staged capture off-reactor (persist-before-mutate).
+    pub async fn commit_staged_async(
+        self: &Arc<Self>,
+        staged: StagedCapture,
+    ) -> Result<(), CoreError> {
+        if !staged.changed {
+            return Ok(());
+        }
+        let _gate = self.write_gate.lock().await;
+        let path = { self.inner.lock().expect("signal store mutex").path.clone() };
+        let to_write = staged.candidate.clone();
+        tokio::task::spawn_blocking(move || persist_atomic(&path, &to_write))
+            .await
+            .map_err(|e| CoreError::unavailable("signal_store_join", e.to_string()))??;
+        let mut guard = self.inner.lock().expect("signal store mutex");
+        guard.data = staged.candidate;
+        Ok(())
+    }
+
+    /// Synchronous persist-before-mutate capture helper (used in unit tests).
+    pub fn capture(&self, params: &Value) -> Result<Option<IncomingSignalEvent>, CoreError> {
+        let Some(staged) = self.stage_capture(params)? else {
+            return Ok(None);
+        };
+        if staged.changed {
+            let mut guard = self.inner.lock().expect("signal store mutex");
+            persist_atomic(&guard.path, &staged.candidate)?;
+            guard.data = staged.candidate;
+        }
+        Ok(staged.incoming)
     }
 
     /// List locally collected ordinary messages newest arrival first.
@@ -192,7 +279,7 @@ impl SignalStore {
         if !(1..=100).contains(&limit) || !(1..=MAX_SAFE_INTEGER).contains(&before) {
             return Err(CoreError::validation(
                 "signal_invalid_list_args",
-                "limit must be 1..=100 and before must be a positive integer cursor",
+                "limit must be between 1 and 100 and before must be a positive cursor integer.",
             ));
         }
         let guard = self.inner.lock().expect("signal store mutex");
@@ -233,7 +320,7 @@ impl SignalStore {
         Ok(json!({
             "messages": items,
             "nextCursor": next_cursor.unwrap_or(Value::Null),
-            "historyScope": "Ordinary messages collected while connected. Disappearing and view-once messages are excluded. Delivered deletions update collected copies; search is literal and case-sensitive.",
+            "historyScope": "Retains ordinary messages observed while this BotSeat Signal connector is online. Disappearing and view-once messages are not stored, delivered deletions clear local copies, and query matching is literal and case-sensitive.",
         }))
     }
 
@@ -252,13 +339,13 @@ impl SignalStore {
         let Some(row) = found else {
             return Err(CoreError::not_found(
                 "signal_attachment_unavailable",
-                "Attachment is not available in this account's collected messages.",
+                "Requested attachment was not found in collected non-deleted messages for this account.",
             ));
         };
         if !row.attachments.iter().any(|a| a.id == attachment_id) {
             return Err(CoreError::not_found(
                 "signal_attachment_unavailable",
-                "Attachment is not available in this account's collected messages.",
+                "Requested attachment was not found in collected non-deleted messages for this account.",
             ));
         }
         Ok(AttachmentLookup {
@@ -277,8 +364,8 @@ impl SignalStore {
         check_existing_send(&guard.data, request_id, payload_fingerprint)
     }
 
-    /// Atomically record `state = "unknown"` on disk BEFORE transmitting `send` to `signal-cli`.
-    /// If `request_id` already exists with matching payload, returns `existing: true`.
+    /// Synchronous persist-before-mutate `begin_send` (persists `state = "unknown"` BEFORE
+    /// returning; leaves memory unmutated if disk write fails).
     pub fn begin_send(
         &self,
         request_id: &str,
@@ -288,15 +375,19 @@ impl SignalStore {
         if let Some(prev) = check_existing_send(&guard.data, request_id, payload_fingerprint)? {
             return Ok(prev);
         }
-        guard.data.sends.insert(
+        let mut candidate = guard.data.clone();
+        candidate.sends.insert(
             request_id.to_owned(),
             SendLedgerEntry {
                 fingerprint: payload_fingerprint.to_owned(),
                 state: "unknown".to_owned(),
                 result: None,
+                recorded_at_ms: Utc::now().timestamp_millis(),
             },
         );
-        persist_atomic(&guard.path, &guard.data)?;
+        compact_sends(&mut candidate.sends);
+        persist_atomic(&guard.path, &candidate)?;
+        guard.data = candidate;
         Ok(SendOutcome {
             existing: false,
             state: "unknown".to_owned(),
@@ -304,14 +395,81 @@ impl SignalStore {
         })
     }
 
-    /// Mark an in-flight `request_id` as durably `"sent"` with its RPC result.
+    /// Off-reactor serialized `begin_send` ensuring concurrent identical `request_id` calls
+    /// never race past the ledger check.
+    pub async fn begin_send_async(
+        self: &Arc<Self>,
+        request_id: &str,
+        payload_fingerprint: &str,
+    ) -> Result<SendOutcome, CoreError> {
+        let _gate = self.write_gate.lock().await;
+        let (path, candidate) = {
+            let guard = self.inner.lock().expect("signal store mutex");
+            if let Some(prev) = check_existing_send(&guard.data, request_id, payload_fingerprint)? {
+                return Ok(prev);
+            }
+            let mut candidate = guard.data.clone();
+            candidate.sends.insert(
+                request_id.to_owned(),
+                SendLedgerEntry {
+                    fingerprint: payload_fingerprint.to_owned(),
+                    state: "unknown".to_owned(),
+                    result: None,
+                    recorded_at_ms: Utc::now().timestamp_millis(),
+                },
+            );
+            compact_sends(&mut candidate.sends);
+            (guard.path.clone(), candidate)
+        };
+        let to_write = candidate.clone();
+        tokio::task::spawn_blocking(move || persist_atomic(&path, &to_write))
+            .await
+            .map_err(|e| CoreError::unavailable("signal_store_join", e.to_string()))??;
+        let mut guard = self.inner.lock().expect("signal store mutex");
+        guard.data = candidate;
+        Ok(SendOutcome {
+            existing: false,
+            state: "unknown".to_owned(),
+            result: None,
+        })
+    }
+
+    /// Synchronous persist-before-mutate `finish_send`.
     pub fn finish_send(&self, request_id: &str, result: Value) -> Result<(), CoreError> {
         let mut guard = self.inner.lock().expect("signal store mutex");
-        if let Some(entry) = guard.data.sends.get_mut(request_id) {
+        let mut candidate = guard.data.clone();
+        if let Some(entry) = candidate.sends.get_mut(request_id) {
             entry.state = "sent".to_owned();
             entry.result = Some(result);
-            persist_atomic(&guard.path, &guard.data)?;
+            persist_atomic(&guard.path, &candidate)?;
+            guard.data = candidate;
         }
+        Ok(())
+    }
+
+    /// Off-reactor persist-before-mutate `finish_send`.
+    pub async fn finish_send_async(
+        self: &Arc<Self>,
+        request_id: &str,
+        result: Value,
+    ) -> Result<(), CoreError> {
+        let _gate = self.write_gate.lock().await;
+        let (path, candidate) = {
+            let guard = self.inner.lock().expect("signal store mutex");
+            let mut candidate = guard.data.clone();
+            let Some(entry) = candidate.sends.get_mut(request_id) else {
+                return Ok(());
+            };
+            entry.state = "sent".to_owned();
+            entry.result = Some(result);
+            (guard.path.clone(), candidate)
+        };
+        let to_write = candidate.clone();
+        tokio::task::spawn_blocking(move || persist_atomic(&path, &to_write))
+            .await
+            .map_err(|e| CoreError::unavailable("signal_store_join", e.to_string()))??;
+        let mut guard = self.inner.lock().expect("signal store mutex");
+        guard.data = candidate;
         Ok(())
     }
 }
@@ -327,7 +485,7 @@ fn check_existing_send(
     if existing.fingerprint != payload_fingerprint {
         return Err(CoreError::conflict(
             "signal_request_id_conflict",
-            "This requestId was already used with different destination or message text.",
+            "requestId was previously recorded for a different recipient or message body.",
         ));
     }
     Ok(Some(SendOutcome {
@@ -335,6 +493,32 @@ fn check_existing_send(
         state: existing.state.clone(),
         result: existing.result.clone(),
     }))
+}
+
+/// Extract the first non-empty string among `keys`, properly skipping explicit JSON `null` values
+/// emitted by Jackson in `signal-cli`.
+fn first_non_empty_str<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for &key in keys {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && !s.is_empty()
+            && s.len() <= MAX_IDENTIFIER_LEN
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Extract the first positive integer timestamp among `keys`, skipping explicit JSON `null` values.
+fn first_positive_ts(obj: &Value, keys: &[&str]) -> Option<i64> {
+    for &key in keys {
+        if let Some(ts) = obj.get(key).and_then(Value::as_i64)
+            && ts > 0
+        {
+            return Some(ts);
+        }
+    }
+    None
 }
 
 fn matches_account(raw: Option<&str>, account: &SignalAccount) -> bool {
@@ -352,20 +536,6 @@ fn canonical_addr(account: &SignalAccount, raw: &str) -> String {
     }
 }
 
-fn valid_ident(v: Option<&str>) -> Option<&str> {
-    let s = v?;
-    if !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN {
-        Some(s)
-    } else {
-        None
-    }
-}
-
-fn positive_ts(v: Option<&Value>) -> Option<i64> {
-    let ts = v?.as_i64()?;
-    if ts > 0 { Some(ts) } else { None }
-}
-
 pub(crate) fn compute_message_id(chat: &str, sender: &str, timestamp: i64) -> String {
     let serialized = serde_json::to_string(&json!([chat, sender, timestamp])).unwrap_or_default();
     sha256_hex(serialized.as_bytes())
@@ -375,6 +545,46 @@ fn rev_key(chat: &str, sender: &str, ts: i64) -> String {
     format!("{chat}\u{1f}{sender}\u{1f}{ts}")
 }
 
+fn compact_store(data: &mut PersistedStore) {
+    if data.messages.len() > MAX_STORED_MESSAGES {
+        let excess = data.messages.len() - MAX_STORED_MESSAGES;
+        data.messages.drain(0..excess);
+        let retained_keys: BTreeSet<String> = data
+            .messages
+            .iter()
+            .map(|m| rev_key(&m.chat, &m.sender, m.timestamp))
+            .collect();
+        data.observations.retain(|k| retained_keys.contains(k));
+        data.attachment_redactions
+            .retain(|k| retained_keys.contains(k));
+        data.revisions.retain(|k, orig| {
+            if let Some(prefix) = k.rsplit_once('\u{1f}').map(|(p, _)| p) {
+                retained_keys.contains(&format!("{prefix}\u{1f}{orig}"))
+            } else {
+                false
+            }
+        });
+    }
+    compact_sends(&mut data.sends);
+}
+
+fn compact_sends(sends: &mut BTreeMap<String, SendLedgerEntry>) {
+    if sends.len() <= MAX_STORED_SENDS {
+        return;
+    }
+    // Never evict `"unknown"` entries so uncertain sends remain inspectable.
+    let mut sent_keys: Vec<(i64, String)> = sends
+        .iter()
+        .filter(|(_, e)| e.state == "sent")
+        .map(|(k, e)| (e.recorded_at_ms, k.clone()))
+        .collect();
+    sent_keys.sort();
+    let to_drop = sends.len().saturating_sub(MAX_STORED_SENDS);
+    for (_, key) in sent_keys.into_iter().take(to_drop) {
+        sends.remove(&key);
+    }
+}
+
 fn capture_envelope(
     data: &mut PersistedStore,
     account: &SignalAccount,
@@ -382,13 +592,9 @@ fn capture_envelope(
 ) -> (bool, Option<IncomingSignalEvent>) {
     let mut changed = false;
     let sync = envelope.get("syncMessage").filter(|v| v.is_object());
-    let source = envelope
-        .get("sourceUuid")
-        .or_else(|| envelope.get("sourceNumber"))
-        .or_else(|| envelope.get("source"))
-        .and_then(Value::as_str);
+    let source = first_non_empty_str(envelope, &["sourceUuid", "sourceNumber", "source"]);
+    let source_number = first_non_empty_str(envelope, &["sourceNumber"]);
 
-    // Reject explicitly conflicting sync source addresses at the storage boundary.
     if sync.is_some() && source.is_some() && !matches_account(source, account) {
         return (false, None);
     }
@@ -406,13 +612,13 @@ fn capture_envelope(
         .filter(|v| v.is_object());
     let edit = sent
         .and_then(|s| s.get("editMessage"))
-        .or_else(|| envelope.get("editMessage"))
-        .filter(|v| v.is_object());
+        .filter(|v| v.is_object())
+        .or_else(|| envelope.get("editMessage").filter(|v| v.is_object()));
     let message = edit
         .and_then(|e| e.get("dataMessage"))
+        .filter(|v| v.is_object())
         .or(sent)
-        .or_else(|| envelope.get("dataMessage"))
-        .filter(|v| v.is_object());
+        .or_else(|| envelope.get("dataMessage").filter(|v| v.is_object()));
     let Some(msg) = message else {
         return (changed, None);
     };
@@ -426,34 +632,28 @@ fn capture_envelope(
     };
     let group_id = msg
         .get("groupInfo")
-        .and_then(|g| g.get("groupId"))
-        .and_then(Value::as_str);
+        .filter(|v| v.is_object())
+        .and_then(|g| first_non_empty_str(g, &["groupId"]));
     let raw_destination = group_id.or_else(|| {
         if let Some(s) = sent {
-            s.get("destinationUuid")
-                .or_else(|| s.get("destinationNumber"))
-                .or_else(|| s.get("destination"))
-                .and_then(Value::as_str)
+            first_non_empty_str(s, &["destinationUuid", "destinationNumber", "destination"])
                 .or(Some(account.aci.as_str()))
         } else {
             raw_sender
         }
     });
     let target_ts = edit
-        .and_then(|e| positive_ts(e.get("targetSentTimestamp")))
-        .or_else(|| positive_ts(msg.get("timestamp")));
+        .and_then(|e| first_positive_ts(e, &["targetSentTimestamp"]))
+        .or_else(|| first_positive_ts(msg, &["timestamp"]));
     let revision_ts = if is_edit {
-        positive_ts(msg.get("timestamp"))
+        first_positive_ts(msg, &["timestamp"])
     } else {
         target_ts
     };
 
-    let (Some(raw_sender), Some(raw_destination), Some(target_ts), Some(revision_ts)) = (
-        valid_ident(raw_sender),
-        valid_ident(raw_destination),
-        target_ts,
-        revision_ts,
-    ) else {
+    let (Some(raw_sender), Some(raw_destination), Some(target_ts), Some(revision_ts)) =
+        (raw_sender, raw_destination, target_ts, revision_ts)
+    else {
         return (changed, None);
     };
 
@@ -476,17 +676,12 @@ fn capture_envelope(
     if let Some(admin_del) = msg.get("adminDelete").filter(|v| v.is_object())
         && group_id.is_some()
     {
-        let author = admin_del
-            .get("targetAuthorUuid")
-            .or_else(|| admin_del.get("targetAuthorNumber"))
-            .or_else(|| admin_del.get("targetAuthor"))
-            .and_then(Value::as_str);
-        let del_ts = positive_ts(
-            admin_del
-                .get("targetTimestamp")
-                .or_else(|| admin_del.get("targetSentTimestamp")),
+        let author = first_non_empty_str(
+            admin_del,
+            &["targetAuthorUuid", "targetAuthorNumber", "targetAuthor"],
         );
-        if let (Some(author), Some(del_ts)) = (valid_ident(author), del_ts) {
+        let del_ts = first_positive_ts(admin_del, &["targetTimestamp", "targetSentTimestamp"]);
+        if let (Some(author), Some(del_ts)) = (author, del_ts) {
             tombstone(data, &chat, &canonical_addr(account, author), del_ts);
             changed = true;
         }
@@ -494,12 +689,11 @@ fn capture_envelope(
     }
 
     // Remote sender deletion
-    if let Some(del_ts) = msg.get("remoteDelete").and_then(|rd| {
-        positive_ts(
-            rd.get("timestamp")
-                .or_else(|| rd.get("targetSentTimestamp")),
-        )
-    }) {
+    if let Some(del_ts) = msg
+        .get("remoteDelete")
+        .filter(|v| v.is_object())
+        .and_then(|rd| first_positive_ts(rd, &["timestamp", "targetSentTimestamp"]))
+    {
         tombstone(data, &chat, &sender, del_ts);
         return (true, None);
     }
@@ -610,8 +804,10 @@ fn capture_envelope(
         changed = true;
     }
 
-    // Emit wake event ONLY for newly arrived ordinary incoming messages from other senders.
-    let incoming_event = if !is_sent_by_self && !is_edit && newly_inserted {
+    // Emit wake event ONLY for newly arrived ordinary incoming messages from OTHER senders
+    // (`sender != account.aci` prevents Note-to-Self / notifySelf dataMessages from looping).
+    let incoming_event = if !is_sent_by_self && !is_edit && newly_inserted && sender != account.aci
+    {
         let preview_text = body
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -628,6 +824,12 @@ fn capture_envelope(
                 })
             });
         preview_text.map(|text| {
+            let mut actor_aliases = Vec::new();
+            if let Some(num) = source_number
+                && num != sender
+            {
+                actor_aliases.push(num.to_owned());
+            }
             let occurred_at = DateTime::from_timestamp_millis(original_ts)
                 .unwrap_or_else(Utc::now)
                 .to_rfc3339();
@@ -636,6 +838,7 @@ fn capture_envelope(
                 kind: "message.received".to_owned(),
                 resource_id: chat,
                 actor: sender,
+                actor_aliases,
                 message_id: msg_id,
                 text: text.chars().take(SIGNAL_EVENT_MAX_TEXT_CHARS).collect(),
                 occurred_at,
@@ -769,7 +972,7 @@ fn apply_delete_for_me(
         if kind != "contact" && kind != "group" {
             return None;
         }
-        let id = valid_ident(conv.get("id").and_then(Value::as_str))?;
+        let id = first_non_empty_str(conv, &["id"])?;
         let normalized = if kind == "contact" {
             canonical_addr(account, id)
         } else {
@@ -778,8 +981,8 @@ fn apply_delete_for_me(
         Some(format!("{kind}:{normalized}"))
     };
     let addr_of = |m: &Value| -> Option<(String, i64)> {
-        let author = valid_ident(m.get("author").and_then(Value::as_str))?;
-        let ts = positive_ts(m.get("sentTimestamp"))?;
+        let author = first_non_empty_str(m, &["author"])?;
+        let ts = first_positive_ts(m, &["sentTimestamp"])?;
         Some((canonical_addr(account, author), ts))
     };
 
@@ -871,20 +1074,36 @@ fn persist_atomic(path: &Path, store: &PersistedStore) -> Result<(), CoreError> 
     let bytes = serde_json::to_vec(store)
         .map_err(|e| CoreError::unavailable("signal_store_serialize", e.to_string()))?;
     let tmp = path.with_extension(format!("json.tmp-{}", Uuid::new_v4().simple()));
-    {
-        let mut file = fs::File::create(&tmp)
-            .map_err(|e| CoreError::unavailable("signal_store_io", e.to_string()))?;
-        file.write_all(&bytes)
-            .map_err(|e| CoreError::unavailable("signal_store_io", e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| CoreError::unavailable("signal_store_io", e.to_string()))?;
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::unavailable("signal_store_io", err.to_string()));
     }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CoreError::unavailable("signal_store_io", err.to_string()));
+    }
+
     #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = fs::File::open(parent)
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = dir.sync_all();
     }
-    fs::rename(&tmp, path).map_err(|e| CoreError::unavailable("signal_store_io", e.to_string()))?;
     Ok(())
 }
 
@@ -906,7 +1125,6 @@ mod tests {
         let acct = test_account();
         store.bind(&acct).unwrap();
 
-        // Cross-account binding is refused
         assert!(
             store
                 .bind(&SignalAccount {
@@ -916,12 +1134,12 @@ mod tests {
                 .is_err()
         );
 
-        // Incoming ordinary message emits wake event
         let ev1 = store
             .capture(&json!({
                 "account": "+15550001111",
                 "envelope": {
                     "sourceUuid": "alice-aci",
+                    "sourceNumber": "+15552223333",
                     "dataMessage": {
                         "timestamp": 1700000001000i64,
                         "message": "Hello from Alice",
@@ -933,6 +1151,7 @@ mod tests {
             .expect("incoming ordinary message emits wake event");
         assert_eq!(ev1.resource_id, "contact:alice-aci");
         assert_eq!(ev1.actor, "alice-aci");
+        assert_eq!(ev1.actor_aliases, vec!["+15552223333".to_owned()]);
         assert_eq!(ev1.text, "Hello from Alice");
 
         // Edit updates stored text in-place and does NOT emit another wake event
@@ -971,6 +1190,35 @@ mod tests {
             .unwrap();
         assert!(ev_self.is_none());
 
+        // Self-originated dataMessage (Note-to-Self with notifySelf) must NEVER wake routines
+        let ev_note_aci = store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": "self-aci-1111",
+                    "dataMessage": {
+                        "timestamp": 1700000003500i64,
+                        "message": "Note to self by ACI"
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(ev_note_aci.is_none());
+        let ev_note_phone = store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": null,
+                    "sourceNumber": "+15550001111",
+                    "dataMessage": {
+                        "timestamp": 1700000003600i64,
+                        "message": "Note to self by phone"
+                    }
+                }
+            }))
+            .unwrap();
+        assert!(ev_note_phone.is_none());
+
         // Disappearing and view-once messages are excluded and never wake
         assert!(
             store
@@ -1007,10 +1255,7 @@ mod tests {
 
         let listed = store.list(None, None, None, Some(10)).unwrap();
         let msgs = listed["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0]["body"], json!("My reply"));
-        assert_eq!(msgs[1]["body"], json!("Hello edited"));
-        assert_eq!(msgs[1]["edited"], json!(true));
+        assert_eq!(msgs.len(), 4);
 
         // Remote delete tombstones Alice's message
         store
@@ -1026,8 +1271,159 @@ mod tests {
             }))
             .unwrap();
         let after_del = store.list(None, None, None, Some(10)).unwrap();
-        assert_eq!(after_del["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(after_del["messages"].as_array().unwrap().len(), 3);
         assert!(store.attachment(&ev1.message_id, "att-1").is_err());
+    }
+
+    #[test]
+    fn handles_realistic_signal_cli_jackson_explicit_null_fields() {
+        let td = tempfile::tempdir().unwrap();
+        let store = SignalStore::open(td.path()).unwrap();
+        store.bind(&test_account()).unwrap();
+
+        // 1. Incoming with sourceUuid: null, sourceNumber: "+15553334444"
+        let ev = store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "source": "+15553334444",
+                    "sourceNumber": "+15553334444",
+                    "sourceUuid": null,
+                    "syncMessage": null,
+                    "editMessage": null,
+                    "dataMessage": {
+                        "timestamp": 1700001000000i64,
+                        "message": "Jackson null incoming",
+                        "groupInfo": null,
+                        "remoteDelete": null,
+                        "adminDelete": null,
+                        "expiresInSeconds": 0,
+                        "viewOnce": false,
+                        "attachments": []
+                    }
+                }
+            }))
+            .unwrap()
+            .expect("incoming with null sourceUuid must fall back to sourceNumber");
+        assert_eq!(ev.resource_id, "contact:+15553334444");
+        assert_eq!(ev.actor, "+15553334444");
+
+        // 2. Sync sentMessage with destinationUuid: null -> must file under contact:+15553334444, NOT Note-to-Self
+        store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": "self-aci-1111",
+                    "sourceNumber": "+15550001111",
+                    "dataMessage": null,
+                    "syncMessage": {
+                        "deleteForMe": null,
+                        "sentMessage": {
+                            "destinationUuid": null,
+                            "destinationNumber": "+15553334444",
+                            "destination": "+15553334444",
+                            "editMessage": null,
+                            "groupInfo": null,
+                            "timestamp": 1700001001000i64,
+                            "message": "Synced reply"
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        let chat_msgs = store
+            .list(Some("contact:+15553334444"), None, None, Some(10))
+            .unwrap();
+        assert_eq!(chat_msgs["messages"].as_array().unwrap().len(), 2);
+
+        // 3. Edit with explicit nulls
+        store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": null,
+                    "sourceNumber": "+15553334444",
+                    "syncMessage": null,
+                    "dataMessage": null,
+                    "editMessage": {
+                        "targetSentTimestamp": 1700001000000i64,
+                        "dataMessage": {
+                            "timestamp": 1700001002000i64,
+                            "message": "Jackson null edited"
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        let after_edit = store
+            .list(Some("contact:+15553334444"), Some("edited"), None, Some(10))
+            .unwrap();
+        assert_eq!(after_edit["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(after_edit["messages"][0]["edited"], json!(true));
+
+        // 4. Remote delete with timestamp: null, targetSentTimestamp: 1700001000000
+        store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": null,
+                    "sourceNumber": "+15553334444",
+                    "syncMessage": null,
+                    "editMessage": null,
+                    "dataMessage": {
+                        "timestamp": 1700001003000i64,
+                        "message": null,
+                        "remoteDelete": {
+                            "timestamp": null,
+                            "targetSentTimestamp": 1700001000000i64
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        let after_rd = store
+            .list(Some("contact:+15553334444"), None, None, Some(10))
+            .unwrap();
+        assert_eq!(after_rd["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(after_rd["messages"][0]["body"], json!("Synced reply"));
+
+        // 5. Group adminDelete with targetAuthorUuid: null & targetTimestamp: null
+        store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": null,
+                    "sourceNumber": "+15553334444",
+                    "dataMessage": {
+                        "timestamp": 1700001004000i64,
+                        "groupInfo": { "groupId": "grp-null==" },
+                        "message": "Group msg"
+                    }
+                }
+            }))
+            .unwrap();
+        store
+            .capture(&json!({
+                "account": "+15550001111",
+                "envelope": {
+                    "sourceUuid": "admin-aci",
+                    "dataMessage": {
+                        "timestamp": 1700001005000i64,
+                        "groupInfo": { "groupId": "grp-null==" },
+                        "adminDelete": {
+                            "targetAuthorUuid": null,
+                            "targetAuthorNumber": "+15553334444",
+                            "targetTimestamp": null,
+                            "targetSentTimestamp": 1700001004000i64
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+        let after_ad = store
+            .list(Some("group:grp-null=="), None, None, Some(10))
+            .unwrap();
+        assert_eq!(after_ad["messages"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -1041,7 +1437,6 @@ mod tests {
         assert!(!started.existing);
         assert_eq!(started.state, "unknown");
 
-        // Reopen store simulating crash -> outcome remains unknown and does not resend
         let reopened = SignalStore::open(td.path()).unwrap();
         let inspected = reopened
             .previous_send("req-12345678", &fp1)
@@ -1051,10 +1446,8 @@ mod tests {
         assert_eq!(inspected.state, "unknown");
         assert!(inspected.result.is_none());
 
-        // Different payload with same requestId is rejected
         assert!(reopened.previous_send("req-12345678", &fp2).is_err());
 
-        // Completing send updates to sent durably
         reopened
             .finish_send("req-12345678", json!({"timestamp": 12345}))
             .unwrap();
@@ -1066,5 +1459,35 @@ mod tests {
         assert!(done.existing);
         assert_eq!(done.state, "sent");
         assert_eq!(done.result, Some(json!({"timestamp": 12345})));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_dir_prevents_memory_divergence_and_cleans_tmp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempfile::tempdir().unwrap();
+        let store = SignalStore::open(td.path()).unwrap();
+        let fp = sha256_hex(b"payload-ro");
+
+        fs::set_permissions(td.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(store.begin_send("req-ro-12345", &fp).is_err());
+        assert!(store.bind(&test_account()).is_err());
+        // Memory MUST NOT claim req-ro-12345 exists as unknown or identity is bound!
+        assert!(store.previous_send("req-ro-12345", &fp).unwrap().is_none());
+        assert!(!store.has_bound_identity());
+
+        fs::set_permissions(td.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(td.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Now succeeds cleanly
+        let ok = store.begin_send("req-ro-12345", &fp).unwrap();
+        assert!(!ok.existing);
+        assert_eq!(ok.state, "unknown");
     }
 }

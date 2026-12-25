@@ -653,3 +653,310 @@ async fn enterprise_policy_blocks_signal_connect_link_and_invoke_pg() {
         json!(ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE)
     );
 }
+
+fn resolve_real_botseat_connector_binary() -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    // Cargo places test binaries in `<target_dir>/debug/deps/<test>` and crate bins in `<target_dir>/debug/botseat-connector`.
+    let candidate = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|d| d.join("botseat-connector"))
+        .expect("target debug dir");
+    assert!(
+        candidate.is_file(),
+        "Real botseat-connector binary not found at {}; build with `cargo build -p botseat-plugins --bin botseat-connector` first",
+        candidate.display()
+    );
+    candidate
+}
+
+#[tokio::test]
+async fn real_botseat_connector_signal_binary_end_to_end_with_fake_signal_cli_pg() {
+    let pool = setup_pool().await;
+    let td = tempfile::tempdir().unwrap();
+    let plugin_state_dir = td.path().join("plugin-state");
+    let plugin_media_dir = td.path().join("plugin-media");
+    let unreg_marker = td.path().join("fake-cli-unregistered.marker");
+    let send_log = td.path().join("fake-cli-sends.log");
+
+    let fake_cli = td.path().join("fake-signal-cli.py");
+    let cli_code = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+data_dir = None
+argv = sys.argv[1:]
+for i, a in enumerate(argv):
+    if a == "--data-dir" and i + 1 < len(argv):
+        data_dir = argv[i + 1]
+linked_file = os.path.join(data_dir or ".", "linked.ok")
+unreg_marker = {unreg_marker:?}
+send_log = {send_log:?}
+lock = threading.Lock()
+
+def write_msg(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {{}}
+    if method == "version":
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{"version": "0.14.10"}}}})
+    elif method == "listAccounts":
+        accts = [{{"aci": "realbin-aci-1", "number": "+15557778888"}}] if os.path.exists(linked_file) else []
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": accts}})
+    elif method == "startLink":
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{"deviceLinkUri": "sgnl://linkdevice?uuid=realbin1&pub_key=pkReal"}}}})
+    elif method == "finishLink":
+        time.sleep(0.05)
+        with open(linked_file, "w") as f:
+            f.write("ok")
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{"number": "+15557778888"}}}})
+    elif method == "subscribeReceive":
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+        write_msg({{
+            "jsonrpc": "2.0",
+            "method": "receive",
+            "params": {{
+                "account": "+15557778888",
+                "envelope": {{
+                    "sourceUuid": "peer-real-aci",
+                    "sourceNumber": "+15553334444",
+                    "dataMessage": {{
+                        "timestamp": 1700009000000,
+                        "message": "Real connector hello",
+                        "attachments": [{{"id": "att-real-1", "contentType": "text/plain", "filename": "hi.txt", "size": 5}}]
+                    }}
+                }}
+            }}
+        }})
+    elif method == "listContacts":
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": [{{"uuid": "peer-real-aci", "number": "+15553334444", "name": "Peer"}}]}})
+    elif method == "listGroups":
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": [{{"id": "grp-real==", "name": "Real Group"}}]}})
+    elif method == "send":
+        with open(send_log, "a") as f:
+            f.write("sent\n")
+        time.sleep(0.05)
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{"timestamp": 1700009000999}}}})
+    elif method == "getAttachment":
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{"data": "aGVsbG8="}}}})
+    elif method == "unregister":
+        with open(unreg_marker, "w") as f:
+            f.write("unregistered")
+        write_msg({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    else:
+        write_msg({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32601, "message": "unknown"}}}})
+"#,
+        unreg_marker = unreg_marker.display().to_string(),
+        send_log = send_log.display().to_string(),
+    );
+    fs::write(&fake_cli, cli_code).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let connector_bin = resolve_real_botseat_connector_binary();
+    let supervisor = Arc::new(
+        PersistentConnectorSupervisor::new(plugin_state_dir.clone(), plugin_media_dir)
+            .expect("supervisor"),
+    );
+
+    let mut cfg = ServerConfig::for_tests(td.path().join("assets"));
+    cfg.space_env.auth_mode = botseat_core::AuthMode::Disabled;
+    let state = AppState::new(
+        pool.clone(),
+        cfg,
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    )
+    .with_connector_supervisor(supervisor);
+    let app = build_app(state);
+
+    let (st_inst, _) = json_req(
+        &app,
+        "POST",
+        "/api/v0/plugins/install",
+        Some(json!({ "pluginKey": "signal" })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::CREATED);
+
+    let (_, mgmt) = json_req(&app, "GET", "/api/v0/plugin-management", None).await;
+    let conn_id_str = mgmt["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "signal" || c["pluginKey"] == "signal")
+        .and_then(|c| c["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let conn_id = Uuid::parse_str(&conn_id_str).unwrap();
+
+    // Wire the REAL `botseat-connector signal` binary with `SIGNAL_CLI_PATH` pointing to our fake CLI
+    sqlx::query("UPDATE plugin_connections SET config = config || $2::jsonb WHERE id = $1")
+        .bind(conn_id)
+        .bind(json!({
+            "command": connector_bin.display().to_string(),
+            "args": ["signal"],
+            "persistentState": true,
+            "values": {
+                "SIGNAL_CLI_PATH": fake_cli.display().to_string()
+            }
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 1. Start QR linking through real botseat-connector signal -> generates real local PNG QR + auto finish_link
+    let (st_s, start_res) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/device-link/poll"),
+        Some(json!({ "action": "start" })),
+    )
+    .await;
+    assert_eq!(
+        st_s,
+        StatusCode::OK,
+        "real binary start failed: {start_res}"
+    );
+    let sid = start_res["deviceLink"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        start_res["deviceLink"]["qrCodeDataUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+
+    // 2. Poll until ready (real background finishLink completes)
+    let mut ready = false;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let (st_p, p_res) = json_req(
+            &app,
+            "POST",
+            &format!("/api/v0/plugin-connections/{conn_id}/device-link/poll"),
+            Some(json!({ "action": "poll", "sessionId": sid })),
+        )
+        .await;
+        assert_eq!(st_p, StatusCode::OK, "poll failed: {p_res}");
+        if p_res["status"] == json!("ready") {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "real botseat-connector signal did not reach ready");
+
+    // 3. Verify collected message + attachment + contacts + groups via real binary
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let (st_m, m_res) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        Some(json!({
+            "callId": format!("real-msgs-{}", new_uuid_v7()),
+            "toolName": "list_messages",
+            "arguments": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK, "list_messages failed: {m_res}");
+    let msgs_body: Value =
+        serde_json::from_str(m_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(msgs_body["messages"].as_array().unwrap().len(), 1);
+    let msg_id = msgs_body["messages"][0]["id"].as_str().unwrap().to_owned();
+
+    let (st_att, att_res) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        Some(json!({
+            "callId": format!("real-att-{}", new_uuid_v7()),
+            "toolName": "read_attachment",
+            "arguments": { "messageId": msg_id, "attachmentId": "att-real-1" }
+        })),
+    )
+    .await;
+    assert_eq!(st_att, StatusCode::OK, "read_attachment failed: {att_res}");
+    assert!(
+        att_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("aGVsbG8=")
+    );
+
+    // 4. Concurrent identical-requestId send_message -> underlying fake signal-cli `send` invoked ONCE!
+    let send_futs: Vec<_> = (0..3)
+        .map(|i| {
+            let app_c = app.clone();
+            async move {
+                json_req(
+                    &app_c,
+                    "POST",
+                    &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+                    Some(json!({
+                        "callId": format!("real-send-{i}-{}", new_uuid_v7()),
+                        "toolName": "send_message",
+                        "arguments": {
+                            "requestId": "req-real-concurrent-1",
+                            "recipient": "peer-real-aci",
+                            "message": "Idempotent real send"
+                        }
+                    })),
+                )
+                .await
+            }
+        })
+        .collect();
+    let send_results = futures_util::future::join_all(send_futs).await;
+    for (st, body) in &send_results {
+        assert_eq!(*st, StatusCode::OK, "concurrent send failed: {body}");
+    }
+    let sent_lines = fs::read_to_string(&send_log).unwrap_or_default();
+    assert_eq!(
+        sent_lines.lines().count(),
+        1,
+        "concurrent identical requestId must send at most once, got: {sent_lines}"
+    );
+
+    // 5. Disconnect first, THEN delete account -> remove_state MUST transiently spawn and run unregister!
+    let (st_disc, _) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/disconnect"),
+        None,
+    )
+    .await;
+    assert_eq!(st_disc, StatusCode::OK);
+
+    let ak = plugin_account_key(&conn_id_str);
+    let expected_state_dir = plugin_state_dir.join("signal").join(&ak);
+    assert!(expected_state_dir.is_dir());
+
+    let (st_del, del_res) = json_req(
+        &app,
+        "DELETE",
+        &format!("/api/v0/plugin-connections/{conn_id}/account"),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "delete failed: {del_res}");
+    assert!(
+        unreg_marker.is_file(),
+        "deleting a disconnected Signal account must still transiently invoke remove_account -> unregister"
+    );
+    assert!(!expected_state_dir.exists());
+}
