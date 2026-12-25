@@ -18,6 +18,7 @@ use axum::extract::{Extension, Path, Query, State};
 use botseat_core::PluginPolicyAction;
 use botseat_core::enums::{ApprovalStatus, HostDeviceKind, PluginConnectionStatus};
 use botseat_core::event_topics;
+use botseat_core::host_bridge::{CookieApprovalResult, CookieOriginSelector};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{HostMachine, NewEvent, PluginConnection};
 use botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY;
@@ -168,9 +169,6 @@ async fn assert_cookie_capability_allowed(
     owner_user_id: &str,
     machine: &HostMachine,
 ) -> ApiResult<()> {
-    let repo = HostMachineGrantsRepo::new(state.pool.clone());
-    let enforce_grant =
-        state.config.is_enterprise() || repo.has_any_grant_for_machine(machine.id).await?;
     crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
         &state.pool,
         state.config.is_enterprise(),
@@ -183,7 +181,7 @@ async fn assert_cookie_capability_allowed(
             require_browser_egress: false,
             require_host_shell: false,
             require_file_transfer: false,
-            enforce_grant: enforce_grant && false,
+            enforce_grant: false,
         },
     )
     .await?;
@@ -275,7 +273,8 @@ pub async fn discover_slack_chrome(
         PluginPolicyAction::ConfigureConnection,
     )?;
 
-    let Some(machine) = resolve_owner_online_desktop(&state, &auth.user_id, query.machine_id).await?
+    let Some(machine) =
+        resolve_owner_online_desktop(&state, &auth.user_id, query.machine_id).await?
     else {
         return Ok(Json(json!({
             "available": false,
@@ -322,53 +321,54 @@ pub async fn discover_slack_chrome(
         })));
     }
 
-    let raw: Value = serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
-    let chrome_installed = raw
-        .get("chromeInstalled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let parsed_res: CookieApprovalResult = serde_json::from_slice(&relay_resp.body)
+        .unwrap_or_else(|_| CookieApprovalResult::Listed { items: Vec::new() });
 
-    let mut slack_profiles = Vec::new();
-    if let Some(profiles) = raw.get("profiles").and_then(Value::as_array) {
-        for prof in profiles {
-            let profile_dir = prof
-                .get("profileDir")
-                .and_then(Value::as_str)
-                .unwrap_or("Default")
-                .to_owned();
-            let profile_name = prof
-                .get("profileName")
-                .and_then(Value::as_str)
-                .unwrap_or(&profile_dir)
-                .to_owned();
-            let origins: Vec<String> = prof
-                .get("origins")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|o| is_slack_origin(o))
-                        .map(|o| o.trim().to_ascii_lowercase())
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !origins.is_empty() {
-                let workspace_domains: Vec<String> = origins
-                    .iter()
-                    .filter(|o| is_slack_workspace_subdomain(o))
-                    .cloned()
-                    .collect();
-                slack_profiles.push(DiscoveredSlackProfile {
-                    profile_dir,
-                    profile_name,
-                    origins,
-                    workspace_domains,
-                });
+    let (chrome_installed, mut slack_profiles) = match parsed_res {
+        CookieApprovalResult::Listed { items } => {
+            let mut by_profile: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+            for item in items {
+                if !is_slack_origin(&item.origin) {
+                    continue;
+                }
+                let entry = by_profile
+                    .entry(item.profile_id.clone())
+                    .or_insert_with(|| (item.profile_display_name.clone(), BTreeSet::new()));
+                entry.1.insert(item.origin.trim().to_ascii_lowercase());
             }
+            let profiles: Vec<DiscoveredSlackProfile> = by_profile
+                .into_iter()
+                .map(|(profile_dir, (profile_name, origins_set))| {
+                    let origins: Vec<String> = origins_set.into_iter().collect();
+                    let workspace_domains: Vec<String> = origins
+                        .iter()
+                        .filter(|o| is_slack_workspace_subdomain(o))
+                        .map(|o| o.trim_start_matches('.').to_owned())
+                        .collect();
+                    DiscoveredSlackProfile {
+                        profile_dir,
+                        profile_name,
+                        origins,
+                        workspace_domains,
+                    }
+                })
+                .collect();
+            (true, profiles)
         }
-    }
+        CookieApprovalResult::Failed { message, .. } => {
+            return Ok(Json(json!({
+                "available": false,
+                "reason": "chrome_unavailable",
+                "machineId": machine.machine_id,
+                "machineLabel": machine.display_name,
+                "chromeInstalled": false,
+                "slackProfiles": [],
+                "message": message,
+            })));
+        }
+        CookieApprovalResult::Collected { .. } => (true, Vec::new()),
+    };
+    slack_profiles.sort_by(|a, b| a.profile_dir.cmp(&b.profile_dir));
 
     Ok(Json(json!({
         "available": chrome_installed && !slack_profiles.is_empty(),
@@ -490,17 +490,64 @@ pub async fn connect_slack_chrome(
         })?;
     assert_cookie_capability_allowed(&state, &auth.user_id, &machine).await?;
 
-    let mut requested_origins: Vec<String> = vec!["slack.com".to_owned()];
-    if let Some(dom) = req
-        .workspace_domain
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    // Enumerate exact Slack origins present on this Chrome host (Stage 1, zero cookie values)
+    // so Stage 2 passes exact enumerated host keys (e.g. `.slack.com`, `acme.slack.com`).
+    let mut enumerated_selectors: Vec<CookieOriginSelector> = Vec::new();
+    let mut requested_origins: Vec<String> = Vec::new();
+    let stage1_payload = json!({
+        "tool": "RequestCookieOriginApproval",
+        "botId": "plugin:slack-stealth",
+        "callId": format!("slack-prelist-{}", new_uuid_v7().simple()),
+        "machineId": machine.machine_id.to_string(),
+        "arguments": { "origins": [] },
+    });
+    if let Ok(list_resp) = crate::host_bridge::routes::forward_to_host_machine(
+        &state,
+        &machine,
+        crate::host_bridge::RelayForwardRequest {
+            method: "POST".to_owned(),
+            path: "/v1/capabilities".to_owned(),
+            headers: std::collections::HashMap::from([(
+                "content-type".to_owned(),
+                "application/json".to_owned(),
+            )]),
+            body: bytes::Bytes::from(serde_json::to_vec(&stage1_payload).unwrap_or_default()),
+            timeout: std::time::Duration::from_secs(20),
+        },
+    )
+    .await
+        && list_resp.status < 400
+        && let Ok(CookieApprovalResult::Listed { items }) =
+            serde_json::from_slice::<CookieApprovalResult>(&list_resp.body)
     {
-        let norm = normalize_slack_domain(dom);
-        if is_slack_origin(&norm) && !requested_origins.contains(&norm) {
-            requested_origins.push(norm);
+        for item in items {
+            if !is_slack_origin(&item.origin) {
+                continue;
+            }
+            if let Some(ref want_prof) = req.profile_dir
+                && item.profile_id != *want_prof
+            {
+                continue;
+            }
+            let norm = item.origin.trim().to_ascii_lowercase();
+            if !requested_origins.contains(&norm) {
+                requested_origins.push(norm.clone());
+            }
+            enumerated_selectors.push(CookieOriginSelector::Qualified {
+                origin: norm,
+                profile_id: Some(item.profile_id),
+            });
+            if enumerated_selectors.len() >= 16 {
+                break;
+            }
         }
+    }
+    if requested_origins.is_empty() {
+        requested_origins.push(".slack.com".to_owned());
+        enumerated_selectors.push(CookieOriginSelector::Qualified {
+            origin: ".slack.com".to_owned(),
+            profile_id: req.profile_dir.clone(),
+        });
     }
 
     // Strict owner approval gate via `approval_requests(kind = 'host_action')` (FP-095)
@@ -563,7 +610,9 @@ pub async fn connect_slack_chrome(
     }
 
     if !consumed_approval {
-        let existing = grants_repo.list_host_action_approvals(&auth.user_id).await?;
+        let existing = grants_repo
+            .list_host_action_approvals(&auth.user_id)
+            .await?;
         for appr in existing {
             if appr.status == ApprovalStatus::Approved
                 && appr.expires_at.is_none_or(|exp| exp > Utc::now())
@@ -622,24 +671,13 @@ pub async fn connect_slack_chrome(
         })));
     }
 
-    // Build Stage 2 cookie extraction selectors for the host bridge
-    let origin_selectors: Vec<Value> = requested_origins
-        .iter()
-        .map(|orig| {
-            if let Some(ref prof) = req.profile_dir {
-                json!({ "origin": orig, "profile": prof })
-            } else {
-                json!(orig)
-            }
-        })
-        .collect();
-
+    // Build Stage 2 cookie extraction selectors using the exact enumerated Slack origins
     let cap_payload = json!({
         "tool": "RequestCookieOriginApproval",
         "botId": "plugin:slack-stealth",
         "callId": format!("slack-cookie-{}", new_uuid_v7().simple()),
         "machineId": machine.machine_id.to_string(),
-        "arguments": { "origins": origin_selectors },
+        "arguments": { "origins": enumerated_selectors },
     });
     let relay_resp = crate::host_bridge::routes::forward_to_host_machine(
         &state,
@@ -664,35 +702,39 @@ pub async fn connect_slack_chrome(
         ));
     }
 
-    let cookie_result: Value = serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
-    let cookies = cookie_result
-        .get("cookies")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let cookie_result: CookieApprovalResult = serde_json::from_slice(&relay_resp.body)
+        .map_err(|_| {
+            ApiError::unavailable(
+                "chrome_cookies_failed",
+                "Desktop host bridge returned an unexpected cookie payload. Paste Slack tokens manually below.",
+            )
+        })?;
+    let cookies = match cookie_result {
+        CookieApprovalResult::Collected { cookies, .. } => cookies,
+        CookieApprovalResult::Failed { message, .. } => {
+            return Err(ApiError::unavailable("chrome_cookies_failed", message));
+        }
+        CookieApprovalResult::Listed { .. } => Vec::new(),
+    };
 
     let mut discovered_domains: Vec<String> = Vec::new();
     let mut extracted_d_cookie: Option<String> = None;
 
     for ck in &cookies {
-        let host = ck
-            .get("host")
-            .or_else(|| ck.get("domain"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if is_slack_workspace_subdomain(host) {
-            let norm = host.trim().trim_start_matches('.').to_ascii_lowercase();
+        if is_slack_workspace_subdomain(&ck.domain) {
+            let norm = ck
+                .domain
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
             if !discovered_domains.contains(&norm) {
                 discovered_domains.push(norm);
             }
         }
-        let name = ck.get("name").and_then(Value::as_str).unwrap_or("");
-        if name == "d" && is_slack_origin(host) {
-            if let Some(val) = ck.get("value").and_then(Value::as_str) {
-                let decoded = decode_d_cookie_value(val);
-                if decoded.starts_with("xoxd-") && decoded.len() > 5 {
-                    extracted_d_cookie = Some(decoded);
-                }
+        if ck.name == "d" && is_slack_origin(&ck.domain) {
+            let decoded = decode_d_cookie_value(&ck.value);
+            if decoded.starts_with("xoxd-") && decoded.len() > 5 {
+                extracted_d_cookie = Some(decoded);
             }
         }
     }
@@ -838,20 +880,22 @@ async fn finalize_slack_chrome_connection(
     repo.set_connection_secrets(conn.id, &state.config.auth_secret, &existing_secrets)
         .await?;
     let updated_mid = repo
-        .update_connection_state(conn.id, PluginConnectionStatus::Disconnected, &cfg, None, None)
+        .update_connection_state(
+            conn.id,
+            PluginConnectionStatus::Disconnected,
+            &cfg,
+            None,
+            None,
+        )
         .await?
         .unwrap_or_else(|| conn.clone());
 
     // Start supervised persistent connector & refresh Bot-visible tool snapshot
     let manifest = find_builtin_manifest(SLACK_STEALTH_PLUGIN_KEY);
     let conn_def = manifest.as_ref().and_then(|m| m.connections.first());
-    if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
-        state,
-        auth,
-        &updated_mid,
-        conn_def,
-    )
-    .await?
+    if let Some(transport) =
+        crate::plugins::resolve_persistent_connector_transport(state, auth, &updated_mid, conn_def)
+            .await?
     {
         if let Ok(discovered_tools) = transport.list_tools().await {
             let visible = filter_bot_visible_tools(conn_def, &discovered_tools);

@@ -1,6 +1,6 @@
 # Spec 010.8 - Slack 个人账号接入与新消息唤醒
 
-状态：In Progress
+状态：In Review
 
 ## 概述
 

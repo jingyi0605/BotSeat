@@ -1202,6 +1202,13 @@ fn resolve_connector_command_and_args(raw: &str, args: &[String]) -> (String, Ve
                 if sibling.is_file() {
                     return (sibling.display().to_string(), args.to_vec());
                 }
+                // Cargo integration tests run from `target/debug/deps/`; check `target/debug/`.
+                if let Some(parent_dir) = dir.parent() {
+                    let parent_sibling = parent_dir.join("botseat-connector");
+                    if parent_sibling.is_file() {
+                        return (parent_sibling.display().to_string(), args.to_vec());
+                    }
+                }
             }
             // When running inside `botseat-daemon` (e.g. slim Alpine `worker` container without a
             // separate duplicate `botseat-connector` binary), re-exec `botseat-daemon connector <args...>`.

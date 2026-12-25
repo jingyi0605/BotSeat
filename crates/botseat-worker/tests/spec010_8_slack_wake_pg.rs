@@ -28,7 +28,7 @@ use botseat_worker::plugins::{
     DbPluginToolBridge, PluginToolBridge, PollEventsOutcome, Spec010BackgroundCoordinator,
 };
 use chrono::{Duration, Utc};
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -415,8 +415,9 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
     )
     .unwrap();
 
-    let coord = Spec010BackgroundCoordinator::new(pool.clone(), "worker-slack-test", auth_secret.clone())
-        .with_connector_supervisor(Arc::clone(&supervisor));
+    let coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-slack-test", auth_secret.clone())
+            .with_connector_supervisor(Arc::clone(&supervisor));
     let conn_live = plugin_repo.get_connection(conn_a).await.unwrap().unwrap();
     let outcome = coord
         .poll_long_poll_connection_once(&conn_live, 0, Utc::now())

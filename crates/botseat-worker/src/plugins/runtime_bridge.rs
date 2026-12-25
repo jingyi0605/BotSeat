@@ -298,6 +298,7 @@ impl McpTransport for BuiltinConnectorTransport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_supervised_connector_transport(
     supervisor: &Arc<PersistentConnectorSupervisor>,
     repo: &Spec010PluginRepo,

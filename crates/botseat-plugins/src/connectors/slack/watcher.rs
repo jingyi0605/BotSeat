@@ -130,7 +130,15 @@ pub fn spawn_slack_watcher(
 
     let st_clone = Arc::clone(&status);
     tokio::spawn(async move {
-        run_watcher_loop(client, inbound, state_dir, poll_interval, st_clone, shutdown_rx).await;
+        run_watcher_loop(
+            client,
+            inbound,
+            state_dir,
+            poll_interval,
+            st_clone,
+            shutdown_rx,
+        )
+        .await;
     });
 
     SlackWatcherHandle {
@@ -630,18 +638,15 @@ pub fn normalize_slack_message(
         .get("thread_ts")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let channel_type = channel_types
-        .get(channel_id)
-        .cloned()
-        .unwrap_or_else(|| {
-            if channel_id.starts_with('D') {
-                "im".to_owned()
-            } else if channel_id.starts_with('G') {
-                "private_channel".to_owned()
-            } else {
-                "public_channel".to_owned()
-            }
-        });
+    let channel_type = channel_types.get(channel_id).cloned().unwrap_or_else(|| {
+        if channel_id.starts_with('D') {
+            "im".to_owned()
+        } else if channel_id.starts_with('G') {
+            "private_channel".to_owned()
+        } else {
+            "public_channel".to_owned()
+        }
+    });
 
     let occurred_at = slack_ts_to_rfc3339(ts).unwrap_or_else(|| Utc::now().to_rfc3339());
     let received_at = Utc::now().to_rfc3339();

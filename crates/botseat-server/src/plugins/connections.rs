@@ -267,7 +267,9 @@ pub async fn put_connection_configuration(
         } else if !tok.is_empty()
             && (!tok.trim().starts_with("xoxc-")
                 || tok.trim().len() <= 5
-                || tok.chars().any(|c| c.is_whitespace() || c == ';' || c.is_control()))
+                || tok
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ';' || c.is_control()))
         {
             return Err(ApiError::bad_request(
                 "invalid_slack_credentials",
@@ -277,7 +279,9 @@ pub async fn put_connection_configuration(
             let decoded = botseat_plugins::connectors::slack::decode_d_cookie_value(ck);
             if !decoded.starts_with("xoxd-")
                 || decoded.len() <= 5
-                || decoded.chars().any(|c| c.is_whitespace() || c == ';' || c.is_control())
+                || decoded
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == ';' || c.is_control())
             {
                 return Err(ApiError::bad_request(
                     "invalid_slack_credentials",
@@ -2091,7 +2095,8 @@ pub async fn invoke_plugin_tool(
             .call_tool_with_timeout(&req.tool_name, req.arguments.clone(), timeout)
             .await
             .map_err(|e| ApiError::from(e.to_core_error()))?;
-        if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY && res.is_error
+        if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+            && res.is_error
         {
             let parsed = parse_mcp_call_json_content(&res);
             let expired = parsed
@@ -2106,10 +2111,9 @@ pub async fn invoke_plugin_tool(
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or("invalid_auth");
-                let _ = crate::plugins::slack_chrome::mark_slack_connection_expired(
-                    &state, id, reason,
-                )
-                .await;
+                let _ =
+                    crate::plugins::slack_chrome::mark_slack_connection_expired(&state, id, reason)
+                        .await;
             }
         }
         Ok(json!({ "content": res.content, "isError": res.is_error }))

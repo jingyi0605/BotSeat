@@ -285,10 +285,7 @@ impl PluginEventPoller {
                 let batch_val = parse_mcp_call_json_content(&res);
                 if plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
                     && (res.is_error
-                        || batch_val
-                            .get("sessionExpired")
-                            .and_then(Value::as_bool)
-                            == Some(true))
+                        || batch_val.get("sessionExpired").and_then(Value::as_bool) == Some(true))
                 {
                     let reason = batch_val
                         .get("errorCode")
@@ -297,9 +294,7 @@ impl PluginEventPoller {
                         .unwrap_or("invalid_auth");
                     return Err(CoreError::unauthorized(
                         "slack_session_expired",
-                        format!(
-                            "Slack session expired ({reason}). Reconnect in Plugin Settings."
-                        ),
+                        format!("Slack session expired ({reason}). Reconnect in Plugin Settings."),
                     ));
                 }
                 let mut parsed: PluginEventBatch =

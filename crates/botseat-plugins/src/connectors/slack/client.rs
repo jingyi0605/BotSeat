@@ -30,10 +30,12 @@ static XOXC_EXTRACT_RE: LazyLock<Regex> =
 static API_TOKEN_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:"api_token"|api_token)\s*[:=]\s*"(xoxc-[A-Za-z0-9\-]{10,})""#).unwrap()
 });
-static TEAM_ID_FIELD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?:"team_id"|team_id)\s*[:=]\s*"([TE][A-Z0-9]{7,20})""#).unwrap());
-static TEAM_NAME_FIELD_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?:"team_name"|team_name)\s*[:=]\s*"([^"\\]{1,120})""#).unwrap());
+static TEAM_ID_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:"team_id"|team_id)\s*[:=]\s*"([TE][A-Z0-9]{7,20})""#).unwrap()
+});
+static TEAM_NAME_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:"team_name"|team_name)\s*[:=]\s*"([^"\\]{1,120})""#).unwrap()
+});
 static TEAM_DOMAIN_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:"team_domain"|team_domain)\s*[:=]\s*"([a-zA-Z0-9\-]{1,80})""#).unwrap()
 });
@@ -195,9 +197,10 @@ impl SlackApiError {
                 "slack_rate_limited",
                 format!("Slack rate limited this request. Retry after {retry_after_secs}s."),
             ),
-            Self::ApiError { code, message } => {
-                CoreError::unavailable("slack_api_error", format!("Slack error ({code}): {message}"))
-            }
+            Self::ApiError { code, message } => CoreError::unavailable(
+                "slack_api_error",
+                format!("Slack error ({code}): {message}"),
+            ),
             Self::Network { message } => CoreError::unavailable("slack_network_error", message),
         }
     }
@@ -257,13 +260,17 @@ impl SlackApiClient {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
         headers.insert(ORIGIN, HeaderValue::from_static(DEFAULT_SLACK_WEB_BASE));
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", self.creds.xoxc))
-            .map_err(|_| SlackApiError::SessionExpired {
-                reason: "invalid_token_header".to_owned(),
+        let auth_val =
+            HeaderValue::from_str(&format!("Bearer {}", self.creds.xoxc)).map_err(|_| {
+                SlackApiError::SessionExpired {
+                    reason: "invalid_token_header".to_owned(),
+                }
             })?;
-        let cookie_val = HeaderValue::from_str(&format!("d={}", self.creds.xoxd))
-            .map_err(|_| SlackApiError::SessionExpired {
-                reason: "invalid_cookie_header".to_owned(),
+        let cookie_val =
+            HeaderValue::from_str(&format!("d={}", self.creds.xoxd)).map_err(|_| {
+                SlackApiError::SessionExpired {
+                    reason: "invalid_cookie_header".to_owned(),
+                }
             })?;
         headers.insert(AUTHORIZATION, auth_val);
         headers.insert(COOKIE, cookie_val);
@@ -682,11 +689,7 @@ pub fn extract_xoxc_candidates_from_body(
         .captures(body)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_owned())
-        .or_else(|| {
-            XOXC_EXTRACT_RE
-                .find(body)
-                .map(|m| m.as_str().to_owned())
-        });
+        .or_else(|| XOXC_EXTRACT_RE.find(body).map(|m| m.as_str().to_owned()));
     if let Some(xoxc) = token {
         let team_id = TEAM_ID_FIELD_RE
             .captures(body)
@@ -763,10 +766,7 @@ pub async fn bootstrap_xoxc_from_xoxd(
         .map_err(|e| CoreError::unavailable("slack_http_init", e.to_string()))?;
 
     let mut targets: Vec<(String, Option<String>)> = Vec::new();
-    if let Some(override_base) = web_base_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(override_base) = web_base_override.map(str::trim).filter(|s| !s.is_empty()) {
         let base = override_base.trim_end_matches('/');
         if let Some(hint) = workspace_domain_hint
             .map(str::trim)
@@ -824,9 +824,7 @@ pub async fn bootstrap_xoxc_from_xoxd(
         let Ok(body) = resp.text().await else {
             continue;
         };
-        let fallback_dom = dom_hint
-            .as_deref()
-            .or(final_host.as_deref());
+        let fallback_dom = dom_hint.as_deref().or(final_host.as_deref());
         for cand in extract_xoxc_candidates_from_body(&body, fallback_dom) {
             all_candidates.insert(cand.workspace.domain.clone(), cand);
         }

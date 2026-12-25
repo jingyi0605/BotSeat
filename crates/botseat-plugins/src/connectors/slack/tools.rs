@@ -362,7 +362,9 @@ fn ok_mcp_result(val: Value) -> Value {
 }
 
 fn expired_mcp_result(account: &SlackAccount, reason: &str) -> Value {
-    account.watcher.mark_session_expired(reason, &account.inbound);
+    account
+        .watcher
+        .mark_session_expired(reason, &account.inbound);
     let payload = json!({
         "errorCode": "slack_session_expired",
         "sessionExpired": true,
@@ -381,7 +383,10 @@ fn expired_mcp_result(account: &SlackAccount, reason: &str) -> Value {
     })
 }
 
-fn map_api_result(account: &SlackAccount, res: Result<Value, SlackApiError>) -> Result<Value, CoreError> {
+fn map_api_result(
+    account: &SlackAccount,
+    res: Result<Value, SlackApiError>,
+) -> Result<Value, CoreError> {
     match res {
         Ok(val) => Ok(ok_mcp_result(val)),
         Err(SlackApiError::SessionExpired { reason }) => Ok(expired_mcp_result(account, &reason)),
@@ -427,7 +432,9 @@ pub async fn dispatch_slack_tool(
                 "url": ws.url,
                 "subscription_account_key": account.account_key,
             }))),
-            Err(SlackApiError::SessionExpired { reason }) => Ok(expired_mcp_result(account, &reason)),
+            Err(SlackApiError::SessionExpired { reason }) => {
+                Ok(expired_mcp_result(account, &reason))
+            }
             Err(other) => Err(other.to_core_error()),
         },
 
@@ -487,7 +494,9 @@ pub async fn dispatch_slack_tool(
                         "nextCursor": next_cursor,
                     })))
                 }
-                Err(SlackApiError::SessionExpired { reason }) => Ok(expired_mcp_result(account, &reason)),
+                Err(SlackApiError::SessionExpired { reason }) => {
+                    Ok(expired_mcp_result(account, &reason))
+                }
                 Err(other) => Err(other.to_core_error()),
             }
         }
@@ -549,7 +558,9 @@ pub async fn dispatch_slack_tool(
                         .unwrap_or_default();
                     Ok(ok_mcp_result(json!({ "users": users })))
                 }
-                Err(SlackApiError::SessionExpired { reason }) => Ok(expired_mcp_result(account, &reason)),
+                Err(SlackApiError::SessionExpired { reason }) => {
+                    Ok(expired_mcp_result(account, &reason))
+                }
                 Err(other) => Err(other.to_core_error()),
             }
         }
@@ -561,7 +572,9 @@ pub async fn dispatch_slack_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_channel_id", "channel_id is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_channel_id", "channel_id is required")
+                })?;
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -584,14 +597,18 @@ pub async fn dispatch_slack_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_channel_id", "channel_id is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_channel_id", "channel_id is required")
+                })?;
             let thread_ts = args
                 .get("thread_ts")
                 .or_else(|| args.get("ts"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_thread_ts", "thread_ts is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_thread_ts", "thread_ts is required")
+                })?;
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -672,13 +689,17 @@ pub async fn dispatch_slack_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_channel_id", "channel_id is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_channel_id", "channel_id is required")
+                })?;
             let text = args
                 .get("payload")
                 .or_else(|| args.get("text"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| CoreError::validation("missing_payload", "payload/text is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_payload", "payload/text is required")
+                })?;
             let thread_ts = args.get("thread_ts").and_then(Value::as_str);
             let res = account
                 .client
@@ -694,14 +715,18 @@ pub async fn dispatch_slack_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_channel_id", "channel_id is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_channel_id", "channel_id is required")
+                })?;
             let timestamp = args
                 .get("timestamp")
                 .or_else(|| args.get("ts"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_timestamp", "timestamp is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_timestamp", "timestamp is required")
+                })?;
             let emoji = args
                 .get("emoji")
                 .or_else(|| args.get("name"))
@@ -723,14 +748,18 @@ pub async fn dispatch_slack_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_channel_id", "channel_id is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_channel_id", "channel_id is required")
+                })?;
             let timestamp = args
                 .get("timestamp")
                 .or_else(|| args.get("ts"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| CoreError::validation("missing_timestamp", "timestamp is required"))?;
+                .ok_or_else(|| {
+                    CoreError::validation("missing_timestamp", "timestamp is required")
+                })?;
             let emoji = args
                 .get("emoji")
                 .or_else(|| args.get("name"))
@@ -746,9 +775,10 @@ pub async fn dispatch_slack_tool(
         }
 
         SLACK_POLL_EVENTS_TOOL => {
-            let cursor = args
-                .get("cursor")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+            let cursor = args.get("cursor").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            });
             let wait_seconds = args
                 .get("waitSeconds")
                 .and_then(Value::as_u64)
@@ -757,10 +787,7 @@ pub async fn dispatch_slack_tool(
             let resp = account.inbound.poll(cursor, wait_seconds).await;
             let val = serde_json::to_value(&resp).unwrap_or_else(|_| json!({"events": []}));
             if resp.session_expired == Some(true) {
-                let reason = resp
-                    .error_code
-                    .as_deref()
-                    .unwrap_or("invalid_auth");
+                let reason = resp.error_code.as_deref().unwrap_or("invalid_auth");
                 return Ok(json!({
                     "isError": true,
                     "structuredContent": val,

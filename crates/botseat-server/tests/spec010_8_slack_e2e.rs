@@ -35,8 +35,8 @@ use botseat_host_bridge::chrome_cookies::{
 };
 use botseat_host_bridge::enrollment::EnrollRequestPayload;
 use botseat_host_bridge::{
-    HostBridgeDispatcher, HostBridgeWorker, HostCapabilityHandler, IdentityResolveOptions,
-    MachineEnrollmentClient, SystemHardwareIdProvider, resolve_or_persist_machine_identity,
+    HostBridgeDispatcher, HostBridgeWorker, IdentityResolveOptions, MachineEnrollmentClient,
+    SystemHardwareIdProvider, resolve_or_persist_machine_identity,
 };
 use botseat_server::auth::session::issue_local_session;
 use botseat_server::{AppState, EventWakeupHub, ServerConfig, build_app};
@@ -121,6 +121,37 @@ async fn mock_slack_auth_test(
     )
 }
 
+async fn mock_slack_conversations_list(
+    AxumState(st): AxumState<MockSlackServerState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if st.expired.load(Ordering::SeqCst) {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": false, "error": "invalid_auth" })),
+        );
+    }
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !auth.starts_with("Bearer xoxc-") {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": false, "error": "invalid_auth" })),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "channels": [
+                { "id": "C0123456789", "name": "general", "is_channel": true, "is_member": true }
+            ]
+        })),
+    )
+}
+
 async fn spawn_mock_slack() -> (String, MockSlackServerState, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -130,6 +161,10 @@ async fn spawn_mock_slack() -> (String, MockSlackServerState, tokio::task::JoinH
     let app = Router::new()
         .route("/client", get(mock_slack_client_bootstrap))
         .route("/api/auth.test", post(mock_slack_auth_test))
+        .route(
+            "/api/conversations.list",
+            get(mock_slack_conversations_list),
+        )
         .with_state(st.clone());
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -169,17 +204,18 @@ async fn spawn_server(pool: sqlx::PgPool) -> (SocketAddr, AppState) {
         CancellationToken::new(),
     );
     let app = build_app(state.clone());
+    let make_svc = axum::ServiceExt::<axum::extract::Request>::into_make_service(app);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, make_svc).await.unwrap();
     });
     (addr, state)
 }
 
 #[tokio::test]
 async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg() {
-    let pool = common::ephemeral_pool().await;
+    let pool = common::create_isolated_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
     let (slack_base, slack_state, slack_handle) = spawn_mock_slack().await;
@@ -189,45 +225,59 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
 
     // 1. Seed a real encrypted Chrome Cookies DB containing `.slack.com` `d` cookie and start a real HostBridgeWorker
     let chrome_td = tempfile::tempdir().unwrap();
-    let default_prof = chrome_td.path().join("Default");
-    std::fs::create_dir_all(&default_prof).unwrap();
-    let db_path = default_prof.join("Cookies");
+    let chrome_root = chrome_td.path().join("Chrome");
+    std::fs::create_dir_all(&chrome_root).unwrap();
+    std::fs::write(
+        chrome_root.join("Local State"),
+        serde_json::to_vec(&json!({
+            "profile": { "info_cache": { "Default": { "name": "Personal" } } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let master_pw = b"test-chrome-keychain-pw";
-    let future_webkit_us = (Utc::now().timestamp() + 86_400 + WEBKIT_TO_UNIX_EPOCH_SECS) * 1_000_000;
+    let future_webkit_us =
+        (Utc::now().timestamp() + 86_400 + WEBKIT_TO_UNIX_EPOCH_SECS) * 1_000_000;
     let enc_d = encrypt_test_chrome_cbc_cookie(
-        "xoxd-chrome-cookie-secret-999",
-        ".slack.com",
-        24,
         master_pw,
-        1003,
+        HostPlatform::Macos,
+        ".slack.com",
+        "xoxd-chrome-cookie-secret-999",
+        24,
     );
     create_test_chrome_cookies_db(
-        &db_path,
+        &chrome_root.join("Default/Network/Cookies"),
         24,
         &[TestCookieRow {
             host_key: ".slack.com".to_owned(),
             name: "d".to_owned(),
-            value: String::new(),
+            plain_value: String::new(),
             encrypted_value: enc_d,
             path: "/".to_owned(),
             expires_utc: future_webkit_us,
-            is_secure: 1,
-            is_httponly: 1,
+            is_secure: true,
+            is_httponly: true,
+            has_expires: true,
             samesite: 0,
+            partition_key: String::new(),
         }],
     )
     .unwrap();
 
     let collector = Arc::new(ChromeCookieCollector::new(
-        chrome_td.path().to_path_buf(),
-        Arc::new(StaticCookieKeyProvider::macos(master_pw.to_vec())),
+        chrome_root,
+        Arc::new(StaticCookieKeyProvider::from_passphrase(
+            HostPlatform::Macos,
+            master_pw,
+        )),
     ));
 
     let id_td = tempfile::tempdir().unwrap();
     let resolved_id = resolve_or_persist_machine_identity(
         &IdentityResolveOptions {
-            storage_path: id_td.path().join("machine-id"),
-            legacy_paths: vec![],
+            app_data_path: Some(id_td.path().to_path_buf()),
+            user_data_path: id_td.path().to_path_buf(),
+            explicit_user_data_dir_flag: false,
         },
         &SystemHardwareIdProvider,
     )
@@ -240,34 +290,27 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
                 machine_id: resolved_id.machine_id,
                 hardware_fingerprint: resolved_id.hardware_fingerprint.clone(),
                 label: "Test MacBook".to_owned(),
-                platform: HostPlatform::Macos,
                 device_kind: HostDeviceKind::Desktop,
-                capabilities: json!({"cookieOriginApproval": true}),
             },
         )
         .await
         .unwrap();
+    let _conn_relay = enroll_client.connect().await.unwrap();
 
     let mut dispatcher = HostBridgeDispatcher::new();
-    let c_clone = Arc::clone(&collector);
-    dispatcher.register_capability(
-        "RequestCookieOriginApproval",
-        Arc::new(move |args: Value| {
-            let c = Arc::clone(&c_clone);
-            Box::pin(async move { c.handle_capability_value(args) }) as _
-        }) as HostCapabilityHandler,
-    );
+    dispatcher.register_capability("RequestCookieOriginApproval", collector);
     let worker_cancel = CancellationToken::new();
-    let worker = HostBridgeWorker::new(
-        server_url.clone(),
+    let worker = Arc::new(HostBridgeWorker::new(
+        enroll_client.clone(),
         enrolled.machine_id,
-        enrolled.channel_token.clone(),
+        "Test MacBook",
         Arc::new(dispatcher),
-    )
-    .unwrap();
+    ));
+    worker.report_heartbeat().await.unwrap();
     let wc = worker_cancel.clone();
+    let w_run = Arc::clone(&worker);
     let worker_handle = tokio::spawn(async move {
-        let _ = worker.run(wc).await;
+        let _ = w_run.run(wc).await;
     });
 
     // Wait until host bridge worker registers online
@@ -499,9 +542,38 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     assert_eq!(db_reconnected.status, PluginConnectionStatus::Ready);
     assert_eq!(db_reconnected.config["sessionHealth"], "valid");
 
-    // Verify ZERO xoxc/xoxd strings exist anywhere in approval_requests or event_log
+    // 10. Invoke a real Slack tool (`channels_list`) via the real `botseat-connector slack-stealth`
+    //     supervised binary and verify `supervisor.json` on disk has ZERO secret leakage!
+    let invoke_resp = http
+        .post(format!(
+            "{server_url}/api/v0/plugin-connections/{conn_id}/invoke"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "callId": format!("call-{}", new_uuid_v7().simple()),
+            "toolName": "channels_list",
+            "arguments": {}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invoke_resp.status(), 200);
+    let invoke_text = invoke_resp.text().await.unwrap();
+    assert!(invoke_text.contains("C0123456789"));
+    assert!(!invoke_text.contains("xoxc-"));
+    assert!(!invoke_text.contains("xoxd-"));
+
+    let (_, acct_state_dir) = state
+        .connector_supervisor
+        .account_state_dir(SLACK_STEALTH_PLUGIN_KEY, &conn_id.to_string())
+        .unwrap();
+    let sup_json = std::fs::read_to_string(acct_state_dir.join("supervisor.json")).unwrap();
+    assert!(!sup_json.contains("xoxc-"));
+    assert!(!sup_json.contains("xoxd-"));
+
+    // Verify ZERO xoxc/xoxd strings exist anywhere in approval_requests or events
     let leak_count: i64 = sqlx::query_scalar(
-        "SELECT (SELECT count(*) FROM approval_requests WHERE request_payload::text LIKE '%xoxc-%' OR request_payload::text LIKE '%xoxd-%') + (SELECT count(*) FROM event_log WHERE payload::text LIKE '%xoxc-%' OR payload::text LIKE '%xoxd-%')",
+        "SELECT (SELECT count(*) FROM approval_requests WHERE request_payload::text LIKE '%xoxc-%' OR request_payload::text LIKE '%xoxd-%') + (SELECT count(*) FROM events WHERE payload::text LIKE '%xoxc-%' OR payload::text LIKE '%xoxd-%')",
     )
     .fetch_one(&pool)
     .await

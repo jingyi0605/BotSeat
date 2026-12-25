@@ -501,9 +501,7 @@ pub async fn resolve_persistent_connector_transport(
         .await
     {
         botseat_plugins::mcp_client::apply_persistent_connector_secrets(
-            &mut spec,
-            conn_def,
-            &secrets,
+            &mut spec, conn_def, &secrets,
         );
     }
     if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
@@ -522,11 +520,7 @@ pub async fn resolve_persistent_connector_transport(
         {
             spec.env.insert("SLACK_API_BASE_URL".to_owned(), api_base);
         }
-        if let Some(poll_ms) = conn
-            .config
-            .get("slackWatchPollMs")
-            .and_then(Value::as_u64)
-        {
+        if let Some(poll_ms) = conn.config.get("slackWatchPollMs").and_then(Value::as_u64) {
             spec.env
                 .insert("SLACK_WATCH_POLL_MS".to_owned(), poll_ms.to_string());
         }

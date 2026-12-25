@@ -217,7 +217,10 @@ async fn handle_conversations_history(
         })
         .cloned()
         .collect();
-    (StatusCode::OK, Json(json!({ "ok": true, "messages": filtered })))
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "messages": filtered })),
+    )
 }
 
 async fn handle_conversations_replies(
@@ -354,8 +357,14 @@ async fn start_mock_slack_server(
         .route("/rtm", get(handle_rtm_ws))
         .route("/api/conversations.list", get(handle_conversations_list))
         .route("/api/users.list", get(handle_users_list))
-        .route("/api/conversations.history", get(handle_conversations_history))
-        .route("/api/conversations.replies", get(handle_conversations_replies))
+        .route(
+            "/api/conversations.history",
+            get(handle_conversations_history),
+        )
+        .route(
+            "/api/conversations.replies",
+            get(handle_conversations_replies),
+        )
         .route("/api/search.messages", get(handle_search_messages))
         .route("/api/chat.postMessage", post(handle_post_message))
         .route("/api/reactions.add", post(handle_reaction))
@@ -419,7 +428,13 @@ async fn slack_tools_rtm_wake_host_gate_readonly_and_expiry() {
     let list = dispatch_slack_tool(&account, "channels_list", &json!({}))
         .await
         .unwrap();
-    assert_eq!(list["structuredContent"]["channels"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        list["structuredContent"]["channels"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     let users = dispatch_slack_tool(&account, "users_search", &json!({ "query": "alice" }))
         .await
@@ -433,7 +448,13 @@ async fn slack_tools_rtm_wake_host_gate_readonly_and_expiry() {
     )
     .await
     .unwrap();
-    assert_eq!(hist["structuredContent"]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        hist["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let replies = dispatch_slack_tool(
         &account,
@@ -442,7 +463,13 @@ async fn slack_tools_rtm_wake_host_gate_readonly_and_expiry() {
     )
     .await
     .unwrap();
-    assert_eq!(replies["structuredContent"]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        replies["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     let search = dispatch_slack_tool(
         &account,
@@ -536,7 +563,10 @@ async fn slack_tools_rtm_wake_host_gate_readonly_and_expiry() {
         .await
         .unwrap();
     assert_eq!(exp_res["isError"], true);
-    assert_eq!(exp_res["structuredContent"]["errorCode"], "slack_session_expired");
+    assert_eq!(
+        exp_res["structuredContent"]["errorCode"],
+        "slack_session_expired"
+    );
     assert_eq!(exp_res["structuredContent"]["sessionExpired"], true);
 
     let poll_exp = dispatch_slack_tool(
@@ -599,7 +629,12 @@ async fn slack_polling_fallback_seeds_watermark_without_replaying_old_history() 
     )
     .await
     .unwrap();
-    assert!(cold_poll["structuredContent"]["events"].as_array().unwrap().is_empty());
+    assert!(
+        cold_poll["structuredContent"]["events"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Now push a genuinely new message -> polling fallback must emit it
     st.history_messages.lock().await.push(json!({
@@ -634,14 +669,9 @@ async fn slack_bootstrap_xoxc_from_xoxd_supports_multi_workspace_selection_witho
     let (base_http, _st, srv_handle) = start_mock_slack_server(false).await;
 
     // Multi-workspace returns SelectWorkspace with ZERO tokens in SlackDiscoveredWorkspace
-    let multi = bootstrap_xoxc_from_xoxd(
-        "xoxd-bootstrap-cookie-999",
-        None,
-        &[],
-        Some(&base_http),
-    )
-    .await
-    .unwrap();
+    let multi = bootstrap_xoxc_from_xoxd("xoxd-bootstrap-cookie-999", None, &[], Some(&base_http))
+        .await
+        .unwrap();
     match multi {
         SlackXoxcBootstrapOutcome::SelectWorkspace(list) => {
             assert_eq!(list.len(), 2);
