@@ -364,12 +364,13 @@ async fn signal_server_qr_link_tools_disconnect_reconnect_delete_and_routine_val
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{tool} failed: {res}");
+        let raw_text = res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
         assert!(
-            res["result"]["content"].to_string().contains(expect_substr)
-                || res["result"]["content"]
-                    .to_string()
-                    .contains(&expect_substr.replace(": ", ":")),
-            "{tool} unexpected content: {res}"
+            raw_text.contains(expect_substr)
+                || raw_text.contains(&expect_substr.replace(": ", ":")),
+            "{tool} unexpected content: {raw_text}"
         );
     }
 
@@ -403,7 +404,7 @@ async fn signal_server_qr_link_tools_disconnect_reconnect_delete_and_routine_val
     // 6. Routine trigger validation accepts valid Signal trigger and rejects invalid trigger
     let bot = Bot {
         id: new_uuid_v7(),
-        owner_user_id: "local-dev".to_owned(),
+        owner_user_id: "local-owner".to_owned(),
         name: "Signal Bot".to_owned(),
         title: None,
         description: None,
@@ -437,12 +438,12 @@ async fn signal_server_qr_link_tools_disconnect_reconnect_delete_and_routine_val
         .await
         .unwrap();
 
+    let bot_id = bot.id;
     let (st_ok, r_ok) = json_req(
         &app,
         "POST",
-        "/api/v0/routines",
+        &format!("/api/v0/bots/{bot_id}/routines"),
         Some(json!({
-            "botId": bot.id,
             "name": "Watch Signal Group",
             "prompt": "Summarize group message",
             "scheduleKind": "event",
@@ -465,9 +466,8 @@ async fn signal_server_qr_link_tools_disconnect_reconnect_delete_and_routine_val
     let (st_bad, _) = json_req(
         &app,
         "POST",
-        "/api/v0/routines",
+        &format!("/api/v0/bots/{bot_id}/routines"),
         Some(json!({
-            "botId": bot.id,
             "name": "Invalid Signal Routine",
             "prompt": "Bad",
             "scheduleKind": "event",
@@ -523,6 +523,12 @@ impl EnterprisePluginPolicyHook for DenySignalPolicyHook {
     fn authorize(&self, request: &PluginPolicyRequest) -> Result<(), botseat_core::CoreError> {
         if request.space_type == SpaceType::Enterprise
             && request.plugin_key.as_deref() == Some("signal")
+            && matches!(
+                request.action,
+                PluginPolicyAction::InstallPlugin
+                    | PluginPolicyAction::Connect
+                    | PluginPolicyAction::InvokeTool
+            )
         {
             return Err(botseat_core::CoreError::forbidden(
                 ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE,
@@ -534,34 +540,31 @@ impl EnterprisePluginPolicyHook for DenySignalPolicyHook {
 }
 
 #[tokio::test]
-async fn enterprise_policy_blocks_signal_install_pg() {
+async fn enterprise_policy_blocks_signal_connect_link_and_invoke_pg() {
     let pool = setup_pool().await;
     let td = tempfile::tempdir().unwrap();
     let mut cfg = ServerConfig::for_tests(td.path().join("assets"));
     cfg.space_env.space_type = SpaceType::Enterprise;
     cfg.space_env.enterprise_id = Some("ent-signal-test".to_owned());
-    cfg.space_env.auth_mode = botseat_core::AuthMode::Local;
 
     let user_id = format!("ent-user-{}", new_uuid_v7().simple());
     let now = Utc::now();
     IdentityRepo::new(pool.clone())
         .upsert_user(&User {
             id: user_id.clone(),
-            email: format!("{user_id}@corp.example"),
-            name: "Emp".to_owned(),
-            avatar_url: None,
+            username: Some("ent-signal-emp".to_owned()),
+            display_name: Some("Enterprise Employee".to_owned()),
+            email: Some(format!("{user_id}@corp.example")),
+            account_source: "local".into(),
             password_hash: None,
             password_algo: PasswordAlgo::Argon2id,
-            space_type: SpaceType::Enterprise,
-            enterprise_user_id: Some(user_id.clone()),
+            is_shadow: false,
             created_at: now,
             updated_at: now,
         })
         .await
         .unwrap();
-    let session = issue_local_session(&pool, &cfg.auth_secret, &user_id, None, None)
-        .await
-        .unwrap();
+    let (_sess, tok) = issue_local_session(&pool, &user_id).await.unwrap();
 
     let state = AppState::new(
         pool.clone(),
@@ -572,14 +575,81 @@ async fn enterprise_policy_blocks_signal_install_pg() {
     .with_plugin_policy_hook(Arc::new(DenySignalPolicyHook));
     let app = build_app(state);
 
-    let (st, body) = json_req_with_auth(
+    let (st_inst, body_inst) = json_req_with_auth(
         &app,
         "POST",
         "/api/v0/plugins/install",
-        Some(&session.token),
+        Some(&tok),
         Some(json!({ "pluginKey": "signal" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403, got {body}");
-    assert_eq!(body["code"], json!(ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE));
+    assert_eq!(st_inst, StatusCode::FORBIDDEN, "install body: {body_inst}");
+    assert_eq!(
+        body_inst["error"]["code"],
+        json!(ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE)
+    );
+
+    let conn_id = new_uuid_v7();
+    sqlx::query(
+        r#"INSERT INTO plugin_connections
+           (id, plugin_key, account_label, status, config, created_at, updated_at)
+           VALUES ($1, 'signal', 'Signal', 'needs_auth', $2::jsonb, NOW(), NOW())"#,
+    )
+    .bind(conn_id)
+    .bind(json!({ "ownerUserId": user_id }))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (st_conn, body_conn) = json_req_with_auth(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/connect"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_conn, StatusCode::FORBIDDEN, "connect body: {body_conn}");
+    assert_eq!(
+        body_conn["error"]["code"],
+        json!(ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE)
+    );
+
+    let (st_dl, body_dl) = json_req_with_auth(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/device-link/poll"),
+        Some(&tok),
+        Some(json!({ "action": "start" })),
+    )
+    .await;
+    assert_eq!(st_dl, StatusCode::FORBIDDEN, "device-link body: {body_dl}");
+    assert_eq!(
+        body_dl["error"]["code"],
+        json!(ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE)
+    );
+
+    sqlx::query("UPDATE plugin_connections SET status = 'ready' WHERE id = $1")
+        .bind(conn_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (st_inv, body_inv) = json_req_with_auth(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/invoke"),
+        Some(&tok),
+        Some(json!({
+            "callId": format!("call-sig-ent-deny-{}", new_uuid_v7()),
+            "toolName": "list_messages",
+            "arguments": {}
+        })),
+    )
+    .await;
+    assert_eq!(st_inv, StatusCode::FORBIDDEN, "invoke body: {body_inv}");
+    assert_eq!(
+        body_inv["error"]["code"],
+        json!(ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE)
+    );
 }

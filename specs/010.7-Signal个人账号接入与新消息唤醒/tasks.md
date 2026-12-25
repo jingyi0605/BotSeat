@@ -34,8 +34,8 @@
 
 ## 阶段 2：核心触发器、数据边界与事件轮询扩展
 
-- [ ] 2.1 扩展 `botseat-core` Signal 触发器校验/匹配与离职交接脱敏，以及 `botseat-db` Archive/Handover 边界与 `botseat-worker` 事件轮询
-  - 状态：TODO
+- [x] 2.1 扩展 `botseat-core` Signal 触发器校验/匹配与离职交接脱敏，以及 `botseat-db` Archive/Handover 边界与 `botseat-worker` 事件轮询
+  - 状态：DONE
   - 这一步到底做什么：让触发器校验/匹配原生支持 `plugin: "signal"`（按群组/私聊 `resourceIds`、按联系人 `actors`、AND 组合与全账号 `allMessages`），同步扩展 Portable Archive 导入重置、企业离职交接 `accountKey` 剥离以及 `PluginEventPoller` 的 Signal 整数游标与订阅时间水印过滤。
   - 做完你能看到什么：`botseat-core`、`botseat-db`、`botseat-worker` 全部具备与 WhatsApp 同等级别的 Signal 唤醒与数据边界保护。
   - 先依赖什么：1.1
@@ -55,8 +55,8 @@
 
 ## 阶段 3：纯 Rust Signal 连接器实现与宿主接线
 
-- [ ] 3.1 在 `botseat-plugins` 中以纯 Rust 实现 `connectors/signal` 完整模块与资产/许可文件
-  - 状态：TODO
+- [x] 3.1 在 `botseat-plugins` 中以纯 Rust 实现 `connectors/signal` 完整模块与资产/许可文件
+  - 状态：DONE
   - 这一步到底做什么：重写 Signal 连接器（`release.rs`、`rpc.rs`、`store.rs`、`directory.rs`、`inbound_events.rs`、`service.rs`、`tools.rs`、`server.rs`），附带 `plugins/signal/` 下的 `NOTICE.md`、`THIRD-PARTY-NOTICES.md`、`release.json`、`skills/signal/SKILL.md` 与中英文本地化文件。
   - 做完你能看到什么：无 Bun 依赖、支持并发长轮询、幂等 `requestId` 发信、普通消息收集、小附件读取、QR PNG 生成与持久事件出站队列的完整 Rust Signal 连接器。
   - 先依赖什么：2.1
@@ -70,8 +70,8 @@
   - 对应需求：`requirements.md` 需求 1、需求 2、需求 3、需求 4.1
   - 对应设计：`design.md` §2.2、§2.3、§2.5、§3.1、§3.2
 
-- [ ] 3.2 注册内置目录、守护进程入口、监督器超时、权限门控与 Server 设备关联自动触发 `finish_link`
-  - 状态：TODO
+- [x] 3.2 注册内置目录、守护进程入口、监督器超时、权限门控与 Server 设备关联自动触发 `finish_link`
+  - 状态：DONE
   - 这一步到底做什么：把 `signal` 接入 `catalog.rs`、`locales.rs`、`mcp_client.rs`、`permission_gate.rs`、`supervisor.rs`、`botseat-connector.rs`、`botseat-daemon/src/main.rs` 及 `botseat-server` 的 `oauth_and_device.rs` / `connections.rs`（严格不触碰 `lifecycle.rs`）。
   - 做完你能看到什么：Signal 作为一级内置常驻连接器可被安装、在桌面端扫码关联（`start` 后自动进入后台 `finish_link` 并通过 2 秒 `poll` 收敛）、在 Tier 3 发现调用、并自动进入 `LongPollSupervisor`。
   - 先依赖什么：3.1
@@ -92,8 +92,8 @@
 
 ## 阶段 4：PG17 集成测试、真实 `signal-cli` 运行时实测与验收记录
 
-- [ ] 4.1 编写 `botseat-server` 与 `botseat-worker` PG17 集成测试并运行全套自动化门禁
-  - 状态：TODO
+- [x] 4.1 编写 `botseat-server` 与 `botseat-worker` PG17 集成测试并运行全套自动化门禁
+  - 状态：DONE
   - 这一步到底做什么：新增 `spec010_7_signal_pg.rs`（Server 配对/工具/幂等/删号/宿主隔离/企业策略）与 `spec010_7_signal_wake_pg.rs`（Worker 长轮询联系人/群组/AND/全账号唤醒、跨账号跨用户隔离、订阅时间水印、重投去重、Tier 3 `untrusted_output`、Portable Archive 重置与企业离职交接剥离），并通过 `scripts/test-db.sh` 运行这些测试及 `spec004_2` Parity/前缀稳定性回归；同时执行 `cargo fmt --check`、`cargo clippy`、`cargo deny check`。
   - 做完你能看到什么：所有自动化单元与 PG17 集成测试绿灯通过。
   - 先依赖什么：3.2
@@ -108,7 +108,8 @@
   - 对应设计：`design.md` §7.1、§7.2
 
 - [ ] 4.2 真实上游 `signal-cli v0.14.10` 运行时下载校验实测与验收记录落盘
-  - 状态：TODO
+  - 状态：BLOCKED
+  - 阻塞原因：已在 `darwin-arm64` 完成真实上游 `signal-cli v0.14.10` + Temurin JRE `25.0.5+8` 的 SHA-256 下载校验、`signal_status`、`start_link` 本地 PNG 二维码生成、`cancel_link` 与 `remove_account` 实测并落盘验收记录；但当前环境缺少真实手机 Signal 测试账号，真机扫码审批、真机收发消息、真机小附件下载与真机新消息唤醒例程处于 `BLOCKED`，且尚未经过独立 Agent 复核，故不勾选完成。
   - 这一步到底做什么：通过 `ManagedRuntimeCache` 下载并 SHA-256 校验真实上游 `signal-cli v0.14.10` 与 Temurin JRE `25.0.5+8`，实机拉起真实 `botseat-connector signal` + `signal-cli jsonRpc` 验证 `signal_status`、`start_link` 生成真实二维码 PNG 及 `cancel_link`；如实将依赖真实手机 Signal 账号的扫码审批/真机收发/真机唤醒项标记为 `BLOCKED`，落盘验收记录并提交本地分支（不 push/tag、不自行宣布 Spec 结束）。
   - 做完你能看到什么：`docs/20261225-Signal个人账号与新消息唤醒验收记录.md` 与清晰的本地提交历史，随时可供独立复核 Agent 启动评审。
   - 先依赖什么：4.1
