@@ -22,4 +22,7 @@ pub use tools::{
     SLACK_POLL_EVENTS_TOOL, SLACK_WRITE_TOOLS, SlackAccount, dispatch_slack_tool,
     slack_tool_descriptors,
 };
-pub use watcher::{SlackWatcherHandle, SlackWatcherMode, SlackWatcherStatus, spawn_slack_watcher};
+pub use watcher::{
+    DEFAULT_POLL_MAX_REQ_PER_MIN, SlackWatcherHandle, SlackWatcherMode, SlackWatcherStatus,
+    spawn_slack_watcher, spawn_slack_watcher_with_budget,
+};

@@ -284,6 +284,7 @@ pub struct AgentTurnJobHandler {
     plugin_policy_hook: Option<Arc<dyn EnterprisePluginPolicyHook>>,
     internal_server_url: Option<String>,
     control_token: Option<String>,
+    wakeup: Option<crate::runtime::WakeupCallback>,
     http: reqwest::Client,
 }
 
@@ -316,8 +317,14 @@ impl AgentTurnJobHandler {
             plugin_policy_hook: None,
             internal_server_url: None,
             control_token: None,
+            wakeup: None,
             http,
         }
+    }
+
+    pub fn with_wakeup(mut self, wakeup: crate::runtime::WakeupCallback) -> Self {
+        self.wakeup = Some(wakeup);
+        self
     }
 
     pub fn with_model_provider(mut self, provider: Arc<dyn ModelTurnProvider>) -> Self {
@@ -689,7 +696,8 @@ impl JobHandler for AgentTurnJobHandler {
             payload.enterprise_id.clone(),
         )
         .with_bot_id(parsed_bot_id)
-        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone());
+        .with_internal_server(self.internal_server_url.clone(), self.control_token.clone())
+        .with_wakeup(self.wakeup.clone());
         if let Some(hook) = &self.plugin_policy_hook {
             plugin_bridge_inner = plugin_bridge_inner.with_policy_hook(Arc::clone(hook));
         }

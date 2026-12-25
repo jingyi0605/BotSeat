@@ -68,6 +68,7 @@ struct PersistedOutbox {
 
 struct OutboxState {
     last_seq: u64,
+    persist_rev: u64,
     entries: VecDeque<QueueEntry>,
     seen_ring: VecDeque<String>,
     seen_set: HashSet<String>,
@@ -81,6 +82,7 @@ struct PersistCoordinator {
 }
 
 struct PersistSlot {
+    latest_scheduled_rev: u64,
     pending: Option<Vec<u8>>,
     in_flight: bool,
 }
@@ -90,6 +92,7 @@ impl PersistCoordinator {
         Arc::new(Self {
             file_path,
             slot: Mutex::new(PersistSlot {
+                latest_scheduled_rev: 0,
                 pending: None,
                 in_flight: false,
             }),
@@ -97,9 +100,13 @@ impl PersistCoordinator {
         })
     }
 
-    fn schedule(self: &Arc<Self>, bytes: Vec<u8>) {
+    fn schedule(self: &Arc<Self>, rev: u64, bytes: Vec<u8>) {
         let should_spawn = {
             let mut guard = self.slot.lock().expect("persist slot");
+            if rev <= guard.latest_scheduled_rev {
+                return;
+            }
+            guard.latest_scheduled_rev = rev;
             guard.pending = Some(bytes);
             if guard.in_flight {
                 false
@@ -205,6 +212,7 @@ impl SlackInboundEvents {
         Ok(Self {
             state: Mutex::new(OutboxState {
                 last_seq: persisted.last_seq,
+                persist_rev: 0,
                 entries: persisted.entries,
                 seen_ring,
                 seen_set,
@@ -216,11 +224,14 @@ impl SlackInboundEvents {
     }
 
     /// Persist a new incoming Slack message event (deduplicated across acks & secret-redacted)
-    /// and wake waiters without blocking the Tokio runtime thread under the state mutex.
+    /// and wake waiters without blocking the Tokio runtime thread on disk I/O.
+    ///
+    /// Schedules the compact snapshot with a monotonic `persist_rev` while holding `self.state`
+    /// so an older concurrent `poll()`/`push()` snapshot can NEVER overwrite a newer one.
     pub fn push(&self, mut event: SlackIncomingEvent, known_secrets: &[&str]) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         event.text = redact_text(&truncate_chars(&event.text, MAX_TEXT_CHARS), known_secrets);
-        let snapshot_bytes = {
+        {
             let mut guard = self.state.lock().expect("slack outbox lock");
             prune_expired(&mut guard.entries, now_ms);
             if guard.seen_set.contains(&event.id) {
@@ -244,10 +255,11 @@ impl SlackInboundEvents {
             while guard.entries.len() > MAX_QUEUE_ENTRIES {
                 guard.entries.pop_front();
             }
-            serialize_compact_snapshot(&guard)
-        };
-        if let Ok(bytes) = snapshot_bytes {
-            self.persist.schedule(bytes);
+            guard.persist_rev = guard.persist_rev.saturating_add(1);
+            let rev = guard.persist_rev;
+            if let Ok(bytes) = serialize_compact_snapshot(&guard) {
+                self.persist.schedule(rev, bytes);
+            }
         }
         self.notify.notify_waiters();
         true
@@ -282,7 +294,6 @@ impl SlackInboundEvents {
 
         loop {
             let notified = self.notify.notified();
-            let mut pending_persist: Option<Vec<u8>> = None;
             let ready_resp: Option<SlackPollResponse> = {
                 let now_ms = Utc::now().timestamp_millis();
                 let mut guard = self.state.lock().expect("slack outbox lock");
@@ -294,8 +305,12 @@ impl SlackInboundEvents {
                         changed = true;
                     }
                 }
-                if changed && let Ok(bytes) = serialize_compact_snapshot(&guard) {
-                    pending_persist = Some(bytes);
+                if changed {
+                    guard.persist_rev = guard.persist_rev.saturating_add(1);
+                    let rev = guard.persist_rev;
+                    if let Ok(bytes) = serialize_compact_snapshot(&guard) {
+                        self.persist.schedule(rev, bytes);
+                    }
                 }
 
                 if let Some(reason) = guard.session_expired_reason.clone() {
@@ -334,9 +349,6 @@ impl SlackInboundEvents {
                 }
             };
 
-            if let Some(bytes) = pending_persist {
-                self.persist.schedule(bytes);
-            }
             if let Some(resp) = ready_resp {
                 self.persist.flush().await;
                 return resp;
@@ -442,5 +454,53 @@ mod tests {
             !reopened.push(make_ev(), &[]),
             "seenEventIds ring must survive connector restart"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_cannot_overwrite_newer_event_on_interleaved_poll_and_push() {
+        let td = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(SlackInboundEvents::open(td.path()).unwrap());
+
+        let mk = |n: u32| SlackIncomingEvent {
+            id: slack_message_event_id("T123", "C123", &format!("170000000{n}.000100")),
+            event_type: "message.received".to_owned(),
+            resource_id: "C123".to_owned(),
+            channel: "C123".to_owned(),
+            actor: Some("U999".to_owned()),
+            message_id: format!("170000000{n}.000100"),
+            text: format!("msg #{n}"),
+            occurred_at: Utc::now().to_rfc3339(),
+            received_at: Utc::now().to_rfc3339(),
+            payload: json!({}),
+        };
+
+        for n in 1..=5 {
+            assert!(outbox.push(mk(n), &[]));
+        }
+        let _ = outbox.poll(Some(5), 0).await;
+
+        // Capture a stale snapshot representing ack=5 right before event 6 arrives
+        let (stale_rev, stale_bytes) = {
+            let guard = outbox.state.lock().expect("slack outbox lock");
+            (
+                guard.persist_rev,
+                serialize_compact_snapshot(&guard).unwrap(),
+            )
+        };
+
+        // Event 6 arrives and persists with a higher monotonic persist_rev
+        assert!(outbox.push(mk(6), &[]));
+        outbox.flush().await;
+
+        // Delayed stale schedule(rev <= latest_scheduled_rev) arrives AFTER event 6 -> MUST be ignored!
+        outbox.persist.schedule(stale_rev, stale_bytes);
+        outbox.flush().await;
+
+        // Reopen from disk and assert last_seq == 6 and event 6 is intact!
+        let reopened = SlackInboundEvents::open(td.path()).unwrap();
+        let after = reopened.poll(Some(5), 0).await;
+        assert_eq!(after.cursor, 6);
+        assert_eq!(after.events.len(), 1);
+        assert_eq!(after.events[0].text, "msg #6");
     }
 }

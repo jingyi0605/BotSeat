@@ -13,7 +13,8 @@ use botseat_plugins::connectors::find_builtin_manifest;
 use botseat_plugins::connectors::slack::{
     SLACK_POLL_EVENTS_TOOL, SlackAccount, SlackApiClient, SlackInboundEvents,
     SlackXoxcBootstrapOutcome, bootstrap_xoxc_from_xoxd, dispatch_slack_tool,
-    slack_tool_descriptors, spawn_slack_watcher, validate_slack_credentials,
+    slack_tool_descriptors, spawn_slack_watcher, spawn_slack_watcher_with_budget,
+    validate_slack_credentials,
 };
 use botseat_plugins::host_gate::{
     ToolInvocationContext, enforce_tool_invocation_gate, filter_bot_visible_tools,
@@ -41,6 +42,9 @@ struct MockSlackState {
     history_messages: Arc<Mutex<Vec<Value>>>,
     thread_replies: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     history_calls: Arc<AtomicUsize>,
+    total_poll_api_calls: Arc<AtomicUsize>,
+    polled_channels: Arc<Mutex<Vec<String>>>,
+    extra_channels_100: Arc<AtomicBool>,
     seen_team_ids: SeenTeamIds,
     rtm_push_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
 }
@@ -205,10 +209,33 @@ async fn handle_users_conversations(
     if let Err(e) = check_auth(&headers, &st) {
         return e;
     }
+    st.total_poll_api_calls.fetch_add(1, Ordering::SeqCst);
     st.seen_team_ids
         .lock()
         .await
         .push(("users.conversations".to_owned(), q.get("team_id").cloned()));
+    if st.extra_channels_100.load(Ordering::SeqCst) {
+        let mut channels = Vec::with_capacity(100);
+        for i in 0..100 {
+            channels.push(json!({
+                "id": format!("C000000{:03}", i),
+                "name": format!("chan-{i}"),
+                "is_channel": true,
+                "is_private": false,
+                "is_im": false,
+                "is_mpim": false,
+                "is_member": true
+            }));
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "channels": channels,
+                "response_metadata": { "next_cursor": "" }
+            })),
+        );
+    }
     let cursor = q.get("cursor").map(String::as_str).unwrap_or("");
     if cursor == "page2" {
         return (
@@ -331,7 +358,9 @@ async fn handle_conversations_history(
     }
 
     st.history_calls.fetch_add(1, Ordering::SeqCst);
+    st.total_poll_api_calls.fetch_add(1, Ordering::SeqCst);
     let ch = q.get("channel").cloned().unwrap_or_default();
+    st.polled_channels.lock().await.push(ch.clone());
     let oldest = q.get("oldest").cloned();
     let limit = q
         .get("limit")
@@ -543,6 +572,9 @@ async fn start_mock_slack_server(
         })])),
         thread_replies: Arc::new(Mutex::new(BTreeMap::new())),
         history_calls: Arc::new(AtomicUsize::new(0)),
+        total_poll_api_calls: Arc::new(AtomicUsize::new(0)),
+        polled_channels: Arc::new(Mutex::new(Vec::new())),
+        extra_channels_100: Arc::new(AtomicBool::new(false)),
         seen_team_ids: Arc::new(Mutex::new(Vec::new())),
         rtm_push_tx: Arc::new(Mutex::new(None)),
     };
@@ -693,6 +725,19 @@ async fn slack_tools_rtm_wake_host_gate_readonly_and_expiry() {
     .unwrap();
     assert_eq!(dm_hist["structuredContent"]["channelId"], "D0987654321");
 
+    // Resolve `#unjoined` public channel via `conversations.list` fallback
+    let unjoined_hist = dispatch_slack_tool(
+        &account,
+        "conversations_history",
+        &json!({ "channel_id": "#unjoined" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unjoined_hist["structuredContent"]["channelId"],
+        "C0999NOTJOIN"
+    );
+
     let replies = dispatch_slack_tool(
         &account,
         "conversations_replies",
@@ -708,21 +753,21 @@ async fn slack_tools_rtm_wake_host_gate_readonly_and_expiry() {
         2
     );
 
-    // conversations_search_messages formats Slack IDs as in:<#C...> and from:<@U...>
+    // conversations_search_messages formats Slack IDs (including 8-char IDs) as in:<#C...> and from:<@U...>
     let search = dispatch_slack_tool(
         &account,
         "conversations_search_messages",
         &json!({
             "search_query": "launch",
-            "filter_in_channel": "C0123456789",
-            "filter_users_from": "U0111ALICE"
+            "filter_in_channel": "C1234567",
+            "filter_users_from": "U1234567"
         }),
     )
     .await
     .unwrap();
     assert_eq!(
         search["structuredContent"]["query"],
-        "launch in:<#C0123456789> from:<@U0111ALICE>"
+        "launch in:<#C1234567> from:<@U1234567>"
     );
 
     let sent = dispatch_slack_tool(
@@ -1103,6 +1148,109 @@ async fn slack_bootstrap_xoxc_from_xoxd_supports_html_multi_workspace_and_preser
         }
         other => panic!("Expected Resolved, got {other:?}"),
     }
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn slack_priority_channel_polled_every_tick_under_100_channels_and_global_budget_bounded() {
+    let (base_http, st, srv_handle) = start_mock_slack_server(false).await;
+    st.extra_channels_100.store(true, Ordering::SeqCst);
+    {
+        let mut hist = st.history_messages.lock().await;
+        hist.clear();
+        hist.push(json!({
+            "channel": "C000000099",
+            "ts": "1700000001.000100",
+            "user": "U0111ALICE",
+            "text": "old incident"
+        }));
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let creds = validate_slack_credentials(&st.expected_xoxc, &st.expected_xoxd).unwrap();
+    let client = SlackApiClient::new(creds, Some(format!("{base_http}/api"))).unwrap();
+    let inbound = Arc::new(SlackInboundEvents::open(td.path()).unwrap());
+    let watcher = spawn_slack_watcher_with_budget(
+        client.clone(),
+        Arc::clone(&inbound),
+        td.path().to_path_buf(),
+        Duration::from_millis(60),
+        0,
+    );
+    // Register quiet channel C000000099 as routine-watched priority channel via slack_poll_events
+    let account = SlackAccount::new(
+        "01960000-0000-7000-8000-000000000115".to_owned(),
+        false,
+        client.clone(),
+        Arc::clone(&inbound),
+        watcher,
+    );
+    let _ = dispatch_slack_tool(
+        &account,
+        SLACK_POLL_EVENTS_TOOL,
+        &json!({ "waitSeconds": 0, "priorityChannels": ["C000000099"] }),
+    )
+    .await
+    .unwrap();
+
+    // Wait for several ticks across 100 channels
+    for _ in 0..40 {
+        if st.history_calls.load(Ordering::SeqCst) >= 24 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Priority channel C000000099 must have been polled multiple times (every tick!) even among 100 channels
+    let p99_count = st
+        .polled_channels
+        .lock()
+        .await
+        .iter()
+        .filter(|c| c.as_str() == "C000000099")
+        .count();
+    assert!(
+        p99_count >= 3,
+        "priority channel C000000099 must be polled on every tick among 100 channels, got {p99_count}"
+    );
+
+    // Push a fresh alert on C000000099 -> must wake immediately
+    st.history_messages.lock().await.push(json!({
+        "channel": "C000000099",
+        "ts": "1700000999.000100",
+        "user": "U0111ALICE",
+        "text": "SEV1 outage in #incidents"
+    }));
+    let wake = dispatch_slack_tool(
+        &account,
+        SLACK_POLL_EVENTS_TOOL,
+        &json!({ "waitSeconds": 2, "priorityChannels": ["C000000099"] }),
+    )
+    .await
+    .unwrap();
+    let evs = wake["structuredContent"]["events"].as_array().unwrap();
+    assert!(evs.iter().any(|e| e["resourceId"] == "C000000099"));
+    account.close();
+
+    // Now verify the global 40 req/min token-bucket pacer bounds API traffic under 100 channels!
+    let td2 = tempfile::tempdir().unwrap();
+    st.total_poll_api_calls.store(0, Ordering::SeqCst);
+    let inbound2 = Arc::new(SlackInboundEvents::open(td2.path()).unwrap());
+    let watcher2 = spawn_slack_watcher_with_budget(
+        client,
+        Arc::clone(&inbound2),
+        td2.path().to_path_buf(),
+        Duration::from_millis(50),
+        40,
+    );
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    watcher2.stop();
+    let total_calls = st.total_poll_api_calls.load(Ordering::SeqCst);
+    assert!(
+        total_calls <= 10,
+        "global 40 req/min pacer must bound total API calls over 1.8s (burst 6 + <=2 refill), got {total_calls}"
+    );
 
     srv_handle.abort();
 }

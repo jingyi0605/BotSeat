@@ -70,6 +70,9 @@ struct ActiveChild {
     kill_tx: Option<oneshot::Sender<()>>,
     exited_rx: tokio::sync::watch::Receiver<bool>,
     started_at: Instant,
+    /// Set to `true` ONLY after MCP `initialize` completes so pre-init crashes never trigger
+    /// background restart loops.
+    initialized: bool,
 }
 
 struct ManagedInner {
@@ -81,6 +84,9 @@ struct ManagedInner {
     /// Persisted to `supervisor.json` as `autoStart` for boot-time `restore_persisted()`.
     persist_auto_start: bool,
     stopping: bool,
+    /// Guarantees at most ONE supervised restart loop task is active per `ManagedConnector`.
+    restart_task_active: bool,
+    restart_task: Option<tokio::task::JoinHandle<()>>,
     child: Option<ActiveChild>,
     restart_count: u64,
     consecutive_failures: u32,
@@ -353,6 +359,10 @@ impl PersistentConnectorSupervisor {
                 guard.supervise_restart = false;
                 guard.persist_auto_start = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
                 let _ = write_supervisor_record(&guard.state_dir, &guard.spec, false);
             }
             stop_child_locked(&m).await;
@@ -415,6 +425,10 @@ impl PersistentConnectorSupervisor {
                 guard.supervise_restart = false;
                 guard.persist_auto_start = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
             }
             stop_child_locked(&m).await;
         }
@@ -455,6 +469,10 @@ impl PersistentConnectorSupervisor {
                 let mut guard = m.inner.lock().await;
                 guard.supervise_restart = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
             }
             stop_child_locked(&m).await;
         }
@@ -474,6 +492,10 @@ impl PersistentConnectorSupervisor {
                 guard.supervise_restart = false;
                 guard.persist_auto_start = false;
                 guard.stopping = true;
+                if let Some(handle) = guard.restart_task.take() {
+                    handle.abort();
+                }
+                guard.restart_task_active = false;
             }
             stop_child_locked(&m).await;
         }
@@ -510,6 +532,8 @@ impl PersistentConnectorSupervisor {
                             supervise_restart: true,
                             persist_auto_start: spec.persist_auto_start,
                             stopping: false,
+                            restart_task_active: false,
+                            restart_task: None,
                             child: None,
                             restart_count: 0,
                             consecutive_failures: 0,
@@ -548,7 +572,11 @@ impl PersistentConnectorSupervisor {
                 write_supervisor_record(&state_dir, spec, spec.persist_auto_start)?;
             }
 
-            self.spawn_and_initialize(&managed).await?;
+            if let Err(err) = self.spawn_and_initialize(&managed).await {
+                let mut guard = managed.inner.lock().await;
+                guard.supervise_restart = false;
+                return Err(err);
+            }
         }
         Ok(managed)
     }
@@ -711,6 +739,7 @@ impl PersistentConnectorSupervisor {
                     kill_tx: Some(kill_tx),
                     exited_rx,
                     started_at,
+                    initialized: false,
                 });
             }
 
@@ -735,86 +764,100 @@ impl PersistentConnectorSupervisor {
                     }
                 }
 
-                let should_restart_delay = {
-                    let mut guard = managed_watch.inner.lock().await;
-                    let was_this_child = guard
-                        .child
-                        .as_ref()
-                        .is_some_and(|c| c.started_at == started_at);
-                    if was_this_child {
-                        guard.child = None;
-                    }
-                    guard.last_exit_code = exit_code;
-
-                    if !was_this_child
-                        || guard.stopping
-                        || !guard.supervise_restart
-                        || managed_watch.shutdown_flag.load(Ordering::SeqCst)
-                    {
-                        None
-                    } else {
-                        if started_at.elapsed() >= Duration::from_secs(60) {
-                            guard.consecutive_failures = 0;
-                        }
-                        let idx = (guard.consecutive_failures as usize)
-                            .min(RESTART_BACKOFF_SECS.len() - 1);
-                        let delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
-                        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-                        guard.restart_count = guard.restart_count.saturating_add(1);
-                        guard.last_error = Some(format!(
-                            "Connector exited unexpectedly (code={exit_code:?}); restarting"
-                        ));
-                        Some((
-                            delay,
-                            guard.spec.connection_id.clone(),
-                            guard.spec.plugin_key.clone(),
-                        ))
-                    }
+                let mut guard = managed_watch.inner.lock().await;
+                let (was_this_child, was_initialized) = match guard.child.as_ref() {
+                    Some(c) if c.started_at == started_at => (true, c.initialized),
+                    _ => (false, false),
                 };
+                if was_this_child {
+                    guard.child = None;
+                }
+                guard.last_exit_code = exit_code;
 
-                if let Some((delay, conn_id, plugin_key)) = should_restart_delay {
-                    warn!(
-                        connection_id = %conn_id,
-                        plugin_key = %plugin_key,
-                        delay_secs = delay.as_secs(),
-                        "Persistent connector crashed; scheduling supervised restart"
-                    );
+                // Never schedule a background restart loop if:
+                // - this child never finished MCP `initialize`, OR
+                // - a restart loop is already active for this ManagedConnector, OR
+                // - the connector is stopping / no longer supervised.
+                if !was_this_child
+                    || !was_initialized
+                    || guard.stopping
+                    || !guard.supervise_restart
+                    || guard.restart_task_active
+                    || managed_watch.shutdown_flag.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+
+                if started_at.elapsed() >= Duration::from_secs(60) {
+                    guard.consecutive_failures = 0;
+                }
+                let idx = (guard.consecutive_failures as usize).min(RESTART_BACKOFF_SECS.len() - 1);
+                let delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
+                guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+                guard.restart_count = guard.restart_count.saturating_add(1);
+                guard.last_error = Some(format!(
+                    "Connector exited unexpectedly (code={exit_code:?}); restarting"
+                ));
+                guard.restart_task_active = true;
+                let conn_id = guard.spec.connection_id.clone();
+                let plugin_key = guard.spec.plugin_key.clone();
+
+                warn!(
+                    connection_id = %conn_id,
+                    plugin_key = %plugin_key,
+                    delay_secs = delay.as_secs(),
+                    "Persistent connector crashed; scheduling single supervised restart loop"
+                );
+
+                let managed_loop = Arc::clone(&managed_watch);
+                let handle = tokio::spawn(async move {
                     let mut next_delay = delay;
                     loop {
                         tokio::time::sleep(next_delay).await;
-                        if managed_watch.shutdown_flag.load(Ordering::SeqCst) {
+                        if managed_loop.shutdown_flag.load(Ordering::SeqCst) {
+                            let mut g = managed_loop.inner.lock().await;
+                            g.restart_task_active = false;
+                            g.restart_task = None;
                             return;
                         }
-                        let _life = managed_watch.lifecycle_lock.lock().await;
+                        let _life = managed_loop.lifecycle_lock.lock().await;
                         let still_wanted = {
-                            let guard = managed_watch.inner.lock().await;
-                            guard.supervise_restart && !guard.stopping && guard.child.is_none()
+                            let g = managed_loop.inner.lock().await;
+                            g.supervise_restart && !g.stopping && g.child.is_none()
                         };
                         if !still_wanted {
+                            let mut g = managed_loop.inner.lock().await;
+                            g.restart_task_active = false;
+                            g.restart_task = None;
                             return;
                         }
-                        match supervisor_clone.spawn_and_initialize(&managed_watch).await {
-                            Ok(()) => return,
+                        match supervisor_clone.spawn_and_initialize(&managed_loop).await {
+                            Ok(()) => {
+                                let mut g = managed_loop.inner.lock().await;
+                                g.restart_task_active = false;
+                                g.restart_task = None;
+                                return;
+                            }
                             Err(err) => {
-                                let mut guard = managed_watch.inner.lock().await;
-                                guard.last_error = Some(err.message().to_owned());
-                                let idx = (guard.consecutive_failures as usize)
+                                let mut g = managed_loop.inner.lock().await;
+                                g.last_error = Some(err.message().to_owned());
+                                let idx = (g.consecutive_failures as usize)
                                     .min(RESTART_BACKOFF_SECS.len() - 1);
                                 next_delay = Duration::from_secs(RESTART_BACKOFF_SECS[idx]);
-                                guard.consecutive_failures =
-                                    guard.consecutive_failures.saturating_add(1);
-                                guard.restart_count = guard.restart_count.saturating_add(1);
+                                g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+                                g.restart_count = g.restart_count.saturating_add(1);
                                 warn!(
                                     connection_id = %conn_id,
                                     plugin_key = %plugin_key,
                                     error = %err,
                                     retry_in_secs = next_delay.as_secs(),
-                                    "Supervised connector restart failed; retrying after backoff"
+                                    "Supervised connector restart failed; retrying in same loop"
                                 );
                             }
                         }
                     }
-                }
+                });
+                guard.restart_task = Some(handle);
             });
 
             let init_timeout = if spec.plugin_key == "whatsapp" {
@@ -852,19 +895,32 @@ impl PersistentConnectorSupervisor {
                 return Err(err);
             }
 
+            // Mark the active child initialized ONLY after `initialize` succeeds.
+            let init_tx = {
+                let mut guard = managed.inner.lock().await;
+                match guard.child.as_mut() {
+                    Some(c) if c.started_at == started_at => {
+                        c.initialized = true;
+                        Some(c.stdin_tx.clone())
+                    }
+                    _ => None,
+                }
+            };
+            let Some(tx) = init_tx else {
+                return Err(CoreError::unavailable(
+                    "connector_exited_during_init",
+                    "Persistent connector exited immediately after initialize",
+                ));
+            };
+
             // MCP 2025-03-26 handshake: send `notifications/initialized` notification (no id).
-            if let Some(tx) = {
-                let guard = managed.inner.lock().await;
-                guard.child.as_ref().map(|c| c.stdin_tx.clone())
-            } {
-                let _ = tx.send(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/initialized",
-                    })
-                    .to_string(),
-                );
-            }
+            let _ = tx.send(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                })
+                .to_string(),
+            );
 
             Ok(())
         })
@@ -1668,6 +1724,154 @@ for line in sys.stdin:
         let text2 = r2.content[0]["text"].as_str().unwrap().to_owned();
         assert!(text2.starts_with("ok:True:True:env_leaked=False:"));
         assert_ne!(text1, text2);
+
+        sup.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn pre_init_exit_never_explodes_restart_loops_and_stop_terminates_cleanly() {
+        let td = tempfile::tempdir().unwrap();
+        let state_dir = td.path().join("plugin-state");
+        let media_dir = td.path().join("plugin-media");
+        let counter_file = td.path().join("spawn-count.txt");
+        let mode_file = td.path().join("mode.txt");
+
+        let script = td.path().join("flaky-init-connector.py");
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import fcntl, json, os, sys
+counter_path = {counter:?}
+mode_path = {mode:?}
+with open(counter_path, "a+") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.seek(0)
+    raw = f.read().strip()
+    n = int(raw) if raw else 0
+    f.seek(0)
+    f.truncate()
+    f.write(str(n + 1))
+    f.flush()
+    fcntl.flock(f, fcntl.LOCK_UN)
+mode = open(mode_path).read().strip() if os.path.exists(mode_path) else "fail_init"
+if mode == "fail_init":
+    os._exit(1)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}}
+    elif method == "tools/call":
+        # Flip to fail_init for subsequent restarts, reply, then crash!
+        open(mode_path, "w").write("fail_init")
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"content": [{{"type": "text", "text": "crashing"}}], "isError": False}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        os._exit(9)
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"tools": []}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            counter = counter_file.display().to_string(),
+            mode = mode_file.display().to_string(),
+        );
+        fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sup = Arc::new(
+            PersistentConnectorSupervisor::new(state_dir.clone(), media_dir.clone()).unwrap(),
+        );
+
+        // Case A: initial ensure_started fails BEFORE initialize -> MUST NOT spawn any background loop!
+        fs::write(&mode_file, "fail_init").unwrap();
+        let spec_a = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000091".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+        let t_a = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec_a.clone(),
+            Duration::from_secs(5),
+        );
+        assert!(t_a.call_tool("ping", json!({})).await.is_err());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let count_a: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            count_a, 1,
+            "failed initial ensure_started must not schedule background restart loops"
+        );
+
+        // Case B: child initializes successfully, then crashes, and subsequent restarts fail BEFORE
+        // initialize -> MUST stay a SINGLE bounded backoff loop (1s -> 2s -> 5s), never 2^N!
+        fs::write(&counter_file, "0").unwrap();
+        fs::write(&mode_file, "ok_then_crash").unwrap();
+        let spec_b = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000092".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+        let t_b = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec_b.clone(),
+            Duration::from_secs(5),
+        );
+        let _ = t_b.call_tool("crash", json!({})).await;
+        // Over 3.5s: 1 initial spawn + 1s retry + 2s retry = 3 spawns total (next backoff is 5s)
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let count_b: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (2..=4).contains(&count_b),
+            "expected bounded single-loop spawn count (2..=4) over 3.5s, got {count_b}"
+        );
+
+        // Calling stop() cleanly terminates the active restart loop so no further spawns happen
+        t_b.stop().await.unwrap();
+        let count_after_stop: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let count_later: usize = fs::read_to_string(&counter_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            count_later, count_after_stop,
+            "stop() must cancel the restart loop cleanly"
+        );
 
         sup.stop_all().await;
     }

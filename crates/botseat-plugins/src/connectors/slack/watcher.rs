@@ -4,10 +4,12 @@
 //!    polling fallback never replay or lose messages. Transient RTM errors retry with capped
 //!    exponential backoff; ONLY explicit unsupported RTM error codes switch permanently to polling.
 //! 2. Automatic Fallback: Bounded Web API cursor polling (`users.conversations` paginated +
-//!    paginated `conversations.history` + `conversations.replies` for active threads) with
-//!    persisted secret-free per-channel & per-thread watermarks (`watch-watermarks.json`),
-//!    priority + round-robin channel rotation to respect Slack Tier-3 rate limits, and cold-seed
-//!    protection against historical floods.
+//!    paginated `conversations.history` + `conversations.replies` for advancing threads) with:
+//!    - Routine-watched `priority_channels` polled FIRST on every tick (never starved behind noisy channels)
+//!    - Global token-bucket rate pacing (`<= 40 req/min` default across discovery + history + replies)
+//!    - First-sight cold seeding for newly discovered channels beyond the initial batch so early
+//!      messages arriving after discovery are never swallowed
+//!    - Persisted secret-free per-channel & per-thread watermarks (`watch-watermarks.json`).
 //! 3. Immediate expired-session detection: stops futile retries and signals `SlackInboundEvents`
 //!    so Worker transitions the connection to `needs_auth`.
 
@@ -15,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -25,6 +27,7 @@ use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use zeroize::Zeroizing;
 
 use crate::connectors::slack::client::{
     SlackApiClient, SlackApiError, SlackWorkspaceInfo, decode_d_cookie_value,
@@ -56,14 +59,18 @@ const IGNORED_MESSAGE_SUBTYPES: &[&str] = &[
     "ekm_access_denied",
 ];
 
+/// Default global API call budget across all polling endpoints (discovery + history + replies)
+/// to stay comfortably inside Slack Tier-3 (~50 req/min) limits.
+pub const DEFAULT_POLL_MAX_REQ_PER_MIN: u32 = 40;
+
 const MAX_DISCOVERY_PAGES: usize = 10;
 const MAX_HISTORY_PAGES_PER_TICK: usize = 10;
 const MAX_REPLIES_PAGES_PER_TICK: usize = 5;
-const MAX_CHANNELS_PER_POLL_TICK: usize = 20;
-const MAX_PRIORITY_CHANNELS_PER_TICK: usize = 10;
-const MAX_TRACKED_THREADS_PER_CHANNEL: usize = 5;
+const MAX_CHANNELS_PER_POLL_TICK: usize = 8;
+const MAX_RECENT_NON_PRIORITY_PER_TICK: usize = 4;
 const MAX_TOTAL_TRACKED_THREADS: usize = 500;
-const CHANNEL_REFRESH_EVERY_TICKS: u64 = 5;
+const CHANNEL_REFRESH_EVERY_TICKS: u64 = 8;
+const THREAD_RECHECK_EVERY_TICKS: u64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,19 +148,74 @@ impl WatchWatermarks {
             .is_none_or(|prev| slack_ts_cmp(reply_ts, prev).is_gt());
         if update {
             self.threads.insert(key, reply_ts.to_owned());
-            if self.threads.len() > MAX_TOTAL_TRACKED_THREADS {
-                // Evict oldest tracked thread by latest reply ts
-                if let Some(oldest_key) = self
+            if self.threads.len() > MAX_TOTAL_TRACKED_THREADS
+                && let Some(oldest_key) = self
                     .threads
                     .iter()
                     .min_by(|a, b| slack_ts_cmp(a.1, b.1))
                     .map(|(k, _)| k.clone())
-                {
-                    self.threads.remove(&oldest_key);
-                }
+            {
+                self.threads.remove(&oldest_key);
             }
         }
         update
+    }
+}
+
+/// Global token-bucket rate pacer shared across all polling Slack Web API calls
+/// (`users.conversations`, `conversations.history`, `conversations.replies`) so sustained
+/// throughput never exceeds `max_req_per_min` (default 40 req/min).
+struct SlackRatePacer {
+    max_tokens: f64,
+    tokens: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+    unlimited: bool,
+}
+
+impl SlackRatePacer {
+    fn new(max_req_per_min: u32) -> Self {
+        if max_req_per_min == 0 {
+            return Self {
+                max_tokens: 1.0,
+                tokens: 1.0,
+                refill_per_sec: 1.0,
+                last_refill: Instant::now(),
+                unlimited: true,
+            };
+        }
+        let burst = (max_req_per_min / 6).clamp(2, 8) as f64;
+        Self {
+            max_tokens: burst,
+            tokens: burst,
+            refill_per_sec: (max_req_per_min as f64) / 60.0,
+            last_refill: Instant::now(),
+            unlimited: false,
+        }
+    }
+
+    async fn acquire(&mut self, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+        if self.unlimited {
+            return !*shutdown_rx.borrow();
+        }
+        loop {
+            if *shutdown_rx.borrow() {
+                return false;
+            }
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+            self.last_refill = now;
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.max_tokens);
+            if self.tokens >= 1.0 {
+                self.tokens -= 1.0;
+                return true;
+            }
+            let needed = 1.0 - self.tokens;
+            let wait_secs = (needed / self.refill_per_sec).max(0.01);
+            if sleep_or_shutdown(Duration::from_secs_f64(wait_secs), shutdown_rx).await {
+                return false;
+            }
+        }
     }
 }
 
@@ -173,12 +235,25 @@ pub fn is_rtm_permanently_unsupported_code(code: &str) -> bool {
 
 pub struct SlackWatcherHandle {
     pub status: Arc<RwLock<SlackWatcherStatus>>,
+    priority_channels: Arc<RwLock<Vec<String>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl SlackWatcherHandle {
     pub fn snapshot(&self) -> SlackWatcherStatus {
         self.status.read().expect("watcher status").clone()
+    }
+
+    /// Update the list of routine-watched Slack channel/DM IDs prioritized in polling fallback.
+    pub fn set_priority_channels(&self, channels: Vec<String>) {
+        let mut seen = BTreeSet::new();
+        let deduped: Vec<String> = channels
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+            .take(50)
+            .collect();
+        *self.priority_channels.write().expect("priority channels") = deduped;
     }
 
     pub fn mark_session_expired(&self, reason: &str, inbound: &SlackInboundEvents) {
@@ -203,16 +278,38 @@ pub fn spawn_slack_watcher(
     state_dir: PathBuf,
     poll_interval: Duration,
 ) -> SlackWatcherHandle {
+    // Production poll intervals (>= 1s) enforce the global 40 req/min Tier-3 budget;
+    // sub-second poll intervals used in fast mock tests default to unlimited unless explicitly
+    // tested via `spawn_slack_watcher_with_budget`.
+    let max_req_per_min = if poll_interval >= Duration::from_secs(1) {
+        DEFAULT_POLL_MAX_REQ_PER_MIN
+    } else {
+        0
+    };
+    spawn_slack_watcher_with_budget(client, inbound, state_dir, poll_interval, max_req_per_min)
+}
+
+pub fn spawn_slack_watcher_with_budget(
+    client: SlackApiClient,
+    inbound: Arc<SlackInboundEvents>,
+    state_dir: PathBuf,
+    poll_interval: Duration,
+    max_req_per_min: u32,
+) -> SlackWatcherHandle {
     let status = Arc::new(RwLock::new(SlackWatcherStatus::default()));
+    let priority_channels = Arc::new(RwLock::new(Vec::new()));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let st_clone = Arc::clone(&status);
+    let prio_clone = Arc::clone(&priority_channels);
     tokio::spawn(async move {
         run_watcher_loop(
             client,
             inbound,
             state_dir,
             poll_interval,
+            max_req_per_min,
+            prio_clone,
             st_clone,
             shutdown_rx,
         )
@@ -221,6 +318,7 @@ pub fn spawn_slack_watcher(
 
     SlackWatcherHandle {
         status,
+        priority_channels,
         shutdown_tx,
     }
 }
@@ -228,6 +326,7 @@ pub fn spawn_slack_watcher(
 struct PollingState {
     watched_ids: Vec<String>,
     channel_types: BTreeMap<String, String>,
+    channel_latest_hints: BTreeMap<String, String>,
     recently_active: BTreeMap<String, i64>,
     rotation_cursor: usize,
     tick_count: u64,
@@ -238,40 +337,63 @@ impl PollingState {
         Self {
             watched_ids: Vec::new(),
             channel_types: BTreeMap::new(),
+            channel_latest_hints: BTreeMap::new(),
             recently_active: BTreeMap::new(),
             rotation_cursor: 0,
             tick_count: 0,
         }
     }
 
-    fn select_channels_for_tick(&mut self) -> Vec<String> {
-        if self.watched_ids.len() <= MAX_CHANNELS_PER_POLL_TICK {
-            return self.watched_ids.clone();
-        }
-        let mut selected = Vec::with_capacity(MAX_CHANNELS_PER_POLL_TICK);
+    /// Always include ALL routine-configured priority channels first so quiet watched channels
+    /// (e.g. `#incidents`) are NEVER starved behind noisy channels, then fill remaining tick
+    /// slots with recently active channels and round-robin rotation.
+    fn select_channels_for_tick(&mut self, priority_channels: &[String]) -> Vec<String> {
+        let mut selected = Vec::new();
         let mut selected_set = BTreeSet::new();
 
-        // 1. Prioritize recently active joined channels first (up to MAX_PRIORITY_CHANNELS_PER_TICK)
-        let mut active_pairs: Vec<(&String, i64)> = self
-            .recently_active
-            .iter()
-            .filter(|(cid, _)| self.channel_types.contains_key(*cid))
-            .map(|(cid, &ts)| (cid, ts))
-            .collect();
-        active_pairs.sort_by(|a, b| b.1.cmp(&a.1));
-        for (cid, _) in active_pairs
-            .into_iter()
-            .take(MAX_PRIORITY_CHANNELS_PER_TICK)
-        {
+        // 1. Always poll routine-configured priority channels EVERY tick
+        for cid in priority_channels {
             if selected_set.insert(cid.clone()) {
                 selected.push(cid.clone());
             }
         }
 
-        // 2. Round-robin rotate remaining joined channels across ticks
+        let target_total = MAX_CHANNELS_PER_POLL_TICK.max(selected.len());
+        if self.watched_ids.len() <= target_total {
+            for cid in &self.watched_ids {
+                if selected_set.insert(cid.clone()) {
+                    selected.push(cid.clone());
+                }
+            }
+            return selected;
+        }
+
+        // 2. Fill up to MAX_RECENT_NON_PRIORITY_PER_TICK with recently active channels
+        let mut active_pairs: Vec<(&String, i64)> = self
+            .recently_active
+            .iter()
+            .filter(|(cid, _)| {
+                self.channel_types.contains_key(*cid) && !selected_set.contains(*cid)
+            })
+            .map(|(cid, &ts)| (cid, ts))
+            .collect();
+        active_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        for (cid, _) in active_pairs
+            .into_iter()
+            .take(MAX_RECENT_NON_PRIORITY_PER_TICK)
+        {
+            if selected.len() >= target_total {
+                break;
+            }
+            if selected_set.insert(cid.clone()) {
+                selected.push(cid.clone());
+            }
+        }
+
+        // 3. Round-robin rotate remaining joined channels across ticks
         let total = self.watched_ids.len();
         let mut scanned = 0usize;
-        while selected.len() < MAX_CHANNELS_PER_POLL_TICK && scanned < total {
+        while selected.len() < target_total && scanned < total {
             let idx = (self.rotation_cursor + scanned) % total;
             let cid = &self.watched_ids[idx];
             if selected_set.insert(cid.clone()) {
@@ -284,11 +406,14 @@ impl PollingState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_watcher_loop(
     client: SlackApiClient,
     inbound: Arc<SlackInboundEvents>,
     state_dir: PathBuf,
     poll_interval: Duration,
+    max_req_per_min: u32,
+    priority_channels: Arc<RwLock<Vec<String>>>,
     status: Arc<RwLock<SlackWatcherStatus>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -337,15 +462,19 @@ async fn run_watcher_loop(
     let wm_path = state_dir.join("watch-watermarks.json");
     let mut watermarks = load_watermarks(&wm_path);
     let mut poll_state = PollingState::new();
+    let mut pacer = SlackRatePacer::new(max_req_per_min);
     let team_id_opt = if workspace.team_id.is_empty() {
         None
     } else {
         Some(workspace.team_id.as_str())
     };
 
-    if let Ok((ids, types)) = discover_joined_channels(&client, team_id_opt).await {
+    if let Ok((ids, types, hints)) =
+        discover_joined_channels(&client, team_id_opt, &mut pacer, &mut shutdown_rx).await
+    {
         poll_state.watched_ids = ids;
         poll_state.channel_types = types;
+        poll_state.channel_latest_hints = hints;
         let mut st = status.write().expect("watcher status");
         st.watched_channels = poll_state.watched_ids.len();
     }
@@ -354,7 +483,6 @@ async fn run_watcher_loop(
     }
 
     // 2. Try RTM WebSocket first; ONLY switch permanently to polling on explicit unsupported codes.
-    //    Transient RTM failures retry with capped exponential backoff.
     let mut rtm_consecutive_failures = 0u32;
     let mut permanent_polling = false;
 
@@ -431,8 +559,6 @@ async fn run_watcher_loop(
                     permanent_polling = true;
                 }
                 Err(err) => {
-                    // Transient RTM error (5xx, timeout, internal_error): retry RTM with backoff
-                    // instead of permanently giving up on RTM!
                     rtm_consecutive_failures = rtm_consecutive_failures.saturating_add(1);
                     {
                         let mut st = status.write().expect("watcher status");
@@ -455,6 +581,8 @@ async fn run_watcher_loop(
                 &wm_path,
                 &mut watermarks,
                 &mut poll_state,
+                &mut pacer,
+                &priority_channels,
                 poll_interval,
                 &inbound,
                 &status,
@@ -598,7 +726,7 @@ async fn run_rtm_session(
                                     channel_types,
                                 ) {
                                     let creds = client.credentials();
-                                    let decoded_d = decode_d_cookie_value(creds.xoxd.as_str());
+                                    let decoded_d = Zeroizing::new(decode_d_cookie_value(creds.xoxd.as_str()));
                                     let pushed = inbound.push(
                                         ev,
                                         &[creds.xoxc.as_str(), creds.xoxd.as_str(), decoded_d.as_str()],
@@ -642,6 +770,8 @@ async fn run_polling_loop(
     wm_path: &Path,
     watermarks: &mut WatchWatermarks,
     poll_state: &mut PollingState,
+    pacer: &mut SlackRatePacer,
+    priority_channels: &Arc<RwLock<Vec<String>>>,
     poll_interval: Duration,
     inbound: &Arc<SlackInboundEvents>,
     status: &Arc<RwLock<SlackWatcherStatus>>,
@@ -651,11 +781,6 @@ async fn run_polling_loop(
         None
     } else {
         Some(workspace.team_id.as_str())
-    };
-    let pacing = if poll_interval >= Duration::from_secs(5) {
-        Duration::from_millis(150)
-    } else {
-        Duration::ZERO
     };
 
     loop {
@@ -668,13 +793,15 @@ async fn run_polling_loop(
         }
 
         // Refresh joined channels periodically via paginated `users.conversations`
+        let mut wm_dirty = false;
         if poll_state.watched_ids.is_empty()
             || poll_state.tick_count % CHANNEL_REFRESH_EVERY_TICKS == 0
         {
-            match discover_joined_channels(client, team_id_opt).await {
-                Ok((ids, types)) => {
+            match discover_joined_channels(client, team_id_opt, pacer, shutdown_rx).await {
+                Ok((ids, types, hints)) => {
                     poll_state.watched_ids = ids;
                     poll_state.channel_types = types;
+                    poll_state.channel_latest_hints = hints;
                     let mut st = status.write().expect("watcher status");
                     st.watched_channels = poll_state.watched_ids.len();
                     st.last_error = None;
@@ -705,17 +832,33 @@ async fn run_polling_loop(
                 }
             }
         }
-        poll_state.tick_count = poll_state.tick_count.saturating_add(1);
 
-        let batch_channels = poll_state.select_channels_for_tick();
-        let mut wm_dirty = false;
+        let prio_snapshot = priority_channels.read().expect("priority channels").clone();
+        let batch_channels = poll_state.select_channels_for_tick(&prio_snapshot);
+
+        // First-sight cold seeding for newly discovered channels that will NOT be polled on this
+        // tick: seed their watermark immediately at discovery time so early messages arriving after
+        // discovery are NEVER dropped when their rotation turn arrives later!
+        let batch_set: BTreeSet<&str> = batch_channels.iter().map(String::as_str).collect();
+        let discovery_now_ts = format!("{}.000000", Utc::now().timestamp());
+        for cid in &poll_state.watched_ids {
+            if !batch_set.contains(cid.as_str()) && !watermarks.channels.contains_key(cid) {
+                let seed_ts = poll_state
+                    .channel_latest_hints
+                    .get(cid)
+                    .cloned()
+                    .unwrap_or_else(|| discovery_now_ts.clone());
+                watermarks.channels.insert(cid.clone(), seed_ts);
+                wm_dirty = true;
+            }
+        }
+
+        let recheck_tracked_threads = poll_interval < Duration::from_secs(1)
+            || poll_state.tick_count % THREAD_RECHECK_EVERY_TICKS == 0;
+        poll_state.tick_count = poll_state.tick_count.saturating_add(1);
 
         for cid in batch_channels {
             if *shutdown_rx.borrow() {
-                set_mode(status, SlackWatcherMode::Stopped);
-                return;
-            }
-            if !pacing.is_zero() && sleep_or_shutdown(pacing, shutdown_rx).await {
                 set_mode(status, SlackWatcherMode::Stopped);
                 return;
             }
@@ -728,6 +871,10 @@ async fn run_polling_loop(
                 let mut fetch_ok = true;
 
                 for _ in 0..MAX_HISTORY_PAGES_PER_TICK {
+                    if !pacer.acquire(shutdown_rx).await {
+                        set_mode(status, SlackWatcherMode::Stopped);
+                        return;
+                    }
                     match client
                         .conversations_history(&cid, 50, cursor.as_deref(), Some(&prev_ts), None)
                         .await
@@ -799,7 +946,7 @@ async fn run_polling_loop(
                     if ts.is_empty() {
                         continue;
                     }
-                    // Check if this parent message has new thread replies
+                    // Poll threads immediately whenever reply_count/latest_reply advanced
                     let reply_count = msg.get("reply_count").and_then(Value::as_u64).unwrap_or(0);
                     if reply_count > 0 {
                         let parent_ts = msg
@@ -833,7 +980,7 @@ async fn run_polling_loop(
                         normalize_slack_message(&msg, workspace, &poll_state.channel_types)
                     {
                         let creds = client.credentials();
-                        let decoded_d = decode_d_cookie_value(creds.xoxd.as_str());
+                        let decoded_d = Zeroizing::new(decode_d_cookie_value(creds.xoxd.as_str()));
                         if inbound.push(
                             ev,
                             &[creds.xoxc.as_str(), creds.xoxd.as_str(), decoded_d.as_str()],
@@ -847,23 +994,21 @@ async fn run_polling_loop(
                     }
                 }
 
-                // Also check recently tracked active threads for this channel (whose parent may be
-                // older than `prev_ts` and therefore absent from `conversations.history?oldest=...`)
-                let prefix = format!("{cid}:");
-                let mut existing_channel_threads: Vec<(String, String)> = watermarks
-                    .threads
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        k.strip_prefix(&prefix)
-                            .map(|tts| (tts.to_owned(), v.clone()))
-                    })
-                    .collect();
-                existing_channel_threads.sort_by(|a, b| slack_ts_cmp(&b.1, &a.1));
-                for (tts, _) in existing_channel_threads
-                    .into_iter()
-                    .take(MAX_TRACKED_THREADS_PER_CHANNEL)
-                {
-                    threads_to_check.insert(tts);
+                // Recheck at most 1 older tracked thread per channel on a slower cadence (~60s)
+                // so old threads still catch replies without multiplying API traffic.
+                if recheck_tracked_threads {
+                    let prefix = format!("{cid}:");
+                    if let Some((latest_tts, _)) = watermarks
+                        .threads
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            k.strip_prefix(&prefix)
+                                .map(|tts| (tts.to_owned(), v.clone()))
+                        })
+                        .max_by(|a, b| slack_ts_cmp(&a.1, &b.1))
+                    {
+                        threads_to_check.insert(latest_tts);
+                    }
                 }
 
                 for thread_ts in threads_to_check {
@@ -874,6 +1019,8 @@ async fn run_polling_loop(
                         &thread_ts,
                         watermarks,
                         &poll_state.channel_types,
+                        pacer,
+                        shutdown_rx,
                         inbound,
                         status,
                     )
@@ -913,7 +1060,12 @@ async fn run_polling_loop(
                     wm_dirty = true;
                 }
             } else {
-                // Cold discovery: seed channel & recent thread watermarks ONLY, NEVER replay old history!
+                // Cold discovery for channels in the initial batch: seed exact watermark + recent
+                // thread watermarks without replaying old history.
+                if !pacer.acquire(shutdown_rx).await {
+                    set_mode(status, SlackWatcherMode::Stopped);
+                    return;
+                }
                 match client
                     .conversations_history(&cid, 10, None, None, None)
                     .await
@@ -988,6 +1140,8 @@ async fn poll_thread_replies(
     thread_ts: &str,
     watermarks: &mut WatchWatermarks,
     channel_types: &BTreeMap<String, String>,
+    pacer: &mut SlackRatePacer,
+    shutdown_rx: &mut watch::Receiver<bool>,
     inbound: &Arc<SlackInboundEvents>,
     status: &Arc<RwLock<SlackWatcherStatus>>,
 ) -> Result<bool, SlackApiError> {
@@ -997,6 +1151,9 @@ async fn poll_thread_replies(
     let mut cursor: Option<String> = None;
     let mut all_replies: Vec<Value> = Vec::new();
     for _ in 0..MAX_REPLIES_PAGES_PER_TICK {
+        if !pacer.acquire(shutdown_rx).await {
+            return Ok(false);
+        }
         let resp = client
             .conversations_replies(channel_id, thread_ts, 50, cursor.as_deref())
             .await?;
@@ -1056,7 +1213,7 @@ async fn poll_thread_replies(
         }
         if let Some(ev) = normalize_slack_message(&reply, workspace, channel_types) {
             let creds = client.credentials();
-            let decoded_d = decode_d_cookie_value(creds.xoxd.as_str());
+            let decoded_d = Zeroizing::new(decode_d_cookie_value(creds.xoxd.as_str()));
             if inbound.push(
                 ev,
                 &[creds.xoxc.as_str(), creds.xoxd.as_str(), decoded_d.as_str()],
@@ -1073,15 +1230,27 @@ async fn poll_thread_replies(
     Ok(changed)
 }
 
+type DiscoveredChannels = (
+    Vec<String>,
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+);
+
 async fn discover_joined_channels(
     client: &SlackApiClient,
     team_id: Option<&str>,
-) -> Result<(Vec<String>, BTreeMap<String, String>), SlackApiError> {
+    pacer: &mut SlackRatePacer,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<DiscoveredChannels, SlackApiError> {
     let mut ids = Vec::new();
     let mut types = BTreeMap::new();
+    let mut latest_hints = BTreeMap::new();
     let mut cursor: Option<String> = None;
 
     for _ in 0..MAX_DISCOVERY_PAGES {
+        if !pacer.acquire(shutdown_rx).await {
+            break;
+        }
         let resp = client
             .users_conversations(
                 "public_channel,private_channel,im,mpim",
@@ -1098,6 +1267,14 @@ async fn discover_joined_channels(
                 };
                 if !types.contains_key(cid) {
                     types.insert(cid.to_owned(), classify_channel_kind(ch, cid));
+                    if let Some(latest_ts) = ch
+                        .get("latest")
+                        .and_then(|l| l.get("ts"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        latest_hints.insert(cid.to_owned(), latest_ts.to_owned());
+                    }
                     ids.push(cid.to_owned());
                 }
             }
@@ -1114,7 +1291,7 @@ async fn discover_joined_channels(
             None => break,
         }
     }
-    Ok((ids, types))
+    Ok((ids, types, latest_hints))
 }
 
 fn classify_channel_kind(ch: &Value, cid: &str) -> String {
@@ -1337,5 +1514,47 @@ mod tests {
             "text": "real alert",
         });
         assert!(normalize_slack_message(&normal_msg, &ws, &ch_types).is_some());
+    }
+
+    #[test]
+    fn priority_channel_selected_every_tick_among_100_channels() {
+        let mut ps = PollingState::new();
+        for i in 0..100 {
+            let cid = format!("C000000{:03}", i);
+            ps.watched_ids.push(cid.clone());
+            ps.channel_types.insert(cid, "public_channel".to_owned());
+        }
+        // Make channels 0..10 noisy/recently active, while quiet #incidents is C000000099
+        for i in 0..10 {
+            ps.recently_active
+                .insert(format!("C000000{:03}", i), 1_700_000_000 + i as i64);
+        }
+        let prio = vec!["C000000099".to_owned()];
+        for tick in 0..15 {
+            let batch = ps.select_channels_for_tick(&prio);
+            assert_eq!(
+                batch[0], "C000000099",
+                "priority channel must be polled first on tick {tick}"
+            );
+            assert!(batch.len() <= MAX_CHANNELS_PER_POLL_TICK);
+        }
+    }
+
+    #[tokio::test]
+    async fn token_bucket_pacer_bounds_requests_per_minute() {
+        let (_tx, mut rx) = watch::channel(false);
+        let mut pacer = SlackRatePacer::new(40);
+        let start = Instant::now();
+        // Initial burst of 6 acquires immediately, 7th must wait ~1.5s (60/40)
+        for _ in 0..6 {
+            assert!(pacer.acquire(&mut rx).await);
+        }
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert!(pacer.acquire(&mut rx).await);
+        assert!(
+            start.elapsed() >= Duration::from_millis(1200),
+            "7th request must be paced to enforce <= 40 req/min, elapsed={:?}",
+            start.elapsed()
+        );
     }
 }

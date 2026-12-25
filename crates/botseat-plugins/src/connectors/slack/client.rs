@@ -750,8 +750,15 @@ fn insert_candidate_from_object(
                 .and_then(|u| reqwest::Url::parse(u).ok())
                 .and_then(|u| u.host_str().map(normalize_slack_domain))
         })
+        .or_else(|| {
+            if tid != "TWORKSPACE" {
+                Some(format!("{}.slack.com", tid.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        })
         .or_else(|| fallback_domain.map(normalize_slack_domain))
-        .unwrap_or_else(|| format!("{}.slack.com", tid.to_ascii_lowercase()));
+        .unwrap_or_else(|| "app.slack.com".to_owned());
     let team_name = item
         .get("name")
         .or_else(|| item.get("team_name"))
@@ -766,15 +773,38 @@ fn insert_candidate_from_object(
         .map(str::to_owned)
         .or_else(|| Some(format!("https://{domain}/")));
 
-    if let Some(existing) = by_key.get(&domain)
-        && existing.workspace.team_id != "TWORKSPACE"
-        && tid == "TWORKSPACE"
-    {
+    // Key by `team_id` when known (so multiple teams without `domain`/`url` never overwrite each
+    // other on a generic fallback domain), falling back to `domain` only when `team_id` is absent.
+    if tid == "TWORKSPACE" {
+        if by_key
+            .values()
+            .any(|existing| existing.workspace.domain == domain || existing.xoxc.as_str() == tok)
+        {
+            return;
+        }
+        by_key.insert(
+            domain.clone(),
+            ResolvedSlackBootstrap {
+                workspace: SlackDiscoveredWorkspace {
+                    team_id: tid,
+                    team_name,
+                    domain,
+                    url,
+                },
+                xoxc: Zeroizing::new(tok.to_owned()),
+            },
+        );
         return;
     }
 
+    let key = tid.to_ascii_uppercase();
+    by_key.retain(|_, existing| {
+        !(existing.workspace.team_id == "TWORKSPACE"
+            && (existing.workspace.domain == domain || existing.xoxc.as_str() == tok))
+    });
+
     by_key.insert(
-        domain.clone(),
+        key,
         ResolvedSlackBootstrap {
             workspace: SlackDiscoveredWorkspace {
                 team_id: tid,
@@ -898,43 +928,45 @@ pub fn extract_xoxc_candidates_from_body(
         }
     }
 
-    // 2. HTML / JS embedded JSON objects (`boot_data = {...}`, `localConfig_v2`, `"teams": {...}`)
+    // 2. HTML / JS embedded JSON objects (`boot_data = {...}`, `"boot_data": {...}`,
+    //    `localConfig_v2`, `"localConfig_v2": {...}`, `setItem("localConfig_v2", "{\"teams\":...}")`,
+    //    `"teams": {...}`)
     for marker in ["boot_data", "localConfig_v2", "\"teams\"", "\"workspaces\""] {
         let mut search_from = 0usize;
         while let Some(rel) = body[search_from..].find(marker) {
             let pos = search_from + rel + marker.len();
             search_from = pos;
 
-            // Look ahead a short distance for `{` or a JSON-encoded string `"{\"teams\":...}"`
-            let window_end = (pos + 64).min(body.len());
+            // Skip optional closing quote/bracket, assignment/colon/comma delimiters, whitespace,
+            // and `JSON.parse(` wrapper BEFORE deciding between a `{...}` object and a string literal.
             let mut cursor = pos;
-            while cursor < window_end && !body.is_char_boundary(cursor) {
-                cursor += 1;
-            }
-            let slice = &body[cursor..window_end];
-
-            let brace_rel = slice.find('{');
-            let quote_rel = slice.find('"');
-            let prefer_string = match (quote_rel, brace_rel) {
-                (Some(q), Some(b)) => q < b,
-                (Some(_), None) => true,
-                _ => false,
-            };
-
-            if prefer_string {
-                // Handle `JSON.parse("{\"teams\":...}")` / `localStorage.setItem('localConfig_v2', "{\"teams\":...}")`
-                if let Some(q) = quote_rel {
-                    let q_start = cursor + q;
-                    if let Some(escaped_lit) = extract_json_string_literal(body, q_start)
-                        && let Ok(unescaped) = serde_json::from_str::<String>(escaped_lit)
-                        && let Ok(val) = serde_json::from_str::<Value>(&unescaped)
-                    {
-                        extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
-                    }
+            loop {
+                while cursor < body.len() && !body.is_char_boundary(cursor) {
+                    cursor += 1;
                 }
-            } else if let Some(b) = brace_rel {
-                let brace_pos = cursor + b;
-                if let Some(obj_str) = extract_balanced_json_object(body, brace_pos)
+                let rem = &body[cursor..];
+                if let Some(first) = rem.as_bytes().first().copied()
+                    && (first.is_ascii_whitespace()
+                        || matches!(first, b'"' | b'\'' | b']' | b':' | b'=' | b','))
+                {
+                    if (first == b'"' && rem.starts_with("\"{\\\""))
+                        || (first == b'\'' && rem.starts_with("'{\""))
+                    {
+                        break;
+                    }
+                    cursor += 1;
+                    continue;
+                }
+                if rem.starts_with("JSON.parse(") {
+                    cursor += "JSON.parse(".len();
+                    continue;
+                }
+                break;
+            }
+
+            let rem = &body[cursor..];
+            if rem.starts_with('{') {
+                if let Some(obj_str) = extract_balanced_json_object(body, cursor)
                     && let Ok(val) = serde_json::from_str::<Value>(obj_str)
                 {
                     if marker == "\"teams\"" {
@@ -951,6 +983,14 @@ pub fn extract_xoxc_candidates_from_body(
                     } else {
                         extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
                     }
+                }
+            } else if rem.starts_with('"') {
+                // Handle `JSON.parse("{\"teams\":...}")` / `localStorage.setItem("localConfig_v2", "{\"teams\":...}")`
+                if let Some(escaped_lit) = extract_json_string_literal(body, cursor)
+                    && let Ok(unescaped) = serde_json::from_str::<String>(escaped_lit)
+                    && let Ok(val) = serde_json::from_str::<Value>(&unescaped)
+                {
+                    extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
                 }
             }
         }
@@ -1072,7 +1112,13 @@ pub async fn bootstrap_xoxc_from_xoxd(
         .build()
         .map_err(|e| CoreError::unavailable("slack_http_init", e.to_string()))?;
 
-    let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    // Probe strategy:
+    // - With an explicit workspace hint, probe that workspace first then `app.slack.com/client`.
+    // - Without a hint, probe `https://app.slack.com/client` FIRST (it returns all signed-in
+    //   workspaces in one shot) and only fall back to per-subdomain fetches if zero candidates
+    //   were discovered.
+    let mut primary_targets: Vec<(String, Option<String>)> = Vec::new();
+    let mut fallback_targets: Vec<(String, Option<String>)> = Vec::new();
     if let Some(override_base) = web_base_override.map(str::trim).filter(|s| !s.is_empty()) {
         let base = override_base.trim_end_matches('/');
         if let Some(hint) = workspace_domain_hint
@@ -1080,9 +1126,9 @@ pub async fn bootstrap_xoxc_from_xoxd(
             .filter(|s| !s.is_empty())
         {
             let norm = normalize_slack_domain(hint);
-            targets.push((format!("{base}/client?domain={norm}"), Some(norm)));
+            primary_targets.push((format!("{base}/client?domain={norm}"), Some(norm)));
         } else {
-            targets.push((format!("{base}/client"), None));
+            primary_targets.push((format!("{base}/client"), None));
         }
     } else {
         if let Some(hint) = workspace_domain_hint
@@ -1090,8 +1136,12 @@ pub async fn bootstrap_xoxc_from_xoxd(
             .filter(|s| !s.is_empty())
         {
             let norm = normalize_slack_domain(hint);
-            targets.push((format!("https://{norm}/"), Some(norm)));
+            primary_targets.push((format!("https://{norm}/"), Some(norm)));
         }
+        primary_targets.push((
+            format!("{DEFAULT_SLACK_WEB_BASE}/client"),
+            Some("app.slack.com".to_owned()),
+        ));
         for d in discovered_domains {
             let norm = normalize_slack_domain(d);
             if norm.ends_with(".slack.com")
@@ -1099,46 +1149,57 @@ pub async fn bootstrap_xoxc_from_xoxd(
                 && norm != "api.slack.com"
                 && norm != "files.slack.com"
                 && norm != "edgeapi.slack.com"
-                && !targets.iter().any(|(_, dom)| dom.as_deref() == Some(&norm))
+                && !primary_targets
+                    .iter()
+                    .any(|(_, dom)| dom.as_deref() == Some(&norm))
+                && !fallback_targets
+                    .iter()
+                    .any(|(_, dom)| dom.as_deref() == Some(&norm))
             {
-                targets.push((format!("https://{norm}/"), Some(norm)));
+                fallback_targets.push((format!("https://{norm}/"), Some(norm)));
             }
         }
-        targets.push((
-            format!("{DEFAULT_SLACK_WEB_BASE}/client"),
-            Some("app.slack.com".to_owned()),
-        ));
     }
 
     let mut all_candidates: BTreeMap<String, ResolvedSlackBootstrap> = BTreeMap::new();
     let mut saw_unauthorized = false;
 
-    for (url, dom_hint) in targets {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
-        if let Ok(ck) = HeaderValue::from_str(&format!("d={}", wire_xoxd.as_str())) {
-            headers.insert(COOKIE, ck);
+    for phase in [primary_targets, fallback_targets] {
+        if !all_candidates.is_empty() && workspace_domain_hint.is_none() {
+            break;
         }
-        let Ok(resp) = http.get(&url).headers(headers).send().await else {
-            continue;
-        };
-        let status = resp.status().as_u16();
-        if status == 401 || status == 403 {
-            saw_unauthorized = true;
-            continue;
-        }
-        let final_host = resp.url().host_str().map(str::to_owned);
-        let Ok(body) = resp.text().await else {
-            continue;
-        };
-        let fallback_dom = dom_hint.as_deref().or(final_host.as_deref());
-        for cand in extract_xoxc_candidates_from_body(&body, fallback_dom) {
-            all_candidates.insert(cand.workspace.domain.clone(), cand);
-        }
-        if let Some(hint) = workspace_domain_hint.map(normalize_slack_domain)
-            && let Some(found) = all_candidates.get(&hint)
-        {
-            return Ok(SlackXoxcBootstrapOutcome::Resolved(found.clone()));
+        for (url, dom_hint) in phase {
+            let mut headers = HeaderMap::new();
+            headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
+            if let Ok(ck) = HeaderValue::from_str(&format!("d={}", wire_xoxd.as_str())) {
+                headers.insert(COOKIE, ck);
+            }
+            let Ok(resp) = http.get(&url).headers(headers).send().await else {
+                continue;
+            };
+            let status = resp.status().as_u16();
+            if status == 401 || status == 403 {
+                saw_unauthorized = true;
+                continue;
+            }
+            let final_host = resp.url().host_str().map(str::to_owned);
+            let Ok(body) = resp.text().await else {
+                continue;
+            };
+            let fallback_dom = dom_hint.as_deref().or(final_host.as_deref());
+            for cand in extract_xoxc_candidates_from_body(&body, fallback_dom) {
+                let key = if cand.workspace.team_id != "TWORKSPACE" {
+                    cand.workspace.team_id.to_ascii_uppercase()
+                } else {
+                    cand.workspace.domain.clone()
+                };
+                all_candidates.insert(key, cand);
+            }
+            if let Some(hint) = workspace_domain_hint.map(normalize_slack_domain)
+                && let Some(found) = all_candidates.values().find(|c| c.workspace.domain == hint)
+            {
+                return Ok(SlackXoxcBootstrapOutcome::Resolved(found.clone()));
+            }
         }
     }
 
@@ -1147,7 +1208,7 @@ pub async fn bootstrap_xoxc_from_xoxd(
         .filter(|s| !s.is_empty())
     {
         let norm = normalize_slack_domain(hint);
-        if let Some(found) = all_candidates.get(&norm) {
+        if let Some(found) = all_candidates.values().find(|c| c.workspace.domain == norm) {
             return Ok(SlackXoxcBootstrapOutcome::Resolved(found.clone()));
         }
         if let Some(found) = all_candidates
@@ -1243,12 +1304,43 @@ mod tests {
         assert_eq!(multi[1].workspace.domain, "beta.slack.com");
         assert_eq!(multi[1].xoxc.as_str(), "xoxc-beta-token-987654");
 
-        // Escaped JSON.parse string inside HTML script
-        let escaped_html = r#"<html><script>localStorage.setItem('localConfig_v2', "{\"teams\":{\"T33333333\":{\"name\":\"Gamma\",\"domain\":\"gamma\",\"token\":\"xoxc-gamma-token-333333\"},\"T44444444\":{\"name\":\"Delta\",\"domain\":\"delta\",\"token\":\"xoxc-delta-token-444444\"}}}");</script></html>"#;
+        // Escaped JSON.parse string inside HTML script (double-quoted key!)
+        let escaped_html = r#"<html><script>localStorage.setItem("localConfig_v2", "{\"teams\":{\"T33333333\":{\"name\":\"Gamma\",\"domain\":\"gamma\",\"token\":\"xoxc-gamma-token-333333\"},\"T44444444\":{\"name\":\"Delta\",\"domain\":\"delta\",\"token\":\"xoxc-delta-token-444444\"}}}");</script></html>"#;
         let escaped = extract_xoxc_candidates_from_body(escaped_html, None);
         assert_eq!(escaped.len(), 2);
-        assert_eq!(escaped[0].workspace.domain, "delta.slack.com");
-        assert_eq!(escaped[1].workspace.domain, "gamma.slack.com");
+        assert!(
+            escaped
+                .iter()
+                .any(|c| c.workspace.domain == "gamma.slack.com")
+        );
+        assert!(
+            escaped
+                .iter()
+                .any(|c| c.workspace.domain == "delta.slack.com")
+        );
+
+        // Double-quoted JSON object keys: `"boot_data": {...}` and `"localConfig_v2": {...}`
+        let dq_html = r#"<html><script>window.__INIT__ = {"boot_data": {"api_token":"xoxc-dq-boot-123456789","team_id":"T55555555","team_name":"DQ Corp","team_domain":"dqcorp"}};</script></html>"#;
+        let dq = extract_xoxc_candidates_from_body(dq_html, Some("app.slack.com"));
+        assert_eq!(dq.len(), 1);
+        assert_eq!(dq[0].workspace.team_id, "T55555555");
+        assert_eq!(dq[0].workspace.domain, "dqcorp.slack.com");
+
+        // Two teams WITHOUT `domain` or `url` must NOT overwrite each other on fallback app.slack.com!
+        let no_domain_html = r#"<html><script>window.__CFG__ = {"localConfig_v2": {"teams": {
+            "T66666666": {"name": "NoDomain One", "token": "xoxc-nodom-one-111111111"},
+            "T77777777": {"name": "NoDomain Two", "token": "xoxc-nodom-two-222222222"}
+        }}};</script></html>"#;
+        let no_dom = extract_xoxc_candidates_from_body(no_domain_html, Some("app.slack.com"));
+        assert_eq!(no_dom.len(), 2);
+        assert!(
+            no_dom.iter().any(|c| c.workspace.team_id == "T66666666"
+                && c.workspace.domain == "t66666666.slack.com")
+        );
+        assert!(
+            no_dom.iter().any(|c| c.workspace.team_id == "T77777777"
+                && c.workspace.domain == "t77777777.slack.com")
+        );
     }
 
     #[test]

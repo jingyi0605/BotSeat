@@ -263,7 +263,59 @@ impl PluginEventPoller {
             .map(|s| s.trim().to_ascii_lowercase());
         let authoritative_account_key = plugin_account_key(&connection_id.to_string());
 
-        let poll_args = if is_scoped_personal_connector {
+        let slack_priority_channels: Vec<String> = if plugin_key
+            == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+            && conn_owner.is_some()
+        {
+            let cfg_rows: Vec<Value> = sqlx::query_scalar(
+                r#"
+                    SELECT r.trigger_config
+                    FROM routines r
+                    LEFT JOIN bots b ON b.id = COALESCE(r.bot_id, r.executor_bot_id)
+                    WHERE r.enabled = true AND r.schedule_kind = 'event'
+                      AND b.owner_user_id = $1
+                    "#,
+            )
+            .bind(conn_owner.as_deref())
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut prio = Vec::new();
+            for tc in cfg_rows {
+                if let Ok(cfg) = serde_json::from_value::<PluginEventTriggerConfig>(tc)
+                    && cfg.plugin.as_deref()
+                        == Some(botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY)
+                    && cfg.account_key.as_deref() == Some(authoritative_account_key.as_str())
+                {
+                    for rid in cfg.resource_ids {
+                        if seen.insert(rid.clone()) {
+                            prio.push(rid);
+                            if prio.len() >= 50 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if prio.len() >= 50 {
+                    break;
+                }
+            }
+            prio
+        } else {
+            Vec::new()
+        };
+
+        let poll_args = if plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
+            let mut obj = json!({
+                "cursor": cursor_arg,
+                "waitSeconds": wait_seconds.min(20),
+            });
+            if !slack_priority_channels.is_empty() {
+                obj["priorityChannels"] = json!(slack_priority_channels);
+            }
+            obj
+        } else if is_scoped_personal_connector {
             json!({
                 "cursor": cursor_arg,
                 "waitSeconds": wait_seconds.min(20),

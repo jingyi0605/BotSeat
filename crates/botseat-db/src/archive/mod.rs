@@ -531,6 +531,15 @@ impl PortableArchive {
                     })?
                     .clone();
 
+                // Spec 010.8: Strip personal Slack credentials BEFORE `process_encrypted_column`
+                // so a tampered or foreign-key archive JSONL row for `slack-stealth` can never be
+                // decrypted, re-encrypted, or imported with live session secrets.
+                if table == "plugin_connections"
+                    && row_obj.get("plugin_key").and_then(Value::as_str) == Some("slack-stealth")
+                {
+                    row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                }
+
                 // Re-encrypt or verify encrypted BYTEA columns.
                 for &col in enc_cols {
                     reencrypted_fields += process_encrypted_column(

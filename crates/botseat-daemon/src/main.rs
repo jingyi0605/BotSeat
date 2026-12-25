@@ -661,6 +661,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
                 .with_model_runtime(Arc::clone(&model_runtime))
                 .with_web_search_provider(Arc::clone(&web_search_provider))
                 .with_plugin_policy_hook(Arc::clone(&plugin_policy_hook))
+                .with_wakeup(Arc::clone(&wakeup_cb))
                 .with_voice_callback_target(
                     internal_server_url.clone(),
                     config.control_token.clone(),

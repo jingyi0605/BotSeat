@@ -127,6 +127,9 @@ def handle(req):
                     "content": [{{"type": "text", "text": "slack_session_expired (invalid_auth)"}}]
                 }}}})
                 return
+            prio = args.get("priorityChannels") or []
+            prio_out = os.path.join(os.path.dirname(events_path), "seen-priority-channels.json")
+            open(prio_out, "w").write(json.dumps(prio))
             cursor = args.get("cursor") or 0
             all_rows = json.load(open(events_path)) if os.path.exists(events_path) else []
             batch = [r for r in all_rows if r["seq"] > cursor]
@@ -500,6 +503,14 @@ async fn slack_wake_channel_dm_workspace_expiry_restore_fp082_archive_and_handov
     assert_eq!(count_execs(r_other_acct.id).await, 0);
     assert_eq!(count_execs(r_other_owner.id).await, 0);
 
+    // Verify worker forwarded routine-watched channel/DM IDs as `priorityChannels` to slack_poll_events
+    let seen_prio: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(td.path().join("seen-priority-channels.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(seen_prio.contains(&"C0123456789".to_owned()));
+    assert!(seen_prio.contains(&"D0987654321".to_owned()));
+
     // Verify supervisor.json on disk contains ZERO secret tokens and `autoStart: false`!
     let (_, acct_dir) = supervisor
         .account_state_dir(SLACK_STEALTH_PLUGIN_KEY, &conn_a.to_string())
@@ -866,6 +877,39 @@ async fn slack_wake_channel_dm_workspace_expiry_restore_fp082_archive_and_handov
             "exported archive config must strip {stripped_key}"
         );
     }
+
+    // Also test import-side defense independently of export: inject a non-null un-decryptable
+    // `secrets_enc` payload (plus session metadata) directly into `data/plugin_connections.jsonl`
+    // and update its manifest checksum; `import_into` MUST strip `secrets_enc` BEFORE
+    // `process_encrypted_column` (otherwise decryption of the bogus ciphertext would fail!).
+    let mut tampered_row = exported_row.clone();
+    tampered_row["secrets_enc"] = json!("\\xdeadbeef0102030405060708");
+    tampered_row["status"] = json!("ready");
+    tampered_row["config"]["teamId"] = json!("T_TAMPERED");
+    let tampered_bytes =
+        format!("{}\n", serde_json::to_string(&tampered_row).unwrap()).into_bytes();
+    fs::write(
+        archive_dir.join("data/plugin_connections.jsonl"),
+        &tampered_bytes,
+    )
+    .unwrap();
+    let manifest_path = archive_dir.join("manifest.json");
+    let mut manifest_val: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    for key in ["jsonlFiles", "jsonl_files"] {
+        if let Some(tables) = manifest_val.get_mut(key).and_then(Value::as_array_mut) {
+            for entry in tables {
+                if entry.get("table").and_then(Value::as_str) == Some("plugin_connections") {
+                    entry["sha256"] = json!(botseat_core::sha256_hex(&tampered_bytes));
+                }
+            }
+        }
+    }
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest_val).unwrap(),
+    )
+    .unwrap();
 
     let dst_pool = PgPoolFactory::connect(&format!("{db_prefix}/{dst_db_name}"), 4)
         .await

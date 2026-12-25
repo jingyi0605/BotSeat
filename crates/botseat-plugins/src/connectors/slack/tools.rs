@@ -53,6 +53,7 @@ pub struct SlackAccount {
     cached_team_id: RwLock<Option<String>>,
     users_cache: RwLock<Option<CachedList>>,
     joined_channels_cache: RwLock<Option<CachedList>>,
+    public_channels_cache: RwLock<Option<CachedList>>,
 }
 
 impl SlackAccount {
@@ -74,6 +75,7 @@ impl SlackAccount {
             cached_team_id: RwLock::new(None),
             users_cache: RwLock::new(None),
             joined_channels_cache: RwLock::new(None),
+            public_channels_cache: RwLock::new(None),
         })
     }
 
@@ -208,6 +210,54 @@ impl SlackAccount {
         Ok(all)
     }
 
+    /// Fetch public channels via bounded paginated `conversations.list` (2-minute TTL cache) as a
+    /// fallback when `#channel-name` is not among the user's joined conversations.
+    async fn get_cached_public_channels(&self) -> Result<Vec<Value>, SlackApiError> {
+        {
+            let guard = self.public_channels_cache.read().await;
+            if let Some(entry) = guard.as_ref()
+                && entry.fetched_at.elapsed() < CHANNELS_CACHE_TTL
+            {
+                return Ok(entry.items.clone());
+            }
+        }
+        let team_id = self.resolve_team_id().await;
+        let mut cursor: Option<String> = None;
+        let mut all: Vec<Value> = Vec::new();
+        for _ in 0..5 {
+            let data = self
+                .client
+                .conversations_list(
+                    "public_channel",
+                    cursor.as_deref(),
+                    200,
+                    true,
+                    team_id.as_deref(),
+                )
+                .await?;
+            if let Some(channels) = data.get("channels").and_then(Value::as_array) {
+                all.extend(channels.iter().cloned());
+            }
+            let next = data
+                .get("response_metadata")
+                .and_then(|m| m.get("next_cursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            match next {
+                Some(nc) => cursor = Some(nc),
+                None => break,
+            }
+        }
+        *self.public_channels_cache.write().await = Some(CachedList {
+            fetched_at: Instant::now(),
+            items: all.clone(),
+            truncated: false,
+        });
+        Ok(all)
+    }
+
     /// Resolve a `channel_id` argument accepting raw IDs (`C...`, `G...`, `D...`), `#channel-name`,
     /// or `@username` (resolved to a DM `D...` channel).
     async fn resolve_channel_ref(&self, raw: &str) -> Result<String, SlackApiError> {
@@ -216,6 +266,16 @@ impl SlackAccount {
             let target = ch_name.trim().to_ascii_lowercase();
             let channels = self.get_cached_joined_channels().await?;
             if let Some(found) = channels.iter().find(|ch| {
+                ch.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&target))
+            }) && let Some(cid) = found.get("id").and_then(Value::as_str)
+            {
+                return Ok(cid.to_owned());
+            }
+            // Fall back to bounded paginated `conversations.list` for public channels not joined
+            let public_channels = self.get_cached_public_channels().await?;
+            if let Some(found) = public_channels.iter().find(|ch| {
                 ch.get("name")
                     .and_then(Value::as_str)
                     .is_some_and(|n| n.eq_ignore_ascii_case(&target))
@@ -573,7 +633,12 @@ pub fn slack_tool_descriptors(read_only: bool) -> Vec<DiscoveredMcpTool> {
             "type": "object",
             "properties": {
                 "cursor": { "type": ["integer", "string", "null"] },
-                "waitSeconds": { "type": "integer", "minimum": 0, "maximum": 20 }
+                "waitSeconds": { "type": "integer", "minimum": 0, "maximum": 20 },
+                "priorityChannels": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional routine-watched Slack channel/DM IDs prioritized in polling fallback."
+                }
             }
         }),
         risk: Some(ToolRisk::Read),
@@ -784,7 +849,7 @@ fn compact_message_list(raw_messages: &[Value]) -> (Vec<Value>, bool) {
 
 fn is_slack_channel_id(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() >= 9
+    (8..=21).contains(&bytes.len())
         && matches!(bytes[0], b'C' | b'G' | b'D')
         && bytes[1..]
             .iter()
@@ -793,7 +858,7 @@ fn is_slack_channel_id(s: &str) -> bool {
 
 fn is_slack_user_id(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() >= 9
+    (8..=21).contains(&bytes.len())
         && matches!(bytes[0], b'U' | b'W')
         && bytes[1..]
             .iter()
@@ -1282,6 +1347,16 @@ pub async fn dispatch_slack_tool(
         }
 
         SLACK_POLL_EVENTS_TOOL => {
+            if let Some(arr) = args.get("priorityChannels").and_then(Value::as_array) {
+                let priority: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .take(50)
+                    .collect();
+                account.watcher.set_priority_channels(priority);
+            }
             let cursor = args.get("cursor").and_then(|v| {
                 v.as_u64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
