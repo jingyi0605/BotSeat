@@ -207,50 +207,7 @@ pub async fn get_schedule(
     })))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalScheduleQuery {
-    pub connection_id: Option<String>,
-}
-
-pub async fn get_external_calendars(
-    Query(q): Query<ExternalScheduleQuery>,
-) -> ApiResult<Json<Value>> {
-    if let Some(ref cid) = q.connection_id
-        && Uuid::parse_str(cid.trim()).is_err()
-    {
-        return Err(ApiError::bad_request(
-            "invalid_connection_id",
-            "connectionId must be a valid UUID",
-        ));
-    }
-    Ok(Json(json!({ "calendars": [] })))
-}
-
-pub async fn get_external_schedule_events(
-    Query(q): Query<ExternalScheduleQuery>,
-) -> ApiResult<Json<Value>> {
-    let cid = q
-        .connection_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            ApiError::bad_request("invalid_connection_id", "connectionId UUID is required")
-        })?;
-    if Uuid::parse_str(cid).is_err() {
-        return Err(ApiError::bad_request(
-            "invalid_connection_id",
-            "connectionId must be a valid UUID",
-        ));
-    }
-    // Read-only overlay; never written back or exported via ICS/CalDAV
-    Ok(Json(json!({
-        "connectionId": cid,
-        "readOnly": true,
-        "items": [],
-    })))
-}
+// External overlay handlers live in `super::external_calendar` (Spec 012.1).
 
 // ----------------------------------------------------------------------------
 // Read-Only ICS Feeds (`/api/v0/calendar/feeds*` & `/calendar/feed/<token>.ics`)

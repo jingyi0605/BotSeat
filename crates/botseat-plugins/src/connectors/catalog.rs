@@ -50,6 +50,7 @@ pub const ALL_BUILTIN_PLUGIN_KEYS: &[&str] = &[
     "github",
     "webdav-nas",
     "google-drive",
+    "google-calendar",
     "onedrive",
     "baidu-netdisk",
     "aliyun-drive",
@@ -1360,6 +1361,58 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                     scoped_directory_grant: true,
                 },
             }),
+        }],
+        skills: Vec::new(),
+        setup_fields: Vec::new(),
+        upstream: None,
+        runtime_assets: Vec::new(),
+    });
+
+    // 8b-2. Google Calendar (`google-calendar`) — read-only overlay for the Goals calendar
+    // (Spec 012.1 Req 6). No Bot-visible tools; the server reads calendars/events directly.
+    list.push(PluginManifest {
+        schema_version: 1,
+        key: "google-calendar".to_owned(),
+        version: "1.0.0".to_owned(),
+        name: PluginLocalizedText {
+            en: "Google Calendar".to_owned(),
+            zh_cn: Some("Google 日历".to_owned()),
+        },
+        description: PluginLocalizedText {
+            en: "Read-only Google Calendar overlay for the Goals calendar".to_owned(),
+            zh_cn: Some("在目标日历中只读叠加显示 Google 日历日程".to_owned()),
+        },
+        components: vec![ComponentKind::Mcp],
+        icon_data_url: None,
+        personal_mode_only: false,
+        author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
+        connections: vec![PluginConnectorDef {
+            id: "calendar".to_owned(),
+            transport: ConnectorTransport::Builtin,
+            auth: ConnectorAuth::Oauth,
+            endpoint: Some("botseat://google-calendar".to_owned()),
+            command: None,
+            args: Vec::new(),
+            persistent_state: false,
+            setup: Some(ConnectorSetupDef {
+                instructions_i18n: Default::default(),
+                fields: vec![
+                    field("GOOGLE_CLIENT_ID", "OAuth Client ID", false, false),
+                    field("GOOGLE_CLIENT_SECRET", "OAuth Client Secret", false, true),
+                ],
+                instructions: Some(
+                    "Connect Google Calendar using OAuth 2.1 PKCE (Authorization: https://accounts.google.com/o/oauth2/v2/auth, Token: https://oauth2.googleapis.com/token, Scope: https://www.googleapis.com/auth/calendar.calendarlist.readonly https://www.googleapis.com/auth/calendar.events.readonly). Then pick the calendar under Settings > Goals."
+                        .to_owned(),
+                ),
+            }),
+            tools: vec![],
+            events: None,
+            drafts: None,
+            notifications: None,
+            messaging: None,
+            device_link: None,
+            work_tracking: None,
+            storage: None,
         }],
         skills: Vec::new(),
         setup_fields: Vec::new(),
@@ -3123,7 +3176,7 @@ pub fn builtin_plugin_package_files(
 pub fn plugin_category(plugin_key: &str) -> &'static str {
     match plugin_key {
         "wechat" | "whatsapp" | "feishu-bot" | "dingtalk-bot" => "messaging",
-        "email" | "notion" | "siyuan" | "dingtalk-workspace" => "office",
+        "email" | "notion" | "siyuan" | "dingtalk-workspace" | "google-calendar" => "office",
         key if ALL_NOTIFICATION_PLUGIN_KEYS.contains(&key) => "notification",
         "github" | "dsh-web" | "codex-host" | "t3-code" => "developer",
         "webdav-nas" | "google-drive" | "onedrive" | "baidu-netdisk" | "aliyun-drive"

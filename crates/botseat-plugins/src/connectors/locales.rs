@@ -194,6 +194,16 @@ pub(crate) const BUILTIN_LOCALE_FILES: &[(&str, &str, &str)] = &[
         include_str!("../../plugins/google-drive/locales/zh-CN.json"),
     ),
     (
+        "google-calendar",
+        "en",
+        include_str!("../../plugins/google-calendar/locales/en.json"),
+    ),
+    (
+        "google-calendar",
+        "zh-CN",
+        include_str!("../../plugins/google-calendar/locales/zh-CN.json"),
+    ),
+    (
         "gotify-notify",
         "en",
         include_str!("../../plugins/gotify-notify/locales/en.json"),

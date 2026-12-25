@@ -39,7 +39,7 @@ fn every_builtin_plugin_is_authored_by_botseat() {
 #[test]
 fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
     let count = validate_builtin_catalog().expect("entire built-in catalog must pass validation");
-    assert_eq!(count, 41);
+    assert_eq!(count, 42);
 
     // Verify WhatsApp exposes 19 Bot-visible tools (18 core + read_result) and hides all 6 host-only tools
     let wa = find_builtin_manifest("whatsapp").expect("whatsapp manifest must exist");

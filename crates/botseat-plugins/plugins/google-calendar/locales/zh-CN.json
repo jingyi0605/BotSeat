@@ -1,0 +1,15 @@
+{
+  "setup": {
+    "instructions": "使用 OAuth 2.1 PKCE 连接 Google 日历（只读）。授权范围：calendar.calendarlist.readonly 与 calendar.events.readonly。连接后在“设置 > 目标”中选择要叠加显示的日历。",
+    "fields": {
+      "GOOGLE_CLIENT_ID": {
+        "label": "OAuth 客户端 ID",
+        "description": "自有 Google Cloud OAuth 应用（需启用 Calendar API）的客户端 ID。"
+      },
+      "GOOGLE_CLIENT_SECRET": {
+        "label": "OAuth 客户端密钥",
+        "description": "与客户端 ID 配套的密钥。"
+      }
+    }
+  }
+}

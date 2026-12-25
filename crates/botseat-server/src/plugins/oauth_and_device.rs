@@ -104,6 +104,13 @@ pub async fn start_oauth(
 
     let mut auth_url = Url::parse(&req.authorization_endpoint)
         .map_err(|e| ApiError::bad_request("invalid_oauth_endpoint", e.to_string()))?;
+    let is_google_auth = auth_url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
+    let existing_keys: std::collections::HashSet<String> = auth_url
+        .query_pairs()
+        .map(|(k, _)| k.into_owned())
+        .collect();
     {
         let mut qp = auth_url.query_pairs_mut();
         qp.append_pair("response_type", "code");
@@ -114,6 +121,14 @@ pub async fn start_oauth(
         qp.append_pair("code_challenge_method", "S256");
         if let Some(ref scope) = req.scope {
             qp.append_pair("scope", scope);
+        }
+        if is_google_auth {
+            if !existing_keys.contains("access_type") {
+                qp.append_pair("access_type", "offline");
+            }
+            if !existing_keys.contains("prompt") {
+                qp.append_pair("prompt", "consent");
+            }
         }
     }
 
@@ -461,21 +476,36 @@ async fn complete_oauth_exchange(
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| ApiError::unavailable("oauth_exchange_failed", e.to_string()))?;
-        let resp = match client
-            .post(token_url)
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("client_id", &pending.client_id),
-                ("redirect_uri", &pending.redirect_uri),
-                ("code_verifier", &pending.code_verifier),
-            ])
-            .send()
+        let existing_secrets = repo
+            .decrypt_connection_secrets(&conn, &state.config.auth_secret)
             .await
-        {
+            .unwrap_or_else(|_| json!({}));
+        let client_secret = existing_secrets
+            .get("OAUTH_CLIENT_SECRET")
+            .or_else(|| existing_secrets.get("GOOGLE_CLIENT_SECRET"))
+            .or_else(|| existing_secrets.get("ONEDRIVE_CLIENT_SECRET"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut form: Vec<(&str, String)> = vec![
+            ("grant_type", "authorization_code".to_owned()),
+            ("code", code.to_owned()),
+            ("client_id", pending.client_id.clone()),
+            ("redirect_uri", pending.redirect_uri.clone()),
+            ("code_verifier", pending.code_verifier.clone()),
+        ];
+        if let Some(ref cs) = client_secret {
+            form.push(("client_secret", cs.clone()));
+        }
+        let resp = match client.post(token_url).form(&form).send().await {
             Ok(r) => r,
             Err(e) => {
-                let safe_msg = redact_text(&e.to_string(), &[code, &pending.code_verifier]);
+                let mut redact_items: Vec<&str> = vec![code, &pending.code_verifier];
+                if let Some(ref cs) = client_secret {
+                    redact_items.push(cs.as_str());
+                }
+                let safe_msg = redact_text(&e.to_string(), &redact_items);
                 let _ = repo
                     .update_connection_state(
                         connection_id,

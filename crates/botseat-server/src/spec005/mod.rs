@@ -7,6 +7,7 @@ pub mod calendar;
 pub mod channels;
 mod delivery;
 mod documents;
+pub mod external_calendar;
 pub mod internal_tools;
 pub mod reply_preview;
 pub mod routines;
@@ -313,11 +314,11 @@ pub fn mount_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/schedule", get(calendar::get_schedule))
         .route(
             "/api/schedule/external/calendars",
-            get(calendar::get_external_calendars),
+            get(external_calendar::get_external_calendars),
         )
         .route(
             "/api/schedule/external",
-            get(calendar::get_external_schedule_events),
+            get(external_calendar::get_external_schedule_events),
         )
         .route(
             "/api/calendar/feeds",

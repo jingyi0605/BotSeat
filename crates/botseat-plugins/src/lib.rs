@@ -10,6 +10,7 @@ pub mod custom_mcp;
 pub mod dingtalk_runtime;
 pub mod enterprise_policy;
 pub mod external_messaging;
+pub mod google_calendar;
 pub mod host_gate;
 pub mod lazy_catalog;
 pub mod managed_catalog;

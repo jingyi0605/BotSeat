@@ -833,6 +833,23 @@ pub async fn test_connection(
         validate_bitwarden_url(raw_url, allow_local_test)?;
     }
 
+    if conn.plugin_key == crate::spec005::external_calendar::GOOGLE_CALENDAR_PLUGIN_KEY
+        && let Err(err) =
+            crate::spec005::external_calendar::probe_connection(&state, &conn, auth.space_type)
+                .await
+    {
+        let _ = repo
+            .update_connection_state(
+                id,
+                PluginConnectionStatus::Error,
+                &conn.config,
+                None,
+                Some("Google Calendar connectivity test failed"),
+            )
+            .await;
+        return Err(err);
+    }
+
     if crate::plugins::storage_service::resolve_effective_storage_def(&repo, &conn.plugin_key)
         .await
         .is_some()
