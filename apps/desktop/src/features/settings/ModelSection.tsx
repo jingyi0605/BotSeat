@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { BarChart3, Bot, Cpu, Monitor, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { Badge, Banner, Button, Input, Modal, Select, Spinner, Switch } from "../../components/ui";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { BarChart3, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Badge, Button, Input, Modal, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -14,22 +14,19 @@ import type {
   PersonalTokenUsageDetailsView,
   PersonalUsagePeriod,
   SettingsWorkspaceSnapshot,
-  UsageTaskType,
   WorkspaceTokenUsageView,
 } from "../../lib/types";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
+import {
+  TokenUsageDetailsModal,
+  formatCompactTokens,
+  formatUsageTokens,
+  getLocalTzOffsetMinutes,
+  type UsageBreakdownTab,
+} from "./TokenUsageDetailsModal";
 
 const CONTEXT_PRESETS = [64_000, 128_000, 200_000, 256_000, 512_000] as const;
 const COMPACTION_PRESETS = [60, 70, 75, 80, 85, 90, 95] as const;
-
-function formatCompactTokens(value: number | null | undefined, unknownLabel: string): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return unknownLabel;
-  const n = Math.trunc(value);
-  if (Math.abs(n) >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2).replace(/\.0+$/, "")}B`;
-  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.0+$/, "")}M`;
-  if (Math.abs(n) >= 10_000) return `${(n / 1_000).toFixed(1).replace(/\.0+$/, "")}K`;
-  return n.toLocaleString();
-}
 
 function modelOverrideToText(val: FeatureModelOverride | string | null | undefined): string {
   if (!val) return "";
@@ -183,7 +180,7 @@ export function ModelSection({
   const [usageDetails, setUsageDetails] = useState<PersonalTokenUsageDetailsView | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageModalOpen, setUsageModalOpen] = useState(false);
-  const [usageTab, setUsageTab] = useState<"period" | "model" | "bot" | "taskType">("period");
+  const [usageTab, setUsageTab] = useState<UsageBreakdownTab>("period");
 
   // Primary Inference Settings
   const [infView, setInfView] = useState<InferenceSettingsView | null>(null);
@@ -224,7 +221,7 @@ export function ModelSection({
       if (!api?.getPersonalTokenUsageDetails) return;
       setUsageLoading(true);
       try {
-        const res = await api.getPersonalTokenUsageDetails(period, new Date().getTimezoneOffset());
+        const res = await api.getPersonalTokenUsageDetails(period, getLocalTzOffsetMinutes());
         setUsageDetails(res);
       } catch {
         // ignore
@@ -428,12 +425,13 @@ export function ModelSection({
     }
   };
 
-  const taskTypeLabel = (tt: UsageTaskType): string => {
-    if (tt === "chat") return t("settingsUsageTaskChat");
-    if (tt === "routine") return t("settingsUsageTaskRoutine");
-    if (tt === "cloud_computer") return t("settingsUsageTaskCloud");
-    return t("settingsUsageTaskOther");
-  };
+  const providerNames = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of infView?.providers ?? []) {
+      map[p.id] = p.displayName || p.id;
+    }
+    return map;
+  }, [infView?.providers]);
 
   const activeProvider = infView?.providers.find((p) => p.id === selectedProviderId);
 
@@ -491,7 +489,14 @@ export function ModelSection({
                 {t("settingsUsageTotalTokens")}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                {formatCompactTokens(usageDetails?.summary.totalTokens, t("usageUnknown"))}
+                {usageDetails
+                  ? formatUsageTokens(
+                      usageDetails.summary.totalTokens,
+                      usageDetails.summary.invocationCount,
+                      t("usageUnknown"),
+                      usageDetails.summary.knownInvocationCount,
+                    )
+                  : "—"}
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
@@ -499,7 +504,14 @@ export function ModelSection({
                 {t("settingsUsageInputTokens")}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                {formatCompactTokens(usageDetails?.summary.inputTokens, t("usageUnknown"))}
+                {usageDetails
+                  ? formatUsageTokens(
+                      usageDetails.summary.inputTokens,
+                      usageDetails.summary.invocationCount,
+                      t("usageUnknown"),
+                      usageDetails.summary.knownInvocationCount,
+                    )
+                  : "—"}
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
@@ -507,7 +519,14 @@ export function ModelSection({
                 {t("settingsUsageOutputTokens")}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                {formatCompactTokens(usageDetails?.summary.outputTokens, t("usageUnknown"))}
+                {usageDetails
+                  ? formatUsageTokens(
+                      usageDetails.summary.outputTokens,
+                      usageDetails.summary.invocationCount,
+                      t("usageUnknown"),
+                      usageDetails.summary.knownInvocationCount,
+                    )
+                  : "—"}
               </div>
             </div>
             <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas-elevated)] px-3 py-2">
@@ -515,7 +534,9 @@ export function ModelSection({
                 {t("settingsUsageInvocations")}
               </div>
               <div className="mt-0.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                {formatCompactTokens(usageDetails?.summary.invocationCount, "0")}
+                {usageDetails
+                  ? formatCompactTokens(usageDetails.summary.invocationCount, "0")
+                  : "—"}
               </div>
             </div>
           </div>
@@ -1015,116 +1036,18 @@ export function ModelSection({
       </SettingsGroup>
 
       {/* Personal Token Usage Breakdown Dialog */}
-      <Modal
+      <TokenUsageDetailsModal
         open={usageModalOpen}
         onOpenChange={setUsageModalOpen}
-        title={t("settingsUsageDetailsTitle")}
-        description={t("settingsUsageDetailsDesc")}
-        size="lg"
-      >
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-[9px] bg-[var(--bg-surface-subtle)] p-0.5 border border-[var(--border-hairline)]">
-              {(
-                [
-                  ["period", t("settingsUsageTabPeriod"), BarChart3],
-                  ["model", t("settingsUsageTabModel"), Cpu],
-                  ["bot", t("settingsUsageTabBot"), Bot],
-                  ["taskType", t("settingsUsageTabTaskType"), Monitor],
-                ] as const
-              ).map(([id, label, Icon]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setUsageTab(id)}
-                  className={`inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-[12px] cursor-pointer transition-colors ${
-                    usageTab === id
-                      ? "bg-[var(--bg-canvas-elevated)] text-[var(--text-primary)] font-medium shadow-xs"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <Icon className="size-3.5" strokeWidth={1.75} />
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
-            <Select
-              aria-label={t("settingsUsageWindowLabel")}
-              value={usagePeriod}
-              onValueChange={(next) => setUsagePeriod(next as PersonalUsagePeriod)}
-              className="h-7 text-[12px]"
-              align="end"
-              options={[
-                { value: "today", label: t("settingsUsagePeriodToday") },
-                { value: "7d", label: t("settingsUsagePeriod7d") },
-                { value: "30d", label: t("settingsUsagePeriod30d") },
-                { value: "current_month", label: t("settingsUsagePeriodMonth") },
-                { value: "all", label: t("settingsUsagePeriodAll") },
-              ]}
-            />
-          </div>
-
-          {usageLoading || !usageDetails ? (
-            <div className="flex h-40 items-center justify-center gap-2 text-caption text-[var(--text-secondary)]">
-              <Spinner size={16} />
-              <span>{t("loading")}</span>
-            </div>
-          ) : usageDetails.status === "empty" ? (
-            <Banner tone="info">{t("settingsUsageEmpty")}</Banner>
-          ) : usageTab === "period" ? (
-            <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {(usageDetails.byPeriod ?? []).map((b) => (
-                <div key={b.bucketKey} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
-                  <span className="font-mono text-[var(--text-primary)]">{b.bucketKey}</span>
-                  <span className="text-[var(--text-secondary)]">
-                    {formatCompactTokens(b.totalTokens, t("usageUnknown"))} ({b.invocationCount})
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : usageTab === "model" ? (
-            <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {(usageDetails.byModel ?? []).map((m, idx) => (
-                <div key={`${m.modelId}-${idx}`} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
-                  <span className="text-[var(--text-primary)]">
-                    {m.modelName || m.modelId || t("settingsUnknown")}
-                    {m.providerName ? (
-                      <span className="ml-1.5 text-[var(--text-tertiary)]">· {m.providerName}</span>
-                    ) : null}
-                  </span>
-                  <span className="font-mono text-[var(--text-secondary)]">
-                    {formatCompactTokens(m.totalTokens, t("usageUnknown"))}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : usageTab === "bot" ? (
-            <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {(usageDetails.byBot ?? []).map((b, idx) => (
-                <div key={`${b.botId}-${idx}`} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
-                  <span className="text-[var(--text-primary)]">
-                    {b.botName || t("settingsUsageTaskOther")}
-                  </span>
-                  <span className="font-mono text-[var(--text-secondary)]">
-                    {formatCompactTokens(b.totalTokens, t("usageUnknown"))}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="divide-y divide-[var(--border-hairline)] rounded-[10px] border border-[var(--border-hairline)]">
-              {(usageDetails.byTaskType ?? []).map((item) => (
-                <div key={item.taskType} className="flex items-center justify-between px-3 py-2 text-[12.5px] tabular-nums">
-                  <span className="text-[var(--text-primary)]">{taskTypeLabel(item.taskType)}</span>
-                  <span className="font-mono text-[var(--text-secondary)]">
-                    {formatCompactTokens(item.totalTokens, t("usageUnknown"))}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </Modal>
+        locale={locale}
+        usagePeriod={usagePeriod}
+        onUsagePeriodChange={setUsagePeriod}
+        usageTab={usageTab}
+        onUsageTabChange={setUsageTab}
+        usageDetails={usageDetails}
+        usageLoading={usageLoading}
+        providerNames={providerNames}
+      />
 
       {/* Add Custom Model Provider Modal */}
       <Modal
