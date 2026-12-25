@@ -83,6 +83,7 @@ const LazyPresentationView = lazy(() =>
 import { nextActivityFocusSeq } from "../features/activity/BotActivityLog";
 import { BotInspector } from "../features/workspace/BotInspector";
 import { SettingsModal, type SettingsTabId } from "../features/settings/SettingsView";
+import { VersionMismatchBanner } from "./VersionMismatchBanner";
 import { resolveDeepLinkTab } from "../features/settings/settingsNavigation";
 import { LibraryView } from "../features/workspace/LibraryView";
 import { PluginCenterModal, type PluginCenterView } from "../features/workspace/PluginsView";
@@ -773,6 +774,16 @@ export function WorkspaceShell({
   const [shortcutRecording, setShortcutRecording] = useState(false);
   const [stopBranchSignal, setStopBranchSignal] = useState(0);
   const [dictationSignal, setDictationSignal] = useState(0);
+  // Standalone Fn dictation (macOS, Spec 012.1): the host forwards Fn down/up to this window.
+  const [fnDictation, setFnDictation] = useState<{ pressed: boolean; seq: number } | null>(null);
+  useEffect(() => {
+    if (!bridge.subscribeFnDictation) return;
+    let seq = 0;
+    return bridge.subscribeFnDictation((pressed) => {
+      seq += 1;
+      setFnDictation({ pressed, seq });
+    });
+  }, [bridge]);
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentTarget | null>(null);
   useEffect(() => { setPreviewDoc(null); }, [selectedChannelId, session?.authScope]);
   const [queuedPrompt, setQueuedPrompt] = useState<{ id: number; text: string; file?: IncomingAttachmentFile } | null>(null);
@@ -2115,6 +2126,7 @@ export function WorkspaceShell({
             }
             stopBranchSignal={stopBranchSignal}
             dictationSignal={dictationSignal}
+            fnDictation={fnDictation}
             queuedPrompt={queuedPrompt}
             onPromptConsumed={consumePrompt}
             onOpenActivity={openBotActivity}
@@ -2255,6 +2267,20 @@ export function WorkspaceShell({
           setPluginsOpen(false);
           setActiveSection("chat");
           setQueuedPrompt({ id: Date.now(), text: prompt });
+        }}
+      />
+
+      {/* Persistent Version Mismatch Banner (Desktop personal spaces only) */}
+      <VersionMismatchBanner
+        api={api}
+        bridge={bridge}
+        locale={locale}
+        isHostedWeb={isHostedWeb}
+        isEnterprise={isEnterprise}
+        onOpenUpdates={() => {
+          setDeepLinkSettingsTab("updates");
+          setDeepLinkSettingsPanel(null);
+          setSettingsOpen(true);
         }}
       />
 

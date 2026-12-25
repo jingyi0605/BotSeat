@@ -956,7 +956,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             }
             if (
               ev.topic !== "channel.message.created" &&
-              ev.topic !== "channel.message.updated"
+              ev.topic !== "channel.message.updated" &&
+              ev.topic !== "channel.message.reaction" &&
+              ev.topic !== "channel.message.user_reaction"
             ) {
               continue;
             }
@@ -966,8 +968,14 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
             const numericSeq = Number(ev.sequence) || Date.now();
             seqUpdates[channelId] = numericSeq;
 
-            // Card/message state updates refresh the open timeline without bumping unread or notifications.
-            if (ev.topic === "channel.message.updated") continue;
+            // Card/message state updates and reactions refresh the open timeline without bumping unread or notifications.
+            if (
+              ev.topic === "channel.message.updated" ||
+              ev.topic === "channel.message.reaction" ||
+              ev.topic === "channel.message.user_reaction"
+            ) {
+              continue;
+            }
 
             const senderKind = String(ev.payload.senderKind ?? "bot");
             if (senderKind === "user" || senderKind === "system") continue;

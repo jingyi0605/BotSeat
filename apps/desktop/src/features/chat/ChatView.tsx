@@ -60,11 +60,20 @@ import { IdentityHistoryDialog } from "../memory/IdentityHistoryDialog";
 import { finalReplyRunId, useReplyPreview, type ActiveReplyPreview } from "./useReplyPreview";
 import { SmoothStreamContent } from "./SmoothStreamContent";
 import { useStickToBottom } from "./useStickToBottom";
+import { useVirtualWindow } from "./useVirtualWindow";
+import {
+  MessageReactions,
+  ReactionPickerTrigger,
+  isReactionSupportedForMessage,
+  parseMessageReactions,
+} from "./MessageReactions";
+import { useOptionalWorkspace } from "../../stores/workspace";
 import { DesktopJobCard } from "./DesktopJobCard";
 import type { WorkspaceApi } from "../../lib/api-client";
 import { formatByteSize, validateAttachmentBatch } from "../../lib/attachments";
 import { fileDragContainsFiles, filesFromClipboard, pastedFileName } from "../../lib/file-drop";
 import { hostBridge, type HostBridge } from "../../lib/host-bridge";
+import { maybeRefreshLocationOnSend } from "../../lib/user-location";
 import {
   readCachedChannelDetail,
   writeCachedChannelDetail,
@@ -89,6 +98,7 @@ import {
 import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
 import { LiveVoiceLayer } from "../voice/LiveVoiceLayer";
 import { useVoiceNote } from "../voice/useVoiceRecorder";
+import { createDictateGesture } from "../../lib/dictate-gesture";
 import { VoiceMemoLayer } from "../voice/VoiceMemoLayer";
 import { conversationTargets, useConversationStop } from "./ConversationStop";
 import {
@@ -239,6 +249,8 @@ export interface ChatViewProps {
   stopBranchSignal?: number;
   /** Increments when the user triggers the `dictation` shortcut to toggle voice note capture. */
   dictationSignal?: number;
+  /** Standalone Fn key down/up forwarded by the macOS host (hold to dictate, double press hands-free). */
+  fnDictation?: { pressed: boolean; seq: number } | null;
   /** Optional lazy rich-media Markdown renderer slot injected by the shell (zero cross-feature coupling). */
   renderRichContent?: (
     content: string,
@@ -287,6 +299,7 @@ export function ChatView({
   refreshSeq = 0,
   stopBranchSignal = 0,
   dictationSignal = 0,
+  fnDictation = null,
   renderRichContent,
   renderPresentation,
   onPreviewAttachment,
@@ -487,6 +500,32 @@ export function ChatView({
     }
   }, [dictationSignal, enterprisePaused]);
 
+  const enterprisePausedRef = useRef(enterprisePaused);
+  enterprisePausedRef.current = enterprisePaused;
+  const fnGesture = useMemo(
+    () =>
+      createDictateGesture({
+        state: () => voiceNoteRef.current.state,
+        active: () => voiceNoteRef.current.active,
+        start: () => {
+          const vn = voiceNoteRef.current;
+          if (vn.available && !enterprisePausedRef.current) void vn.start();
+        },
+        stop: () => voiceNoteRef.current.stop(),
+        cancel: () => voiceNoteRef.current.cancel(),
+        elapsedMs: () => voiceNoteRef.current.elapsedMs,
+      }),
+    [],
+  );
+  useEffect(() => () => fnGesture.reset(), [fnGesture]);
+  const lastFnSeqRef = useRef(fnDictation?.seq ?? 0);
+  useEffect(() => {
+    if (!fnDictation || fnDictation.seq === lastFnSeqRef.current) return;
+    lastFnSeqRef.current = fnDictation.seq;
+    if (fnDictation.pressed) fnGesture.press();
+    else fnGesture.release();
+  }, [fnDictation, fnGesture]);
+
   const primaryVoiceBot = useMemo(
     () => (defaultBotId ? botsById.get(defaultBotId) : undefined) ?? bots[0] ?? null,
     [bots, botsById, defaultBotId],
@@ -527,6 +566,30 @@ export function ChatView({
   const isHistoryLoading =
     workspaceLoading || Boolean(api && channelId && activeDetail === null);
   const sharedDurableSend = useDurableSend();
+  const currentUserId = useOptionalWorkspace()?.snapshot?.workspace.userId ?? null;
+
+  const handleToggleReaction = useCallback(
+    async (msg: ChatMessage, emoji: string) => {
+      if (!api?.toggleMessageReaction || enterprisePaused) return;
+      try {
+        const updated = await api.toggleMessageReaction(msg.id, emoji);
+        setLoadedDetail((prev) => {
+          if (!prev || prev.snapshot.channelId !== msg.channelId) return prev;
+          const nextMessages = prev.snapshot.messages.map((m) =>
+            m.id === msg.id ? { ...m, metadata: updated.metadata } : m,
+          );
+          const nextSnap = { ...prev.snapshot, messages: nextMessages };
+          if (prev.authScope !== "default") {
+            writeCachedChannelDetail(prev.authScope, nextSnap);
+          }
+          return { ...prev, snapshot: nextSnap };
+        });
+      } catch {
+        // Ignore transient network errors; next sync will reconcile state.
+      }
+    },
+    [api, enterprisePaused],
+  );
 
   useEffect(() => {
     if (!api?.listPluginSkills) {
@@ -843,6 +906,14 @@ export function ChatView({
   // (streamed text grows every frame), and jump to the bottom after the user sends a message
   // or switches conversations.
   const stickToBottom = useStickToBottom();
+  const scrollElementRef = useRef<HTMLDivElement | null>(null);
+  const setScrollContainer = useCallback(
+    (el: HTMLDivElement | null) => {
+      scrollElementRef.current = el;
+      stickToBottom.scrollRef(el);
+    },
+    [stickToBottom.scrollRef],
+  );
   const channelSwitchedRef = useRef(true);
   useLayoutEffect(() => {
     channelSwitchedRef.current = true;
@@ -900,28 +971,47 @@ export function ChatView({
   const visiblePreviews = streamPreviews.filter((p) => !persistedRunIds.has(p.runId));
   // A run may persist several messages (e.g. a question card plus the text reply). Only the
   // latest plain bot reply of a streamed run takes over the preview row, so keys stay unique.
-  const streamedRunByMessageId = new Map<string, string>();
-  const claimedRuns = new Set<string>();
-  for (let index = timeline.length - 1; index >= 0; index -= 1) {
-    const entry = timeline[index];
-    if (entry.type !== "message") continue;
-    const msg = entry.message;
-    const runId = finalReplyRunId(msg);
-    if (
-      !runId ||
-      claimedRuns.has(runId) ||
-      !streamedRunsRef.current.runs.has(runId) ||
-      msg.senderKind !== "bot" ||
-      msg.presentation ||
-      msg.card ||
-      msg.metadata?.desktopJob != null
-    ) {
-      continue;
+  const streamedRunByMessageId = useMemo(() => {
+    const map = new Map<string, string>();
+    const claimedRuns = new Set<string>();
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const entry = timeline[index];
+      if (entry.type !== "message") continue;
+      const msg = entry.message;
+      const runId = finalReplyRunId(msg);
+      if (
+        !runId ||
+        claimedRuns.has(runId) ||
+        !streamedRunsRef.current.runs.has(runId) ||
+        msg.senderKind !== "bot" ||
+        msg.presentation ||
+        msg.card ||
+        msg.metadata?.desktopJob != null
+      ) {
+        continue;
+      }
+      claimedRuns.add(runId);
+      map.set(msg.id, runId);
     }
-    claimedRuns.add(runId);
-    streamedRunByMessageId.set(msg.id, runId);
-  }
+    return map;
+  }, [timeline]);
   const streamedRunOf = (msg: ChatMessage): string | null => streamedRunByMessageId.get(msg.id) ?? null;
+  const timelineKeys = useMemo(
+    () =>
+      timeline.map((entry) => {
+        const streamedRun =
+          entry.type === "message" ? (streamedRunByMessageId.get(entry.message.id) ?? null) : null;
+        return streamedRun ? `run:${streamedRun}` : entry.id;
+      }),
+    [streamedRunByMessageId, timeline],
+  );
+  const virtualWindow = useVirtualWindow({
+    enabled: true,
+    conversationKey: channelId ?? "default",
+    itemKeys: timelineKeys,
+    scrollElementRef,
+    isStuckToBottom: stickToBottom.isStuck,
+  });
   const previewBotFor = (preview: ActiveReplyPreview): BotSummary | undefined =>
     preview.botId
       ? botsById.get(preview.botId)
@@ -1460,6 +1550,7 @@ export function ChatView({
     setSending(true);
     setAttachError(null);
     forceScrollRef.current = true;
+    maybeRefreshLocationOnSend(api, bridge);
     // Clear the composer and switch the action button into stop-ready state immediately on submit.
     setDraft("");
     setReplyTo(null);
@@ -1753,10 +1844,19 @@ export function ChatView({
             />
           )
         : undefined;
+    const reactions = parseMessageReactions(msg.metadata, currentUserId);
+    const canReact = Boolean(
+      options.interactive &&
+        api?.toggleMessageReaction &&
+        !enterprisePaused &&
+        isReactionSupportedForMessage(msg),
+    );
     const hasDesktopJobFooter = Boolean(showDesktopJob && api && msg.metadata?.desktopJob != null);
     const hasCardFooter = Boolean(msg.card);
     const hasReadReceiptFooter = Boolean(msg.senderKind === "user" && msg.readReceipt);
-    const hasFooter = hasDesktopJobFooter || hasCardFooter || hasReadReceiptFooter;
+    const hasReactionsFooter = reactions.length > 0;
+    const hasFooter =
+      hasDesktopJobFooter || hasCardFooter || hasReadReceiptFooter || hasReactionsFooter;
     return (
       <MessageBubbleRow
         key={options.rowKey ?? msg.id}
@@ -1808,6 +1908,12 @@ export function ChatView({
         actions={
           options.interactive ? (
             <>
+              {canReact ? (
+                <ReactionPickerTrigger
+                  locale={locale}
+                  onSelect={(emoji) => void handleToggleReaction(msg, emoji)}
+                />
+              ) : null}
               <button
                 type="button"
                 className="bs-message-action"
@@ -1865,6 +1971,16 @@ export function ChatView({
                     />
                   </Suspense>
                 </div>
+              )}
+              {hasReactionsFooter && (
+                <MessageReactions
+                  reactions={reactions}
+                  align={from === "user" ? "right" : "left"}
+                  disabled={!canReact}
+                  onToggle={
+                    canReact ? (emoji) => void handleToggleReaction(msg, emoji) : undefined
+                  }
+                />
               )}
               {hasReadReceiptFooter && (
                 <div className="flex items-center gap-1 pr-2.5 text-micro text-[var(--text-tertiary)]">
@@ -1958,7 +2074,7 @@ export function ChatView({
 
       {/* Message Stream (full-bleed to bottom so text glides directly under floating liquid-glass composer) */}
       <div
-        ref={stickToBottom.scrollRef}
+        ref={setScrollContainer}
         data-testid="chat-message-stream"
         className="flex-1 min-h-0 overflow-y-auto px-5 pt-14 pb-28 bs-scroll-fade-top"
         style={composerDockHeight ? { paddingBottom: composerDockHeight + 24 } : undefined}
@@ -2030,12 +2146,31 @@ export function ChatView({
           {isHistoryLoading ? (
             <ChatLoadingState label={t("chatLoading")} />
           ) : timeline.length > 0 || thinkingMounted || inFlightQueue.length > 0 || streamPreviews.length > 0 ? (
-            <div className="bs-transcript" data-testid="chat-transcript">
+            <div
+              className="bs-transcript"
+              data-testid="chat-transcript"
+              data-virtualized={virtualWindow.active ? "true" : undefined}
+              data-virtual-total={virtualWindow.active ? timeline.length : undefined}
+              data-virtual-rendered={
+                virtualWindow.active ? virtualWindow.end - virtualWindow.start : undefined
+              }
+            >
+              {virtualWindow.active && virtualWindow.padTop > 0 ? (
+                <div
+                  style={{ height: virtualWindow.padTop }}
+                  aria-hidden="true"
+                  data-virtual-pad="top"
+                />
+              ) : null}
               {[
-              ...timeline.map((entry, index) => {
+              ...timeline
+                .slice(virtualWindow.start, virtualWindow.end)
+                .map((entry, offset) => {
+                const index = virtualWindow.start + offset;
                 const streamedRun = entry.type === "message" ? streamedRunOf(entry.message) : null;
-                return (
-                <Fragment key={streamedRun ? `run:${streamedRun}` : entry.id}>
+                const rowKey = streamedRun ? `run:${streamedRun}` : entry.id;
+                const rowBody = (
+                <>
                   {shouldShowIdleGapTimestamp(timeline[index - 1]?.createdAt, entry.createdAt) && (
                     <IdleGapTimestamp
                       createdAt={entry.createdAt}
@@ -2101,9 +2236,28 @@ export function ChatView({
                         ),
                     })
                   )}
-                </Fragment>
+                </>
+                );
+                return virtualWindow.active ? (
+                  <div
+                    key={rowKey}
+                    ref={virtualWindow.measureRef(rowKey, index)}
+                    data-virtual-index={index}
+                  >
+                    {rowBody}
+                  </div>
+                ) : (
+                  <Fragment key={rowKey}>{rowBody}</Fragment>
                 );
               }),
+              virtualWindow.active && virtualWindow.padBottom > 0 ? (
+                <div
+                  key="virtual-pad-bottom"
+                  style={{ height: virtualWindow.padBottom }}
+                  aria-hidden="true"
+                  data-virtual-pad="bottom"
+                />
+              ) : null,
               ...inFlightQueue.map((entry) => (
                 <MessageBubbleRow
                   key={`pending-${entry.nonce}`}
