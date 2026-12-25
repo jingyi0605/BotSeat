@@ -777,6 +777,7 @@ async fn round1_remediation_server_route_parity_memory_shared_forget_and_transcr
         "WebSearch",
         "WebFetch",
         "Shell",
+        "AwaitShell",
         "ReadFile",
         "WriteFile",
         "ListDir",

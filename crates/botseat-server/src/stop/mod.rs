@@ -20,26 +20,54 @@ use crate::computer_client::TurnCancelOutcome;
 use crate::error::ApiResult;
 use crate::state::AppState;
 
-/// Resolve the target computer base URL for a given run (`run.target_computer_id` ->
-/// `bot.target_computer_id` -> `config.computer_base_url` -> default computer row).
-pub async fn resolve_computer_base_url(
+/// Resolved control-plane target for a computer (supports remote & dedicated computers
+/// with distinct encrypted control tokens and monotonic control epochs).
+#[derive(Debug, Clone)]
+pub struct ComputerTarget {
+    pub base_url: String,
+    pub control_token: Option<String>,
+    pub control_epoch: Option<i64>,
+}
+
+fn decrypt_computer_token(auth_secret: &[u8], enc: Option<&[u8]>) -> Option<String> {
+    let bytes = enc.filter(|b| !b.is_empty())?;
+    let plain = botseat_db::decrypt_secret(auth_secret, bytes).ok()?;
+    String::from_utf8(plain)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolve the target computer endpoint and per-computer credentials for a given run
+/// (`run.target_computer_id` -> `bot.target_computer_id` -> `config.computer_base_url` -> default row).
+pub async fn resolve_computer_target(
     state: &AppState,
     run_computer_id: Option<Uuid>,
     bot_id: Uuid,
-) -> Option<String> {
+) -> Option<ComputerTarget> {
     if let Some(cid) = run_computer_id
-        && let Ok(Some(url)) =
-            sqlx::query_scalar::<_, String>("SELECT base_url FROM computers WHERE id = $1")
-                .bind(cid)
-                .fetch_optional(&state.pool)
-                .await
+        && let Ok(Some(row)) = sqlx::query(
+            "SELECT base_url, control_token_enc, control_epoch FROM computers WHERE id = $1",
+        )
+        .bind(cid)
+        .fetch_optional(&state.pool)
+        .await
     {
-        return Some(url);
+        let base_url: String = row.try_get("base_url").ok()?;
+        let enc: Option<Vec<u8>> = row.try_get("control_token_enc").ok().flatten();
+        let control_epoch: Option<i64> = row.try_get("control_epoch").ok();
+        let control_token = decrypt_computer_token(&state.config.auth_secret, enc.as_deref())
+            .or_else(|| state.config.computer_control_token.clone());
+        return Some(ComputerTarget {
+            base_url,
+            control_token,
+            control_epoch,
+        });
     }
 
-    if let Ok(Some(url)) = sqlx::query_scalar::<_, String>(
+    if let Ok(Some(row)) = sqlx::query(
         r#"
-        SELECT c.base_url
+        SELECT c.base_url, c.control_token_enc, c.control_epoch
         FROM bots b
         INNER JOIN computers c ON c.id = b.target_computer_id
         WHERE b.id = $1
@@ -49,20 +77,187 @@ pub async fn resolve_computer_base_url(
     .fetch_optional(&state.pool)
     .await
     {
-        return Some(url);
+        let base_url: String = row.try_get("base_url").ok()?;
+        let enc: Option<Vec<u8>> = row.try_get("control_token_enc").ok().flatten();
+        let control_epoch: Option<i64> = row.try_get("control_epoch").ok();
+        let control_token = decrypt_computer_token(&state.config.auth_secret, enc.as_deref())
+            .or_else(|| state.config.computer_control_token.clone());
+        return Some(ComputerTarget {
+            base_url,
+            control_token,
+            control_epoch,
+        });
     }
 
     if let Some(url) = &state.config.computer_base_url {
-        return Some(url.clone());
+        return Some(ComputerTarget {
+            base_url: url.clone(),
+            control_token: state.config.computer_control_token.clone(),
+            control_epoch: None,
+        });
     }
 
-    sqlx::query_scalar::<_, String>(
-        "SELECT base_url FROM computers WHERE role = 'default' ORDER BY updated_at DESC LIMIT 1",
+    if let Ok(Some(row)) = sqlx::query(
+        "SELECT base_url, control_token_enc, control_epoch FROM computers WHERE role = 'default' ORDER BY updated_at DESC LIMIT 1",
     )
     .fetch_optional(&state.pool)
     .await
-    .ok()
-    .flatten()
+    {
+        let base_url: String = row.try_get("base_url").ok()?;
+        let enc: Option<Vec<u8>> = row.try_get("control_token_enc").ok().flatten();
+        let control_epoch: Option<i64> = row.try_get("control_epoch").ok();
+        let control_token = decrypt_computer_token(&state.config.auth_secret, enc.as_deref())
+            .or_else(|| state.config.computer_control_token.clone());
+        return Some(ComputerTarget {
+            base_url,
+            control_token,
+            control_epoch,
+        });
+    }
+
+    None
+}
+
+/// Resolve the target computer base URL for a given run (`run.target_computer_id` ->
+/// `bot.target_computer_id` -> `config.computer_base_url` -> default computer row).
+pub async fn resolve_computer_base_url(
+    state: &AppState,
+    run_computer_id: Option<Uuid>,
+    bot_id: Uuid,
+) -> Option<String> {
+    resolve_computer_target(state, run_computer_id, bot_id)
+        .await
+        .map(|t| t.base_url)
+}
+
+/// Suppress quiet revivals for stopped runs (or a full bot stop) atomically inside a DB transaction:
+/// - Marks matching running background shell `run_items` with `revivalSuppressed: true, stoppedByUser: true`
+///   (and sets `status = 'cancelled'` + clears `runs.background_work_pending` when `mark_items_cancelled` is true).
+/// - Cancels any queued/running `shell_completion` wake jobs in `job_queue` linked to those runs/bot.
+pub async fn suppress_background_shells_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_ids: &[Uuid],
+    bot_id_for_full_stop: Option<Uuid>,
+    mark_items_cancelled: bool,
+) -> Result<(), sqlx::Error> {
+    if !run_ids.is_empty() {
+        if mark_items_cancelled {
+            sqlx::query(
+                r#"
+                UPDATE run_items
+                SET status = 'cancelled',
+                    payload = COALESCE(payload, '{}'::jsonb) || '{"revivalSuppressed": true, "stoppedByUser": true}'::jsonb,
+                    updated_at = now()
+                WHERE run_id = ANY($1)
+                  AND kind IN ('command', 'tool')
+                  AND status IN ('queued', 'running')
+                  AND (
+                      COALESCE((payload->>'background')::boolean, false) = true
+                      OR payload ? 'shellId'
+                  )
+                "#,
+            )
+            .bind(run_ids)
+            .execute(&mut **tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE runs SET background_work_pending = false, updated_at = now() WHERE id = ANY($1)",
+            )
+            .bind(run_ids)
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE run_items
+                SET payload = COALESCE(payload, '{}'::jsonb) || '{"revivalSuppressed": true, "stoppedByUser": true}'::jsonb,
+                    updated_at = now()
+                WHERE run_id = ANY($1)
+                  AND kind IN ('command', 'tool')
+                  AND status IN ('queued', 'running')
+                  AND (
+                      COALESCE((payload->>'background')::boolean, false) = true
+                      OR payload ? 'shellId'
+                  )
+                "#,
+            )
+            .bind(run_ids)
+            .execute(&mut **tx)
+            .await?;
+        }
+
+        let run_id_strs: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE queue_name = 'bot-wake'
+              AND status IN ('queued', 'running')
+              AND (
+                  payload->>'sourceRunId' = ANY($1)
+                  OR payload->>'runId' = ANY($1)
+              )
+            "#,
+        )
+        .bind(&run_id_strs)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    if let Some(bot_id) = bot_id_for_full_stop {
+        sqlx::query(
+            r#"
+            UPDATE run_items ri
+            SET status = 'cancelled',
+                payload = COALESCE(ri.payload, '{}'::jsonb) || '{"revivalSuppressed": true, "stoppedByUser": true}'::jsonb,
+                updated_at = now()
+            FROM runs r
+            WHERE ri.run_id = r.id
+              AND r.bot_id = $1
+              AND ri.kind IN ('command', 'tool')
+              AND ri.status IN ('queued', 'running')
+              AND (
+                  COALESCE((ri.payload->>'background')::boolean, false) = true
+                  OR ri.payload ? 'shellId'
+              )
+            "#,
+        )
+        .bind(bot_id)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs SET background_work_pending = false, updated_at = now() WHERE bot_id = $1 AND background_work_pending = true",
+        )
+        .bind(bot_id)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE job_queue
+            SET status = 'cancelled',
+                lease_token = NULL,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE queue_name = 'bot-wake'
+              AND status IN ('queued', 'running')
+              AND payload->>'kind' = 'shell_completion'
+              AND payload->>'botId' = $1
+            "#,
+        )
+        .bind(bot_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(())
 }
 
 /// Derive `backgroundWorkPending` from `runs.background_work_pending` and active background
@@ -180,6 +375,10 @@ pub async fn stop_subagents_recursive(
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| e.to_string())?;
+
+                    suppress_background_shells_in_tx(&mut tx, &[child_run_id], None, true)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
 
                 EventLogRepo::append_in_tx(
@@ -210,10 +409,19 @@ pub async fn stop_subagents_recursive(
                         .await
                         .ok()
                         .flatten();
-                if let Some(url) =
-                    resolve_computer_base_url(state, target_comp, parent_bot_id).await
+                if let Some(target) =
+                    resolve_computer_target(state, target_comp, parent_bot_id).await
                 {
-                    match state.computer.cancel_turn(&url, child_run_id).await {
+                    match state
+                        .computer
+                        .cancel_turn_with_auth(
+                            &target.base_url,
+                            target.control_token.as_deref(),
+                            target.control_epoch,
+                            child_run_id,
+                        )
+                        .await
+                    {
                         TurnCancelOutcome::TransportError(err) => {
                             sub_transport_ok = false;
                             if transport_failure.is_none() {
@@ -224,6 +432,16 @@ pub async fn stop_subagents_recursive(
                             let _ = clear_run_cancel_pending(&state.pool, child_run_id).await;
                         }
                     }
+                    let _ = state
+                        .computer
+                        .stop_background_shells_with_auth(
+                            &target.base_url,
+                            target.control_token.as_deref(),
+                            target.control_epoch,
+                            parent_bot_id,
+                            &[child_run_id],
+                        )
+                        .await;
                 } else {
                     let _ = clear_run_cancel_pending(&state.pool, child_run_id).await;
                 }

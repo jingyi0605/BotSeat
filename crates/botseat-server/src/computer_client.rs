@@ -27,13 +27,38 @@ pub trait ComputerClient: Send + Sync {
     /// Send `POST /v1/turns/:runId/cancel` to the specified computer base URL.
     async fn cancel_turn(&self, base_url: &str, run_id: Uuid) -> TurnCancelOutcome;
 
-    /// Send `POST /v1/bots/:botId/background-shells/stop` to stop background PTY shells.
+    /// Send `POST /v1/turns/:runId/cancel` using optional per-computer credentials & epoch
+    /// (for remote / dedicated computers with distinct `control_token_enc` / `control_epoch`).
+    async fn cancel_turn_with_auth(
+        &self,
+        base_url: &str,
+        _control_token: Option<&str>,
+        _control_epoch: Option<i64>,
+        run_id: Uuid,
+    ) -> TurnCancelOutcome {
+        self.cancel_turn(base_url, run_id).await
+    }
+
+    /// Send `POST /v1/bots/:botId/background-shells/stop` (or `/stop-runs` when `run_ids` is non-empty)
+    /// to stop background PTY shells.
     async fn stop_background_shells(
         &self,
         base_url: &str,
         bot_id: Uuid,
         run_ids: &[Uuid],
     ) -> Result<(), String>;
+
+    /// Per-computer authenticated variant of `stop_background_shells` for remote/dedicated computers.
+    async fn stop_background_shells_with_auth(
+        &self,
+        base_url: &str,
+        _control_token: Option<&str>,
+        _control_epoch: Option<i64>,
+        bot_id: Uuid,
+        run_ids: &[Uuid],
+    ) -> Result<(), String> {
+        self.stop_background_shells(base_url, bot_id, run_ids).await
+    }
 }
 
 /// Real HTTP implementation targeting `computer` container port `8790`.
@@ -55,12 +80,34 @@ impl HttpComputerClient {
         }
     }
 
-    fn attach_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(tok) = &self.control_token {
-            req.bearer_auth(tok)
-        } else {
-            req
+    fn attach_auth_with(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        token_override: Option<&str>,
+        epoch_override: Option<i64>,
+    ) -> reqwest::RequestBuilder {
+        let tok = token_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.control_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(t) = tok {
+            req = req.bearer_auth(t);
         }
+        if let Some(ep) = epoch_override
+            && ep > 0
+        {
+            req = req.header("X-BotSeat-Control-Epoch", ep.to_string());
+        }
+        req
+    }
+
+    fn attach_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.attach_auth_with(req, None, None)
     }
 }
 
@@ -75,12 +122,27 @@ impl ComputerClient for HttpComputerClient {
     }
 
     async fn cancel_turn(&self, base_url: &str, run_id: Uuid) -> TurnCancelOutcome {
+        self.cancel_turn_with_auth(base_url, None, None, run_id)
+            .await
+    }
+
+    async fn cancel_turn_with_auth(
+        &self,
+        base_url: &str,
+        control_token: Option<&str>,
+        control_epoch: Option<i64>,
+        run_id: Uuid,
+    ) -> TurnCancelOutcome {
         let url = format!(
             "{}/v1/turns/{}/cancel",
             base_url.trim_end_matches('/'),
             run_id
         );
-        let resp = match self.attach_auth(self.http.post(&url)).send().await {
+        let resp = match self
+            .attach_auth_with(self.http.post(&url), control_token, control_epoch)
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) => return TurnCancelOutcome::TransportError(e.to_string()),
         };
@@ -108,17 +170,31 @@ impl ComputerClient for HttpComputerClient {
         bot_id: Uuid,
         run_ids: &[Uuid],
     ) -> Result<(), String> {
-        let url = format!(
-            "{}/v1/bots/{}/background-shells/stop",
-            base_url.trim_end_matches('/'),
-            bot_id
-        );
+        self.stop_background_shells_with_auth(base_url, None, None, bot_id, run_ids)
+            .await
+    }
+
+    async fn stop_background_shells_with_auth(
+        &self,
+        base_url: &str,
+        control_token: Option<&str>,
+        control_epoch: Option<i64>,
+        bot_id: Uuid,
+        run_ids: &[Uuid],
+    ) -> Result<(), String> {
+        let base = base_url.trim_end_matches('/');
+        let req = if run_ids.is_empty() {
+            let url = format!("{base}/v1/bots/{bot_id}/background-shells/stop");
+            self.http.post(&url)
+        } else {
+            let url = format!("{base}/v1/bots/{bot_id}/background-shells/stop-runs");
+            let run_id_strs: Vec<String> = run_ids.iter().map(Uuid::to_string).collect();
+            self.http
+                .post(&url)
+                .json(&serde_json::json!({ "runIds": run_id_strs }))
+        };
         let resp = self
-            .attach_auth(
-                self.http
-                    .post(&url)
-                    .json(&serde_json::json!({ "runIds": run_ids })),
-            )
+            .attach_auth_with(req, control_token, control_epoch)
             .send()
             .await
             .map_err(|e| e.to_string())?;

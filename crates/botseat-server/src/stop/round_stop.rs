@@ -18,7 +18,8 @@ use crate::computer_client::TurnCancelOutcome;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::stop::{
-    compute_background_work_pending, resolve_computer_base_url, stop_subagents_recursive,
+    compute_background_work_pending, resolve_computer_target, stop_subagents_recursive,
+    suppress_background_shells_in_tx,
 };
 
 const MAX_EXPECTED_RUN_IDS: usize = 64;
@@ -231,6 +232,8 @@ pub async fn stop_channel_round(
                 .await?;
         }
 
+        suppress_background_shells_in_tx(&mut tx, &member_run_ids, None, false).await?;
+
         sqlx::query(
             r#"
             UPDATE channel_rounds
@@ -291,13 +294,31 @@ async fn fanout_cancel_runs_and_subagents(
 
     for (run_id, bot_id, target_comp, orig_status) in runs {
         all_run_ids.push(*run_id);
-        if matches!(orig_status.as_str(), "queued" | "running" | "cancelled")
-            && let Some(url) = resolve_computer_base_url(state, *target_comp, *bot_id).await
-            && let TurnCancelOutcome::TransportError(err) =
-                state.computer.cancel_turn(&url, *run_id).await
-            && first_err.is_none()
-        {
-            first_err = Some(err);
+        if let Some(target) = resolve_computer_target(state, *target_comp, *bot_id).await {
+            if matches!(orig_status.as_str(), "queued" | "running" | "cancelled")
+                && let TurnCancelOutcome::TransportError(err) = state
+                    .computer
+                    .cancel_turn_with_auth(
+                        &target.base_url,
+                        target.control_token.as_deref(),
+                        target.control_epoch,
+                        *run_id,
+                    )
+                    .await
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+            let _ = state
+                .computer
+                .stop_background_shells_with_auth(
+                    &target.base_url,
+                    target.control_token.as_deref(),
+                    target.control_epoch,
+                    *bot_id,
+                    &[*run_id],
+                )
+                .await;
         }
     }
 

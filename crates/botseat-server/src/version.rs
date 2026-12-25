@@ -332,20 +332,32 @@ pub async fn get_busy_bots(State(state): State<AppState>) -> ApiResult<Json<Valu
 pub struct ShellCompletionPayload {
     pub run_id: Option<Uuid>,
     pub bot_id: Uuid,
+    #[serde(default)]
+    pub channel_id: Option<Uuid>,
     pub shell_id: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
+    pub output_tail: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default)]
     pub wake_bot: bool,
 }
 
-/// `POST /api/internal/shell-completions` (verifies `x-botseat-computer-id` & `x-botseat-control-epoch`).
+/// `POST /api/internal/shell-completions` (verifies `x-botseat-computer-id` & `x-botseat-control-epoch`,
+/// enforces permanent PG17 idempotency per `(bot_id, shell_id)`, defers while the originating run is
+/// still `running`, and ignores stopped/cancelled/awaited shells).
 pub async fn post_internal_shell_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<ShellCompletionPayload>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<(axum::http::StatusCode, Json<Value>)> {
     if let (Some(comp_id_str), Some(epoch_str)) = (
         headers
             .get("x-botseat-computer-id")
@@ -374,12 +386,98 @@ pub async fn post_internal_shell_completions(
         }
     }
 
+    let dedupe_key = format!("shell-completion:{}:{}", payload.bot_id, payload.shell_id);
+    let output_tail = payload
+        .output_tail
+        .as_deref()
+        .or(payload.summary.as_deref())
+        .unwrap_or_default()
+        .to_owned();
+    let status_str = payload
+        .status
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if payload.exit_code == Some(0) {
+                "completed"
+            } else {
+                "failed"
+            }
+        })
+        .to_owned();
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(&dedupe_key)
+        .execute(&mut *tx)
+        .await?;
+
+    let mut run_status_opt: Option<String> = None;
+    let mut run_origin_opt: Option<String> = None;
+    let mut run_channel_id: Option<Uuid> = None;
+    let mut suppressed_or_awaited = false;
+
     if let Some(run_id) = payload.run_id {
-        let mut tx = state.pool.begin().await?;
+        if let Some(run_row) =
+            sqlx::query("SELECT status, origin, channel_id FROM runs WHERE id = $1")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        {
+            let r_status: String = run_row.try_get("status")?;
+            let r_origin: String = run_row.try_get("origin")?;
+            let r_channel: Option<Uuid> = run_row.try_get("channel_id")?;
+
+            // If this is a revival callback (`wake_bot = true`) and the originating turn is STILL
+            // running, defer delivery so the bot can consume the shell via `AwaitShell` in-turn.
+            if payload.wake_bot && r_status == "running" {
+                tx.rollback().await?;
+                return Ok((
+                    axum::http::StatusCode::ACCEPTED,
+                    Json(json!({ "ok": true, "deferred": true })),
+                ));
+            }
+            run_status_opt = Some(r_status);
+            run_origin_opt = Some(r_origin);
+            run_channel_id = r_channel;
+        }
+
+        let item_suppressed: Option<bool> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(
+                (payload->>'revivalSuppressed')::boolean,
+                false
+            ) OR COALESCE(
+                (payload->>'awaited')::boolean,
+                false
+            )
+            FROM run_items
+            WHERE run_id = $1
+              AND payload->>'shellId' = $2
+            ORDER BY sequence DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(run_id)
+        .bind(&payload.shell_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        suppressed_or_awaited = item_suppressed.unwrap_or(false)
+            || run_status_opt.as_deref() == Some("cancelled")
+            || status_str == "stopped";
+
+        let item_status =
+            if run_status_opt.as_deref() == Some("cancelled") || status_str == "stopped" {
+                "cancelled"
+            } else {
+                "completed"
+            };
         let item_payload = json!({
             "shellId": payload.shell_id,
             "exitCode": payload.exit_code,
-            "summary": payload.summary,
+            "summary": payload.summary.as_deref().unwrap_or(output_tail.as_str()),
+            "outputTail": output_tail,
+            "status": status_str,
             "background": true,
         });
 
@@ -388,7 +486,7 @@ pub async fn post_internal_shell_completions(
         let updated = sqlx::query(
             r#"
             UPDATE run_items
-            SET status = 'completed',
+            SET status = $4,
                 payload = COALESCE(payload, '{}'::jsonb) || $3::jsonb,
                 updated_at = now()
             WHERE run_id = $1
@@ -400,29 +498,40 @@ pub async fn post_internal_shell_completions(
         .bind(run_id)
         .bind(&payload.shell_id)
         .bind(&item_payload)
+        .bind(item_status)
         .execute(&mut *tx)
         .await?;
 
         if updated.rows_affected() == 0 {
-            let next_seq: i32 = sqlx::query_scalar(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_items WHERE run_id = $1",
+            let already_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM run_items WHERE run_id = $1 AND payload->>'shellId' = $2)",
             )
             .bind(run_id)
+            .bind(&payload.shell_id)
             .fetch_one(&mut *tx)
             .await?;
+            if !already_exists {
+                let next_seq: i32 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_items WHERE run_id = $1",
+                )
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await?;
 
-            sqlx::query(
-                r#"
-                INSERT INTO run_items (id, run_id, sequence, kind, status, payload, created_at, updated_at)
-                VALUES ($1, $2, $3, 'command', 'completed', $4, now(), now())
-                "#,
-            )
-            .bind(new_uuid_v7())
-            .bind(run_id)
-            .bind(next_seq)
-            .bind(&item_payload)
-            .execute(&mut *tx)
-            .await?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO run_items (id, run_id, sequence, kind, status, payload, created_at, updated_at)
+                    VALUES ($1, $2, $3, 'command', $4, $5, now(), now())
+                    "#,
+                )
+                .bind(new_uuid_v7())
+                .bind(run_id)
+                .bind(next_seq)
+                .bind(item_status)
+                .bind(&item_payload)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
         // Only clear `runs.background_work_pending` once no other background shell items remain running
@@ -463,29 +572,189 @@ pub async fn post_internal_shell_completions(
                     "botId": payload.bot_id,
                     "shellId": payload.shell_id,
                     "exitCode": payload.exit_code,
+                    "status": status_str,
                 }),
             },
         )
         .await?;
-        tx.commit().await?;
-        state.wakeup.notify();
     }
+
+    let mut enqueued = false;
+    let mut duplicate = false;
+    let mut ignored = false;
 
     if payload.wake_bot {
-        let queue = JobQueueRepo::new(state.pool.clone());
-        let _ = queue
-            .enqueue(&EnqueueJob::new(
-                JobQueueName::BotWake,
-                json!({
-                    "botId": payload.bot_id,
-                    "reason": "shell_completion",
-                    "shellId": payload.shell_id,
-                }),
-            ))
-            .await;
+        // Also check across any run for this bot whether `AwaitShell` or stop already suppressed this shell.
+        if !suppressed_or_awaited {
+            let bot_item_suppressed: Option<bool> = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM run_items ri
+                    INNER JOIN runs r ON r.id = ri.run_id
+                    WHERE r.bot_id = $1
+                      AND ri.payload->>'shellId' = $2
+                      AND (
+                          r.status = 'cancelled'
+                          OR COALESCE((ri.payload->>'revivalSuppressed')::boolean, false) = true
+                          OR COALESCE((ri.payload->>'awaited')::boolean, false) = true
+                      )
+                )
+                "#,
+            )
+            .bind(payload.bot_id)
+            .bind(&payload.shell_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            suppressed_or_awaited = bot_item_suppressed.unwrap_or(false) || status_str == "stopped";
+        }
+
+        if suppressed_or_awaited {
+            ignored = true;
+        } else {
+            // Permanent idempotency check across ALL job statuses (`queued`, `running`, `completed`, `cancelled`, `dead`).
+            let already_enqueued: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM job_queue WHERE queue_name = 'bot-wake' AND dedupe_key = $1)",
+            )
+            .bind(&dedupe_key)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if already_enqueued {
+                duplicate = true;
+            } else {
+                let bot_active: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM bots WHERE id = $1 AND status = 'active' AND archived_at IS NULL)",
+                )
+                .bind(payload.bot_id)
+                .fetch_one(&mut *tx)
+                .await?;
+
+                let target_channel_id: Option<Uuid> =
+                    if let Some(cid) = payload.channel_id.or(run_channel_id) {
+                        sqlx::query_scalar(
+                            "SELECT id FROM channels WHERE id = $1 AND archived_at IS NULL",
+                        )
+                        .bind(cid)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                    } else {
+                        sqlx::query_scalar(
+                            r#"
+                        SELECT c.id
+                        FROM channels c
+                        INNER JOIN channel_members cm ON cm.channel_id = c.id
+                        WHERE c.kind = 'bot_dm'
+                          AND c.archived_at IS NULL
+                          AND cm.bot_id = $1
+                        ORDER BY c.created_at ASC
+                        LIMIT 1
+                        "#,
+                        )
+                        .bind(payload.bot_id)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                    };
+
+                let Some(channel_id) = target_channel_id.filter(|_| bot_active) else {
+                    tx.commit().await?;
+                    state.wakeup.notify();
+                    return Ok((
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "enqueued": false,
+                            "duplicate": false,
+                            "ignored": true,
+                        })),
+                    ));
+                };
+                {
+                    let routine_info: Option<(String, String)> =
+                        if matches!(run_origin_opt.as_deref(), Some("routine" | "automation"))
+                            && let Some(rid) = payload.run_id
+                        {
+                            sqlx::query(
+                                r#"
+                            SELECT rt.name, rt.slug
+                            FROM routine_executions re
+                            INNER JOIN routines rt ON rt.id = re.routine_id
+                            WHERE re.run_id = $1
+                            LIMIT 1
+                            "#,
+                            )
+                            .bind(rid)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            .and_then(|r| Some((r.try_get("name").ok()?, r.try_get("slug").ok()?)))
+                        } else {
+                            None
+                        };
+
+                    let prompt = botseat_core::sandbox::render_shell_revival_prompt(
+                        payload.command.as_deref(),
+                        &status_str,
+                        payload.exit_code,
+                        payload.elapsed_ms.unwrap_or(0),
+                        &output_tail,
+                        routine_info.as_ref().map(|(n, s)| (n.as_str(), s.as_str())),
+                    );
+
+                    let mut job = EnqueueJob::new(
+                        JobQueueName::BotWake,
+                        json!({
+                            "kind": "shell_completion",
+                            "botId": payload.bot_id,
+                            "channelId": channel_id,
+                            "sourceRunId": payload.run_id,
+                            "shellId": payload.shell_id,
+                            "command": payload.command,
+                            "status": status_str,
+                            "exitCode": payload.exit_code,
+                            "outputTail": output_tail,
+                            "elapsedMs": payload.elapsed_ms.unwrap_or(0),
+                            "routineOrigin": routine_info.is_some(),
+                            "prompt": prompt,
+                            "replacePrompt": true,
+                        }),
+                    );
+                    job.dedupe_key = Some(dedupe_key.clone());
+                    let inserted = JobQueueRepo::enqueue_deduped_in_tx(&mut tx, &job).await?;
+                    enqueued = inserted.is_some();
+                    duplicate = inserted.is_none();
+
+                    if enqueued && let Some(run_id) = payload.run_id {
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE run_items
+                            SET payload = COALESCE(payload, '{}'::jsonb) || '{"revivalEnqueued": true}'::jsonb,
+                                updated_at = now()
+                            WHERE run_id = $1
+                              AND payload->>'shellId' = $2
+                            "#,
+                        )
+                        .bind(run_id)
+                        .bind(&payload.shell_id)
+                        .execute(&mut *tx)
+                        .await;
+                    }
+                }
+            }
+        }
     }
 
-    Ok(Json(json!({ "ok": true })))
+    tx.commit().await?;
+    state.wakeup.notify();
+
+    Ok((
+        axum::http::StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "enqueued": enqueued,
+            "duplicate": duplicate,
+            "ignored": ignored,
+        })),
+    ))
 }
 
 #[derive(Debug, Deserialize)]

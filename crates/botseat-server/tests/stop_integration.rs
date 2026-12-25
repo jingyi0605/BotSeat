@@ -10,6 +10,7 @@ use botseat_server::{
 use common::{TestApp, response_json};
 use serde_json::json;
 use tempfile::TempDir;
+use uuid::Uuid;
 
 async fn setup_bearer_and_owner(app: &TestApp) -> (String, String) {
     execute_owner_credentials(
@@ -714,4 +715,165 @@ async fn undispatched_run_cancel_advances_group_relay_and_round_stop_handles_sta
         false,
         "backgroundWorkPending must be false once running shell item is updated to completed"
     );
+}
+
+#[tokio::test]
+async fn shell_completions_defer_while_running_deduplicate_permanently_and_ignore_cancelled() {
+    let app = TestApp::new_personal().await;
+    let (bearer, _owner_id) = setup_bearer_and_owner(&app).await;
+
+    let bot_resp = response_json(
+        app.send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v0/bots")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "name": "RevivalBot" }).to_string()))
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    let bot_id = Uuid::parse_str(bot_resp["bot"]["id"].as_str().unwrap()).unwrap();
+    let dm_id = Uuid::parse_str(bot_resp["dmChannelId"].as_str().unwrap()).unwrap();
+
+    // 1. While originating run is still `running`, wake callback defers (202 deferred: true)
+    let run_id = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, origin, status, channel_id, background_work_pending) VALUES ($1, $2, 'user', 'running', $3, true)",
+    )
+    .bind(run_id)
+    .bind(bot_id)
+    .bind(dm_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO run_items (id, run_id, sequence, kind, status, payload) VALUES ($1, $2, 1, 'command', 'running', $3)",
+    )
+    .bind(new_uuid_v7())
+    .bind(run_id)
+    .bind(json!({"shellId": "sh-defer-1", "background": true}))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let payload = json!({
+        "runId": run_id,
+        "botId": bot_id,
+        "channelId": dm_id,
+        "shellId": "sh-defer-1",
+        "command": "sleep 2 && echo ok",
+        "status": "completed",
+        "exitCode": 0,
+        "outputTail": "ok",
+        "elapsedMs": 2000,
+        "wakeBot": true
+    });
+    let defer_resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/shell-completions")
+                .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(defer_resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(response_json(defer_resp).await["deferred"], true);
+
+    // 2. Once run completes, first callback enqueues exactly 1 wake; second callback is duplicate
+    sqlx::query("UPDATE runs SET status = 'completed', completed_at = now() WHERE id = $1")
+        .bind(run_id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let first_ok = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/shell-completions")
+                .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(first_ok.status(), StatusCode::OK);
+    let first_body = response_json(first_ok).await;
+    assert_eq!(first_body["enqueued"], true);
+    assert_eq!(first_body["duplicate"], false);
+
+    // Mark the wake job completed in DB, then retry the same completion -> MUST STILL be duplicate!
+    sqlx::query("UPDATE job_queue SET status = 'completed' WHERE queue_name = 'bot-wake' AND payload->>'shellId' = 'sh-defer-1'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let second_dup = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/shell-completions")
+                .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(second_dup.status(), StatusCode::OK);
+    let second_body = response_json(second_dup).await;
+    assert_eq!(second_body["enqueued"], false);
+    assert_eq!(second_body["duplicate"], true);
+
+    let wake_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'shellId' = 'sh-defer-1'",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(wake_rows, 1);
+
+    // 3. Cancelled run ignores completion callback with zero wake jobs
+    let cancelled_run = new_uuid_v7();
+    sqlx::query(
+        "INSERT INTO runs (id, bot_id, origin, status, channel_id, background_work_pending) VALUES ($1, $2, 'user', 'cancelled', $3, true)",
+    )
+    .bind(cancelled_run)
+    .bind(bot_id)
+    .bind(dm_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let ign_resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/shell-completions")
+                .header(header::AUTHORIZATION, "Bearer test-control-token-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "runId": cancelled_run,
+                        "botId": bot_id,
+                        "channelId": dm_id,
+                        "shellId": "sh-cancelled-1",
+                        "status": "completed",
+                        "exitCode": 0,
+                        "outputTail": "late",
+                        "wakeBot": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(ign_resp.status(), StatusCode::OK);
+    let ign_body = response_json(ign_resp).await;
+    assert_eq!(ign_body["ignored"], true);
+    assert_eq!(ign_body["enqueued"], false);
 }

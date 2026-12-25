@@ -15,7 +15,10 @@ use crate::auth::AuthContext;
 use crate::computer_client::TurnCancelOutcome;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::stop::{clear_run_cancel_pending, resolve_computer_base_url, stop_subagents_recursive};
+use crate::stop::{
+    clear_run_cancel_pending, resolve_computer_target, stop_subagents_recursive,
+    suppress_background_shells_in_tx,
+};
 
 const BRANCHES_PAGE_SIZE: i64 = 40;
 
@@ -200,6 +203,8 @@ pub async fn stop_channel_branch(
         .execute(&mut *tx)
         .await?;
 
+        suppress_background_shells_in_tx(&mut tx, &run_ids, None, true).await?;
+
         EventLogRepo::append_in_tx(
             &mut tx,
             &NewEvent {
@@ -220,16 +225,29 @@ pub async fn stop_channel_branch(
     // 2. Cancel runs on their target computers, stop nested subagents, and stop background shells
     let mut incomplete_err: Option<String> = None;
     for (run_id, bot_id, target_comp, _) in &runs {
-        if let Some(url) = resolve_computer_base_url(state, *target_comp, *bot_id).await {
-            if let TurnCancelOutcome::TransportError(err) =
-                state.computer.cancel_turn(&url, *run_id).await
+        if let Some(target) = resolve_computer_target(state, *target_comp, *bot_id).await {
+            if let TurnCancelOutcome::TransportError(err) = state
+                .computer
+                .cancel_turn_with_auth(
+                    &target.base_url,
+                    target.control_token.as_deref(),
+                    target.control_epoch,
+                    *run_id,
+                )
+                .await
                 && incomplete_err.is_none()
             {
                 incomplete_err = Some(err);
             }
             if let Err(err) = state
                 .computer
-                .stop_background_shells(&url, *bot_id, &[*run_id])
+                .stop_background_shells_with_auth(
+                    &target.base_url,
+                    target.control_token.as_deref(),
+                    target.control_epoch,
+                    *bot_id,
+                    &[*run_id],
+                )
                 .await
                 && incomplete_err.is_none()
             {
@@ -309,6 +327,20 @@ pub async fn stop_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> Api
         .collect();
     let all_run_ids: Vec<Uuid> = runs.iter().map(|(id, _, _)| *id).collect();
 
+    // Capture computers of any runs with pending background shells BEFORE the transaction clears them.
+    let pending_bg_computer_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT target_computer_id
+        FROM runs
+        WHERE bot_id = $1
+          AND target_computer_id IS NOT NULL
+          AND background_work_pending = true
+        "#,
+    )
+    .bind(bot_id)
+    .fetch_all(&state.pool)
+    .await?;
+
     // Also include parent_run_ids of any active or cancel-pending subagents belonging to this bot
     let extra_sub_parents: Vec<Uuid> = sqlx::query_scalar(
         r#"
@@ -376,6 +408,8 @@ pub async fn stop_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> Api
         .execute(&mut *tx)
         .await?;
 
+        suppress_background_shells_in_tx(&mut tx, &active_run_ids, Some(bot_id), true).await?;
+
         sqlx::query("DELETE FROM bot_run_leases WHERE bot_id = $1")
             .bind(bot_id)
             .execute(&mut *tx)
@@ -401,9 +435,22 @@ pub async fn stop_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> Api
     }
 
     let mut incomplete_err: Option<String> = None;
+    let mut bg_targets: Vec<crate::stop::ComputerTarget> = Vec::new();
     for (run_id, target_comp, _) in &runs {
-        if let Some(url) = resolve_computer_base_url(state, *target_comp, bot_id).await {
-            match state.computer.cancel_turn(&url, *run_id).await {
+        if let Some(target) = resolve_computer_target(state, *target_comp, bot_id).await {
+            if !bg_targets.iter().any(|t| t.base_url == target.base_url) {
+                bg_targets.push(target.clone());
+            }
+            match state
+                .computer
+                .cancel_turn_with_auth(
+                    &target.base_url,
+                    target.control_token.as_deref(),
+                    target.control_epoch,
+                    *run_id,
+                )
+                .await
+            {
                 TurnCancelOutcome::TransportError(err) => {
                     if incomplete_err.is_none() {
                         incomplete_err = Some(err);
@@ -416,6 +463,33 @@ pub async fn stop_bot(state: &AppState, auth: &AuthContext, bot_id: Uuid) -> Api
         } else {
             let _ = clear_run_cancel_pending(&state.pool, *run_id).await;
         }
+    }
+    // Include computers from completed runs that still had pending background shells plus the default computer.
+    for bg_comp_id in pending_bg_computer_ids {
+        if let Some(target) = resolve_computer_target(state, Some(bg_comp_id), bot_id).await
+            && !bg_targets.iter().any(|t| t.base_url == target.base_url)
+        {
+            bg_targets.push(target);
+        }
+    }
+    if let Some(default_target) = resolve_computer_target(state, None, bot_id).await
+        && !bg_targets
+            .iter()
+            .any(|t| t.base_url == default_target.base_url)
+    {
+        bg_targets.push(default_target);
+    }
+    for target in &bg_targets {
+        let _ = state
+            .computer
+            .stop_background_shells_with_auth(
+                &target.base_url,
+                target.control_token.as_deref(),
+                target.control_epoch,
+                bot_id,
+                &[],
+            )
+            .await;
     }
 
     let mut sub_roots = all_run_ids;

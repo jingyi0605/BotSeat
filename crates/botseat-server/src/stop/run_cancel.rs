@@ -16,8 +16,8 @@ use crate::computer_client::TurnCancelOutcome;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::stop::{
-    clear_run_cancel_pending, compute_background_work_pending, resolve_computer_base_url,
-    stop_subagents_recursive,
+    clear_run_cancel_pending, compute_background_work_pending, resolve_computer_target,
+    stop_subagents_recursive, suppress_background_shells_in_tx,
 };
 
 /// `POST /api/v0/runs/:id/cancel`
@@ -50,8 +50,8 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
     let first_stop = matches!(status.as_str(), "queued" | "running");
     let needs_transport =
         status == "running" || (status == "cancelled" && cancel_transport_pending);
-    let computer_url = if needs_transport {
-        resolve_computer_base_url(state, target_computer_id, bot_id).await
+    let computer_target = if needs_transport {
+        resolve_computer_target(state, target_computer_id, bot_id).await
     } else {
         None
     };
@@ -80,7 +80,7 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
                 "#,
             )
             .bind(run_id)
-            .bind(computer_url.is_some())
+            .bind(computer_target.is_some())
             .bind(&status)
             .execute(&mut *tx)
             .await?;
@@ -93,6 +93,7 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
                 return Ok(json!({"ok": true, "status": actual, "stale": true}));
             }
             cancel_pending_jobs_for_run(&mut tx, run_id).await?;
+            suppress_background_shells_in_tx(&mut tx, &[run_id], None, false).await?;
             EventLogRepo::append_in_tx(
                 &mut tx,
                 &NewEvent {
@@ -107,11 +108,27 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
         state.wakeup.notify();
     }
 
-    if let Some(url) = computer_url {
-        let mut outcome = state.computer.cancel_turn(&url, run_id).await;
+    if let Some(target) = computer_target {
+        let mut outcome = state
+            .computer
+            .cancel_turn_with_auth(
+                &target.base_url,
+                target.control_token.as_deref(),
+                target.control_epoch,
+                run_id,
+            )
+            .await;
         if first_stop && matches!(outcome, TurnCancelOutcome::NotDispatched) {
             // Cover a dispatch that was already in flight when the fence landed.
-            outcome = state.computer.cancel_turn(&url, run_id).await;
+            outcome = state
+                .computer
+                .cancel_turn_with_auth(
+                    &target.base_url,
+                    target.control_token.as_deref(),
+                    target.control_epoch,
+                    run_id,
+                )
+                .await;
         }
         if let TurnCancelOutcome::TransportError(err) = outcome {
             return Err(ApiError::unavailable(
@@ -119,6 +136,16 @@ pub async fn cancel_run(state: &AppState, auth: &AuthContext, run_id: Uuid) -> A
                 format!("Failed to cancel active turn on computer: {err}"),
             ));
         }
+        let _ = state
+            .computer
+            .stop_background_shells_with_auth(
+                &target.base_url,
+                target.control_token.as_deref(),
+                target.control_epoch,
+                bot_id,
+                &[run_id],
+            )
+            .await;
         clear_run_cancel_pending(&state.pool, run_id).await?;
     }
     let final_status = if first_stop {
