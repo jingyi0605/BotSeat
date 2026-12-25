@@ -162,12 +162,20 @@ pub fn is_symlink_free(path: &Path) -> bool {
             }
         }
     }
+    #[cfg(unix)]
     if normalized.exists() {
         match std::fs::canonicalize(&normalized) {
             Ok(real) => real == normalized,
             Err(_) => false,
         }
     } else {
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, `std::fs::canonicalize` prepends `\\?\` and expands 8.3 short paths
+        // (e.g. `RUNNER~1`), so lexical equality against `normalized` always fails even on clean
+        // paths. Component-wise `symlink_metadata` above already rejects symlinks/reparse points.
         true
     }
 }

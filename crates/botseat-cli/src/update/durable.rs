@@ -224,13 +224,13 @@ impl UpdateJournal {
     }
 
     fn persist_and_record(&mut self) -> CliResult<()> {
+        let ev = self.state.to_progress_event();
+        let raw_json = serde_json::to_string(&ev)?;
+        append_line_0600(&self.paths.update_events_file(), &raw_json)?;
         write_atomic_0600(
             &self.paths.update_state_file(),
             &serde_json::to_vec_pretty(&self.state)?,
         )?;
-        let ev = self.state.to_progress_event();
-        let raw_json = serde_json::to_string(&ev)?;
-        append_line_0600(&self.paths.update_events_file(), &raw_json)?;
         if self.json_progress {
             let line = format_update_progress_line(&ev);
             if self.stream_stdout {
@@ -299,9 +299,33 @@ pub async fn follow_update_job(
         {
             match state.status {
                 UpdateJobStatus::Complete => {
+                    let tail = replay_update_events(paths, job_id, last_seq)?;
+                    for ev in tail {
+                        let line = if json_progress {
+                            format_update_progress_line(&ev)
+                        } else {
+                            format!("[{}] {}", ev.phase.as_str(), ev.message)
+                        };
+                        if stream_to_stdout {
+                            emit_stdout_line_flushed(&line);
+                        }
+                        collected.push(line);
+                    }
                     return Ok((state, collected));
                 }
                 UpdateJobStatus::Error => {
+                    let tail = replay_update_events(paths, job_id, last_seq)?;
+                    for ev in tail {
+                        let line = if json_progress {
+                            format_update_progress_line(&ev)
+                        } else {
+                            format!("[{}] {}", ev.phase.as_str(), ev.message)
+                        };
+                        if stream_to_stdout {
+                            emit_stdout_line_flushed(&line);
+                        }
+                        collected.push(line);
+                    }
                     return Err(CliError::unknown(state.message));
                 }
                 UpdateJobStatus::Running => {

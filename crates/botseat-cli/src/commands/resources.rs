@@ -136,9 +136,10 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
 
             let new_engine_mem = match engine_memory {
                 Some(s) => parse_memory_size(s)?,
-                None => current_engine_mem,
+                None => current_engine_mem.min(host.memory_bytes),
             };
-            let new_engine_cpu = engine_cpu.unwrap_or(current_engine_cpu);
+            let new_engine_cpu =
+                engine_cpu.unwrap_or_else(|| current_engine_cpu.min(host.cpu_cores));
             let new_computer_mem = match computer_memory {
                 Some(s) => parse_memory_size(s)?,
                 None => current_computer_mem,
