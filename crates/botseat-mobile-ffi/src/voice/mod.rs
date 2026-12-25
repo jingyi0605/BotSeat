@@ -309,7 +309,7 @@ impl Drop for MobileOpusDecoder {
 /// - `tail` and `observed_flush_epoch` are mutated ONLY by the single consumer (`read`).
 /// - Any thread may call `request_flush()` to bump `flush_epoch`; the consumer observes the
 ///   new epoch on its next `read()` and safely advances `tail = head` without racing.
-pub struct SpscPcmRing {
+pub(crate) struct SpscPcmRing {
     buf: Box<[std::cell::UnsafeCell<i16>]>,
     mask: usize,
     head: AtomicUsize,
@@ -396,14 +396,14 @@ impl SpscPcmRing {
     }
 }
 
-pub struct VoiceAudioRingPair {
-    pub uplink_48k: SpscPcmRing,
-    pub downlink_24k: SpscPcmRing,
-    pub closed: AtomicBool,
+pub(crate) struct VoiceAudioRingPair {
+    pub(crate) uplink_48k: SpscPcmRing,
+    pub(crate) downlink_24k: SpscPcmRing,
+    pub(crate) closed: AtomicBool,
 }
 
 impl VoiceAudioRingPair {
-    pub fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             uplink_48k: SpscPcmRing::with_power_of_two_capacity(RING_CAPACITY_UPLINK),
             downlink_24k: SpscPcmRing::with_power_of_two_capacity(RING_CAPACITY_DOWNLINK),
@@ -439,7 +439,7 @@ static RING_SLOTS: [LockFreeRingSlot; MAX_RING_SLOTS] =
 static NEXT_RING_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Registers `pair` in a fixed lock-free slot table. Returns `0` only if all 64 slots are active.
-pub fn register_audio_ring(pair: Arc<VoiceAudioRingPair>) -> u64 {
+pub(crate) fn register_audio_ring(pair: Arc<VoiceAudioRingPair>) -> u64 {
     let raw = Arc::into_raw(pair) as *mut VoiceAudioRingPair;
     for (idx, slot) in RING_SLOTS.iter().enumerate() {
         if slot
@@ -456,8 +456,9 @@ pub fn register_audio_ring(pair: Arc<VoiceAudioRingPair>) -> u64 {
                 handle
             };
             slot.ptr.store(raw, Ordering::Release);
-            slot.in_flight.store(0, Ordering::Release);
-            slot.handle.store(handle, Ordering::Release);
+            // Never reset `in_flight` via store(0): stale callbacks may still be
+            // finishing their paired fetch_add(1)/fetch_sub(1) on this slot.
+            slot.handle.store(handle, Ordering::SeqCst);
             return handle;
         }
     }
@@ -483,8 +484,13 @@ where
     if slot.handle.load(Ordering::Acquire) != handle {
         return default;
     }
-    let prev = slot.in_flight.fetch_add(1, Ordering::AcqRel);
-    if (prev & CLOSING_BIT) != 0 || slot.handle.load(Ordering::Acquire) != handle {
+    // SeqCst Dekker pair with `botseat_voice_ring_release`:
+    //   callback: fetch_add(in_flight, SeqCst) -> load(handle, SeqCst)
+    //   release:  CAS(handle -> HANDLE_RELEASING, SeqCst) -> fetch_or(in_flight, CLOSING_BIT, SeqCst)
+    // Guarantees that either release observes our in-flight count before draining,
+    // or we observe handle != expected / CLOSING_BIT and exit before reading `ptr`.
+    let prev = slot.in_flight.fetch_add(1, Ordering::SeqCst);
+    if (prev & CLOSING_BIT) != 0 || slot.handle.load(Ordering::SeqCst) != handle {
         slot.in_flight.fetch_sub(1, Ordering::Release);
         return default;
     }
@@ -565,14 +571,14 @@ pub extern "C" fn botseat_voice_ring_release(ring_handle: u64) {
             .compare_exchange(
                 ring_handle,
                 HANDLE_RELEASING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
             .is_err()
         {
             return;
         }
-        slot.in_flight.fetch_or(CLOSING_BIT, Ordering::AcqRel);
+        slot.in_flight.fetch_or(CLOSING_BIT, Ordering::SeqCst);
         let ptr = slot.ptr.load(Ordering::Acquire);
         if !ptr.is_null() {
             unsafe {
@@ -585,13 +591,15 @@ pub extern "C" fn botseat_voice_ring_release(ring_handle: u64) {
             std::thread::yield_now();
         }
         let raw = slot.ptr.swap(ptr::null_mut(), Ordering::AcqRel);
-        slot.in_flight.store(0, Ordering::Release);
-        slot.handle.store(0, Ordering::Release);
         if !raw.is_null() {
             unsafe {
                 drop(Arc::from_raw(raw));
             }
         }
+        // Clear ONLY CLOSING_BIT (never store(0)) before releasing handle=0 so late
+        // callbacks' paired fetch_add(1)/fetch_sub(1) can never underflow.
+        slot.in_flight.fetch_and(!CLOSING_BIT, Ordering::AcqRel);
+        slot.handle.store(0, Ordering::Release);
     }));
 }
 
@@ -1085,11 +1093,18 @@ async fn run_voice_ws_loop(
             input_mode: Some(initial_input_mode),
         },
     ) {
-        if ws_write
-            .send(WsMessage::Text(hello_txt.into()))
-            .await
-            .is_err()
-        {
+        if let Err(err) = ws_write.send(WsMessage::Text(hello_txt.into())).await {
+            let _ = events_tx.send(LiveVoiceEvent {
+                session_id,
+                state: "error".to_owned(),
+                uplink_rms: 0.0,
+                downlink_rms: 0.0,
+                generation: 0,
+                speaker_bot_id: None,
+                transcript_text: None,
+                is_final_transcript: false,
+                error_message: Some(format!("Voice handshake send failed: {err}")),
+            });
             return;
         }
     }
@@ -1225,8 +1240,36 @@ async fn run_voice_ws_loop(
                 }
             }
             maybe_msg = ws_read.next() => {
-                let Some(Ok(msg)) = maybe_msg else {
-                    break;
+                let msg = match maybe_msg {
+                    Some(Ok(m)) => m,
+                    Some(Err(err)) => {
+                        let _ = events_tx.send(LiveVoiceEvent {
+                            session_id: session_id.clone(),
+                            state: "error".to_owned(),
+                            uplink_rms: 0.0,
+                            downlink_rms: 0.0,
+                            generation: current_downlink_generation.load(Ordering::Acquire),
+                            speaker_bot_id: None,
+                            transcript_text: None,
+                            is_final_transcript: false,
+                            error_message: Some(format!("Voice WebSocket error: {err}")),
+                        });
+                        break;
+                    }
+                    None => {
+                        let _ = events_tx.send(LiveVoiceEvent {
+                            session_id: session_id.clone(),
+                            state: "error".to_owned(),
+                            uplink_rms: 0.0,
+                            downlink_rms: 0.0,
+                            generation: current_downlink_generation.load(Ordering::Acquire),
+                            speaker_bot_id: None,
+                            transcript_text: None,
+                            is_final_transcript: false,
+                            error_message: Some("Voice WebSocket closed unexpectedly".to_owned()),
+                        });
+                        break;
+                    }
                 };
                 match msg {
                     WsMessage::Binary(bytes) => {
@@ -1420,7 +1463,38 @@ async fn run_voice_ws_loop(
                             }
                         }
                     }
-                    WsMessage::Close(_) => break,
+                    WsMessage::Close(frame) => {
+                        let (state, error_message) = match frame {
+                            Some(cf)
+                                if !matches!(
+                                    cf.code,
+                                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal
+                                        | tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away
+                                ) =>
+                            {
+                                let reason = cf.reason.to_string();
+                                let msg = if reason.is_empty() {
+                                    format!("Voice WebSocket closed ({})", cf.code)
+                                } else {
+                                    format!("Voice WebSocket closed ({}): {reason}", cf.code)
+                                };
+                                ("error".to_owned(), Some(msg))
+                            }
+                            _ => ("ended".to_owned(), None),
+                        };
+                        let _ = events_tx.send(LiveVoiceEvent {
+                            session_id: session_id.clone(),
+                            state,
+                            uplink_rms: 0.0,
+                            downlink_rms: 0.0,
+                            generation: current_downlink_generation.load(Ordering::Acquire),
+                            speaker_bot_id: None,
+                            transcript_text: None,
+                            is_final_transcript: false,
+                            error_message,
+                        });
+                        break;
+                    }
                     _ => {}
                 }
             }
@@ -1833,5 +1907,308 @@ mod tests {
         assert!(uplink_ok, "must send uplink Opus frames after Ready");
         assert!(ack_ok, "must send playback.ack for downlink frames");
         assert!(barge_in_ok, "must send CancelTurn on barge-in");
+    }
+
+    #[test]
+    fn c_abi_ring_slot_concurrent_register_release_and_io_stress() {
+        // Multi-threaded C-ABI stress test for LockFreeRingSlot:
+        // - Control thread loops register_audio_ring + botseat_voice_ring_release on the same slot.
+        // - Sole uplink writer thread hammers botseat_voice_ring_write_uplink.
+        // - Sole downlink reader thread hammers botseat_voice_ring_read_downlink.
+        // - Stale-handle threads hammer previously-released handles targeting the same slot index.
+        // Guarded by a hard 10s watchdog so any deadlock / CLOSING_BIT livelock fails immediately.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let active_handle = Arc::new(AtomicU64::new(0));
+            let stale_handle = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut touched_slots = Vec::new();
+
+            let h_up = Arc::clone(&active_handle);
+            let s_up = Arc::clone(&stop);
+            let uplink_writer = std::thread::spawn(move || {
+                let samples: [i16; 32] = std::array::from_fn(|i| (i as i16 + 1) * 7);
+                while !s_up.load(Ordering::Acquire) {
+                    let h = h_up.load(Ordering::Acquire);
+                    if h != 0 {
+                        let _ = unsafe {
+                            botseat_voice_ring_write_uplink(h, samples.as_ptr(), samples.len())
+                        };
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            let h_down = Arc::clone(&active_handle);
+            let s_down = Arc::clone(&stop);
+            let downlink_reader = std::thread::spawn(move || {
+                let mut out = [0i16; 32];
+                while !s_down.load(Ordering::Acquire) {
+                    let h = h_down.load(Ordering::Acquire);
+                    if h != 0 {
+                        let n = unsafe {
+                            botseat_voice_ring_read_downlink(h, out.as_mut_ptr(), out.len())
+                        };
+                        assert!(n <= out.len());
+                        // Underrun tail must always be zero-filled.
+                        assert!(out[n..].iter().all(|&v| v == 0));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            let stale_threads: Vec<_> = (0..2)
+                .map(|_| {
+                    let sh = Arc::clone(&stale_handle);
+                    let st = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        let mut out = [0i16; 16];
+                        while !st.load(Ordering::Acquire) {
+                            let h = sh.load(Ordering::Acquire);
+                            if h != 0 {
+                                let n = unsafe {
+                                    botseat_voice_ring_read_downlink(h, out.as_mut_ptr(), out.len())
+                                };
+                                assert_eq!(n, 0, "stale handle must never read samples");
+                                assert!(out.iter().all(|&v| v == 0));
+                            } else {
+                                std::thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            for cycle in 0..300u32 {
+                let pair = VoiceAudioRingPair::new();
+                // Pre-populate downlink with deterministic ascending values so reader exercises live reads.
+                let seed: Vec<i16> = (1..=64)
+                    .map(|k| ((cycle as i16) & 0x7F) * 100 + k)
+                    .collect();
+                pair.downlink_24k.write(&seed);
+
+                let h = register_audio_ring(Arc::clone(&pair));
+                assert_ne!(h, 0, "slot table unexpectedly exhausted at cycle {cycle}");
+                let idx = (h & SLOT_INDEX_MASK) as usize;
+                if !touched_slots.contains(&idx) {
+                    touched_slots.push(idx);
+                }
+
+                active_handle.store(h, Ordering::Release);
+                // Let audio callbacks run concurrently with this slot handle.
+                for _ in 0..8 {
+                    std::thread::yield_now();
+                }
+
+                // Release while callbacks are still actively calling with `h`!
+                botseat_voice_ring_release(h);
+                active_handle.store(0, Ordering::Release);
+                stale_handle.store(h, Ordering::Release);
+            }
+
+            stop.store(true, Ordering::Release);
+            uplink_writer.join().unwrap();
+            downlink_reader.join().unwrap();
+            for t in stale_threads {
+                t.join().unwrap();
+            }
+
+            // Every touched slot must have zero in_flight (no underflow, no lingering CLOSING_BIT)
+            // and handle == 0.
+            for idx in touched_slots {
+                let in_flight = RING_SLOTS[idx].in_flight.load(Ordering::SeqCst);
+                let handle = RING_SLOTS[idx].handle.load(Ordering::SeqCst);
+                if in_flight != 0 || handle != 0 {
+                    let _ = done_tx.send(Err(format!(
+                        "slot {idx} corrupted after stress: in_flight={in_flight:#x}, handle={handle:#x}"
+                    )));
+                    return;
+                }
+            }
+            let _ = done_tx.send(Ok(()));
+        });
+
+        match done_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => panic!("{msg}"),
+            Err(_) => panic!(
+                "c_abi_ring_slot_concurrent_register_release_and_io_stress timed out (possible deadlock/underflow)"
+            ),
+        }
+    }
+
+    #[test]
+    fn c_abi_ring_sample_order_and_flush_content_integrity() {
+        let pair = VoiceAudioRingPair::new();
+        let handle = register_audio_ring(Arc::clone(&pair));
+        assert_ne!(handle, 0);
+
+        // Verify strict monotonic sample content & ordering across C-ABI write + concurrent flush + read.
+        let done = Arc::new(AtomicBool::new(false));
+        let total_samples: i16 = 4000;
+
+        let d_prod = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let mut next: i16 = 1;
+            let mut chunk = [0i16; 16];
+            while next <= total_samples {
+                let count = ((total_samples - next + 1) as usize).min(chunk.len());
+                for (i, slot) in chunk[..count].iter_mut().enumerate() {
+                    *slot = next + i as i16;
+                }
+                let mut offset = 0;
+                while offset < count {
+                    let written = unsafe {
+                        botseat_voice_ring_write_uplink(
+                            handle,
+                            chunk[offset..count].as_ptr(),
+                            count - offset,
+                        )
+                    };
+                    offset += written;
+                    if written == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                next += count as i16;
+            }
+            d_prod.store(true, Ordering::Release);
+        });
+
+        let pair_flush = Arc::clone(&pair);
+        let d_flush = Arc::clone(&done);
+        let flusher = std::thread::spawn(move || {
+            let mut flushes = 0usize;
+            while !d_flush.load(Ordering::Acquire) {
+                if flushes % 17 == 0 {
+                    pair_flush.uplink_48k.request_flush();
+                }
+                flushes += 1;
+                std::thread::yield_now();
+            }
+        });
+
+        let pair_cons = Arc::clone(&pair);
+        let d_cons = Arc::clone(&done);
+        let consumer = std::thread::spawn(move || {
+            let mut out = [0i16; 24];
+            let mut last_seen: i16 = 0;
+            let mut read_count = 0usize;
+            while !d_cons.load(Ordering::Acquire) || pair_cons.uplink_48k.available() > 0 {
+                let n = pair_cons.uplink_48k.read(&mut out);
+                for &val in &out[..n] {
+                    assert!(
+                        val > last_seen && val <= total_samples,
+                        "sample order/content corrupted: prev={last_seen}, got={val}"
+                    );
+                    last_seen = val;
+                    read_count += 1;
+                }
+            }
+            read_count
+        });
+
+        producer.join().unwrap();
+        flusher.join().unwrap();
+        let read_count = consumer.join().unwrap();
+        assert!(
+            read_count > 0,
+            "consumer should observe valid ordered samples"
+        );
+
+        // Verify downlink C-ABI read preserves exact sample contents + zero-fills underrun tail.
+        let expected: Vec<i16> = (100..120).collect();
+        assert_eq!(pair.downlink_24k.write(&expected), expected.len());
+        let mut out = [999i16; 32];
+        let n = unsafe { botseat_voice_ring_read_downlink(handle, out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, expected.len());
+        assert_eq!(&out[..n], &expected[..]);
+        assert!(out[n..].iter().all(|&v| v == 0));
+
+        let idx = (handle & SLOT_INDEX_MASK) as usize;
+        botseat_voice_ring_release(handle);
+        assert_eq!(RING_SLOTS[idx].in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn voice_ws_loop_emits_terminal_event_on_unexpected_close() {
+        use botseat_core::voice::VoiceAudioConfig;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session_id = "sess-unexpected-close".to_owned();
+        let server_sid = session_id.clone();
+
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_hdr_async(tcp, |_req: &Request, mut resp: Response| {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", VOICE_SUBPROTOCOL.parse().unwrap());
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let (mut tx, mut rx) = ws.split();
+            if let Some(Ok(WsMessage::Text(_))) = rx.next().await {
+                let ready = VoiceServerEnvelope::new(
+                    &server_sid,
+                    1,
+                    VoiceServerPayload::Ready {
+                        input: VoiceAudioConfig::default_input(),
+                        output: VoiceAudioConfig::default_output(),
+                        echo_cancellation: true,
+                        features: None,
+                        input_mode: Some(VoiceInputMode::Open),
+                        vad_mode: None,
+                        vad_fallback_reason: None,
+                    },
+                );
+                let _ = tx
+                    .send(WsMessage::Text(
+                        serde_json::to_string(&ready).unwrap().into(),
+                    ))
+                    .await;
+            }
+            // Drop socket abruptly without sending Ended so client must emit terminal error/ended.
+            drop(tx);
+            drop(rx);
+        });
+
+        let ring = VoiceAudioRingPair::new();
+        let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let cur_gen = Arc::new(AtomicU32::new(0));
+        let stopped_gen = Arc::new(AtomicU32::new(0));
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let cancel = CancellationToken::new();
+
+        run_voice_ws_loop(
+            session_id,
+            format!("ws://{addr}/stream"),
+            vec![VOICE_SUBPROTOCOL.to_owned()],
+            VoiceInputMode::Open,
+            ring,
+            ctrl_rx,
+            cur_gen,
+            stopped_gen,
+            events_tx,
+            cancel,
+        )
+        .await;
+
+        let mut saw_terminal = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if ev.state == "error" || ev.state == "ended" {
+                saw_terminal = true;
+            }
+        }
+        assert!(
+            saw_terminal,
+            "unexpected WS close/EOF must emit a terminal error or ended event"
+        );
     }
 }

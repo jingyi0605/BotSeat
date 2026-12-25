@@ -62,10 +62,17 @@ fn is_loopback_host(url: &Url) -> bool {
 }
 
 /// Validate OAuth 2.1 `authorizationEndpoint`: strictly `https://` (allowing `http://` only
-/// for loopback hosts during local testing) to block `javascript:`/`file:`/downgrade attacks.
+/// for loopback hosts during local testing) with no URL userinfo to block
+/// `javascript:`/`file:`/userinfo-spoofing/downgrade attacks.
 pub(crate) fn validate_oauth_authorization_endpoint(raw: &str) -> Result<Url, ApiError> {
     let url = Url::parse(raw.trim())
         .map_err(|e| ApiError::bad_request("invalid_oauth_endpoint", e.to_string()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_oauth_endpoint",
+            "OAuth authorizationEndpoint must not contain URL userinfo",
+        ));
+    }
     match url.scheme() {
         "https" if url.host().is_some() => Ok(url),
         "http" if is_loopback_host(&url) => Ok(url),
@@ -77,10 +84,17 @@ pub(crate) fn validate_oauth_authorization_endpoint(raw: &str) -> Result<Url, Ap
 }
 
 /// Validate OAuth 2.1 `redirectUri` against a strict scheme allowlist:
-/// `https://`, `botseat://`, or `http://` loopback (`localhost` / `127.0.0.1` / `[::1]`).
+/// `https://`, `botseat://`, or `http://` loopback (`localhost` / `127.0.0.1` / `[::1]`),
+/// rejecting any embedded URL userinfo.
 pub(crate) fn validate_oauth_redirect_uri(raw: &str) -> Result<Url, ApiError> {
     let url = Url::parse(raw.trim())
         .map_err(|e| ApiError::bad_request("invalid_oauth_redirect_uri", e.to_string()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_oauth_redirect_uri",
+            "OAuth redirectUri must not contain URL userinfo",
+        ));
+    }
     match url.scheme() {
         "https" if url.host().is_some() => Ok(url),
         "botseat" => Ok(url),
@@ -1635,6 +1649,9 @@ mod oauth_validation_tests {
 
         for bad in [
             "http://evil.example.com/auth",
+            "https://accounts.google.com@evil.example.com/auth",
+            "https://user:pass@accounts.google.com/auth",
+            "http://user@127.0.0.1:9000/auth",
             "javascript:alert(1)",
             "file:///etc/passwd",
             "data:text/html,hi",
@@ -1650,13 +1667,20 @@ mod oauth_validation_tests {
 
     #[test]
     fn redirect_uri_enforces_strict_scheme_allowlist() {
-        assert!(validate_oauth_redirect_uri("https://botseat.example.com/oauth/callback").is_ok());
+        assert!(
+            validate_oauth_redirect_uri("https://botseat.example.com/api/v0/plugin-oauth/callback")
+                .is_ok()
+        );
         assert!(validate_oauth_redirect_uri("botseat://app/v1/oauth/callback").is_ok());
         assert!(validate_oauth_redirect_uri("http://127.0.0.1:8787/callback").is_ok());
         assert!(validate_oauth_redirect_uri("http://localhost:8787/callback").is_ok());
 
         for bad in [
             "http://evil.example.com/callback",
+            "https://trusted.example.com@evil.example.com/callback",
+            "https://user:pass@botseat.example.com/api/v0/plugin-oauth/callback",
+            "http://user@127.0.0.1:8787/callback",
+            "botseat://user@app/v1/oauth/callback",
             "javascript:alert(1)",
             "file:///tmp/cb",
             "intent://evil",
@@ -1668,5 +1692,14 @@ mod oauth_validation_tests {
                 "must reject redirectUri: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn mobile_oauth_callback_request_contract_deserializes() {
+        let req: OAuthCallbackRequest =
+            serde_json::from_str(r#"{"state":"st-abc1234567890123","code":"auth-code-xyz"}"#)
+                .expect("mobile OAuth callback JSON must deserialize");
+        assert_eq!(req.state, "st-abc1234567890123");
+        assert_eq!(req.code, "auth-code-xyz");
     }
 }

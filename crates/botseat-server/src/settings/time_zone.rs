@@ -232,3 +232,33 @@ pub async fn patch_time_zone(
 
     Ok(Json(format_tz_view(Some(&saved.value))))
 }
+
+#[cfg(test)]
+mod time_zone_contract_tests {
+    use super::*;
+
+    #[test]
+    fn mobile_patch_time_zone_contract_deserializes() {
+        let req: PatchTimeZoneRequest =
+            serde_json::from_str(r#"{"overrideTimeZone":"Asia/Shanghai"}"#)
+                .expect("mobile overrideTimeZone JSON must deserialize");
+        assert_eq!(
+            req.override_time_zone,
+            Some(Some("Asia/Shanghai".to_owned()))
+        );
+        assert_eq!(req.detected_time_zone, None);
+
+        let cleared: PatchTimeZoneRequest = serde_json::from_str(r#"{"overrideTimeZone":null}"#)
+            .expect("clearing overrideTimeZone must deserialize");
+        assert_eq!(cleared.override_time_zone, Some(None));
+
+        let detected: PatchTimeZoneRequest =
+            serde_json::from_str(r#"{"detectedTimeZone":"America/New_York"}"#)
+                .expect("detectedTimeZone JSON must deserialize");
+        assert_eq!(
+            detected.detected_time_zone.as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(detected.override_time_zone, None);
+    }
+}
