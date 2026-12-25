@@ -106,7 +106,7 @@
 ## 成功定义
 
 - 纯 Rust Bitwarden KDF（PBKDF2 + Argon2id）与 EncString（Type 0/2 + Per-Cipher Key + TOTP）单元测试全部通过。
-- 1Password 插件清单、技能、脚本、Connect 模式与 `op` CLI 模式测试全部通过。
+- 1Password 插件清单、技能、Connect 模式与 `op` CLI 模式测试全部通过。
 - PG17 集成测试（`scripts/test-db.sh`）覆盖 `GetCredentialProviderStatus`、`ListCredentials`、按次审批门禁、Parity 与前缀稳定性全通过。
 - 一次性本地 Vaultwarden 容器 + 真实浏览器表单登录 E2E 实机验收通过，且验证日志、事件、数据库消息与 Transcript 零明文泄漏。
 - 独立 Agent 复核（≤2 轮）通过，`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo deny check` 零警告通过，并更新 `FP-074`。

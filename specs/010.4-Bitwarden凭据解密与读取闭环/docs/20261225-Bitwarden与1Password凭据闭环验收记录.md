@@ -94,7 +94,7 @@
 
 针对独立功能复核 Round 1 提出的全部阻塞、主要、次要与合规意见，已逐项完成代码修复与自动化回归：
 
-1. **BLOCKER 1（`SecureFillLease` 单次消费与作用域绑定）**：Worker 两侧（`handle_secure_browser_fill` / `handle_secure_computer_type`）与服务端 `ResolveSecureFillRequest` 默认值统一改为 `consume = true`；`post_internal_secure_fill_resolve` 查询解析 Bot 的权威 `owner_user_id` 并强校验 `lease.owner_user_id == bot.owner_user_id`（未知 Bot 返 `403`，即使 `lease.bot_id == None` 也不得跨所有者读取）、校验 `bot_id` 与 `run_id`；新增 `POST /api/internal/secure-fill/purge` 并在轮次结束/报错/取消与连接断开/删除/重配置时清空租约。
+1. **BLOCKER 1（`SecureFillLease` 单次消费与作用域绑定）**：Worker 两侧（`handle_secure_browser_fill` / `handle_secure_computer_type`）与服务端 `ResolveSecureFillRequest` 默认值统一改为 `consume = true`；`post_internal_secure_fill_resolve` 查询解析 Bot 的权威 `owner_user_id` 并强校验 `lease.owner_user_id == bot.owner_user_id`（未知 Bot 返 `403`，即使 `lease.bot_id == None` 也不得跨所有者读取）、校验 `bot_id` 与 `run_id`；新增 `POST /api/internal/secure-fill/purge` 并在轮次结束/报错与连接断开/删除/重配置时清空租约（取消与 panic 路径在下方 Round 2 进一步闭环）。
 2. **BLOCKER 2（云电脑明文防泄漏与多编码脱敏）**：`screen/actions.rs` 的 `type` 动作改为通过 stdin（`xdotool type --clearmodifiers --delay 12 --file -`）传参，彻底消除 `/proc/<pid>/cmdline` 明文；Unicode `xclip` 粘贴后立即清空 X11 `clipboard`/`primary`；错误字符串绝不格式化 `args` 或输入文本；`daemon_executor.rs` 与 `browser/tools.rs` 的脱敏器升级覆盖原文、Rust `Debug` 转义、JSON 转义及大小写/`+` URL 编码。
 3. **MAJOR 3（审批撤销、连接变更吊销、`vaultId` 与 `targetHostname` 强校验）**：`deny_request` 与 Activity Panel `reject` 支持所有者撤销已批准但未消费的 `bitwarden_read` 审批（清空 `read_lease_digest` 并清理对应租约）；连接断开/删除/重配置自动吊销待批与已批未消费凭据审批并清空租约；消费时严格以审批行内 `vaultId` 为准且拒绝请求传参篡改；审批申请/读取拒绝空或不可解析 `targetHostname`，`browser/tools.rs` 在 `__secretFill = true` 且缺主机名时失败关闭。
 4. **MAJOR 4（密钥结构体脱敏 `Debug`、去 `Serialize` 与 `Drop` 清零）**：`BitwardenVaultConfig`、`BitwardenFetchedCredential`、`AuthenticatedVaultSession`、`BitwardenVaultClient`、`OnePasswordConfig`、`OnePasswordFetchedCredential`、`OnePasswordBackend`、`SecureFillLease`、`ResolvedSecureFill`、`ResolvedSecureFillEntry` 全部实现手工脱敏 `Debug` 与 `Drop` 挥发清零（`zeroize_string`），并移除敏感配置结构体的 `Serialize` 派生。
@@ -102,6 +102,16 @@
 6. **MAJOR 6（文档与单测诚实性）**：在 `browser/tools.rs` 新增 6 项真实单元测试；修正 `tasks.md` 错误路径为 `tests/blackbox/spec010_4_credentials_browser_fill_e2e.rs`；在本记录补齐可复现的默认模式与一次性 Docker Vaultwarden 启动命令及诚实范围说明。
 7. **MINOR 7 & MINOR 8**：`1password` `test_connection` 凭据缺失时同步置 `Error`；`onepassword.rs` 拒绝 `-` 开头或含控制字符的 `item_id`/`vault_id`；`dispatcher.rs` 新增 `get_cfg_raw` 保留 `BW_MASTER_PASSWORD` 首尾空白；`browser_type` 焦点定位失败时失败关闭；`bitwarden.rs` 补充 Python/Node/OpenSSL 独立计算的 PBKDF2/Argon2id/HKDF/EncString Type 0 & 2 黄金向量单测；`list_credentials_core` 在无历史 `vault_index` 时将配置错误如实写入 `providerErrors`。
 8. **MINOR 9 & EXTRA（禁止照搬原仓库代码）**：删除照搬的 `ensure-cli.sh` 与 `op.sh` 脚本并从 `catalog.rs` 与全部 Spec 010.4 文档中移除相关引用，改由 `onepassword.rs` 纯 Rust 路径定位器查找本机 `op` 二进制；在 `requirements.md` 的 Out of Scope 明确列出并说明原因：Outcome 级跨轮凭据授权、Bitwarden 邮箱别名消歧、细分传输失败分类枚举（`tls_untrusted` 等）与 1Password CLI 首次自动安装脚本（轮次级租约清理已在 BLOCKER 1 实现）。
+
+### 3.3 独立功能复核 Round 2（PASS WITH FIXES）收口整改（2026-12-26）
+
+针对 Round 2 复核提出的 4 项 Major 与 7 项 Minor 意见，全部完成代码修复与自动化回归：
+
+1. **取消/停止/Panic 租约即时清理（MAJOR 1 & MINOR 5）**：在服务端 `cancel_run`、`stop_channel_branch`、`stop_channel_round`、`stop_bot` 与 `stop_subagents_recursive` 写入取消栅栏后立即调用 `state.plugins.purge_run_leases(...)`；Worker 侧在 `relay.rs` 全部 3 个 `Ok(None)` 取消分支显式调用 `executor.purge_run_secure_fill(...)`，并在 `daemon_executor.rs` 通过 `SecureFillPurgeGuard` Drop 守卫覆盖 Future 被取消或 panic unwind 场景；同时修正 `purge_run_leases(bot_id, Some(rid))` 仅清理匹配 `Some(rid)` 的租约（保留同 Bot 上无关的 `run_id = None` HTTP 租约，仅 `None` 通配全量清理）。若 Worker 进程发生 `SIGKILL`/OOM 硬崩溃，残余租约受 120s TTL 上限约束。
+2. **插件卸载与 DM 审批卡片同步撤销（MAJOR 2 & MAJOR 3）**：`revoke_credential_approvals_for_connection` 与 `Spec010PluginRepo::uninstall_plugin` 改用单条 SQL CTE（`RETURNING message_id`）原子更新 `approval_requests` 与 `channel_messages.metadata.cardState = "rejected"`；`cleanup_persistent_plugin_on_uninstall`（及 `UninstallPlugin` 内部工具）在删行前逐连接清理 `SecureFillLease` 并吊销未消费凭据审批。
+3. **`computerUse` 子代理与后台插件工具门禁（MAJOR 4、MINOR 6 & MINOR 7）**：`internal_tool_bridge.rs` 在 `SubagentType::ComputerUse` 分支经 Tier 3 `builtin` 惰性命名空间暴露 4 个凭据工具（保持顶层 `tools` 不可变），其余子代理与例程/后台自动化全部屏蔽；服务端 `internal_tools.rs` 4 个分支统一采用 `normalize_subagent_type(...) != SubagentType::ComputerUse` 与 `is_background_automation_origin(...)`（涵盖 `curation`/`voice_digest_silent`）；`DbPluginToolBridge` 新增 `with_exclude_credential_plugins(true)` 并在 `daemon_executor.rs` 过滤 `bitwarden:*`/`1password:*` 插件工具（覆盖非 `computerUse` 子代理与全部例程，含无 Bot 例程）。
+4. **多编码脱敏、X11 健壮性与密钥清零（MINOR 8、MINOR 9 & MINOR 10）**：`browser/tools.rs` 与 `daemon_executor.rs` 新增标准/URL 安全（含/无填充）Base64 与 HTML 实体（`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&#39;`/`&#x27;`/`&apos;`）脱敏变体；`collect_secret_values` 在 `__secretFill = true` 时即使未传 `__secretValues` 也采集 `fields[].value`；`screen/actions.rs` 在 `ctrl+v` 前校验 `xclip` 退出码并在失败时清空剪贴板，且 `xdotool` stdin 写入失败时回收子进程；`bitwarden.rs` 在 `derive_master_key` 后清零本地 `master_password` 副本并在 `generate_totp_code` 后清零原始 TOTP 种子。
+5. **文档一致性修正（MINOR 11）**：移除 `requirements.md` 与 `design.md` 残留的 1Password 安装脚本表述，并如实记录取消/panic 清理机制与硬崩溃 120s TTL 上限。
 
 ---
 
