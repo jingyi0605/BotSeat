@@ -10,13 +10,14 @@
 //! - Source cleanup writes irreversible `31 retired_agents` tombstone & detaches original group memberships.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use botseat_core::enterprise::{HandoverAuthorityReceipt, validate_sanitized_bot_handover_bundle};
 use botseat_db::{HubAuthoritativeBotRecord, Spec011HandoverRepo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
@@ -33,6 +34,28 @@ fn require_enterprise_id(state: &AppState) -> ApiResult<String> {
         .enterprise_id
         .clone()
         .unwrap_or_else(|| "enterprise".to_owned()))
+}
+
+/// `GET /api/enterprise/handover/incoming` (employee endpoint, Spec 011.1)
+///
+/// Read-only handover progress for the *receiving* employee: only rows whose target owner is the
+/// caller are returned, never the bundle digest nor any predecessor private data.
+pub async fn get_incoming_handovers(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    if !state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_collab_disabled",
+            "Enterprise handover status is only available in enterprise spaces",
+        ));
+    }
+    let ent_id = require_enterprise_id(&state)?;
+    let repo = Spec011HandoverRepo::new(state.pool.clone());
+    let items = repo
+        .list_incoming_for_user(&ent_id, &auth.user_id, 50)
+        .await?;
+    Ok(Json(json!({ "handovers": items })))
 }
 
 #[derive(Debug, Deserialize)]

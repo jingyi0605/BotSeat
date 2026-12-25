@@ -164,6 +164,11 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
             "/api/internal/enterprise/collab/revocations",
             post(collab_routes::internal_handle_revocation),
         )
+        // Receiving employee handover progress (Spec 011.1, read-only)
+        .route(
+            "/api/enterprise/handover/incoming",
+            get(handover_routes::get_incoming_handovers),
+        )
         // Two-phase Bot offboarding handover internal control plane (`FP-080`, 10 endpoints)
         .route(
             "/api/internal/handover/freeze",
@@ -241,6 +246,10 @@ pub fn mount_enterprise_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/enterprise/templates/knowledge-files/{id}/download",
             get(template_routes::get_download_knowledge_file),
+        )
+        .route(
+            "/api/enterprise/templates/{id}/preflight",
+            post(template_routes::post_preflight_template),
         )
         .route(
             "/api/enterprise/templates/{id}/import-bot",

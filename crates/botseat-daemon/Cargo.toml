@@ -42,6 +42,10 @@ name = "spec011_enterprise_e2e"
 path = "../../tests/blackbox/spec011_enterprise_e2e.rs"
 
 [[test]]
+name = "spec011_1_enterprise_desktop_e2e"
+path = "../../tests/blackbox/spec011_1_enterprise_desktop_e2e.rs"
+
+[[test]]
 name = "spec010_plugins_security_and_mcp"
 path = "../../tests/blackbox/spec010_plugins_security_and_mcp.rs"
 

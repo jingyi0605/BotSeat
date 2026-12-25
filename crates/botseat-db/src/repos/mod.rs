@@ -75,7 +75,8 @@ pub use spec011_assets::Spec011AssetsRepo;
 pub use spec011_collab::Spec011CollabRepo;
 pub use spec011_handover::{
     FinalizeSourceCleanupReport, FreezeBotReport, HubAuthoritativeBotRecord,
-    OwnershipReconcileReport, RetiredAgentRecord, Spec011HandoverRepo, StageImportReport,
+    IncomingHandoverRecord, OwnershipReconcileReport, RetiredAgentRecord, Spec011HandoverRepo,
+    StageImportReport,
 };
 pub use spec011_plugins::Spec011PluginRepo;
 pub use system_settings_models::{

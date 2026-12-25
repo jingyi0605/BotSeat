@@ -570,6 +570,112 @@ pub async fn post_import_bot_template(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreflightTemplateRequest {
+    pub version: String,
+    #[serde(default = "default_preflight_kind")]
+    pub kind: TemplateKind,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub execution_environment_id: Option<String>,
+    #[serde(default)]
+    pub authorized_plugins: Vec<String>,
+}
+
+fn default_preflight_kind() -> TemplateKind {
+    TemplateKind::BotRole
+}
+
+/// `POST /api/enterprise/templates/{id}/preflight`
+/// Side-effect free: asks Hub whether the template could be instantiated (instantiation-check and,
+/// for workflows, preflight-check) without creating any Bot, Outcome, asset or event (Spec 011.1).
+pub async fn post_preflight_template(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    AxumPath(template_id): AxumPath<String>,
+    Json(req): Json<PreflightTemplateRequest>,
+) -> ApiResult<Json<Value>> {
+    let ent_id = require_enterprise_templates(&state)?;
+    let is_workflow = req.kind == TemplateKind::OutcomeWorkflow;
+
+    let mut check_body = json!({
+        "enterpriseId": ent_id,
+        "memberId": auth.user_id,
+        "kind": req.kind.as_str(),
+    });
+    if is_workflow && let Some(obj) = check_body.as_object_mut() {
+        obj.insert("projectId".to_owned(), json!(req.project_id));
+        obj.insert(
+            "authorizedPlugins".to_owned(),
+            json!(req.authorized_plugins),
+        );
+    }
+    let check = state
+        .enterprise
+        .hub_client
+        .post_collab_json(
+            &state.config,
+            &auth.user_id,
+            &format!(
+                "/api/v1/templates/{template_id}/versions/{}/instantiation-check",
+                req.version
+            ),
+            &check_body,
+            None,
+        )
+        .await?;
+    let allowed = check.get("allowed").and_then(Value::as_bool) != Some(false);
+    let mut reason = check
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut policy_version = check
+        .get("policyVersion")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let mut passed = allowed;
+    if allowed && is_workflow {
+        let preflight = state
+            .enterprise
+            .hub_client
+            .post_collab_json(
+                &state.config,
+                &auth.user_id,
+                "/api/v1/templates/preflight-check",
+                &json!({
+                    "templateId": template_id,
+                    "version": req.version,
+                    "projectId": req.project_id,
+                    "executionEnvironmentId": req.execution_environment_id,
+                    "authorizedPlugins": req.authorized_plugins,
+                }),
+                None,
+            )
+            .await?;
+        passed = preflight.get("passed").and_then(Value::as_bool) != Some(false);
+        if !passed {
+            reason = preflight
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(reason);
+        }
+        if let Some(pv) = preflight.get("policyVersion").and_then(Value::as_str) {
+            policy_version = Some(pv.to_owned());
+        }
+    }
+
+    Ok(Json(json!({
+        "allowed": allowed,
+        "passed": passed,
+        "reason": reason,
+        "policyVersion": policy_version,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowReauthInput {
     pub version: String,
     pub approval_confirmed: bool,

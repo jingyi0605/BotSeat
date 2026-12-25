@@ -134,7 +134,7 @@ pub async fn list_enterprise_channels(
         .cloned()
         .unwrap_or_default();
 
-    let mut bindings = Vec::with_capacity(channels_arr.len());
+    let mut bindings: Vec<Value> = Vec::with_capacity(channels_arr.len());
     for ch in channels_arr {
         let hub_channel_id = ch
             .get("id")
@@ -169,7 +169,12 @@ pub async fn list_enterprise_channels(
                 visible_from,
             )
             .await?;
-        bindings.push(binding);
+        // The local binding row carries no display name; add Hub's `name` for the desktop UI (Spec 011.1).
+        let mut item = serde_json::to_value(&binding).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("name".to_owned(), Value::String(name.to_owned()));
+        }
+        bindings.push(item);
     }
 
     Ok(Json(json!({ "channels": bindings })))

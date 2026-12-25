@@ -99,6 +99,24 @@ pub struct OwnershipReconcileReport {
     pub updated_epochs: Vec<Uuid>,
 }
 
+/// Receiver-side view of one handover (`78 bot_handovers` joined with `07 bots`), safe for the
+/// target owner: no bundle digest, no predecessor private chats, memories or credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingHandoverRecord {
+    pub handover_id: String,
+    pub bot_id: Uuid,
+    pub bot_name: Option<String>,
+    pub status: String,
+    pub trigger_type: String,
+    pub source_owner_user_id: String,
+    pub source_epoch: i32,
+    pub target_epoch: i32,
+    pub bot_lifecycle: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec011HandoverRepo {
     pool: PgPool,
@@ -107,6 +125,51 @@ pub struct Spec011HandoverRepo {
 impl Spec011HandoverRepo {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// List handovers whose target owner is `user_id` (receiving side), newest first.
+    pub async fn list_incoming_for_user(
+        &self,
+        enterprise_id: &str,
+        user_id: &str,
+        limit: i64,
+    ) -> Result<Vec<IncomingHandoverRecord>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT h.handover_id, h.bot_id, b.name AS bot_name, h.status, h.trigger_type,
+                   h.source_owner_user_id, h.source_epoch, h.target_epoch,
+                   b.enterprise_lifecycle AS bot_lifecycle, h.created_at, h.updated_at
+            FROM bot_handovers h
+            LEFT JOIN bots b ON b.id = h.bot_id
+            WHERE h.target_owner_user_id = $1
+              AND h.enterprise_id = $2
+              AND h.direction = 'import'
+            ORDER BY h.updated_at DESC, h.handover_id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(enterprise_id)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(IncomingHandoverRecord {
+                    handover_id: r.try_get("handover_id")?,
+                    bot_id: r.try_get("bot_id")?,
+                    bot_name: r.try_get("bot_name")?,
+                    status: r.try_get("status")?,
+                    trigger_type: r.try_get("trigger_type")?,
+                    source_owner_user_id: r.try_get("source_owner_user_id")?,
+                    source_epoch: r.try_get("source_epoch")?,
+                    target_epoch: r.try_get("target_epoch")?,
+                    bot_lifecycle: r.try_get("bot_lifecycle")?,
+                    created_at: r.try_get("created_at")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
+            })
+            .collect()
     }
 
     async fn lock_bot_in_tx(
@@ -533,11 +596,14 @@ impl Spec011HandoverRepo {
         let mut paused_routines = Vec::with_capacity(routine_rows.len());
         for r in routine_rows {
             let schedule_kind: String = r.try_get("schedule_kind")?;
+            let raw_trigger_cfg = r.try_get::<Value, _>("trigger_config")?;
+            let sanitized_trigger_cfg =
+                botseat_core::plugin_triggers::sanitize_whatsapp_handover_trigger(&raw_trigger_cfg);
             let trigger_spec = json!({
                 "cronExpression": r.try_get::<Option<String>, _>("cron_expression")?,
                 "intervalSeconds": r.try_get::<Option<i32>, _>("interval_seconds")?,
                 "timezone": r.try_get::<Option<String>, _>("timezone")?,
-                "triggerConfig": r.try_get::<Value, _>("trigger_config")?,
+                "triggerConfig": sanitized_trigger_cfg,
             });
             paused_routines.push(HandoverPausedRoutine {
                 name: r.try_get("name")?,
