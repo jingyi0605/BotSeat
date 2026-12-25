@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:botseat_mobile/bridge/api.dart' as ffi;
+import 'package:botseat_mobile/bridge/egress.dart' as ffi_egress;
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
@@ -7,6 +10,7 @@ import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 /// `/settings/appearance`: theme, accent, language, haptics, reduce glass.
@@ -213,48 +217,184 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
   }
 }
 
-/// `/settings/network`: network sharing + cloud computer egress.
-class NetworkSettingsScreen extends StatelessWidget {
+/// `/settings/network`: mobile browser network egress provider backed by
+/// Rust Core (`botseat-host-bridge::browser_network::BrowserNetworkProviderEngine`).
+///
+/// Strictly public-only TCP; Android runs in foreground service while iOS runs
+/// foreground-active only (backgrounding immediately fences the tunnel).
+class NetworkSettingsScreen extends StatefulWidget {
   const NetworkSettingsScreen({super.key});
+
+  @override
+  State<NetworkSettingsScreen> createState() => _NetworkSettingsScreenState();
+}
+
+class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> with WidgetsBindingObserver {
+  ffi_egress.EgressStatusSnapshot? _egress;
+  StreamSubscription<ffi_egress.EgressStatusSnapshot>? _sub;
+  bool _busy = false;
+  String? _error;
+  bool _bound = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_bound) {
+      _bound = true;
+      final controller = AppScope.of(context);
+      if (controller.isLive) {
+        unawaited(_bindLiveEgress(controller));
+      }
+    }
+  }
+
+  Future<void> _bindLiveEgress(AppController controller) async {
+    try {
+      final snap = await ffi.egressStatus();
+      if (mounted) {
+        setState(() => _egress = snap);
+        controller.updateSettings((c) => c.copyWith(networkSharing: snap.enabled));
+      }
+      await _sub?.cancel();
+      _sub = ffi.subscribeNetworkEgress().listen((next) {
+        if (!mounted) return;
+        setState(() {
+          _egress = next;
+          if (next.lastError != null && next.lastError!.isNotEmpty) {
+            _error = next.lastError;
+          }
+        });
+        controller.updateSettings((c) => c.copyWith(networkSharing: next.enabled));
+      });
+    } catch (err) {
+      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final controller = AppScope.maybeOf(context);
+    if (controller == null || !controller.isLive) return;
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ffi.egressNotifyLifecycle(isForeground: true));
+    } else if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      unawaited(ffi.egressNotifyLifecycle(isForeground: false));
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_sub?.cancel());
+    super.dispose();
+  }
+
+  Future<void> _toggleSharing(AppController controller, bool enable) async {
+    if (!controller.isLive) {
+      controller.updateSettings((c) => c.copyWith(networkSharing: enable));
+      return;
+    }
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final label = !kIsWeb && Platform.isIOS
+          ? 'BotSeat iOS'
+          : (!kIsWeb && Platform.isAndroid ? 'BotSeat Android' : 'BotSeat Mobile');
+      final snap = await ffi.egressSetEnabled(enabled: enable, deviceLabel: label);
+      if (mounted) {
+        setState(() {
+          _egress = snap;
+          _busy = false;
+        });
+        controller.updateSettings((c) => c.copyWith(networkSharing: snap.enabled));
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = FfiSignInDelegate.formatMobileError(err);
+        });
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final controller = AppScope.of(context);
     final s = S.of(context);
     final theme = BotSeatTheme.of(context);
-    final sharing = controller.settings.networkSharing;
+    final eg = _egress;
+    final sharing = controller.isLive ? (eg?.enabled ?? controller.settings.networkSharing) : controller.settings.networkSharing;
+    final isIos = !kIsWeb && Platform.isIOS;
+
     return ShellPage(
       key: const ValueKey<String>('network-screen'),
       title: s.tr('网络共享', 'Network sharing'),
       children: <Widget>[
         GroupedSection(
-          footer: s.tr('开启后云电脑经本机网络访问内网与外网资源。', 'When on, the cloud computer reaches networks through this device.'),
+          footer: isIos
+              ? s.tr(
+                  '仅开放公共单播 TCP（拒绝私网与本机回环）。iOS 仅在前台活跃时共享，退至后台会立即断开并标记不可用。',
+                  'Public unicast TCP only (blocks LAN/loopback). iOS shares in foreground only and fences immediately when backgrounded.',
+                )
+              : s.tr(
+                  '仅开放公共单播 TCP（拒绝私网与本机回环）。开启后云电脑可通过本机设备作为浏览器网络出口访问公网资源。',
+                  'Public unicast TCP only (blocks LAN/loopback). Cloud computers route public browser traffic via this device.',
+                ),
           children: <Widget>[
             GroupedRow(
               icon: BotSeatIcons.wifi,
               title: s.tr('网络共享', 'Network sharing'),
-              subtitle: sharing ? s.tr('● 共享已开启', '● Sharing on') : s.tr('已关闭', 'Off'),
+              subtitle: sharing
+                  ? (controller.isLive
+                      ? (eg?.connected == true
+                          ? s.tr('● 已连接 (${eg?.sharingState ?? "active"})', '● Connected (${eg?.sharingState ?? "active"})')
+                          : s.tr('● 已启用 (${eg?.sharingState ?? "connecting"})', '● Enabled (${eg?.sharingState ?? "connecting"})'))
+                      : s.tr('● 共享已开启', '● Sharing on'))
+                  : s.tr('已关闭', 'Off'),
               trailing: CapsuleToggle(
                 key: const ValueKey<String>('network-sharing-toggle'),
                 value: sharing,
-                onChanged: (v) => controller.updateSettings((c) => c.copyWith(networkSharing: v)),
+                onChanged: _busy ? null : (v) => unawaited(_toggleSharing(controller, v)),
               ),
             ),
           ],
         ),
+        if (_error != null)
+          ShellNotice(tone: NoticeTone.danger, message: _error!),
         GroupedSection(
           header: s.tr('云电脑出口', 'Cloud computer egress'),
           children: <Widget>[
             GroupedRow(
               title: s.tr('路由', 'Route'),
-              value: sharing ? s.tr('经本机', 'Via this device') : s.tr('云端直连', 'Cloud direct'),
+              value: sharing ? s.tr('经本机（仅公网 TCP）', 'Via this device (public TCP)') : s.tr('云端直连', 'Cloud direct'),
             ),
-            GroupedRow(
-              title: s.tr('代理地址', 'Proxy'),
-              value: sharing ? 'socks5://127.0.0.1:1080' : s.unknown,
-            ),
-            GroupedRow(title: s.tr('今日流量', 'Traffic today'), value: controller.isLive ? s.unknown : '128 MB'),
-            GroupedRow(title: s.tr('速度', 'Speed'), value: controller.isLive ? s.unknown : '2.4 MB/s'),
+            if (controller.isLive) ...<Widget>[
+              GroupedRow(
+                title: s.tr('设备 ID', 'Machine ID'),
+                value: (eg?.machineId.isNotEmpty ?? false) ? eg!.machineId : s.unknown,
+              ),
+              GroupedRow(
+                title: s.tr('活跃流 / 路由代次', 'Streams / Epoch'),
+                value: '${eg?.activeStreams ?? 0} · ${eg?.activeEpoch ?? "—"}',
+              ),
+            ] else ...<Widget>[
+              GroupedRow(
+                title: s.tr('代理协议', 'Protocol'),
+                value: sharing ? 'botseat-browser-network.v1' : s.unknown,
+              ),
+              GroupedRow(title: s.tr('今日流量', 'Traffic today'), value: '128 MB'),
+              GroupedRow(title: s.tr('速度', 'Speed'), value: '2.4 MB/s'),
+            ],
           ],
         ),
         if (controller.enterpriseFailClosed)

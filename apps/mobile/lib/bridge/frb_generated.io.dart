@@ -7,11 +7,13 @@ import 'api.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi' as ffi;
+import 'egress.dart';
 import 'error.dart';
 import 'frb_generated.dart';
 import 'migration.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
 import 'types.dart';
+import 'voice.dart';
 
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustLibApiImplPlatform({
@@ -31,7 +33,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustStreamSink<ChannelFeedDelta> dco_decode_StreamSink_channel_feed_delta_Sse(dynamic raw);
 
   @protected
+  RustStreamSink<EgressStatusSnapshot> dco_decode_StreamSink_egress_status_snapshot_Sse(
+      dynamic raw);
+
+  @protected
   RustStreamSink<HeartbeatEvent> dco_decode_StreamSink_heartbeat_event_Sse(dynamic raw);
+
+  @protected
+  RustStreamSink<LiveVoiceEvent> dco_decode_StreamSink_live_voice_event_Sse(dynamic raw);
 
   @protected
   RustStreamSink<ProjectionDelta> dco_decode_StreamSink_projection_delta_Sse(dynamic raw);
@@ -74,7 +83,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SignInRequest dco_decode_box_autoadd_sign_in_request(dynamic raw);
 
   @protected
+  StartLiveVoiceRequest dco_decode_box_autoadd_start_live_voice_request(dynamic raw);
+
+  @protected
   int dco_decode_box_autoadd_u_16(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
   ChannelFeedDelta dco_decode_channel_feed_delta(dynamic raw);
@@ -86,7 +101,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DraftPayload dco_decode_draft_payload(dynamic raw);
 
   @protected
+  EgressStatusSnapshot dco_decode_egress_status_snapshot(dynamic raw);
+
+  @protected
   EnterpriseConnectionState dco_decode_enterprise_connection_state(dynamic raw);
+
+  @protected
+  double dco_decode_f_32(dynamic raw);
 
   @protected
   HeartbeatEvent dco_decode_heartbeat_event(dynamic raw);
@@ -113,6 +134,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LegacyIosSessionEntry dco_decode_legacy_ios_session_entry(dynamic raw);
 
   @protected
+  List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
   List<ChannelSummary> dco_decode_list_channel_summary(dynamic raw);
 
   @protected
@@ -135,6 +159,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
+
+  @protected
+  LiveVoiceEvent dco_decode_live_voice_event(dynamic raw);
 
   @protected
   LocalAttachmentRef dco_decode_local_attachment_ref(dynamic raw);
@@ -176,6 +203,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? dco_decode_opt_box_autoadd_u_16(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
+
+  @protected
   OutboxMessageEntry dco_decode_outbox_message_entry(dynamic raw);
 
   @protected
@@ -200,6 +230,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SpacePolicySnapshot dco_decode_space_policy_snapshot(dynamic raw);
 
   @protected
+  StartLiveVoiceRequest dco_decode_start_live_voice_request(dynamic raw);
+
+  @protected
   SyncState dco_decode_sync_state(dynamic raw);
 
   @protected
@@ -218,6 +251,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void dco_decode_unit(dynamic raw);
 
   @protected
+  VoiceSessionHandleDto dco_decode_voice_session_handle_dto(dynamic raw);
+
+  @protected
   WebProvidersPolicy dco_decode_web_providers_policy(dynamic raw);
 
   @protected
@@ -231,7 +267,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<EgressStatusSnapshot> sse_decode_StreamSink_egress_status_snapshot_Sse(
+      SseDeserializer deserializer);
+
+  @protected
   RustStreamSink<HeartbeatEvent> sse_decode_StreamSink_heartbeat_event_Sse(
+      SseDeserializer deserializer);
+
+  @protected
+  RustStreamSink<LiveVoiceEvent> sse_decode_StreamSink_live_voice_event_Sse(
       SseDeserializer deserializer);
 
   @protected
@@ -278,7 +322,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SignInRequest sse_decode_box_autoadd_sign_in_request(SseDeserializer deserializer);
 
   @protected
+  StartLiveVoiceRequest sse_decode_box_autoadd_start_live_voice_request(
+      SseDeserializer deserializer);
+
+  @protected
   int sse_decode_box_autoadd_u_16(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   ChannelFeedDelta sse_decode_channel_feed_delta(SseDeserializer deserializer);
@@ -290,7 +341,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DraftPayload sse_decode_draft_payload(SseDeserializer deserializer);
 
   @protected
+  EgressStatusSnapshot sse_decode_egress_status_snapshot(SseDeserializer deserializer);
+
+  @protected
   EnterpriseConnectionState sse_decode_enterprise_connection_state(SseDeserializer deserializer);
+
+  @protected
+  double sse_decode_f_32(SseDeserializer deserializer);
 
   @protected
   HeartbeatEvent sse_decode_heartbeat_event(SseDeserializer deserializer);
@@ -319,6 +376,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   LegacyIosSessionEntry sse_decode_legacy_ios_session_entry(SseDeserializer deserializer);
 
   @protected
+  List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
   List<ChannelSummary> sse_decode_list_channel_summary(SseDeserializer deserializer);
 
   @protected
@@ -343,6 +403,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<(String, String)> sse_decode_list_record_string_string(SseDeserializer deserializer);
+
+  @protected
+  LiveVoiceEvent sse_decode_live_voice_event(SseDeserializer deserializer);
 
   @protected
   LocalAttachmentRef sse_decode_local_attachment_ref(SseDeserializer deserializer);
@@ -384,6 +447,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   int? sse_decode_opt_box_autoadd_u_16(SseDeserializer deserializer);
 
   @protected
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
+
+  @protected
   OutboxMessageEntry sse_decode_outbox_message_entry(SseDeserializer deserializer);
 
   @protected
@@ -408,6 +474,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SpacePolicySnapshot sse_decode_space_policy_snapshot(SseDeserializer deserializer);
 
   @protected
+  StartLiveVoiceRequest sse_decode_start_live_voice_request(SseDeserializer deserializer);
+
+  @protected
   SyncState sse_decode_sync_state(SseDeserializer deserializer);
 
   @protected
@@ -426,6 +495,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_decode_unit(SseDeserializer deserializer);
 
   @protected
+  VoiceSessionHandleDto sse_decode_voice_session_handle_dto(SseDeserializer deserializer);
+
+  @protected
   WebProvidersPolicy sse_decode_web_providers_policy(SseDeserializer deserializer);
 
   @protected
@@ -439,8 +511,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       RustStreamSink<ChannelFeedDelta> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_StreamSink_egress_status_snapshot_Sse(
+      RustStreamSink<EgressStatusSnapshot> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_StreamSink_heartbeat_event_Sse(
       RustStreamSink<HeartbeatEvent> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_StreamSink_live_voice_event_Sse(
+      RustStreamSink<LiveVoiceEvent> self, SseSerializer serializer);
 
   @protected
   void sse_encode_StreamSink_projection_delta_Sse(
@@ -487,7 +567,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_sign_in_request(SignInRequest self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_start_live_voice_request(
+      StartLiveVoiceRequest self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_u_16(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_channel_feed_delta(ChannelFeedDelta self, SseSerializer serializer);
@@ -499,8 +586,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_draft_payload(DraftPayload self, SseSerializer serializer);
 
   @protected
+  void sse_encode_egress_status_snapshot(EgressStatusSnapshot self, SseSerializer serializer);
+
+  @protected
   void sse_encode_enterprise_connection_state(
       EnterpriseConnectionState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_f_32(double self, SseSerializer serializer);
 
   @protected
   void sse_encode_heartbeat_event(HeartbeatEvent self, SseSerializer serializer);
@@ -531,6 +624,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_legacy_ios_session_entry(LegacyIosSessionEntry self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_channel_summary(List<ChannelSummary> self, SseSerializer serializer);
 
   @protected
@@ -558,6 +654,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_record_string_string(List<(String, String)> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_live_voice_event(LiveVoiceEvent self, SseSerializer serializer);
 
   @protected
   void sse_encode_local_attachment_ref(LocalAttachmentRef self, SseSerializer serializer);
@@ -599,6 +698,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_box_autoadd_u_16(int? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_outbox_message_entry(OutboxMessageEntry self, SseSerializer serializer);
 
   @protected
@@ -623,6 +725,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_space_policy_snapshot(SpacePolicySnapshot self, SseSerializer serializer);
 
   @protected
+  void sse_encode_start_live_voice_request(StartLiveVoiceRequest self, SseSerializer serializer);
+
+  @protected
   void sse_encode_sync_state(SyncState self, SseSerializer serializer);
 
   @protected
@@ -639,6 +744,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_voice_session_handle_dto(VoiceSessionHandleDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_web_providers_policy(WebProvidersPolicy self, SseSerializer serializer);

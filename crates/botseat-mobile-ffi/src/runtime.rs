@@ -9,6 +9,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth;
+use crate::egress::{EgressStatusSnapshot, MobileEgressManager};
 use crate::error::MobileError;
 use crate::fingerprint::derive_mobile_machine_id;
 use crate::http_client::MobileHttpClient;
@@ -24,6 +25,9 @@ use crate::types::{
     BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, MobileHandshake,
     MobileInitConfig, MobileSpaceSession, OutboxMessageEntry, ProjectionDelta, SendMessageRequest,
     SignInRequest, SpacePolicySnapshot,
+};
+use crate::voice::{
+    LiveVoiceEvent, MobileVoiceManager, StartLiveVoiceRequest, VoiceSessionHandleDto,
 };
 
 pub const MOBILE_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -71,6 +75,8 @@ pub struct MobileCoreRuntime {
     feed_tx: broadcast::Sender<ChannelFeedDelta>,
     policy_tx: broadcast::Sender<SpacePolicySnapshot>,
     sync_cancel: RwLock<Option<CancellationToken>>,
+    voice: MobileVoiceManager,
+    egress: MobileEgressManager,
 }
 
 impl MobileCoreRuntime {
@@ -102,6 +108,8 @@ impl MobileCoreRuntime {
             feed_tx,
             policy_tx,
             sync_cancel: RwLock::new(None),
+            voice: MobileVoiceManager::new(),
+            egress: MobileEgressManager::new(),
         })
     }
 
@@ -501,5 +509,91 @@ impl MobileCoreRuntime {
         payload: &LegacyIosMigrationPayload,
     ) -> Result<MigrationReport, MobileError> {
         migrate_legacy_ios(&self.storage, payload)
+    }
+
+    // --- Real-Time Voice (Opus + SPSC Ring + `botseat-voice.v1`) ---
+
+    pub fn subscribe_live_voice(&self) -> broadcast::Receiver<LiveVoiceEvent> {
+        self.voice.subscribe()
+    }
+
+    pub async fn voice_start_session(
+        &self,
+        req: StartLiveVoiceRequest,
+    ) -> Result<VoiceSessionHandleDto, MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        self.voice
+            .start_session(&self.http, &session, token.as_deref(), req)
+            .await
+    }
+
+    pub async fn voice_stop_session(&self, session_id: &str) -> Result<(), MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        self.voice
+            .stop_session(&self.http, &session, token.as_deref(), session_id)
+            .await
+    }
+
+    pub fn voice_control_action(
+        &self,
+        action: &str,
+        value_u32: Option<u32>,
+    ) -> Result<(), MobileError> {
+        self.voice.control_action(action, value_u32)
+    }
+
+    pub fn voice_notify_audio_interruption(&self, kind: &str) -> Result<(), MobileError> {
+        self.voice.notify_audio_interruption(kind)
+    }
+
+    // --- Browser Network Sharing (`botseat-host-bridge::browser_network`) ---
+
+    pub fn subscribe_network_egress(&self) -> broadcast::Receiver<EgressStatusSnapshot> {
+        self.egress.subscribe()
+    }
+
+    pub async fn egress_set_enabled(
+        &self,
+        enabled: bool,
+        device_label: String,
+    ) -> Result<EgressStatusSnapshot, MobileError> {
+        let session = self.active_session()?;
+        let token = self
+            .storage
+            .load_session_token(&session.space_partition_key)?;
+        self.egress
+            .set_enabled(
+                &self.http,
+                &self.storage,
+                &session,
+                token.as_deref(),
+                enabled,
+                device_label,
+            )
+            .await
+    }
+
+    pub fn egress_status(&self) -> Result<EgressStatusSnapshot, MobileError> {
+        let mid = self.storage.get_persisted_machine_id()?;
+        Ok(self.egress.snapshot(mid.as_deref()))
+    }
+
+    pub fn egress_notify_lifecycle(
+        &self,
+        is_foreground: bool,
+    ) -> Result<EgressStatusSnapshot, MobileError> {
+        let mid = self.storage.get_persisted_machine_id()?;
+        Ok(self.egress.notify_lifecycle(is_foreground, mid.as_deref()))
+    }
+
+    pub fn egress_notify_network_change(&self) -> Result<EgressStatusSnapshot, MobileError> {
+        let mid = self.storage.get_persisted_machine_id()?;
+        Ok(self.egress.notify_network_change(mid.as_deref()))
     }
 }

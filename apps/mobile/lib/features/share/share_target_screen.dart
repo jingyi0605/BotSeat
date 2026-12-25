@@ -105,6 +105,20 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
     return ShellPage(
       key: const ValueKey<String>('share-target-screen'),
       title: s.tr('分享到 BotSeat', 'Share to BotSeat'),
+      bottomBarHeight: 54,
+      bottomBar: FloatingBottomCapsuleBar(
+        height: 54,
+        children: <Widget>[
+          Expanded(
+            child: PrimaryActionPill(
+              key: const ValueKey<String>('share-send-btn'),
+              label: _sending ? s.tr('正在发送…', 'Sending…') : s.tr('发送到选中会话', 'Send to Conversation'),
+              expand: true,
+              onPressed: _sending || _selectedChannelId == null ? null : () => _send(controller),
+            ),
+          ),
+        ],
+      ),
       children: <Widget>[
         GroupedSection(
           header: s.tr('分享内容', 'SHARED CONTENT'),
@@ -169,15 +183,6 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
             padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
             child: Text(_error!, style: theme.typography.caption.copyWith(color: theme.palette.danger)),
           ),
-        Padding(
-          padding: const EdgeInsets.all(16),
-          child: PrimaryActionPill(
-            key: const ValueKey<String>('share-send-btn'),
-            label: _sending ? s.tr('正在发送…', 'Sending…') : s.tr('发送到选中会话', 'Send to Conversation'),
-            expand: true,
-            onPressed: _sending || _selectedChannelId == null ? null : () => _send(controller),
-          ),
-        ),
       ],
     );
   }
