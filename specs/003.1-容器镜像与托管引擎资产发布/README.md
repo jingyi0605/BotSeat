@@ -1,6 +1,6 @@
 # Spec 003.1：容器镜像与托管引擎资产发布
 
-状态：Done（Windows 实机 `BLOCKED`，线上 GitHub Actions / GHCR 待用户批准后干跑）
+状态：Done（macOS / Linux / Windows 三端实机验收全部通过；线上正式 Tag / Cosign OIDC / GHCR 公开拉取待用户批准后执行）
 
 ## 概述
 

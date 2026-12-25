@@ -906,8 +906,8 @@ impl EngineProvider for ManagedWslEngine {
                     &self.distro_name,
                     "-u",
                     "root",
-                    "--",
-                    "sh",
+                    "--exec",
+                    "/bin/sh",
                     "-c",
                     "systemctl start docker.service || service docker start",
                 ])
@@ -947,6 +947,7 @@ impl EngineProvider for ManagedWslEngine {
     fn stop(&self, runner: &dyn CommandRunner) -> CliResult<()> {
         let out = runner.run(
             &CommandSpec::new("wsl.exe")
+                .env("WSL_UTF8", "1")
                 .args(["--terminate", &self.distro_name])
                 .timeout(Some(Duration::from_secs(30))),
         )?;
@@ -960,15 +961,21 @@ impl EngineProvider for ManagedWslEngine {
         Ok(())
     }
 
-    fn remove(&self, runner: &dyn CommandRunner, _purge_data: bool) -> CliResult<()> {
-        let out =
-            runner.run(&CommandSpec::new("wsl.exe").args(["--unregister", &self.distro_name]))?;
+    fn remove(&self, runner: &dyn CommandRunner, purge_data: bool) -> CliResult<()> {
+        let out = runner.run(
+            &CommandSpec::new("wsl.exe")
+                .env("WSL_UTF8", "1")
+                .args(["--unregister", &self.distro_name]),
+        )?;
         if !out.success() {
             return Err(CliError::unknown(format!(
                 "Failed to unregister WSL2 distro `{}`: {}",
                 self.distro_name,
                 out.stderr.trim()
             )));
+        }
+        if purge_data {
+            let _ = std::fs::remove_dir_all(self.paths.wsl_data_dir());
         }
         Ok(())
     }
@@ -979,11 +986,13 @@ impl EngineProvider for ManagedWslEngine {
             self.distro_name.clone(),
             "-u".to_owned(),
             "root".to_owned(),
-            "--".to_owned(),
-            "docker".to_owned(),
+            "--exec".to_owned(),
+            "/usr/bin/docker".to_owned(),
+            "--host=unix:///var/run/docker.sock".to_owned(),
         ];
         full.extend(args.iter().cloned());
         CommandSpec::new("wsl.exe")
+            .env("WSL_UTF8", "1")
             .args(full)
             .env_remove("DOCKER_HOST")
             .env_remove("DOCKER_CONTEXT")
@@ -1024,13 +1033,14 @@ impl EngineProvider for ManagedWslEngine {
         let script = build_systemd_proxy_drop_in_script(http_proxy, https_proxy, no_proxy);
         let out = runner.run(
             &CommandSpec::new("wsl.exe")
+                .env("WSL_UTF8", "1")
                 .args([
                     "-d",
                     &self.distro_name,
                     "-u",
                     "root",
-                    "--",
-                    "sh",
+                    "--exec",
+                    "/bin/sh",
                     "-c",
                     &script,
                 ])
@@ -1423,5 +1433,15 @@ mod tests {
             engine.resolve_rootfs_archive(),
             paths.engine_assets_dir().join(WINDOWS_ENGINE_ASSET_NAME)
         );
+        let spec = engine.docker_command(&[
+            "info".to_owned(),
+            "--format".to_owned(),
+            "{{.ServerVersion}}|{{.CgroupVersion}}|{{.MemTotal}}|{{.NCPU}}".to_owned(),
+        ]);
+        assert_eq!(spec.program, "wsl.exe");
+        assert!(spec.args.contains(&"--exec".to_owned()));
+        assert!(!spec.args.contains(&"--".to_owned()));
+        assert!(spec.args.contains(&"/usr/bin/docker".to_owned()));
+        assert_eq!(spec.env.get("WSL_UTF8").map(String::as_str), Some("1"));
     }
 }

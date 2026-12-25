@@ -1,14 +1,14 @@
 # 补充文档：全量功能对账总表（Feature Parity Matrix）
 
-> 状态：Ready for Review（全量 100 项 `FP-001` ～ `FP-100` 已裁决锁定）  
-> 维护规则：本表汇总现有 BotSeat 全量已上线能力，按唯一编号 `FP-001` ～ `FP-100` 逐条登记并 100% 映射到 `Spec 002` ～ `Spec 014`。  
+> 状态：Ready for Review（全量 101 项 `FP-001` ～ `FP-101` 已裁决锁定）  
+> 维护规则：本表汇总现有 BotSeat 全量已上线能力，按唯一编号 `FP-001` ～ `FP-101` 逐条登记并 100% 映射到 `Spec 002` ～ `Spec 014`。  
 > **零遗漏铁律**：任何现有能力要么挂靠到明确子 Spec 需求并绑定黑盒测试，要么经决策者明确标为 `DEFER`（延后/裁剪并注明原因），**绝不允许无声消失**。
 
 ---
 
 ## 处置策略说明
 
-- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 86 项；含 2026-12-22 升级由平台级生态杠杆承接的 `FP-075`）。
+- **`KEEP`**：完整保留并按 Rust 轻量化架构原生实现，须通过对应黑盒对拍测试（共 87 项；含 2026-12-22 升级由平台级生态杠杆承接的 `FP-075` 与 2026-12-25 拆出独立原生承接的个人 WhatsApp `FP-101`）。
 - **`SIMPLIFY`**：保留完整外部业务能力，但在底层架构上做轻量化收敛（默认双容器 `worker` + `computer`、单静态 Rust 二进制、PG17 83 表单一字典等，共 11 项）。
 - **`DEFER`**：已确认首期延后或交由外部 MCP / 二期独立扩展承接（共 3 项：`FP-076`、`FP-093`、`FP-094`）。
 
@@ -19,7 +19,7 @@
 | 编号 | 能力名称 | 所属子 Spec | 最终处置 | 决策备注 |
 | --- | --- | --- | --- | --- |
 | `FP-059` | 容器自装软件跨重建自动重放（`apt`/`pip`/`npm -g`） | `Spec 007` | **`SIMPLIFY`**（保留） | 保留清单记录与重建自动重放，精简实现复杂度 |
-| `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog`，不手写单个海外长尾原生插件） | `Spec 010` | **`KEEP`**（平台杠杆承接） | 2026-12-22 升级由 `Spec 010` 需求 9 平台级生态杠杆统一承接，零新增表 |
+| `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog`，不手写单个海外长尾原生插件；不含个人 WhatsApp 扫码配对与新消息唤醒，已拆至 `FP-101`） | `Spec 010` | **`KEEP`**（平台杠杆承接） | 2026-12-22 升级由 `Spec 010` 需求 9 平台级生态杠杆统一承接，零新增表；2026-12-25 明确个人 WhatsApp 移回原生常驻连接器（`FP-101` / `Spec 010.5`） |
 | `FP-076` | X 公开搜索插件（`x-search`） | `Spec 010` | **`DEFER`**（延后） | 归入二期或外部插件仓 |
 | `FP-086` | `ScreenBot` 全局快捷键截屏问答与听写浮窗 | `Spec 012` | **`KEEP`**（保留） | 纳入 Tauri v2 桌面端首期能力 |
 | `FP-087` | 悬浮 `BotDock` 常驻小窗与全局文件拖拽 | `Spec 012` | **`KEEP`**（保留） | 纳入 Tauri v2 桌面端首期能力，适配 macOS 26 原生液态玻璃 |
@@ -55,10 +55,10 @@
 | `FP-007` | 跨平台单静态二进制 `botseat`（支持 `--dir`、中英文双语 `--help`、标准退出码 `0`/`2`） | 基础 CLI | `SIMPLIFY` | Linux/macOS/Windows 构建产物 + 冷启动 `<20ms` 校验 | `DONE` |
 | `FP-008` | `install` / `setup` / `bootstrap`（仅 stdin 读凭据 JSON + `--json-progress` 流式输出） | 基础 CLI | `KEEP` | CLI E2E（验证凭据绝不出现在进程参数与日志） | `DONE` |
 | `FP-009` | `status` / `health`（纯只读 `--json`）与 `doctor`（容器/DB/队列/Computer/短推理深度探测） | 基础 CLI | `KEEP` | CLI E2E 退出码与模拟故障诊断报告验证 | `DONE` |
-| `FP-010` | `update` 持久化升级作业（断线附着进度、SHA-256 与签名校验、健康失败回滚、`--when-idle`）、更新通道选择与多架构摘要锁定发布链路（`Spec 003.1`：GHCR 多架构 `worker`/`computer`/`voice-local`、摘要锁定 `compose.yaml`、匿名拉取校验、`install.sh`/`install.ps1`、统一 `SHA256SUMS` + Cosign 签名） | 基础 + 演进 | `KEEP` | 模拟升级断线重连、坏包拒装与启动失败自动回滚 E2E；`Spec 003.1` 摘要锁定渲染、安装脚本、macOS/Linux 实机安装验收通过（线上 GitHub Actions / GHCR 公开拉取待用户批准后干跑验证） | `DONE` |
+| `FP-010` | `update` 持久化升级作业（断线附着进度、SHA-256 与签名校验、健康失败回滚、`--when-idle`）、更新通道选择与多架构摘要锁定发布链路（`Spec 003.1`：GHCR 多架构 `worker`/`computer`/`voice-local`、摘要锁定 `compose.yaml`、匿名拉取校验、`install.sh`/`install.ps1`、统一 `SHA256SUMS` + Cosign 签名） | 基础 + 演进 | `KEEP` | 模拟升级断线重连、坏包拒装与启动失败自动回滚 E2E；`Spec 003.1` 摘要锁定渲染、安装脚本、GitHub Actions 跨平台干跑与 macOS/Linux/Windows 三端实机安装验收通过（正式 Tag 推 GHCR 与 Cosign OIDC 签名待用户批准后执行） | `DONE` |
 | `FP-011` | `start` / `stop` / `restart` / `logs` / `containers` / `uninstall`（默认保数据，`--purge` 全清） | 基础 CLI | `KEEP` | 容器栈启停与卸载清理回归测试 | `DONE` |
 | `FP-012` | `provider`（`list`/`login`/`logout`/`add`/`remove`，禁删激活项）、`model`（含只读 `usage`）与 `account update` | 基础 CLI | `KEEP` | CLI E2E + 改密全端会话吊销联动验证 | `DONE` |
-| `FP-013` | `engine`（外部 Docker 与托管 Lima/WSL2 引擎状态/启停/升级回滚、断点续传+SHA256+Sigstore 资产下载器与无宿主机 Docker/`limactl` 自安装，详见 `Spec 003.1`）与 `resources`（内存/CPU/并发配额） | 演进能力 | `KEEP` | `engine status --json`、`resources set` 边界测试；`Spec 003.1` 断点续传/验签单测、干净 macOS 无 Docker/`limactl` 实机自安装与 Linux WSL2 rootfs 构建验证通过（Windows 实机 WSL2 端到端因无 Windows 主机标记 `BLOCKED`） | `DONE` |
+| `FP-013` | `engine`（外部 Docker 与托管 Lima/WSL2 引擎状态/启停/升级回滚、断点续传+SHA256+Sigstore 资产下载器与无宿主机 Docker/`limactl` 自安装，详见 `Spec 003.1`）与 `resources`（内存/CPU/并发配额） | 演进能力 | `KEEP` | `engine status --json`、`resources set` 边界测试；`Spec 003.1` 断点续传/验签单测、干净 macOS（无 Docker/`limactl`）与干净 Windows 11（无 Docker Desktop，WSL2 `botseat-engine` 自安装）及 Linux 三端实机端到端验收全部通过 | `DONE` |
 | `FP-014` | `proxy`（stdin JSON 配置与连通性测试）、`autostart`（开机自启）、`notifications`（APNs `.p8` 加密导入） | 基础 + 演进 | `KEEP` | 代理测试与 APNs 签名本地校验黑盒测试 | `DONE` |
 | `FP-015` | 远程访问多模式：`tailscale`（私有 HTTPS 映射、绝不开 Funnel、失败回滚）与公网反向代理/自动 HTTPS 支持 | 基础运维 | `KEEP` | `tailscale status/enable/disable` 模拟与回滚测试 | `DONE` |
 | `FP-016` | 升级前自动备份、磁盘空间维护、旧镜像清理（`disk-maintenance`）与摘要保真镜像源覆写（`Spec 003.1` 保留 `@sha256:` 不可变摘要） | 基础运维 | `KEEP` | 升级备份留存、退役镜像清理与摘要保真覆写单测验证 | `DONE` |
@@ -167,7 +167,8 @@
 | `FP-072` | 宿主专属工具强隔离门禁（`events.pollTool`/`drafts.tool`/`notifications.deliverTool`/`messaging.*`/`deviceLink.*` 严禁暴露给 Bot）与插件事件源泛化（触发 Routine） | 基础 + 演进 | `KEEP` | 安全黑盒测试：Bot 工具列表零泄露、强制调用必拒 | `DONE` |
 | `FP-073` | 外部发送草稿审阅与提醒（`external-draft` + `connector-draft-reminder`，含所有者白名单例外及发送前二次账号验证）、设备扫码配对（`device-link`）、OAuth 回调页与插件文件传输 | 基础能力 | `KEEP` | 非白名单未审阅绝不外发、发前二次账号核验、草稿确认发送与过期提醒测试 | `DONE` |
 | `FP-074` | 外部消息服务框架与核心原生连接器：微信 iLink、飞书 Bot/通知、钉钉 Bot、钉钉个人工作区（`Spec 010.3`：`dingtalk-workspace` `v1.0.68` 四平台真实资产与双技能、`botseat-computer` 真实 `DingTalkRuntime`、`GET/POST /api/plugins/dingtalk-workspace/runtime` 与桌面端 `DingTalkWorkspacePanel` / `usageTips`）、Email（`Spec 010.3`：纯 Rust 原生 IMAP/SMTP over TLS/STARTTLS 收发、线程检索、不标已读全文阅读、附件文本截断/落盘、主人 DMARC/DKIM 校验、`DraftExternalMessage` 审核发信与发前二次账号核验、新邮件去重事件触发例程唤醒 Bot，同时兼容 `SMTP_GATEWAY_URL`）、Bitwarden/Vaultwarden 按次读审批门禁（当前支持 Vault 管理 API + 租约审批门禁，EncString KDF 解密与浏览器安全填充消费端待后续联调）、Notion、GitHub、NAS/WebDAV、思源笔记（`Spec 010.2`：与原版对齐的 40 个工具 + 词法级只读 SQL 守卫）、HomeAssistant（`Spec 010.2`：24 个 Bot 工具 + `_host_events_poll`，三档权限、高风险域守卫、WebSocket 事件桥与持久化的运行时监视规则）、DSH-WEB（含会话去重）、CodexHost（`Spec 010.2`：26 个 Bot 工具 + 5 个 `_host_*`，Remote Web 与 External Client 双模式）、高德/OSM 地图（`Spec 010.2`：`SearchPlaces`/`SearchNearbyPlaces`/`RoutePlaces`）、微信/飞书/钉钉 `list_peers`/`connection_status`（飞书、钉钉入站接收为已声明的已知限制）、HA/CodexHost 内置事件经 `_host_events_poll` 唤醒 Routine、已延期的 iMessage/`FindContacts` 契约显式返回 `tool_unsupported`、全套外发通知（Bark/Gotify/Ntfy/PushPlus/ServerChan/SMTP/Telegram/Discord/WeCom） | 基础 + 演进 | `KEEP` | 核心连接器契约测试、原生 IMAP/SMTP 与 PG17 新邮件例程唤醒 E2E、钉钉工作区 Server→Computer 联调与前端组件测试全通过；真实测试邮箱与真实钉钉工作区实机验收待用户提供账号后补齐（见 `Spec 010.3` 验收记录）；`Spec 010.2`：清单-分发一致性、SiYuan/HA/CodexHost/地图/外部消息 Mock 协议 E2E、HA 与 CodexHost PG17 事件唤醒及跨用户隔离 E2E、Tier 3 发现/多模态相机快照与延期工具守卫、2 轮独立复核全通过；已完成真实 SiYuan `v3.9.0`、真实 Home Assistant（REST+WS+`_host_events_poll`）、真实 CodexHost（`remote-web`）、真实 Amap（修复 v5 `show_fields=cost,polyline` 后全通）与真实 OpenStreetMap 的端到端 Bot 对话实机验收；真实环境写/删/控设备（保护真机）、WeChat/Feishu/DingTalk 真实账号与 CodexHost `external-client` 模式实机验收标注 `BLOCKED`/未实机（见 `Spec 010.2` 验收记录 `20261225-内置连接器工具补齐验收记录.md`） | `IN_PROGRESS` |
-| `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog` 平台杠杆承接，不手写单个原生插件） | 平台生态杠杆 | `KEEP` | Pipedream/Composio 双轨、OpenAPI 3.x 解析与 SSRF 防护、智能 `LazyToolCatalog` 与读写审批测试 | `DONE` |
+| `FP-075` | 海外/长尾 SaaS 生态接入（Pipedream Connect + Composio 双轨托管目录、OpenAPI 3.x 零代码连接器与智能 `LazyToolCatalog` 平台杠杆承接，不手写单个原生插件；不含个人 WhatsApp 账号，详见 `FP-101`） | 平台生态杠杆 | `KEEP` | Pipedream/Composio 双轨、OpenAPI 3.x 解析与 SSRF 防护、智能 `LazyToolCatalog` 与读写审批测试 | `DONE` |
+| `FP-101` | 个人 WhatsApp 账号原生接入与可复用常驻连接器运行时（`Spec 010.5`：`botseat-computer` 托管单连接长生命周期 stdio 进程监督与崩溃自动重启、跨重启/升级 `0700` 账号私有状态目录、`events.longPoll` 长轮询游标与去重唤醒、`openclaw/wacli v0.26.0` 双架构 SHA-256 锁定与许可声明、桌面端二维码扫码配对、全量 18 工具 + `read_result`、读取不发已读回执、不确定发送绝不自动重试、按联系人/聊天群组/单账号全量新消息唤醒，离职交接严格不携带个人账号状态、Portable Archive 导入重置配对态） | 演进能力 | `KEEP` | 常驻监督器与 WhatsApp 单测、Portable Archive/离职交接/企业策略/长轮询唤醒 PG17 集成测试、真实手机 WhatsApp 账号 6 项端到端实机验收 | `IN_PROGRESS` |
 | `FP-076` | X 公开搜索插件（`x-search`） | 演进插件 | `DEFER` | 归入二期或外部插件仓 | `DEFER` |
 | `FP-099` | `T3 Code` 插件个人模式集成（按原有 `plugin.json` 能力接入） | 演进插件 | `KEEP` | 个人模式 `T3 Code` 连接、工具调用与单元测试回归 | `DONE` |
 
