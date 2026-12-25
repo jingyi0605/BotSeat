@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DingTalkWorkspacePanel } from "../features/plugins/DingTalkWorkspacePanel";
+import { PluginsView } from "../features/workspace/PluginsView";
 import type { WorkspaceApi } from "../lib/api-client";
 import type { DingTalkActionInput, DingTalkStatus } from "../lib/types";
 
@@ -147,5 +148,136 @@ describe("DingTalkWorkspacePanel (Spec 010.3)", () => {
       expect(screen.getByTestId("dingtalk-org-access-banner")).toBeTruthy();
       expect(screen.getByText("当前组织尚未开启钉钉 CLI 访问权限。")).toBeTruthy();
     });
+    expect(screen.queryByText(/无需部署 Bot 计算机容器/)).toBeNull();
+  });
+
+  it("caches status per api instance across remounts and avoids refetching on window focus when idle", async () => {
+    const connected: DingTalkStatus = {
+      computer: "bot",
+      installed: true,
+      version: "v1.0.68",
+      connection: "connected",
+      latestVersion: "v1.0.74",
+      updateAvailable: true,
+      updateCheck: "available",
+      account: { userName: "张杰", corpName: "济南嘉略信息技术有限公司" },
+    };
+    const getStatus = vi.fn(async (_force?: boolean) => connected);
+    const api = {
+      getDingTalkWorkspaceRuntime: getStatus,
+      postDingTalkWorkspaceRuntime: vi.fn(async () => connected),
+    } as unknown as WorkspaceApi;
+
+    const { unmount } = render(<DingTalkWorkspacePanel api={api} locale="zh-CN" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("dingtalk-account").textContent).toContain("张杰");
+    });
+    expect(screen.queryByText(/无需部署 Bot 计算机容器/)).toBeNull();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    expect(getStatus).toHaveBeenLastCalledWith(false);
+
+    // Idle window focus should not trigger redundant status checks
+    fireEvent(window, new Event("focus"));
+    expect(getStatus).toHaveBeenCalledTimes(1);
+
+    // Remounting with the same api renders cached account immediately without flashing "checking"
+    unmount();
+    let resolveRemount!: (s: DingTalkStatus) => void;
+    getStatus.mockImplementationOnce(
+      () =>
+        new Promise<DingTalkStatus>((resolve) => {
+          resolveRemount = resolve;
+        }),
+    );
+    render(<DingTalkWorkspacePanel api={api} locale="zh-CN" />);
+    expect(screen.getByTestId("dingtalk-account").textContent).toContain("张杰");
+    expect(screen.queryByText("正在检查 DWS…")).toBeNull();
+    resolveRemount(connected);
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2));
+
+    // Clicking "刷新状态" explicitly forces refresh (force=true)
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    await waitFor(() => {
+      expect(getStatus).toHaveBeenCalledTimes(3);
+      expect(getStatus).toHaveBeenLastCalledWith(true);
+    });
+  });
+
+  it("updates dingtalk-workspace plugin badge to 已连接 when DWS account status is connected", async () => {
+    const connected: DingTalkStatus = {
+      computer: "bot",
+      installed: true,
+      version: "v1.0.68",
+      connection: "connected",
+      latestVersion: "v1.0.74",
+      updateAvailable: true,
+      updateCheck: "available",
+      account: { userName: "张杰", corpName: "济南嘉略信息技术有限公司" },
+    };
+    const api = {
+      getPluginCenter: vi.fn(async () => ({
+        plugins: [
+          {
+            id: "dingtalk-workspace",
+            name: "钉钉工作区",
+            nameEn: "DingTalk Workspace",
+            source: "marketplace",
+            description: "使用当前已授权的钉钉个人身份管理待办、消息、钉盘文件和文档。",
+            installed: true,
+            connected: false,
+            connectionStatus: null,
+            authKind: "none",
+            category: "office",
+            version: "1.0.0",
+          },
+        ],
+        lazyThreshold: 20,
+        tools: [],
+      })),
+      listPluginSkills: vi.fn(async () => []),
+      getPluginManagement: vi.fn(async () => ({
+        installations: [
+          {
+            id: "inst-dws",
+            pluginKey: "dingtalk-workspace",
+            version: "1.0.0",
+            status: "installed",
+            manifest: {
+              key: "dingtalk-workspace",
+              version: "1.0.0",
+              setupFields: [],
+              connectors: [],
+            },
+          },
+        ],
+        connections: [],
+      })),
+      getDingTalkWorkspaceRuntime: vi.fn(async () => connected),
+      postDingTalkWorkspaceRuntime: vi.fn(async () => connected),
+    } as unknown as WorkspaceApi;
+
+    render(
+      <PluginsView
+        api={api}
+        locale="zh-CN"
+        isEnterprise={false}
+        enterprisePaused={false}
+        initialView="all"
+      />,
+    );
+
+    const card = await screen.findByRole("button", { name: "钉钉工作区" });
+    await waitFor(() => {
+      expect(within(card).getByText("已连接")).toBeTruthy();
+    });
+
+    fireEvent.click(card);
+    const detail = await screen.findByTestId("plugin-detail-panel");
+    await waitFor(() => {
+      expect(within(detail).getByTestId("dingtalk-account").textContent).toContain("张杰");
+    });
+    expect(within(detail).queryByText("已安装")).toBeNull();
+    expect(within(detail).getAllByText("已连接").length).toBeGreaterThanOrEqual(2);
+    expect(within(detail).queryByText(/无需部署 Bot 计算机容器/)).toBeNull();
   });
 });
