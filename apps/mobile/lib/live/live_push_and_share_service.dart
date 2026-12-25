@@ -98,14 +98,12 @@ class LivePushAndShareGateway {
 
   PushRegistrationSnapshot? _lastRegistration;
   void Function(String rawUrl)? _onDeepLink;
+  void Function(String pushToken)? _onPushToken;
 
   PushRegistrationSnapshot? get lastRegistration => _lastRegistration;
 
-  /// Registers a callback for warm incoming deep links pushed from Android `onNewIntent`
-  /// or iOS `SceneDelegate`/`AppDelegate`.
-  void setOnDeepLinkHandler(void Function(String rawUrl)? handler) {
-    _onDeepLink = handler;
-    if (handler == null) {
+  void _syncNativeMethodHandler() {
+    if (_onDeepLink == null && _onPushToken == null) {
       _nativeChannel.setMethodCallHandler(null);
       return;
     }
@@ -115,9 +113,28 @@ class LivePushAndShareGateway {
         if (raw.isNotEmpty) {
           _onDeepLink?.call(raw);
         }
+      } else if (call.method == 'onPushToken' && call.arguments is String) {
+        final token = (call.arguments as String).trim();
+        if (token.isNotEmpty) {
+          _onPushToken?.call(token);
+        }
       }
       return null;
     });
+  }
+
+  /// Registers a callback for warm incoming deep links pushed from Android `onNewIntent`
+  /// or iOS `SceneDelegate`/`AppDelegate`.
+  void setOnDeepLinkHandler(void Function(String rawUrl)? handler) {
+    _onDeepLink = handler;
+    _syncNativeMethodHandler();
+  }
+
+  /// Registers a callback invoked when iOS `didRegisterForRemoteNotificationsWithDeviceToken`
+  /// delivers a fresh APNs device token so registration happens immediately after grant.
+  void setOnPushTokenHandler(void Function(String pushToken)? handler) {
+    _onPushToken = handler;
+    _syncNativeMethodHandler();
   }
 
   /// Registers an APNs (iOS) or FCM (Android) push token with the server
@@ -265,23 +282,29 @@ class LivePushAndShareGateway {
     }
   }
 
-  /// Persists notification preference toggles via `PATCH /api/v0/notification-preferences`.
+  /// Persists notification preferences via `PATCH /api/v0/notification-preferences`
+  /// matching `PatchNotificationPreferencesRequest { smartEnabled, botMessageLevel }`.
+  /// `botMessageLevel` must be `'every_message'` or `'final_only'`.
   /// Throws on failure so callers can revert optimistic UI and show errors.
   Future<void> updatePreferences({
-    bool? enabled,
-    bool? mentionsOnly,
-    bool? directMessages,
-    bool? groupMessages,
-    bool? approvals,
+    bool? smartEnabled,
+    String? botMessageLevel,
   }) async {
     if (!controller.isLive) return;
+    if (botMessageLevel != null &&
+        botMessageLevel != 'every_message' &&
+        botMessageLevel != 'final_only') {
+      throw ArgumentError.value(
+        botMessageLevel,
+        'botMessageLevel',
+        "botMessageLevel must be 'every_message' or 'final_only'",
+      );
+    }
     final body = <String, Object?>{
-      if (enabled != null) 'enabled': enabled,
-      if (mentionsOnly != null) 'mentionsOnly': mentionsOnly,
-      if (directMessages != null) 'directMessages': directMessages,
-      if (groupMessages != null) 'groupMessages': groupMessages,
-      if (approvals != null) 'approvals': approvals,
+      if (smartEnabled != null) 'smartEnabled': smartEnabled,
+      if (botMessageLevel != null) 'botMessageLevel': botMessageLevel,
     };
+    if (body.isEmpty) return;
     await ffi.apiRequest(
       method: 'PATCH',
       apiPath: '/api/v0/notification-preferences',

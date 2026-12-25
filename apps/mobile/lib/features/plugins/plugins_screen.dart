@@ -16,9 +16,16 @@ enum PluginsTab { catalog, installed }
 ///
 /// Live glass: top bar (1) + bottom "添加自定义 MCP" capsule (1) + one sheet.
 class PluginsScreen extends StatefulWidget {
-  const PluginsScreen({super.key, this.initialTab = PluginsTab.catalog});
+  const PluginsScreen({
+    super.key,
+    this.initialTab = PluginsTab.catalog,
+    this.oauthState,
+    this.oauthCode,
+  });
 
   final PluginsTab initialTab;
+  final String? oauthState;
+  final String? oauthCode;
 
   @override
   State<PluginsScreen> createState() => _PluginsScreenState();
@@ -31,6 +38,51 @@ class _PluginsScreenState extends State<PluginsScreen> {
   /// Null = "推荐 / Featured" (all categories).
   LocalizedText? _category;
   String? _installError;
+  String? _oauthNotice;
+  bool _oauthHandled = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_oauthHandled &&
+        widget.oauthState != null &&
+        widget.oauthState!.isNotEmpty &&
+        widget.oauthCode != null &&
+        widget.oauthCode!.isNotEmpty) {
+      _oauthHandled = true;
+      unawaited(_handleOAuthCallback(widget.oauthState!, widget.oauthCode!));
+    }
+  }
+
+  Future<void> _handleOAuthCallback(String state, String code) async {
+    final controller = AppScope.of(context);
+    final s = S.of(context);
+    final live = LiveBackendService.maybeOf(controller);
+    if (live == null) {
+      if (mounted) {
+        setState(() => _installError = s.tr('未连接服务端，无法完成 OAuth 回调交换', 'Not connected to live server — cannot complete OAuth callback'));
+      }
+      return;
+    }
+    try {
+      await live.plugins.completeOAuthCallback(state: state, code: code);
+      if (mounted) {
+        setState(() {
+          _installError = null;
+          _oauthNotice = s.tr('插件 OAuth 授权已完成', 'Plugin OAuth authorization completed');
+        });
+        playHaptic(HapticEffect.success);
+      }
+    } catch (err) {
+      if (mounted) {
+        setState(() {
+          _oauthNotice = null;
+          _installError = FfiSignInDelegate.formatMobileError(err);
+        });
+        playHaptic(HapticEffect.error);
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -156,8 +208,18 @@ class _PluginsScreenState extends State<PluginsScreen> {
             ],
           ),
         ),
+        if (_oauthNotice != null)
+          ShellNotice(
+            key: const ValueKey<String>('plugins-oauth-success'),
+            tone: NoticeTone.info,
+            message: _oauthNotice!,
+          ),
         if (_installError != null)
-          ShellNotice(tone: NoticeTone.danger, message: _installError!),
+          ShellNotice(
+            key: const ValueKey<String>('plugins-error-notice'),
+            tone: NoticeTone.danger,
+            message: _installError!,
+          ),
         if (featured.isNotEmpty) ...<Widget>[
           SectionHeader(title: s.tr('精选', 'Featured')),
           SizedBox(
@@ -548,7 +610,7 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
       final serverUrl = AppScope.of(context).serverUrl.trim();
       final uri = Uri.tryParse(serverUrl);
       if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty) {
-        _oauthRedirectCtrl.text = '${uri.origin}/api/v0/plugins/oauth/callback';
+        _oauthRedirectCtrl.text = '${uri.origin}/api/v0/plugin-oauth/callback';
       } else {
         _oauthRedirectCtrl.text = 'botseat://app/v1/oauth/callback';
       }
@@ -808,8 +870,22 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
             ? null
             : () async {
                 if (controller.isLive && live != null) {
-                  for (final c in liveConns) {
-                    await live.plugins.disconnectConnection(c.id);
+                  setState(() {
+                    _busy = true;
+                    _error = null;
+                  });
+                  try {
+                    for (final c in liveConns) {
+                      await live.plugins.disconnectConnection(c.id);
+                    }
+                    if (mounted) setState(() => _busy = false);
+                  } catch (err) {
+                    if (mounted) {
+                      setState(() {
+                        _busy = false;
+                        _error = FfiSignInDelegate.formatMobileError(err);
+                      });
+                    }
                   }
                 } else {
                   controller.setPluginState(plugin.id, PluginConnectionState.installed, accounts: 0);
@@ -885,15 +961,18 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                   title: controller.isLive
                       ? s.tr('刷新配对状态', 'Refresh pairing status')
                       : s.tr('我已扫码，开始同步', 'Scanned — start syncing'),
-                  onTap: () {
+                  onTap: () async {
                     if (controller.isLive && live != null && _activeConnectionId != null) {
-                      unawaited(live.plugins.pollDeviceLink(
-                        _activeConnectionId!,
-                        action: 'poll',
-                        sessionId: _deviceLink?.sessionId,
-                      ).then((dl) {
+                      try {
+                        final dl = await live.plugins.pollDeviceLink(
+                          _activeConnectionId!,
+                          action: 'poll',
+                          sessionId: _deviceLink?.sessionId,
+                        );
                         if (mounted) setState(() => _deviceLink = dl);
-                      }));
+                      } catch (err) {
+                        if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+                      }
                     } else {
                       controller.setPluginState(plugin.id, PluginConnectionState.connected, accounts: plugin.accounts + 1);
                       setState(() => _showQr = false);
@@ -905,13 +984,15 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                     key: const ValueKey<String>('plugin-qr-cancel'),
                     icon: BotSeatIcons.close,
                     title: s.tr('取消扫码配对', 'Cancel pairing'),
-                    onTap: () {
+                    onTap: () async {
                       _stopQrPolling();
-                      unawaited(live.plugins.cancelDeviceLink(_activeConnectionId!));
-                      setState(() {
-                        _showQr = false;
-                        _deviceLink = null;
-                      });
+                      await live.plugins.cancelDeviceLink(_activeConnectionId!);
+                      if (mounted) {
+                        setState(() {
+                          _showQr = false;
+                          _deviceLink = null;
+                        });
+                      }
                     },
                   ),
               ],
@@ -1048,12 +1129,27 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
                   trailing: CapsuleToggle(
                     key: ValueKey<String>('plugin-access-${bot.id}'),
                     value: _botAccess[bot.id] ?? bot.pinned,
-                    onChanged: (v) {
-                      setState(() => _botAccess[bot.id] = v);
-                      if (controller.isLive && live != null && liveConns.isNotEmpty) {
-                        unawaited(live.plugins.saveStorageBotAccess(liveConns.first.id, bot.id, v));
-                      }
-                    },
+                    onChanged: _busy
+                        ? null
+                        : (v) async {
+                            final prev = _botAccess[bot.id] ?? bot.pinned;
+                            setState(() {
+                              _botAccess[bot.id] = v;
+                              _error = null;
+                            });
+                            if (controller.isLive && live != null && liveConns.isNotEmpty) {
+                              try {
+                                await live.plugins.saveStorageBotAccess(liveConns.first.id, bot.id, v);
+                              } catch (err) {
+                                if (mounted) {
+                                  setState(() {
+                                    _botAccess[bot.id] = prev;
+                                    _error = FfiSignInDelegate.formatMobileError(err);
+                                  });
+                                }
+                              }
+                            }
+                          },
                   ),
                 ),
             ],

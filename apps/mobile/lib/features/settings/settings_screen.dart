@@ -412,7 +412,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final live = LiveBackendService.maybeOf(controller);
     if (!controller.isLive || live == null) return;
     try {
-      await live.pushAndShare.updatePreferences(enabled: enabled);
+      await live.pushAndShare.updatePreferences(smartEnabled: enabled);
     } catch (err) {
       controller.updateSettings((c) => c.copyWith(botNotifications: prev));
       if (mounted) setState(() => _actionError = FfiSignInDelegate.formatMobileError(err));

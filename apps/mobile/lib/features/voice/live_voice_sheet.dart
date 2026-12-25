@@ -29,15 +29,25 @@ Future<void> showLiveVoiceSheet(
   );
 }
 
+typedef VoiceControlActionInvoker = Future<void> Function(String action, int? valueU32);
+
 class LiveVoiceSheet extends StatefulWidget {
   const LiveVoiceSheet({
     super.key,
     required this.conversationId,
     required this.initialBotIds,
+    this.initialSessionIdForTest,
+    this.controlActionOverride,
   });
 
   final String conversationId;
   final List<String> initialBotIds;
+
+  /// Test seam: starts the sheet in an active session state without opening real FFI audio.
+  final String? initialSessionIdForTest;
+
+  /// Test seam: intercepts Rust `voiceControlAction` calls for widget verification.
+  final VoiceControlActionInvoker? controlActionOverride;
 
   @override
   State<LiveVoiceSheet> createState() => _LiveVoiceSheetState();
@@ -52,9 +62,9 @@ class _LiveVoiceSheetState extends State<LiveVoiceSheet> with WidgetsBindingObse
   bool _muted = false;
   bool _pttPressed = false;
   bool _starting = false;
-  String? _sessionId;
+  late String? _sessionId = widget.initialSessionIdForTest;
   bool _nativeOpus = false;
-  String _voiceState = 'idle';
+  late String _voiceState = widget.initialSessionIdForTest != null ? 'listening' : 'idle';
   double _rms = 0.0;
   String? _transcript;
   String? _error;
@@ -81,7 +91,7 @@ class _LiveVoiceSheetState extends State<LiveVoiceSheet> with WidgetsBindingObse
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_sub?.cancel());
     final sid = _sessionId;
-    if (sid != null) {
+    if (sid != null && widget.initialSessionIdForTest == null) {
       unawaited(ffi.voiceStopSession(sessionId: sid));
     }
     super.dispose();
@@ -118,7 +128,7 @@ class _LiveVoiceSheetState extends State<LiveVoiceSheet> with WidgetsBindingObse
             if (ev.errorMessage != null && ev.errorMessage!.isNotEmpty) {
               _error = ev.errorMessage;
             }
-            if (ev.state == 'ended') {
+            if (ev.state == 'ended' || ev.state == 'error') {
               _sessionId = null;
             }
           });
@@ -173,7 +183,16 @@ class _LiveVoiceSheetState extends State<LiveVoiceSheet> with WidgetsBindingObse
   }
 
   Future<void> _sendControl(AppController controller, String action, {int? valueU32}) async {
-    if (_sessionId == null || !controller.isLive) return;
+    if (_sessionId == null) return;
+    if (widget.controlActionOverride != null) {
+      try {
+        await widget.controlActionOverride!(action, valueU32);
+      } catch (err) {
+        if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      }
+      return;
+    }
+    if (!controller.isLive) return;
     try {
       await ffi.voiceControlAction(action: action, valueU32: valueU32);
     } catch (err) {
@@ -313,38 +332,56 @@ class _LiveVoiceSheetState extends State<LiveVoiceSheet> with WidgetsBindingObse
           ),
         GroupedSection(
           header: s.tr('收音模式与尾静音', 'INPUT MODE & VAD TAIL SILENCE'),
+          footer: active
+              ? s.tr(
+                  '通话中可实时切换开放麦 / PTT；尾静音时长仅在开播前配置（协议不支持通话中动态修改）。',
+                  'Open / PTT switches live mid-call; VAD tail silence is locked during an active call and applies to the next session.',
+                )
+              : null,
           children: <Widget>[
             GroupedRow(
               title: s.tr('输入方式', 'Input mode'),
               trailing: SizedBox(
                 width: 172,
                 child: GlassSegmentedControl<String>(
+                  key: const ValueKey<String>('voice-input-mode-seg'),
                   selected: _inputMode,
                   segments: <GlassSegment<String>>[
                     GlassSegment<String>(value: 'open_mic', label: s.tr('开放麦', 'Open')),
                     GlassSegment<String>(value: 'push_to_talk', label: 'PTT'),
                   ],
-                  onChanged: (v) => setState(() => _inputMode = v),
+                  onChanged: (v) {
+                    if (v == _inputMode) return;
+                    setState(() => _inputMode = v);
+                    if (active) {
+                      unawaited(
+                        _sendControl(
+                          controller,
+                          v == 'push_to_talk' ? 'input_mode_hold' : 'input_mode_open',
+                        ),
+                      );
+                    }
+                  },
                 ),
               ),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  for (final ms in _vadPresetsMs)
-                    ChipPill(
-                      key: ValueKey<String>('voice-vad-$ms'),
-                      label: '${ms}ms',
-                      selected: _endSilenceMs == ms,
-                      onTap: () {
-                        setState(() => _endSilenceMs = ms);
-                        unawaited(_sendControl(controller, 'set_end_silence_ms', valueU32: ms));
-                      },
-                    ),
-                ],
+              child: Opacity(
+                opacity: active ? 0.45 : 1.0,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    for (final ms in _vadPresetsMs)
+                      ChipPill(
+                        key: ValueKey<String>('voice-vad-$ms'),
+                        label: '${ms}ms',
+                        selected: _endSilenceMs == ms,
+                        onTap: active ? null : () => setState(() => _endSilenceMs = ms),
+                      ),
+                  ],
+                ),
               ),
             ),
           ],

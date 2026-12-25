@@ -44,29 +44,42 @@ class NotificationSettingsScreen extends StatefulWidget {
 }
 
 class _NotificationSettingsScreenState extends State<NotificationSettingsScreen> {
+  // Server-backed `botMessageLevel` ("final_only" vs "every_message").
+  bool _finalOnly = false;
+  // Preview-only local switches (hidden in live mode because server DTO only
+  // exposes `smartEnabled` and `botMessageLevel`).
   bool _needsMe = true;
   bool _routineResults = true;
   bool _mentions = true;
   bool _quietHours = false;
+  bool _busy = false;
   String? _error;
 
-  Future<void> _persistPrefs(
-    AppController controller, {
-    bool? enabled,
-    bool? approvals,
-    bool? mentionsOnly,
-  }) async {
+  Future<void> _toggleFinalOnly(AppController controller, bool nextFinalOnly) async {
+    final prev = _finalOnly;
+    setState(() {
+      _finalOnly = nextFinalOnly;
+      _error = null;
+      _busy = true;
+    });
     final live = LiveBackendService.maybeOf(controller);
-    if (!controller.isLive || live == null) return;
-    setState(() => _error = null);
+    if (!controller.isLive || live == null) {
+      if (mounted) setState(() => _busy = false);
+      return;
+    }
     try {
       await live.pushAndShare.updatePreferences(
-        enabled: enabled,
-        approvals: approvals,
-        mentionsOnly: mentionsOnly,
+        botMessageLevel: nextFinalOnly ? 'final_only' : 'every_message',
       );
+      if (mounted) setState(() => _busy = false);
     } catch (err) {
-      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+      if (mounted) {
+        setState(() {
+          _finalOnly = prev;
+          _busy = false;
+          _error = FfiSignInDelegate.formatMobileError(err);
+        });
+      }
     }
   }
 
@@ -91,19 +104,39 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               trailing: CapsuleToggle(
                 key: const ValueKey<String>('notifications-master'),
                 value: master,
-                onChanged: (v) async {
-                  final prev = controller.settings.botNotifications;
-                  controller.updateSettings((c) => c.copyWith(botNotifications: v));
-                  final live = LiveBackendService.maybeOf(controller);
-                  if (controller.isLive && live != null) {
-                    try {
-                      await live.pushAndShare.updatePreferences(enabled: v);
-                    } catch (err) {
-                      controller.updateSettings((c) => c.copyWith(botNotifications: prev));
-                      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
-                    }
-                  }
-                },
+                onChanged: _busy
+                    ? null
+                    : (v) async {
+                        final prev = controller.settings.botNotifications;
+                        controller.updateSettings((c) => c.copyWith(botNotifications: v));
+                        setState(() {
+                          _error = null;
+                          _busy = true;
+                        });
+                        final live = LiveBackendService.maybeOf(controller);
+                        if (controller.isLive && live != null) {
+                          try {
+                            await live.pushAndShare.updatePreferences(smartEnabled: v);
+                          } catch (err) {
+                            controller.updateSettings((c) => c.copyWith(botNotifications: prev));
+                            if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+                          }
+                        }
+                        if (mounted) setState(() => _busy = false);
+                      },
+              ),
+            ),
+            GroupedRow(
+              icon: BotSeatIcons.message,
+              title: s.tr('仅通知最终回复', 'Final replies only'),
+              subtitle: s.tr(
+                '关闭时推送每条机器人消息，开启时仅推送最终结果',
+                'Off: every bot message; On: final reply only',
+              ),
+              trailing: CapsuleToggle(
+                key: const ValueKey<String>('notifications-final-only'),
+                value: master && _finalOnly,
+                onChanged: (master && !_busy) ? (v) => unawaited(_toggleFinalOnly(controller, v)) : null,
               ),
             ),
             if (controller.isLive)
@@ -128,57 +161,59 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               ),
           ],
         ),
-        GroupedSection(
-          header: s.tr('通知类型', 'Types'),
-          children: <Widget>[
-            GroupedRow(
-              icon: BotSeatIcons.hand,
-              title: s.needsMe,
-              subtitle: s.tr('待批准、待决策、待验收与待办', 'Approvals, decisions, reviews and to-dos'),
-              trailing: CapsuleToggle(
-                value: master && _needsMe,
-                onChanged: master
-                    ? (v) {
-                        setState(() => _needsMe = v);
-                        unawaited(_persistPrefs(controller, approvals: v));
-                      }
-                    : null,
+        if (!controller.isLive) ...<Widget>[
+          GroupedSection(
+            header: s.tr('通知类型（预览模式）', 'Types (Preview)'),
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.hand,
+                title: s.needsMe,
+                subtitle: s.tr('待批准、待决策、待验收与待办', 'Approvals, decisions, reviews and to-dos'),
+                trailing: CapsuleToggle(
+                  value: master && _needsMe,
+                  onChanged: master ? (v) => setState(() => _needsMe = v) : null,
+                ),
               ),
-            ),
-            GroupedRow(
-              icon: BotSeatIcons.clock,
-              title: s.tr('定时任务结果', 'Routine results'),
-              trailing: CapsuleToggle(
-                value: master && _routineResults,
-                onChanged: master ? (v) => setState(() => _routineResults = v) : null,
+              GroupedRow(
+                icon: BotSeatIcons.clock,
+                title: s.tr('定时任务结果', 'Routine results'),
+                trailing: CapsuleToggle(
+                  value: master && _routineResults,
+                  onChanged: master ? (v) => setState(() => _routineResults = v) : null,
+                ),
               ),
-            ),
-            GroupedRow(
-              icon: BotSeatIcons.message,
-              title: s.tr('群聊中被提及', 'Mentions in groups'),
-              trailing: CapsuleToggle(
-                value: master && _mentions,
-                onChanged: master
-                    ? (v) {
-                        setState(() => _mentions = v);
-                        unawaited(_persistPrefs(controller, mentionsOnly: v));
-                      }
-                    : null,
+              GroupedRow(
+                icon: BotSeatIcons.message,
+                title: s.tr('群聊中被提及', 'Mentions in groups'),
+                trailing: CapsuleToggle(
+                  value: master && _mentions,
+                  onChanged: master ? (v) => setState(() => _mentions = v) : null,
+                ),
               ),
+            ],
+          ),
+          GroupedSection(
+            header: s.tr('勿扰（预览模式）', 'Do not disturb (Preview)'),
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.moon,
+                title: s.tr('夜间勿扰', 'Quiet hours'),
+                subtitle: s.tr('23:00 – 07:00 期间静默推送', 'Silence pushes 23:00 – 07:00'),
+                trailing: CapsuleToggle(value: _quietHours, onChanged: (v) => setState(() => _quietHours = v)),
+              ),
+            ],
+          ),
+        ] else
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+            child: Text(
+              s.tr(
+                '当前服务端通知策略支持智能推送总开关（smartEnabled）与机器人消息级别（every_message / final_only）。分类型筛选与夜间勿扰由系统级专注模式控制。',
+                'Server notification preferences currently persist smart push (smartEnabled) and bot message level (every_message / final_only). Quiet hours follow OS Focus / DND.',
+              ),
+              style: BotSeatTheme.of(context).typography.caption,
             ),
-          ],
-        ),
-        GroupedSection(
-          header: s.tr('勿扰', 'Do not disturb'),
-          children: <Widget>[
-            GroupedRow(
-              icon: BotSeatIcons.moon,
-              title: s.tr('夜间勿扰', 'Quiet hours'),
-              subtitle: s.tr('23:00 – 07:00 期间静默推送', 'Silence pushes 23:00 – 07:00'),
-              trailing: CapsuleToggle(value: _quietHours, onChanged: (v) => setState(() => _quietHours = v)),
-            ),
-          ],
-        ),
+          ),
       ],
     );
   }
@@ -235,7 +270,7 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
       await ffi.apiRequest(
         method: 'PATCH',
         apiPath: '/api/v0/time-zone',
-        bodyJson: jsonEncode(<String, Object?>{'timeZone': z.id}),
+        bodyJson: jsonEncode(<String, Object?>{'overrideTimeZone': z.id}),
       );
     } catch (err) {
       controller.updateSettings((c) => c.copyWith(timeZoneId: prevId, timeZoneLabel: prevLabel));

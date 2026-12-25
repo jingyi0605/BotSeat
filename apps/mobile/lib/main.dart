@@ -41,6 +41,26 @@ class BotSeatMobileApp extends StatefulWidget {
   State<BotSeatMobileApp> createState() => _BotSeatMobileAppState();
 }
 
+class _RouteTrackingObserver extends NavigatorObserver {
+  String? currentRouteName;
+
+  void _update(Route<dynamic>? route) {
+    currentRouteName = route?.settings.name;
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) => _update(route);
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) => _update(previousRoute);
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) => _update(newRoute);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) => _update(previousRoute);
+}
+
 class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBindingObserver {
   late final AppController _controller = widget.controller ??
       (widget.enableBackgroundCoreBoot
@@ -52,6 +72,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
           : AppController());
   late final bool _ownsController = widget.controller == null;
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  final _RouteTrackingObserver _routeObserver = _RouteTrackingObserver();
   LiveBackendService? _liveService;
   bool _bootReady = false;
   String _resolvedInitialRoute = AppRoutes.directory;
@@ -66,13 +87,28 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       _pendingInitialResolution = parsed;
       _resolvedInitialRoute = parsed?.routeName ?? widget.initialRoute ?? AppRoutes.directory;
       _bootReady = true;
+      final existingLive = LiveBackendService.maybeOf(_controller);
+      existingLive?.pushAndShare.setOnDeepLinkHandler(_handleWarmDeepLink);
       return;
     }
     final live = LiveBackendService(controller: _controller);
     _liveService = live;
     LiveBackendService.attach(_controller, live);
     live.pushAndShare.setOnDeepLinkHandler(_handleWarmDeepLink);
+    live.pushAndShare.setOnPushTokenHandler(_handleNativePushToken);
     unawaited(_boot());
+  }
+
+  void _handleNativePushToken(String _) {
+    final live = _liveService;
+    if (live == null || !_controller.isLive) return;
+    final scope = _controller.activeSpace?.id ?? '';
+    if (scope.length == 64 && live.installationId.isNotEmpty) {
+      unawaited(live.pushAndShare.syncNativePushToken(
+        installationId: live.installationId,
+        notificationScope: scope,
+      ));
+    }
   }
 
   Future<void> _boot() async {
@@ -107,6 +143,18 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       _pendingInitialResolution = resolution;
       return;
     }
+    // Never push a duplicate ShareTargetScreen when /share is already on top of the stack.
+    if (resolution.routeName == AppRoutes.share && _routeObserver.currentRouteName == AppRoutes.share) {
+      return;
+    }
+    // Replace existing /login route when a fresh enterprise invite deep link arrives.
+    if (resolution.routeName == AppRoutes.login && _routeObserver.currentRouteName == AppRoutes.login) {
+      _navigatorKey.currentState?.pushReplacementNamed(
+        resolution.routeName,
+        arguments: resolution,
+      );
+      return;
+    }
     _navigatorKey.currentState?.pushNamed(
       resolution.routeName,
       arguments: resolution,
@@ -121,7 +169,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final live = _liveService;
+    final live = _liveService ?? LiveBackendService.maybeOf(_controller);
     if (live == null || !_controller.isLive) return;
     final isForeground = state == AppLifecycleState.resumed;
     if (isForeground) {
@@ -152,9 +200,9 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       _handleWarmDeepLink(link);
       return;
     }
-    if (_controller.user != null) {
+    if (_controller.user != null && _routeObserver.currentRouteName != AppRoutes.share) {
       final share = await live.pushAndShare.fetchPendingSharePayload();
-      if (share != null && !share.isEmpty && mounted) {
+      if (share != null && !share.isEmpty && mounted && _routeObserver.currentRouteName != AppRoutes.share) {
         _navigatorKey.currentState?.pushNamed(AppRoutes.share);
       }
     }
@@ -163,7 +211,9 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _liveService?.pushAndShare.setOnDeepLinkHandler(null);
+    final activeLive = _liveService ?? LiveBackendService.maybeOf(_controller);
+    activeLive?.pushAndShare.setOnDeepLinkHandler(null);
+    activeLive?.pushAndShare.setOnPushTokenHandler(null);
     _liveService?.dispose();
     if (_ownsController) {
       _controller.dispose();
@@ -209,6 +259,7 @@ class _BotSeatMobileAppState extends State<BotSeatMobileApp> with WidgetsBinding
       controller: _controller,
       child: WidgetsApp(
         navigatorKey: _navigatorKey,
+        navigatorObservers: <NavigatorObserver>[_routeObserver],
         title: 'BotSeat',
         debugShowCheckedModeBanner: false,
         color: const Color(0xFF1C1C1C),

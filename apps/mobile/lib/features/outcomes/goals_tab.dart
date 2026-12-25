@@ -84,6 +84,8 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
           showNotice(s.tr('已延期到 ${_dueLabel(after, store.now, s)}', 'Postponed to ${_dueLabel(after, store.now, s)}'));
         }
       } catch (err) {
+        // Roll back optimistic due-date change when the server rejects the write.
+        store.setTodoDue(todo.id, before);
         if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
       }
       return;
@@ -106,18 +108,27 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
     if (!mounted || choice == null) return;
     if (choice == 'convert') {
       if (app.isLive && live != null) {
-        await live.outcomes.convertTodo(store, todo);
-        if (mounted) showNotice(s.tr('已转为目标「${s.text(todo.title)}」', 'Converted to goal "${s.text(todo.title)}"'));
+        try {
+          await live.outcomes.convertTodo(store, todo);
+          if (mounted) showNotice(s.tr('已转为目标「${s.text(todo.title)}」', 'Converted to goal "${s.text(todo.title)}"'));
+        } catch (err) {
+          if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+        }
         return;
       }
       final record = store.convertTodo(todo.id);
       showNotice(s.tr('已转为目标「${s.text(record.title)}」', 'Converted to goal "${s.text(record.title)}"'));
     } else {
       if (app.isLive && live != null) {
-        await live.outcomes.completeTodo(store, todo);
-      } else {
-        store.completeTodo(todo.id);
+        try {
+          await live.outcomes.completeTodo(store, todo);
+          if (mounted) showNotice(s.tr('已完成', 'Done'));
+        } catch (err) {
+          if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
+        }
+        return;
       }
+      store.completeTodo(todo.id);
       if (mounted) showNotice(s.tr('已完成', 'Done'));
     }
   }
@@ -134,7 +145,9 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
 
   Widget _build(BuildContext context, AppController app, OutcomesStore store) {
     final s = S.of(context);
-    final liveSyncError = app.isLive ? LiveBackendService.maybeOf(app)?.outcomes.lastSyncError : null;
+    final liveSyncError = app.isLive
+        ? (store.syncError ?? LiveBackendService.maybeOf(app)?.outcomes.lastSyncError)
+        : null;
     final needsCount = app.needsMe.length + store.todos.length;
     final children = <Widget>[
       if (liveSyncError != null && liveSyncError.isNotEmpty)
@@ -411,15 +424,17 @@ class _GoalsTabState extends State<GoalsTab> with NoticeState<GoalsTab> {
                                   try {
                                     await live.outcomes.acknowledgePluginWork(store, w);
                                     if (mounted) {
-                                      showNotice(s.tr('已确认处理 r${w.revision}', 'Acknowledged r${w.revision}'));
+                                      showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
                                     }
                                   } catch (err) {
                                     if (mounted) showNotice(FfiSignInDelegate.formatMobileError(err), error: true);
                                   }
                                 } else {
                                   store.acknowledgePluginWork(w.id);
+                                  if (mounted) {
+                                    showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
+                                  }
                                 }
-                                showNotice(s.tr('已确认 ${s.text(w.plugin)} r${w.revision}', 'Acknowledged ${s.text(w.plugin)} r${w.revision}'));
                               },
                             ),
                         ],

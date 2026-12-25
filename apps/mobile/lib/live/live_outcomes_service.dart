@@ -113,12 +113,14 @@ class LiveOutcomeGateway {
   Future<void> syncWorkspace(OutcomesStore store) async {
     if (!controller.isLive) return;
     lastSyncError = null;
+    store.setSyncError(null);
 
     await Future.wait<void>(<Future<void>>[
       _syncOutcomesAndTodos(store),
       _syncOutcomeInbox(store),
       _syncPluginWork(store),
     ]);
+    store.setSyncError(lastSyncError);
   }
 
   Future<void> _syncOutcomesAndTodos(OutcomesStore store) async {
@@ -237,6 +239,7 @@ class LiveOutcomeGateway {
       );
     } catch (err) {
       lastSyncError = err.toString();
+      store.setSyncError(lastSyncError);
       debugPrint('[LiveOutcomeGateway] _syncOutcomesAndTodos failed: $err');
     }
   }
@@ -341,6 +344,7 @@ class LiveOutcomeGateway {
       }
     } catch (err) {
       lastSyncError = err.toString();
+      store.setSyncError(lastSyncError);
       debugPrint('[LiveOutcomeGateway] _syncOutcomeInbox failed: $err');
     }
   }
@@ -403,6 +407,11 @@ class LiveOutcomeGateway {
       final status = (outcomeObj['status'] ?? 'draft').toString().toLowerCase();
       final serverRev = _asInt(outcomeObj['revision']) ?? 1;
       final contractRev = _asInt(outcomeObj['currentContractRevision'] ?? outcomeObj['current_contract_revision']) ?? 1;
+      final prereviewTurnId = (detailMap['prereviewTurnId'] ??
+              detailMap['prereview_turn_id'] ??
+              outcomeObj['prereviewTurnId'] ??
+              outcomeObj['prereview_turn_id'])
+          ?.toString();
       final botId = (outcomeObj['leadBotId'] ?? outcomeObj['lead_bot_id'] ?? outcomeObj['botId'])?.toString() ?? '';
       final dueDt = _parseDateTime(outcomeObj['dueAt'] ?? outcomeObj['due_at']) ?? DateTime.now().add(const Duration(days: 7));
 
@@ -514,6 +523,9 @@ class LiveOutcomeGateway {
         stepsTotal: workItems.isEmpty ? 1 : workItems.length,
         serverRevision: serverRev,
         contractRevision: contractRev,
+        prereviewTurnId: (prereviewTurnId != null && prereviewTurnId.isNotEmpty)
+            ? prereviewTurnId
+            : existing?.prereviewTurnId,
         revisions: revisions,
         workItems: workItems,
         evidence: evidence,
@@ -523,22 +535,33 @@ class LiveOutcomeGateway {
       return record;
     } catch (err) {
       lastSyncError = err.toString();
+      store.setSyncError(lastSyncError);
       debugPrint('[LiveOutcomeGateway] loadOutcomeDetail($outcomeId) failed: $err');
       return store.outcomeById(outcomeId);
     }
   }
 
-  /// Adopts a prereview evidence finding (`POST /api/v0/outcomes/{id}/reviews/adopt-prereview`).
+  /// Adopts a prereview verdict (`POST /api/v0/outcomes/{id}/reviews/adopt-prereview`)
+  /// matching server `AdoptPrereviewRequest { expectedRevision, turnId, clientRequestId }`.
   Future<void> adoptPrereview(
     OutcomesStore store,
     String outcomeId,
     String evidenceId,
   ) async {
+    var record = store.outcomeById(outcomeId);
+    if (record == null || record.prereviewTurnId == null || record.prereviewTurnId!.isEmpty) {
+      record = await loadOutcomeDetail(store, outcomeId);
+    }
+    final turnId = record?.prereviewTurnId;
+    if (record == null || turnId == null || turnId.isEmpty) {
+      throw StateError('No prereview turn available to adopt for this outcome');
+    }
     await ffi.apiRequest(
       method: 'POST',
       apiPath: '/api/v0/outcomes/$outcomeId/reviews/adopt-prereview',
       bodyJson: jsonEncode(<String, Object?>{
-        'evidenceId': evidenceId,
+        'expectedRevision': record.serverRevision,
+        'turnId': turnId,
         'clientRequestId': _nextClientRequestId('adopt'),
       }),
     );

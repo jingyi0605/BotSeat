@@ -34,6 +34,7 @@ import '../live/live_backend_service.dart';
 import '../live/live_push_and_share_service.dart';
 import '../state/app_state.dart';
 import 'app_routes.dart';
+import 'deep_link_router.dart';
 
 /// Central route generator mapping every [AppRoutes] path to its Liquid Glass
 /// screen using [SpatialDepthPageRoute] or [SymmetricDrawerPageRoute].
@@ -58,6 +59,7 @@ abstract final class AppRouter {
 
     switch (match.pattern) {
       case AppRoutes.login:
+        final deepLink = args is DeepLinkResolution ? args : null;
         return SpatialDepthPageRoute<void>(
           settings: settings,
           builder: (context) {
@@ -65,6 +67,8 @@ abstract final class AppRouter {
             final live = controller == null ? null : LiveBackendService.maybeOf(controller);
             return SignInScreen(
               delegate: live != null ? FfiSignInDelegate(live) : const PreviewSignInDelegate(),
+              initialEnterpriseHubUrl: deepLink?.enterpriseHubUrl,
+              initialEnterpriseInviteCode: deepLink?.enterpriseInviteCode,
             );
           },
         );
@@ -173,9 +177,13 @@ abstract final class AppRouter {
         );
 
       case AppRoutes.plugins:
+        final deepLink = args is DeepLinkResolution ? args : null;
         return SpatialDepthPageRoute<void>(
           settings: settings,
-          builder: (_) => const PluginsScreen(),
+          builder: (_) => PluginsScreen(
+            oauthState: deepLink?.oauthState,
+            oauthCode: deepLink?.oauthCode,
+          ),
         );
 
       case AppRoutes.botDetails:

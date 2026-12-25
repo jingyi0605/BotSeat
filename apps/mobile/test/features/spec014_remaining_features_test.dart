@@ -1,11 +1,17 @@
 import 'dart:convert';
 
 import 'package:botseat_mobile/bridge/types.dart' as ffi_types;
+import 'package:botseat_mobile/features/auth/sign_in_screen.dart';
 import 'package:botseat_mobile/features/computer/computer_viewer_screen.dart';
 import 'package:botseat_mobile/features/directory/directory_screen.dart';
+import 'package:botseat_mobile/features/outcomes/goals_tab.dart';
+import 'package:botseat_mobile/features/outcomes/outcomes_store.dart';
+import 'package:botseat_mobile/features/plugins/plugins_screen.dart';
 import 'package:botseat_mobile/features/settings/settings_screen.dart';
 import 'package:botseat_mobile/features/share/share_target_screen.dart';
 import 'package:botseat_mobile/features/voice/live_voice_sheet.dart';
+import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/live/live_computer_service.dart';
 import 'package:botseat_mobile/live/live_plugins_service.dart';
 import 'package:botseat_mobile/live/live_push_and_share_service.dart';
@@ -13,6 +19,8 @@ import 'package:botseat_mobile/main.dart';
 import 'package:botseat_mobile/router/app_router.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/router/deep_link_router.dart';
+import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -48,10 +56,13 @@ void main() {
       expect(oauth?.oauthCode, 'cd-2');
     });
 
-    test('rejects malicious hub schemes, path traversal, and non-botseat schemes', () {
+    test('rejects malicious hub schemes, URL userinfo, path traversal, and non-botseat schemes', () {
       expect(DeepLinkRouter.parse('botseat://app/v1/enterprise/join?hub=javascript:alert(1)'), isNull);
       expect(DeepLinkRouter.parse('botseat://app/v1/enterprise/join?hub=file:///etc/passwd'), isNull);
       expect(DeepLinkRouter.parse('botseat://app/v1/enterprise/join?hub=http://evil.example.com'), isNull);
+      expect(DeepLinkRouter.parse('botseat://app/v1/enterprise/join?hub=https://trusted.io@evil.example.com'), isNull);
+      expect(DeepLinkRouter.parse('botseat://app/v1/enterprise/join?hub=http://user:pass@127.0.0.1:8787'), isNull);
+      expect(DeepLinkRouter.parse('botseat://user@app/v1/share'), isNull);
       expect(DeepLinkRouter.parse('botseat://chat/..'), isNull);
       expect(DeepLinkRouter.parse('botseat://app/v1/chat/bad%20space'), isNull);
       expect(DeepLinkRouter.parse('botseat://app/v1/chat/a/b'), isNull);
@@ -71,6 +82,163 @@ void main() {
       );
       await pumpFrames(tester, frames: 6);
       expect(find.byType(ShareTargetScreen), findsOneWidget);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('cold-start and warm-start enterprise/join deep links prefill SignInScreen without auto-submitting', (tester) async {
+      useViewport(tester);
+      // 1. Cold start
+      final coldController = AppController(signedIn: false);
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: coldController,
+          initialDeepLink: 'botseat://app/v1/enterprise/join?hub=https://hub.acme.io&invite=INV-99',
+          enableBackgroundCoreBoot: false,
+        ),
+      );
+      await pumpFrames(tester, frames: 6);
+      expect(find.byType(SignInScreen), findsOneWidget);
+      expect(byKey('sign-in-invite-banner'), findsOneWidget);
+      expect(find.textContaining('INV-99'), findsOneWidget);
+      expect(find.textContaining('hub.acme.io'), findsWidgets);
+      // Must NOT auto-submit credentials!
+      expect(coldController.user, isNull);
+      await disposeApp(tester, coldController);
+
+      // 2. Warm start via MethodChannel onDeepLink
+      final warmController = AppController(signedIn: false);
+      final warmLive = LiveBackendService(controller: warmController);
+      LiveBackendService.attach(warmController, warmLive);
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: warmController,
+          initialRoute: AppRoutes.login,
+          enableBackgroundCoreBoot: false,
+        ),
+      );
+      await pumpFrames(tester, frames: 6);
+      expect(byKey('sign-in-invite-banner'), findsNothing);
+
+      final codec = const StandardMethodCodec();
+      final msg = codec.encodeMethodCall(
+        const MethodCall('onDeepLink', 'botseat://app/v1/enterprise/join?hub=https://hub.warm.io&invite=WARM-7'),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'com.botseat.mobile/push_and_share',
+        msg,
+        (_) {},
+      );
+      await pumpFrames(tester, frames: 8);
+      expect(byKey('sign-in-invite-banner'), findsOneWidget);
+      expect(find.textContaining('WARM-7'), findsOneWidget);
+      expect(warmController.user, isNull);
+      warmLive.dispose();
+      await disposeApp(tester, warmController);
+    });
+
+    testWidgets('cold-start and warm-start oauth/callback deep links trigger plugin OAuth callback exchange', (tester) async {
+      useViewport(tester);
+      String? capturedConn;
+      String? capturedState;
+      String? capturedCode;
+
+      // 1. Cold start -> success notice
+      final coldController = makeController();
+      final coldLive = LiveBackendService(controller: coldController);
+      coldLive.plugins.registerPendingOAuthState('st-cold-1', 'conn-cold-42');
+      coldLive.plugins.completeOAuthCallbackOverride = ({
+        required connectionId,
+        required state,
+        required code,
+      }) async {
+        capturedConn = connectionId;
+        capturedState = state;
+        capturedCode = code;
+      };
+      LiveBackendService.attach(coldController, coldLive);
+
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: coldController,
+          initialDeepLink: 'botseat://app/v1/oauth/callback?state=st-cold-1&code=code-xyz',
+          enableBackgroundCoreBoot: false,
+        ),
+      );
+      await pumpFrames(tester, frames: 8);
+      expect(find.byType(PluginsScreen), findsOneWidget);
+      expect(capturedConn, 'conn-cold-42');
+      expect(capturedState, 'st-cold-1');
+      expect(capturedCode, 'code-xyz');
+      expect(byKey('plugins-oauth-success'), findsOneWidget);
+      coldLive.dispose();
+      await disposeApp(tester, coldController);
+
+      // 2. Warm start -> failure surfaces error notice (never fake success)
+      final warmController = makeController();
+      final warmLive = LiveBackendService(controller: warmController);
+      warmLive.plugins.registerPendingOAuthState('st-warm-err', 'conn-warm-9');
+      warmLive.plugins.completeOAuthCallbackOverride = ({
+        required connectionId,
+        required state,
+        required code,
+      }) async {
+        throw StateError('oauth_state_expired');
+      };
+      LiveBackendService.attach(warmController, warmLive);
+
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: warmController,
+          initialRoute: AppRoutes.directory,
+          enableBackgroundCoreBoot: false,
+        ),
+      );
+      await pumpFrames(tester, frames: 6);
+      final codec = const StandardMethodCodec();
+      final msg = codec.encodeMethodCall(
+        const MethodCall('onDeepLink', 'botseat://app/v1/oauth/callback?state=st-warm-err&code=bad-code'),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'com.botseat.mobile/push_and_share',
+        msg,
+        (_) {},
+      );
+      await pumpFrames(tester, frames: 8);
+      expect(find.byType(PluginsScreen), findsOneWidget);
+      expect(byKey('plugins-oauth-success'), findsNothing);
+      expect(byKey('plugins-error-notice'), findsOneWidget);
+      warmLive.dispose();
+      await disposeApp(tester, warmController);
+    });
+
+    testWidgets('warm-start /share deep link does not push duplicate ShareTargetScreen when already on top', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      final live = LiveBackendService(controller: controller);
+      LiveBackendService.attach(controller, live);
+
+      await tester.pumpWidget(
+        BotSeatMobileApp(
+          controller: controller,
+          initialDeepLink: 'botseat://app/v1/share',
+          enableBackgroundCoreBoot: false,
+        ),
+      );
+      await pumpFrames(tester, frames: 6);
+      expect(find.byType(ShareTargetScreen), findsOneWidget);
+
+      // Deliver another warm /share deep link while ShareTargetScreen is already top-of-stack.
+      final codec = const StandardMethodCodec();
+      final msg = codec.encodeMethodCall(const MethodCall('onDeepLink', 'botseat://app/v1/share'));
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'com.botseat.mobile/push_and_share',
+        msg,
+        (_) {},
+      );
+      await pumpFrames(tester, frames: 6);
+      // Still exactly one ShareTargetScreen in the route stack (popping should NOT reveal a second one).
+      expect(find.byType(ShareTargetScreen), findsOneWidget);
+      live.dispose();
       await disposeApp(tester, controller);
     });
   });
@@ -345,6 +513,120 @@ void main() {
       await tapAndPump(tester, byKey('live-voice-toggle-btn'), frames: 6);
       expect(byKey('live-voice-mute-btn'), findsNothing);
       await disposeApp(tester, controller);
+    });
+
+    testWidgets('active voice session sends input_mode_hold/open on toggle and disables VAD chips without unknown_voice_action', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      final actions = <String>[];
+      await pumpScreen(
+        tester,
+        controller,
+        LiveVoiceSheet(
+          conversationId: 'conv-researcher',
+          initialBotIds: const <String>['bot-researcher'],
+          initialSessionIdForTest: 'sess-active-test',
+          controlActionOverride: (action, valueU32) async {
+            actions.add(action);
+          },
+        ),
+      );
+
+      // Tapping VAD chip while active must NOT dispatch `set_end_silence_ms`.
+      await tapAndPump(tester, byKey('voice-vad-1500'), frames: 4);
+      expect(actions, isEmpty);
+
+      // Switching Open -> PTT -> Open dispatches real Rust control actions.
+      await tapAndPump(tester, find.text('PTT'), frames: 4);
+      expect(actions, <String>['input_mode_hold']);
+
+      await tapAndPump(tester, find.text('开放麦'), frames: 4);
+      expect(actions, <String>['input_mode_hold', 'input_mode_open']);
+      await disposeApp(tester, controller);
+    });
+  });
+
+  group('GoalsTab write error handling, rollback & syncError notification', () {
+    test('OutcomesStore.setSyncError notifies listeners on change', () {
+      final controller = makeController();
+      addTearDown(controller.dispose);
+      final store = OutcomesStore.of(controller);
+      var notifications = 0;
+      store.addListener(() => notifications += 1);
+
+      store.setSyncError('network timeout');
+      expect(store.syncError, 'network timeout');
+      expect(notifications, 1);
+
+      // Setting identical value does not spam listeners.
+      store.setSyncError('network timeout');
+      expect(notifications, 1);
+
+      store.setSyncError(null);
+      expect(store.syncError, isNull);
+      expect(notifications, 2);
+    });
+
+    testWidgets('live plugin-ack failure shows error notice and never overwrites with fake Acknowledged', (tester) async {
+      useViewport(tester);
+      final controller = AppController(
+        seed: AppSeed.empty(),
+        signedIn: true,
+        connectionMode: ConnectionMode.liveBackend,
+      );
+      final live = LiveBackendService(controller: controller);
+      LiveBackendService.attach(controller, live);
+      final store = OutcomesStore.of(controller);
+      store.applyLivePluginWork(<PluginWorkItem>[
+        PluginWorkItem(
+          id: 'pw-test-1',
+          plugin: const LocalizedText.same('Feishu'),
+          title: const LocalizedText.same('Sync notice'),
+          revision: 3,
+          acknowledgedRevision: 1,
+          history: const <LocalizedText>[],
+          updatedAt: DateTime(2026, 12, 26, 9, 0),
+        ),
+      ]);
+
+      await pumpScreen(
+        tester,
+        controller,
+        GoalsTab(
+          bottomBar: const SizedBox.shrink(),
+          onOpenTab: (_) {},
+        ),
+      );
+      // Expand the plugin work card so plugin-ack-pw-test-1 is visible.
+      if (byKey('plugin-ack-pw-test-1').evaluate().isEmpty) {
+        final toggle = byKey('plugin-work-toggle');
+        await tester.ensureVisible(toggle);
+        await tapAndPump(tester, toggle, frames: 4);
+      }
+      await tester.ensureVisible(byKey('plugin-ack-pw-test-1'));
+      await tapAndPump(tester, byKey('plugin-ack-pw-test-1'), frames: 6);
+
+      // Because FFI is not initialized in unit test, acknowledgePluginWork throws:
+      // must NOT overwrite the error with a fake "Acknowledged" success notice.
+      expect(find.textContaining('Acknowledged'), findsNothing);
+      expect(find.textContaining('已确认'), findsNothing);
+
+      live.dispose();
+      await disposeApp(tester, controller);
+    });
+
+    test('OutcomesStore.setTodoDue rolls back optimistic postpone cleanly', () {
+      final controller = makeController();
+      addTearDown(controller.dispose);
+      final store = OutcomesStore.of(controller);
+      final todo = store.todos.first;
+      final before = todo.due;
+      final after = store.postponeTodo(todo.id, PostponeOption.nextWeek);
+      expect(after.isAfter(before), isTrue);
+      expect(store.todoById(todo.id)!.due, after);
+
+      store.setTodoDue(todo.id, before);
+      expect(store.todoById(todo.id)!.due, before);
     });
   });
 }

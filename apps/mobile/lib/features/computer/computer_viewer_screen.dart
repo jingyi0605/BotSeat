@@ -226,7 +226,21 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
           // Preview frame + generation-fenced actions still work even if VNC socket is unavailable.
         }
       }
-      if (!mounted) return;
+      if (!mounted) {
+        if (wantControl) {
+          // Viewer disposed while takeover request was in flight: release lease immediately.
+          unawaited(
+            live.computer
+                .setTakeover(
+                  widget.botId,
+                  active: false,
+                  controlId: _viewerControlId,
+                )
+                .catchError((_) => ComputerScreenStatus(botId: widget.botId, state: 'released')),
+          );
+        }
+        return;
+      }
       setState(() {
         _status = st;
         _hasControl = wantControl;

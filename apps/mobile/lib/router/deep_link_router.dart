@@ -32,14 +32,15 @@ abstract final class DeepLinkRouter {
   static bool isValidSegment(String value) =>
       value.isNotEmpty && value != '.' && value != '..' && _safeSegmentRe.hasMatch(value);
 
-  /// Validates an enterprise Hub URL: strictly `https://` with a non-empty host,
-  /// or `http://` ONLY for loopback (`localhost`, `127.0.0.1`, `::1`) in dev.
+  /// Validates an enterprise Hub URL: strictly `https://` with a non-empty host
+  /// and no URL userinfo, or `http://` ONLY for loopback (`localhost`, `127.0.0.1`,
+  /// `::1`) in dev.
   static String? validateHubUrl(String? raw) {
     if (raw == null) return null;
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return null;
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty || uri.userInfo.isNotEmpty) return null;
     final scheme = uri.scheme.toLowerCase();
     final host = uri.host.toLowerCase();
     if (scheme == 'https') {
@@ -55,7 +56,7 @@ abstract final class DeepLinkRouter {
     final trimmed = rawUrl.trim();
     if (trimmed.isEmpty) return null;
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || uri.scheme.toLowerCase() != 'botseat') return null;
+    if (uri == null || uri.scheme.toLowerCase() != 'botseat' || uri.userInfo.isNotEmpty) return null;
 
     final host = uri.host.toLowerCase();
     final rawSegs = uri.pathSegments.where((s) => s.isNotEmpty).toList();

@@ -31,6 +31,17 @@ class OutcomesStore extends ChangeNotifier {
   /// replay). Screens must keep the user's input intact on failure.
   bool simulateConflictOnce = false;
 
+  String? _syncError;
+
+  /// Latest live synchronization error (notifies listeners on change so GoalsTab rebuilds).
+  String? get syncError => _syncError;
+
+  void setSyncError(String? error) {
+    if (_syncError == error) return;
+    _syncError = error;
+    notifyListeners();
+  }
+
   // ---------------------------------------------------------------------------
   // Todos
   // ---------------------------------------------------------------------------
@@ -50,6 +61,14 @@ class OutcomesStore extends ChangeNotifier {
     _todos[index] = todo.copyWith(due: next);
     notifyListeners();
     return next;
+  }
+
+  /// Restores a todo's due date (used to roll back an optimistic postpone on live failure).
+  void setTodoDue(String id, DateTime due) {
+    final index = _todos.indexWhere((t) => t.id == id);
+    if (index < 0) return;
+    _todos[index] = _todos[index].copyWith(due: due);
+    notifyListeners();
   }
 
   void completeTodo(String id) {
@@ -1100,6 +1119,7 @@ class OutcomeRecord {
     this.revising = false,
     this.serverRevision = 1,
     this.contractRevision = 1,
+    this.prereviewTurnId,
     this.workItems = const <WorkItemRecord>[],
     this.transcript = const <TranscriptEntry>[],
     this.evidence = const <EvidenceItem>[],
@@ -1124,6 +1144,7 @@ class OutcomeRecord {
   final bool revising;
   final int serverRevision;
   final int contractRevision;
+  final String? prereviewTurnId;
   final List<WorkItemRecord> workItems;
   final List<TranscriptEntry> transcript;
   final List<EvidenceItem> evidence;
@@ -1142,6 +1163,7 @@ class OutcomeRecord {
     bool? revising,
     int? serverRevision,
     int? contractRevision,
+    String? prereviewTurnId,
     List<ContractRevision>? revisions,
     List<WorkItemRecord>? workItems,
     List<TranscriptEntry>? transcript,
@@ -1165,6 +1187,7 @@ class OutcomeRecord {
       revising: revising ?? this.revising,
       serverRevision: serverRevision ?? this.serverRevision,
       contractRevision: contractRevision ?? this.contractRevision,
+      prereviewTurnId: prereviewTurnId ?? this.prereviewTurnId,
       workItems: workItems ?? this.workItems,
       transcript: transcript ?? this.transcript,
       evidence: evidence ?? this.evidence,

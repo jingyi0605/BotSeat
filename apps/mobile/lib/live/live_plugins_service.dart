@@ -71,17 +71,38 @@ class PluginToolTestResult {
   final String message;
 }
 
+typedef OAuthCallbackInvoker = Future<void> Function({
+  required String connectionId,
+  required String state,
+  required String code,
+});
+
 /// Real-server gateway for Spec 010 plugin catalog, installation, multi-account
 /// OAuth 2.1 / manual-auth, QR `device-link` pairing, tool tests, storage bot
 /// access, and custom MCP registration.
 class LivePluginsGateway {
-  LivePluginsGateway({required this.controller});
+  LivePluginsGateway({
+    required this.controller,
+    this.completeOAuthCallbackOverride,
+  });
 
   final AppController controller;
+  OAuthCallbackInvoker? completeOAuthCallbackOverride;
   final Map<String, List<PluginConnectionSummary>> _connectionsByPlugin = <String, List<PluginConnectionSummary>>{};
+  final Map<String, String> _connectionIdByOAuthState = <String, String>{};
+  String? _lastOAuthConnectionId;
 
   List<PluginConnectionSummary> connectionsFor(String pluginKey) =>
       List<PluginConnectionSummary>.unmodifiable(_connectionsByPlugin[pluginKey] ?? const <PluginConnectionSummary>[]);
+
+  /// Records the active OAuth state -> connection mapping so deep-link callbacks
+  /// (`botseat://app/v1/oauth/callback?state=...&code=...`) target the exact connection.
+  void registerPendingOAuthState(String state, String connectionId) {
+    if (state.isNotEmpty && connectionId.isNotEmpty) {
+      _connectionIdByOAuthState[state] = connectionId;
+      _lastOAuthConnectionId = connectionId;
+    }
+  }
 
   /// Syncs `GET /api/v0/plugins` and caches per-plugin connections.
   Future<List<PluginItem>> listPlugins() async {
@@ -226,11 +247,65 @@ class LivePluginsGateway {
       }),
     );
     final map = jsonDecode(raw) as Map<String, dynamic>;
-    return PluginOAuthStartResult(
+    final result = PluginOAuthStartResult(
       authorizationUrl: (map['authorizationUrl'] ?? '').toString(),
       state: (map['state'] ?? '').toString(),
       codeChallengeMethod: (map['codeChallengeMethod'] ?? 'S256').toString(),
     );
+    registerPendingOAuthState(result.state, connectionId);
+    return result;
+  }
+
+  /// Completes an OAuth 2.1 callback received via `botseat://app/v1/oauth/callback`
+  /// by calling `POST /api/v0/plugin-connections/{id}/authenticate/callback`.
+  Future<void> completeOAuthCallback({
+    required String state,
+    required String code,
+    String? connectionId,
+  }) async {
+    final trimmedState = state.trim();
+    final trimmedCode = code.trim();
+    if (trimmedState.isEmpty || trimmedCode.isEmpty) {
+      throw StateError('OAuth callback missing state or code');
+    }
+    String? targetId = connectionId ?? _connectionIdByOAuthState[trimmedState] ?? _lastOAuthConnectionId;
+    if (targetId == null && controller.isLive && completeOAuthCallbackOverride == null) {
+      await listPlugins();
+      for (final list in _connectionsByPlugin.values) {
+        for (final c in list) {
+          if (c.status == 'needs_auth') {
+            targetId = c.id;
+            break;
+          }
+        }
+        if (targetId != null) break;
+      }
+    }
+    if (targetId == null || targetId.isEmpty) {
+      throw StateError('No pending OAuth plugin connection found for callback state');
+    }
+    if (completeOAuthCallbackOverride != null) {
+      await completeOAuthCallbackOverride!(
+        connectionId: targetId,
+        state: trimmedState,
+        code: trimmedCode,
+      );
+      _connectionIdByOAuthState.remove(trimmedState);
+      return;
+    }
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/plugin-connections/$targetId/authenticate/callback',
+      bodyJson: jsonEncode(<String, Object?>{
+        'state': trimmedState,
+        'code': trimmedCode,
+      }),
+    );
+    _connectionIdByOAuthState.remove(trimmedState);
+    if (_lastOAuthConnectionId == targetId) {
+      _lastOAuthConnectionId = null;
+    }
+    await listPlugins();
   }
 
   /// Completes OAuth via pasted callback URL or manual token (`POST /api/v0/plugin-connections/{id}/authenticate/manual`).
