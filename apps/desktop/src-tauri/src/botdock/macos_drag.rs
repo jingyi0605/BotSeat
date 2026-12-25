@@ -91,8 +91,24 @@ mod macos_drag_impl {
         let mut last_change_count: Option<isize> = None;
         let mut drag_active = false;
         let mut release_started_at: Option<Instant> = None;
+        // Like the original `refreshGlobalDrag`, watching drags across apps needs macOS
+        // Accessibility trust; re-probe every 2s so a grant from Settings applies without restart.
+        let mut trusted = super::has_accessibility_permission();
+        let mut trust_checked_at = Instant::now();
 
         loop {
+            if trust_checked_at.elapsed() >= Duration::from_secs(2) {
+                trusted = super::has_accessibility_permission();
+                trust_checked_at = Instant::now();
+            }
+            if !trusted {
+                drag_active = false;
+                release_started_at = None;
+                last_change_count = None;
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+
             let surface = app
                 .try_state::<BotDockController>()
                 .map(|c| c.current_surface())

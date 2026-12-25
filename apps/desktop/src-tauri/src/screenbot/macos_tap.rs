@@ -238,6 +238,15 @@ mod macos_impl {
         }
     }
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FN_FORWARDED_TO_MAIN: AtomicBool = AtomicBool::new(false);
+
+    fn fn_dictation_bound(app: &AppHandle) -> bool {
+        app.try_state::<crate::shortcuts::ShortcutsStore>()
+            .is_some_and(|store| store.dictation_uses_fn())
+    }
+
     fn dispatch_event(app: &AppHandle, ev: ChordEvent) {
         match ev {
             ChordEvent::TriggerScreenBot => {
@@ -248,8 +257,30 @@ mod macos_impl {
             }
             ChordEvent::FnPressed | ChordEvent::FnReleased => {
                 let pressed = matches!(ev, ChordEvent::FnPressed);
-                if let Some(win) = app.get_webview_window(SCREENBOT_WINDOW_LABEL) {
+                let screenbot_watching = app
+                    .try_state::<ScreenBotController>()
+                    .is_some_and(|c| c.current_shortcut_config().watch_fn);
+                if screenbot_watching
+                    && let Some(win) = app.get_webview_window(SCREENBOT_WINDOW_LABEL)
+                {
                     let _ = win.emit("screenbot:fn", serde_json::json!({ "pressed": pressed }));
+                }
+                // Standalone Fn dictation in the main window (Spec 012.1 requirement 5):
+                // forward presses only when bound and focused; always forward matching release
+                // even if focus shifted mid-hold so the dictation gesture never sticks.
+                let fn_bound = fn_dictation_bound(app);
+                if pressed {
+                    if fn_bound
+                        && let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL)
+                        && main.is_focused().unwrap_or(false)
+                    {
+                        FN_FORWARDED_TO_MAIN.store(true, Ordering::SeqCst);
+                        let _ = main.emit("dictation:fn", serde_json::json!({ "pressed": true }));
+                    }
+                } else if FN_FORWARDED_TO_MAIN.swap(false, Ordering::SeqCst)
+                    && let Some(main) = app.get_webview_window(crate::window::MAIN_WINDOW_LABEL)
+                {
+                    let _ = main.emit("dictation:fn", serde_json::json!({ "pressed": false }));
                 }
             }
             ChordEvent::None => {}
@@ -315,7 +346,7 @@ mod macos_impl {
             }
         }
 
-        if cfg.watch_fn && keycode == KC_FN {
+        if (cfg.watch_fn || fn_dictation_bound(&ctx.app)) && keycode == KC_FN {
             let fn_down =
                 unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, KC_FN) };
             let ev = det.on_fn_change(fn_down);
@@ -406,7 +437,7 @@ mod macos_impl {
                     dispatch_event(&app, ev2);
                 }
             }
-            if cfg.watch_fn {
+            if cfg.watch_fn || fn_dictation_bound(&app) {
                 let fn_down = unsafe {
                     CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, KC_FN)
                 };

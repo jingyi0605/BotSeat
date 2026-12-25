@@ -440,6 +440,27 @@ export interface DesktopHostBridgeStatusView {
   browserNetwork: BrowserNetworkSharingView;
 }
 
+/** Allow-listed OS privacy panes (Spec 012.1). */
+export type SystemSettingsPane =
+  | "microphone"
+  | "accessibility"
+  | "input-monitoring"
+  | "location"
+  | "keyboard";
+
+/** macOS Accessibility trust; `required = false` on platforms without such a grant. */
+export interface AccessibilityStatusView {
+  required: boolean;
+  trusted: boolean;
+}
+
+/** One native location fix from the desktop host. */
+export interface HostLocationFix {
+  latitude: number;
+  longitude: number;
+  accuracyMeters?: number | null;
+}
+
 export interface HostBridge {
   readonly isDesktop: boolean;
   readonly isHostedWeb: boolean;
@@ -680,6 +701,13 @@ export interface HostBridge {
   requestHostScreenPermission?(
     permission: "screenRecording" | "accessibility",
   ): Promise<DesktopHostBridgeStatusView | null>;
+  // Spec 012.1 — OS settings deep links, BotDock Accessibility trust, Fn dictation, location
+  openSystemSettings?(pane: SystemSettingsPane): Promise<void>;
+  accessibilityStatus?(): Promise<AccessibilityStatusView | null>;
+  requestAccessibility?(): Promise<AccessibilityStatusView | null>;
+  subscribeFnDictation?(cb: (pressed: boolean) => void): () => void;
+  hostLocationFix?(): Promise<HostLocationFix | null>;
+  saveToDownloads?(fileName: string, bytesBase64: string): Promise<{ path: string } | null>;
 }
 
 export const hostBridge: HostBridge = {
@@ -1600,5 +1628,46 @@ export const hostBridge: HostBridge = {
   ): Promise<DesktopHostBridgeStatusView | null> {
     if (!isTauriDesktop()) return null;
     return invoke<DesktopHostBridgeStatusView>("host_screen_request_permission", { permission });
+  },
+
+  async openSystemSettings(pane: SystemSettingsPane): Promise<void> {
+    if (!isTauriDesktop()) return;
+    await invoke<void>("system_settings_open", { pane });
+  },
+
+  async accessibilityStatus(): Promise<AccessibilityStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<AccessibilityStatusView>("system_accessibility_status");
+  },
+
+  async requestAccessibility(): Promise<AccessibilityStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<AccessibilityStatusView>("system_accessibility_request");
+  },
+
+  subscribeFnDictation(cb): () => void {
+    if (!isTauriDesktop()) return () => {};
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    void listen<{ pressed: boolean }>("dictation:fn", (ev) => {
+      if (!disposed) cb(Boolean(ev.payload?.pressed));
+    }).then((u) => {
+      if (disposed) u();
+      else unsub = u;
+    });
+    return () => {
+      disposed = true;
+      unsub?.();
+    };
+  },
+
+  async saveToDownloads(fileName: string, bytesBase64: string): Promise<{ path: string } | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<{ path: string }>("save_to_downloads", { fileName, bytesBase64, reveal: true });
+  },
+
+  async hostLocationFix(): Promise<HostLocationFix | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<HostLocationFix>("host_location_fix");
   },
 };

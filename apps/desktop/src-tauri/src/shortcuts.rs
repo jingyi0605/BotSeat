@@ -91,6 +91,9 @@ pub fn default_screenbot_shortcut() -> String {
     }
 }
 
+/// Canonical binding value for the standalone macOS Fn (🌐) key.
+pub const FN_BINDING: &str = "Fn";
+
 const KNOWN_ACTIONS: &[&str] = &[
     "globalSearch",
     "toggleSidebar",
@@ -244,6 +247,16 @@ pub fn validate_shortcut_binding(
     screenbot_shortcut: &str,
     platform: ShortcutPlatform,
 ) -> DesktopResult<String> {
+    // Standalone Fn (🌐) is heard only by the macOS event tap and is meaningful for dictation
+    // alone (Spec 012.1 requirement 5), matching the original `FN_KEY` binding.
+    if raw_binding.trim().eq_ignore_ascii_case(FN_BINDING) {
+        if action == "dictation" && platform == ShortcutPlatform::MacOs {
+            return Ok(FN_BINDING.to_string());
+        }
+        return Err(DesktopError::invalid_input(
+            "Fn on its own can only be bound to dictation on macOS",
+        ));
+    }
     let parsed = parse_shortcut(raw_binding, platform).map_err(DesktopError::invalid_input)?;
     if parsed.key == "DOUBLE_COMMAND" {
         if action == "screenbot" {
@@ -397,6 +410,17 @@ impl ShortcutsStore {
         }
     }
 
+    /// Whether dictation is bound to the standalone Fn key (and no shortcut is being recorded).
+    pub fn dictation_uses_fn(&self) -> bool {
+        self.inner.lock().is_ok_and(|g| {
+            !g.1 && g
+                .0
+                .bindings
+                .get("dictation")
+                .is_some_and(|b| b == FN_BINDING)
+        })
+    }
+
     pub fn set_recording(&self, recording: bool) -> KeyboardShortcutsView {
         if let Ok(mut g) = self.inner.lock() {
             g.1 = recording;
@@ -526,6 +550,45 @@ pub fn shortcuts_set_recording(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn standalone_fn_is_dictation_only_on_macos() {
+        let existing = default_bindings();
+        let sb = default_screenbot_shortcut();
+        assert_eq!(
+            validate_shortcut_binding("dictation", "fn", &existing, &sb, ShortcutPlatform::MacOs)
+                .unwrap(),
+            "Fn"
+        );
+        assert!(
+            validate_shortcut_binding("newChat", "Fn", &existing, &sb, ShortcutPlatform::MacOs)
+                .is_err()
+        );
+        assert!(
+            validate_shortcut_binding("dictation", "Fn", &existing, &sb, ShortcutPlatform::Windows)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn store_reports_fn_dictation_binding() {
+        let dir = tempdir().unwrap();
+        let store =
+            ShortcutsStore::load_or_default(dir.path().join("s.json"), ShortcutPlatform::MacOs);
+        assert!(!store.dictation_uses_fn());
+        store
+            .set_binding("dictation", Some("Fn".to_string()))
+            .unwrap();
+        assert!(store.dictation_uses_fn());
+        store.set_recording(true);
+        assert!(
+            !store.dictation_uses_fn(),
+            "recording suspends the Fn action"
+        );
+        store.set_recording(false);
+        store.set_binding("dictation", None).unwrap();
+        assert!(!store.dictation_uses_fn());
+    }
 
     #[test]
     fn blocks_macos_reserved_shortcuts() {

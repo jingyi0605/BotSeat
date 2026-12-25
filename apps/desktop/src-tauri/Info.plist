@@ -4,6 +4,10 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>BotSeat uses the microphone for real-time voice conversations, voice notes, and ScreenBot dictation.</string>
+  <key>NSLocationUsageDescription</key>
+  <string>BotSeat optionally reads your computer's location when you enable location sharing so your bots can answer location-aware questions.</string>
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>BotSeat optionally reads your computer's location when you enable location sharing so your bots can answer location-aware questions.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>BotSeat connects to self-hosted BotSeat servers and local container services on your local network.</string>
   <key>NSAppTransportSecurity</key>

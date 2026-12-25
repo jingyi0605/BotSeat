@@ -4,6 +4,7 @@ pub mod deep_link;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod document_job;
 pub mod downloader;
+pub mod downloads;
 pub mod durable_send;
 pub mod error;
 pub mod glass;
@@ -11,6 +12,7 @@ pub mod host_bridge;
 pub mod host_screen;
 pub mod link_favicons;
 pub mod local_deploy;
+pub mod location;
 pub mod migration;
 pub mod notifications;
 pub mod open_asset;
@@ -18,6 +20,7 @@ pub mod plugin_oauth;
 pub mod prefs;
 pub mod screenbot;
 pub mod shortcuts;
+pub mod system_settings;
 pub mod tailscale;
 pub mod tray;
 pub mod updater;
@@ -287,6 +290,11 @@ pub fn run() {
             local_deploy::local_server_export_diagnostics,
             plugin_oauth::open_provider_url,
             plugin_oauth::open_external_url,
+            system_settings::system_settings_open,
+            system_settings::system_accessibility_status,
+            system_settings::system_accessibility_request,
+            downloads::save_to_downloads,
+            location::host_location_fix,
             plugin_oauth::plugin_oauth_start,
             plugin_oauth::plugin_oauth_cancel,
             updater::desktop_update_status,
