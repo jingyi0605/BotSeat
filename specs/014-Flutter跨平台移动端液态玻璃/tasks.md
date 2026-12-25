@@ -443,7 +443,7 @@
   - 对应设计：`design.md` §3.4、§5.3
 
 - [ ] 4.2 实现原生音频 ↔ Rust 环形缓冲直连、静态 `libopus` 实时语音引擎与声纹悬浮胶囊（`FP-096.7`）
-  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/voice/mod.rs` 原生 `libopus` 48k/24k 编解码、无锁 SPSC C-ABI 环缓、`botseat-voice.v1` 18 字节帧与 `stopped_generation` 抢话拦截、`POST /api/v0/voice/sessions` 对接与 Flutter `LiveVoiceSheet` 已通过 Rust/Widget 单测及 PG17 E2E 路由验证，见 `docs/20261225-阶段2至5验收记录.md`；移动端预编译静态 `libopus.a`、原生 `AVAudioEngine`/`AudioRecord` 实时采集直连与真机双向通话/蓝牙/来电打断联调待补齐）
+  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/voice/mod.rs` 已完成无锁 `flush_epoch` SPSC 环缓、64 槽位无锁槽表、panic-safe C-ABI、原生 `libopus` 48k/24k 编解码及完整 `botseat-voice.v1` `hello -> ready -> client_ready` / `playback.ack` / 代次跟踪 `barge_in`，通过多线程压测与模拟 WS 集成测试，见 `docs/20261225-阶段2至5验收记录.md`；仍缺真实 STT/TTS 密钥服务端 E2E、移动端静态 `libopus.a`、双端原生 `AVAudioEngine`/`AudioRecord` 采集直连及 `LiveVoiceSheet` 收起后悬浮迷你胶囊 `live-voice-floating-pill`）
   - 这一步到底做什么：在 `crates/botseat-mobile-ffi` 内静态编译 `libopus`，实现无锁 SPSC 上/下行 PCM 环形缓冲区与 C-ABI 直连函数（`botseat_voice_ring_{write_uplink,read_downlink,release}`，明确句柄所有权、停机排空屏障与实时回调零分配零锁安全）、`botseat-voice.v1` 18 字节大端二进制帧（Magic `0x4F56`）、48kHz 上行 / 24kHz 下行 20ms 单声道 Opus 编解码、VAD 尾静音预设（500/900/1500/2500ms）、PTT、候选打断与确定抢话 `stopped_generation` 过滤；在 Android 接入 `AudioRecord`/`AudioTrack` 直连 C-ABI 环缓 + 前台语音 Service + 音频焦点打断恢复 + 蓝牙权限，在 iOS 接入 `AVAudioEngine` 直连 C-ABI 环缓 + `AVAudioSession(voiceChat)` + 来电/路由变更打断恢复；在 Flutter 根 Overlay 仅消费低频状态/RMS 能量/字幕渲染全屏液态玻璃声纹光环、群聊最多 6 Bot 成员选择、可拖拽迷你动态胶囊（`live-voice-floating-pill`）与 `/realtime-voice` 设置页（企业模式隐藏自定义语音模型/密钥入口）。
   - 做完你能看到什么：双端原生音频线程直连 Rust 环形缓冲区，零 Dart PCM 搬运抖动，单聊与群聊实时语音清晰低延迟、来电/切蓝牙自动平滑恢复、随时可自然抢话打断，收起后化作一颗会呼吸的液态玻璃迷你悬浮药丸。
   - 先依赖什么：3.6
@@ -468,7 +468,7 @@
   - 对应设计：`design.md` §2.3.1、§2.3.3、§4.2.2、§6.5
 
 - [ ] 4.3 实现云电脑 VNC 一次性票据只读观察与代次互斥接管视图（`FP-096.7`）
-  - 状态：IN_PROGRESS（`LiveComputerGateway` 与 `ComputerViewerScreen`（`/bot/:id/computer`）已实现默认只读观察、缩放平移、一次性 VNC 票据（URL 零 Token/密码）、代次互斥接管、暂停/恢复与虚拟键盘，并已对远端调试专用 `computer` `http://10.255.0.45:28790` 实测通过真实 PNG 帧/VNC 票据/代次接管/`409` 过期拦截/暂停恢复，见 `docs/20261225-阶段2至5验收记录.md`；待实体手机 RFB 长连接交互与抓包归档）
+  - 状态：IN_PROGRESS（`LiveComputerGateway` 与 `ComputerViewerScreen`（`/bot/:id/computer`）已实现默认只读观察、PNG 周期拉帧、`BoxFit.contain` 留白校准点击、一次性 VNC 票据签发（URL 零令牌）、代次互斥接管、退出自动释放租约、`operation: "paste"` 剪贴板与虚拟键盘，并已对远端调试专用 `computer` `http://10.255.0.45:28790` 实测通过并清理会话，见 `docs/20261225-阶段2至5验收记录.md`；交互式 RFB WebSocket 实时画面流与实体手机抓包归档尚未完成）
   - 这一步到底做什么：实现 `/bot/:id/computer`：屏幕状态与预览帧使用 1.1 补齐的 `/screen`、`/screen/frame`、`/screen/stream`，暂停/恢复使用 `/screen/pause`，接管后键鼠动作走 `/screen/actions`；实时画面先经 Rust Core 申请短期一次性 VNC 票据再建立 `/api/v0/bots/:botId/screen/vnc` 握手（URL 绝不携带会话 Token 或 VNC 密码）；默认以只读观察态连入并忽略所有触控输入，支持双指缩放与平滑平移；点击“接管控制”申请最新 `generation` 控制租约后解锁触控点击/拖拽与悬浮液态玻璃虚拟键盘快捷键栏，失权或断连时立即退回只读态。
   - 做完你能看到什么：在手机上能像远程桌面一样清楚观看 Bot 操作云电脑，遇到需要登录验证时一键安全接管、操作完一键归还，全程不泄漏任何令牌。
   - 先依赖什么：3.6
@@ -509,7 +509,7 @@
 ## 阶段 5：落地移动网络出口、系统推送/分享、签名更新与双端真机发布验收
 
 - [ ] 5.1 接入共享 Rust 浏览器网络出口引擎、Android 前台共享服务与 iOS 前台共享（`FP-096.8`）
-  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/egress.rs` 已直接复用 `botseat-host-bridge::browser_network::BrowserNetworkProviderEngine` 与 `MobileNetworkLifecycle` 并修复移动端交叉编译，`NetworkSettingsScreen` 已接入真实开关/状态并在 PG17 E2E 跑通 `machines/enroll` `deviceKind=mobile` 与前后台栅栏，见 `docs/20261225-阶段2至5验收记录.md`；Android 显式 Foreground Service 通知与真机公网/私网联调待补齐）
+  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/egress.rs` 已复用 `botseat-host-bridge::browser_network::BrowserNetworkProviderEngine` 实现真实 `enroll(with hardwareFingerprint) -> 加密落盘 -> channel/connect -> browser-network-identity -> WS connected==true`，PG17 E2E 验证服务端 `online == true` 及 `BotSeatMobileApp` 全局前后台栅栏，`browser_network_provider` 4/4 单测通过，见 `docs/20261225-阶段2至5验收记录.md`；Android 显式 Foreground Service 通知、原生切网回调与真机公网/私网联调待补齐）
   - 这一步到底做什么：在 `crates/botseat-mobile-ffi/src/egress.rs` 编写轻量移动生命周期包装层，**直接复用 `crates/botseat-host-bridge::browser_network::BrowserNetworkProviderEngine` 唯一纯 Rust 实现**（零重复编写 `botseat-browser-network.v1` 帧编解码、2 秒/6 秒租约、Route Epoch Fencing、128/256 KiB 窗口与 16 MiB 流控及 Public-Only 拨号器）；在 Android 上接入显式 Foreground Service（常驻可停止通知）+ `ConnectivityManager` 切网回调；在 iOS 上接入前台活跃生命周期与 `NWPathMonitor`（退后台立即停用并标不可用）；在 Flutter 实现 `/network-sharing-details` 授权与监控页。
   - 做完你能看到什么：开启授权后手机作为稳定 `deviceKind = "mobile"` 设备注册到服务器，云电脑浏览器可安全经手机公共网络访问外网；访问局域网/私网/metadata 地址必被拒绝；切网或退出后台立即清理旧连接。
   - 先依赖什么：1.6、3.6、`Spec 013` `botseat-host-bridge::browser_network`
@@ -531,7 +531,7 @@
   - 对应设计：`design.md` §2.3.4、§4.2.3、§6.4
 
 - [ ] 5.2 实现 APNs（含 Notification Service Extension）/ FCM 推送、精简流式系统分享与深链路由（`FP-096.8`）
-  - 状态：IN_PROGRESS（`LivePushAndShareGateway`（`/api/v0/notification-devices` 与单调 `notification-presence`）、`ShareTargetScreen`（`/share`）、`DeepLinkRouter`（`botseat://`）、Android `ACTION_SEND`/`ACTION_SEND_MULTIPLE` 与 iOS `AppDelegate`/`ShareViewController`/`NotificationService` 及双 `.appex`/`Runner` `Info.plist` 已落地，并通过 PG17 E2E、iOS Simulator 双 `.appex` 安装冷启动与 `botseat://app/v1/share` 深链验证及 Android Debug APK 打包，见 `docs/20261225-阶段2至5验收记录.md`；真机 APNs/FCM 凭证投递与 iOS Instruments 200 MiB 分享峰值内存实测待补齐）
+  - 状态：IN_PROGRESS（`LivePushAndShareGateway`（`/api/v0/notification-devices`、Rust 持久化单调 `notification-presence`、真实流式 `POST /api/v0/assets` 分享上传与失败保留暂存文件）、`ShareTargetScreen`、`DeepLinkRouter`（支持短格式与 `botseat://app/v1/...` 强校验并接入 `BotSeatMobileApp` 冷热启动）、加固后的 Android `MainActivity`/`PushTokenStore`/`AndroidManifest` 及 iOS `AppDelegate`/`SceneDelegate`/`ShareViewController`/三目标 `.entitlements` 已落地并通过 PG17 E2E 与 476 项 Flutter 单测，见 `docs/20261225-阶段2至5验收记录.md`；Android 真实 FCM 推送受缺 `google-services.json` 受阻，iOS 真机签名 App Group/APNs 与 Instruments 200 MiB 分享峰值内存待补齐）
   - 这一步到底做什么：接入 iOS APNs（**首期保留原生 Notification Service Extension** 处理富内容解码与通知附件预处理，零 Flutter Engine）与 Android FCM 设备令牌注册（`/api/v0/notification-devices`），上报前台在线活跃态防重推（`notification-presence`）；在无 FCM 的 Android 设备上保留前台同步服务驱动的本地提醒兜底；实现 Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 分享入口与 `/share` 投放页，以及精简独立链接目标的原生 iOS Share Extension（仅链接最小 C-ABI 静态库子集，实现大文件分块流式上传与 App Group 临时文件即时/启动回收，绝不假设固定 120 MB 上限且不启动 Flutter Engine）；打通全部 `botseat://` 深链冷热启动直达。
   - 做完你能看到什么：App 在后台或锁屏能准时收到消息/决策富推送，点通知直达对应聊天或决策卡；从浏览器、相册或微信点“分享给 BotSeat”能流式投递文字、链接或大文件给任意 Bot 且不留临时垃圾文件。
   - 先依赖什么：3.6
