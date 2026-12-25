@@ -395,13 +395,13 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ),
             ),
-            // Soft ceramic top & bottom atmospheric fade matching `glass.css` `.edge-top` / `.edge-bottom`
-            // (zero live-blur budget cost) so scrolled text dissolves gently beneath floating bars.
+            // Thin status-bar / home-indicator veils only (zero live-blur budget cost): content must
+            // stay visibly alive behind the floating glass bars so the shader has something to refract.
             Positioned(
               top: 0,
               left: 0,
               right: 0,
-              height: safe.top + BotSeatMetrics.topBarSafeGap + BotSeatMetrics.topBarHeight + 18,
+              height: safe.top + 10,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -409,11 +409,9 @@ class _ChatScreenState extends State<ChatScreen> {
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: <Color>[
-                        p.background,
-                        p.background.withValues(alpha: 0.92),
+                        p.background.withValues(alpha: 0.86),
                         p.background.withValues(alpha: 0),
                       ],
-                      stops: const <double>[0, 0.52, 1],
                     ),
                   ),
                 ),
@@ -423,7 +421,7 @@ class _ChatScreenState extends State<ChatScreen> {
               left: 0,
               right: 0,
               bottom: 0,
-              height: safe.bottom + BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 26,
+              height: safe.bottom + 6,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
@@ -431,50 +429,14 @@ class _ChatScreenState extends State<ChatScreen> {
                       begin: Alignment.bottomCenter,
                       end: Alignment.topCenter,
                       colors: <Color>[
-                        p.background,
-                        p.background.withValues(alpha: 0.88),
+                        p.background.withValues(alpha: 0.75),
                         p.background.withValues(alpha: 0),
                       ],
-                      stops: const <double>[0, 0.55, 1],
                     ),
                   ),
                 ),
               ),
             ),
-            if (_showScrollToBottom || (!_followStream && _streaming))
-              Positioned(
-                right: BotSeatMetrics.barSideInset + 2,
-                bottom: BotSeatMetrics.contentBottom(safe) + (_quote != null ? 46 : 10),
-                child: GlassPressable(
-                  key: const ValueKey<String>('chat-jump-bottom'),
-                  semanticLabel: s.tr('回到底部', 'Scroll to bottom'),
-                  onPressed: _jumpToBottom,
-                  builder: (context, _) => Center(
-                    child: Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: p.isDark ? p.settingsSurface.withValues(alpha: 0.94) : const Color(0xF5FFFFFF),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: p.isDark ? const Color(0x1FFFFFFF) : const Color(0x14000000),
-                          width: 0.5,
-                        ),
-                        boxShadow: <BoxShadow>[
-                          BoxShadow(
-                            color: p.isDark ? const Color(0x4D000000) : const Color(0x12000000),
-                            blurRadius: 12,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: Center(
-                        child: Icon(BotSeatIcons.arrowDown, size: 18, color: p.text),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
             Positioned(
               top: 0,
               left: 0,
@@ -540,6 +502,18 @@ class _ChatScreenState extends State<ChatScreen> {
                 onClearQuote: () => setState(() => _quote = null),
                 draftStore: widget.draftStore,
                 onSend: (sub) => _handleSend(controller, conv, sub),
+                // Shares the composer's backdrop group: steady state stays at
+                // 2/3 live glass slots, leaving one free for composer sheets.
+                aboveComposerTrailing: (_showScrollToBottom || (!_followStream && _streaming))
+                    ? GlassIconCapsuleButton(
+                        key: const ValueKey<String>('chat-jump-bottom'),
+                        icon: BotSeatIcons.arrowDown,
+                        size: 40,
+                        iconSize: 18,
+                        semanticLabel: s.tr('回到底部', 'Scroll to bottom'),
+                        onPressed: _jumpToBottom,
+                      )
+                    : null,
               ),
             ),
           ],

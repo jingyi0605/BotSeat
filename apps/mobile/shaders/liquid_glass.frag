@@ -1,31 +1,40 @@
 #version 460 core
 
-// BotSeat Liquid Glass rim refraction + Fresnel specular shader.
+// BotSeat Liquid Glass backdrop-filter shader (ImageFilter.shader).
 //
 // Contract: specs/014 design.md §3.2.2 and docs/screen-and-ffi-contract.md §3.1.
-// All geometry uniforms are expressed in PHYSICAL pixels. The shader is painted
-// as an overlay over a live-blurred backdrop (CustomPaint coordinates are
-// logical, so the fragment coordinate is multiplied by uDpr). When a backdrop
-// snapshot is bound to uBackgroundTex the rim band refracts it along the edge
-// normal; with the transparent 1x1 placeholder the shader contributes only the
-// rim shading and specular highlight.
+// Used as `ImageFilter.compose(outer: ImageFilter.shader(this), inner: blur)`
+// on a BackdropFilter, so uBackgroundTex is the REAL blurred backdrop bound by
+// the engine and uSize is that backdrop texture size. Everything is computed in
+// PHYSICAL pixels in screen space; the glass rect is described by
+// uRectOrigin / uRectSize (resolved from the surface's render geometry).
+//
+// Layers: convex lens edge refraction with per-channel dispersion, luminance
+// preserving saturation + brightness, tint, crisp Fresnel specular rim and a
+// soft inner glow. Output is premultiplied and anti-aliased against the SDF.
+//
+// NOTE: no early returns (impellerc rejects multiple returns with samplers).
 
 #include <flutter/runtime_effect.glsl>
 
-precision mediump float;
+precision highp float;
 
-uniform vec2 uSize;                 // physical size (logicalSize * uDpr)
+uniform vec2 uSize;                 // engine-bound: backdrop texture size (physical px)
 uniform float uDpr;                 // device pixel ratio
+uniform vec2 uRectOrigin;           // glass surface origin (physical px, screen space)
+uniform vec2 uRectSize;             // glass surface size (physical px)
 uniform float uRadius;              // physical corner radius
 uniform float uRimWidth;            // physical refraction rim band (> 0)
-uniform float uRefractionStrength;  // 0.018 light / 0.024 dark
-uniform float uChromaticAberration; // 0.0020 light / 0.0028 dark
+uniform float uRefractionStrength;  // lens displacement as a fraction of min half-size
+uniform float uChromaticAberration; // relative per-channel displacement spread
 uniform float uSpecularAngle;       // radians, -0.7854 = light from top-left
-uniform float uRimHighlightAlpha;   // 0.88 light / 0.26 dark
+uniform float uRimHighlightAlpha;   // specular rim intensity
 uniform vec4 uTintColor;            // straight (non-premultiplied) tint
+uniform float uSaturation;          // luminance-preserving saturation
+uniform float uBrightness;          // brightness scale
 uniform float uIsDark;              // 0.0 light / 1.0 dark
 uniform float uPressBoost;          // 0.0 .. 1.0 transient press highlight
-uniform sampler2D uBackgroundTex;   // blurred backdrop snapshot or placeholder
+uniform sampler2D uBackgroundTex;   // engine-bound: blurred backdrop
 
 out vec4 fragColor;
 
@@ -35,20 +44,22 @@ float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-vec4 sampleBackdrop(vec2 uv) {
-  return texture(uBackgroundTex, clamp(uv, vec2(0.0), vec2(1.0)));
+vec4 sampleBackdrop(vec2 px) {
+  vec2 uv = clamp(px / max(uSize, vec2(1.0)), vec2(0.0), vec2(1.0));
+#ifdef IMPELLER_TARGET_OPENGLES
+  uv.y = 1.0 - uv.y;
+#endif
+  return texture(uBackgroundTex, uv);
 }
 
 void main() {
-  vec2 p = FlutterFragCoord().xy * uDpr;
-  vec2 halfSize = uSize * 0.5;
-  float radius = min(uRadius, min(halfSize.x, halfSize.y));
-  vec2 local = p - halfSize;
+  vec2 frag = FlutterFragCoord().xy;
+  vec2 halfSize = max(uRectSize * 0.5, vec2(0.5));
+  float minHalf = min(halfSize.x, halfSize.y);
+  float radius = min(uRadius, minHalf);
+  vec2 center = uRectOrigin + uRectSize * 0.5;
+  vec2 local = frag - center;
   float sdf = roundedBoxSdf(local, halfSize, radius);
-
-  // Coverage mask instead of an early return (impellerc warns about
-  // multiple returns alongside samplers). 1.0 inside, 0.0 outside.
-  float inside = 1.0 - step(0.0, sdf);
 
   // Strictly ascending smoothstep bounds (edge0 < edge1): 1.0 at the rim,
   // fading to 0.0 once we are uRimWidth pixels inside the glass.
@@ -65,39 +76,46 @@ void main() {
   float gradLen = length(grad);
   vec2 normal = gradLen > 0.00001 ? grad / gradLen : vec2(0.0);
 
-  // Rim refraction: bend the backdrop inward along the normal, with a very
-  // restrained per-channel split so the edge never turns into a rainbow.
-  vec2 uv = p / max(uSize, vec2(1.0));
-  float bend = edgeFactor * edgeFactor;
-  vec2 refracted = uv - normal * bend * uRefractionStrength;
-  vec2 split = normal * edgeFactor * uChromaticAberration;
-  vec4 bgG = sampleBackdrop(refracted);
-  float bgR = sampleBackdrop(refracted + split).r;
-  float bgB = sampleBackdrop(refracted - split).b;
-  vec4 color = vec4(bgR, bgG.g, bgB, bgG.a);
+  // Convex lens: a circular bevel profile; displacement grows steeply towards
+  // the rim and pulls the sample inward along the normal (magnifying edge).
+  float e = clamp(edgeFactor, 0.0, 1.0);
+  float bevel = 1.0 - sqrt(max(0.0, 1.0 - e * e));
+  vec2 disp = normal * (uRefractionStrength * minHalf * bevel);
+  float ca = uChromaticAberration;
+  vec4 bgG = sampleBackdrop(frag - disp);
+  float bgR = sampleBackdrop(frag - disp * (1.0 + ca)).r;
+  float bgB = sampleBackdrop(frag - disp * (1.0 - ca)).b;
+  vec3 rgb = vec3(bgR, bgG.g, bgB);
+  // Un-premultiply for colour grading; the backdrop is normally opaque.
+  float bgA = max(bgG.a, 0.0001);
+  rgb = rgb / bgA;
 
-  // Subtle edge tint so the lens bevel never creates a foggy milky halo inside the capsule.
-  float tintEdge = clamp(uTintColor.a * edgeFactor * edgeFactor * mix(0.06, 0.04, uIsDark), 0.0, 1.0);
-  color.rgb = color.rgb * (1.0 - tintEdge) + uTintColor.rgb * tintEdge;
-  color.a = color.a * (1.0 - tintEdge) + tintEdge;
+  // Luminance-preserving saturation + brightness.
+  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  rgb = mix(vec3(luma), rgb, uSaturation) * uBrightness;
 
-  // Crisp Fresnel specular rim: concentrated on the outermost crystalline edge.
-  vec2 toLight = vec2(-cos(uSpecularAngle), sin(uSpecularAngle));
-  float facing = dot(normal, normalize(toLight));
-  float fresnel = pow(edgeFactor, 4.2);
+  // Tint veil.
+  rgb = mix(rgb, uTintColor.rgb, uTintColor.a);
+
+  // Crisp ~1.25 dp Fresnel specular rim + soft inner glow.
+  vec2 toLight = normalize(vec2(-cos(uSpecularAngle), sin(uSpecularAngle)));
+  float facing = dot(normal, toLight);
   float boost = 1.0 + 0.8 * clamp(uPressBoost, 0.0, 1.0);
-  float keyLight = fresnel * (0.22 + 0.78 * max(facing, 0.0)) * uRimHighlightAlpha * boost;
-  float bounce = fresnel * max(-facing, 0.0) * uRimHighlightAlpha * mix(0.28, 0.20, uIsDark);
-  float highlight = clamp(keyLight + bounce, 0.0, 1.0);
-  color.rgb = color.rgb * (1.0 - highlight) + vec3(highlight);
-  color.a = color.a * (1.0 - highlight) + highlight;
+  float rimLine = 1.0 - smoothstep(0.0, 1.25 * uDpr, -sdf);
+  float glow = pow(e, 3.0);
+  float key = max(facing, 0.0);
+  float bounce = max(-facing, 0.0) * mix(0.45, 0.32, uIsDark);
+  float light = (0.18 + 0.82 * key + bounce);
+  float highlight = (rimLine * 0.9 + glow * mix(0.22, 0.12, uIsDark)) * light * uRimHighlightAlpha * boost;
+  highlight = clamp(highlight, 0.0, 1.0);
+  rgb = mix(rgb, vec3(1.0), highlight);
 
   // Whisper-thin inner depth just inside the rim.
-  float shade = edgeFactor * (1.0 - edgeFactor) * mix(0.025, 0.015, uIsDark);
-  color.rgb *= (1.0 - shade);
+  float shade = e * (1.0 - e) * mix(0.05, 0.08, uIsDark);
+  rgb *= (1.0 - shade);
 
-  // Output must be premultiplied; the composition above keeps rgb <= a only
-  // when the backdrop was premultiplied, so clamp defensively.
-  color.rgb = min(color.rgb, vec3(color.a));
-  fragColor = color * inside;
+  // Anti-aliased coverage, premultiplied output.
+  float coverage = clamp(0.5 - sdf, 0.0, 1.0);
+  rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+  fragColor = vec4(rgb * coverage, coverage);
 }

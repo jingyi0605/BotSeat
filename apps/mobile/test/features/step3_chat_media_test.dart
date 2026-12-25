@@ -1,3 +1,4 @@
+import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/chat/chat_screen.dart';
 import 'package:botseat_mobile/features/chat/chat_state.dart';
 import 'package:botseat_mobile/features/chat/rich_cards.dart';
@@ -144,6 +145,13 @@ void main() {
       scrollController.jumpTo(320);
       await tester.pump();
       expect(byKey('chat-jump-bottom'), findsOneWidget);
+      // The jump button is real floating Liquid Glass: a live BackdropFilter
+      // inside a LiquidGlassSurface, still within the 3-surface budget
+      // (top bar + composer + jump button).
+      final jumpGlass = find.descendant(of: byKey('chat-jump-bottom'), matching: find.byType(LiquidGlassSurface));
+      expect(jumpGlass, findsOneWidget);
+      expect(find.descendant(of: jumpGlass, matching: find.byType(BackdropFilter)), findsOneWidget);
+      expect(tester.widget<LiquidGlassSurface>(jumpGlass).tier, GlassTier.floating);
       expectGlassBudget(tester);
 
       // Scrolling back near the bottom hides the button.
@@ -193,6 +201,30 @@ void main() {
       expect(drafts.read('conv-engineer').text, '工程师的草稿');
       expect(tester.takeException(), isNull);
       await disposeApp(tester, c3);
+    });
+
+    testWidgets('opening a composer sheet while scrolled up stays within the glass budget', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-researcher', draftStore: ChatDraftStore()));
+
+      final scrollController = tester.widget<ListView>(byKey('chat-thread')).controller!;
+      scrollController.jumpTo(320);
+      await tester.pump();
+      expect(byKey('chat-jump-bottom'), findsOneWidget);
+      // The jump capsule shares the composer's backdrop group (no extra slot).
+      expect(
+        find.ancestor(of: byKey('chat-jump-bottom'), matching: find.byType(GlassSharedBackdrop)),
+        findsOneWidget,
+      );
+      expectGlassBudget(tester);
+
+      await tapAndPump(tester, byKey('composer-attach-btn'), frames: 10);
+      expect(byKey('attach-photo'), findsOneWidget);
+      expect(byKey('chat-jump-bottom'), findsOneWidget);
+      expectGlassBudget(tester);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
     });
 
     testWidgets('attachment menu adds a photo; voice memo transcribes into the composer', (tester) async {

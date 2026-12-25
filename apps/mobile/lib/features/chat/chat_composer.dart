@@ -24,6 +24,7 @@ class ChatComposer extends StatefulWidget {
     this.onClearQuote,
     this.draftStore,
     this.mediaHooks = ChatMediaHooks.simulated,
+    this.aboveComposerTrailing,
   });
 
   final String channelId;
@@ -35,6 +36,11 @@ class ChatComposer extends StatefulWidget {
   final VoidCallback? onClearQuote;
   final ChatDraftStore? draftStore;
   final ChatMediaHooks mediaHooks;
+
+  /// Optional floating glass control (e.g. the chat jump-to-bottom capsule)
+  /// shown right-aligned above the quote bar / attachments / input row. It
+  /// shares the composer's backdrop group so it costs no extra blur slot.
+  final Widget? aboveComposerTrailing;
 
   @override
   State<ChatComposer> createState() => _ChatComposerState();
@@ -296,69 +302,78 @@ class _ChatComposerState extends State<ChatComposer> {
 
     return Padding(
       padding: EdgeInsets.fromLTRB(14, 6, 14, safe.bottom + 10),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          if (widget.quote != null)
-            Container(
-              key: const ValueKey<String>('composer-quote-bar'),
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: p.hairline, width: 0.5),
+      child: GlassSharedBackdrop(
+        debugLabel: 'chat-composer-bar',
+        enabled: GlassQualityScope.of(context) != GlassQuality.solidAccessible,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (widget.aboveComposerTrailing != null)
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 2, bottom: 8),
+                  child: widget.aboveComposerTrailing,
+                ),
               ),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '${widget.quote!.author}: ${widget.quote!.excerpt}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.typography.caption,
+            if (widget.quote != null)
+              Container(
+                key: const ValueKey<String>('composer-quote-bar'),
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: p.hairline, width: 0.5),
+                ),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '${widget.quote!.author}: ${widget.quote!.excerpt}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.typography.caption,
+                      ),
                     ),
-                  ),
-                  GestureDetector(
-                    onTap: widget.onClearQuote,
-                    child: Icon(BotSeatIcons.close, size: 15, color: p.muted),
-                  ),
-                ],
-              ),
-            ),
-          if (_attachments.isNotEmpty)
-            Container(
-              height: 32,
-              margin: const EdgeInsets.only(bottom: 6),
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: _attachments.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 6),
-                itemBuilder: (context, i) {
-                  final att = _attachments[i];
-                  return Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(16)),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Icon(BotSeatIcons.doc, size: 13, color: p.muted),
-                        const SizedBox(width: 4),
-                        Text(att.name, style: theme.typography.caption.copyWith(color: p.text)),
-                        const SizedBox(width: 4),
-                        GestureDetector(
-                          onTap: () => setState(() => _attachments.removeAt(i)),
-                          child: Icon(BotSeatIcons.close, size: 13, color: p.muted),
-                        ),
-                      ],
+                    GestureDetector(
+                      onTap: widget.onClearQuote,
+                      child: Icon(BotSeatIcons.close, size: 15, color: p.muted),
                     ),
-                  );
-                },
+                  ],
+                ),
               ),
-            ),
-          GlassSharedBackdrop(
-            debugLabel: 'chat-composer-bar',
-            child: Row(
+            if (_attachments.isNotEmpty)
+              Container(
+                height: 32,
+                margin: const EdgeInsets.only(bottom: 6),
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _attachments.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 6),
+                  itemBuilder: (context, i) {
+                    final att = _attachments[i];
+                    return Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(16)),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(BotSeatIcons.doc, size: 13, color: p.muted),
+                          const SizedBox(width: 4),
+                          Text(att.name, style: theme.typography.caption.copyWith(color: p.text)),
+                          const SizedBox(width: 4),
+                          GestureDetector(
+                            onTap: () => setState(() => _attachments.removeAt(i)),
+                            child: Icon(BotSeatIcons.close, size: 13, color: p.muted),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            Row(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: <Widget>[
                 GlassIconCapsuleButton(
@@ -396,10 +411,7 @@ class _ChatComposerState extends State<ChatComposer> {
                                               widget.placeholder,
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: theme.typography.body.copyWith(
-                                                fontSize: 14.5,
-                                                color: p.muted,
-                                              ),
+                                              style: theme.typography.body.copyWith(fontSize: 14.5, color: p.muted),
                                             ),
                                           )
                                         : const SizedBox.shrink(),
@@ -458,8 +470,8 @@ class _ChatComposerState extends State<ChatComposer> {
                 ),
               ],
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

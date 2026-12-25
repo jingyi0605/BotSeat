@@ -1,6 +1,8 @@
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'glass_budget_guard.dart';
@@ -27,29 +29,31 @@ extension GlassTierX on GlassTier {
 }
 
 /// Loads and caches `shaders/liquid_glass.frag`. Call [preload] once at app
-/// start; surfaces paint the refraction overlay only once it is ready, so the
-/// glass degrades gracefully to blur + static rim before (or without) it.
+/// start. The shader runs as a real backdrop filter (`ImageFilter.shader`)
+/// composed over a light blur, so the engine binds the actual blurred
+/// backdrop to `uBackgroundTex`. Surfaces degrade gracefully to blur + colour
+/// matrix + tint + gradient rim before (or without) it.
 abstract final class LiquidGlassShader {
   static const String assetKey = 'shaders/liquid_glass.frag';
 
+  /// Index of the first app-owned float uniform; `uSize` (0..1) is bound by
+  /// the engine when used through [ui.ImageFilter.shader].
+  static const int firstAppUniform = 2;
+
   static ui.FragmentProgram? _program;
-  static ui.Image? _placeholder;
   static Future<bool>? _loading;
   static bool _enabled = true;
 
-  static bool get isReady => _enabled && _program != null && _placeholder != null;
+  static bool get isReady => _enabled && _program != null;
+
+  /// Whether the real refraction backdrop path can run (Impeller only).
+  static bool get backdropSupported => isReady && ui.ImageFilter.isShaderFilterSupported;
 
   static Future<bool> preload() => _loading ??= _load();
 
   static Future<bool> _load() async {
     try {
-      final program = await ui.FragmentProgram.fromAsset(assetKey);
-      final recorder = ui.PictureRecorder();
-      Canvas(recorder);
-      final picture = recorder.endRecording();
-      _placeholder = picture.toImageSync(1, 1);
-      picture.dispose();
-      _program = program;
+      _program = await ui.FragmentProgram.fromAsset(assetKey);
       return true;
     } catch (error) {
       debugPrint('[LiquidGlassShader] shader unavailable, using blur-only glass: $error');
@@ -57,42 +61,41 @@ abstract final class LiquidGlassShader {
     }
   }
 
-  /// Globally disables the shader overlay (diagnostics / golden tests).
+  /// Globally disables the shader (diagnostics / golden tests).
   static set enabled(bool value) => _enabled = value;
 
   @visibleForTesting
   static void debugReset() {
     _program = null;
-    _placeholder?.dispose();
-    _placeholder = null;
     _loading = null;
     _enabled = true;
   }
 
-  /// Creates a configured shader for a surface of [logicalSize].
+  /// Creates a configured backdrop shader for a glass rect in PHYSICAL px.
   ///
-  /// Uniform order mirrors the GLSL declaration order.
-  static ui.FragmentShader? createShader({
-    required Size logicalSize,
+  /// Floats start at [firstAppUniform] (engine binds `uSize`); the sampler is
+  /// bound by the engine to the blurred backdrop, so it is NOT set here.
+  static ui.FragmentShader? createBackdropShader({
+    required Rect physicalRect,
     required double dpr,
-    required double logicalRadius,
+    required double physicalRadius,
     required GlassMaterialTokens tokens,
     required bool isDark,
+    required Color tint,
     double pressBoost = 0,
-    ui.Image? backdrop,
   }) {
     final program = _program;
-    final placeholder = _placeholder;
-    if (!isReady || program == null || placeholder == null) return null;
+    if (!isReady || program == null) return null;
     final shader = program.fragmentShader();
-    final radius = logicalRadius.clamp(0.0, logicalSize.shortestSide / 2);
-    final tint = tokens.shaderTint;
-    var i = 0;
+    final radius = physicalRadius.clamp(0.0, physicalRect.shortestSide / 2);
+    var i = firstAppUniform;
     shader
-      ..setFloat(i++, logicalSize.width * dpr) // uSize.x
-      ..setFloat(i++, logicalSize.height * dpr) // uSize.y
       ..setFloat(i++, dpr) // uDpr
-      ..setFloat(i++, radius * dpr) // uRadius
+      ..setFloat(i++, physicalRect.left) // uRectOrigin.x
+      ..setFloat(i++, physicalRect.top) // uRectOrigin.y
+      ..setFloat(i++, physicalRect.width) // uRectSize.x
+      ..setFloat(i++, physicalRect.height) // uRectSize.y
+      ..setFloat(i++, radius) // uRadius
       ..setFloat(i++, tokens.rimWidthLogical * dpr) // uRimWidth
       ..setFloat(i++, tokens.refractionStrength) // uRefractionStrength
       ..setFloat(i++, tokens.chromaticAberration) // uChromaticAberration
@@ -102,9 +105,10 @@ abstract final class LiquidGlassShader {
       ..setFloat(i++, tint.g) // uTintColor.g
       ..setFloat(i++, tint.b) // uTintColor.b
       ..setFloat(i++, tint.a) // uTintColor.a
+      ..setFloat(i++, tokens.saturation) // uSaturation
+      ..setFloat(i++, tokens.brightnessScale) // uBrightness
       ..setFloat(i++, isDark ? 1.0 : 0.0) // uIsDark
-      ..setFloat(i++, pressBoost.clamp(0.0, 1.0)) // uPressBoost
-      ..setImageSampler(0, backdrop ?? placeholder); // uBackgroundTex
+      ..setFloat(i++, pressBoost.clamp(0.0, 1.0)); // uPressBoost
     return shader;
   }
 }
@@ -175,7 +179,12 @@ class LiquidGlassSurface extends StatefulWidget {
 
 class _LiquidGlassSurfaceState extends State<LiquidGlassSurface> {
   final Object _token = Object();
+  final _GlassGeometryHandle _geometry = _GlassGeometryHandle();
   GlassBudgetRegistry? _registered;
+  Animation<double>? _routeAnim;
+  Animation<double>? _routeSecondary;
+  ScrollPosition? _scrollPosition;
+  Listenable? _routeListenable;
 
   @override
   void didChangeDependencies() {
@@ -231,6 +240,7 @@ class _LiquidGlassSurfaceState extends State<LiquidGlassSurface> {
   @override
   void dispose() {
     _registered?.unregister(_token);
+    _geometry.dispose();
     super.dispose();
   }
 
@@ -306,41 +316,92 @@ class _LiquidGlassSurfaceState extends State<LiquidGlassSurface> {
     }
 
     final full = quality == GlassQuality.liquidFull;
-    final sigma = full ? (overlay ? g.overlaySigma : g.floatingSigma) : g.frostedSigma;
-    final tint = widget.tintOverride ?? (overlay ? g.overlayTint : (widget.strong ? g.floatingTintStrong : g.floatingTint));
-    final ui.ImageFilter blur = ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma, tileMode: TileMode.mirror);
-    final ui.ImageFilter filter = full
-        ? ui.ImageFilter.compose(outer: _saturationFilter(g.saturation, g.brightnessScale), inner: blur)
-        : blur;
     final shared = GlassSharedBackdropMarker.isInside(context);
-    final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 3.0;
-    final useShader = full && LiquidGlassShader.isReady;
+    final hairline = theme.isDark ? const Color(0x14FFFFFF) : const Color(0x0D000000);
+    // Real refraction: the shader IS the backdrop filter (floating tier only).
+    final liquid = full && !overlay && LiquidGlassShader.backdropSupported;
 
-    final painted = CustomPaint(
-      painter: _GlassFillPainter(radius: radius, tint: tint, sheen: full ? g.sheen : null),
-      foregroundPainter: _GlassRimPainter(
-        radius: radius,
-        top: g.rimTop,
-        mid: g.rimMid,
-        bottom: g.rimBottom,
-        hairline: theme.isDark ? const Color(0x14FFFFFF) : const Color(0x0D000000),
+    final Widget painted;
+    final ImageFilterConfig filterConfig;
+    if (liquid) {
+      painted = CustomPaint(
+        // The shader already tints/grades the backdrop: paint only the sheen.
+        painter: _GlassFillPainter(radius: radius, sheen: g.sheen),
+        foregroundPainter: _GlassRimPainter(radius: radius, hairline: hairline),
+        child: content,
+      );
+      filterConfig = _LiquidGlassFilterConfig(
+        geometry: _geometry,
+        tokens: g,
+        isDark: theme.isDark,
+        tint: widget.tintOverride ?? (widget.strong ? g.shaderTintStrong : g.shaderTint),
+        dpr: MediaQuery.maybeDevicePixelRatioOf(context) ?? 3.0,
         pressBoost: widget.pressBoost,
-        shader: useShader
-            ? _ShaderSpec(dpr: dpr, tokens: g, isDark: theme.isDark, pressBoost: widget.pressBoost)
-            : null,
-      ),
-      child: content,
-    );
+        logicalRadius: radius.topLeft.x,
+        fallback: _fallbackFilter(g, full: full, overlay: overlay),
+      );
+    } else {
+      painted = CustomPaint(
+        painter: _GlassFillPainter(
+          radius: radius,
+          tint: widget.tintOverride ??
+              (overlay ? g.overlayTint : (widget.strong ? g.floatingTintStrong : g.floatingTint)),
+          sheen: full ? g.sheen : null,
+        ),
+        foregroundPainter: _GlassRimPainter(
+          radius: radius,
+          hairline: hairline,
+          gradient: _RimGradient(top: g.rimTop, mid: g.rimMid, bottom: g.rimBottom, pressBoost: widget.pressBoost),
+        ),
+        child: content,
+      );
+      filterConfig = ImageFilterConfig(_fallbackFilter(g, full: full, overlay: overlay));
+    }
 
+    final Widget probed =
+        liquid ? _GlassGeometry(handle: _geometry, repaint: _routeAnimation(context), child: painted) : painted;
     final backdrop = shared
-        ? BackdropFilter.grouped(filter: filter, child: painted)
-        : BackdropFilter(filter: filter, child: painted);
+        ? BackdropFilter.grouped(filterConfig: filterConfig, child: probed)
+        : BackdropFilter(filterConfig: filterConfig, child: probed);
 
     return CustomPaint(
       key: ValueKey<String>(full ? 'liquid-glass-full' : 'liquid-glass-frosted'),
       painter: _OuterShadowPainter(radius: radius, shadows: shadows),
       child: ClipRRect(borderRadius: radius, child: backdrop),
     );
+  }
+
+  /// Blur + saturation/brightness matrix used when the shader path is off.
+  static ui.ImageFilter _fallbackFilter(GlassMaterialTokens g, {required bool full, required bool overlay}) {
+    final sigma = full ? (overlay ? g.overlaySigma : g.floatingSigma) : g.frostedSigma;
+    final blur = ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma, tileMode: TileMode.mirror);
+    return full ? ui.ImageFilter.compose(outer: _saturationFilter(g.saturation, g.brightnessScale), inner: blur) : blur;
+  }
+
+  /// Repaints the geometry probe while the enclosing route transitions (and
+  /// while an enclosing scrollable moves, whose repaint boundaries would
+  /// otherwise shift the surface without repainting it) so the refracted rect
+  /// stays locked to the surface's on-screen position.
+  Listenable? _routeAnimation(BuildContext context) {
+    final route = ModalRoute.of(context);
+    final animation = route?.animation;
+    final secondary = route?.secondaryAnimation;
+    final scroll = Scrollable.maybeOf(context)?.position;
+    if (identical(animation, _routeAnim) &&
+        identical(secondary, _routeSecondary) &&
+        identical(scroll, _scrollPosition)) {
+      return _routeListenable;
+    }
+    _routeAnim = animation;
+    _routeSecondary = secondary;
+    _scrollPosition = scroll;
+    final parts = <Listenable>[
+      if (animation != null) animation,
+      if (secondary != null) secondary,
+      if (scroll != null) scroll,
+    ];
+    _routeListenable = parts.isEmpty ? null : Listenable.merge(parts);
+    return _routeListenable;
   }
 
   static ui.ColorFilter _saturationFilter(double s, double b) {
@@ -387,19 +448,20 @@ class _OuterShadowPainter extends CustomPainter {
       oldDelegate.radius != radius || !listEquals(oldDelegate.shadows, shadows);
 }
 
-/// Layer 3: adaptive tint + soft top sheen.
+/// Layer 3: adaptive tint (fallback path only) + soft top sheen.
 class _GlassFillPainter extends CustomPainter {
-  _GlassFillPainter({required this.radius, required this.tint, this.sheen});
+  _GlassFillPainter({required this.radius, this.tint, this.sheen});
 
   final BorderRadius radius;
-  final Color tint;
+  final Color? tint;
   final Color? sheen;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final rrect = _rrect(radius, size);
-    canvas.drawRRect(rrect, Paint()..color = tint);
+    final t = tint;
+    if (t != null) canvas.drawRRect(rrect, Paint()..color = t);
     final s = sheen;
     if (s != null) {
       final rect = Offset.zero & size;
@@ -419,66 +481,41 @@ class _GlassFillPainter extends CustomPainter {
       oldDelegate.radius != radius || oldDelegate.tint != tint || oldDelegate.sheen != sheen;
 }
 
+/// Fallback 1px Fresnel gradient rim (bright top-left, clear middle, ambient
+/// bottom-right).
 @immutable
-class _ShaderSpec {
-  const _ShaderSpec({required this.dpr, required this.tokens, required this.isDark, required this.pressBoost});
-  final double dpr;
-  final GlassMaterialTokens tokens;
-  final bool isDark;
+class _RimGradient {
+  const _RimGradient({required this.top, required this.mid, required this.bottom, required this.pressBoost});
+  final Color top;
+  final Color mid;
+  final Color bottom;
   final double pressBoost;
 
   @override
   bool operator ==(Object other) =>
-      other is _ShaderSpec &&
-      other.dpr == dpr &&
-      other.tokens == tokens &&
-      other.isDark == isDark &&
+      other is _RimGradient &&
+      other.top == top &&
+      other.mid == mid &&
+      other.bottom == bottom &&
       other.pressBoost == pressBoost;
 
   @override
-  int get hashCode => Object.hash(dpr, tokens, isDark, pressBoost);
+  int get hashCode => Object.hash(top, mid, bottom, pressBoost);
 }
 
-/// Layers 2 + 4: optional refraction shader overlay and the 1px Fresnel
-/// gradient rim (bright top-left, clear middle, ambient bottom-right).
+/// Layer 4: crisp 0.5px hairline, plus the gradient rim on the fallback path
+/// (the backdrop shader draws its own specular rim).
 class _GlassRimPainter extends CustomPainter {
-  _GlassRimPainter({
-    required this.radius,
-    required this.top,
-    required this.mid,
-    required this.bottom,
-    required this.hairline,
-    required this.pressBoost,
-    this.shader,
-  });
+  _GlassRimPainter({required this.radius, required this.hairline, this.gradient});
 
   final BorderRadius radius;
-  final Color top;
-  final Color mid;
-  final Color bottom;
   final Color hairline;
-  final double pressBoost;
-  final _ShaderSpec? shader;
+  final _RimGradient? gradient;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty) return;
     final rrect = _rrect(radius, size);
-    final spec = shader;
-    if (spec != null) {
-      final s = LiquidGlassShader.createShader(
-        logicalSize: size,
-        dpr: spec.dpr,
-        logicalRadius: rrect.tlRadiusX,
-        tokens: spec.tokens,
-        isDark: spec.isDark,
-        pressBoost: spec.pressBoost,
-      );
-      if (s != null) {
-        canvas.drawRect(Offset.zero & size, Paint()..shader = s);
-        s.dispose();
-      }
-    }
     // Crisp 0.5px outer ceramic hairline matching mockup `--glass-inset` so light
     // capsules stay clearly defined over `#FCFCFC` canvas without heavy shadows.
     canvas.drawRRect(
@@ -488,8 +525,10 @@ class _GlassRimPainter extends CustomPainter {
         ..strokeWidth = 0.5
         ..color = hairline,
     );
-    final boost = pressBoost.clamp(0.0, 1.0);
-    final topColor = Color.lerp(top, const Color(0xFFFFFFFF), boost * 0.4)!;
+    final g = gradient;
+    if (g == null) return;
+    final boost = g.pressBoost.clamp(0.0, 1.0);
+    final topColor = Color.lerp(g.top, const Color(0xFFFFFFFF), boost * 0.4)!;
     final rect = Offset.zero & size;
     final paint = Paint()
       ..style = PaintingStyle.stroke
@@ -497,7 +536,7 @@ class _GlassRimPainter extends CustomPainter {
       ..shader = LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: <Color>[topColor, mid, mid, bottom],
+        colors: <Color>[topColor, g.mid, g.mid, g.bottom],
         stops: const <double>[0, 0.38, 0.62, 1],
       ).createShader(rect);
     canvas.drawRRect(rrect.deflate(0.75), paint);
@@ -505,11 +544,178 @@ class _GlassRimPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_GlassRimPainter oldDelegate) =>
-      oldDelegate.radius != radius ||
-      oldDelegate.top != top ||
-      oldDelegate.mid != mid ||
-      oldDelegate.bottom != bottom ||
-      oldDelegate.hairline != hairline ||
-      oldDelegate.pressBoost != pressBoost ||
-      oldDelegate.shader != shader;
+      oldDelegate.radius != radius || oldDelegate.hairline != hairline || oldDelegate.gradient != gradient;
+}
+
+/// Mutable link between a surface's [_GlassGeometry] probe and its
+/// [_LiquidGlassFilterConfig]; the probe registers its render box here.
+class _GlassGeometryHandle {
+  RenderBox? box;
+
+  /// Last resolved inputs + filter, reused when nothing moved so the
+  /// BackdropFilterLayer is not needlessly re-uploaded.
+  Object? cacheKey;
+  ui.ImageFilter? cachedFilter;
+
+  /// Shader backing [cachedFilter]; owned by this handle.
+  ui.FragmentShader? shader;
+
+  /// Installs a freshly resolved filter. The replaced shader may still be
+  /// referenced by the frame being built, so it is disposed after the frame.
+  void install(Object key, ui.ImageFilter filter, ui.FragmentShader newShader) {
+    final previous = shader;
+    cacheKey = key;
+    cachedFilter = filter;
+    shader = newShader;
+    if (previous != null && !identical(previous, newShader)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+    }
+  }
+
+  /// Releases the current shader when the owning surface is disposed.
+  void dispose() {
+    shader?.dispose();
+    shader = null;
+    cachedFilter = null;
+    cacheKey = null;
+  }
+}
+
+/// Resolves the real refraction backdrop filter at paint time from the
+/// surface's on-screen geometry (preserving press scale / transitions).
+@immutable
+class _LiquidGlassFilterConfig implements ImageFilterConfig {
+  const _LiquidGlassFilterConfig({
+    required this.geometry,
+    required this.tokens,
+    required this.isDark,
+    required this.tint,
+    required this.dpr,
+    required this.pressBoost,
+    required this.logicalRadius,
+    required this.fallback,
+  });
+
+  final _GlassGeometryHandle geometry;
+  final GlassMaterialTokens tokens;
+  final bool isDark;
+  final Color tint;
+  final double dpr;
+  final double pressBoost;
+  final double logicalRadius;
+  final ui.ImageFilter fallback;
+
+  @override
+  ui.ImageFilter resolve(ImageFilterContext context) {
+    final box = geometry.box;
+    if (!LiquidGlassShader.backdropSupported || box == null || !box.attached || !box.hasSize || box.size.isEmpty) {
+      return fallback;
+    }
+    final transform = box.getTransformTo(null);
+    final logical = MatrixUtils.transformRect(transform, Offset.zero & box.size);
+    final scale = box.size.width > 0 ? logical.width / box.size.width : 1.0;
+    final physical = Rect.fromLTRB(logical.left * dpr, logical.top * dpr, logical.right * dpr, logical.bottom * dpr);
+    // Capsules use a huge radius; clamp to the half-height like the RRect does.
+    final radius = math.min(box.size.shortestSide / 2, logicalRadius) * scale * dpr;
+    final key = (physical, radius, tokens, isDark, tint, dpr, pressBoost);
+    final cached = geometry.cachedFilter;
+    if (cached != null && geometry.cacheKey == key) return cached;
+    final shader = LiquidGlassShader.createBackdropShader(
+      physicalRect: physical,
+      dpr: dpr,
+      physicalRadius: radius,
+      tokens: tokens,
+      isDark: isDark,
+      tint: tint,
+      pressBoost: pressBoost,
+    );
+    if (shader == null) return fallback;
+    final filter = ui.ImageFilter.compose(
+      outer: ui.ImageFilter.shader(shader),
+      inner: ui.ImageFilter.blur(sigmaX: tokens.liquidSigma, sigmaY: tokens.liquidSigma, tileMode: TileMode.mirror),
+    );
+    geometry.install(key, filter, shader);
+    return filter;
+  }
+
+  @override
+  ui.ImageFilter? get filter => null;
+
+  @override
+  String get debugShortDescription => 'liquidGlass';
+
+  @override
+  bool operator ==(Object other) =>
+      other is _LiquidGlassFilterConfig &&
+      identical(other.geometry, geometry) &&
+      other.tokens == tokens &&
+      other.isDark == isDark &&
+      other.tint == tint &&
+      other.dpr == dpr &&
+      other.pressBoost == pressBoost &&
+      other.logicalRadius == logicalRadius;
+
+  @override
+  int get hashCode => Object.hash(geometry, tokens, isDark, tint, dpr, pressBoost, logicalRadius);
+
+  @override
+  String toString() => 'ImageFilterConfig.$debugShortDescription';
+}
+
+/// Zero-cost render probe placed inside the BackdropFilter: exposes its box
+/// to the filter config and repaints (re-resolving the filter) whenever the
+/// optional [repaint] listenable ticks, e.g. during route transitions.
+class _GlassGeometry extends SingleChildRenderObjectWidget {
+  const _GlassGeometry({required this.handle, this.repaint, super.child});
+
+  final _GlassGeometryHandle handle;
+  final Listenable? repaint;
+
+  @override
+  _RenderGlassGeometry createRenderObject(BuildContext context) =>
+      _RenderGlassGeometry(handle: handle, repaint: repaint);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderGlassGeometry renderObject) {
+    renderObject
+      ..handle = handle
+      ..repaint = repaint;
+  }
+}
+
+class _RenderGlassGeometry extends RenderProxyBox {
+  _RenderGlassGeometry({required _GlassGeometryHandle handle, Listenable? repaint})
+      : _handle = handle,
+        _repaint = repaint;
+
+  _GlassGeometryHandle _handle;
+  set handle(_GlassGeometryHandle value) {
+    if (identical(value, _handle)) return;
+    if (identical(_handle.box, this)) _handle.box = null;
+    _handle = value;
+    if (attached) _handle.box = this;
+    markNeedsPaint();
+  }
+
+  Listenable? _repaint;
+  set repaint(Listenable? value) {
+    if (identical(value, _repaint)) return;
+    if (attached) _repaint?.removeListener(markNeedsPaint);
+    _repaint = value;
+    if (attached) _repaint?.addListener(markNeedsPaint);
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _handle.box = this;
+    _repaint?.addListener(markNeedsPaint);
+  }
+
+  @override
+  void detach() {
+    _repaint?.removeListener(markNeedsPaint);
+    if (identical(_handle.box, this)) _handle.box = null;
+    super.detach();
+  }
 }

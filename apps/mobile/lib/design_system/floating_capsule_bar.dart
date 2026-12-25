@@ -756,12 +756,10 @@ class ScrollEdgeFeather extends StatelessWidget {
     final safe = MediaQuery.paddingOf(context);
     return ScrollEdgeFeather(
       key: key,
-      topInset: safe.top + 6,
-      top: BotSeatMetrics.topBarSafeGap + BotSeatMetrics.topBarHeight + 16,
-      bottomInset: hasBottomBar ? safe.bottom + 12 : 0,
-      bottom: hasBottomBar
-          ? BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 18
-          : BotSeatMetrics.bottomEdgeFeather,
+      topInset: 0,
+      top: safe.top + 10,
+      bottomInset: 0,
+      bottom: hasBottomBar ? safe.bottom + 8 : BotSeatMetrics.bottomEdgeFeather,
       child: child,
     );
   }

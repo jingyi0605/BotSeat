@@ -302,6 +302,8 @@ class GlassMaterialTokens {
     required this.specularAngle,
     required this.rimHighlightAlpha,
     required this.shaderTint,
+    required this.shaderTintStrong,
+    required this.liquidSigma,
     required this.nearShadow,
     required this.farShadow,
     required this.scrim,
@@ -326,58 +328,71 @@ class GlassMaterialTokens {
   final double chromaticAberration;
   final double specularAngle;
   final double rimHighlightAlpha;
+
+  /// Tint applied inside the backdrop shader (real refraction path).
   final Color shaderTint;
+
+  /// Stronger shader tint (e.g. top bar after scrolling) for legibility.
+  final Color shaderTintStrong;
+
+  /// Blur sigma feeding the refraction shader; lighter than [floatingSigma]
+  /// so the refracted backdrop stays recognisable through the lens.
+  final double liquidSigma;
   final BoxShadow nearShadow;
   final BoxShadow farShadow;
   final Color scrim;
 
   static const GlassMaterialTokens ceramic = GlassMaterialTokens(
-    floatingTint: Color(0xC2FFFFFF), // luminous ceramic veil preventing muddy text bleed
-    floatingTintStrong: Color(0xDEFFFFFF),
+    floatingTint: Color(0x7AFFFFFF), // luminous ceramic veil preventing muddy text bleed
+    floatingTintStrong: Color(0xBDFFFFFF),
     overlayTint: Color(0xE0FAFAFB),
     solidFill: Color(0xF7F7F7F8),
     solidOutline: Color(0x59000000),
     rimTop: Color(0xFFFFFFFF),
     rimMid: Color(0x00FFFFFF),
     rimBottom: Color(0x80FFFFFF),
-    sheen: Color(0x59FFFFFF),
-    floatingSigma: 20,
+    sheen: Color(0x2EFFFFFF),
+    floatingSigma: 18,
     overlaySigma: 28,
     frostedSigma: 12,
-    saturation: 1.16,
-    brightnessScale: 1.04,
-    rimWidthLogical: 4,
-    refractionStrength: 0.015,
-    chromaticAberration: 0.0014,
+    saturation: 1.8,
+    brightnessScale: 1.05,
+    rimWidthLogical: 14,
+    refractionStrength: 0.40,
+    chromaticAberration: 0.12,
     specularAngle: -0.7854,
-    rimHighlightAlpha: 0.45,
-    shaderTint: Color(0xA8FFFFFF),
+    rimHighlightAlpha: 0.95,
+    shaderTint: Color(0x66FFFFFF),
+    liquidSigma: 8,
+    shaderTintStrong: Color(0xA3FFFFFF),
     nearShadow: BoxShadow(color: Color(0x08000000), blurRadius: 2, offset: Offset(0, 1)),
     farShadow: BoxShadow(color: Color(0x10000000), blurRadius: 20, offset: Offset(0, 6)),
     scrim: Color(0x47000000),
   );
 
   static const GlassMaterialTokens obsidian = GlassMaterialTokens(
-    floatingTint: Color(0x9E26262A),
-    floatingTintStrong: Color(0xC726262A),
+    floatingTint: Color(0x8A2C2C30),
+    floatingTintStrong: Color(0xC22C2C30),
     overlayTint: Color(0xE0222226),
     solidFill: Color(0xF72A2A2D),
     solidOutline: Color(0x66FFFFFF),
     rimTop: Color(0x45FFFFFF),
     rimMid: Color(0x00FFFFFF),
     rimBottom: Color(0x16FFFFFF),
-    sheen: Color(0x14FFFFFF),
-    floatingSigma: 24,
+    sheen: Color(0x0FFFFFFF),
+    floatingSigma: 20,
     overlaySigma: 32,
     frostedSigma: 12,
-    saturation: 1.16,
-    brightnessScale: 0.94,
-    rimWidthLogical: 4,
-    refractionStrength: 0.018,
-    chromaticAberration: 0.0018,
+    saturation: 1.6,
+    brightnessScale: 0.92,
+    rimWidthLogical: 14,
+    refractionStrength: 0.44,
+    chromaticAberration: 0.16,
     specularAngle: -0.7854,
-    rimHighlightAlpha: 0.16,
-    shaderTint: Color(0x8F232327),
+    rimHighlightAlpha: 0.55,
+    shaderTint: Color(0x6B1E1E22),
+    liquidSigma: 9,
+    shaderTintStrong: Color(0xAB1E1E22),
     nearShadow: BoxShadow(color: Color(0x3D000000), blurRadius: 2, offset: Offset(0, 1)),
     farShadow: BoxShadow(color: Color(0x52000000), blurRadius: 22, offset: Offset(0, 8)),
     scrim: Color(0x66000000),

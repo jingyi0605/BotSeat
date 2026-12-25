@@ -189,6 +189,63 @@ void main() {
       }
       expect(source, contains('#include <flutter/runtime_effect.glsl>'));
     });
+
+    test('shader is a highp screen-space backdrop filter with GLES Y flip', () async {
+      final source = await _readShaderSource();
+      expect(source, contains('precision highp float;'));
+      for (final name in <String>['uRectOrigin', 'uRectSize', 'uSaturation', 'uBrightness', 'uRefractionStrength', 'uChromaticAberration']) {
+        expect(source, contains(name));
+      }
+      expect(source, contains('#ifdef IMPELLER_TARGET_OPENGLES'));
+      // ImageFilter.shader contract: first uniform is the engine-bound vec2
+      // size, the first sampler is the engine-bound backdrop.
+      final firstUniform = RegExp(r'^uniform\s+(\w+)\s+(\w+);', multiLine: true).firstMatch(source)!;
+      expect(firstUniform.group(1), 'vec2');
+      expect(firstUniform.group(2), 'uSize');
+      // Convex lens bevel + coverage-masked premultiplied output.
+      expect(source, contains('1.0 - sqrt(max(0.0, 1.0 - e * e))'));
+      expect(source, contains('clamp(0.5 - sdf, 0.0, 1.0)'));
+      // impellerc: no early returns alongside samplers.
+      expect(RegExp(r'void main\(\)[\s\S]*\breturn\b').hasMatch(source), isFalse);
+    });
+
+    testWidgets('backdrop shader uniform layout matches the GLSL declaration', (tester) async {
+      final loaded = await tester.runAsync(LiquidGlassShader.preload);
+      expect(loaded, isTrue);
+      final shader = LiquidGlassShader.createBackdropShader(
+        physicalRect: const Rect.fromLTWH(30, 120, 600, 150),
+        dpr: 3,
+        physicalRadius: 2997,
+        tokens: GlassMaterialTokens.ceramic,
+        isDark: false,
+        tint: GlassMaterialTokens.ceramic.shaderTint,
+      );
+      expect(shader, isNotNull);
+      // 2 engine-bound (uSize) + 19 app floats: the last app float (uPressBoost)
+      // is writable, the next index is out of range.
+      shader!.setFloat(LiquidGlassShader.firstAppUniform + 18, 0);
+      expect(() => shader.setFloat(LiquidGlassShader.firstAppUniform + 19, 0), throwsA(anything));
+      shader.dispose();
+      // The test renderer is not Impeller: floating glass keeps the blur path.
+      expect(LiquidGlassShader.backdropSupported, isFalse);
+      await tester.pumpWidget(glassTestApp(home: _column(<Widget>[_surface(GlassTier.floating, label: 'lens')])));
+      expect(find.byType(BackdropFilter), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      LiquidGlassShader.debugReset();
+    });
+
+    test('glass tokens carry the liquid refraction parameters', () {
+      const light = GlassMaterialTokens.ceramic;
+      const dark = GlassMaterialTokens.obsidian;
+      expect(light.liquidSigma, 8);
+      expect(dark.liquidSigma, 9);
+      expect(light.liquidSigma, lessThan(light.floatingSigma));
+      expect(light.shaderTintStrong.a, greaterThan(light.shaderTint.a));
+      expect(dark.shaderTintStrong.a, greaterThan(dark.shaderTint.a));
+      expect(light.refractionStrength, closeTo(0.40, 1e-9));
+      expect(dark.refractionStrength, closeTo(0.44, 1e-9));
+      expect(light.rimWidthLogical, 14);
+    });
   });
 }
 
