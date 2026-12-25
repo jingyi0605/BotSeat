@@ -393,4 +393,14 @@ pub(crate) const BUILTIN_LOCALE_FILES: &[(&str, &str, &str)] = &[
         "zh-CN",
         include_str!("../../plugins/whatsapp/locales/zh-CN.json"),
     ),
+    (
+        "signal",
+        "en",
+        include_str!("../../plugins/signal/locales/en.json"),
+    ),
+    (
+        "signal",
+        "zh-CN",
+        include_str!("../../plugins/signal/locales/zh-CN.json"),
+    ),
 ];

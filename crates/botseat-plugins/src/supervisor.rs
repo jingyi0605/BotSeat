@@ -800,8 +800,8 @@ impl PersistentConnectorSupervisor {
                 }
             });
 
-            let init_timeout = if spec.plugin_key == "whatsapp" {
-                // Allow enough headroom if on-demand wacli/glibc download runs on first cold spawn.
+            let init_timeout = if matches!(spec.plugin_key.as_str(), "whatsapp" | "signal") {
+                // Allow enough headroom if on-demand runtime download/JVM boot runs on first cold spawn.
                 Duration::from_secs(150)
             } else {
                 Duration::from_secs(20)

@@ -1,0 +1,254 @@
+//! Pinned `AsamK/signal-cli v0.14.10` runtime asset descriptors and launch command resolution
+//! (`Spec 010.7`).
+//!
+//! Uses `ManagedRuntimeCache` for mandatory HTTPS + exact size + SHA-256 verification of the
+//! unmodified upstream `signal-cli`, Eclipse Temurin JRE 25, and optional Linux `libsignal_jni.so`
+//! archives. Also supports explicit `SIGNAL_CLI_PATH` overrides for tests and custom environments.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use botseat_core::CoreError;
+use serde::Deserialize;
+
+use crate::manifest::RuntimeAssetPin;
+use crate::package_cache::ManagedRuntimeCache;
+
+const RELEASE_JSON: &str = include_str!("../../../plugins/signal/release.json");
+
+pub const RECOMMENDED_SIGNAL_CLI_VERSION: &str = "0.14.10";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignalReleaseManifest {
+    runtime_version: String,
+    assets: Vec<RuntimeAssetPin>,
+}
+
+static SIGNAL_RELEASE: LazyLock<SignalReleaseManifest> = LazyLock::new(|| {
+    serde_json::from_str(RELEASE_JSON).expect("embedded signal release.json must be valid")
+});
+
+/// Return the pinned upstream `signal-cli` version string (`0.14.10`).
+pub fn recommended_signal_cli_version() -> &'static str {
+    &SIGNAL_RELEASE.runtime_version
+}
+
+/// Return the pinned `RuntimeAssetPin` list declared on the built-in `signal` plugin manifest.
+pub fn signal_runtime_assets() -> Vec<RuntimeAssetPin> {
+    SIGNAL_RELEASE.assets.clone()
+}
+
+/// Concrete launch specification for spawning `signal-cli jsonRpc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalLaunchSpec {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// Resolve how to execute `signal-cli` from environment variables or on-demand `ManagedRuntimeCache`.
+///
+/// Priority:
+/// 1. Explicit `SIGNAL_CLI_PATH` (must be an absolute path; used by tests and custom installs).
+/// 2. Pre-resolved `BOTSEAT_RUNTIME_SIGNAL_CLI` (+ optional `BOTSEAT_RUNTIME_JAVA` / `BOTSEAT_RUNTIME_LIBSIGNAL`).
+/// 3. On-demand download & SHA-256 verification via `ManagedRuntimeCache::from_state_root(state_root)`.
+pub async fn resolve_signal_launch_spec(
+    env_map: &BTreeMap<String, String>,
+    plugin_state_root: &Path,
+) -> Result<SignalLaunchSpec, CoreError> {
+    if let Some(custom) = env_map
+        .get("SIGNAL_CLI_PATH")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let path = PathBuf::from(custom);
+        if !path.is_absolute() {
+            return Err(CoreError::validation(
+                "signal_cli_path_invalid",
+                "SIGNAL_CLI_PATH must be an absolute executable path",
+            ));
+        }
+        let mut child_env = BTreeMap::new();
+        if let Some(jh) = env_map
+            .get("JAVA_HOME")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            child_env.insert("JAVA_HOME".to_owned(), jh.to_owned());
+        }
+        if let Some(lib_path) = env_map
+            .get("BOTSEAT_RUNTIME_LIBSIGNAL")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            && let Some(parent) = Path::new(lib_path).parent()
+        {
+            child_env.insert(
+                "JAVA_OPTS".to_owned(),
+                format!("-Djava.library.path={}", parent.display()),
+            );
+        }
+        return Ok(SignalLaunchSpec {
+            program: path,
+            prefix_args: Vec::new(),
+            env: child_env,
+        });
+    }
+
+    let mut signal_cli_path = env_map
+        .get("BOTSEAT_RUNTIME_SIGNAL_CLI")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut java_path = env_map
+        .get("BOTSEAT_RUNTIME_JAVA")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let mut libsignal_path = env_map
+        .get("BOTSEAT_RUNTIME_LIBSIGNAL")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if signal_cli_path.is_none() {
+        let cache = ManagedRuntimeCache::from_state_root(plugin_state_root);
+        let resolved = cache.resolve(&signal_runtime_assets()).await?;
+        signal_cli_path = resolved.get("BOTSEAT_RUNTIME_SIGNAL_CLI").cloned();
+        if java_path.is_none() {
+            java_path = resolved.get("BOTSEAT_RUNTIME_JAVA").cloned();
+        }
+        if libsignal_path.is_none() {
+            libsignal_path = resolved.get("BOTSEAT_RUNTIME_LIBSIGNAL").cloned();
+        }
+    }
+
+    let Some(cli_str) = signal_cli_path else {
+        return Err(CoreError::unavailable(
+            "signal_runtime_missing",
+            "Signal managed runtime is not available. Reconnect from plugin settings.",
+        ));
+    };
+    let cli_path = PathBuf::from(&cli_str);
+    if !cli_path.is_absolute() {
+        return Err(CoreError::validation(
+            "signal_cli_path_invalid",
+            "Resolved signal-cli path must be absolute",
+        ));
+    }
+
+    build_launch_spec_from_paths(
+        &cli_path,
+        java_path.as_deref().map(Path::new),
+        libsignal_path.as_deref().map(Path::new),
+        env_map.get("JAVA_HOME").map(String::as_str),
+    )
+}
+
+pub(crate) fn build_launch_spec_from_paths(
+    cli_path: &Path,
+    java_path: Option<&Path>,
+    libsignal_path: Option<&Path>,
+    explicit_java_home: Option<&str>,
+) -> Result<SignalLaunchSpec, CoreError> {
+    let mut child_env = BTreeMap::new();
+    let lib_dir = cli_path
+        .parent()
+        .and_then(Path::parent)
+        .map(|home| home.join("lib"));
+
+    if let Some(java_bin) = java_path {
+        if !java_bin.is_absolute() {
+            return Err(CoreError::validation(
+                "signal_java_path_invalid",
+                "Resolved Java executable path must be absolute",
+            ));
+        }
+        if let Some(java_home) = java_bin.parent().and_then(Path::parent) {
+            child_env.insert("JAVA_HOME".to_owned(), java_home.display().to_string());
+        }
+        if let Some(ref jars_dir) = lib_dir
+            && jars_dir.is_dir()
+        {
+            let mut prefix_args = vec!["--enable-native-access=ALL-UNNAMED".to_owned()];
+            if let Some(lib_so) = libsignal_path
+                && let Some(parent) = lib_so.parent()
+            {
+                prefix_args.push(format!("-Djava.library.path={}", parent.display()));
+            }
+            prefix_args.push("-classpath".to_owned());
+            prefix_args.push(format!("{}/*", jars_dir.display()));
+            prefix_args.push("org.asamk.signal.Main".to_owned());
+            return Ok(SignalLaunchSpec {
+                program: java_bin.to_path_buf(),
+                prefix_args,
+                env: child_env,
+            });
+        }
+    } else if let Some(jh) = explicit_java_home.map(str::trim).filter(|s| !s.is_empty()) {
+        child_env.insert("JAVA_HOME".to_owned(), jh.to_owned());
+    }
+
+    if let Some(lib_so) = libsignal_path
+        && let Some(parent) = lib_so.parent()
+    {
+        child_env.insert(
+            "JAVA_OPTS".to_owned(),
+            format!("-Djava.library.path={}", parent.display()),
+        );
+    }
+
+    Ok(SignalLaunchSpec {
+        program: cli_path.to_path_buf(),
+        prefix_args: Vec::new(),
+        env: child_env,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_release_pins_all_expected_assets_with_valid_sha256() {
+        assert_eq!(recommended_signal_cli_version(), "0.14.10");
+        let assets = signal_runtime_assets();
+        let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["SIGNAL_CLI", "JAVA", "LIBSIGNAL"]);
+        for asset in &assets {
+            assert!(!asset.sources.is_empty());
+            for (platform, src) in &asset.sources {
+                assert!(
+                    src.url.starts_with("https://"),
+                    "{} ({platform}) url must be https",
+                    asset.name
+                );
+                assert_eq!(
+                    src.sha256.len(),
+                    64,
+                    "{} ({platform}) sha256 must be 64 hex chars",
+                    asset.name
+                );
+                assert!(src.max_bytes > 0);
+            }
+        }
+        assert!(assets[2].optional);
+    }
+
+    #[tokio::test]
+    async fn custom_signal_cli_path_requires_absolute_path() {
+        let td = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "SIGNAL_CLI_PATH".to_owned(),
+            "relative/signal-cli".to_owned(),
+        );
+        assert!(resolve_signal_launch_spec(&env, td.path()).await.is_err());
+
+        env.insert(
+            "SIGNAL_CLI_PATH".to_owned(),
+            "/usr/local/bin/signal-cli".to_owned(),
+        );
+        let spec = resolve_signal_launch_spec(&env, td.path()).await.unwrap();
+        assert_eq!(spec.program, PathBuf::from("/usr/local/bin/signal-cli"));
+        assert!(spec.prefix_args.is_empty());
+    }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "Signal",
+  "description": "Link a personal Signal account by QR code, read collected messages, list contacts and groups, send idempotent text messages, retrieve small attachments, and wake routines on new messages.",
+  "setup": {
+    "title": "Link Signal Account",
+    "description": "Scan a QR code in Signal on your phone. BotSeat verifies and caches the required Signal runtime automatically.",
+    "instructions": "Open Signal on your phone, go to Settings → Linked Devices, and scan this QR code. Keep the QR code private.",
+    "steps": [
+      "Click Connect to prepare the verified Signal runtime and generate a local QR code.",
+      "Open Signal on your phone → Settings → Linked Devices and scan the QR code.",
+      "Only ordinary messages arriving while connected are collected; disappearing and view-once messages are excluded.",
+      "When removing this account from BotSeat, also unlink the device in Signal's Linked Devices settings."
+    ]
+  }
+}

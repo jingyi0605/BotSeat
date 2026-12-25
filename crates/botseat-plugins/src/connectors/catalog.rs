@@ -39,6 +39,7 @@ pub const ALL_NOTIFICATION_PLUGIN_KEYS: &[&str] = &[
 pub const ALL_BUILTIN_PLUGIN_KEYS: &[&str] = &[
     "wechat",
     "whatsapp",
+    "signal",
     "feishu-bot",
     "feishu-notify",
     "dingtalk-bot",
@@ -484,6 +485,102 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
             setup_fields: Vec::new(),
             upstream: None,
             runtime_assets: Vec::new(),
+        });
+    }
+
+    // 1c. Personal Signal (`signal` v1.0.0, `Spec 010.7`)
+    {
+        let sig_tools: Vec<PluginToolDef> = crate::connectors::signal::signal_tool_descriptors()
+            .into_iter()
+            .map(|d| PluginToolDef {
+                name: d.name,
+                description: d.description,
+                risk: d.risk.unwrap_or(ToolRisk::Read),
+                input_schema: d.input_schema,
+                read_only_hint: d.annotations.and_then(|a| a.read_only_hint),
+                host_only: d
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("hostOnly"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            })
+            .collect();
+        let mut sig_instructions_i18n = std::collections::BTreeMap::new();
+        sig_instructions_i18n.insert(
+            "zh-CN".to_owned(),
+            "在手机 Signal 中打开“设置 → 已关联设备”，然后扫描此二维码。请勿向他人泄露二维码。"
+                .to_owned(),
+        );
+        list.push(PluginManifest {
+            schema_version: 1,
+            key: "signal".to_owned(),
+            version: "1.0.0".to_owned(),
+            name: PluginLocalizedText {
+                en: "Signal".to_owned(),
+                zh_cn: Some("Signal".to_owned()),
+            },
+            description: PluginLocalizedText {
+                en: "Link a personal Signal account by QR code, read collected messages, list contacts and groups, send idempotent text messages, retrieve small attachments, and wake routines on new messages.".to_owned(),
+                zh_cn: Some("通过二维码关联个人 Signal 账号，读取连接后收集的普通消息、查询联系人与群组、按唯一请求 ID 幂等发送文本、读取小体积附件，并在收到新消息时自动唤醒机器人。".to_owned()),
+            },
+            components: vec![ComponentKind::Mcp, ComponentKind::Skills],
+            icon_data_url: None,
+            personal_mode_only: false,
+            author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
+            connections: vec![PluginConnectorDef {
+                id: "signal".to_owned(),
+                transport: ConnectorTransport::Stdio,
+                auth: ConnectorAuth::None,
+                endpoint: None,
+                command: Some("botseat-connector".to_owned()),
+                args: vec!["signal".to_owned()],
+                cwd: None,
+                env: std::collections::BTreeMap::new(),
+                persistent_state: true,
+                setup: Some(ConnectorSetupDef {
+                    fields: Vec::new(),
+                    instructions: Some(
+                        "Open Signal on your phone, go to Settings → Linked Devices, and scan this QR code. Keep the QR code private.".to_owned(),
+                    ),
+                    instructions_i18n: sig_instructions_i18n,
+                }),
+                tools: sig_tools,
+                events: Some(ConnectorEventsDef {
+                    source: PluginEventSourceKind::Plugin,
+                    poll_tool: "signal_poll_events".to_owned(),
+                    interval_seconds: None,
+                    long_poll: true,
+                }),
+                drafts: None,
+                notifications: None,
+                messaging: None,
+                device_link: Some(ConnectorDeviceLinkDef {
+                    start_tool: "start_link".to_owned(),
+                    finish_tool: "finish_link".to_owned(),
+                    status_tool: "signal_status".to_owned(),
+                    cancel_tool: "cancel_link".to_owned(),
+                    remove_tool: "remove_account".to_owned(),
+                    max_qr_refreshes: None,
+                }),
+                work_tracking: None,
+                storage: None,
+            }],
+            skills: vec![PluginSkillDef {
+                slug: "signal".to_owned(),
+                name: "signal".to_owned(),
+                description: Some(
+                    "Read collected Signal messages, list contacts and groups, send idempotent text messages, fetch small attachments, and wake routines on incoming Signal messages.".to_owned(),
+                ),
+                path: Some("skills/signal/SKILL.md".to_owned()),
+                content: Some(
+                    include_str!("../../plugins/signal/skills/signal/SKILL.md").to_owned(),
+                ),
+                agents: Vec::new(),
+            }],
+            setup_fields: Vec::new(),
+            upstream: None,
+            runtime_assets: crate::connectors::signal::signal_runtime_assets(),
         });
     }
 
@@ -3411,6 +3508,24 @@ pub fn builtin_plugin_package_files(
                 include_str!("../../plugins/whatsapp/skills/whatsapp-setup/SKILL.md").to_owned(),
             );
         }
+        "signal" => {
+            files.insert(
+                "NOTICE.md".to_owned(),
+                include_str!("../../plugins/signal/NOTICE.md").to_owned(),
+            );
+            files.insert(
+                "THIRD-PARTY-NOTICES.md".to_owned(),
+                include_str!("../../plugins/signal/THIRD-PARTY-NOTICES.md").to_owned(),
+            );
+            files.insert(
+                "release.json".to_owned(),
+                include_str!("../../plugins/signal/release.json").to_owned(),
+            );
+            files.insert(
+                "skills/signal/SKILL.md".to_owned(),
+                include_str!("../../plugins/signal/skills/signal/SKILL.md").to_owned(),
+            );
+        }
         _ => {}
     }
     files
@@ -3419,7 +3534,7 @@ pub fn builtin_plugin_package_files(
 /// Marketplace category of a plugin key; unknown keys fall back to `custom`.
 pub fn plugin_category(plugin_key: &str) -> &'static str {
     match plugin_key {
-        "wechat" | "whatsapp" | "feishu-bot" | "dingtalk-bot" => "messaging",
+        "wechat" | "whatsapp" | "signal" | "feishu-bot" | "dingtalk-bot" => "messaging",
         "email" | "notion" | "siyuan" | "dingtalk-workspace" | "google-calendar" => "office",
         key if ALL_NOTIFICATION_PLUGIN_KEYS.contains(&key) => "notification",
         "github" | "dsh-web" | "codex-host" | "t3-code" => "developer",

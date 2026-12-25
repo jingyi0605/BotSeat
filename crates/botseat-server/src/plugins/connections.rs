@@ -472,6 +472,11 @@ pub async fn connect_connection(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4().simple()));
+                    if conn.plugin_key == "signal" {
+                        let _ = transport
+                            .call_tool(&dl_def.finish_tool, json!({ "sessionId": sid }))
+                            .await;
+                    }
                     let now = Utc::now();
                     let dl_state = json!({
                         "status": "pending",
@@ -1168,7 +1173,7 @@ pub async fn test_connection(
                 let msg = if st.get("phase").and_then(Value::as_str) == Some("syncing")
                     || st.get("recovering").and_then(Value::as_bool) == Some(true)
                 {
-                    "WhatsApp is still syncing initial session state; please wait a moment and try again."
+                    "This account is still syncing initial session state; please wait a moment and try again."
                 } else {
                     "This account is not linked yet. Complete QR device pairing first."
                 };

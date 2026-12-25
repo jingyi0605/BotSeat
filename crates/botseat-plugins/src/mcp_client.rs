@@ -1239,7 +1239,7 @@ pub fn is_enterprise_whitelisted_persistent_connector(plugin_key: &str, command:
     cmd == "botseat-connector"
         && matches!(
             plugin_key,
-            "whatsapp" | "feishu-bot" | "dingtalk-bot" | "wechat"
+            "whatsapp" | "signal" | "feishu-bot" | "dingtalk-bot" | "wechat"
         )
 }
 

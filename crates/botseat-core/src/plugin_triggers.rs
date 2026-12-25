@@ -14,6 +14,7 @@ use crate::{CoreError, sha256_hex};
 pub const MAX_PLUGIN_TRIGGER_LIST_ITEMS: usize = 50;
 pub const MAX_PLUGIN_TRIGGER_ITEM_CHARS: usize = 200;
 pub const WHATSAPP_MESSAGE_RECEIVED_EVENT: &str = "message.received";
+pub const SIGNAL_MESSAGE_RECEIVED_EVENT: &str = "message.received";
 
 /// Compute the deterministic 24-hex-char account key (`SHA-256(connectionId)[..24]`)
 /// used for private per-account state directories and WhatsApp routine `accountKey` binding.
@@ -56,6 +57,44 @@ pub fn is_valid_whatsapp_direct_jid(raw: &str) -> bool {
         return false;
     }
     !local.is_empty() && local.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validate a 24-character lowercase hex personal-account `accountKey` (WhatsApp / Signal).
+pub fn is_valid_plugin_account_key(raw: &str) -> bool {
+    is_valid_whatsapp_account_key(raw)
+}
+
+/// Validate a Signal chat identifier (`contact:<id>` or `group:<id>`, ≤200 chars, no whitespace/control chars).
+pub fn is_valid_signal_chat_id(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().count() > MAX_PLUGIN_TRIGGER_ITEM_CHARS {
+        return false;
+    }
+    let Some(rest) = raw
+        .strip_prefix("contact:")
+        .or_else(|| raw.strip_prefix("group:"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Normalize a Signal actor identifier by stripping an optional `contact:` prefix.
+pub fn normalize_signal_actor(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("contact:").unwrap_or(trimmed)
+}
+
+/// Validate a Signal contact sender identifier (ACI, E.164 phone number, or `contact:<id>`,
+/// rejecting `group:` prefixes, whitespace, and control characters).
+pub fn is_valid_signal_actor(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.chars().count() > MAX_PLUGIN_TRIGGER_ITEM_CHARS
+        || raw.starts_with("group:")
+    {
+        return false;
+    }
+    let core = normalize_signal_actor(raw);
+    !core.is_empty() && !core.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// Canonical `type = "plugin"` routine trigger configuration.
@@ -114,6 +153,11 @@ pub fn validate_plugin_event_trigger(cfg: &PluginEventTriggerConfig) -> Result<(
         .as_deref()
         .map(str::trim)
         .is_some_and(|p| p == "whatsapp");
+    let is_signal = cfg
+        .plugin
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| p == "signal");
 
     if is_whatsapp {
         let Some(ak) = cfg.account_key.as_deref().map(str::trim) else {
@@ -171,10 +215,68 @@ pub fn validate_plugin_event_trigger(cfg: &PluginEventTriggerConfig) -> Result<(
         return Ok(());
     }
 
+    if is_signal {
+        let Some(ak) = cfg.account_key.as_deref().map(str::trim) else {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Signal event trigger requires accountKey from connection_status.subscriptionAccountKey",
+            ));
+        };
+        if !is_valid_plugin_account_key(ak) {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Signal accountKey must be a 24-character lowercase hex identifier",
+            ));
+        }
+        if cfg.events.is_empty()
+            || !cfg
+                .events
+                .iter()
+                .all(|e| e.trim() == SIGNAL_MESSAGE_RECEIVED_EVENT)
+        {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Signal event trigger requires events: [\"message.received\"]",
+            ));
+        }
+        for rid in &cfg.resource_ids {
+            if !is_valid_signal_chat_id(rid.trim()) {
+                return Err(CoreError::validation(
+                    "invalid_plugin_trigger",
+                    format!(
+                        "Invalid Signal chat ID '{rid}' in resourceIds (expected contact:<id> or group:<id>)"
+                    ),
+                ));
+            }
+        }
+        for actor in &cfg.actors {
+            if !is_valid_signal_actor(actor.trim()) {
+                return Err(CoreError::validation(
+                    "invalid_plugin_trigger",
+                    format!("Invalid Signal contact identifier '{actor}' in actors"),
+                ));
+            }
+        }
+        if cfg.all_messages {
+            if !cfg.resource_ids.is_empty() || !cfg.actors.is_empty() {
+                return Err(CoreError::validation(
+                    "invalid_plugin_trigger",
+                    "Signal allMessages: true cannot be combined with resourceIds or actors",
+                ));
+            }
+        } else if cfg.resource_ids.is_empty() && cfg.actors.is_empty() {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Signal event trigger must specify resourceIds, actors, or allMessages: true",
+            ));
+        }
+        return Ok(());
+    }
+
     if cfg.all_messages {
         return Err(CoreError::validation(
             "invalid_plugin_trigger",
-            "allMessages is only supported for scoped WhatsApp account triggers",
+            "allMessages is only supported for scoped WhatsApp or Signal account triggers",
         ));
     }
     if cfg.resource_ids.is_empty() && cfg.actors.is_empty() {
@@ -231,9 +333,10 @@ pub fn matches_plugin_event_trigger(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // WhatsApp events strictly require explicit `plugin: "whatsapp"` and matching `accountKey`.
-    if ev.plugin_key == "whatsapp" {
-        if trigger_plugin != Some("whatsapp") {
+    // Personal-account messaging plugins (WhatsApp, Signal) strictly require explicit `plugin`
+    // and matching `accountKey` so events never leak across accounts or generic triggers.
+    if matches!(ev.plugin_key, "whatsapp" | "signal") {
+        if trigger_plugin != Some(ev.plugin_key) {
             return false;
         }
         let Some(expected_ak) = cfg.account_key.as_deref().map(str::trim) else {
@@ -280,19 +383,28 @@ pub fn matches_plugin_event_trigger(
     {
         return false;
     }
-    if !cfg.actors.is_empty()
-        && !ev
-            .actor
-            .is_some_and(|a| cfg.actors.iter().any(|x| x.trim() == a))
-    {
-        return false;
+    if !cfg.actors.is_empty() {
+        let actor_matches = if ev.plugin_key == "signal" {
+            ev.actor.is_some_and(|a| {
+                let norm_ev = normalize_signal_actor(a);
+                cfg.actors
+                    .iter()
+                    .any(|x| normalize_signal_actor(x) == norm_ev)
+            })
+        } else {
+            ev.actor
+                .is_some_and(|a| cfg.actors.iter().any(|x| x.trim() == a))
+        };
+        if !actor_matches {
+            return false;
+        }
     }
 
     true
 }
 
 /// Sanitize a routine's `trigger_config` for enterprise handover export (`FP-080`):
-/// removes predecessor personal WhatsApp `accountKey` and marks `requiresRebind = true`
+/// removes predecessor personal WhatsApp / Signal `accountKey` and marks `requiresRebind = true`
 /// so personal-account bindings never cross handover boundaries.
 pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
     match trigger_cfg {
@@ -313,7 +425,10 @@ pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
                 );
             }
             if out.get("type").and_then(Value::as_str) == Some("plugin")
-                && out.get("plugin").and_then(Value::as_str) == Some("whatsapp")
+                && out
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| matches!(p, "whatsapp" | "signal"))
             {
                 out.remove("accountKey");
                 out.insert("requiresRebind".to_owned(), Value::Bool(true));
@@ -581,5 +696,110 @@ mod tests {
         assert!(listeners[0].get("accountKey").is_none());
         assert_eq!(listeners[0]["requiresRebind"], json!(true));
         assert_eq!(listeners[1]["plugin"], json!("home-assistant"));
+    }
+
+    #[test]
+    fn signal_trigger_validation_matching_and_handover_sanitization() {
+        let ak1 = plugin_account_key("sig-conn-1");
+        let ak2 = plugin_account_key("sig-conn-2");
+        let alice_aci = "11111111-2222-3333-4444-555555555555";
+        let grp_id = "group:abcDEF123==";
+
+        let by_group = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![grp_id.to_owned()],
+            actors: vec![],
+            events: vec!["message.received".to_owned()],
+            all_messages: false,
+        };
+        assert!(validate_plugin_event_trigger(&by_group).is_ok());
+
+        let by_contact = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![],
+            actors: vec![format!("contact:{alice_aci}")],
+            events: vec!["message.received".to_owned()],
+            all_messages: false,
+        };
+        assert!(validate_plugin_event_trigger(&by_contact).is_ok());
+
+        let whole_account = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![],
+            actors: vec![],
+            events: vec!["message.received".to_owned()],
+            all_messages: true,
+        };
+        assert!(validate_plugin_event_trigger(&whole_account).is_ok());
+
+        // Reject invalid resourceId without contact:/group: prefix
+        let bad_res = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![alice_aci.to_owned()],
+            actors: vec![],
+            events: vec!["message.received".to_owned()],
+            all_messages: false,
+        };
+        assert!(validate_plugin_event_trigger(&bad_res).is_err());
+
+        // Reject group: prefix in actors
+        let bad_actor = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![],
+            actors: vec![grp_id.to_owned()],
+            events: vec!["message.received".to_owned()],
+            all_messages: false,
+        };
+        assert!(validate_plugin_event_trigger(&bad_actor).is_err());
+
+        // Reject allMessages combined with actors
+        let bad_combo = PluginEventTriggerConfig {
+            plugin: Some("signal".to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![],
+            actors: vec![alice_aci.to_owned()],
+            events: vec!["message.received".to_owned()],
+            all_messages: true,
+        };
+        assert!(validate_plugin_event_trigger(&bad_combo).is_err());
+
+        // Matching normalizes optional contact: prefix on actor & enforces account isolation
+        assert!(matches_plugin_event_trigger(
+            &by_contact,
+            &PluginEventMatchInput {
+                plugin_key: "signal",
+                account_key: Some(&ak1),
+                event_type: "message.received",
+                resource_id: Some(grp_id),
+                actor: Some(alice_aci),
+            }
+        ));
+        assert!(!matches_plugin_event_trigger(
+            &by_contact,
+            &PluginEventMatchInput {
+                plugin_key: "signal",
+                account_key: Some(&ak2),
+                event_type: "message.received",
+                resource_id: Some(grp_id),
+                actor: Some(alice_aci),
+            }
+        ));
+
+        // Handover sanitization strips Signal accountKey & marks requiresRebind
+        let raw = json!({
+            "type": "plugin",
+            "plugin": "signal",
+            "accountKey": ak1,
+            "events": ["message.received"],
+            "allMessages": true
+        });
+        let sanitized = sanitize_whatsapp_handover_trigger(&raw);
+        assert!(sanitized.get("accountKey").is_none());
+        assert_eq!(sanitized["requiresRebind"], json!(true));
     }
 }
