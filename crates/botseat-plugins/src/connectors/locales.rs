@@ -314,6 +314,16 @@ pub(crate) const BUILTIN_LOCALE_FILES: &[(&str, &str, &str)] = &[
         include_str!("../../plugins/siyuan/locales/zh-CN.json"),
     ),
     (
+        "slack-stealth",
+        "en",
+        include_str!("../../plugins/slack-stealth/locales/en.json"),
+    ),
+    (
+        "slack-stealth",
+        "zh-CN",
+        include_str!("../../plugins/slack-stealth/locales/zh-CN.json"),
+    ),
+    (
         "smb-nas",
         "en",
         include_str!("../../plugins/smb-nas/locales/en.json"),

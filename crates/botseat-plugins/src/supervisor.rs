@@ -532,10 +532,10 @@ impl PersistentConnectorSupervisor {
             {
                 let mut guard = managed.inner.lock().await;
                 guard.spec = spec.clone();
-                guard.auto_start = true;
+                guard.auto_start = spec.persist_auto_start;
                 guard.stopping = false;
                 guard.last_error = None;
-                write_supervisor_record(&state_dir, spec, true)?;
+                write_supervisor_record(&state_dir, spec, spec.persist_auto_start)?;
             }
 
             self.spawn_and_initialize(&managed).await?;
@@ -565,6 +565,11 @@ impl PersistentConnectorSupervisor {
                 }
             }
             for (k, v) in &spec.env {
+                if !is_forbidden_plugin_env_key(k) {
+                    cmd.env(k, v);
+                }
+            }
+            for (k, v) in &spec.secret_env {
                 if !is_forbidden_plugin_env_key(k) {
                     cmd.env(k, v);
                 }
@@ -670,10 +675,13 @@ impl PersistentConnectorSupervisor {
 
             if let Some(err_stream) = stderr {
                 let managed_err = Arc::clone(managed);
+                let secret_vals: Vec<String> = spec.secret_env.values().cloned().collect();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(err_stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let safe: String = line.chars().take(240).collect();
+                        let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+                        let redacted = crate::redactor::redact_text(&line, &refs);
+                        let safe: String = redacted.chars().take(240).collect();
                         let mut guard = managed_err.inner.lock().await;
                         if guard.diag_lines.len() >= MAX_DIAG_LINES {
                             guard.diag_lines.pop_front();
@@ -1175,7 +1183,9 @@ fn spec_changed(a: &PersistentConnectorSpec, b: &PersistentConnectorSpec) -> boo
         || a.command != b.command
         || a.args != b.args
         || a.env != b.env
+        || a.secret_env != b.secret_env
         || a.media_root != b.media_root
+        || a.persist_auto_start != b.persist_auto_start
 }
 
 fn resolve_connector_command_and_args(raw: &str, args: &[String]) -> (String, Vec<String>) {
@@ -1440,8 +1450,10 @@ for line in sys.stdin:
             command: "python3".to_owned(),
             args: vec![script.display().to_string()],
             env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
             runtime_generation: 1,
             media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: true,
         };
 
         // 1. Single long-lived process reused across calls + zero secret env leakage
@@ -1513,5 +1525,102 @@ for line in sys.stdin:
         let st_removed = sup2.status(&spec.connection_id, "whatsapp").await.unwrap();
         assert!(!st_removed.running);
         assert!(!st_removed.state_dir_exists);
+    }
+
+    #[tokio::test]
+    async fn supervisor_passes_secret_env_in_memory_without_persisting_to_supervisor_json() {
+        let td = tempfile::tempdir().unwrap();
+        let state_dir = td.path().join("plugin-state");
+        let media_dir = td.path().join("plugin-media");
+        let script = td.path().join("secret-check-connector.py");
+        let code = r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        sys.stderr.write(f"debug leak test {os.environ.get('SLACK_MCP_XOXC_TOKEN', '')}\n")
+        sys.stderr.flush()
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
+    elif method == "tools/call":
+        has_xoxc = os.environ.get("SLACK_MCP_XOXC_TOKEN", "").startswith("xoxc-")
+        has_xoxd = os.environ.get("SLACK_MCP_XOXD_TOKEN", "").startswith("xoxd-")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"ok:{has_xoxc}:{has_xoxd}:{os.getpid()}"}], "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": []}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sup = Arc::new(
+            PersistentConnectorSupervisor::new(state_dir.clone(), media_dir.clone()).unwrap(),
+        );
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert(
+            "SLACK_MCP_XOXC_TOKEN".to_owned(),
+            "xoxc-memory-only-token-123".to_owned(),
+        );
+        secret_env.insert(
+            "SLACK_MCP_XOXD_TOKEN".to_owned(),
+            "xoxd-memory-only-cookie-456".to_owned(),
+        );
+        let mut spec = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000088".to_owned(),
+            plugin_key: "slack-stealth".to_owned(),
+            command: "python3".to_owned(),
+            args: vec![script.display().to_string()],
+            env: BTreeMap::new(),
+            secret_env,
+            runtime_generation: 1,
+            media_root: Some(media_dir.display().to_string()),
+            persist_auto_start: false,
+        };
+
+        let transport = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec.clone(),
+            Duration::from_secs(5),
+        );
+        let r1 = transport.call_tool("check", json!({})).await.unwrap();
+        let text1 = r1.content[0]["text"].as_str().unwrap().to_owned();
+        assert!(text1.starts_with("ok:True:True:"));
+
+        // Verify supervisor.json on disk contains ZERO secret values and autoStart=false
+        let (_, acct_dir) = sup
+            .account_state_dir("slack-stealth", &spec.connection_id)
+            .unwrap();
+        let raw_sup_json = fs::read_to_string(acct_dir.join("supervisor.json")).unwrap();
+        assert!(!raw_sup_json.contains("xoxc-memory-only-token-123"));
+        assert!(!raw_sup_json.contains("xoxd-memory-only-cookie-456"));
+        assert!(raw_sup_json.contains("\"autoStart\": false"));
+
+        // Rotating secret_env cleanly restarts the child process
+        spec.secret_env.insert(
+            "SLACK_MCP_XOXC_TOKEN".to_owned(),
+            "xoxc-rotated-token-789".to_owned(),
+        );
+        let transport2 = SupervisedConnectorTransport::new(
+            Arc::clone(&sup),
+            spec.clone(),
+            Duration::from_secs(5),
+        );
+        let r2 = transport2.call_tool("check", json!({})).await.unwrap();
+        let text2 = r2.content[0]["text"].as_str().unwrap().to_owned();
+        assert!(text2.starts_with("ok:True:True:"));
+        assert_ne!(text1, text2);
+
+        sup.stop_all().await;
     }
 }

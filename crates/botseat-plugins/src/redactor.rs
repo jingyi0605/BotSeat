@@ -10,8 +10,12 @@ static QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)([?&](?:code|token|access_token|refresh_token|api_key|apikey|key|secret|password|sig|sign|signature)=)[^&\s#]+").unwrap()
 });
 static KEY_VALUE_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)("(?:password|secret|token|api_key|apikey|access_token|refresh_token|client_secret|master_password|authorization|code)"\s*:\s*")[^"]+""#).unwrap()
+    Regex::new(r#"(?i)("(?:password|secret|token|api_key|apikey|access_token|refresh_token|client_secret|master_password|authorization|code|cookie)"\s*:\s*")[^"]+""#).unwrap()
 });
+static SLACK_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bxox[a-z]-[A-Za-z0-9\-_%/.+=]{6,}").unwrap());
+static SLACK_D_COOKIE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\bd=)[^\s;&'\x22]+").unwrap());
 
 /// Fixed mask string required by Spec 010 for exported custom MCP secrets.
 pub const MASKED_SECRET_VALUE: &str = "********";
@@ -31,6 +35,10 @@ pub fn redact_text(input: &str, known_secrets: &[&str]) -> String {
         .into_owned();
     out = KEY_VALUE_SECRET_RE
         .replace_all(&out, "${1}[REDACTED]\"")
+        .into_owned();
+    out = SLACK_TOKEN_RE.replace_all(&out, "[REDACTED]").into_owned();
+    out = SLACK_D_COOKIE_RE
+        .replace_all(&out, "${1}[REDACTED]")
         .into_owned();
     out
 }
@@ -81,6 +89,15 @@ mod tests {
         );
         assert!(!direct.contains("my-super-secret-value"));
         assert!(direct.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_slack_session_tokens_and_d_cookies() {
+        let raw = "Slack auth failed for xoxc-1234567890-abcdef123456 with Cookie: d=xoxd-9876543210%2Fsecret; path=/";
+        let redacted = redact_text(raw, &[]);
+        assert!(!redacted.contains("xoxc-1234567890"));
+        assert!(!redacted.contains("xoxd-9876543210"));
+        assert!(redacted.contains("[REDACTED]"));
     }
 
     #[test]

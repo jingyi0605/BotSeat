@@ -14,6 +14,7 @@ pub mod notify_shared;
 pub mod onepassword;
 pub mod productivity;
 pub mod siyuan;
+pub mod slack;
 pub mod whatsapp;
 
 pub use bitwarden::{

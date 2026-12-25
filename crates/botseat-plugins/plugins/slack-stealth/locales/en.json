@@ -1,0 +1,26 @@
+{
+  "setup": {
+    "instructions": "Connect your personal Slack workspace with one-click import from this computer's Chrome (requires your explicit approval) or paste your browser token (xoxc-) and d session cookie (xoxd-) below. Never share tokens in chat.",
+    "fields": {
+      "SLACK_BROWSER_TOKEN": {
+        "label": "Slack browser token (xoxc-)",
+        "description": "Personal workspace browser token starting with xoxc-. Stored encrypted and never logged.",
+        "placeholder": "xoxc-..."
+      },
+      "SLACK_SESSION_COOKIE": {
+        "label": "Slack session cookie (xoxd-)",
+        "description": "Value of Slack's HttpOnly d cookie starting with xoxd-. Stored encrypted and never logged.",
+        "placeholder": "xoxd-..."
+      },
+      "SLACK_READ_ONLY": {
+        "label": "Read-only mode",
+        "description": "Enable to allow only reading channels, threads, users, search, and incoming message wake while disabling sending messages and reactions."
+      },
+      "SLACK_WATCH_POLL_SECONDS": {
+        "label": "Fallback poll interval (seconds)",
+        "description": "Polling cadence (5–120s, default 15s) used automatically when a workspace disables Slack RTM WebSocket.",
+        "placeholder": "15"
+      }
+    }
+  }
+}

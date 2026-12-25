@@ -233,11 +233,15 @@ impl PluginEventPoller {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let cursor_arg: Value = match current_cursor.as_deref() {
-            Some(s) if plugin_key == "whatsapp" => s
-                .trim()
-                .parse::<u64>()
-                .map(|n| Value::Number(n.into()))
-                .unwrap_or(Value::Null),
+            Some(s)
+                if plugin_key == "whatsapp"
+                    || plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY =>
+            {
+                s.trim()
+                    .parse::<u64>()
+                    .map(|n| Value::Number(n.into()))
+                    .unwrap_or(Value::Null)
+            }
             Some(s) if s.trim_start().starts_with('{') => {
                 serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.to_owned()))
             }
@@ -259,7 +263,9 @@ impl PluginEventPoller {
             .map(|s| s.trim().to_ascii_lowercase());
         let authoritative_account_key = plugin_account_key(&connection_id.to_string());
 
-        let poll_args = if plugin_key == "whatsapp" {
+        let poll_args = if plugin_key == "whatsapp"
+            || plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+        {
             json!({
                 "cursor": cursor_arg,
                 "waitSeconds": wait_seconds.min(20),
@@ -277,6 +283,25 @@ impl PluginEventPoller {
         let batch: PluginEventBatch = match call_res {
             Ok(res) => {
                 let batch_val = parse_mcp_call_json_content(&res);
+                if plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+                    && (res.is_error
+                        || batch_val
+                            .get("sessionExpired")
+                            .and_then(Value::as_bool)
+                            == Some(true))
+                {
+                    let reason = batch_val
+                        .get("errorCode")
+                        .or_else(|| batch_val.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("invalid_auth");
+                    return Err(CoreError::unauthorized(
+                        "slack_session_expired",
+                        format!(
+                            "Slack session expired ({reason}). Reconnect in Plugin Settings."
+                        ),
+                    ));
+                }
                 let mut parsed: PluginEventBatch =
                     serde_json::from_value(batch_val).map_err(|e| {
                         CoreError::unavailable(
@@ -310,8 +335,10 @@ impl PluginEventPoller {
 
         // Load enabled event routines with their latest subscription revision creation timestamp
         // (for Spec 005.5 / Spec 010.5 pre-subscription backlog watermark filtering).
-        // Fail closed for WhatsApp when `ownerUserId` is missing so no event ever crosses owners.
-        let routine_rows = if plugin_key == "whatsapp" && conn_owner.is_none() {
+        // Fail closed for personal-account connectors (WhatsApp / Slack) when `ownerUserId` is missing.
+        let is_scoped_personal_connector = plugin_key == "whatsapp"
+            || plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY;
+        let routine_rows = if is_scoped_personal_connector && conn_owner.is_none() {
             Vec::new()
         } else {
             sqlx::query(
@@ -398,9 +425,9 @@ impl PluginEventPoller {
                 let subscription_since: Option<DateTime<Utc>> =
                     r.try_get("subscription_since").unwrap_or(None);
 
-                // Spec 005.5 Req 3.2: do not fire a WhatsApp routine for older queued events
-                // that arrived before the current subscription revision was created.
-                if plugin_key == "whatsapp"
+                // Spec 005.5 / Spec 010.5 / Spec 010.8: do not fire personal WhatsApp or Slack
+                // routines for older queued events that arrived before the current subscription revision.
+                if is_scoped_personal_connector
                     && let (Some(ev_ts), Some(sub_since)) = (event_received_at, subscription_since)
                     && ev_ts < sub_since
                 {

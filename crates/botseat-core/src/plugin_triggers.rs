@@ -14,6 +14,8 @@ use crate::{CoreError, sha256_hex};
 pub const MAX_PLUGIN_TRIGGER_LIST_ITEMS: usize = 50;
 pub const MAX_PLUGIN_TRIGGER_ITEM_CHARS: usize = 200;
 pub const WHATSAPP_MESSAGE_RECEIVED_EVENT: &str = "message.received";
+pub const SLACK_STEALTH_PLUGIN_KEY: &str = "slack-stealth";
+pub const SLACK_MESSAGE_RECEIVED_EVENT: &str = "message.received";
 
 /// Compute the deterministic 24-hex-char account key (`SHA-256(connectionId)[..24]`)
 /// used for private per-account state directories and WhatsApp routine `accountKey` binding.
@@ -56,6 +58,27 @@ pub fn is_valid_whatsapp_direct_jid(raw: &str) -> bool {
         return false;
     }
     !local.is_empty() && local.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validate a Slack channel or DM ID (`^[CGD][A-Z0-9]{7,20}$`):
+/// `C...` public channel, `G...` private channel/mpim, `D...` direct message (DM).
+pub fn is_valid_slack_channel_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (8..=21).contains(&bytes.len())
+        && matches!(bytes[0], b'C' | b'G' | b'D')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Validate a Slack user ID (`^[UW][A-Z0-9]{7,20}$`).
+pub fn is_valid_slack_user_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (8..=21).contains(&bytes.len())
+        && matches!(bytes[0], b'U' | b'W')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// Canonical `type = "plugin"` routine trigger configuration.
@@ -171,10 +194,74 @@ pub fn validate_plugin_event_trigger(cfg: &PluginEventTriggerConfig) -> Result<(
         return Ok(());
     }
 
+    let is_slack = cfg
+        .plugin
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| p == SLACK_STEALTH_PLUGIN_KEY);
+
+    if is_slack {
+        let Some(ak) = cfg.account_key.as_deref().map(str::trim) else {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Slack event trigger requires accountKey from connection_status.subscription_account_key",
+            ));
+        };
+        if !is_valid_whatsapp_account_key(ak) {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Slack accountKey must be a 24-character lowercase hex identifier",
+            ));
+        }
+        if cfg.events.is_empty()
+            || !cfg
+                .events
+                .iter()
+                .all(|e| e.trim() == SLACK_MESSAGE_RECEIVED_EVENT)
+        {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Slack event trigger requires events: [\"message.received\"]",
+            ));
+        }
+        for rid in &cfg.resource_ids {
+            if !is_valid_slack_channel_id(rid.trim()) {
+                return Err(CoreError::validation(
+                    "invalid_plugin_trigger",
+                    format!(
+                        "Invalid Slack channel or DM ID '{rid}' in resourceIds (expected C/G/D prefix)"
+                    ),
+                ));
+            }
+        }
+        for actor in &cfg.actors {
+            if !is_valid_slack_user_id(actor.trim()) {
+                return Err(CoreError::validation(
+                    "invalid_plugin_trigger",
+                    format!("Invalid Slack user ID '{actor}' in actors (expected U/W prefix)"),
+                ));
+            }
+        }
+        if cfg.all_messages {
+            if !cfg.resource_ids.is_empty() || !cfg.actors.is_empty() {
+                return Err(CoreError::validation(
+                    "invalid_plugin_trigger",
+                    "Slack allMessages: true cannot be combined with resourceIds or actors",
+                ));
+            }
+        } else if cfg.resource_ids.is_empty() && cfg.actors.is_empty() {
+            return Err(CoreError::validation(
+                "invalid_plugin_trigger",
+                "Slack event trigger must specify resourceIds, actors, or allMessages: true",
+            ));
+        }
+        return Ok(());
+    }
+
     if cfg.all_messages {
         return Err(CoreError::validation(
             "invalid_plugin_trigger",
-            "allMessages is only supported for scoped WhatsApp account triggers",
+            "allMessages is only supported for scoped WhatsApp or Slack account triggers",
         ));
     }
     if cfg.resource_ids.is_empty() && cfg.actors.is_empty() {
@@ -231,9 +318,9 @@ pub fn matches_plugin_event_trigger(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // WhatsApp events strictly require explicit `plugin: "whatsapp"` and matching `accountKey`.
-    if ev.plugin_key == "whatsapp" {
-        if trigger_plugin != Some("whatsapp") {
+    // WhatsApp and Slack personal-account events strictly require explicit plugin and matching `accountKey`.
+    if ev.plugin_key == "whatsapp" || ev.plugin_key == SLACK_STEALTH_PLUGIN_KEY {
+        if trigger_plugin != Some(ev.plugin_key) {
             return false;
         }
         let Some(expected_ak) = cfg.account_key.as_deref().map(str::trim) else {
@@ -292,14 +379,14 @@ pub fn matches_plugin_event_trigger(
 }
 
 /// Sanitize a routine's `trigger_config` for enterprise handover export (`FP-080`):
-/// removes predecessor personal WhatsApp `accountKey` and marks `requiresRebind = true`
+/// removes predecessor personal WhatsApp / Slack `accountKey` and marks `requiresRebind = true`
 /// so personal-account bindings never cross handover boundaries.
-pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
+pub fn sanitize_personal_account_handover_trigger(trigger_cfg: &Value) -> Value {
     match trigger_cfg {
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(sanitize_whatsapp_handover_trigger)
+                .map(sanitize_personal_account_handover_trigger)
                 .collect(),
         ),
         Value::Object(map) => {
@@ -309,11 +396,14 @@ pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
             {
                 out.insert(
                     "listeners".to_owned(),
-                    sanitize_whatsapp_handover_trigger(listeners),
+                    sanitize_personal_account_handover_trigger(listeners),
                 );
             }
             if out.get("type").and_then(Value::as_str) == Some("plugin")
-                && out.get("plugin").and_then(Value::as_str) == Some("whatsapp")
+                && matches!(
+                    out.get("plugin").and_then(Value::as_str),
+                    Some("whatsapp" | SLACK_STEALTH_PLUGIN_KEY)
+                )
             {
                 out.remove("accountKey");
                 out.insert("requiresRebind".to_owned(), Value::Bool(true));
@@ -324,9 +414,14 @@ pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
     }
 }
 
+/// Backward-compatible alias for `sanitize_personal_account_handover_trigger`.
+pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
+    sanitize_personal_account_handover_trigger(trigger_cfg)
+}
+
 /// Contract for supervising one persistent `stdio` MCP connector per connection inside
 /// `botseat-worker` / `botseat-daemon` (zero `botseat-computer` dependency).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistentConnectorSpec {
     pub connection_id: String,
@@ -336,14 +431,45 @@ pub struct PersistentConnectorSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Ephemeral runtime secrets passed ONLY in-memory to the child process's `env_clear()`
+    /// environment. NEVER serialized to `supervisor.json`, NEVER returned by status endpoints,
+    /// and always redacted in `Debug` output.
+    #[serde(skip)]
+    pub secret_env: BTreeMap<String, String>,
     #[serde(default = "default_runtime_generation")]
     pub runtime_generation: u64,
     #[serde(default)]
     pub media_root: Option<String>,
+    /// Whether `restore_persisted()` may auto-start this connector on daemon boot without
+    /// database secret decryption (`true` for WhatsApp; `false` for secret-bearing connectors
+    /// such as `slack-stealth` which are restored by `LongPollSupervisor` from PG17).
+    #[serde(default = "default_persist_auto_start")]
+    pub persist_auto_start: bool,
+}
+
+impl std::fmt::Debug for PersistentConnectorSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_keys: Vec<&str> = self.secret_env.keys().map(String::as_str).collect();
+        f.debug_struct("PersistentConnectorSpec")
+            .field("connection_id", &self.connection_id)
+            .field("plugin_key", &self.plugin_key)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &self.env)
+            .field("secret_env_keys", &redacted_keys)
+            .field("runtime_generation", &self.runtime_generation)
+            .field("media_root", &self.media_root)
+            .field("persist_auto_start", &self.persist_auto_start)
+            .finish()
+    }
 }
 
 fn default_runtime_generation() -> u64 {
     1
+}
+
+fn default_persist_auto_start() -> bool {
+    true
 }
 
 /// Request payload for `POST /v1/connectors/list-tools`.
@@ -581,5 +707,152 @@ mod tests {
         assert!(listeners[0].get("accountKey").is_none());
         assert_eq!(listeners[0]["requiresRebind"], json!(true));
         assert_eq!(listeners[1]["plugin"], json!("home-assistant"));
+    }
+
+    #[test]
+    fn slack_trigger_validation_matching_and_handover_sanitization() {
+        let ak1 = plugin_account_key("slack-conn-1");
+        let ak2 = plugin_account_key("slack-conn-2");
+
+        // 1. Channel wake
+        let by_channel = PluginEventTriggerConfig {
+            plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec!["C0123456789".to_owned()],
+            actors: vec![],
+            events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+            all_messages: false,
+        };
+        assert!(validate_plugin_event_trigger(&by_channel).is_ok());
+
+        // 2. DM wake
+        let by_dm = PluginEventTriggerConfig {
+            plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec!["D0987654321".to_owned()],
+            actors: vec![],
+            events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+            all_messages: false,
+        };
+        assert!(validate_plugin_event_trigger(&by_dm).is_ok());
+
+        // 3. Whole workspace wake
+        let whole_ws = PluginEventTriggerConfig {
+            plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec![],
+            actors: vec![],
+            events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+            all_messages: true,
+        };
+        assert!(validate_plugin_event_trigger(&whole_ws).is_ok());
+
+        // 4. Reject invalid channel ID & invalid actor ID & combo with allMessages
+        assert!(
+            validate_plugin_event_trigger(&PluginEventTriggerConfig {
+                plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+                account_key: Some(ak1.clone()),
+                resource_ids: vec!["not-a-channel".to_owned()],
+                actors: vec![],
+                events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+                all_messages: false,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_plugin_event_trigger(&PluginEventTriggerConfig {
+                plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+                account_key: Some(ak1.clone()),
+                resource_ids: vec![],
+                actors: vec!["C0123456789".to_owned()],
+                events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+                all_messages: false,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_plugin_event_trigger(&PluginEventTriggerConfig {
+                plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+                account_key: Some(ak1.clone()),
+                resource_ids: vec!["C0123456789".to_owned()],
+                actors: vec![],
+                events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+                all_messages: true,
+            })
+            .is_err()
+        );
+
+        // 5. AND semantics + account isolation
+        let channel_and_user = PluginEventTriggerConfig {
+            plugin: Some(SLACK_STEALTH_PLUGIN_KEY.to_owned()),
+            account_key: Some(ak1.clone()),
+            resource_ids: vec!["C0123456789".to_owned()],
+            actors: vec!["U0123456789".to_owned()],
+            events: vec![SLACK_MESSAGE_RECEIVED_EVENT.to_owned()],
+            all_messages: false,
+        };
+        assert!(matches_plugin_event_trigger(
+            &channel_and_user,
+            &PluginEventMatchInput {
+                plugin_key: SLACK_STEALTH_PLUGIN_KEY,
+                account_key: Some(&ak1),
+                event_type: SLACK_MESSAGE_RECEIVED_EVENT,
+                resource_id: Some("C0123456789"),
+                actor: Some("U0123456789"),
+            }
+        ));
+        assert!(!matches_plugin_event_trigger(
+            &channel_and_user,
+            &PluginEventMatchInput {
+                plugin_key: SLACK_STEALTH_PLUGIN_KEY,
+                account_key: Some(&ak2),
+                event_type: SLACK_MESSAGE_RECEIVED_EVENT,
+                resource_id: Some("C0123456789"),
+                actor: Some("U0123456789"),
+            }
+        ));
+
+        // 6. Handover strips slack-stealth accountKey
+        let handover_raw = json!({
+            "type": "plugin",
+            "plugin": SLACK_STEALTH_PLUGIN_KEY,
+            "accountKey": ak1,
+            "events": ["message.received"],
+            "allMessages": true
+        });
+        let sanitized = sanitize_personal_account_handover_trigger(&handover_raw);
+        assert!(sanitized.get("accountKey").is_none());
+        assert_eq!(sanitized["requiresRebind"], json!(true));
+    }
+
+    #[test]
+    fn persistent_connector_spec_never_serializes_or_prints_secret_env() {
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert(
+            "SLACK_MCP_XOXC_TOKEN".to_owned(),
+            "xoxc-super-secret-value".to_owned(),
+        );
+        secret_env.insert(
+            "SLACK_MCP_XOXD_TOKEN".to_owned(),
+            "xoxd-super-secret-cookie".to_owned(),
+        );
+        let spec = PersistentConnectorSpec {
+            connection_id: "01960000-0000-7000-8000-000000000001".to_owned(),
+            plugin_key: SLACK_STEALTH_PLUGIN_KEY.to_owned(),
+            command: "botseat-connector".to_owned(),
+            args: vec![SLACK_STEALTH_PLUGIN_KEY.to_owned()],
+            env: BTreeMap::new(),
+            secret_env,
+            runtime_generation: 1,
+            media_root: None,
+            persist_auto_start: false,
+        };
+        let serialized = serde_json::to_string(&spec).unwrap();
+        assert!(!serialized.contains("xoxc-super-secret-value"));
+        assert!(!serialized.contains("xoxd-super-secret-cookie"));
+        let debug_str = format!("{spec:?}");
+        assert!(!debug_str.contains("xoxc-super-secret-value"));
+        assert!(!debug_str.contains("xoxd-super-secret-cookie"));
+        assert!(debug_str.contains("SLACK_MCP_XOXC_TOKEN"));
     }
 }

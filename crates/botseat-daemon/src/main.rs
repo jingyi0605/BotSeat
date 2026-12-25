@@ -216,6 +216,9 @@ async fn main() {
             "whatsapp" => {
                 botseat_plugins::connectors::whatsapp::run_whatsapp_stdio_server(&args).await
             }
+            "slack-stealth" => {
+                botseat_plugins::connectors::slack::run_slack_stdio_server(&args).await
+            }
             other => Err(botseat_core::CoreError::not_found(
                 "connector_not_found",
                 format!("Unsupported built-in persistent connector '{other}'"),

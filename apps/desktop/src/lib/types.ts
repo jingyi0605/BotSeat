@@ -1445,6 +1445,56 @@ export interface PluginDeviceLinkPollResult {
   deviceLink: PluginDeviceLinkState | null;
 }
 
+export interface SlackChromeProfileSummary {
+  profileDir: string;
+  profileName: string;
+  origins: string[];
+  workspaceDomains: string[];
+}
+
+export interface SlackChromeDiscoverResult {
+  available: boolean;
+  reason?: string | null;
+  message?: string | null;
+  machineId?: string | null;
+  machineLabel?: string | null;
+  chromeInstalled: boolean;
+  slackProfiles: SlackChromeProfileSummary[];
+}
+
+export interface SlackDiscoveredWorkspace {
+  teamId: string;
+  teamName: string;
+  domain: string;
+  url?: string | null;
+}
+
+export interface SlackChromeConnectRequest {
+  machineId?: string;
+  profileDir?: string;
+  workspaceDomain?: string;
+  approvalId?: string;
+  selectionToken?: string;
+}
+
+export interface SlackChromeConnectResult {
+  status: "approval_required" | "select_workspace" | "ready";
+  approvalId?: string;
+  machineId?: string;
+  machineLabel?: string;
+  origins?: string[];
+  selectionToken?: string;
+  workspaces?: SlackDiscoveredWorkspace[];
+  connection?: PluginConnection;
+  workspace?: {
+    teamId: string;
+    teamName: string;
+    userId: string;
+    userName: string;
+  };
+  message?: string;
+}
+
 export interface DshPairRequest {
   mcpUrl: string;
   pairingCode?: string;

@@ -598,7 +598,9 @@ impl Spec011HandoverRepo {
             let schedule_kind: String = r.try_get("schedule_kind")?;
             let raw_trigger_cfg = r.try_get::<Value, _>("trigger_config")?;
             let sanitized_trigger_cfg =
-                botseat_core::plugin_triggers::sanitize_whatsapp_handover_trigger(&raw_trigger_cfg);
+                botseat_core::plugin_triggers::sanitize_personal_account_handover_trigger(
+                    &raw_trigger_cfg,
+                );
             let trigger_spec = json!({
                 "cronExpression": r.try_get::<Option<String>, _>("cron_expression")?,
                 "intervalSeconds": r.try_get::<Option<i32>, _>("interval_seconds")?,

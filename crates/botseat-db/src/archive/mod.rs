@@ -524,7 +524,7 @@ impl PortableArchive {
                     let is_persistent_device_link = row_obj
                         .get("plugin_key")
                         .and_then(Value::as_str)
-                        .is_some_and(|pk| pk == "whatsapp")
+                        .is_some_and(|pk| pk == "whatsapp" || pk == "slack-stealth")
                         || row_obj
                             .get("config")
                             .and_then(|c| c.get("persistentState"))
