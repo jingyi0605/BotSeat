@@ -52,9 +52,14 @@ class MainActivity : FlutterActivity() {
             Intent.ACTION_VIEW -> {
                 val data = intent.dataString
                 if (!data.isNullOrBlank()) {
-                    pendingDeepLink = data
-                    pushAndShareChannel?.let { channel ->
+                    val channel = pushAndShareChannel
+                    if (channel != null) {
+                        // Warm start: deliver directly and clear pendingDeepLink so
+                        // resumed lifecycle does not push a duplicate route.
+                        pendingDeepLink = null
                         mainHandler.post { channel.invokeMethod("onDeepLink", data) }
+                    } else {
+                        pendingDeepLink = data
                     }
                 }
             }
@@ -85,11 +90,15 @@ class MainActivity : FlutterActivity() {
                     "files" to files,
                 )
                 pendingSharePayload = payload
-                pendingDeepLink = "botseat://app/v1/share"
-                pushAndShareChannel?.let { channel ->
+                val channel = pushAndShareChannel
+                if (channel != null) {
+                    // Warm share: deliver directly without leaving pendingDeepLink set.
+                    pendingDeepLink = null
                     mainHandler.post {
                         channel.invokeMethod("onDeepLink", "botseat://app/v1/share")
                     }
+                } else {
+                    pendingDeepLink = "botseat://app/v1/share"
                 }
                 payload
             }
@@ -131,14 +140,22 @@ class MainActivity : FlutterActivity() {
         }
         val pkg = applicationContext.packageName
         val authority = uri.authority.orEmpty()
-        if (authority.equals(pkg, ignoreCase = true) || authority.startsWith("$pkg.", ignoreCase = true)) {
+        val host = uri.host.orEmpty()
+        if (
+            authority.equals(pkg, ignoreCase = true) ||
+            authority.startsWith("$pkg.", ignoreCase = true) ||
+            host.equals(pkg, ignoreCase = true) ||
+            host.startsWith("$pkg.", ignoreCase = true)
+        ) {
             return null
         }
-        val rawUriStr = uri.toString()
-        if (
-            rawUriStr.contains("/data/data/$pkg", ignoreCase = true) ||
-            rawUriStr.contains("/data/user/", ignoreCase = true) && rawUriStr.contains(pkg, ignoreCase = true)
-        ) {
+        val decodedUri = Uri.decode(uri.toString()).orEmpty()
+        val decodedPath = Uri.decode(uri.path.orEmpty()).orEmpty()
+        val hasInternalPath = listOf(decodedUri, decodedPath).any { candidate ->
+            candidate.contains("/data/data/$pkg", ignoreCase = true) ||
+                (candidate.contains("/data/user/", ignoreCase = true) && candidate.contains(pkg, ignoreCase = true))
+        }
+        if (hasInternalPath) {
             return null
         }
 
@@ -172,21 +189,30 @@ class MainActivity : FlutterActivity() {
             val dest = File(shareDir, "${System.currentTimeMillis()}_$safeName")
             var totalBytes = 0L
             var exceeded = false
-            contentResolver.openInputStream(uri)?.use { input ->
-                dest.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        totalBytes += read
-                        if (totalBytes > MAX_SHARED_FILE_BYTES) {
-                            exceeded = true
-                            break
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    dest.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            totalBytes += read
+                            if (totalBytes > MAX_SHARED_FILE_BYTES) {
+                                exceeded = true
+                                break
+                            }
+                            output.write(buffer, 0, read)
                         }
-                        output.write(buffer, 0, read)
                     }
+                } ?: run {
+                    dest.delete()
+                    return null
                 }
-            } ?: return null
+            } catch (t: Throwable) {
+                // Always clean up partial destination files on IOException or cancellation.
+                dest.delete()
+                throw t
+            }
 
             if (exceeded) {
                 dest.delete()
@@ -216,6 +242,7 @@ class MainActivity : FlutterActivity() {
 
     private fun openExternalAuthUrl(rawUrl: String): Boolean {
         val parsed = runCatching { Uri.parse(rawUrl.trim()) }.getOrNull() ?: return false
+        if (!parsed.userInfo.isNullOrEmpty()) return false
         val scheme = parsed.scheme?.lowercase() ?: return false
         val host = parsed.host?.lowercase().orEmpty()
         val allowed = scheme == "https" ||

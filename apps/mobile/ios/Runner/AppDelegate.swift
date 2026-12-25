@@ -19,9 +19,16 @@ import WebKit
   static func handleIncomingDeepLink(_ url: URL) {
     let raw = url.absoluteString
     guard !raw.isEmpty else { return }
-    pendingDeepLink = raw
     DispatchQueue.main.async {
-      pushAndShareChannel?.invokeMethod("onDeepLink", arguments: raw)
+      if let channel = pushAndShareChannel {
+        // Channel is attached (warm start): deliver directly without leaving
+        // pendingDeepLink set so resumed lifecycle does not push a duplicate route.
+        pendingDeepLink = nil
+        channel.invokeMethod("onDeepLink", arguments: raw)
+      } else {
+        // Cold start before Flutter engine attaches: queue for consumePendingDeepLink.
+        pendingDeepLink = raw
+      }
     }
   }
 
@@ -59,6 +66,9 @@ import WebKit
     let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
     apnsDeviceTokenHex = hex
     UserDefaults.standard.set(hex, forKey: Self.apnsTokenDefaultsKey)
+    DispatchQueue.main.async {
+      Self.pushAndShareChannel?.invokeMethod("onPushToken", arguments: hex)
+    }
   }
 
   func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {

@@ -93,23 +93,59 @@ final class ShareViewController: UIViewController {
         try? data.write(to: manifestUrl, options: .atomic)
       }
       if let handoffUrl = URL(string: "botseat://app/v1/share") {
-        self.openHostApp(url: handoffUrl)
+        self.openHostAppAndComplete(url: handoffUrl)
+      } else {
+        self.extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
       }
-      self.extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }
   }
 
-  /// Walk the UIResponder chain to request the host application open `botseat://app/v1/share`.
-  private func openHostApp(url: URL) {
+  /// Walk the UIResponder chain to find `UIApplication` and invoke the iOS 18-compatible
+  /// 3-argument `openURL:options:completionHandler:` via Objective-C IMP (avoiding
+  /// `UIApplication.shared` which is disallowed under `APPLICATION_EXTENSION_API_ONLY`),
+  /// completing the extension request ONLY inside the completion handler or a 1.5s
+  /// fallback timeout so `manifest.json` remains intact for the host app on next resume.
+  private func openHostAppAndComplete(url: URL) {
+    var finished = false
+    let finishOnce: () -> Void = { [weak self] in
+      DispatchQueue.main.async {
+        guard !finished else { return }
+        finished = true
+        self?.extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
+      }
+    }
+
+    // Timeout fallback: if iOS 18 blocks or stalls the responder-chain open,
+    // still dismiss the extension while leaving manifest.json in the App Group.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+      finishOnce()
+    }
+
+    let selector = NSSelectorFromString("openURL:options:completionHandler:")
     var responder: UIResponder? = self
-    let selector = sel_registerName("openURL:")
     while let current = responder {
-      if current.responds(to: selector) {
-        current.perform(selector, with: url)
+      if current is UIApplication, current.responds(to: selector) {
+        let imp = current.method(for: selector)
+        typealias OpenURLIMP = @convention(c) (
+          AnyObject,
+          Selector,
+          NSURL,
+          NSDictionary,
+          (@convention(block) (Bool) -> Void)?
+        ) -> Void
+        let fn = unsafeBitCast(imp, to: OpenURLIMP.self)
+        let completion: @convention(block) (Bool) -> Void = { _ in
+          finishOnce()
+        }
+        fn(current, selector, url as NSURL, NSDictionary(), completion)
         return
       }
       responder = current.next
     }
+
+    // No UIApplication in responder chain: keep manifest.json intact in App Group
+    // so the host app picks it up on next foreground resume, then complete.
+    finishOnce()
   }
 
   /// Chunked 64 KiB streaming copy bounded at 100 MiB (stays well under iOS Share Extension memory cap).
