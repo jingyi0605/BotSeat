@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use botseat_core::enums::{
     ApprovalKind, ApprovalStatus, ChannelKind, HostDeviceKind, JobQueueName, MessageSenderKind,
-    MessageStatus,
+    MessageStatus, SpaceType,
 };
 use botseat_core::host_bridge::{
     FrozenMessageAttachment, HostMachineCapabilities, MESSAGES_SEND_FILES_TOOL,
@@ -42,8 +42,8 @@ use crate::state::AppState;
 
 pub const IMESSAGE_SEND_UNKNOWN_TIMEOUT_SECS: i64 = 180;
 
-const DISCARDED_OUTCOME: &str = "The user discarded your text without sending it. They refused to send it. Do not send it another way. Treat it as rejected; only send it again if the user explicitly asks.";
-const UNCONFIRMED_OUTCOME: &str = "The send started on the Mac, but its outcome is unknown: it may or may not have gone out. Check the chat with ChatItems before discussing another attempt, and never send it again automatically.";
+const DISCARDED_OUTCOME: &str = "The owner cancelled this message request without sending. Treat the delivery as declined and do not attempt another channel unless explicitly instructed.";
+const UNCONFIRMED_OUTCOME: &str = "Messages delivery began on the Mac, but final confirmation did not arrive. Inspect the thread using ChatItems before proposing a retry, and never resend automatically.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +122,12 @@ pub async fn select_and_authorize_messages_machine(
     explicit_machine_id: Option<Uuid>,
     tool_name: &str,
 ) -> ApiResult<HostMachine> {
+    if state.config.is_enterprise() || bot.space_type == SpaceType::Enterprise {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages and Contacts integration is disabled in enterprise spaces.",
+        ));
+    }
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
     let online_set = state.host_bridge.relay.online_machine_ids().await;
     let machines = repo.list_host_machines(&bot.owner_user_id).await?;
@@ -473,6 +479,12 @@ pub async fn create_imessage_send(
     source_run_id: Option<Uuid>,
     raw_args: &Value,
 ) -> ApiResult<Value> {
+    if state.config.is_enterprise() || bot.space_type == SpaceType::Enterprise {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages delivery is disabled in enterprise spaces.",
+        ));
+    }
     let frozen_attachments = freeze_attachments(state, raw_args.get("attachments")).await?;
     let send = validate_message_send(raw_args, !frozen_attachments.is_empty())
         .map_err(|e| ApiError::bad_request("imessage_send_invalid", e.message()))?;
@@ -740,10 +752,16 @@ pub async fn mutate_imessage_send_core(
     message_id: Uuid,
     action: &str,
 ) -> ApiResult<Value> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages approval actions are disabled in enterprise spaces.",
+        ));
+    }
     if !matches!(action, "send" | "cancel" | "allow" | "refresh") {
         return Err(ApiError::conflict(
             "imessage_send_unavailable",
-            "Choose send, allow, cancel or refresh",
+            "Action must be one of send, allow, cancel, or refresh.",
         ));
     }
 
@@ -912,7 +930,7 @@ pub async fn mutate_imessage_send_core(
             message_id,
             "dismissed",
             DISCARDED_OUTCOME,
-            false,
+            true,
             false,
             None,
         )
@@ -1076,16 +1094,16 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
     {
         Ok(result) => {
             let how = if metadata.get("sentUnder").and_then(Value::as_bool) == Some(true) {
-                "Sent without an approval card: the user allowed this recipient, or every send, on that Mac.".to_owned()
+                "Delivered automatically under the Mac's standing allowlist rules.".to_owned()
             } else if let Some(ar) = metadata.get("allowedRecipient").and_then(Value::as_str) {
-                format!("The user sent it and allowed {ar} from now on.")
+                format!("Approved by the owner and added {ar} to the Mac allowlist.")
             } else {
-                "The user approved and sent your text.".to_owned()
+                "Approved and dispatched by the owner.".to_owned()
             };
             let seen = if result.get("verified").and_then(Value::as_bool) == Some(true) {
-                "It already appears in the Messages chat."
+                "Observed in the local Messages log."
             } else {
-                "It has not appeared in the Messages chat yet; that is not a failure, so do not resend it."
+                "Not yet observed in the local Messages log; do not resend automatically."
             };
             let outcome = format!("{how} {seen}\n{result}");
             settle_imessage_send(
@@ -1106,7 +1124,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
             if code == "send_uncertain"
                 || code == "action_receipt_uncertain"
                 || code == "machine_disconnected"
-                || lower.contains("outcome is uncertain")
+                || lower.contains("could not be confirmed")
                 || lower.contains("disconnected")
                 || lower.contains("already dispatched")
             {
@@ -1115,29 +1133,29 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
                     message_id,
                     "unknown",
                     UNCONFIRMED_OUTCOME,
-                    false,
+                    wake,
                     !wake,
                     None,
                 )
                 .await;
             }
-            if code == "messages_off" || lower.contains("messages is turned off") {
+            if code == "messages_off" || lower.contains("integration is disabled") {
                 return reopen_imessage_send(
                     state,
                     message_id,
                     &format!(
-                        "Messages is turned off on {}. Turn on Use Messages in BotSeat Settings → Computer there, then press Send again.",
+                        "Messages integration is disabled on {}. Enable it under BotSeat Settings -> Computer -> Messages on that Mac, then retry.",
                         stored.machine_label
                     ),
                 )
                 .await;
             }
-            if code == "automation_denied" || lower.contains("has not granted botseat") {
+            if code == "automation_denied" || lower.contains("automation") {
                 return reopen_imessage_send(
                     state,
                     message_id,
                     &format!(
-                        "{} needs a macOS permission to send texts. Allow it in BotSeat Settings → Computer → Messages on that Mac, then press Send again.",
+                        "{} requires macOS Automation permission for Messages. Grant it in BotSeat Settings -> Computer -> Messages on that Mac, then retry.",
                         stored.machine_label
                     ),
                 )
@@ -1148,7 +1166,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
                     || lower.contains("unknown desktop capability"))
             {
                 format!(
-                    "Update BotSeat on {} to send attachments.",
+                    "Upgrade the BotSeat desktop client on {} to support attachment delivery.",
                     stored.machine_label
                 )
             } else {
@@ -1160,7 +1178,7 @@ async fn deliver_imessage_send(state: &AppState, message_id: Uuid, wake: bool) -
                 message_id,
                 "failed",
                 &format!(
-                    "Nothing was sent: {} refused the message ({detail}).",
+                    "Delivery failed before sending: {} rejected the request ({detail}).",
                     stored.machine_label
                 ),
                 wake,
@@ -1369,15 +1387,15 @@ async fn settle_imessage_send(
         let mut job = EnqueueJob::new(
             JobQueueName::BotWake,
             json!({
+                "kind": "imessage_send_settled",
                 "botId": bid,
                 "channelId": channel_id,
-                "reason": "imessage_send_settled",
                 "messageId": message_id,
                 "cardState": card_state,
             }),
         );
         job.dedupe_key = Some(format!("imessage-send:{message_id}:outcome"));
-        if let Ok(enq) = queue.enqueue(&job).await {
+        if let Ok(Some(enq)) = queue.enqueue_deduped(&job).await {
             run_id = Some(enq.id);
         }
     }

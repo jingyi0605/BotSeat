@@ -515,6 +515,19 @@ impl PortableArchive {
                     row_obj.insert("auth_session_id".to_owned(), Value::Null);
                 }
 
+                // Spec 013.2: never carry over standing Messages auto-send or per-recipient allowlists
+                // across archive imports so the user must explicitly re-enable trust on the target host.
+                if table == "host_machines" {
+                    row_obj.insert(
+                        "messages_send_without_asking".to_owned(),
+                        Value::Bool(false),
+                    );
+                    row_obj.insert(
+                        "messages_allowed_recipients".to_owned(),
+                        Value::Array(Vec::new()),
+                    );
+                }
+
                 // Spec 010.5 (`FP-101`): Portable Archive never embeds live personal device-link
                 // session keys (`session.db`) because cloning Signal ratchet keys causes instant
                 // WhatsApp session revocation. Reset persistent device-link connections to

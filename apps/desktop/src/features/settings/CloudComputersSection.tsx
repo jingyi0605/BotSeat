@@ -762,7 +762,7 @@ export function CloudComputersSection({
 
   const loadMessagesSettings = useCallback(
     (machineId: string | undefined) => {
-      if (!machineId || !api?.getMachineMessagesSettings) return;
+      if (isEnterprise || !machineId || !api?.getMachineMessagesSettings) return;
       void api
         .getMachineMessagesSettings(machineId)
         .then((val) => {
@@ -771,26 +771,30 @@ export function CloudComputersSection({
         })
         .catch(() => setMessagesSettingsFailed(true));
     },
-    [api],
+    [api, isEnterprise],
   );
 
   useEffect(() => {
     if (isHostedWeb || !hostBridge.isDesktop) return;
     let active = true;
-    const refreshPerms = () =>
+    const refreshPerms = () => {
+      if (isEnterprise) return;
       void hostBridge
         .getHostMessagesPermissions?.()
         .then((p) => {
           if (active && p) setMessagesPerms(p);
         })
         .catch(() => {});
+    };
     void hostBridge
       .getHostBridgeStatus?.()
       .then((st) => {
         if (active && st) {
           setHostStatus(st);
-          if (st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
-          if (st.machineId) loadMessagesSettings(st.machineId);
+          if (!isEnterprise) {
+            if (st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
+            if (st.machineId) loadMessagesSettings(st.machineId);
+          }
         }
       })
       .catch(() => {});
@@ -799,7 +803,7 @@ export function CloudComputersSection({
     const unsub = hostBridge.subscribeHostBridgeStatus?.((st) => {
       if (active) {
         setHostStatus(st);
-        if (st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
+        if (!isEnterprise && st.messagesPermissions) setMessagesPerms(st.messagesPermissions);
       }
     });
     return () => {
@@ -807,7 +811,7 @@ export function CloudComputersSection({
       window.removeEventListener("focus", refreshPerms);
       unsub?.();
     };
-  }, [isHostedWeb, loadMessagesSettings]);
+  }, [isHostedWeb, isEnterprise, loadMessagesSettings]);
   const [computers, setComputers] = useState<ExecutionEnvironmentView[]>([]);
   const [telemetry, setTelemetry] = useState<Record<string, CloudComputerTelemetryItem>>({});
   const [testResults, setTestResults] = useState<Record<string, ExecutionEnvironmentTestResult>>(
@@ -1210,9 +1214,11 @@ export function CloudComputersSection({
             />
           </SettingsGroup>
 
-          {/* macOS Messages & Contacts Integration (`Spec 013.2`, FP-093 / FP-094) */}
-          <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
-          <SettingsGroup>
+          {/* macOS Messages & Contacts Integration (`Spec 013.2`, FP-093 / FP-094 — personal spaces only) */}
+          {!isEnterprise ? (
+            <>
+              <SectionLabel>{t("settingsYourComputerMessagesSection")}</SectionLabel>
+              <SettingsGroup>
             {hostStatus && hostStatus.messagesSupported === false ? (
               <SettingsRow
                 title={t("settingsYourComputerMessagesToggle")}
@@ -1484,6 +1490,8 @@ export function CloudComputersSection({
             initialPermissions={messagesPerms}
             onPermissionsChange={setMessagesPerms}
           />
+            </>
+          ) : null}
 
           {!isEnterprise ? (
             <>

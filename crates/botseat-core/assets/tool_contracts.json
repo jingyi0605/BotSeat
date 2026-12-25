@@ -203,6 +203,10 @@
             "description": "Max results to return; the newest are kept. Defaults to 50; the Mac clamps to 200.",
             "minimum": 1,
             "type": "integer"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
           }
         },
         "type": "object"
@@ -210,9 +214,14 @@
       "name": "ChatItems"
     },
     "CheckIMessagePermissions": {
-      "description": "Report which grants the user's Mac has given the Messages tools: `fullDiskAccess` (reading history), `automation` (sending; `notAsked` can also mean Messages.app is not running), and `contacts` (FindContacts). Call it when a Messages tool fails with a denied or `helper_…_failed` error, then tell the user which grant to give. A declined approval card is not a permission problem.",
+      "description": "Check which macOS permissions are granted for the Messages and Contacts bridge without triggering system prompts: `fullDiskAccess` (reading history), `automation` (sending via Messages.app), and `contacts` (FindContacts). Call this after a `permission_denied` or `automation_denied` error to guide the owner to Settings -> Computer -> Messages. A declined approval card is not a permission error.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "name": "CheckIMessagePermissions"
@@ -1120,12 +1129,16 @@
       "name": "DraftExternalMessage"
     },
     "FetchIMessageAttachment": {
-      "description": "Fetch one attachment from a message in the user's Messages history. Images come back inline for you to look at (HEIC arrives as JPEG); anything else lands on your box at a path you then open with Read. Fails for attachments over 100 MiB or not yet downloaded to the Mac; tell the user rather than retrying.",
+      "description": "Fetch an attachment from a message in the owner's macOS Messages history. Inline images (PNG, JPEG, WebP, GIF; HEIC converted to JPEG) are returned for visual inspection; non-image files are saved to the active sandbox computer where you can inspect them with ReadFile. Fails for files over 100 MiB or attachments not yet downloaded locally.",
       "inputSchema": {
         "properties": {
           "attachmentGuid": {
             "description": "The attachment's guid, from the message's `attachments` list.",
             "minLength": 1,
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
             "type": "string"
           },
           "messageGuid": {
@@ -1146,6 +1159,10 @@
       "description": "Look up people by name in the user's Contacts on their Mac. Each match carries `name`, `phones` in E.164 (pass one straight to FindIMessageChats `handle` or SendIMessage `to`), and `emails`. `region` is the Mac's country: a number stored without a country code was read as that country's. `unresolvedPhones` are numbers as the user stored them that could not be read as complete; quote them and ask rather than guessing. `total` counts every match. A person never messaged from this Mac has no chat; that is not a reason to stop, send to the phone.",
       "inputSchema": {
         "properties": {
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
           "query": {
             "description": "A person's name or the start of one; matches any name part, case-insensitively.",
             "minLength": 1,
@@ -1177,6 +1194,10 @@
             "description": "Max results to return; the newest are kept. Defaults to 50; the Mac clamps to 500.",
             "minimum": 1,
             "type": "integer"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
           }
         },
         "type": "object"
@@ -1473,6 +1494,10 @@
       "description": "Count messages sent and received per chat over a time window in the user's Messages history, as `{chatGuid, count, handles, displayName}` rows, most recently active chat first; `chatGuid` is what ChatItems takes. `people` maps the handles in the result that matched a Contacts entry to that person's name; call people by that name, and show a handle only when it has no entry. Use this to see which chats have been active before reading any conversation.",
       "inputSchema": {
         "properties": {
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
           "since": {
             "description": "Start of the window (inclusive), an ISO-8601 timestamp with offset.",
             "minLength": 1,
@@ -2539,6 +2564,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+            "type": "string"
+          },
           "query": {
             "description": "Text to look for in message bodies.",
             "minLength": 1,
@@ -2570,7 +2599,7 @@
       "inputSchema": {
         "properties": {
           "attachmentPaths": {
-            "description": "Optional list of 1–10 absolute file paths on the computer to attach (frozen before owner approval; max 25 MiB total).",
+            "description": "Optional list of 1-10 absolute sandbox file paths to attach (snapshotted before owner approval; max 25 MiB total).",
             "items": {
               "pattern": "^/",
               "type": "string"
@@ -2582,6 +2611,10 @@
           "chatId": {
             "description": "The chat's `guid` from FindIMessageChats (`iMessage;+;chat…` for a group), not its `identifier`. The only way to reach a group chat. Use this or `to`.",
             "minLength": 1,
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
             "type": "string"
           },
           "recipientName": {

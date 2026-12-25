@@ -320,11 +320,11 @@ impl DesktopHostBridgeManager {
             let screen_handler: Arc<dyn HostCapabilityHandler> =
                 Arc::clone(&self.screen_controller) as Arc<dyn HostCapabilityHandler>;
             dispatcher.register_capability("HostScreen", screen_handler);
-        }
 
-        // Register all 8 macOS Messages/Contacts tools (+ SendIMessageWithAttachments).
-        // On non-macOS platforms the handler explicitly returns `messages_platform_unsupported`.
-        self.messages_handler.register_all(&mut dispatcher);
+            // Register all 8 macOS Messages/Contacts tools (+ SendIMessageWithAttachments) in personal spaces only.
+            // On non-macOS platforms the handler explicitly returns `messages_platform_unsupported`.
+            self.messages_handler.register_all(&mut dispatcher);
+        }
 
         Arc::new(dispatcher)
     }
@@ -411,11 +411,16 @@ impl DesktopHostBridgeManager {
             .compute_screen_capability(is_enterprise, screen_enabled)
             .await;
         *self.screen_cap_slot.write().await = cap;
-        let msg_cap = self
-            .messages_handler
-            .capability_snapshot(&CancellationToken::new())
-            .await;
-        *self.messages_cap_slot.write().await = Some(msg_cap);
+        let msg_cap = if is_enterprise {
+            None
+        } else {
+            Some(
+                self.messages_handler
+                    .capability_snapshot(&CancellationToken::new())
+                    .await,
+            )
+        };
+        *self.messages_cap_slot.write().await = msg_cap;
         self.screen_controller
             .set_screen_enabled(!is_enterprise && screen_enabled)
             .await;
@@ -654,6 +659,22 @@ impl DesktopHostBridgeManager {
         prefs: &PrefsStore,
         enabled: bool,
     ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        let (is_enterprise, client_opt, label) = {
+            let st = self.state.lock().await;
+            (
+                st.session.as_ref().is_some_and(|s| s.is_enterprise),
+                st.active_conn.as_ref().map(|a| a.client.clone()),
+                st.session
+                    .as_ref()
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| self.default_label.clone()),
+            )
+        };
+        if is_enterprise {
+            return Err(DesktopError::invalid_input(
+                "Personal macOS Messages and Contacts integration is unavailable in enterprise spaces.",
+            ));
+        }
         if !self.messages_handler.is_platform_supported() {
             return Err(DesktopError::invalid_input(
                 "Messages and Contacts are only supported on macOS.",
@@ -670,16 +691,6 @@ impl DesktopHostBridgeManager {
             .await;
         *self.messages_cap_slot.write().await = Some(msg_cap.clone());
 
-        let (client_opt, label) = {
-            let st = self.state.lock().await;
-            (
-                st.active_conn.as_ref().map(|a| a.client.clone()),
-                st.session
-                    .as_ref()
-                    .map(|s| s.label.clone())
-                    .unwrap_or_else(|| self.default_label.clone()),
-            )
-        };
         if let Some(client) = client_opt {
             let scr_snap = self.screen_cap_slot.read().await.clone();
             let _ = client
@@ -694,6 +705,14 @@ impl DesktopHostBridgeManager {
 
     /// Prompt-free macOS Messages/Contacts permission snapshot (`fullDiskAccess`, `automation`, `contacts`).
     pub async fn messages_permissions(&self) -> HostMessagesPermissions {
+        let is_enterprise = {
+            let st = self.state.lock().await;
+            st.session.as_ref().is_some_and(|s| s.is_enterprise)
+        };
+        if is_enterprise {
+            *self.messages_cap_slot.write().await = None;
+            return HostMessagesPermissions::default();
+        }
         let perms = self
             .messages_handler
             .access()
@@ -713,6 +732,22 @@ impl DesktopHostBridgeManager {
         &self,
         grant: &str,
     ) -> DesktopResult<HostMessagesPermissions> {
+        let (is_enterprise, client_opt, label) = {
+            let st = self.state.lock().await;
+            (
+                st.session.as_ref().is_some_and(|s| s.is_enterprise),
+                st.active_conn.as_ref().map(|a| a.client.clone()),
+                st.session
+                    .as_ref()
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| self.default_label.clone()),
+            )
+        };
+        if is_enterprise {
+            return Err(DesktopError::invalid_input(
+                "Personal macOS Messages and Contacts permissions are unavailable in enterprise spaces.",
+            ));
+        }
         let perms = self
             .messages_handler
             .access()
@@ -726,16 +761,6 @@ impl DesktopHostBridgeManager {
         };
         *self.messages_cap_slot.write().await = Some(msg_cap.clone());
 
-        let (client_opt, label) = {
-            let st = self.state.lock().await;
-            (
-                st.active_conn.as_ref().map(|a| a.client.clone()),
-                st.session
-                    .as_ref()
-                    .map(|s| s.label.clone())
-                    .unwrap_or_else(|| self.default_label.clone()),
-            )
-        };
         if let Some(client) = client_opt {
             let scr_snap = self.screen_cap_slot.read().await.clone();
             let _ = client
@@ -857,7 +882,14 @@ impl DesktopHostBridgeManager {
             }
         };
 
-        let msg_snap =
+        let is_ent_session = space_kind.as_deref() == Some("enterprise");
+        let msg_snap = if is_ent_session {
+            HostMessagesCapability {
+                supported: false,
+                enabled: false,
+                permissions: Default::default(),
+            }
+        } else {
             self.messages_cap_slot
                 .read()
                 .await
@@ -866,7 +898,8 @@ impl DesktopHostBridgeManager {
                     supported: self.messages_handler.is_platform_supported(),
                     enabled: self.messages_handler.is_enabled(),
                     permissions: Default::default(),
-                });
+                })
+        };
 
         DesktopHostBridgeStatusView {
             machine_id: self.identity.machine_id.to_string(),
@@ -1053,11 +1086,12 @@ impl HostBridgeRunnerContext {
             cfg.label.clone(),
             Arc::clone(&self.dispatcher),
         )
-        .with_screen_capability_handle(Arc::clone(&self.screen_cap_slot))
-        .with_messages_capability_handle(Arc::clone(&self.messages_cap_slot));
+        .with_screen_capability_handle(Arc::clone(&self.screen_cap_slot));
 
         if !cfg.is_enterprise {
-            worker = worker.with_screen_controller(Arc::clone(&self.screen_controller));
+            worker = worker
+                .with_messages_capability_handle(Arc::clone(&self.messages_cap_slot))
+                .with_screen_controller(Arc::clone(&self.screen_controller));
         }
 
         let res = worker.run(cancel).await;

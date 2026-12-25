@@ -54,6 +54,23 @@ impl InternalToolTurnContext {
         supports_screen: bool,
         has_web_search: bool,
     ) -> FrozenToolPlan {
+        self.to_frozen_tool_plan_with_all_caps(
+            has_sandbox,
+            supports_browser,
+            supports_screen,
+            has_web_search,
+            false,
+        )
+    }
+
+    pub fn to_frozen_tool_plan_with_all_caps(
+        &self,
+        has_sandbox: bool,
+        supports_browser: bool,
+        supports_screen: bool,
+        has_web_search: bool,
+        has_messages: bool,
+    ) -> FrozenToolPlan {
         let is_group = self.channel_kind == Some(ChannelKind::Group);
         FrozenToolPlan {
             has_sandbox,
@@ -66,6 +83,7 @@ impl InternalToolTurnContext {
             is_coordinated_group: is_group && self.group_mode == Some(GroupMode::Coordinated),
             is_group_coordinator: self.is_group_coordinator,
             is_enterprise: self.is_enterprise,
+            has_messages: !self.is_enterprise && has_messages,
         }
     }
 }
@@ -214,6 +232,7 @@ pub fn build_internal_tool_plan_with_frozen(
     );
     let is_coordinator = frozen.map_or(ctx.is_group_coordinator, |f| f.is_group_coordinator);
     let is_enterprise = frozen.map_or(ctx.is_enterprise, |f| f.is_enterprise);
+    let has_messages = !is_enterprise && frozen.is_some_and(|f| f.has_messages);
 
     // Tier 1: Immutable high-frequency direct internal tools (zero discovery hops).
     let mut direct_tools = vec![
@@ -301,10 +320,13 @@ pub fn build_internal_tool_plan_with_frozen(
         push_builtin("request_box_help");
         push_builtin("UpdateComputerNetworkPolicy");
     }
-    // macOS Messages (`FP-093`) & Contacts (`FP-094`) Tier 3 `builtin` tools
-    push_builtin("CheckIMessagePermissions");
-    push_builtin("FindContacts");
-    push_builtin("SendIMessage");
+    // macOS Messages (`FP-093`) & Contacts (`FP-094`) Tier 3 `builtin` tools:
+    // exposed strictly in personal spaces when a Messages-enabled Mac is connected at epoch freeze.
+    if has_messages {
+        push_builtin("CheckIMessagePermissions");
+        push_builtin("FindContacts");
+        push_builtin("SendIMessage");
+    }
 
     // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext)
     push_builtin("GetCredentialProviderStatus");
@@ -323,15 +345,17 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("AddMcpServer");
     push_builtin("RestartMcpServers");
 
-    for untrusted_name in [
-        "FindIMessageChats",
-        "ChatItems",
-        "SearchIMessages",
-        "IMessageActivity",
-        "FetchIMessageAttachment",
-    ] {
-        if !builtin_tools.iter().any(|t| t.name == untrusted_name) {
-            builtin_tools.push(contract_tool(untrusted_name, "builtin", false, true));
+    if has_messages {
+        for untrusted_name in [
+            "FindIMessageChats",
+            "ChatItems",
+            "SearchIMessages",
+            "IMessageActivity",
+            "FetchIMessageAttachment",
+        ] {
+            if !builtin_tools.iter().any(|t| t.name == untrusted_name) {
+                builtin_tools.push(contract_tool(untrusted_name, "builtin", false, true));
+            }
         }
     }
 

@@ -1091,31 +1091,41 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                     .remove("bytesBase64")
                     .and_then(|v| v.as_str().map(str::to_owned));
                 if let Some(data_b64) = b64.filter(|s| !s.is_empty()) {
-                    if mime.starts_with("image/") {
+                    let normalized_mime = mime.trim().to_ascii_lowercase();
+                    let inline_mime = match normalized_mime.as_str() {
+                        "image/png" => Some("image/png"),
+                        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+                        "image/webp" => Some("image/webp"),
+                        "image/gif" => Some("image/gif"),
+                        _ => None,
+                    };
+                    if let Some(valid_mime) = inline_mime {
                         let meta_text = serde_json::to_string(&parsed).unwrap_or(raw_text);
                         return Ok(Some(ToolExecutionOutput::with_image(
                             meta_text,
                             botseat_messaging::gateway::MessageImage {
-                                mime_type: mime,
+                                mime_type: valid_mime.to_owned(),
                                 data_base64: data_b64,
                             },
                         )));
                     }
+                    use base64::Engine as _;
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(data_b64.trim())
+                        .map_err(|e| {
+                            CoreError::unavailable(
+                                "attachment_decode_failed",
+                                format!("Invalid base64 attachment payload: {e}"),
+                            )
+                        })?;
+                    let raw_name = res_obj
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("attachment.bin")
+                        .to_owned();
+                    res_obj.insert("byteSize".to_owned(), json!(decoded.len() as u64));
                     if let Some(handle) = sandbox_handle {
-                        use base64::Engine as _;
-                        let decoded = base64::engine::general_purpose::STANDARD
-                            .decode(data_b64.trim())
-                            .map_err(|e| {
-                                CoreError::unavailable(
-                                    "attachment_decode_failed",
-                                    format!("Invalid base64 attachment payload: {e}"),
-                                )
-                            })?;
-                        let raw_name = res_obj
-                            .get("filename")
-                            .and_then(Value::as_str)
-                            .unwrap_or("attachment.bin");
-                        let safe_name: String = std::path::Path::new(raw_name)
+                        let safe_name: String = std::path::Path::new(&raw_name)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("attachment.bin")
@@ -1141,11 +1151,26 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                         )
                         .await?;
                         res_obj.insert("savedPath".to_owned(), json!(box_path));
-                        res_obj.insert("byteSize".to_owned(), json!(decoded.len() as u64));
                         return Ok(Some(ToolExecutionOutput::text(
                             serde_json::to_string(&parsed).unwrap_or(raw_text),
                         )));
                     }
+                    // No sandbox available: never dump raw binary base64 into model context.
+                    res_obj.insert("savedPath".to_owned(), Value::Null);
+                    res_obj.insert("error".to_owned(), json!("sandbox_required_for_attachment"));
+                    res_obj.insert(
+                        "message".to_owned(),
+                        json!(format!(
+                            "Attachment '{}' ({mime}, {} bytes) cannot be displayed inline and requires an active sandbox computer to save and inspect via ReadFile.",
+                            raw_name,
+                            decoded.len()
+                        )),
+                    );
+                    return Ok(Some(ToolExecutionOutput::text(
+                        serde_json::to_string(&parsed).unwrap_or_else(|_| {
+                            r#"{"ok":false,"error":"sandbox_required_for_attachment"}"#.to_owned()
+                        }),
+                    )));
                 }
             }
             return Ok(Some(ToolExecutionOutput::text(raw_text)));
@@ -2173,6 +2198,27 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
         let live_supports_browser = live_has_sandbox && sandbox.supports_browser();
         let live_supports_screen = live_has_sandbox && sandbox.supports_screen();
+        let live_has_messages = if existing_freeze.is_some() || internal_ctx.is_enterprise {
+            false
+        } else {
+            sqlx::query_scalar::<_, bool>(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM host_machines
+                    WHERE owner_user_id = $1
+                      AND enabled = true
+                      AND device_kind = 'desktop'
+                      AND COALESCE((capabilities->'extensions'->'messages'->>'supported')::boolean, false) = true
+                      AND COALESCE((capabilities->'extensions'->'messages'->>'enabled')::boolean, false) = true
+                )
+                "#,
+            )
+            .bind(&bot.owner_user_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(false)
+        };
 
         // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
         // disconnects never mutate top-level `tools` mid-epoch.
@@ -2180,11 +2226,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .as_ref()
             .map(|pf| pf.tool_plan.clone())
             .unwrap_or_else(|| {
-                internal_ctx.to_frozen_tool_plan_with_caps(
+                internal_ctx.to_frozen_tool_plan_with_all_caps(
                     live_has_sandbox,
                     live_supports_browser,
                     live_supports_screen,
                     self.web_search.is_some(),
+                    live_has_messages,
                 )
             });
         let internal_plan =
@@ -2473,6 +2520,13 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         {
             tail_reminders.push(format!(
                 "<system_reminder>\n{one_shot_upd}\n</system_reminder>"
+            ));
+        }
+        if let Some(ref imessage_outcomes) = ambient.imessage_send_outcomes
+            && !imessage_outcomes.is_empty()
+        {
+            tail_reminders.push(format!(
+                "<system_reminder>\n{imessage_outcomes}\n</system_reminder>"
             ));
         }
 

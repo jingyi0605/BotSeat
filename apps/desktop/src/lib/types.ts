@@ -550,6 +550,21 @@ export interface ActivityLogTaskDetail {
   truncated: boolean;
 }
 
+/** Pending approval item returned alongside a bot's Activity Panel payload. */
+export interface ActivityPendingApproval {
+  id: string;
+  kind: string;
+  status: string;
+  title: string;
+  preview: string;
+  recipient?: string;
+  detail?: string;
+  bodyPreview?: string;
+  messageId?: string;
+  channelId?: string;
+  createdAt?: string;
+}
+
 export interface GroupRelayState {
   active: boolean;
   branchId: string;

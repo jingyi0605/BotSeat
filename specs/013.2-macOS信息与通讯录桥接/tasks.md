@@ -65,7 +65,7 @@
 
 - [x] 1.3 新增 PG17 迁移与白名单仓库方法
   - 状态：DONE
-  - 这一步到底做什么：新增 `0009_imessage_bridge.sql` 扩展 `approval_requests.kind` 约束、`host_machines.messages_send_without_asking` 与 `messages_allowed_recipients` 表，并在 `HostMachineGrantsRepo` 实现白名单查询、添加、删除与一键清空方法。
+  - 这一步到底做什么：新增 `0009_imessage_bridge.sql` 扩展 `approval_requests.kind` 约束，并在 `host_machines` 上新增 `messages_send_without_asking` 与 `messages_allowed_recipients JSONB` 列（保持 84 张物理表不变量），在 `HostMachineGrantsRepo` 实现白名单查询、添加、删除与一键清空方法。
   - 做完你能看到什么：临时 PG17 迁移顺利建表，白名单按机器隔离且支持级联清理。
   - 先依赖什么：1.1
   - 开始前先看：
@@ -180,7 +180,7 @@
 
 - [x] 4.2 实现桌面前端 Messages 设置区、权限弹窗、`IMessageSendCard` 与 Activity 标签
   - 状态：DONE
-  - 这一步到底做什么：更新 `host-bridge.ts`、`types.ts`、`api-client.ts`、`i18n`；新建 `MessagesPermissionsDialog.tsx`；在 `CloudComputersSection.tsx` 替换原未实现占位行，提供完整的开关/权限/免确认/白名单管理；在 `ChatCards.tsx` 实现 `IMessageSendCard`；在 `BotActivityLog.tsx` 补充 8 个工具与 `imessage_send` 审批标签及前端测试。
+  - 这一步到底做什么：更新 `host-bridge.ts`、`types.ts`、`api-client.ts`；新建 `MessagesPermissionsDialog.tsx`；在 `CloudComputersSection.tsx` 替换原未实现占位行，提供完整的开关/权限/免确认/白名单管理（企业空间下对称隐藏）；在 `ChatCards.tsx` 实现 `IMessageSendCard`；在 `BotActivityLog.tsx` 补充 8 个工具与 `imessage_send` 审批渲染/批准/拒绝及前端 Vitest 测试。
   - 做完你能看到什么：前端类型零报错，设置页、权限弹窗、发送卡片与 Activity 审批全部可交互且有单测覆盖。
   - 先依赖什么：3.1、4.1
   - 开始前先看：
@@ -191,7 +191,7 @@
     - `apps/desktop/src/features/settings/{CloudComputersSection,MessagesPermissionsDialog}.tsx`
     - `apps/desktop/src/features/chat/ChatCards.tsx`
     - `apps/desktop/src/features/activity/BotActivityLog.tsx`
-    - `apps/desktop/src/i18n/`
+    - `apps/desktop/src/test/`
     - `apps/desktop/src/test/presentation-and-cards.test.tsx`
   - 这一步先不做什么：不修改无关页面或增加设计画廊入口。
   - 怎么算完成：

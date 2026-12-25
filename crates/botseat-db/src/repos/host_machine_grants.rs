@@ -998,6 +998,29 @@ impl HostMachineGrantsRepo {
         row.as_ref().map(row_to_approval).transpose()
     }
 
+    pub async fn get_approval_by_id(
+        &self,
+        approval_id: Uuid,
+        owner_user_id: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                   source_call_id, status, policy_version, read_lease_digest,
+                   request_payload, decision_payload, expires_at, decided_at, consumed_at,
+                   created_at, updated_at
+            FROM approval_requests
+            WHERE id = $1
+              AND owner_user_id = $2
+            "#,
+        )
+        .bind(approval_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
     pub async fn get_host_action_approval(
         &self,
         approval_id: Uuid,
@@ -1347,18 +1370,12 @@ fn row_to_grant(r: &sqlx::postgres::PgRow) -> Result<HostMachineGrant, DbError> 
 
 fn row_to_approval(r: &sqlx::postgres::PgRow) -> Result<ApprovalRequest, DbError> {
     let kind_str: String = r.try_get("kind")?;
-    let kind = match kind_str.as_str() {
-        "host_action" => ApprovalKind::HostAction,
-        "bitwarden_read" => ApprovalKind::BitwardenRead,
-        "computer_network_policy" => ApprovalKind::ComputerNetworkPolicy,
-        "external_draft" => ApprovalKind::ExternalDraft,
-        other => {
-            return Err(DbError::Core(CoreError::validation(
-                "corrupt_approval_kind",
-                format!("Unknown approval kind '{other}'"),
-            )));
-        }
-    };
+    let kind: ApprovalKind = kind_str.parse().map_err(|_| {
+        DbError::Core(CoreError::validation(
+            "corrupt_approval_kind",
+            format!("Unknown approval kind '{kind_str}'"),
+        ))
+    })?;
     let status_str: String = r.try_get("status")?;
     let status = match status_str.as_str() {
         "verification_pending" => ApprovalStatus::VerificationPending,

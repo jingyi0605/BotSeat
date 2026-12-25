@@ -13,6 +13,7 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -97,6 +98,20 @@ fn internal_tool_req(
 /// and simulates `osascript` for Contacts / Messages sends deterministically without touching real user data.
 struct TestMacRunner {
     send_calls: AtomicUsize,
+    next_send_outcomes: StdMutex<Vec<Result<String, NativeCmdError>>>,
+}
+
+impl TestMacRunner {
+    fn new() -> Self {
+        Self {
+            send_calls: AtomicUsize::new(0),
+            next_send_outcomes: StdMutex::new(Vec::new()),
+        }
+    }
+
+    fn push_send_outcome(&self, res: Result<String, NativeCmdError>) {
+        self.next_send_outcomes.lock().unwrap().push(res);
+    }
 }
 
 #[async_trait]
@@ -110,7 +125,7 @@ impl NativeCommandRunner for TestMacRunner {
         cancel: &CancellationToken,
     ) -> Result<String, NativeCmdError> {
         if program.ends_with("sqlite3") {
-            return SystemCommandRunner
+            return SystemCommandRunner::default()
                 .run(program, args, stdin_bytes, timeout, cancel)
                 .await;
         }
@@ -135,6 +150,10 @@ impl NativeCommandRunner for TestMacRunner {
             }
             if joined.contains("tell application \"Messages\"") {
                 self.send_calls.fetch_add(1, Ordering::SeqCst);
+                let mut q = self.next_send_outcomes.lock().unwrap();
+                if !q.is_empty() {
+                    return q.remove(0);
+                }
                 return Ok("submitted\n".to_owned());
             }
         }
@@ -228,9 +247,7 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
     let messages_root = mac_tmp.path().join("Messages");
     create_fixture_chat_db(&messages_root);
 
-    let runner = Arc::new(TestMacRunner {
-        send_calls: AtomicUsize::new(0),
-    });
+    let runner = Arc::new(TestMacRunner::new());
     let receipts =
         Arc::new(NativeActionReceipts::open(mac_tmp.path().join("receipts.json")).unwrap());
     let access = Arc::new(MessagesAccess::new(
@@ -250,13 +267,13 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
             platform_supported: true,
         },
         true,
-        access,
+        access.clone(),
         mac_messages,
         mac_contacts,
-        Some(receipts),
+        Some(receipts.clone()),
     ));
 
-    let mut dispatcher = HostBridgeDispatcher::new();
+    let mut dispatcher = HostBridgeDispatcher::new().with_receipts(receipts);
     msg_handler.register_all(&mut dispatcher);
 
     let machine_id = Uuid::now_v7();
@@ -717,7 +734,499 @@ async fn end_to_end_imessage_contacts_approval_allowlist_activity_and_grant_revo
         "messages_platform_unsupported"
     );
 
+    // 7. B1 PG17 regression: -1743 automation_denied -> card reopens -> grant -> retry SAME callId -> sent!
+    // Re-insert active grant for bot so Studio Mac is authorized again.
+    let retry_grant_id = Uuid::now_v7();
+    let mut retry_grant = grant.clone();
+    retry_grant.id = retry_grant_id;
+    grants_repo.insert_grant(&retry_grant).await.unwrap();
+
+    let retry_card = response_json(
+        app.send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            None,
+            "SendIMessage",
+            json!({
+                "machineId": machine_id,
+                "to": "+14155550134",
+                "text": "Retry after -1743 grant",
+            }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(retry_card["result"]["delivery"], "awaiting_approval");
+    let retry_msg_id = retry_card["result"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let retry_approval_id =
+        Uuid::parse_str(retry_card["result"]["approvalId"].as_str().unwrap()).unwrap();
+
+    // m10: HostMachineGrantsRepo::get_approval_by_id must parse ApprovalKind::ImessageSend via FromStr
+    let fetched_approval = grants_repo
+        .get_approval_by_id(retry_approval_id, &machine_row.owner_user_id)
+        .await
+        .unwrap()
+        .expect("imessage_send approval must parse via ApprovalKind::from_str");
+    assert_eq!(
+        fetched_approval.kind,
+        botseat_core::enums::ApprovalKind::ImessageSend
+    );
+
+    // First send attempt returns automation_denied (-1743)
+    runner.push_send_outcome(Ok("automation_denied\n".to_owned()));
+    let denied_resp = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/channel-messages/{retry_msg_id}/imessage-send"),
+            json!({ "action": "send" }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(denied_resp["accepted"], false);
+    assert_eq!(denied_resp["message"]["metadata"]["cardState"], "pending");
+    assert!(
+        denied_resp["message"]["metadata"]["sendError"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Automation")
+    );
+
+    // Owner grants Automation permission -> retry SAME message/callId succeeds!
+    access.note_automation(MessagesGrantState::Granted).await;
+    let retry_ok = response_json(
+        app.send(json_req(
+            "POST",
+            &format!("/api/channel-messages/{retry_msg_id}/imessage-send"),
+            json!({ "action": "send" }),
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(retry_ok["accepted"], true);
+    assert_eq!(retry_ok["message"]["metadata"]["cardState"], "sent");
+
+    // Verify B2 wake job was enqueued with Spec 005 `kind = "imessage_send_settled"`
+    let wake_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM job_queue WHERE queue_name = 'bot-wake' AND payload->>'kind' = 'imessage_send_settled' AND payload->>'messageId' = $1",
+    )
+    .bind(&retry_msg_id)
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        wake_count, 1,
+        "settled imessage card must enqueue exactly 1 Spec 005 wake job"
+    );
+
+    // 8. M7 + m12: Origin allowlist & subagent blocking & ReadIMessages redirect
+    let read_im_resp = app
+        .send(internal_tool_req(
+            &app,
+            &bot_id,
+            Some(&dm_id),
+            None,
+            "ReadIMessages",
+            json!({}),
+        ))
+        .await;
+    assert_eq!(read_im_resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let read_im_body = response_json(read_im_resp).await;
+    let read_im_msg = read_im_body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        read_im_msg.contains("FindIMessageChats") && read_im_msg.contains("ChatItems"),
+        "ReadIMessages error must guide model to FindIMessageChats & ChatItems: {read_im_msg}"
+    );
+
+    // Subagent blocked on ALL 8 tools
+    for tool in [
+        "FindIMessageChats",
+        "ChatItems",
+        "SearchIMessages",
+        "IMessageActivity",
+        "FetchIMessageAttachment",
+        "CheckIMessagePermissions",
+        "FindContacts",
+        "SendIMessage",
+    ] {
+        let sub_req = Request::builder()
+            .method("POST")
+            .uri("/api/internal/tools/call")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    app.state.config.control_token.as_deref().unwrap_or("")
+                ),
+            )
+            .body(Body::from(
+                json!({
+                    "toolName": tool,
+                    "botId": bot_id,
+                    "channelId": dm_id,
+                    "runOrigin": "user",
+                    "isSubagent": true,
+                    "subagentType": "executor",
+                    "arguments": {},
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let sub_body = response_json(app.send(sub_req).await).await;
+        assert_eq!(sub_body["ok"], false, "subagent must be refused for {tool}");
+    }
+
+    // Non-interactive origins blocked for SendIMessage (including imessage_send_settled, scheduled_once, webhook, event, external_inbound_wake, missing)
+    for bad_origin in [
+        Some("scheduled_once"),
+        Some("webhook"),
+        Some("external_inbound_wake"),
+        Some("event"),
+        Some("routine"),
+        Some("automation"),
+        Some("curation"),
+        Some("voice_digest_silent"),
+        Some("imessage_send_settled"),
+        None,
+    ] {
+        let mut body = json!({
+            "toolName": "SendIMessage",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {"to": "+14155550134", "text": "blocked"},
+        });
+        if let Some(org) = bad_origin {
+            body["runOrigin"] = json!(org);
+        }
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/internal/tools/call")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    app.state.config.control_token.as_deref().unwrap_or("")
+                ),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.send(req).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "SendIMessage must be rejected for origin {bad_origin:?}"
+        );
+    }
+
+    // Non-interactive origins blocked for read/contact tools (except imessage_send_settled which can verify with ChatItems)
+    for bad_origin in [
+        Some("scheduled_once"),
+        Some("webhook"),
+        Some("external_inbound_wake"),
+        Some("event"),
+        Some("routine"),
+        Some("automation"),
+        None,
+    ] {
+        let mut body = json!({
+            "toolName": "FindContacts",
+            "botId": bot_id,
+            "channelId": dm_id,
+            "arguments": {"query": "Maya"},
+        });
+        if let Some(org) = bad_origin {
+            body["runOrigin"] = json!(org);
+        }
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/internal/tools/call")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::AUTHORIZATION,
+                format!(
+                    "Bearer {}",
+                    app.state.config.control_token.as_deref().unwrap_or("")
+                ),
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.send(req).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "FindContacts must be rejected for origin {bad_origin:?}"
+        );
+    }
+
     cancel.cancel();
     let _ = worker_handle.await;
     srv_handle.abort();
+}
+
+#[tokio::test]
+async fn enterprise_isolation_handover_grant_revocation_and_archive_import_reset() {
+    // 1. Enterprise server blocks Messages endpoints, tools, and hides capability in machine views
+    let ent_tmp = TempDir::new().unwrap();
+    let mut ent_cfg = botseat_server::ServerConfig::for_tests(ent_tmp.path().to_path_buf());
+    ent_cfg.space_env.auth_mode = AuthMode::Disabled;
+    ent_cfg.space_env.space_type = botseat_core::enums::SpaceType::Enterprise;
+    ent_cfg.space_env.enterprise_id = Some("ent-test-013-2".to_owned());
+    let ent_app = TestApp::with_config(ent_cfg, ent_tmp).await;
+
+    let now = chrono::Utc::now();
+    let ent_bot_uuid = Uuid::now_v7();
+    let ent_bot = botseat_core::models::Bot {
+        id: ent_bot_uuid,
+        owner_user_id: "local-owner".to_owned(),
+        name: "EntBot".to_owned(),
+        title: None,
+        description: None,
+        instructions: "Enterprise test bot.".to_owned(),
+        voice: None,
+        icon: None,
+        color: None,
+        named_by: None,
+        is_primary: true,
+        status: botseat_core::enums::BotStatus::Active,
+        onboarding_status: "ready".to_owned(),
+        space_type: botseat_core::enums::SpaceType::Enterprise,
+        enterprise_lifecycle: botseat_core::enums::EnterpriseLifecycle::Active,
+        freeze_reason: None,
+        ownership_epoch: 1,
+        environment_mode: "none".to_owned(),
+        target_computer_id: None,
+        required_isolation_rank: 0,
+        default_working_directory: None,
+        inference_config: None,
+        drafting_policy: json!({}),
+        template_recipe: None,
+        notify_level: "every_message".to_owned(),
+        preferences: json!({}),
+        created_at: now,
+        updated_at: now,
+        archived_at: None,
+    };
+    let (_, ent_dm_uuid) = botseat_db::Spec005BotRepo::new(ent_app.state.pool.clone())
+        .create_bot_with_dm(&ent_bot)
+        .await
+        .unwrap();
+    let ent_bot_id = ent_bot_uuid.to_string();
+    let ent_dm_id = ent_dm_uuid.to_string();
+
+    // Insert a host machine row with Messages capabilities & standing allowlists
+    let machine_row_id = Uuid::now_v7();
+    let machine_id = Uuid::now_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO host_machines (
+            id, machine_id, owner_user_id, display_name, device_kind, hardware_fingerprint_hash,
+            credential_hash, transport, enabled, capabilities, messages_send_without_asking,
+            messages_allowed_recipients, created_at, updated_at
+        )
+        VALUES ($1, $2, 'local-owner', 'Corp Mac', 'desktop', 'fp-hash-corp-mac-001', 'cred-hash-corp-001', 'relay', true, $3, true, $4, $5, $5)
+        "#,
+    )
+    .bind(machine_row_id)
+    .bind(machine_id)
+    .bind(json!({
+        "extensions": {
+            "messages": {
+                "supported": true,
+                "enabled": true,
+                "permissions": { "fullDiskAccess": true, "automation": "granted", "contacts": "granted" }
+            }
+        }
+    }))
+    .bind(json!([{ "recipient": "+14155550134", "recipientName": "Maya" }]))
+    .bind(now)
+    .execute(&ent_app.state.pool)
+    .await
+    .unwrap();
+
+    // Seed authenticated session for local-owner in enterprise mode
+    let (_, ent_bearer) =
+        botseat_server::auth::session::issue_local_session(&ent_app.state.pool, "local-owner")
+            .await
+            .unwrap();
+
+    // Enterprise GET/PATCH /api/v0/machines/:id/messages -> 403 enterprise_messages_forbidden
+    let get_msg = ent_app
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v0/machines/{machine_id}/messages"))
+                .header(header::AUTHORIZATION, format!("Bearer {ent_bearer}"))
+                .header(
+                    "x-botseat-client-capabilities",
+                    common::ENTERPRISE_CAPS_HEADER,
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(get_msg.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(get_msg).await["error"]["code"],
+        "enterprise_messages_forbidden"
+    );
+
+    let patch_msg = ent_app
+        .send(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v0/machines/{machine_id}/messages"))
+                .header(header::AUTHORIZATION, format!("Bearer {ent_bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-botseat-client-capabilities",
+                    common::ENTERPRISE_CAPS_HEADER,
+                )
+                .body(Body::from(json!({ "sendWithoutAsking": true }).to_string()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(patch_msg.status(), StatusCode::FORBIDDEN);
+
+    // Enterprise internal tool calls for all 8 Messages/Contacts tools -> 403 enterprise_messages_forbidden
+    for tool in ["FindIMessageChats", "FindContacts", "SendIMessage"] {
+        let resp = ent_app
+            .send(internal_tool_req(
+                &ent_app,
+                &ent_bot_id,
+                Some(&ent_dm_id),
+                None,
+                tool,
+                json!({}),
+            ))
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "enterprise must forbid {tool}"
+        );
+        assert_eq!(
+            response_json(resp).await["error"]["code"],
+            "enterprise_messages_forbidden"
+        );
+    }
+
+    // Enterprise ListMachines hides personal Messages as "unavailable"
+    let list_m = response_json(
+        ent_app
+            .send(internal_tool_req(
+                &ent_app,
+                &ent_bot_id,
+                Some(&ent_dm_id),
+                None,
+                "ListMachines",
+                json!({}),
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(list_m["result"]["machines"][0]["messages"], "unavailable");
+
+    // 2. Handover freeze_bot revokes bot-scoped host_machine_grants
+    let grants_repo = botseat_db::HostMachineGrantsRepo::new(ent_app.state.pool.clone());
+    let grant_id = Uuid::now_v7();
+    grants_repo
+        .insert_grant(&botseat_core::models::HostMachineGrant {
+            id: grant_id,
+            machine_id: machine_row_id,
+            owner_user_id: "local-owner".to_owned(),
+            scope_type: "bot".to_owned(),
+            scope_id: ent_bot_id.clone(),
+            allowed_capabilities: vec!["*".to_owned()],
+            allow_browser_egress: false,
+            allow_host_shell: false,
+            allow_file_transfer: false,
+            expires_at: None,
+            revoked_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        grants_repo
+            .list_active_grants_for_machine(machine_row_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let handover_repo = botseat_db::Spec011HandoverRepo::new(ent_app.state.pool.clone());
+    handover_repo
+        .freeze_bot(ent_bot_uuid, Some("offboarding"))
+        .await
+        .unwrap();
+    assert_eq!(
+        grants_repo
+            .list_active_grants_for_machine(machine_row_id)
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "freeze_bot must revoke all bot-scoped host_machine_grants"
+    );
+
+    // 3. Portable Archive import resets messages_send_without_asking=false & messages_allowed_recipients=[]
+    let archive_tmp = TempDir::new().unwrap();
+    let archive_dir = archive_tmp.path().join("export");
+    let secret = b"test-archive-secret-key-32-bytes!!".to_vec();
+    botseat_db::PortableArchive::export_from_v2(
+        &ent_app.state.pool,
+        &archive_dir,
+        &botseat_db::ExportOptions {
+            auth_secret: secret.clone(),
+            asset_root: None,
+            workspace_root: None,
+            companion_volumes: vec![],
+        },
+    )
+    .await
+    .unwrap();
+
+    // Import into a brand new clean PG17 app
+    let target_app = personal_app_no_auth().await;
+    // Clear seeded tables so import runs cleanly
+    sqlx::query("TRUNCATE TABLE users CASCADE")
+        .execute(&target_app.state.pool)
+        .await
+        .unwrap();
+    botseat_db::PortableArchive::import_into(
+        &target_app.state.pool,
+        &archive_dir,
+        &botseat_db::ImportOptions {
+            target_auth_secret: secret,
+            source_auth_secret: None,
+            asset_root: archive_tmp.path().join("assets"),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (send_without_asking, allowed_recipients): (bool, Value) = sqlx::query_as(
+        "SELECT messages_send_without_asking, messages_allowed_recipients FROM host_machines WHERE machine_id = $1",
+    )
+    .bind(machine_id)
+    .fetch_one(&target_app.state.pool)
+    .await
+    .unwrap();
+    assert!(
+        !send_without_asking,
+        "imported host_machine must reset messages_send_without_asking=false"
+    );
+    assert_eq!(
+        allowed_recipients,
+        json!([]),
+        "imported host_machine must reset messages_allowed_recipients=[]"
+    );
 }

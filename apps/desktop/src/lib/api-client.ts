@@ -39,6 +39,7 @@ import type {
   ActivityLogOp,
   ActivityLogTask,
   ActivityLogTaskDetail,
+  ActivityPendingApproval,
   ChannelActivityRun,
   ChatStopResult,
   ChannelDetailSnapshot,
@@ -574,6 +575,13 @@ export interface WorkspaceApi {
   getBotActivityTasks?(botId: string): Promise<ActivityLogTask[]>;
   /** Ordered steps (tool calls) of one run. */
   getActivityTaskDetail?(taskId: string): Promise<ActivityLogTaskDetail>;
+  /** Pending approval items for one bot (including `imessage_send`). */
+  getBotPendingApprovals?(botId: string): Promise<ActivityPendingApproval[]>;
+  /** Approve or reject an Activity Panel approval item. */
+  decideActivityApproval?(
+    approvalId: string,
+    action: "approve" | "reject",
+  ): Promise<{ id: string; status: string; kind?: string }>;
   search(query: string): Promise<SearchResponse>;
   pollEvents(after: string, waitMs?: number, signal?: AbortSignal): Promise<WireProductEvent[]>;
 
@@ -1366,6 +1374,40 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   getGroupActivityTasks(channelId: string) {
     return this.activityTasks("groups", channelId);
+  }
+
+  async getBotPendingApprovals(botId: string): Promise<ActivityPendingApproval[]> {
+    const raw = await this.request<{ approvals?: unknown[] }>(
+      `/api/v0/activity/panel/bots/${encodeURIComponent(botId)}`,
+      { method: "GET" },
+    );
+    const list = Array.isArray(raw?.approvals) ? raw.approvals : [];
+    return list
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+      .map((rec) => ({
+        id: String(rec.id ?? ""),
+        kind: String(rec.kind ?? ""),
+        status: String(rec.status ?? "pending"),
+        title: String(rec.title ?? "Approval required"),
+        preview: String(rec.preview ?? ""),
+        recipient: typeof rec.recipient === "string" ? rec.recipient : undefined,
+        detail: typeof rec.detail === "string" ? rec.detail : undefined,
+        bodyPreview: typeof rec.bodyPreview === "string" ? rec.bodyPreview : undefined,
+        messageId: typeof rec.messageId === "string" ? rec.messageId : undefined,
+        channelId: typeof rec.channelId === "string" ? rec.channelId : undefined,
+        createdAt: typeof rec.createdAt === "string" ? rec.createdAt : undefined,
+      }))
+      .filter((a) => a.id.length > 0);
+  }
+
+  async decideActivityApproval(
+    approvalId: string,
+    action: "approve" | "reject",
+  ): Promise<{ id: string; status: string; kind?: string }> {
+    return this.request<{ id: string; status: string; kind?: string }>(
+      `/api/v0/activity/panel/approvals/${encodeURIComponent(approvalId)}/${action}`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
   }
 
   private async activityTasks(scope: "bots" | "groups", id: string): Promise<ActivityLogTask[]> {

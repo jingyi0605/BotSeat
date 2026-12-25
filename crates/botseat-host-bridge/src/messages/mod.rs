@@ -20,7 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use botseat_core::CoreError;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -33,10 +33,16 @@ pub use chat_db::MacMessages;
 pub use contacts::{ContactRecord, FindContactsResult, MacContacts, normalize_contact};
 pub use handler::{MacMessagesCapabilityHandler, MessagesBridgeConfig};
 
-/// Default command timeout for native helper invocations (sqlite3 / osascript / sips).
+/// Default command timeout for native helper invocations (`sqlite3` / `osascript` / `sips`).
 pub const DEFAULT_NATIVE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Error returned by native command execution, distinguishing automation denial (`-1743`).
+/// Hard upper bound on stdout collected from a single native helper invocation (16 MiB).
+pub const MAX_NATIVE_CMD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard upper bound on stderr inspected in memory for diagnostic error classification (64 KiB).
+const MAX_NATIVE_CMD_STDERR_BYTES: usize = 64 * 1024;
+
+/// Error returned by native command execution, carrying only sanitized codes and messages.
 #[derive(Debug, Clone)]
 pub struct NativeCmdError {
     pub code: String,
@@ -56,7 +62,13 @@ impl NativeCmdError {
             "automation_denied" | "permission_denied" | "messages_platform_unsupported" => {
                 CoreError::forbidden(self.code, self.message)
             }
-            "cancelled" => CoreError::conflict("cancelled", self.message),
+            "chat_not_found" => CoreError::not_found(self.code, self.message),
+            "imessage_send_invalid" | "imessage_attachments_too_large" => {
+                CoreError::validation(self.code, self.message)
+            }
+            "cancelled" | "send_cancelled_before_dispatch" | "messages_off" => {
+                CoreError::conflict(self.code, self.message)
+            }
             _ => CoreError::unavailable(self.code, self.message),
         }
     }
@@ -75,9 +87,92 @@ pub trait NativeCommandRunner: Send + Sync {
     ) -> Result<String, NativeCmdError>;
 }
 
-/// Production OS process runner using `tokio::process::Command`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemCommandRunner;
+/// Production OS process runner using `tokio::process::Command` with bounded output capture
+/// and sanitized error classification (never echoing raw stderr/stdout that may contain
+/// recipients, message bodies, or local paths).
+#[derive(Debug, Clone, Copy)]
+pub struct SystemCommandRunner {
+    max_stdout_bytes: usize,
+}
+
+impl Default for SystemCommandRunner {
+    fn default() -> Self {
+        Self {
+            max_stdout_bytes: MAX_NATIVE_CMD_STDOUT_BYTES,
+        }
+    }
+}
+
+impl SystemCommandRunner {
+    pub fn with_max_stdout_bytes(max_stdout_bytes: usize) -> Self {
+        Self { max_stdout_bytes }
+    }
+}
+
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok((out, false));
+        }
+        if out.len().saturating_add(n) > limit {
+            let take = limit.saturating_sub(out.len());
+            out.extend_from_slice(&chunk[..take]);
+            return Ok((out, true));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Classify a non-zero exit from a native macOS helper into a sanitized [`NativeCmdError`]
+/// without leaking raw stderr/stdout strings into logs, tool results, or card metadata.
+pub(crate) fn sanitize_command_failure(
+    program: &str,
+    exit_code: Option<i32>,
+    stderr_sample: &str,
+) -> NativeCmdError {
+    let helper = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("helper");
+
+    if stderr_sample.contains("-1743") {
+        return NativeCmdError::new(
+            "automation_denied",
+            "macOS Automation access to Messages was refused (-1743).",
+        );
+    }
+    if stderr_sample.contains("-1728") {
+        return NativeCmdError::new(
+            "chat_not_found",
+            "Requested Messages recipient or conversation was not found (-1728).",
+        );
+    }
+    if stderr_sample.contains("authorization denied")
+        || stderr_sample.contains("unable to open database")
+        || stderr_sample.contains("operation not permitted")
+    {
+        return NativeCmdError::new(
+            "permission_denied",
+            format!(
+                "Native helper '{helper}' lacked macOS permission to access the target resource."
+            ),
+        );
+    }
+
+    let code_label = exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "signal".to_owned());
+    NativeCmdError::new(
+        "native_command_failed",
+        format!("Native helper '{helper}' exited with status {code_label}."),
+    )
+}
 
 #[async_trait]
 impl NativeCommandRunner for SystemCommandRunner {
@@ -90,8 +185,13 @@ impl NativeCommandRunner for SystemCommandRunner {
         cancel: &CancellationToken,
     ) -> Result<String, NativeCmdError> {
         if cancel.is_cancelled() {
-            return Err(NativeCmdError::new("cancelled", "Operation cancelled"));
+            return Err(NativeCmdError::new("cancelled", "Operation was cancelled."));
         }
+
+        let helper = Path::new(program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("helper");
 
         let mut cmd = Command::new(program);
         cmd.args(args)
@@ -104,64 +204,111 @@ impl NativeCommandRunner for SystemCommandRunner {
             cmd.stdin(Stdio::null());
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = cmd.spawn().map_err(|_| {
             NativeCmdError::new(
                 "native_command_failed",
-                format!("Failed to spawn {program}: {e}"),
+                format!("Could not start native helper '{helper}'."),
             )
         })?;
 
         if let Some(input) = stdin_bytes
             && let Some(mut stdin) = child.stdin.take()
         {
-            stdin.write_all(input).await.map_err(|e| {
+            stdin.write_all(input).await.map_err(|_| {
                 NativeCmdError::new(
                     "native_command_failed",
-                    format!("Failed writing stdin: {e}"),
+                    format!("Could not write input to native helper '{helper}'."),
                 )
             })?;
             drop(stdin);
         }
 
-        let output = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                // `kill_on_drop(true)` terminates the spawned child when the select future drops.
-                return Err(NativeCmdError::new("cancelled", "Operation cancelled"));
+        let stdout_pipe = child.stdout.take().ok_or_else(|| {
+            NativeCmdError::new(
+                "native_command_failed",
+                format!("Missing stdout pipe for native helper '{helper}'."),
+            )
+        })?;
+        let stderr_pipe = child.stderr.take().ok_or_else(|| {
+            NativeCmdError::new(
+                "native_command_failed",
+                format!("Missing stderr pipe for native helper '{helper}'."),
+            )
+        })?;
+
+        let max_stdout = self.max_stdout_bytes;
+        let run_future = async move {
+            let stdout_task = tokio::spawn(read_bounded(stdout_pipe, max_stdout));
+            let stderr_task = tokio::spawn(read_bounded(stderr_pipe, MAX_NATIVE_CMD_STDERR_BYTES));
+
+            let (stdout_bytes, stdout_overflow) = stdout_task
+                .await
+                .map_err(|_| {
+                    NativeCmdError::new(
+                        "native_command_failed",
+                        format!("Reading stdout from '{helper}' was interrupted."),
+                    )
+                })?
+                .map_err(|_| {
+                    NativeCmdError::new(
+                        "native_command_failed",
+                        format!("Failed reading stdout from '{helper}'."),
+                    )
+                })?;
+
+            if stdout_overflow {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                return Err(NativeCmdError::new(
+                    "native_output_too_large",
+                    format!(
+                        "Native helper '{helper}' exceeded the {max_stdout}-byte output ceiling."
+                    ),
+                ));
             }
-            res = tokio::time::timeout(timeout, child.wait_with_output()) => {
-                match res {
-                    Ok(Ok(out)) => out,
-                    Ok(Err(e)) => {
-                        return Err(NativeCmdError::new(
-                            "native_command_failed",
-                            format!("Command {program} failed: {e}"),
-                        ));
-                    }
-                    Err(_) => {
-                        return Err(NativeCmdError::new(
-                            "native_command_timeout",
-                            format!("Command {program} timed out after {}s", timeout.as_secs()),
-                        ));
-                    }
-                }
+
+            let status = child.wait().await.map_err(|_| {
+                NativeCmdError::new(
+                    "native_command_failed",
+                    format!("Waiting for native helper '{helper}' failed."),
+                )
+            })?;
+
+            let stderr_bytes = stderr_task
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|(b, _)| b)
+                .unwrap_or_default();
+
+            if !status.success() {
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                return Err(sanitize_command_failure(
+                    program,
+                    status.code(),
+                    &stderr_text,
+                ));
             }
+
+            Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
         };
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let detail = if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                format!("{program} exited with status {}", output.status)
-            };
-            return Err(NativeCmdError::new("native_command_failed", detail));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                Err(NativeCmdError::new("cancelled", "Operation was cancelled."))
+            }
+            res = tokio::time::timeout(timeout, run_future) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(NativeCmdError::new(
+                        "native_command_timeout",
+                        format!("Native helper '{helper}' timed out after {}s.", timeout.as_secs()),
+                    )),
+                }
+            }
         }
-
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 
@@ -182,8 +329,8 @@ pub fn sql_text(value: &str) -> String {
 
 /// Execute a read-only SQLite query returning JSON rows via the system `sqlite3` binary.
 ///
-/// Always passes `-readonly`, `-json`, and `PRAGMA query_only = ON` so the target database
-/// (e.g. `~/Library/Messages/chat.db` or `TCC.db`) is never modified or locked for writes.
+/// Always passes `-batch -init /dev/null -readonly -json` and `PRAGMA query_only = ON` so any
+/// user `~/.sqliterc` cannot corrupt JSON output and the database is never opened writable.
 pub async fn sqlite_query_readonly(
     runner: &dyn NativeCommandRunner,
     db_path: &Path,
@@ -204,7 +351,14 @@ pub async fn sqlite_query_readonly(
             .replace('#', "%23")
     );
     let script = format!(".timeout 5000\nPRAGMA query_only = ON;\n{sql};\n");
-    let args = vec!["-readonly".to_owned(), "-json".to_owned(), uri];
+    let args = vec![
+        "-batch".to_owned(),
+        "-init".to_owned(),
+        "/dev/null".to_owned(),
+        "-readonly".to_owned(),
+        "-json".to_owned(),
+        uri,
+    ];
     let stdout = runner
         .run(
             sqlite_bin,
@@ -218,10 +372,10 @@ pub async fn sqlite_query_readonly(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
+    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
         NativeCmdError::new(
             "sqlite_parse_failed",
-            format!("Failed to parse sqlite3 JSON output: {e}"),
+            "Read-only SQLite helper returned malformed JSON output.",
         )
     })?;
     match parsed {

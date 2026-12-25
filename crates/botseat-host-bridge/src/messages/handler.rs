@@ -1,6 +1,6 @@
 //! Unified [`HostCapabilityHandler`] for macOS Messages (`FP-093`) and Contacts (`FP-094`)
-//! enforcing platform gating, user Messages toggle, prompt-free permission snapshots,
-//! Contacts `people` enrichment, and `NativeActionReceipts` idempotent sending.
+//! enforcing platform gating, user Messages toggle, prompt-free pre-flight TCC permission gates,
+//! Contacts `people` enrichment, and retry-safe `NativeActionReceipts` idempotent sending.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::action_receipts::{NativeActionReceipts, ReceiptBeginOutcome};
-use crate::bridge::{CapabilityDispatchRequest, HostBridgeDispatcher, HostCapabilityHandler};
+use crate::bridge::{
+    CapabilityDispatchRequest, HostBridgeDispatcher, HostCapabilityHandler,
+    is_preflight_no_side_effect_error,
+};
 use crate::messages::access::MessagesAccess;
 use crate::messages::chat_db::MacMessages;
 use crate::messages::contacts::MacContacts;
@@ -128,8 +131,13 @@ impl MacMessagesCapabilityHandler {
         dispatcher.register_capability(MESSAGES_SEND_FILES_TOOL, handler);
     }
 
-    async fn enrich_people(&self, result: &mut Value, cancel: &CancellationToken) {
-        if result.get("people").is_none() {
+    async fn enrich_people(
+        &self,
+        result: &mut Value,
+        contacts_granted: bool,
+        cancel: &CancellationToken,
+    ) {
+        if !contacts_granted || result.get("people").is_none() {
             return;
         }
         let mut handles = Vec::new();
@@ -187,14 +195,14 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
         if !self.config.platform_supported {
             return Err(CoreError::forbidden(
                 "messages_platform_unsupported",
-                "Messages and Contacts require a connected Mac",
+                "Messages and Contacts integration requires a connected macOS desktop.",
             ));
         }
 
         if !self.enabled.load(Ordering::SeqCst) {
             return Err(CoreError::conflict(
                 "messages_off",
-                "Messages is turned off in the user's settings on this Mac, so their Messages cannot be read or sent from here. Do not retry while it stays off. If the user wants this, ask them to turn it back on in BotSeat Settings → Computer → Messages on that Mac.",
+                "Messages integration is disabled on this Mac. Ask the owner to enable it in BotSeat Settings -> Computer -> Messages before trying again.",
             ));
         }
 
@@ -206,10 +214,10 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                     MessagesGrantState::Denied => "denied",
                     MessagesGrantState::NotAsked | MessagesGrantState::Unknown => "notAsked",
                 };
-                let contacts = if perms.contacts == MessagesGrantState::Granted {
-                    "granted"
-                } else {
-                    "denied"
+                let contacts = match perms.contacts {
+                    MessagesGrantState::Granted => "granted",
+                    MessagesGrantState::NotAsked => "notAsked",
+                    MessagesGrantState::Denied | MessagesGrantState::Unknown => "denied",
                 };
                 Ok(json!({
                     "kind": "check-permissions",
@@ -230,6 +238,13 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                 }))
             }
             "FindContacts" => {
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if perms.contacts != MessagesGrantState::Granted {
+                    return Err(CoreError::forbidden(
+                        "permission_denied",
+                        "macOS Contacts permission is not granted (contacts). Ask the owner to grant Contacts access in BotSeat Settings -> Computer -> Messages.",
+                    ));
+                }
                 let query = req
                     .arguments
                     .get("query")
@@ -241,42 +256,105 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                 })
             }
             "FindIMessageChats" => {
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if !perms.full_disk_access {
+                    return Err(CoreError::forbidden(
+                        "permission_denied",
+                        "macOS Full Disk Access is required to read Messages (fullDiskAccess). Ask the owner to grant Full Disk Access in BotSeat Settings -> Computer -> Messages.",
+                    ));
+                }
                 let mut res = self.messages.find_chats(&req.arguments, &cancel).await?;
-                self.enrich_people(&mut res, &cancel).await;
+                self.enrich_people(
+                    &mut res,
+                    perms.contacts == MessagesGrantState::Granted,
+                    &cancel,
+                )
+                .await;
                 Ok(res)
             }
             "ChatItems" => {
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if !perms.full_disk_access {
+                    return Err(CoreError::forbidden(
+                        "permission_denied",
+                        "macOS Full Disk Access is required to read Messages (fullDiskAccess). Ask the owner to grant Full Disk Access in BotSeat Settings -> Computer -> Messages.",
+                    ));
+                }
                 let mut res = self.messages.chat_items(&req.arguments, &cancel).await?;
-                self.enrich_people(&mut res, &cancel).await;
+                self.enrich_people(
+                    &mut res,
+                    perms.contacts == MessagesGrantState::Granted,
+                    &cancel,
+                )
+                .await;
                 Ok(res)
             }
             "SearchIMessages" => {
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if !perms.full_disk_access {
+                    return Err(CoreError::forbidden(
+                        "permission_denied",
+                        "macOS Full Disk Access is required to search Messages (fullDiskAccess). Ask the owner to grant Full Disk Access in BotSeat Settings -> Computer -> Messages.",
+                    ));
+                }
                 let mut res = self.messages.search(&req.arguments, &cancel).await?;
-                self.enrich_people(&mut res, &cancel).await;
+                self.enrich_people(
+                    &mut res,
+                    perms.contacts == MessagesGrantState::Granted,
+                    &cancel,
+                )
+                .await;
                 Ok(res)
             }
             "IMessageActivity" => {
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if !perms.full_disk_access {
+                    return Err(CoreError::forbidden(
+                        "permission_denied",
+                        "macOS Full Disk Access is required to inspect Messages activity (fullDiskAccess). Ask the owner to grant Full Disk Access in BotSeat Settings -> Computer -> Messages.",
+                    ));
+                }
                 let mut res = self.messages.activity(&req.arguments, &cancel).await?;
-                self.enrich_people(&mut res, &cancel).await;
+                self.enrich_people(
+                    &mut res,
+                    perms.contacts == MessagesGrantState::Granted,
+                    &cancel,
+                )
+                .await;
                 Ok(res)
             }
             "FetchIMessageAttachment" => {
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if !perms.full_disk_access {
+                    return Err(CoreError::forbidden(
+                        "permission_denied",
+                        "macOS Full Disk Access is required to read Messages attachments (fullDiskAccess). Ask the owner to grant Full Disk Access in BotSeat Settings -> Computer -> Messages.",
+                    ));
+                }
                 self.messages
                     .fetch_attachment(&req.arguments, &cancel)
                     .await
             }
             "SendIMessage" | MESSAGES_SEND_FILES_TOOL => {
+                // Pre-flight validation and Automation grant check before taking a receipt.
                 if req.tool == MESSAGES_SEND_FILES_TOOL {
                     let atts = validate_messages_send_files(req.arguments.get("attachments"))?;
                     if atts.is_empty() {
                         return Err(CoreError::validation(
                             "imessage_send_invalid",
-                            "Attachments are required",
+                            "At least one attachment is required for attachment delivery.",
                         ));
                     }
                 }
+                let perms = self.access.permissions(Duration::ZERO, &cancel).await;
+                if perms.automation == MessagesGrantState::Denied {
+                    return Err(CoreError::forbidden(
+                        "automation_denied",
+                        "macOS Automation permission for Messages is denied on this Mac.",
+                    ));
+                }
 
-                // Durable per-callId idempotency guard (when dispatcher wasn't already wrapping it)
+                // Durable per-callId idempotency guard (when dispatcher wasn't already wrapping it).
                 let use_local_receipt = !req.idempotent_side_effect && self.receipts.is_some();
                 if use_local_receipt
                     && let Some(ref receipts) = self.receipts
@@ -302,22 +380,22 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
                             self.access
                                 .note_automation(MessagesGrantState::Denied)
                                 .await;
-                            // Automation was refused before anything was sent; remove/abort receipt so retry works after grant.
-                            return Err(CoreError::forbidden(
-                                "automation_denied",
-                                "This Mac has not granted BotSeat Automation for Messages.",
-                            ));
                         }
+                        let core_err = err.into_core_error();
                         if use_local_receipt && let Some(ref receipts) = self.receipts {
-                            let _ = receipts.mark_uncertain(&req.bot_id, &req.call_id);
+                            if is_preflight_no_side_effect_error(&core_err) {
+                                let _ = receipts.abort_if_running(&req.bot_id, &req.call_id);
+                            } else {
+                                let _ = receipts.mark_uncertain(&req.bot_id, &req.call_id);
+                            }
                         }
-                        Err(err.into_core_error())
+                        Err(core_err)
                     }
                 }
             }
             other => Err(CoreError::not_found(
                 "capability_unsupported",
-                format!("Unknown Messages capability '{other}'"),
+                format!("Unknown Messages capability '{other}'."),
             )),
         }
     }
@@ -327,26 +405,68 @@ impl HostCapabilityHandler for MacMessagesCapabilityHandler {
 mod tests {
     use super::*;
     use crate::messages::{NativeCmdError, NativeCommandRunner};
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
-    struct FakeSendRunner {
-        response: String,
-        calls: AtomicUsize,
+    struct ScriptedRunner {
+        contacts_auth: Mutex<String>,
+        send_outcomes: Mutex<Vec<Result<String, NativeCmdError>>>,
+        send_calls: AtomicUsize,
+        contacts_query_calls: AtomicUsize,
+        fail_on_contacts_query: AtomicBool,
+    }
+
+    impl ScriptedRunner {
+        fn new(contacts_auth: &str, send_outcomes: Vec<Result<String, NativeCmdError>>) -> Self {
+            Self {
+                contacts_auth: Mutex::new(contacts_auth.to_owned()),
+                send_outcomes: Mutex::new(send_outcomes),
+                send_calls: AtomicUsize::new(0),
+                contacts_query_calls: AtomicUsize::new(0),
+                fail_on_contacts_query: AtomicBool::new(false),
+            }
+        }
     }
 
     #[async_trait]
-    impl NativeCommandRunner for FakeSendRunner {
+    impl NativeCommandRunner for ScriptedRunner {
         async fn run(
             &self,
             program: &str,
-            _args: &[String],
+            args: &[String],
             _stdin: Option<&[u8]>,
             _timeout: Duration,
             _cancel: &CancellationToken,
         ) -> Result<String, NativeCmdError> {
             if program == "/usr/bin/osascript" {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                return Ok(self.response.clone());
+                let script = args
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if script.contains("authorizationStatusForEntityType")
+                    && !script.contains("unifiedContactsMatchingPredicateKeysToFetchError")
+                {
+                    return Ok(self.contacts_auth.lock().unwrap().clone());
+                }
+                if script.contains("unifiedContactsMatchingPredicateKeysToFetchError") {
+                    self.contacts_query_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_on_contacts_query.load(Ordering::SeqCst) {
+                        panic!(
+                            "Contacts query script executed while contacts permission != granted!"
+                        );
+                    }
+                    return Ok(
+                        json!({"kind": "find-contacts", "region": "US", "contacts": [], "total": 0})
+                            .to_string(),
+                    );
+                }
+                self.send_calls.fetch_add(1, Ordering::SeqCst);
+                let mut q = self.send_outcomes.lock().unwrap();
+                if !q.is_empty() {
+                    return q.remove(0);
+                }
+                return Ok("submitted".to_owned());
             }
             Ok("[]".to_owned())
         }
@@ -355,10 +475,7 @@ mod tests {
     #[tokio::test]
     async fn non_macos_host_reports_messages_platform_unsupported() {
         let tmp = tempfile::tempdir().unwrap();
-        let runner = Arc::new(FakeSendRunner {
-            response: "submitted".to_owned(),
-            calls: AtomicUsize::new(0),
-        });
+        let runner = Arc::new(ScriptedRunner::new("3", vec![Ok("submitted".to_owned())]));
         let handler = MacMessagesCapabilityHandler::new(
             MessagesBridgeConfig {
                 platform_supported: false,
@@ -382,10 +499,10 @@ mod tests {
         let err = handler
             .handle(
                 &CapabilityDispatchRequest {
-                    tool: "FindIMessageChats".to_owned(),
                     bot_id: "bot-1".to_owned(),
-                    call_id: "c-1".to_owned(),
+                    call_id: "call-1".to_owned(),
                     machine_id: None,
+                    tool: "FindIMessageChats".to_owned(),
                     arguments: json!({}),
                     idempotent_side_effect: false,
                 },
@@ -397,14 +514,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_imessage_uses_receipts_idempotency_and_handles_automation_denied() {
+    async fn find_contacts_blocks_without_invoking_query_when_not_asked() {
         let tmp = tempfile::tempdir().unwrap();
-        let receipts =
-            Arc::new(NativeActionReceipts::open(tmp.path().join("receipts.json")).unwrap());
-        let runner = Arc::new(FakeSendRunner {
-            response: "submitted".to_owned(),
-            calls: AtomicUsize::new(0),
-        });
+        let runner = Arc::new(ScriptedRunner::new("0", vec![]));
+        runner.fail_on_contacts_query.store(true, Ordering::SeqCst);
+
         let handler = MacMessagesCapabilityHandler::new(
             MessagesBridgeConfig {
                 platform_supported: true,
@@ -422,71 +536,159 @@ mod tests {
                 tmp.path().join("outbox"),
             )),
             Arc::new(MacContacts::new(runner.clone())),
-            Some(receipts),
-        );
-
-        let req = CapabilityDispatchRequest {
-            tool: "SendIMessage".to_owned(),
-            bot_id: "bot-1".to_owned(),
-            call_id: "imessage-send:card-1".to_owned(),
-            machine_id: None,
-            arguments: json!({"to": "+15555550100", "text": "Hello once"}),
-            idempotent_side_effect: false,
-        };
-        let r1 = handler
-            .handle(&req, CancellationToken::new())
-            .await
-            .unwrap();
-        let r2 = handler
-            .handle(&req, CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(r1["kind"], "send");
-        assert_eq!(r1, r2);
-        assert_eq!(
-            runner.calls.load(Ordering::SeqCst),
-            1,
-            "Duplicate callId must replay cached receipt without invoking osascript twice"
-        );
-
-        // Automation denied (-1743) reports missing grant cleanly
-        let denied_runner = Arc::new(FakeSendRunner {
-            response: "automation_denied".to_owned(),
-            calls: AtomicUsize::new(0),
-        });
-        let denied_handler = MacMessagesCapabilityHandler::new(
-            MessagesBridgeConfig {
-                platform_supported: true,
-            },
-            true,
-            Arc::new(MessagesAccess::new(
-                denied_runner.clone(),
-                tmp.path().to_path_buf(),
-                tmp.path().join("TCC.db"),
-                vec![],
-            )),
-            Arc::new(MacMessages::new(
-                denied_runner.clone(),
-                tmp.path().to_path_buf(),
-                tmp.path().join("outbox"),
-            )),
-            Arc::new(MacContacts::new(denied_runner)),
             None,
         );
-        let err = denied_handler
+
+        let err = handler
             .handle(
                 &CapabilityDispatchRequest {
-                    tool: "SendIMessage".to_owned(),
                     bot_id: "bot-1".to_owned(),
-                    call_id: "imessage-send:card-2".to_owned(),
+                    call_id: "call-contacts-1".to_owned(),
                     machine_id: None,
-                    arguments: json!({"to": "+15555550100", "text": "Blocked"}),
+                    tool: "FindContacts".to_owned(),
+                    arguments: json!({"query": "Alice"}),
                     idempotent_side_effect: false,
                 },
                 CancellationToken::new(),
             )
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "automation_denied");
+        assert_eq!(err.code(), "permission_denied");
+        assert_eq!(runner.contacts_query_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn chat_db_tools_block_with_permission_denied_when_fda_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        // No chat.db exists -> full_disk_access == false
+        let runner = Arc::new(ScriptedRunner::new("3", vec![]));
+        let handler = MacMessagesCapabilityHandler::new(
+            MessagesBridgeConfig {
+                platform_supported: true,
+            },
+            true,
+            Arc::new(MessagesAccess::new(
+                runner.clone(),
+                tmp.path().to_path_buf(),
+                tmp.path().join("TCC.db"),
+                vec![],
+            )),
+            Arc::new(MacMessages::new(
+                runner.clone(),
+                tmp.path().to_path_buf(),
+                tmp.path().join("outbox"),
+            )),
+            Arc::new(MacContacts::new(runner)),
+            None,
+        );
+
+        for tool in [
+            "FindIMessageChats",
+            "ChatItems",
+            "SearchIMessages",
+            "IMessageActivity",
+            "FetchIMessageAttachment",
+        ] {
+            let err = handler
+                .handle(
+                    &CapabilityDispatchRequest {
+                        bot_id: "bot-1".to_owned(),
+                        call_id: format!("call-{tool}"),
+                        machine_id: None,
+                        tool: tool.to_owned(),
+                        arguments: json!({"query": "hi", "since": "2024-01-01T00:00:00Z"}),
+                        idempotent_side_effect: false,
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "permission_denied",
+                "tool {tool} must fail with permission_denied"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn automation_denied_aborts_receipt_so_same_call_id_retries_after_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let receipts =
+            Arc::new(NativeActionReceipts::open(tmp.path().join("receipts.json")).unwrap());
+        let runner = Arc::new(ScriptedRunner::new(
+            "3",
+            vec![
+                Ok("automation_denied".to_owned()),
+                Ok("submitted".to_owned()),
+            ],
+        ));
+        let access = Arc::new(MessagesAccess::new(
+            runner.clone(),
+            tmp.path().to_path_buf(),
+            tmp.path().join("TCC.db"),
+            vec![],
+        ));
+        let handler = Arc::new(MacMessagesCapabilityHandler::new(
+            MessagesBridgeConfig {
+                platform_supported: true,
+            },
+            true,
+            access.clone(),
+            Arc::new(MacMessages::new(
+                runner.clone(),
+                tmp.path().to_path_buf(),
+                tmp.path().join("outbox"),
+            )),
+            Arc::new(MacContacts::new(runner.clone())),
+            Some(receipts.clone()),
+        ));
+
+        let mut dispatcher = HostBridgeDispatcher::new().with_receipts(receipts);
+        handler.register_all(&mut dispatcher);
+
+        let req = CapabilityDispatchRequest {
+            bot_id: "bot-1".to_owned(),
+            call_id: "imessage-send:msg-retry-1".to_owned(),
+            machine_id: None,
+            tool: "SendIMessage".to_owned(),
+            arguments: json!({"to": "+15555550100", "text": "Hello retry"}),
+            idempotent_side_effect: true,
+        };
+
+        // 1st attempt: -1743 automation_denied -> receipt MUST be aborted (not left Running/Uncertain)
+        let first_err = dispatcher
+            .dispatch_capability(&req, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(first_err.code(), "automation_denied");
+        assert_eq!(runner.send_calls.load(Ordering::SeqCst), 1);
+
+        // Pre-flight gate blocks while still denied without calling osascript again
+        let blocked_err = dispatcher
+            .dispatch_capability(&req, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(blocked_err.code(), "automation_denied");
+        assert_eq!(runner.send_calls.load(Ordering::SeqCst), 1);
+
+        // User grants Automation permission
+        access.note_automation(MessagesGrantState::Granted).await;
+
+        // 2nd attempt with the EXACT SAME callId succeeds and completes the receipt
+        let ok = dispatcher
+            .dispatch_capability(&req, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ok["kind"], "send");
+        assert_eq!(runner.send_calls.load(Ordering::SeqCst), 2);
+
+        // 3rd attempt with same callId replays cached result without re-sending
+        let replay = dispatcher
+            .dispatch_capability(&req, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(replay["kind"], "send");
+        assert_eq!(runner.send_calls.load(Ordering::SeqCst), 2);
     }
 }

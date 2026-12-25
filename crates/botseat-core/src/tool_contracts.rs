@@ -114,6 +114,8 @@ pub struct FrozenToolPlan {
     pub is_coordinated_group: bool,
     pub is_group_coordinator: bool,
     pub is_enterprise: bool,
+    #[serde(default)]
+    pub has_messages: bool,
 }
 
 /// Authoritative Tier 1 direct tool names (excluding conditional sandbox/search/channel guards).

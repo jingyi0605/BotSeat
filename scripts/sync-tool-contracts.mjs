@@ -124,7 +124,38 @@ function buildToolContracts(upstreamRev) {
     };
   }
 
-  // Ensure SendIMessage exposes attachmentPaths for frozen deliverable snapshots (`Spec 013.2`)
+  // Spec 013.2: add optional `machineId` across all 8 macOS Messages/Contacts tools,
+  // expose `attachmentPaths` on `SendIMessage`, and align descriptions with BotSeat tool names.
+  const MESSAGES_AND_CONTACTS_TOOLS = [
+    "FindIMessageChats",
+    "ChatItems",
+    "SearchIMessages",
+    "IMessageActivity",
+    "FetchIMessageAttachment",
+    "CheckIMessagePermissions",
+    "FindContacts",
+    "SendIMessage",
+  ];
+  for (const toolName of MESSAGES_AND_CONTACTS_TOOLS) {
+    if (tools[toolName]?.inputSchema) {
+      if (!tools[toolName].inputSchema.properties) {
+        tools[toolName].inputSchema.properties = {};
+      }
+      tools[toolName].inputSchema.properties.machineId = {
+        type: "string",
+        description:
+          "Optional target Mac machineId to disambiguate when multiple connected Macs have Messages enabled.",
+      };
+    }
+  }
+  if (tools.FetchIMessageAttachment) {
+    tools.FetchIMessageAttachment.description =
+      "Fetch an attachment from a message in the owner's macOS Messages history. Inline images (PNG, JPEG, WebP, GIF; HEIC converted to JPEG) are returned for visual inspection; non-image files are saved to the active sandbox computer where you can inspect them with ReadFile. Fails for files over 100 MiB or attachments not yet downloaded locally.";
+  }
+  if (tools.CheckIMessagePermissions) {
+    tools.CheckIMessagePermissions.description =
+      "Check which macOS permissions are granted for the Messages and Contacts bridge without triggering system prompts: `fullDiskAccess` (reading history), `automation` (sending via Messages.app), and `contacts` (FindContacts). Call this after a `permission_denied` or `automation_denied` error to guide the owner to Settings -> Computer -> Messages. A declined approval card is not a permission error.";
+  }
   if (tools.SendIMessage?.inputSchema?.properties) {
     tools.SendIMessage.inputSchema.properties.attachmentPaths = {
       type: "array",
@@ -132,7 +163,7 @@ function buildToolContracts(upstreamRev) {
       maxItems: 10,
       items: { type: "string", pattern: "^/" },
       description:
-        "Optional list of 1–10 absolute file paths on the computer to attach (frozen before owner approval; max 25 MiB total).",
+        "Optional list of 1-10 absolute sandbox file paths to attach (snapshotted before owner approval; max 25 MiB total).",
     };
     if (Array.isArray(tools.SendIMessage.inputSchema.required)) {
       tools.SendIMessage.inputSchema.required = tools.SendIMessage.inputSchema.required.filter(

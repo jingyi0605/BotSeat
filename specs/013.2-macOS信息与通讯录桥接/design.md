@@ -34,7 +34,7 @@
 ```mermaid
 flowchart LR
     LLM["Worker Agent Loop\n(Tier 3 builtin: FindTools + CallTool)"] -->|POST /api/internal/tools/call| SRV["botseat-server\ninternal_tools + MessagesSendService"]
-    SRV -->|PG17 事务 & 冻结附件| DB["PostgreSQL 17\nhost_machines + messages_allowed_recipients\n+ channel_messages + approval_requests"]
+    SRV -->|PG17 事务 & 冻结附件| DB["PostgreSQL 17\nhost_machines (含 messages_allowed_recipients JSONB)\n+ channel_messages + approval_requests"]
     SRV -->|HostMachineGrant 实时校验\nRelayForwardRequest /v1/capabilities| RELAY["MachineRelay / Direct Bridge"]
     RELAY -->|Outbound Long-Poll| DESK["Tauri Desktop HostBridgeWorker\n(botseat-host-bridge::messages)"]
     DESK -->|只读 SQLite| CHATDB["~/Library/Messages/chat.db\n& Attachments"]
@@ -51,7 +51,7 @@ flowchart LR
 | `botseat-core::host_bridge::messages` | `MessagesSend` / 附件校验、收件人标签与 `allowable` 判定、权限与能力扩展结构 | 原始 JSON / 参数 | 强类型验证结果或 `CoreError` |
 | `botseat-core::host_bridge::machine_identity` | `HostMachineCapabilities.extensions` 读写辅助、`validate_host_bridge_path` 放行消息/通讯录桥接路径 | 方法 + 路径 / Capabilities JSONB | 白名单结果 / 规范化能力结构 |
 | `botseat-core::tool_contracts` | 嵌入 8 个工具静态契约、移出 `DEFERRED_UNSUPPORTED_TOOLS`、纳入 `IMPLEMENTED_BUILTIN_TOOLS` 与 `READ_ONLY_SAFE_TOOLS` | `assets/tool_contracts.json` | 全局确定性注册表 |
-| `botseat-db` (`0009_imessage_bridge.sql` + `HostMachineGrantsRepo`) | `approval_requests` 新增 `imessage_send` 类型、`host_machines.messages_send_without_asking`、`messages_allowed_recipients` 表及 CRUD | `machine_id` / 收件人 / 设置补丁 | 白名单判定与设置视图 |
+| `botseat-db` (`0009_imessage_bridge.sql` + `HostMachineGrantsRepo`) | `approval_requests` 新增 `imessage_send` 类型、`host_machines.messages_send_without_asking` 与 `host_machines.messages_allowed_recipients` JSONB 列及 CRUD（保持 84 张物理表不变量） | `machine_id` / 收件人 / 设置补丁 | 白名单判定与设置视图 |
 | `botseat-host-bridge::messages` | 纯 Rust `typedstream`/`bplist00` 解码、跨版本只读 `chat.db` 查询、HEIC→JPEG、零弹窗权限探测、200 上限通讯录、AppleScript `argv` 发送与 `NativeActionReceipts` 幂等 | `CapabilityDispatchRequest` / HTTP 桥接请求 | 规范 JSON 结果或明确平台/权限错误 |
 | `botseat-server::host_bridge::messages_send` | 目标 Mac 选择与 `HostMachineGrant` 实时校验、附件冻结落盘（SHA-256）、审批卡片创建与重复确认、白名单自动发送、卡片状态机变更与 Activity Panel 审批闭环 | 工具调用 / 用户卡片操作 / 面板审批 | 卡片视图 / 工具回执 / 唤醒任务 |
 | `botseat-worker` (`internal_tool_bridge` + `daemon_executor`) | 挂载 8 个 Tier 3 `builtin` 工具；`FetchIMessageAttachment` 图片多模态回传与非图片落入沙箱；`SendIMessage` 沙箱 `attachmentPaths` 预读取与冻结上传 | 模型工具调用 | 多模态/结构化工具输出 |
@@ -151,7 +151,7 @@ flowchart LR
 
 ### 4.1 数据关系
 
-- `host_machines (1)` → `(N) messages_allowed_recipients`（按 `machine_id` 级联删除）。
+- `host_machines` 行内嵌 `messages_allowed_recipients JSONB` 数组（随 `host_machines` 删除自动级联清除，保持 84 张物理表不变量）。
 - `channel_messages (type = "imessage-send")` ↔ `approval_requests (kind = "imessage_send", message_id)`（一对一关联，统一驱动聊天卡片与 Activity Panel）。
 
 ### 4.2 `imessage-send` 卡片状态机

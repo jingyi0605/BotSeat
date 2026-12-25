@@ -1,5 +1,6 @@
-//! Native macOS Contacts lookup (`FP-094`) with strict 200-result cap, E.164 phone normalization,
-//! and prompt-free handle-to-name enrichment for Messages queries.
+//! Native macOS Contacts adapter (`FP-094`) with a strict 200-record ceiling,
+//! broad E.164 telephone normalization, prompt-free permission enforcement, and
+//! handle-to-name enrichment for Messages threads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -12,63 +13,135 @@ use tokio_util::sync::CancellationToken;
 
 use crate::messages::{DEFAULT_NATIVE_CMD_TIMEOUT, NativeCommandRunner, SystemCommandRunner};
 
-const CONTACTS_JXA_SCRIPT: &str = r#"ObjC.import('Contacts'); ObjC.import('Foundation');
+/// BotSeat-authored JXA helper for querying macOS AddressBook via `Contacts.framework`.
+/// Refuses to invoke `CNContactStore` unless macOS authorization is already granted
+/// (statuses 3 or 4), except when `allowPrompt` is explicitly set by a user-initiated
+/// permission button click.
+const BOTSEAT_CONTACTS_LOOKUP_JXA: &str = r#"ObjC.import('Contacts');
+ObjC.import('Foundation');
+
+function unwrapOrEmpty(nsVal) {
+  const v = ObjC.unwrap(nsVal);
+  return v ? String(v) : '';
+}
+
+function buildDisplayName(entry) {
+  const segments = [
+    unwrapOrEmpty(entry.givenName),
+    unwrapOrEmpty(entry.middleName),
+    unwrapOrEmpty(entry.familyName),
+  ].filter(function (s) { return s.length > 0; });
+  if (segments.length > 0) return segments.join(' ');
+  const nick = unwrapOrEmpty(entry.nickname);
+  if (nick.length > 0) return nick;
+  return unwrapOrEmpty(entry.organizationName);
+}
+
+function buildMatchers(spec) {
+  if (Array.isArray(spec.handles)) {
+    return spec.handles.map(function (addr) {
+      if (addr.indexOf('@') !== -1) {
+        return $.CNContact.predicateForContactsMatchingEmailAddress($(addr));
+      }
+      const phoneObj = $.CNPhoneNumber.phoneNumberWithString($(addr));
+      return $.CNContact.predicateForContactsMatchingPhoneNumber(phoneObj);
+    });
+  }
+  return [$.CNContact.predicateForContactsMatchingName($(String(spec.query || '')))];
+}
+
 function run(argv) {
-  const input = JSON.parse(argv[0]);
-  const store = $.CNContactStore.alloc.init;
-  const error = Ref();
-  const keys = $([
+  const spec = JSON.parse(argv[0]);
+  const curLocale = $.NSLocale.currentLocale;
+  const localeRegion = unwrapOrEmpty(curLocale.objectForKey($.NSLocaleCountryCode)) || null;
+  const grantCode = Number($.CNContactStore.authorizationStatusForEntityType(0));
+  const authorized = grantCode === 3 || grantCode === 4;
+
+  if (!authorized && !spec.allowPrompt) {
+    return JSON.stringify({
+      kind: 'find-contacts',
+      region: localeRegion,
+      contacts: [],
+      total: 0,
+      permissionDenied: true,
+    });
+  }
+
+  const contactStore = $.CNContactStore.alloc.init;
+  const fetchErr = Ref();
+  const fetchFields = $([
     $.CNContactIdentifierKey,
     $.CNContactGivenNameKey,
-    $.CNContactFamilyNameKey,
     $.CNContactMiddleNameKey,
+    $.CNContactFamilyNameKey,
     $.CNContactNicknameKey,
     $.CNContactOrganizationNameKey,
     $.CNContactPhoneNumbersKey,
-    $.CNContactEmailAddressesKey
+    $.CNContactEmailAddressesKey,
   ]);
-  const result = [];
-  const seen = {};
-  let total = 0;
-  const region = ObjC.unwrap($.NSLocale.currentLocale.objectForKey($.NSLocaleCountryCode)) || null;
-  const authStatus = Number($.CNContactStore.authorizationStatusForEntityType(0));
-  if (input.handles && authStatus !== 3 && authStatus !== 4) {
-    return JSON.stringify({ kind: 'find-contacts', region: region, contacts: [], total: 0 });
-  }
-  const predicates = input.handles
-    ? input.handles.map(function(handle) {
-        return handle.indexOf('@') >= 0
-          ? $.CNContact.predicateForContactsMatchingEmailAddress($(handle))
-          : $.CNContact.predicateForContactsMatchingPhoneNumber($.CNPhoneNumber.phoneNumberWithString($(handle)));
-      })
-    : [$.CNContact.predicateForContactsMatchingName($(input.query))];
-  for (let p = 0; p < predicates.length; p++) {
-    const contacts = store.unifiedContactsMatchingPredicateKeysToFetchError(predicates[p], keys, error);
-    if (!contacts) throw Error('Contacts access unavailable');
-    const count = Number(contacts.count);
-    total += count;
-    const cap = Math.min(count, 201);
-    for (let i = 0; i < cap; i++) {
-      const c = contacts.objectAtIndex(i);
-      const id = ObjC.unwrap(c.identifier);
-      if (seen[id]) continue;
-      seen[id] = true;
-      const phones = [];
-      const emails = [];
-      for (let j = 0; j < Number(c.phoneNumbers.count); j++) {
-        phones.push(ObjC.unwrap(c.phoneNumbers.objectAtIndex(j).value.stringValue));
+
+  const collected = [];
+  const dedupeMap = Object.create(null);
+  let matchedCount = 0;
+
+  const matchers = buildMatchers(spec);
+  for (let mIdx = 0; mIdx < matchers.length; mIdx += 1) {
+    const batch = contactStore.unifiedContactsMatchingPredicateKeysToFetchError(
+      matchers[mIdx],
+      fetchFields,
+      fetchErr
+    );
+    if (!batch) {
+      return JSON.stringify({
+        kind: 'find-contacts',
+        region: localeRegion,
+        contacts: [],
+        total: 0,
+        permissionDenied: true,
+      });
+    }
+    const batchLen = Number(batch.count);
+    matchedCount += batchLen;
+    const inspectLimit = Math.min(batchLen, 201);
+    for (let idx = 0; idx < inspectLimit; idx += 1) {
+      const record = batch.objectAtIndex(idx);
+      const cid = unwrapOrEmpty(record.identifier);
+      if (!cid || dedupeMap[cid]) continue;
+      dedupeMap[cid] = true;
+
+      const phoneList = [];
+      const phoneCount = Number(record.phoneNumbers.count);
+      for (let k = 0; k < phoneCount; k += 1) {
+        const num = unwrapOrEmpty(record.phoneNumbers.objectAtIndex(k).value.stringValue);
+        if (num) phoneList.push(num);
       }
-      for (let j = 0; j < Number(c.emailAddresses.count); j++) {
-        emails.push(ObjC.unwrap(c.emailAddresses.objectAtIndex(j).value));
+
+      const emailList = [];
+      const emailCount = Number(record.emailAddresses.count);
+      for (let k = 0; k < emailCount; k += 1) {
+        const mail = unwrapOrEmpty(record.emailAddresses.objectAtIndex(k).value);
+        if (mail) emailList.push(mail);
       }
-      const parts = [ObjC.unwrap(c.givenName), ObjC.unwrap(c.middleName), ObjC.unwrap(c.familyName)].filter(Boolean);
-      const name = parts.join(' ') || ObjC.unwrap(c.nickname) || ObjC.unwrap(c.organizationName) || '';
-      result.push({ id: id, name: name, phones: phones, emails: emails });
+
+      collected.push({
+        id: cid,
+        name: buildDisplayName(record),
+        phones: phoneList,
+        emails: emailList,
+      });
     }
   }
-  const out = { kind: 'find-contacts', region: region, contacts: result.slice(0, 200), total: total };
-  if (total > 200) out.truncated = 'count';
-  return JSON.stringify(out);
+
+  const payload = {
+    kind: 'find-contacts',
+    region: localeRegion,
+    contacts: collected.slice(0, 200),
+    total: matchedCount,
+  };
+  if (matchedCount > 200) {
+    payload.truncated = 'count';
+  }
+  return JSON.stringify(payload);
 }"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +166,305 @@ pub struct FindContactsResult {
     pub truncated: Option<String>,
 }
 
-/// Normalize a raw phone string into strict E.164 (`+[1-9][0-9]{6,14}`) using an optional ISO-3166
-/// alpha-2 region code. Strings with extensions (`ext`, `x`, `;`, `,`, `#`) or unparseable lengths
-/// return `None` so callers keep them in `unresolvedPhones`.
+struct RegionDialRule {
+    regions: &'static [&'static str],
+    country_code: &'static str,
+    trunk_prefix: Option<&'static str>,
+    min_national_len: usize,
+    max_national_len: usize,
+}
+
+const REGION_DIAL_RULES: &[RegionDialRule] = &[
+    // North America (NANP)
+    RegionDialRule {
+        regions: &["US", "CA"],
+        country_code: "1",
+        trunk_prefix: Some("1"),
+        min_national_len: 10,
+        max_national_len: 10,
+    },
+    // East & Southeast Asia
+    RegionDialRule {
+        regions: &["CN"],
+        country_code: "86",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 11,
+    },
+    RegionDialRule {
+        regions: &["HK"],
+        country_code: "852",
+        trunk_prefix: None,
+        min_national_len: 8,
+        max_national_len: 8,
+    },
+    RegionDialRule {
+        regions: &["MO"],
+        country_code: "853",
+        trunk_prefix: None,
+        min_national_len: 8,
+        max_national_len: 8,
+    },
+    RegionDialRule {
+        regions: &["TW"],
+        country_code: "886",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["JP"],
+        country_code: "81",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["KR"],
+        country_code: "82",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["SG"],
+        country_code: "65",
+        trunk_prefix: None,
+        min_national_len: 8,
+        max_national_len: 8,
+    },
+    RegionDialRule {
+        regions: &["MY"],
+        country_code: "60",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["TH"],
+        country_code: "66",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["VN"],
+        country_code: "84",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["ID"],
+        country_code: "62",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 12,
+    },
+    RegionDialRule {
+        regions: &["PH"],
+        country_code: "63",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["IN"],
+        country_code: "91",
+        trunk_prefix: Some("0"),
+        min_national_len: 10,
+        max_national_len: 10,
+    },
+    // Oceania
+    RegionDialRule {
+        regions: &["AU"],
+        country_code: "61",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["NZ"],
+        country_code: "64",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 10,
+    },
+    // Europe
+    RegionDialRule {
+        regions: &["GB", "UK"],
+        country_code: "44",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["IE"],
+        country_code: "353",
+        trunk_prefix: Some("0"),
+        min_national_len: 7,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["DE"],
+        country_code: "49",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 11,
+    },
+    RegionDialRule {
+        regions: &["FR"],
+        country_code: "33",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["ES"],
+        country_code: "34",
+        trunk_prefix: None,
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["IT"],
+        country_code: "39",
+        trunk_prefix: None,
+        min_national_len: 8,
+        max_national_len: 11,
+    },
+    RegionDialRule {
+        regions: &["NL"],
+        country_code: "31",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["BE"],
+        country_code: "32",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["CH"],
+        country_code: "41",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["AT"],
+        country_code: "43",
+        trunk_prefix: Some("0"),
+        min_national_len: 7,
+        max_national_len: 12,
+    },
+    RegionDialRule {
+        regions: &["PL"],
+        country_code: "48",
+        trunk_prefix: None,
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["SE"],
+        country_code: "46",
+        trunk_prefix: Some("0"),
+        min_national_len: 7,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["NO"],
+        country_code: "47",
+        trunk_prefix: None,
+        min_national_len: 8,
+        max_national_len: 8,
+    },
+    RegionDialRule {
+        regions: &["DK"],
+        country_code: "45",
+        trunk_prefix: None,
+        min_national_len: 8,
+        max_national_len: 8,
+    },
+    RegionDialRule {
+        regions: &["FI"],
+        country_code: "358",
+        trunk_prefix: Some("0"),
+        min_national_len: 7,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["PT"],
+        country_code: "351",
+        trunk_prefix: None,
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["TR"],
+        country_code: "90",
+        trunk_prefix: Some("0"),
+        min_national_len: 10,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["RU", "KZ"],
+        country_code: "7",
+        trunk_prefix: Some("8"),
+        min_national_len: 10,
+        max_national_len: 10,
+    },
+    // Americas, Middle East & Africa
+    RegionDialRule {
+        regions: &["BR"],
+        country_code: "55",
+        trunk_prefix: Some("0"),
+        min_national_len: 10,
+        max_national_len: 11,
+    },
+    RegionDialRule {
+        regions: &["MX"],
+        country_code: "52",
+        trunk_prefix: None,
+        min_national_len: 10,
+        max_national_len: 10,
+    },
+    RegionDialRule {
+        regions: &["AE"],
+        country_code: "971",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["SA"],
+        country_code: "966",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["IL"],
+        country_code: "972",
+        trunk_prefix: Some("0"),
+        min_national_len: 8,
+        max_national_len: 9,
+    },
+    RegionDialRule {
+        regions: &["ZA"],
+        country_code: "27",
+        trunk_prefix: Some("0"),
+        min_national_len: 9,
+        max_national_len: 9,
+    },
+];
+
+/// Convert a raw phone string into strict E.164 (`+[1-9][0-9]{6,14}`) using an optional ISO-3166
+/// alpha-2 region code. Numbers containing extensions, alphabetic characters, or belonging to
+/// unsupported national formats return `None` so they remain visible in `unresolvedPhones`.
 pub fn normalize_phone_e164(raw: &str, region: Option<&str>) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -122,87 +491,30 @@ pub fn normalize_phone_e164(raw: &str, region: Option<&str>) -> Option<String> {
         format!("+{rest}")
     } else {
         let reg = region.unwrap_or("").trim().to_ascii_uppercase();
-        match reg.as_str() {
-            "US" | "CA" => {
-                if digits.len() == 10 {
-                    format!("+1{digits}")
-                } else if digits.len() == 11 && digits.starts_with('1') {
-                    format!("+{digits}")
-                } else {
-                    return None;
-                }
-            }
-            "CN" => {
-                if digits.len() == 11 && digits.starts_with('1') {
-                    format!("+86{digits}")
-                } else if digits.starts_with("86") && digits.len() == 13 {
-                    format!("+{digits}")
-                } else if digits.starts_with('0') && (10..=12).contains(&digits.len()) {
-                    format!("+86{}", &digits[1..])
-                } else {
-                    return None;
-                }
-            }
-            "GB" | "UK" => {
-                if digits.starts_with('0') && (10..=11).contains(&digits.len()) {
-                    format!("+44{}", &digits[1..])
-                } else if digits.starts_with("44") && (11..=12).contains(&digits.len()) {
-                    format!("+{digits}")
-                } else {
-                    return None;
-                }
-            }
-            "JP" => {
-                if digits.starts_with('0') && (10..=11).contains(&digits.len()) {
-                    format!("+81{}", &digits[1..])
-                } else {
-                    return None;
-                }
-            }
-            "AU" => {
-                if digits.starts_with('0') && digits.len() == 10 {
-                    format!("+61{}", &digits[1..])
-                } else {
-                    return None;
-                }
-            }
-            "DE" => {
-                if digits.starts_with('0') && (10..=12).contains(&digits.len()) {
-                    format!("+49{}", &digits[1..])
-                } else {
-                    return None;
-                }
-            }
-            "FR" => {
-                if digits.starts_with('0') && digits.len() == 10 {
-                    format!("+33{}", &digits[1..])
-                } else {
-                    return None;
-                }
-            }
-            "HK" => {
-                if digits.len() == 8 {
-                    format!("+852{digits}")
-                } else {
-                    return None;
-                }
-            }
-            "TW" => {
-                if digits.starts_with('0') && (9..=10).contains(&digits.len()) {
-                    format!("+886{}", &digits[1..])
-                } else {
-                    return None;
-                }
-            }
-            "SG" => {
-                if digits.len() == 8 {
-                    format!("+65{digits}")
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
+        let rule = REGION_DIAL_RULES
+            .iter()
+            .find(|r| r.regions.contains(&reg.as_str()))?;
+
+        // Check national number with trunk prefix stripped, bare national number, or explicit country code prefix.
+        let national = if let Some(tp) = rule.trunk_prefix
+            && let Some(stripped) = digits.strip_prefix(tp)
+            && (rule.min_national_len..=rule.max_national_len).contains(&stripped.len())
+        {
+            Some(stripped)
+        } else if (rule.min_national_len..=rule.max_national_len).contains(&digits.len())
+            && rule
+                .trunk_prefix
+                .is_none_or(|tp| !digits.starts_with(tp) || reg == "CN")
+        {
+            Some(digits.as_str())
+        } else if let Some(after_cc) = digits.strip_prefix(rule.country_code)
+            && (rule.min_national_len..=rule.max_national_len).contains(&after_cc.len())
+        {
+            Some(after_cc)
+        } else {
+            None
+        }?;
+        format!("+{}{}", rule.country_code, national)
     };
 
     if botseat_core::host_bridge::is_valid_e164(&candidate) {
@@ -261,7 +573,7 @@ impl MacContacts {
     }
 
     pub fn system_default() -> Self {
-        Self::new(Arc::new(SystemCommandRunner))
+        Self::new(Arc::new(SystemCommandRunner::default()))
     }
 
     async fn query_raw(
@@ -279,7 +591,7 @@ impl MacContacts {
                     "-l".to_owned(),
                     "JavaScript".to_owned(),
                     "-e".to_owned(),
-                    CONTACTS_JXA_SCRIPT.to_owned(),
+                    BOTSEAT_CONTACTS_LOOKUP_JXA.to_owned(),
                     payload,
                 ],
                 None,
@@ -287,19 +599,21 @@ impl MacContacts {
                 cancel,
             )
             .await
-            .map_err(|e| {
-                CoreError::forbidden(
-                    "contacts_unavailable",
-                    format!("Contacts lookup failed: {}", e.message),
-                )
-            })?;
+            .map_err(|e| CoreError::forbidden("permission_denied", e.message))?;
 
-        let raw: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        let raw: Value = serde_json::from_str(stdout.trim()).map_err(|_| {
             CoreError::unavailable(
                 "contacts_parse_failed",
-                format!("Failed parsing Contacts output: {e}"),
+                "Contacts bridge returned an unreadable response.",
             )
         })?;
+
+        if raw.get("permissionDenied").and_then(Value::as_bool) == Some(true) {
+            return Err(CoreError::forbidden(
+                "permission_denied",
+                "Contacts access is not granted on this Mac. Enable Contacts permission in BotSeat Settings -> Computer -> Messages.",
+            ));
+        }
 
         let region = raw.get("region").and_then(Value::as_str).map(str::to_owned);
         let total = raw.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -357,7 +671,7 @@ impl MacContacts {
         })
     }
 
-    /// Find people in macOS Contacts by name (capped strictly at 200 records).
+    /// Find people in macOS Contacts by name (capped strictly at 200 records; never prompts TCC).
     pub async fn find(
         &self,
         query: &str,
@@ -367,10 +681,20 @@ impl MacContacts {
         if trimmed.is_empty() || trimmed.len() > 16_000 {
             return Err(CoreError::validation(
                 "invalid_arguments",
-                "query is required and must be at most 16000 characters",
+                "Search query must be non-empty and at most 16000 characters.",
             ));
         }
-        self.query_raw(json!({ "query": query }), cancel).await
+        self.query_raw(json!({ "query": query, "allowPrompt": false }), cancel)
+            .await
+    }
+
+    /// Explicit user-initiated permission trigger called ONLY from the desktop settings dialog.
+    pub async fn trigger_permission_prompt(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<FindContactsResult, CoreError> {
+        self.query_raw(json!({ "query": "a", "allowPrompt": true }), cancel)
+            .await
     }
 
     /// Prompt-free handle -> display-name enrichment for Messages results (up to 200 distinct handles).
@@ -393,7 +717,10 @@ impl MacContacts {
             return BTreeMap::new();
         }
         let Ok(res) = self
-            .query_raw(json!({ "handles": requested }), cancel)
+            .query_raw(
+                json!({ "handles": requested, "allowPrompt": false }),
+                cancel,
+            )
             .await
         else {
             return BTreeMap::new();
@@ -463,6 +790,39 @@ mod tests {
         assert_eq!(rec.phones, vec!["+14155550134"]);
         assert_eq!(rec.unresolved_phones, vec!["555-0199 ext 42"]);
         assert_eq!(rec.emails, vec!["Maya@Example.com"]);
+    }
+
+    #[test]
+    fn normalizes_extended_international_regions() {
+        assert_eq!(
+            normalize_phone_e164("010-1234-5678", Some("KR")).as_deref(),
+            Some("+821012345678")
+        );
+        assert_eq!(
+            normalize_phone_e164("09876543210", Some("IN")).as_deref(),
+            Some("+919876543210")
+        );
+        assert_eq!(
+            normalize_phone_e164("(11) 91234-5678", Some("BR")).as_deref(),
+            Some("+5511912345678")
+        );
+        assert_eq!(
+            normalize_phone_e164("612 345 678", Some("ES")).as_deref(),
+            Some("+34612345678")
+        );
+        assert_eq!(
+            normalize_phone_e164("06-12345678", Some("NL")).as_deref(),
+            Some("+31612345678")
+        );
+        assert_eq!(
+            normalize_phone_e164("050 123 4567", Some("AE")).as_deref(),
+            Some("+971501234567")
+        );
+        assert_eq!(
+            normalize_phone_e164("13800138000", Some("CN")).as_deref(),
+            Some("+8613800138000")
+        );
+        assert_eq!(normalize_phone_e164("12345", Some("ZZ")), None);
     }
 
     #[tokio::test]

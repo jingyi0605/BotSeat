@@ -309,7 +309,7 @@ pub fn validate_message_send(
                 return Err(CoreError::validation(
                     "imessage_send_invalid",
                     format!(
-                        "attachmentPaths must contain 1–{MESSAGES_SEND_MAX_FILES} absolute file paths on your computer"
+                        "attachmentPaths accepts between 1 and {MESSAGES_SEND_MAX_FILES} absolute sandbox file paths."
                     ),
                 ));
             }
@@ -319,7 +319,7 @@ pub fn validate_message_send(
                     return Err(CoreError::validation(
                         "imessage_send_invalid",
                         format!(
-                            "attachmentPaths must contain 1–{MESSAGES_SEND_MAX_FILES} absolute file paths on your computer"
+                            "attachmentPaths accepts between 1 and {MESSAGES_SEND_MAX_FILES} absolute sandbox file paths."
                         ),
                     ));
                 };
@@ -327,7 +327,7 @@ pub fn validate_message_send(
                     return Err(CoreError::validation(
                         "imessage_send_invalid",
                         format!(
-                            "attachmentPaths must contain 1–{MESSAGES_SEND_MAX_FILES} absolute file paths on your computer"
+                            "attachmentPaths accepts between 1 and {MESSAGES_SEND_MAX_FILES} absolute sandbox file paths."
                         ),
                     ));
                 }
@@ -339,7 +339,7 @@ pub fn validate_message_send(
             return Err(CoreError::validation(
                 "imessage_send_invalid",
                 format!(
-                    "attachmentPaths must contain 1–{MESSAGES_SEND_MAX_FILES} absolute file paths on your computer"
+                    "attachmentPaths accepts between 1 and {MESSAGES_SEND_MAX_FILES} absolute sandbox file paths."
                 ),
             ));
         }
@@ -351,7 +351,7 @@ pub fn validate_message_send(
         Some(_) => {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Pass text or at least one attachment",
+                "Message body text must be a string, or supply at least one attachment.",
             ));
         }
     };
@@ -359,7 +359,7 @@ pub fn validate_message_send(
     if text.is_empty() && attachment_paths.is_none() && !has_attachments {
         return Err(CoreError::validation(
             "imessage_send_invalid",
-            "Pass text or at least one attachment",
+            "Provide non-empty text or at least one attachment to deliver.",
         ));
     }
 
@@ -369,13 +369,13 @@ pub fn validate_message_send(
     if to_val.is_some() && chat_id_val.is_some() {
         return Err(CoreError::validation(
             "imessage_send_invalid",
-            "Pass either `to` or `chatId`, not both.",
+            "Specify only one target: either `to` or `chatId`.",
         ));
     }
     if to_val.is_none() && chat_id_val.is_none() {
         return Err(CoreError::validation(
             "imessage_send_invalid",
-            "Pass `to` (an E.164 number or email) or `chatId` (a chat guid from FindIMessageChats).",
+            "A recipient target is required: supply `to` (E.164 phone or email) or `chatId` (conversation GUID).",
         ));
     }
 
@@ -387,7 +387,7 @@ pub fn validate_message_send(
         Some(_) => {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Pass one E.164 number (+15555550100) or one email, with no spaces or hidden characters. Get a number from FindContacts.",
+                "Target `to` must be a single E.164 phone number (e.g. +15555550100) or email address with no whitespace; look up contacts via FindContacts.",
             ));
         }
     };
@@ -398,7 +398,7 @@ pub fn validate_message_send(
         Some(_) => {
             return Err(CoreError::validation(
                 "imessage_send_invalid",
-                "Pass the chat's guid exactly as FindIMessageChats returned it.",
+                "Target `chatId` must match the exact conversation GUID returned by FindIMessageChats.",
             ));
         }
     };

@@ -21,6 +21,7 @@ import type {
   ActivityLogOp,
   ActivityLogTask,
   ActivityLogTaskDetail,
+  ActivityPendingApproval,
   BotSummary,
   InspectorTarget,
 } from "../../lib/types";
@@ -587,6 +588,9 @@ export function BotActivityLog({
     [locale],
   );
   const [tasks, setTasks] = useState<ActivityLogTask[] | null>(null);
+  const [approvals, setApprovals] = useState<ActivityPendingApproval[]>([]);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [detailFailed, setDetailFailed] = useState<Record<string, boolean>>({});
@@ -606,6 +610,8 @@ export function BotActivityLog({
   // Reset when switching conversations.
   useEffect(() => {
     setTasks(null);
+    setApprovals([]);
+    setApprovalError(null);
     setDetails({});
     setOpenId(null);
     setDetailFailed({});
@@ -615,16 +621,40 @@ export function BotActivityLog({
   const loadTasks = useCallback(async () => {
     if (!api) return;
     try {
-      const all = await (group ? api.getGroupActivityTasks?.(id) : api.getBotActivityTasks?.(id));
+      const [all, pendingApprovals] = await Promise.all([
+        group ? api.getGroupActivityTasks?.(id) : api.getBotActivityTasks?.(id),
+        !group && api.getBotPendingApprovals
+          ? api.getBotPendingApprovals(id).catch(() => [])
+          : Promise.resolve([]),
+      ]);
       if (!all) throw new Error("Activity unavailable");
       onTasksChangeRef.current?.(all);
       setTasks(all);
+      setApprovals(pendingApprovals);
       setFailed(false);
     } catch {
       setFailed(true);
       setTasks((cur) => cur ?? []);
     }
   }, [api, group, id]);
+
+  const handleApprovalDecision = useCallback(
+    async (approvalId: string, action: "approve" | "reject") => {
+      if (!api?.decideActivityApproval || decidingApprovalId) return;
+      setDecidingApprovalId(approvalId);
+      setApprovalError(null);
+      try {
+        await api.decideActivityApproval(approvalId, action);
+        setApprovals((cur) => cur.filter((a) => a.id !== approvalId));
+        await loadTasks();
+      } catch (err) {
+        setApprovalError((err as Error)?.message || String(err));
+      } finally {
+        setDecidingApprovalId(null);
+      }
+    },
+    [api, decidingApprovalId, loadTasks],
+  );
 
   const loadDetail = useCallback(
     async (taskId: string) => {
@@ -693,6 +723,79 @@ export function BotActivityLog({
 
   return (
     <div className="bs-alog" data-testid="bot-activity-log">
+      {approvals.length > 0 ? (
+        <section className="mb-3 space-y-2" data-testid="activity-pending-approvals">
+          <div className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-tertiary)]">
+            {locale === "zh-CN" ? "待审批" : "Pending approvals"}
+          </div>
+          {approvalError ? (
+            <div role="alert" className="text-caption text-red-600 dark:text-red-400">
+              {approvalError}
+            </div>
+          ) : null}
+          {approvals.map((approval) => {
+            const isImessage = approval.kind === "imessage_send";
+            const busy = decidingApprovalId === approval.id;
+            return (
+              <div
+                key={approval.id}
+                data-testid={`activity-approval-${approval.kind}`}
+                className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 text-caption"
+              >
+                <div className="font-medium text-[var(--text-primary)]">
+                  {isImessage
+                    ? locale === "zh-CN"
+                      ? `发送短信 / iMessage · ${approval.recipient || approval.title}`
+                      : `Send Messages text · ${approval.recipient || approval.title}`
+                    : approval.title}
+                </div>
+                {approval.detail ? (
+                  <div className="mt-0.5 text-[var(--text-tertiary)]">{approval.detail}</div>
+                ) : null}
+                {(approval.bodyPreview || approval.preview) ? (
+                  <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[var(--text-secondary)]">
+                    {approval.bodyPreview || approval.preview}
+                  </p>
+                ) : null}
+                {api?.decideActivityApproval ? (
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      data-testid={`activity-approval-approve-${approval.id}`}
+                      className="rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-2.5 py-1 text-[12px] font-medium text-white disabled:opacity-50"
+                      onClick={() => void handleApprovalDecision(approval.id, "approve")}
+                    >
+                      {isImessage
+                        ? locale === "zh-CN"
+                          ? "发送"
+                          : "Send"
+                        : locale === "zh-CN"
+                          ? "批准"
+                          : "Approve"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      data-testid={`activity-approval-reject-${approval.id}`}
+                      className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] disabled:opacity-50"
+                      onClick={() => void handleApprovalDecision(approval.id, "reject")}
+                    >
+                      {isImessage
+                        ? locale === "zh-CN"
+                          ? "取消"
+                          : "Discard"
+                        : locale === "zh-CN"
+                          ? "拒绝"
+                          : "Reject"}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </section>
+      ) : null}
 
       {tasks === null ? (
         <div className="bs-alog-loading">

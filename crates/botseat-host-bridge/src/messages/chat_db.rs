@@ -1,10 +1,10 @@
 //! Read-only macOS `~/Library/Messages/chat.db` query engine, attachment fetcher (with HEIC→JPEG
-//! conversion), and AppleScript `argv` sender (`FP-093`).
+//! conversion), outbox lifecycle pruning, and AppleScript `argv` sender (`FP-093`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -24,63 +24,87 @@ use crate::messages::{
 };
 
 const RESULT_CHAR_BUDGET: usize = 64_000;
-const TAPBACK_SQL: &str = "COALESCE(m.associated_message_type,0) BETWEEN 2000 AND 3999";
-const HANDLES_SQL: &str = "(SELECT json_group_array(id) FROM (SELECT h.id FROM chat_handle_join ch JOIN handle h ON h.ROWID=ch.handle_id WHERE ch.chat_id=c.ROWID ORDER BY ch.ROWID))";
-const IN_CHAT_SQL: &str = "FROM message m JOIN chat_message_join cmj ON cmj.message_id=m.ROWID JOIN chat c ON c.ROWID=cmj.chat_id";
+const SEARCH_BATCH_SIZE: usize = 250;
+const MAX_SEARCH_SCAN_ROWS: usize = 50_000;
+const OUTBOX_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-const SEND_APPLESCRIPT: &str = r#"on run argv
-set bodyText to item 1 of argv
-set recipient to item 2 of argv
-set targetKind to item 3 of argv
-set requestedService to item 4 of argv
-set payloads to {}
-if bodyText is not "" then set end of payloads to bodyText
-if (count of argv) > 4 then
-repeat with fileIndex from 5 to (count of argv)
-set end of payloads to (POSIX file (item fileIndex of argv)) as alias
-end repeat
-end if
-set submittedCount to 0
-try
-tell application "Messages"
-if targetKind is "chat" then
-set destination to chat id recipient
-else
-if requestedService is "SMS" then
-set targetService to first service whose service type is SMS
-else
-set targetService to first service whose service type is iMessage
-end if
-set destination to buddy recipient of targetService
-end if
-repeat with payload in payloads
-try
-send (contents of payload) to destination
-on error errorMessage number errorNumber
-if submittedCount is 0 and targetKind is "participant" and requestedService is "auto" and (errorMessage contains "not registered with iMessage" or errorMessage contains "not on iMessage") then
-set targetService to first service whose service type is SMS
-set destination to buddy recipient of targetService
-send (contents of payload) to destination
-else
-error errorMessage number errorNumber
-end if
-end try
-set submittedCount to submittedCount + 1
-end repeat
-end tell
-on error errorMessage number errorNumber
-if submittedCount > 0 then return "partial"
-if errorNumber is -1743 then return "automation_denied"
-error errorMessage number errorNumber
-end try
-return "submitted"
+const REACTION_FILTER_SQL: &str = "(COALESCE(msg.associated_message_type, 0) >= 2000 AND COALESCE(msg.associated_message_type, 0) <= 3999)";
+const CHAT_MEMBER_LIST_SQL: &str = "(SELECT json_group_array(member_id) FROM (SELECT hdl.id AS member_id FROM chat_handle_join chj INNER JOIN handle hdl ON hdl.ROWID = chj.handle_id WHERE chj.chat_id = ch.ROWID ORDER BY chj.ROWID ASC))";
+const MSG_CHAT_JOIN_SQL: &str = "FROM message msg INNER JOIN chat_message_join link ON link.message_id = msg.ROWID INNER JOIN chat ch ON ch.ROWID = link.chat_id";
+
+/// BotSeat-authored AppleScript handler for Messages.app delivery.
+/// Accepts positional `argv`: `[msgText, targetAddr, modeFlag, serviceChoice, ...filePaths]`.
+/// Returns structured status tokens: `"submitted"`, `"partial"`, or `"automation_denied"`.
+const BOTSEAT_SEND_APPLESCRIPT: &str = r#"on resolveDestination(modeFlag, addrStr, svcChoice)
+	tell application "Messages"
+		if modeFlag is "chat" then
+			return chat id addrStr
+		end if
+		if svcChoice is "SMS" then
+			set chosenSvc to first service whose service type is SMS
+		else
+			set chosenSvc to first service whose service type is iMessage
+		end if
+		return buddy addrStr of chosenSvc
+	end tell
+end resolveDestination
+
+on run argv
+	set msgText to item 1 of argv
+	set addrStr to item 2 of argv
+	set modeFlag to item 3 of argv
+	set svcChoice to item 4 of argv
+
+	set outboundQueue to {}
+	if msgText is not "" then
+		copy msgText to the end of outboundQueue
+	end if
+	set argCount to count of argv
+	if argCount > 4 then
+		repeat with argPos from 5 to argCount
+			set fileAlias to (POSIX file (item argPos of argv)) as alias
+			copy fileAlias to the end of outboundQueue
+		end repeat
+	end if
+
+	set deliveredCount to 0
+	try
+		set destTarget to my resolveDestination(modeFlag, addrStr, svcChoice)
+		repeat with entryRef in outboundQueue
+			set entryVal to contents of entryRef
+			try
+				tell application "Messages"
+					send entryVal to destTarget
+				end tell
+			on error errMsg number errCode
+				set allowSmsFallback to (deliveredCount is 0) and (modeFlag is "participant") and (svcChoice is "auto")
+				if allowSmsFallback and ((errMsg contains "not registered with iMessage") or (errMsg contains "not on iMessage")) then
+					set destTarget to my resolveDestination("participant", addrStr, "SMS")
+					tell application "Messages"
+						send entryVal to destTarget
+					end tell
+				else
+					error errMsg number errCode
+				end if
+			end try
+			set deliveredCount to deliveredCount + 1
+		end repeat
+	on error errMsg number errCode
+		if deliveredCount > 0 then
+			return "partial"
+		end if
+		if errCode is -1743 then
+			return "automation_denied"
+		end if
+		error errMsg number errCode
+	end try
+	return "submitted"
 end run"#;
 
 #[derive(Debug, Clone)]
 struct ChatDbSchema {
     message_cols: BTreeSet<String>,
     attachment_cols: BTreeSet<String>,
-    utf8: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +122,37 @@ struct TapbackRecord {
     handle: Option<String>,
 }
 
+/// Remove staged `send-*` outbox directories older than `max_age` (best-effort, non-recursive outside `send-*`).
+pub fn prune_stale_outbox_dirs(outbox: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(outbox) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("send-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(elapsed) = now.duration_since(modified)
+            && elapsed >= max_age
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Native Rust macOS Messages engine operating strictly read-only on `chat.db`.
 pub struct MacMessages {
     runner: Arc<dyn NativeCommandRunner>,
@@ -108,6 +163,7 @@ pub struct MacMessages {
 
 impl MacMessages {
     pub fn new(runner: Arc<dyn NativeCommandRunner>, root: PathBuf, outbox: PathBuf) -> Self {
+        prune_stale_outbox_dirs(&outbox, OUTBOX_MAX_AGE);
         Self {
             runner,
             root,
@@ -121,7 +177,7 @@ impl MacMessages {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         Self::new(
-            Arc::new(SystemCommandRunner),
+            Arc::new(SystemCommandRunner::default()),
             home.join("Library").join("Messages"),
             home.join("Pictures").join(".botseat-messages-outbox"),
         )
@@ -143,27 +199,26 @@ impl MacMessages {
         }
         let rows = self
             .query(
-                "SELECT 'message' tbl, name FROM pragma_table_info('message') \
-                 UNION ALL SELECT 'attachment', name FROM pragma_table_info('attachment') \
-                 UNION ALL SELECT 'encoding', encoding FROM pragma_encoding",
+                "SELECT 'message' AS section_name, name AS col_name FROM pragma_table_info('message') \
+                 UNION ALL \
+                 SELECT 'attachment' AS section_name, name AS col_name FROM pragma_table_info('attachment')",
                 cancel,
             )
             .await?;
         let mut message_cols = BTreeSet::new();
         let mut attachment_cols = BTreeSet::new();
-        let mut utf8 = false;
         for row in rows {
-            let tbl = row.get("tbl").and_then(Value::as_str).unwrap_or("");
-            let name = row.get("name").and_then(Value::as_str).unwrap_or("");
-            match tbl {
+            let section = row
+                .get("section_name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let col = row.get("col_name").and_then(Value::as_str).unwrap_or("");
+            match section {
                 "message" => {
-                    message_cols.insert(name.to_owned());
+                    message_cols.insert(col.to_owned());
                 }
                 "attachment" => {
-                    attachment_cols.insert(name.to_owned());
-                }
-                "encoding" if name.eq_ignore_ascii_case("UTF-8") => {
-                    utf8 = true;
+                    attachment_cols.insert(col.to_owned());
                 }
                 _ => {}
             }
@@ -171,7 +226,6 @@ impl MacMessages {
         let schema = ChatDbSchema {
             message_cols,
             attachment_cols,
-            utf8,
         };
         *self.schema_cache.lock().await = Some(schema.clone());
         Ok(schema)
@@ -183,57 +237,65 @@ impl MacMessages {
         cancel: &CancellationToken,
     ) -> Result<Value, CoreError> {
         let limit = clamped_limit(args.get("limit"), 50, 500)?;
-        let mut where_parts = vec!["1=1".to_owned()];
+        let mut predicates = vec!["1 = 1".to_owned()];
 
         if let Some(dn_val) = args.get("displayName").filter(|v| !v.is_null()) {
             let dn = require_str(dn_val, "displayName")?;
-            where_parts.push(format!("COALESCE(c.display_name,'')={}", sql_text(dn)));
+            predicates.push(format!("COALESCE(ch.display_name, '') = {}", sql_text(dn)));
         }
         if let Some(h_val) = args.get("handle").filter(|v| !v.is_null()) {
             let handle = require_str(h_val, "handle")?;
             let esc = sql_text(handle);
-            where_parts.push(format!(
-                "(c.chat_identifier={esc} OR EXISTS(SELECT 1 FROM chat_handle_join ch JOIN handle h ON h.ROWID=ch.handle_id WHERE ch.chat_id=c.ROWID AND h.id={esc}))"
+            predicates.push(format!(
+                "(ch.chat_identifier = {esc} OR EXISTS (SELECT 1 FROM chat_handle_join chj INNER JOIN handle hdl ON hdl.ROWID = chj.handle_id WHERE chj.chat_id = ch.ROWID AND hdl.id = {esc}))"
             ));
         }
 
-        let last_ms = message_ms_sql("l.lastDate");
+        let recent_ms = message_ms_sql("latest.max_date");
         let sql = format!(
-            "SELECT COUNT(*) OVER() total, c.ROWID id, c.guid, c.chat_identifier identifier, \
-             c.display_name displayName, c.service_name service, {HANDLES_SQL} handles, l.lastDate \
-             FROM chat c \
-             LEFT JOIN (SELECT chat_id, CAST(MAX(message_date) AS TEXT) lastDate FROM chat_message_join GROUP BY chat_id) l ON l.chat_id=c.ROWID \
+            "SELECT COUNT(*) OVER() AS total_rows, ch.ROWID AS chat_rowid, ch.guid AS chat_guid, \
+             ch.chat_identifier AS chat_ident, ch.display_name AS chat_title, ch.service_name AS svc_name, \
+             {CHAT_MEMBER_LIST_SQL} AS members_json, latest.max_date AS latest_date \
+             FROM chat ch \
+             LEFT JOIN (SELECT chat_id, CAST(MAX(message_date) AS TEXT) AS max_date FROM chat_message_join GROUP BY chat_id) latest \
+               ON latest.chat_id = ch.ROWID \
              WHERE {} \
-             ORDER BY {last_ms}=0, {last_ms} DESC, c.ROWID \
+             ORDER BY ({recent_ms} = 0) ASC, {recent_ms} DESC, ch.ROWID ASC \
              LIMIT {}",
-            where_parts.join(" AND "),
+            predicates.join(" AND "),
             limit + 1
         );
         let rows = self.query(&sql, cancel).await?;
         let total = rows
             .first()
-            .and_then(|r| val_i64(r.get("total")))
+            .and_then(|r| val_i64(r.get("total_rows")))
             .unwrap_or(0);
 
         let mut chats = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut obj = serde_json::Map::new();
-            obj.insert("id".to_owned(), json!(val_i64(row.get("id")).unwrap_or(0)));
-            obj.insert("guid".to_owned(), json!(val_str(row.get("guid"))));
+            obj.insert(
+                "id".to_owned(),
+                json!(val_i64(row.get("chat_rowid")).unwrap_or(0)),
+            );
+            obj.insert("guid".to_owned(), json!(val_str(row.get("chat_guid"))));
             obj.insert(
                 "identifier".to_owned(),
-                json!(val_str(row.get("identifier"))),
+                json!(val_str(row.get("chat_ident"))),
             );
             if let Some(dn) = row
-                .get("displayName")
+                .get("chat_title")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
                 obj.insert("displayName".to_owned(), json!(dn));
             }
-            obj.insert("service".to_owned(), json!(val_str(row.get("service"))));
-            obj.insert("handles".to_owned(), parse_json_array(row.get("handles")));
-            if let Some(ld) = message_date(row.get("lastDate")) {
+            obj.insert("service".to_owned(), json!(val_str(row.get("svc_name"))));
+            obj.insert(
+                "handles".to_owned(),
+                parse_json_array(row.get("members_json")),
+            );
+            if let Some(ld) = message_date(row.get("latest_date")) {
                 obj.insert("lastDate".to_owned(), json!(ld));
             }
             chats.push(Value::Object(obj));
@@ -259,42 +321,44 @@ impl MacMessages {
     ) -> Result<Value, CoreError> {
         let since_ms = iso_ms(args.get("since"), "since")?;
         let since_sec = (since_ms as f64) / 1000.0 - 978_307_200.0;
-        let until_clause = match args.get("until").filter(|v| !v.is_null()) {
+        let upper_bound_sql = match args.get("until").filter(|v| !v.is_null()) {
             Some(u_val) => {
                 let until_ms = iso_ms(Some(u_val), "until")?;
                 let until_sec = (until_ms as f64) / 1000.0 - 978_307_200.0;
                 if until_sec <= since_sec {
                     return Err(CoreError::validation(
                         "invalid_time_window",
-                        "until must be after since",
+                        "End timestamp 'until' must be later than 'since'.",
                     ));
                 }
-                format!(" AND seconds<{until_sec}")
+                format!(" AND norm_secs < {until_sec}")
             }
             None => String::new(),
         };
 
         let schema = self.schema(cancel).await?;
-        let item_type_guard = if schema.message_cols.contains("item_type") {
-            "COALESCE(m.item_type,0)=0"
+        let regular_msg_guard = if schema.message_cols.contains("item_type") {
+            "COALESCE(msg.item_type, 0) = 0"
         } else {
-            "1=1"
+            "1 = 1"
         };
 
         let sql = format!(
-            "SELECT a.chatGuid, a.count, c.display_name displayName, {HANDLES_SQL} handles \
+            "SELECT stats.chat_guid AS chatGuid, stats.msg_count AS count, \
+             ch.display_name AS displayName, {CHAT_MEMBER_LIST_SQL} AS handles \
              FROM ( \
-               SELECT chatGuid, COUNT(*) count, MAX(seconds) latest \
+               SELECT chat_guid, COUNT(*) AS msg_count, MAX(norm_secs) AS last_sec \
                FROM ( \
-                 SELECT c.guid chatGuid, CASE WHEN m.date>1e12 THEN m.date/1e9 ELSE m.date END seconds \
-                 {IN_CHAT_SQL} \
-                 WHERE NOT {TAPBACK_SQL} AND {item_type_guard} \
-               ) \
-               WHERE seconds>={since_sec}{until_clause} \
-               GROUP BY chatGuid \
-             ) a \
-             LEFT JOIN chat c ON c.guid=a.chatGuid \
-             ORDER BY a.latest DESC"
+                 SELECT ch.guid AS chat_guid, \
+                        CASE WHEN msg.date > 1e12 THEN msg.date / 1e9 ELSE msg.date END AS norm_secs \
+                 {MSG_CHAT_JOIN_SQL} \
+                 WHERE NOT {REACTION_FILTER_SQL} AND {regular_msg_guard} \
+               ) windowed \
+               WHERE norm_secs >= {since_sec}{upper_bound_sql} \
+               GROUP BY chat_guid \
+             ) stats \
+             LEFT JOIN chat ch ON ch.guid = stats.chat_guid \
+             ORDER BY stats.last_sec DESC"
         );
         let rows = self.query(&sql, cancel).await?;
         let mut items = Vec::with_capacity(rows.len());
@@ -331,150 +395,145 @@ impl MacMessages {
         let limit = clamped_limit(args.get("limit"), 50, 200)?;
         let before = parse_cursor(args.get("before"))?;
         let scope = match args.get("chatGuid").filter(|v| !v.is_null()) {
-            Some(v) => format!("c.guid={}", sql_text(require_str(v, "chatGuid")?)),
-            None => "1=1".to_owned(),
+            Some(v) => format!("ch.guid = {}", sql_text(require_str(v, "chatGuid")?)),
+            None => "1 = 1".to_owned(),
         };
-        let key = message_ms_sql("m.date");
-        let below = match &before {
+        let ts_ms_expr = message_ms_sql("msg.date");
+        let cursor_clause = match &before {
             Some(c) => format!(
-                " AND ({key}<{} OR ({key}={} AND m.ROWID<{}))",
+                " AND ({ts_ms_expr} < {} OR ({ts_ms_expr} = {} AND msg.ROWID < {}))",
                 c.ms, c.ms, c.id
             ),
             None => String::new(),
         };
         let sql = format!(
-            "SELECT (SELECT COUNT(*) {IN_CHAT_SQL} WHERE {scope} AND NOT {TAPBACK_SQL}) total, \
-             m.ROWID id, cmj.chat_id chatId \
-             {IN_CHAT_SQL} \
-             WHERE {scope} AND NOT {TAPBACK_SQL}{below} \
-             ORDER BY {key} DESC, m.ROWID DESC \
+            "SELECT (SELECT COUNT(*) {MSG_CHAT_JOIN_SQL} WHERE {scope} AND NOT {REACTION_FILTER_SQL}) AS total_rows, \
+             msg.ROWID AS msg_id, link.chat_id AS chat_id \
+             {MSG_CHAT_JOIN_SQL} \
+             WHERE {scope} AND NOT {REACTION_FILTER_SQL}{cursor_clause} \
+             ORDER BY {ts_ms_expr} DESC, msg.ROWID DESC \
              LIMIT {}",
             limit + 1
         );
         let rows = self.query(&sql, cancel).await?;
         let total = if let Some(first) = rows.first() {
-            val_i64(first.get("total")).unwrap_or(0)
+            val_i64(first.get("total_rows")).unwrap_or(0)
         } else {
-            let cnt_sql =
-                format!("SELECT COUNT(*) total {IN_CHAT_SQL} WHERE {scope} AND NOT {TAPBACK_SQL}");
+            let cnt_sql = format!(
+                "SELECT COUNT(*) AS total_rows {MSG_CHAT_JOIN_SQL} WHERE {scope} AND NOT {REACTION_FILTER_SQL}"
+            );
             self.query(&cnt_sql, cancel)
                 .await?
                 .first()
-                .and_then(|r| val_i64(r.get("total")))
+                .and_then(|r| val_i64(r.get("total_rows")))
                 .unwrap_or(0)
         };
         let keys: Vec<(i64, i64)> = rows
             .iter()
-            .filter_map(|r| Some((val_i64(r.get("id"))?, val_i64(r.get("chatId"))?)))
+            .filter_map(|r| Some((val_i64(r.get("msg_id"))?, val_i64(r.get("chat_id"))?)))
             .collect();
         let (items, cause) = self.build_page(&keys, limit, &scope, cancel).await?;
         Ok(build_paged_envelope("items", items, cause, total))
     }
 
+    /// Bounded paged full-text search across `chat.db`.
+    /// Scans descending `(timestamp_ms, ROWID)` pages in bounded batches (`SEARCH_BATCH_SIZE`),
+    /// decodes `attributedBody` in Rust, and terminates immediately once `limit + 1` matches
+    /// are gathered (or `MAX_SEARCH_SCAN_ROWS` rows have been examined).
     pub async fn search(
         &self,
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, CoreError> {
         let limit = clamped_limit(args.get("limit"), 25, 100)?;
-        let before = parse_cursor(args.get("before"))?;
+        let mut cursor = parse_cursor(args.get("before"))?;
         let query_str = require_str(args.get("query").unwrap_or(&Value::Null), "query")?;
         let needle = query_str.to_lowercase();
         let schema = self.schema(cancel).await?;
-        let item_type_guard = if schema.message_cols.contains("item_type") {
-            "COALESCE(m.item_type,0)=0"
+        let regular_msg_guard = if schema.message_cols.contains("item_type") {
+            "COALESCE(msg.item_type, 0) = 0"
         } else {
-            "1=1"
+            "1 = 1"
         };
-        let key_sql = message_ms_sql("m.date");
+        let ts_ms_expr = message_ms_sql("msg.date");
 
-        // Scan in bounded batches and evaluate against the authoritative Rust `message_body`
-        // decoder (using an optional ASCII pre-filter in SQL when database is UTF-8 for speed).
-        let mut matches: Vec<(i64, i64, i64)> = Vec::new();
-        if schema.utf8 && needle.is_ascii() && !needle.is_empty() {
-            let n_sql = sql_text(&needle);
-            let prefilter = format!(
-                "(instr(lower(COALESCE(m.text,'')),{n_sql})>0 OR instr(lower(replace(CAST(COALESCE(m.attributedBody,X'') AS TEXT),char(65532),'')),{n_sql})>0)"
-            );
+        let mut matched_keys: Vec<(i64, i64)> = Vec::new();
+        let mut scanned_rows: usize = 0;
+        let mut hit_scan_ceiling = false;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(CoreError::conflict(
+                    "cancelled",
+                    "Message search cancelled.",
+                ));
+            }
+            let cursor_clause = match &cursor {
+                Some(c) => format!(
+                    " AND ({ts_ms_expr} < {} OR ({ts_ms_expr} = {} AND msg.ROWID < {}))",
+                    c.ms, c.ms, c.id
+                ),
+                None => String::new(),
+            };
             let sql = format!(
-                "SELECT m.ROWID id, cmj.chat_id chatId, {key_sql} ms, m.text, hex(m.attributedBody) bodyHex \
-                 {IN_CHAT_SQL} \
-                 WHERE NOT {TAPBACK_SQL} AND {item_type_guard} AND {prefilter}"
+                "SELECT msg.ROWID AS msg_id, link.chat_id AS chat_id, {ts_ms_expr} AS ts_ms, \
+                 msg.text AS plain_text, hex(msg.attributedBody) AS body_hex \
+                 {MSG_CHAT_JOIN_SQL} \
+                 WHERE NOT {REACTION_FILTER_SQL} AND {regular_msg_guard}{cursor_clause} \
+                 ORDER BY {ts_ms_expr} DESC, msg.ROWID DESC \
+                 LIMIT {SEARCH_BATCH_SIZE}"
             );
             let rows = self.query(&sql, cancel).await?;
-            for row in &rows {
-                let body = message_body(
-                    row.get("text").and_then(Value::as_str),
-                    row.get("bodyHex").and_then(Value::as_str),
-                );
-                if body.text.to_lowercase().contains(&needle)
-                    && let (Some(id), Some(cid), Some(ms)) = (
-                        val_i64(row.get("id")),
-                        val_i64(row.get("chatId")),
-                        val_i64(row.get("ms")),
-                    )
-                {
-                    matches.push((id, cid, ms));
-                }
+            if rows.is_empty() {
+                break;
             }
-        } else {
-            let mut last_id = 0i64;
-            let mut last_chat_id = -1i64;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(CoreError::conflict("cancelled", "Search cancelled"));
-                }
-                let sql = format!(
-                    "SELECT m.ROWID id, cmj.chat_id chatId, {key_sql} ms, m.text, hex(m.attributedBody) bodyHex \
-                     {IN_CHAT_SQL} \
-                     WHERE NOT {TAPBACK_SQL} AND {item_type_guard} \
-                       AND (m.ROWID>{last_id} OR (m.ROWID={last_id} AND cmj.chat_id>{last_chat_id})) \
-                     ORDER BY m.ROWID, cmj.chat_id \
-                     LIMIT 2000"
+
+            for row in &rows {
+                scanned_rows += 1;
+                let decoded = message_body(
+                    row.get("plain_text").and_then(Value::as_str),
+                    row.get("body_hex").and_then(Value::as_str),
                 );
-                let rows = self.query(&sql, cancel).await?;
-                for row in &rows {
-                    let body = message_body(
-                        row.get("text").and_then(Value::as_str),
-                        row.get("bodyHex").and_then(Value::as_str),
-                    );
-                    if body.text.to_lowercase().contains(&needle)
-                        && let (Some(id), Some(cid), Some(ms)) = (
-                            val_i64(row.get("id")),
-                            val_i64(row.get("chatId")),
-                            val_i64(row.get("ms")),
-                        )
-                    {
-                        matches.push((id, cid, ms));
+                if decoded.text.to_lowercase().contains(&needle)
+                    && let (Some(mid), Some(cid)) =
+                        (val_i64(row.get("msg_id")), val_i64(row.get("chat_id")))
+                {
+                    matched_keys.push((mid, cid));
+                    if matched_keys.len() > limit {
+                        break;
                     }
                 }
-                if rows.len() < 2000 {
-                    break;
-                }
-                if let Some(last) = rows.last() {
-                    last_id = val_i64(last.get("id")).unwrap_or(last_id);
-                    last_chat_id = val_i64(last.get("chatId")).unwrap_or(last_chat_id);
-                } else {
-                    break;
-                }
+            }
+
+            if matched_keys.len() > limit {
+                break;
+            }
+            if rows.len() < SEARCH_BATCH_SIZE {
+                break;
+            }
+            if scanned_rows >= MAX_SEARCH_SCAN_ROWS {
+                hit_scan_ceiling = true;
+                break;
+            }
+
+            if let Some(last) = rows.last()
+                && let (Some(ms), Some(id)) =
+                    (val_i64(last.get("ts_ms")), val_i64(last.get("msg_id")))
+            {
+                cursor = Some(PagingCursor { ms, id });
+            } else {
+                break;
             }
         }
 
-        let total = matches.len() as i64;
-        matches.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
-        let filtered: Vec<(i64, i64)> = matches
-            .into_iter()
-            .filter(|(id, _, ms)| {
-                before
-                    .as_ref()
-                    .is_none_or(|b| *ms < b.ms || (*ms == b.ms && *id < b.id))
-            })
-            .take(limit + 1)
-            .map(|(id, cid, _)| (id, cid))
-            .collect();
-
-        let (items, cause) = self.build_page(&filtered, limit, "1=1", cancel).await?;
-        Ok(build_paged_envelope("search", items, cause, total))
+        let matched_total = matched_keys.len().min(limit) as i64;
+        let (items, mut cause) = self
+            .build_page(&matched_keys, limit, "1 = 1", cancel)
+            .await?;
+        if cause.is_none() && hit_scan_ceiling {
+            cause = Some("scan");
+        }
+        Ok(build_paged_envelope("search", items, cause, matched_total))
     }
 
     pub async fn fetch_attachment(
@@ -492,11 +551,12 @@ impl MacMessages {
         )?;
 
         let sql = format!(
-            "SELECT a.filename, a.mime_type, a.transfer_name, a.total_bytes \
-             FROM attachment a \
-             JOIN message_attachment_join ma ON ma.attachment_id=a.ROWID \
-             JOIN message m ON m.ROWID=ma.message_id \
-             WHERE m.guid={} AND a.guid={} \
+            "SELECT att.filename AS file_path, att.mime_type AS mime_type, \
+             att.transfer_name AS transfer_name, att.total_bytes AS total_bytes \
+             FROM attachment att \
+             INNER JOIN message_attachment_join maj ON maj.attachment_id = att.ROWID \
+             INNER JOIN message msg ON msg.ROWID = maj.message_id \
+             WHERE msg.guid = {} AND att.guid = {} \
              LIMIT 1",
             sql_text(message_guid),
             sql_text(attachment_guid)
@@ -505,17 +565,17 @@ impl MacMessages {
         let Some(item) = rows.first() else {
             return Err(CoreError::not_found(
                 "attachment_unavailable",
-                "Attachment is unavailable or has not downloaded to this Mac",
+                "Attachment record was not found or has not been downloaded locally.",
             ));
         };
         let Some(raw_filename) = item
-            .get("filename")
+            .get("file_path")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
             return Err(CoreError::not_found(
                 "attachment_unavailable",
-                "Attachment is unavailable or has not downloaded to this Mac",
+                "Attachment file path is missing or not downloaded on this Mac.",
             ));
         };
 
@@ -531,7 +591,7 @@ impl MacMessages {
         let real_path = tokio::fs::canonicalize(&expanded).await.map_err(|_| {
             CoreError::not_found(
                 "attachment_unavailable",
-                "Attachment is unavailable or has not downloaded to this Mac",
+                "Attachment file could not be located on this Mac.",
             )
         })?;
         let allowed_root = tokio::fs::canonicalize(self.root.join("Attachments"))
@@ -539,26 +599,26 @@ impl MacMessages {
             .map_err(|_| {
                 CoreError::forbidden(
                     "attachment_outside_root",
-                    "Attachment is outside the Messages attachment directory",
+                    "Attachment path resolves outside the Messages Attachments folder.",
                 )
             })?;
         if !real_path.starts_with(&allowed_root) || real_path == allowed_root {
             return Err(CoreError::forbidden(
                 "attachment_outside_root",
-                "Attachment is outside the Messages attachment directory",
+                "Attachment path resolves outside the Messages Attachments folder.",
             ));
         }
 
         let meta = tokio::fs::metadata(&real_path).await.map_err(|_| {
             CoreError::not_found(
                 "attachment_unavailable",
-                "Attachment is unavailable or has not downloaded to this Mac",
+                "Attachment file metadata could not be read.",
             )
         })?;
         if !meta.is_file() || meta.len() > MESSAGES_ATTACHMENT_MAX_BYTES as u64 {
             return Err(CoreError::validation(
                 "attachment_too_large",
-                "Attachment is not a regular file or exceeds 100 MiB",
+                "Attachment must be a regular file no larger than 100 MiB.",
             ));
         }
 
@@ -591,8 +651,11 @@ impl MacMessages {
             || mime.eq_ignore_ascii_case("image/heif");
 
         if is_heic {
-            let tmp_dir = tempfile::tempdir().map_err(|e| {
-                CoreError::unavailable("tempdir_failed", format!("Failed creating temp dir: {e}"))
+            let tmp_dir = tempfile::tempdir().map_err(|_| {
+                CoreError::unavailable(
+                    "tempdir_failed",
+                    "Could not create temporary directory for image conversion.",
+                )
             })?;
             let target = tmp_dir.path().join("image.jpg");
             self.runner
@@ -612,10 +675,10 @@ impl MacMessages {
                 )
                 .await
                 .map_err(NativeCmdError::into_core_error)?;
-            let jpg_bytes = tokio::fs::read(&target).await.map_err(|e| {
+            let jpg_bytes = tokio::fs::read(&target).await.map_err(|_| {
                 CoreError::unavailable(
                     "attachment_read_failed",
-                    format!("Read converted JPEG: {e}"),
+                    "Could not read converted JPEG attachment.",
                 )
             })?;
             let out_name = replace_heic_extension(&base_name);
@@ -627,8 +690,8 @@ impl MacMessages {
             }));
         }
 
-        let bytes = tokio::fs::read(&real_path).await.map_err(|e| {
-            CoreError::unavailable("attachment_read_failed", format!("Read attachment: {e}"))
+        let bytes = tokio::fs::read(&real_path).await.map_err(|_| {
+            CoreError::unavailable("attachment_read_failed", "Could not read attachment file.")
         })?;
         Ok(json!({
             "filename": base_name,
@@ -642,6 +705,9 @@ impl MacMessages {
         args: &Value,
         cancel: &CancellationToken,
     ) -> Result<Value, NativeCmdError> {
+        // Reclaim outbox staging directories older than 24 hours on every send.
+        prune_stale_outbox_dirs(&self.outbox, OUTBOX_MAX_AGE);
+
         let attachments = validate_messages_send_files(args.get("attachments"))
             .map_err(|e| NativeCmdError::new(e.code(), e.message()))?;
         let send = validate_message_send(args, !attachments.is_empty())
@@ -649,7 +715,7 @@ impl MacMessages {
         if send.attachment_paths.is_some() {
             return Err(NativeCmdError::new(
                 "imessage_send_invalid",
-                "Attachment paths must be copied from the box before sending to the Mac",
+                "Sandbox attachment paths must be pre-staged before delivery to the Mac.",
             ));
         }
 
@@ -657,7 +723,7 @@ impl MacMessages {
             let rows = self
                 .query(
                     &format!(
-                        "SELECT guid FROM chat WHERE guid={} LIMIT 1",
+                        "SELECT guid FROM chat WHERE guid = {} LIMIT 1",
                         sql_text(chat_id)
                     ),
                     cancel,
@@ -667,27 +733,30 @@ impl MacMessages {
             if rows.is_empty() {
                 return Err(NativeCmdError::new(
                     "chat_not_found",
-                    "Chat GUID is no longer available",
+                    "Target conversation GUID was not found in Messages.",
                 ));
             }
         }
 
         let previous_id: Option<i64> = self
-            .query("SELECT COALESCE(MAX(ROWID),0) id FROM message", cancel)
+            .query(
+                "SELECT COALESCE(MAX(ROWID), 0) AS max_id FROM message",
+                cancel,
+            )
             .await
             .ok()
-            .and_then(|rows| rows.first().and_then(|r| val_i64(r.get("id"))));
+            .and_then(|rows| rows.first().and_then(|r| val_i64(r.get("max_id"))));
 
         // Stage attachments inside private outbox under ~/Pictures/.botseat-messages-outbox
-        // because imagent reads file aliases asynchronously after AppleScript returns.
+        // because macOS imagent reads file aliases asynchronously after AppleScript returns.
         let mut staged_dir: Option<PathBuf> = None;
         let mut staged_paths: Vec<String> = Vec::new();
         let mut staged_meta: Vec<Value> = Vec::new();
 
         if !attachments.is_empty() {
-            tokio::fs::create_dir_all(&self.outbox)
-                .await
-                .map_err(|e| NativeCmdError::new("outbox_failed", format!("Create outbox: {e}")))?;
+            tokio::fs::create_dir_all(&self.outbox).await.map_err(|_| {
+                NativeCmdError::new("outbox_failed", "Could not prepare Messages outbox folder.")
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -700,22 +769,28 @@ impl MacMessages {
             let dir = self
                 .outbox
                 .join(format!("send-{}", Uuid::now_v7().simple()));
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| {
-                NativeCmdError::new("outbox_failed", format!("Create send dir: {e}"))
+            tokio::fs::create_dir_all(&dir).await.map_err(|_| {
+                NativeCmdError::new(
+                    "outbox_failed",
+                    "Could not create staged attachment directory.",
+                )
             })?;
             staged_dir = Some(dir.clone());
 
             for (idx, file) in attachments.iter().enumerate() {
-                let bytes = B64.decode(&file.bytes_base64).map_err(|e| {
-                    NativeCmdError::new("imessage_send_invalid", format!("Invalid base64: {e}"))
+                let bytes = B64.decode(&file.bytes_base64).map_err(|_| {
+                    NativeCmdError::new(
+                        "imessage_send_invalid",
+                        "Attachment payload is not valid base64.",
+                    )
                 })?;
                 let parent = dir.join(idx.to_string());
-                tokio::fs::create_dir_all(&parent).await.map_err(|e| {
-                    NativeCmdError::new("outbox_failed", format!("Create attachment dir: {e}"))
+                tokio::fs::create_dir_all(&parent).await.map_err(|_| {
+                    NativeCmdError::new("outbox_failed", "Could not create staged file slot.")
                 })?;
                 let path = parent.join(&file.file_name);
-                tokio::fs::write(&path, &bytes).await.map_err(|e| {
-                    NativeCmdError::new("outbox_failed", format!("Write attachment: {e}"))
+                tokio::fs::write(&path, &bytes).await.map_err(|_| {
+                    NativeCmdError::new("outbox_failed", "Could not write staged attachment file.")
                 })?;
                 #[cfg(unix)]
                 {
@@ -736,7 +811,10 @@ impl MacMessages {
             if let Some(dir) = staged_dir {
                 let _ = tokio::fs::remove_dir_all(dir).await;
             }
-            return Err(NativeCmdError::new("cancelled", "Send cancelled"));
+            return Err(NativeCmdError::new(
+                "send_cancelled_before_dispatch",
+                "Delivery was cancelled prior to contacting Messages.app.",
+            ));
         }
 
         let recipient = send
@@ -754,7 +832,7 @@ impl MacMessages {
 
         let mut osascript_args = vec![
             "-e".to_owned(),
-            SEND_APPLESCRIPT.to_owned(),
+            BOTSEAT_SEND_APPLESCRIPT.to_owned(),
             send.text.clone(),
             recipient,
             target_kind.to_owned(),
@@ -776,10 +854,19 @@ impl MacMessages {
         let submitted = match run_res {
             Ok(out) => out.trim().to_owned(),
             Err(err) => {
-                if !attachments.is_empty() {
+                if err.code == "automation_denied" {
+                    if let Some(dir) = staged_dir {
+                        let _ = tokio::fs::remove_dir_all(dir).await;
+                    }
+                    return Err(err);
+                }
+                if !attachments.is_empty()
+                    || err.code == "native_command_timeout"
+                    || err.code == "cancelled"
+                {
                     return Err(NativeCmdError::new(
                         "send_uncertain",
-                        "Messages send outcome is uncertain; some items may have been sent. Check ChatItems and do not resend automatically.",
+                        "Delivery state could not be confirmed after contacting Messages.app; verify the conversation before retrying.",
                     ));
                 }
                 return Err(err);
@@ -792,14 +879,14 @@ impl MacMessages {
             }
             return Err(NativeCmdError::new(
                 "automation_denied",
-                "macOS refused to let BotSeat control Messages (Automation)",
+                "macOS Automation access to Messages was refused (-1743).",
             ));
         }
 
         if submitted != "submitted" {
             return Err(NativeCmdError::new(
                 "send_uncertain",
-                "Messages send outcome is uncertain; some items may have been sent. Check ChatItems and do not resend automatically.",
+                "Delivery state could not be confirmed after contacting Messages.app; verify the conversation before retrying.",
             ));
         }
 
@@ -809,26 +896,26 @@ impl MacMessages {
         {
             let target_filter = if let Some(ref chat_id) = send.chat_id {
                 format!(
-                    "EXISTS(SELECT 1 FROM chat_message_join cm JOIN chat c ON c.ROWID=cm.chat_id WHERE cm.message_id=m.ROWID AND c.guid={})",
+                    "EXISTS (SELECT 1 FROM chat_message_join cm INNER JOIN chat c ON c.ROWID = cm.chat_id WHERE cm.message_id = msg.ROWID AND c.guid = {})",
                     sql_text(chat_id)
                 )
             } else {
                 format!(
-                    "EXISTS(SELECT 1 FROM chat_message_join cm JOIN chat_handle_join ch ON ch.chat_id=cm.chat_id JOIN handle h ON h.ROWID=ch.handle_id WHERE cm.message_id=m.ROWID AND h.id={})",
+                    "EXISTS (SELECT 1 FROM chat_message_join cm INNER JOIN chat_handle_join chj ON chj.chat_id = cm.chat_id INNER JOIN handle hdl ON hdl.ROWID = chj.handle_id WHERE cm.message_id = msg.ROWID AND hdl.id = {})",
                     sql_text(send.to.as_deref().unwrap_or(""))
                 )
             };
             let verify_sql = format!(
-                "SELECT m.guid, m.text, hex(m.attributedBody) bodyHex \
-                 FROM message m \
-                 WHERE m.ROWID>{prev_id} AND m.is_from_me=1 AND {target_filter} \
-                 ORDER BY m.ROWID DESC LIMIT 25"
+                "SELECT msg.guid AS msg_guid, msg.text AS plain_text, hex(msg.attributedBody) AS body_hex \
+                 FROM message msg \
+                 WHERE msg.ROWID > {prev_id} AND msg.is_from_me = 1 AND {target_filter} \
+                 ORDER BY msg.ROWID DESC LIMIT 25"
             );
             if let Ok(rows) = self.query(&verify_sql, cancel).await {
                 verified = rows.iter().any(|r| {
                     message_body(
-                        r.get("text").and_then(Value::as_str),
-                        r.get("bodyHex").and_then(Value::as_str),
+                        r.get("plain_text").and_then(Value::as_str),
+                        r.get("body_hex").and_then(Value::as_str),
                     )
                     .text
                         == send.text
@@ -870,60 +957,66 @@ impl MacMessages {
         if keys.is_empty() {
             return Ok((Vec::new(), None));
         }
-        let attachment_order = if tapback_scope == "1=1" {
+        let attachment_order = if tapback_scope == "1 = 1" {
             "maj.ROWID"
         } else {
             "maj.attachment_id"
         };
         let schema = self.schema(cancel).await?;
-        let col = |name: &str| {
+        let opt_col = |name: &str| {
             if schema.message_cols.contains(name) {
-                format!("m.{name}")
+                format!("msg.{name}")
             } else {
                 "NULL".to_owned()
             }
         };
-        let date_col = |name: &str| {
+        let opt_date = |name: &str| {
             if schema.message_cols.contains(name) {
-                format!("CAST(m.{name} AS TEXT)")
+                format!("CAST(msg.{name} AS TEXT)")
             } else {
                 "NULL".to_owned()
             }
         };
-        let uti_col = if schema.attachment_cols.contains("uti") {
-            "a.uti"
+        let uti_expr = if schema.attachment_cols.contains("uti") {
+            "att_inner.uti"
         } else {
             "NULL"
         };
-        let pairs = keys
+        let tuple_list = keys
             .iter()
-            .map(|(id, cid)| format!("({id},{cid})"))
+            .map(|(id, cid)| format!("({id}, {cid})"))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(", ");
 
         let sql = format!(
-            "SELECT m.ROWID id, cmj.chat_id chatId, m.guid, c.guid chatGuid, m.text, \
-             hex(m.attributedBody) bodyHex, h.id handle, m.service, CAST(m.date AS TEXT) date, \
-             m.is_from_me fromMe, {} itemType, {} groupTitle, {} groupActionType, \
-             {} threadOriginatorGuid, {} replyToGuid, {} dateEdited, {} dateRetracted, \
-             (SELECT json_group_array(json_object('id',a.ROWID,'guid',a.guid,'filename',a.filename,'transferName',a.transfer_name,'mime',a.mime_type,'uti',{uti_col},'totalBytes',a.total_bytes)) \
-              FROM (SELECT a.*, maj.ROWID joinId FROM message_attachment_join maj JOIN attachment a ON a.ROWID=maj.attachment_id WHERE maj.message_id=m.ROWID ORDER BY {attachment_order}) a) attachments \
-             {IN_CHAT_SQL} \
-             LEFT JOIN handle h ON h.ROWID=m.handle_id \
-             WHERE (m.ROWID, cmj.chat_id) IN (VALUES {pairs})",
-            col("item_type"),
-            col("group_title"),
-            col("group_action_type"),
-            col("thread_originator_guid"),
-            col("reply_to_guid"),
-            date_col("date_edited"),
-            date_col("date_retracted"),
+            "SELECT msg.ROWID AS msg_id, link.chat_id AS chat_id, msg.guid AS msg_guid, \
+             ch.guid AS chat_guid, msg.text AS plain_text, hex(msg.attributedBody) AS body_hex, \
+             hdl.id AS sender_handle, msg.service AS svc_name, CAST(msg.date AS TEXT) AS raw_date, \
+             msg.is_from_me AS from_me, {} AS item_type, {} AS group_title, {} AS group_action_type, \
+             {} AS thread_originator_guid, {} AS reply_to_guid, {} AS date_edited, {} AS date_retracted, \
+             (SELECT json_group_array(json_object('id', att_inner.ROWID, 'guid', att_inner.guid, \
+               'filename', att_inner.filename, 'transferName', att_inner.transfer_name, \
+               'mime', att_inner.mime_type, 'uti', {uti_expr}, 'totalBytes', att_inner.total_bytes)) \
+              FROM (SELECT a.*, maj.ROWID AS join_seq FROM message_attachment_join maj \
+                    INNER JOIN attachment a ON a.ROWID = maj.attachment_id \
+                    WHERE maj.message_id = msg.ROWID ORDER BY {attachment_order} ASC) att_inner) AS attachments_json \
+             {MSG_CHAT_JOIN_SQL} \
+             LEFT JOIN handle hdl ON hdl.ROWID = msg.handle_id \
+             WHERE (msg.ROWID, link.chat_id) IN (VALUES {tuple_list})",
+            opt_col("item_type"),
+            opt_col("group_title"),
+            opt_col("group_action_type"),
+            opt_col("thread_originator_guid"),
+            opt_col("reply_to_guid"),
+            opt_date("date_edited"),
+            opt_date("date_retracted"),
         );
 
         let rows = self.query(&sql, cancel).await?;
         let mut by_key: BTreeMap<(i64, i64), Value> = BTreeMap::new();
         for row in rows {
-            if let (Some(id), Some(cid)) = (val_i64(row.get("id")), val_i64(row.get("chatId"))) {
+            if let (Some(id), Some(cid)) = (val_i64(row.get("msg_id")), val_i64(row.get("chat_id")))
+            {
                 by_key.insert((id, cid), row);
             }
         }
@@ -931,8 +1024,8 @@ impl MacMessages {
 
         let msg_guids: Vec<String> = ordered
             .iter()
-            .filter(|r| val_i64(r.get("itemType")).unwrap_or(0) == 0)
-            .filter_map(|r| r.get("guid").and_then(Value::as_str).map(str::to_owned))
+            .filter(|r| val_i64(r.get("item_type")).unwrap_or(0) == 0)
+            .filter_map(|r| r.get("msg_guid").and_then(Value::as_str).map(str::to_owned))
             .collect();
         let tapbacks = self
             .load_tapbacks(&msg_guids, tapback_scope, &schema, cancel)
@@ -940,27 +1033,30 @@ impl MacMessages {
 
         let mut items = Vec::with_capacity(ordered.len());
         for row in &ordered {
-            let date = message_date(row.get("date"))
+            let date = message_date(row.get("raw_date"))
                 .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
-            let item_type = val_i64(row.get("itemType")).unwrap_or(0);
+            let item_type = val_i64(row.get("item_type")).unwrap_or(0);
             let handle = row
-                .get("handle")
+                .get("sender_handle")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
 
             if item_type != 0 {
                 let mut ev = serde_json::Map::new();
                 ev.insert("kind".to_owned(), json!("event"));
-                ev.insert("id".to_owned(), json!(val_i64(row.get("id")).unwrap_or(0)));
-                ev.insert("guid".to_owned(), json!(val_str(row.get("guid"))));
-                ev.insert("chatGuid".to_owned(), json!(val_str(row.get("chatGuid"))));
+                ev.insert(
+                    "id".to_owned(),
+                    json!(val_i64(row.get("msg_id")).unwrap_or(0)),
+                );
+                ev.insert("guid".to_owned(), json!(val_str(row.get("msg_guid"))));
+                ev.insert("chatGuid".to_owned(), json!(val_str(row.get("chat_guid"))));
                 ev.insert("date".to_owned(), json!(date));
                 ev.insert("itemType".to_owned(), json!(item_type));
-                if let Some(gat) = val_i64(row.get("groupActionType")) {
+                if let Some(gat) = val_i64(row.get("group_action_type")) {
                     ev.insert("groupActionType".to_owned(), json!(gat));
                 }
                 if let Some(gt) = row
-                    .get("groupTitle")
+                    .get("group_title")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
@@ -973,12 +1069,12 @@ impl MacMessages {
                 continue;
             }
 
-            let guid = val_str(row.get("guid"));
+            let guid = val_str(row.get("msg_guid"));
             let body = message_body(
-                row.get("text").and_then(Value::as_str),
-                row.get("bodyHex").and_then(Value::as_str),
+                row.get("plain_text").and_then(Value::as_str),
+                row.get("body_hex").and_then(Value::as_str),
             );
-            let raw_atts = parse_json_array(row.get("attachments"));
+            let raw_atts = parse_json_array(row.get("attachments_json"));
             let attachments: Vec<Value> = raw_atts
                 .as_array()
                 .map(|arr| arr.iter().map(wire_attachment).collect())
@@ -1006,15 +1102,18 @@ impl MacMessages {
 
             let mut msg = serde_json::Map::new();
             msg.insert("kind".to_owned(), json!("message"));
-            msg.insert("id".to_owned(), json!(val_i64(row.get("id")).unwrap_or(0)));
+            msg.insert(
+                "id".to_owned(),
+                json!(val_i64(row.get("msg_id")).unwrap_or(0)),
+            );
             msg.insert("guid".to_owned(), json!(guid));
-            msg.insert("chatGuid".to_owned(), json!(val_str(row.get("chatGuid"))));
+            msg.insert("chatGuid".to_owned(), json!(val_str(row.get("chat_guid"))));
             msg.insert("date".to_owned(), json!(date));
             msg.insert(
                 "fromMe".to_owned(),
-                json!(val_i64(row.get("fromMe")).unwrap_or(0) == 1),
+                json!(val_i64(row.get("from_me")).unwrap_or(0) == 1),
             );
-            msg.insert("service".to_owned(), json!(val_str(row.get("service"))));
+            msg.insert("service".to_owned(), json!(val_str(row.get("svc_name"))));
             msg.insert(
                 "body".to_owned(),
                 serde_json::to_value(&body).unwrap_or_else(|_| json!({})),
@@ -1025,23 +1124,23 @@ impl MacMessages {
                 msg.insert("handle".to_owned(), json!(h));
             }
             if let Some(rt) = row
-                .get("replyToGuid")
+                .get("reply_to_guid")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
                 msg.insert("replyToGuid".to_owned(), json!(rt));
             }
             if let Some(to) = row
-                .get("threadOriginatorGuid")
+                .get("thread_originator_guid")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
                 msg.insert("threadOriginatorGuid".to_owned(), json!(to));
             }
-            if let Some(ed) = message_date(row.get("dateEdited")) {
+            if let Some(ed) = message_date(row.get("date_edited")) {
                 msg.insert("edited".to_owned(), json!({ "date": ed }));
             }
-            if let Some(un) = message_date(row.get("dateRetracted")) {
+            if let Some(un) = message_date(row.get("date_retracted")) {
                 msg.insert("unsent".to_owned(), json!({ "date": un }));
             }
             items.push(Value::Object(msg));
@@ -1063,45 +1162,45 @@ impl MacMessages {
         if guids.is_empty() {
             return Ok(folded);
         }
-        let emoji_col = if schema.message_cols.contains("associated_message_emoji") {
-            "m.associated_message_emoji"
+        let emoji_expr = if schema.message_cols.contains("associated_message_emoji") {
+            "msg.associated_message_emoji"
         } else {
             "NULL"
         };
-        let target_expr = "CASE WHEN instr(m.associated_message_guid,'/')>0 \
-            THEN substr(m.associated_message_guid,instr(m.associated_message_guid,'/')+1) \
-            WHEN substr(m.associated_message_guid,1,3)='bp:' \
-            THEN substr(m.associated_message_guid,4) \
-            ELSE m.associated_message_guid END";
-        let in_list = guids
+        let target_guid_expr = "CASE \
+            WHEN instr(msg.associated_message_guid, '/') > 0 THEN substr(msg.associated_message_guid, instr(msg.associated_message_guid, '/') + 1) \
+            WHEN substr(msg.associated_message_guid, 1, 3) = 'bp:' THEN substr(msg.associated_message_guid, 4) \
+            ELSE msg.associated_message_guid END";
+        let guid_list = guids
             .iter()
             .map(|g| sql_text(g))
             .collect::<Vec<_>>()
-            .join(",");
+            .join(", ");
         let sql = format!(
-            "SELECT {target_expr} target, m.associated_message_type type, m.is_from_me fromMe, \
-             CAST(m.date AS TEXT) date, {emoji_col} emoji, h.id handle \
-             {IN_CHAT_SQL} \
-             LEFT JOIN handle h ON h.ROWID=m.handle_id \
-             WHERE m.associated_message_guid IS NOT NULL AND {TAPBACK_SQL} AND {scope} \
-               AND {target_expr} IN ({in_list}) \
-             ORDER BY m.date, m.ROWID"
+            "SELECT {target_guid_expr} AS target_guid, msg.associated_message_type AS tb_type, \
+             msg.is_from_me AS from_me, CAST(msg.date AS TEXT) AS raw_date, {emoji_expr} AS tb_emoji, \
+             hdl.id AS sender_handle \
+             {MSG_CHAT_JOIN_SQL} \
+             LEFT JOIN handle hdl ON hdl.ROWID = msg.handle_id \
+             WHERE msg.associated_message_guid IS NOT NULL AND {REACTION_FILTER_SQL} AND {scope} \
+               AND {target_guid_expr} IN ({guid_list}) \
+             ORDER BY msg.date ASC, msg.ROWID ASC"
         );
         let rows = self.query(&sql, cancel).await?;
         for row in rows {
-            let target = val_str(row.get("target"));
+            let target = val_str(row.get("target_guid"));
             if target.is_empty() {
                 continue;
             }
-            let tb_type = val_i64(row.get("type")).unwrap_or(0);
-            let from_me = val_i64(row.get("fromMe")).unwrap_or(0) == 1;
+            let tb_type = val_i64(row.get("tb_type")).unwrap_or(0);
+            let from_me = val_i64(row.get("from_me")).unwrap_or(0) == 1;
             let emoji = row
-                .get("emoji")
+                .get("tb_emoji")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let handle = row
-                .get("handle")
+                .get("sender_handle")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
@@ -1110,7 +1209,7 @@ impl MacMessages {
                 list.push(TapbackRecord {
                     tapback_type: tb_type,
                     from_me,
-                    date: message_date(row.get("date"))
+                    date: message_date(row.get("raw_date"))
                         .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned()),
                     emoji,
                     handle,
@@ -1132,13 +1231,13 @@ fn require_str<'a>(val: &'a Value, key: &str) -> Result<&'a str, CoreError> {
     let Some(s) = val.as_str() else {
         return Err(CoreError::validation(
             "invalid_arguments",
-            format!("{key} is required and must be at most 16000 characters"),
+            format!("Parameter '{key}' must be a non-empty string up to 16000 bytes."),
         ));
     };
     if s.trim().is_empty() || s.len() > 16_000 {
         return Err(CoreError::validation(
             "invalid_arguments",
-            format!("{key} is required and must be at most 16000 characters"),
+            format!("Parameter '{key}' must be a non-empty string up to 16000 bytes."),
         ));
     }
     Ok(s)
@@ -1155,14 +1254,14 @@ fn clamped_limit(
             let Some(i) = n.as_i64() else {
                 return Err(CoreError::validation(
                     "invalid_arguments",
-                    "limit must be a positive integer",
+                    "Parameter 'limit' must be a positive integer.",
                 ));
             };
             Ok((i.max(1) as usize).min(max_val))
         }
         Some(_) => Err(CoreError::validation(
             "invalid_arguments",
-            "limit must be a positive integer",
+            "Parameter 'limit' must be a positive integer.",
         )),
     }
 }
@@ -1174,13 +1273,13 @@ fn parse_cursor(val: Option<&Value>) -> Result<Option<PagingCursor>, CoreError> 
     let Some(obj) = v.as_object() else {
         return Err(CoreError::validation(
             "invalid_cursor",
-            "Invalid paging cursor",
+            "Paging cursor must be an object with 'date' and 'id'.",
         ));
     };
     let Some(id) = obj.get("id").and_then(Value::as_i64) else {
         return Err(CoreError::validation(
             "invalid_cursor",
-            "Invalid paging cursor",
+            "Paging cursor 'id' must be an integer.",
         ));
     };
     let ms = iso_ms(obj.get("date"), "before.date")?;
@@ -1264,11 +1363,11 @@ fn replace_heic_extension(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::sanitize_command_failure;
     use std::process::Command;
 
     fn create_test_chat_db(db_path: &Path, legacy_schema: bool) {
         let sql = if legacy_schema {
-            // Older macOS schema omitting item_type, group_title, date_edited, date_retracted, associated_message_emoji, uti
             r#"
             CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
             CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, display_name TEXT, service_name TEXT);
@@ -1291,7 +1390,6 @@ mod tests {
             INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (1, 10, 725760000);
             "#
         } else {
-            // Modern macOS schema with nanoseconds, tapback add+remove, attachment, and attributedBody
             r#"
             CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
             CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, chat_identifier TEXT, display_name TEXT, service_name TEXT);
@@ -1314,10 +1412,10 @@ mod tests {
                        (2, 'any;+;chat999', 'chat999', 'Weekend Trip', 'iMessage');
             INSERT INTO chat_handle_join (ROWID, chat_id, handle_id) VALUES (1, 1, 1), (2, 2, 1), (3, 2, 2);
 
-            -- Message 10 (nanoseconds: 2024-01-01T00:00:00Z = 725760000000000000)
             INSERT INTO message (ROWID, guid, text, attributedBody, handle_id, service, date, is_from_me, item_type, associated_message_type)
-                VALUES (10, 'msg-10', 'See you at dinner!', NULL, 1, 'iMessage', 725760000000000000, 0, 0, 0);
-            -- Tapback 2000 (Loved) on msg-10, then 3000 (Removed Love) by same sender -> should cancel!
+                VALUES (10, 'msg-10', 'See you at dinner!', NULL, 1, 'iMessage', 725760000000000000, 0, 0, 0),
+                       (14, 'msg-14', 'Second dinner invite', NULL, 1, 'iMessage', 725760010000000000, 0, 0, 0),
+                       (15, 'msg-15', 'Third dinner invite', NULL, 1, 'iMessage', 725760020000000000, 0, 0, 0);
             INSERT INTO message (ROWID, guid, text, handle_id, service, date, is_from_me, item_type, associated_message_guid, associated_message_type)
                 VALUES (11, 'tb-add', '', 2, 'iMessage', 725760001000000000, 0, 0, 'p:0/msg-10', 2000),
                        (12, 'tb-rem', '', 2, 'iMessage', 725760002000000000, 0, 0, 'p:0/msg-10', 3000),
@@ -1326,10 +1424,13 @@ mod tests {
                 VALUES (1, 10, 725760000000000000),
                        (1, 11, 725760001000000000),
                        (1, 12, 725760002000000000),
-                       (1, 13, 725760003000000000);
+                       (1, 13, 725760003000000000),
+                       (1, 14, 725760010000000000),
+                       (1, 15, 725760020000000000);
             "#
         };
         let status = Command::new("/usr/bin/sqlite3")
+            .args(["-batch", "-init", "/dev/null"])
             .arg(db_path)
             .arg(sql)
             .status()
@@ -1345,7 +1446,7 @@ mod tests {
         create_test_chat_db(&legacy_root.join("chat.db"), true);
 
         let legacy = MacMessages::new(
-            Arc::new(SystemCommandRunner),
+            Arc::new(SystemCommandRunner::default()),
             legacy_root,
             tmp.path().join("outbox-legacy"),
         );
@@ -1358,13 +1459,12 @@ mod tests {
         assert_eq!(legacy_items["items"][0]["body"]["text"], "Legacy hello");
         assert_eq!(legacy_items["items"][0]["date"], "2024-01-01T00:00:00.000Z");
 
-        // Modern DB with tapbacks add+remove folding & search & activity
         let modern_root = tmp.path().join("modern");
         std::fs::create_dir_all(&modern_root).unwrap();
         create_test_chat_db(&modern_root.join("chat.db"), false);
 
         let modern = MacMessages::new(
-            Arc::new(SystemCommandRunner),
+            Arc::new(SystemCommandRunner::default()),
             modern_root,
             tmp.path().join("outbox-modern"),
         );
@@ -1379,25 +1479,142 @@ mod tests {
             .chat_items(&json!({"chatGuid": "any;-;+15555550100"}), &cancel)
             .await
             .unwrap();
-        assert_eq!(items["items"].as_array().unwrap().len(), 1);
+        assert_eq!(items["items"].as_array().unwrap().len(), 3);
         let tbs = items["items"][0]["tapbacks"].as_array().unwrap();
         assert_eq!(tbs.len(), 1, "Cancelled tapback 2000/3000 must fold out");
         assert_eq!(tbs[0]["type"], 2001);
         assert_eq!(tbs[0]["fromMe"], true);
 
-        let searched = modern
-            .search(&json!({"query": "dinner"}), &cancel)
+        // Paged search: limit=2 returns newest 2 hits + nextBefore cursor -> page 2 returns oldest hit
+        let page1 = modern
+            .search(&json!({"query": "dinner", "limit": 2}), &cancel)
             .await
             .unwrap();
-        assert_eq!(searched["total"], 1);
-        assert_eq!(searched["items"][0]["guid"], "msg-10");
+        assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page1["truncated"], "limit");
+        assert_eq!(page1["items"][0]["guid"], "msg-14");
+        assert_eq!(page1["items"][1]["guid"], "msg-15");
+        let next_before = page1["nextBefore"].clone();
+        let page2 = modern
+            .search(
+                &json!({"query": "dinner", "limit": 2, "before": next_before}),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["items"][0]["guid"], "msg-10");
+        assert!(page2.get("truncated").is_none());
 
         let act = modern
             .activity(&json!({"since": "2023-12-31T00:00:00Z"}), &cancel)
             .await
             .unwrap();
         assert_eq!(act["items"].as_array().unwrap().len(), 1);
-        assert_eq!(act["items"][0]["count"], 1);
+        assert_eq!(act["items"][0]["count"], 3);
+    }
+
+    #[tokio::test]
+    async fn sqlite_query_uses_batch_init_dev_null_and_ignores_sqliterc() {
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingRunner {
+            captured_args: StdMutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl NativeCommandRunner for RecordingRunner {
+            async fn run(
+                &self,
+                _program: &str,
+                args: &[String],
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+                _cancel: &CancellationToken,
+            ) -> Result<String, NativeCmdError> {
+                *self.captured_args.lock().unwrap() = args.to_vec();
+                Ok("[]".to_owned())
+            }
+        }
+
+        let rec = Arc::new(RecordingRunner {
+            captured_args: StdMutex::new(Vec::new()),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let rows = sqlite_query_readonly(
+            rec.as_ref(),
+            &tmp.path().join("chat.db"),
+            "SELECT 1",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(rows.is_empty());
+        let args = rec.captured_args.lock().unwrap().clone();
+        assert!(args.windows(2).any(|w| w == ["-init", "/dev/null"]));
+        assert!(args.contains(&"-batch".to_owned()));
+        assert!(args.contains(&"-readonly".to_owned()));
+        assert!(args.contains(&"-json".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn system_runner_sanitizes_stderr_and_enforces_stdout_cap() {
+        // Error sanitization must never leak recipient, body, or local paths from stderr
+        let err = sanitize_command_failure(
+            "/usr/bin/osascript",
+            Some(1),
+            "execution error: Secret body to +15555550199 at /Users/alice/private.pdf (-1700)",
+        );
+        assert_eq!(err.code, "native_command_failed");
+        assert!(!err.message.contains("Secret body"));
+        assert!(!err.message.contains("+15555550199"));
+        assert!(!err.message.contains("/Users/alice"));
+
+        let auth_err = sanitize_command_failure(
+            "/usr/bin/osascript",
+            Some(1),
+            "Not authorized to send Apple events to Messages. (-1743)",
+        );
+        assert_eq!(auth_err.code, "automation_denied");
+
+        // Stdout byte ceiling triggers native_output_too_large
+        let small_runner = SystemCommandRunner::with_max_stdout_bytes(64);
+        let overflow = small_runner
+            .run(
+                "/bin/sh",
+                &["-c".to_owned(), "printf '%0128d' 0".to_owned()],
+                None,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(overflow.code, "native_output_too_large");
+    }
+
+    #[test]
+    fn prunes_stale_outbox_dirs_older_than_max_age_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("send-old");
+        let fresh_dir = tmp.path().join("send-fresh");
+        let unrelated = tmp.path().join("keep-me");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(old_dir.join("a.txt"), b"old").unwrap();
+
+        // Backdate send-old by 48 hours using touch -t
+        let status = Command::new("/usr/bin/touch")
+            .args(["-t", "202001010000"])
+            .arg(&old_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        prune_stale_outbox_dirs(tmp.path(), OUTBOX_MAX_AGE);
+        assert!(!old_dir.exists(), "send-old older than 24h must be removed");
+        assert!(fresh_dir.exists(), "fresh send dir must be kept");
+        assert!(unrelated.exists(), "unrelated dir must be kept");
     }
 
     #[tokio::test]
@@ -1423,6 +1640,7 @@ mod tests {
             sql_text(&inside.to_string_lossy())
         );
         let status = Command::new("/usr/bin/sqlite3")
+            .args(["-batch", "-init", "/dev/null"])
             .arg(root.join("chat.db"))
             .arg(sql)
             .status()
@@ -1430,7 +1648,7 @@ mod tests {
         assert!(status.success());
 
         let msgs = MacMessages::new(
-            Arc::new(SystemCommandRunner),
+            Arc::new(SystemCommandRunner::default()),
             root,
             tmp.path().join("outbox"),
         );

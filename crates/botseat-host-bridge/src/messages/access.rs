@@ -54,7 +54,7 @@ impl MessagesAccess {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         Self::new(
-            Arc::new(SystemCommandRunner),
+            Arc::new(SystemCommandRunner::default()),
             home.join("Library").join("Messages"),
             home.join("Library")
                 .join("Application Support")
@@ -84,8 +84,8 @@ impl MessagesAccess {
             .join(",");
         let sql = format!(
             "SELECT auth_value FROM access \
-             WHERE service='kTCCServiceAppleEvents' \
-               AND indirect_object_identifier='com.apple.MobileSMS' \
+             WHERE service = 'kTCCServiceAppleEvents' \
+               AND indirect_object_identifier = 'com.apple.MobileSMS' \
                AND client IN ({in_list}) \
              ORDER BY last_modified DESC LIMIT 1"
         );
@@ -170,7 +170,7 @@ impl MessagesAccess {
                     "-l".to_owned(),
                     "JavaScript".to_owned(),
                     "-e".to_owned(),
-                    "ObjC.import('Contacts'); Number($.CNContactStore.authorizationStatusForEntityType(0))"
+                    "ObjC.import('Contacts');\nconst status = $.CNContactStore.authorizationStatusForEntityType(0);\nString(Number(status));"
                         .to_owned(),
                 ],
                 None,
@@ -188,7 +188,7 @@ impl MessagesAccess {
             Err(_) => MessagesGrantState::Unknown,
         };
 
-        // 3. Automation: never send an Apple Event during passive check; read user TCC DB if FDA is held
+        // 3. Automation: never send an Apple Event during passive check; inspect user TCC DB if FDA is held
         let recorded = if full_disk_access {
             self.recorded_automation(cancel).await
         } else {
@@ -227,7 +227,7 @@ impl MessagesAccess {
             let _ = (grant, cancel);
             return Err(CoreError::forbidden(
                 "messages_platform_unsupported",
-                "Messages and Contacts require a connected Mac",
+                "Messages and Contacts integration is only available on macOS.",
             ));
         }
 
@@ -269,13 +269,13 @@ impl MessagesAccess {
                         self.open_system_settings("Privacy_Contacts", cancel).await;
                     } else {
                         let contacts = MacContacts::new(Arc::clone(&self.runner));
-                        let _ = contacts.find("a", cancel).await;
+                        let _ = contacts.trigger_permission_prompt(cancel).await;
                     }
                 }
                 other => {
                     return Err(CoreError::validation(
                         "invalid_permission_grant",
-                        format!("Unsupported Messages permission grant '{other}'"),
+                        format!("Unsupported Messages permission grant '{other}'."),
                     ));
                 }
             }

@@ -222,7 +222,11 @@ fn build_public_machine_view(
             .to_owned()
     };
 
-    let messages = if m.device_kind != HostDeviceKind::Desktop {
+    let messages = if is_enterprise {
+        caps.extensions.remove("messages");
+        caps.extensions.remove("contacts");
+        "unavailable".to_owned()
+    } else if m.device_kind != HostDeviceKind::Desktop {
         "unsupported".to_owned()
     } else {
         caps.messages()
@@ -1657,6 +1661,15 @@ pub async fn internal_bridge_capabilities(
             "Screen control of the user's computer is not available in an enterprise space.",
         ));
     }
+    if state.config.is_enterprise()
+        && (botseat_core::host_bridge::DESKTOP_MESSAGES_TOOLS.contains(&tool)
+            || tool == botseat_core::host_bridge::MESSAGES_SEND_FILES_TOOL)
+    {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages and Contacts integration is not available in enterprise spaces.",
+        ));
+    }
 
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
     let machine = repo
@@ -2528,6 +2541,12 @@ pub async fn get_machine_messages_settings(
     Extension(auth): Extension<AuthContext>,
     Path(machine_id): Path<Uuid>,
 ) -> ApiResult<Json<Value>> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages settings are not available in enterprise spaces.",
+        ));
+    }
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
     let machine = repo
         .get_host_machine_by_machine_id(machine_id)
@@ -2555,6 +2574,12 @@ pub async fn patch_machine_messages_settings(
     Path(machine_id): Path<Uuid>,
     Json(req): Json<PatchMachineMessagesRequest>,
 ) -> ApiResult<Json<Value>> {
+    if state.config.is_enterprise() {
+        return Err(ApiError::forbidden(
+            "enterprise_messages_forbidden",
+            "Personal macOS Messages settings are not available in enterprise spaces.",
+        ));
+    }
     let repo = HostMachineGrantsRepo::new(state.pool.clone());
     let machine = repo
         .get_host_machine_by_machine_id(machine_id)
@@ -2620,7 +2645,9 @@ fn build_updated_capabilities(
         changed = true;
     }
 
-    if let Some(msg) = messages_input {
+    if let Some(msg) = messages_input
+        && !is_enterprise
+    {
         let prev_enabled = caps.messages().map(|m| m.enabled);
         if prev_enabled.is_some_and(|prev| prev != msg.enabled) {
             messages_toggled = true;
