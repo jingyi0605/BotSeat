@@ -74,37 +74,47 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                   },
                   itemBuilder: (context, i) {
                     final item = _items[i];
+                    final hasRealImage = item.imageBytes != null && item.imageBytes!.isNotEmpty && !item.isVideo;
                     return InteractiveViewer(
                       transformationController: i == _index ? _zoomController : null,
                       minScale: 1.0,
                       maxScale: 4.0,
                       child: Center(
-                        child: AspectRatio(
-                          aspectRatio: 3 / 4,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: <Widget>[
-                              MediaArtwork(item: item, borderRadius: BorderRadius.circular(14)),
-                              if (item.isVideo)
-                                GestureDetector(
-                                  onTap: () => setState(() => _videoPlaying = !_videoPlaying),
-                                  child: Container(
-                                    width: 60,
-                                    height: 60,
-                                    decoration: const BoxDecoration(
-                                      color: Color(0x99000000),
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Icon(
-                                      _videoPlaying ? BotSeatIcons.pause : BotSeatIcons.play,
-                                      size: 28,
-                                      color: const Color(0xFFFFFFFF),
-                                    ),
-                                  ),
+                        child: hasRealImage
+                            ? Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 8),
+                                child: MediaArtwork(
+                                  item: item,
+                                  borderRadius: BorderRadius.circular(10),
+                                  fit: BoxFit.contain,
                                 ),
-                            ],
-                          ),
-                        ),
+                              )
+                            : AspectRatio(
+                                aspectRatio: 3 / 4,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: <Widget>[
+                                    MediaArtwork(item: item, borderRadius: BorderRadius.circular(14)),
+                                    if (item.isVideo)
+                                      GestureDetector(
+                                        onTap: () => setState(() => _videoPlaying = !_videoPlaying),
+                                        child: Container(
+                                          width: 60,
+                                          height: 60,
+                                          decoration: const BoxDecoration(
+                                            color: Color(0x99000000),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: Icon(
+                                            _videoPlaying ? BotSeatIcons.pause : BotSeatIcons.play,
+                                            size: 28,
+                                            color: const Color(0xFFFFFFFF),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
                       ),
                     );
                   },

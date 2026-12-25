@@ -3,6 +3,8 @@ import 'package:flutter/widgets.dart';
 
 import '../../design_system/design_system.dart';
 import '../../l10n/app_strings.dart';
+import 'html_preview_block.dart';
+import 'rich_content_blocks.dart';
 
 /// Block-level markdown node produced by [parseMarkdown].
 @immutable
@@ -23,13 +25,16 @@ class MdBlock {
 }
 
 final RegExp _orderedItem = RegExp(r'^\d+[.)]\s+');
-final RegExp _bulletItem = RegExp(r'^[-*•]\s+');
+final RegExp _bulletItem = RegExp(r'^[-*+•]\s+');
 final RegExp _tableSep = RegExp(r'^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$');
+final RegExp _openFenceRe = RegExp(r'^ {0,3}(`{3,}|~{3,})(.*)$');
+final RegExp _closeFenceRe = RegExp(r'^ {0,3}(`{3,}|~{3,})[ \t]*$');
 
-/// Streaming-tolerant markdown block parser (headings, paragraphs, fenced
-/// code, lists, quotes, tables, rules and `$$` math blocks).
+/// Streaming-tolerant markdown block parser (headings, paragraphs, CommonMark
+/// fenced code / Spec 016 rich blocks, lists, quotes, tables, rules and
+/// `$$` / `\[...\]` math blocks).
 List<MdBlock> parseMarkdown(String source) {
-  final lines = source.replaceAll('\r\n', '\n').split('\n');
+  final lines = source.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
   final blocks = <MdBlock>[];
   var i = 0;
   while (i < lines.length) {
@@ -40,16 +45,25 @@ List<MdBlock> parseMarkdown(String source) {
       i++;
       continue;
     }
-    if (trimmed.startsWith('```')) {
-      final lang = trimmed.substring(3).trim();
+    final openFence = _openFenceRe.firstMatch(line);
+    if (openFence != null) {
+      final fence = openFence.group(1)!;
+      final fenceChar = fence[0];
+      final fenceLen = fence.length;
+      final info = (openFence.group(2) ?? '').trim();
+      final lang = info.isEmpty ? '' : info.split(RegExp(r'\s+')).first.toLowerCase();
       final body = <String>[];
       i++;
       var closed = false;
       while (i < lines.length) {
-        if (lines[i].trimLeft().startsWith('```')) {
-          closed = true;
-          i++;
-          break;
+        final closeMatch = _closeFenceRe.firstMatch(lines[i]);
+        if (closeMatch != null) {
+          final cf = closeMatch.group(1)!;
+          if (cf[0] == fenceChar && cf.length >= fenceLen) {
+            closed = true;
+            i++;
+            break;
+          }
         }
         body.add(lines[i]);
         i++;
@@ -57,21 +71,24 @@ List<MdBlock> parseMarkdown(String source) {
       blocks.add(MdBlock('code', text: body.join('\n'), lang: lang, closed: closed));
       continue;
     }
-    if (trimmed.startsWith(r'$$')) {
+    if (trimmed.startsWith(r'$$') || trimmed.startsWith(r'\[')) {
+      final isBracket = trimmed.startsWith(r'\[');
+      final openDelim = isBracket ? r'\[' : r'$$';
+      final closeDelim = isBracket ? r'\]' : r'$$';
       final body = <String>[];
-      final rest = trimmed.substring(2);
-      if (rest.endsWith(r'$$') && rest.length > 2) {
-        blocks.add(MdBlock('math', text: rest.substring(0, rest.length - 2).trim()));
+      final rest = trimmed.substring(openDelim.length);
+      if (rest.endsWith(closeDelim) && rest.length > closeDelim.length) {
+        blocks.add(MdBlock('math', text: rest.substring(0, rest.length - closeDelim.length).trim()));
         i++;
         continue;
       }
       if (rest.isNotEmpty) body.add(rest);
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith(r'$$')) {
+      while (i < lines.length && !lines[i].trim().startsWith(closeDelim)) {
         body.add(lines[i].trim());
         i++;
       }
-      i++;
+      if (i < lines.length) i++;
       blocks.add(MdBlock('math', text: body.join(' ')));
       continue;
     }
@@ -128,7 +145,15 @@ List<MdBlock> parseMarkdown(String source) {
     final para = <String>[];
     while (i < lines.length) {
       final t = lines[i].trim();
-      if (t.isEmpty || t.startsWith('```') || t.startsWith('#') || t.startsWith('|') || t.startsWith('>') || _bulletItem.hasMatch(t) || _orderedItem.hasMatch(t) || t.startsWith(r'$$')) {
+      if (t.isEmpty ||
+          _openFenceRe.hasMatch(lines[i].trimRight()) ||
+          t.startsWith('#') ||
+          t.startsWith('|') ||
+          t.startsWith('>') ||
+          _bulletItem.hasMatch(t) ||
+          _orderedItem.hasMatch(t) ||
+          t.startsWith(r'$$') ||
+          t.startsWith(r'\[')) {
         break;
       }
       para.add(t);
@@ -204,27 +229,58 @@ TextSpan markdownInline(BuildContext context, String text, TextStyle base, {Stri
   final hl = const Color(0x66FFD60A);
   final children = <InlineSpan>[];
   for (final r in _parseInline(text)) {
+    if (r.code) {
+      final codeStyle = theme.typography.mono.copyWith(
+        fontSize: (base.fontSize ?? 14.5) - 1.5,
+        height: 1.25,
+        color: p.isDark ? const Color(0xFFEAEAEF) : const Color(0xFF1C1C1C),
+      );
+      children.add(WidgetSpan(
+        alignment: PlaceholderAlignment.middle,
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+          decoration: BoxDecoration(
+            color: p.isDark ? const Color(0x18FFFFFF) : const Color(0x0D1C1C1C),
+            borderRadius: BorderRadius.circular(5.5),
+            border: Border.all(
+              color: p.isDark ? const Color(0x18FFFFFF) : const Color(0x121C1C1C),
+              width: 0.5,
+            ),
+          ),
+          child: Text.rich(TextSpan(children: highlightSpans(r.text, codeStyle, highlight, hl))),
+        ),
+      ));
+      continue;
+    }
     var style = base;
-    if (r.bold) style = style.copyWith(fontWeight: FontWeight.w700);
+    if (r.bold) style = style.copyWith(fontWeight: FontWeight.w600);
     if (r.italic) style = style.copyWith(fontStyle: FontStyle.italic);
     if (r.link) style = style.copyWith(color: p.link);
-    if (r.code || r.math) {
+    if (r.math) {
       style = theme.typography.mono.copyWith(
-        fontSize: (base.fontSize ?? 14) - 1,
-        color: r.math ? p.text2 : p.text,
-        fontStyle: r.math ? FontStyle.italic : FontStyle.normal,
-        backgroundColor: p.surface,
+        fontSize: (base.fontSize ?? 14.5) - 1,
+        color: p.text2,
+        fontStyle: FontStyle.italic,
       );
     }
-    children.addAll(highlightSpans(r.code ? '\u2009${r.text}\u2009' : r.text, style, highlight, hl));
+    children.addAll(highlightSpans(r.text, style, highlight, hl));
   }
   return TextSpan(style: base, children: children);
 }
 
 /// Full-width markdown renderer used for assistant replies (no bubble),
-/// markdown documents and streaming output.
+/// markdown documents, Spec 016 rich blocks (`chart`, `datatable`, `html-preview`
+/// / `html`) and streaming output.
 class MarkdownView extends StatelessWidget {
-  const MarkdownView({super.key, required this.data, this.baseStyle, this.highlight, this.streaming = false});
+  const MarkdownView({
+    super.key,
+    required this.data,
+    this.baseStyle,
+    this.highlight,
+    this.streaming = false,
+    this.enableRichBlocks = true,
+  });
 
   final String data;
   final TextStyle? baseStyle;
@@ -233,26 +289,63 @@ class MarkdownView extends StatelessWidget {
   /// Shows a blinking-free caret block at the end while streaming.
   final bool streaming;
 
+  /// Enables Spec 016 rich blocks (`chart`, `datatable`, `html-preview`, `html`).
+  final bool enableRichBlocks;
+
+  bool _looksLikeHtml(String code) {
+    final t = code.trim();
+    return t.contains('<') && t.contains('>') && RegExp(r'<[a-zA-Z!/?]').hasMatch(t);
+  }
+
+  Widget _buildFencedBlock(MdBlock b) {
+    final lang = b.lang.toLowerCase();
+    final blockStreaming = streaming && !b.closed;
+    if (enableRichBlocks) {
+      if (lang == 'chart' || lang == 'echarts' || lang == 'stat' || lang == 'kpi') {
+        return RichChartBlock(source: b.text, streaming: blockStreaming);
+      }
+      if (lang == 'datatable' || lang == 'data-table') {
+        return RichDataTableBlock(source: b.text, streaming: blockStreaming);
+      }
+      if (lang == 'html-preview' || (lang == 'html' && _looksLikeHtml(b.text))) {
+        return HtmlPreviewBlock(html: b.text, streaming: blockStreaming);
+      }
+    }
+    return CodeBlockCard(code: b.text, language: b.lang, streaming: !b.closed);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
     final p = theme.palette;
-    final body = baseStyle ?? theme.typography.body.copyWith(fontSize: 14.5, height: 1.45, letterSpacing: -0.1);
+    final ink = p.isDark ? const Color(0xFFF2F2F7) : const Color(0xFF1C1C1C);
+    final body = baseStyle ??
+        theme.typography.body.copyWith(
+          fontSize: 14.5,
+          height: 1.58,
+          letterSpacing: -0.05,
+          color: ink,
+        );
     final blocks = parseMarkdown(data);
     final children = <Widget>[];
     for (var i = 0; i < blocks.length; i++) {
       final b = blocks[i];
-      if (i > 0) children.add(const SizedBox(height: 8));
+      if (i > 0) children.add(SizedBox(height: b.type == 'h' ? 15 : 11));
       switch (b.type) {
         case 'h':
-          final size = b.level <= 1 ? 19.0 : (b.level == 2 ? 16.5 : 15.0);
+          final size = b.level <= 1 ? 18.0 : (b.level == 2 ? 16.0 : 14.5);
           children.add(Text.rich(
-            markdownInline(context, b.text, body.copyWith(fontSize: size, fontWeight: FontWeight.w700, letterSpacing: -0.3, height: 1.3), highlight: highlight),
+            markdownInline(
+              context,
+              b.text,
+              body.copyWith(fontSize: size, fontWeight: FontWeight.w600, letterSpacing: -0.25, height: 1.35),
+              highlight: highlight,
+            ),
           ));
         case 'p':
           children.add(Text.rich(markdownInline(context, b.text, body, highlight: highlight)));
         case 'code':
-          children.add(CodeBlockCard(code: b.text, language: b.lang, streaming: !b.closed));
+          children.add(_buildFencedBlock(b));
         case 'math':
           children.add(Container(
             width: double.infinity,
@@ -266,13 +359,16 @@ class MarkdownView extends StatelessWidget {
             children: <Widget>[
               for (var j = 0; j < b.items.length; j++)
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 3),
+                  padding: EdgeInsets.only(bottom: j < b.items.length - 1 ? 6 : 0),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: <Widget>[
                       SizedBox(
-                        width: 20,
-                        child: Text(b.ordered ? '${j + 1}.' : '•', style: body.copyWith(color: p.muted)),
+                        width: b.ordered ? 22 : 16,
+                        child: Text(
+                          b.ordered ? '${j + 1}.' : '•',
+                          style: body.copyWith(color: p.muted, fontSize: b.ordered ? 13.5 : 14),
+                        ),
                       ),
                       Expanded(child: Text.rich(markdownInline(context, b.items[j], body, highlight: highlight))),
                     ],

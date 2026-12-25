@@ -121,6 +121,46 @@ void main() {
       expect(tester.takeException(), isNull);
       await disposeApp(tester, controller);
     });
+
+    testWidgets('shows return-to-bottom button after scrolling up and jumps back on tap', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      final drafts = ChatDraftStore();
+      await pumpScreen(tester, controller, ChatScreen(conversationId: 'conv-researcher', draftStore: drafts));
+
+      final listView = tester.widget<ListView>(byKey('chat-thread'));
+      final scrollController = listView.controller!;
+
+      // At the bottom initially: button is hidden.
+      expect(scrollController.offset, 0);
+      expect(byKey('chat-jump-bottom'), findsNothing);
+
+      // Scrolling up slightly below threshold keeps the button hidden.
+      scrollController.jumpTo(120);
+      await tester.pump();
+      expect(byKey('chat-jump-bottom'), findsNothing);
+
+      // Scrolling up past threshold reveals the button within the glass budget.
+      scrollController.jumpTo(320);
+      await tester.pump();
+      expect(byKey('chat-jump-bottom'), findsOneWidget);
+      expectGlassBudget(tester);
+
+      // Scrolling back near the bottom hides the button.
+      scrollController.jumpTo(20);
+      await tester.pump();
+      expect(byKey('chat-jump-bottom'), findsNothing);
+
+      // Scrolling up again and tapping the button smoothly returns to offset 0 and hides it.
+      scrollController.jumpTo(360);
+      await tester.pump();
+      expect(byKey('chat-jump-bottom'), findsOneWidget);
+      await tapAndPump(tester, byKey('chat-jump-bottom'), frames: 25);
+      expect(scrollController.offset, closeTo(0, 1));
+      expect(byKey('chat-jump-bottom'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
   });
 
   group('ChatComposer', () {

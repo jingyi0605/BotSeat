@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/widgets.dart';
 
 import '../../l10n/app_strings.dart';
@@ -20,6 +22,7 @@ class MediaItem {
     this.dimensions,
     this.duration,
     this.sha256,
+    this.imageBytes,
   });
 
   final String id;
@@ -34,6 +37,7 @@ class MediaItem {
   final String? dimensions;
   final Duration? duration;
   final String? sha256;
+  final Uint8List? imageBytes;
 
   bool get isVideo => kind == MediaItemKind.video;
 }

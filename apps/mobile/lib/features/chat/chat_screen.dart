@@ -3,16 +3,20 @@ import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../outbox/outbox_store.dart';
 import '../rich_media/media_models.dart';
+import '../settings/shell_kit.dart';
 import 'activity_panel_sheet.dart';
+import 'chat_attachments.dart';
 import 'chat_composer.dart';
 import 'chat_state.dart';
 import 'markdown_view.dart';
 import 'message_blocks.dart';
 import 'rich_cards.dart';
+import 'rich_content_blocks.dart';
 
 /// `/chat/:id` — primary bot & group conversation canvas (`05-chat.html`,
 /// `tasks.md` 3.3): floating top capsule bar, bottom-aligned reading flow with
@@ -38,9 +42,16 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
+  static const double _kAtBottomThreshold = 36;
+  static const double _kScrollToBottomShowThreshold = 200;
+  static const double _kScrollToBottomHideThreshold = 48;
+
   final ScrollController _scrollController = ScrollController();
   QuotedReply? _quote;
+  String? _selectedMessageId;
   bool _followStream = true;
+  bool _showScrollToBottom = false;
+  bool _animatingToBottom = false;
   bool _streaming = false;
   String _streamingText = '';
   SimulatedStream? _simStream;
@@ -50,19 +61,31 @@ class _ChatScreenState extends State<ChatScreen> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        final controller = AppScope.read(context);
-        controller.markConversationRead(widget.conversationId);
-        final live = LiveBackendService.maybeOf(controller);
-        _liveRef = live;
-        if (controller.isLive && live != null) {
-          live.loadChannelHistory(widget.conversationId);
-          live.markChannelRead(widget.conversationId);
-        }
-        _scrollToBottom();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final controller = AppScope.read(context);
+      controller.markConversationRead(widget.conversationId);
+      final live = LiveBackendService.maybeOf(controller);
+      _liveRef = live;
+      if (controller.isLive && live != null) {
+        await live.loadChannelHistory(widget.conversationId);
+        live.markChannelRead(widget.conversationId);
       }
+      if (mounted) _scrollToBottom();
     });
+  }
+
+  @override
+  void didUpdateWidget(ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.conversationId != widget.conversationId) {
+      _followStream = true;
+      _showScrollToBottom = false;
+      _animatingToBottom = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollToBottom();
+      });
+    }
   }
 
   @override
@@ -75,31 +98,127 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _onScroll() {
-    if (!_scrollController.hasClients) return;
+    if (_animatingToBottom || !_scrollController.hasClients) return;
     final pos = _scrollController.position;
-    final atBottom = (pos.maxScrollExtent - pos.pixels) < 36;
+    final distanceFromBottom = pos.pixels.clamp(0.0, double.infinity);
+    final atBottom = distanceFromBottom < _kAtBottomThreshold;
+    var nextFollow = _followStream;
     if (_streaming && !atBottom && _followStream) {
-      setState(() => _followStream = false);
+      nextFollow = false;
     } else if (atBottom && !_followStream) {
-      setState(() => _followStream = true);
+      nextFollow = true;
+    }
+    var nextShow = _showScrollToBottom;
+    if (distanceFromBottom >= _kScrollToBottomShowThreshold) {
+      nextShow = true;
+    } else if (distanceFromBottom <= _kScrollToBottomHideThreshold) {
+      nextShow = false;
+    }
+    if (nextFollow != _followStream || nextShow != _showScrollToBottom) {
+      setState(() {
+        _followStream = nextFollow;
+        _showScrollToBottom = nextShow;
+      });
     }
   }
 
   void _scrollToBottom() {
     if (!_scrollController.hasClients) return;
-    _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+    _scrollController.jumpTo(0);
+  }
+
+  void _jumpToBottom() {
+    setState(() {
+      _followStream = true;
+      _showScrollToBottom = false;
+    });
+    if (!_scrollController.hasClients) return;
+    if (GlassQualityScope.reduceMotionOf(context)) {
+      _scrollController.jumpTo(0);
+      return;
+    }
+    _animatingToBottom = true;
+    _scrollController
+        .animateTo(
+          0,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+        )
+        .whenComplete(() {
+      _animatingToBottom = false;
+      if (mounted) _onScroll();
+    });
+  }
+
+  Future<void> _showMessageActions(
+    BuildContext context, {
+    required String messageId,
+    required String author,
+    required String copyText,
+  }) async {
+    playHaptic(HapticEffect.mediumImpact);
+    setState(() => _selectedMessageId = messageId);
+    final s = S.of(context);
+    final action = await showLiquidGlassSheet<String>(
+      context: context,
+      detents: const <double>[0.32],
+      builder: (sheetCtx) => ShellSheetBody(
+        title: s.tr('消息操作', 'Message actions'),
+        children: <Widget>[
+          GroupedSection(
+            children: <Widget>[
+              GroupedRow(
+                icon: BotSeatIcons.copy,
+                title: s.tr('复制文本', 'Copy text'),
+                onTap: () => Navigator.of(sheetCtx).pop('copy'),
+              ),
+              GroupedRow(
+                icon: BotSeatIcons.message,
+                title: s.tr('引用回复', 'Reply with quote'),
+                onTap: () => Navigator.of(sheetCtx).pop('quote'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    setState(() => _selectedMessageId = null);
+    if (action == 'copy' && copyText.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: copyText));
+      playHaptic(HapticEffect.lightTap);
+    } else if (action == 'quote' && copyText.isNotEmpty) {
+      setState(() => _quote = QuotedReply(messageId: messageId, author: author, excerpt: copyText));
+    }
   }
 
   void _handleSend(AppController controller, ConversationSummary? conv, ComposerSubmission submission) {
     final s = S.of(context);
     final live = LiveBackendService.maybeOf(controller);
     final payloadText =
-        submission.text.isEmpty ? submission.attachments.map((a) => '[${a.name}]').join(' ') : submission.text;
+        submission.text.isEmpty ? submission.attachments.map((a) => a.name).join('\n') : submission.text;
+    final outgoingAttachments = <Map<String, Object?>>[
+      for (final a in submission.attachments)
+        <String, Object?>{
+          'id': a.id,
+          'name': a.name,
+          'mimeType': a.kind == ComposerAttachmentKind.photo ? 'image/jpeg' : 'application/octet-stream',
+          if (a.source != null) 'source': a.source,
+        },
+    ];
+    final outgoingReply = submission.quote == null
+        ? null
+        : <String, Object?>{
+            'id': submission.quote!.messageId,
+            'senderName': submission.quote!.author,
+            'excerpt': submission.quote!.excerpt,
+          };
 
     if (controller.isLive && live != null) {
       setState(() {
         _quote = null;
         _followStream = true;
+        _showScrollToBottom = false;
       });
       live.sendLiveMessage(
         channelId: widget.conversationId,
@@ -121,11 +240,17 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
 
-    controller.sendMessage(widget.conversationId, payloadText);
+    controller.sendMessage(
+      widget.conversationId,
+      submission.text.isEmpty ? payloadText : submission.text,
+      attachments: outgoingAttachments,
+      replyTo: outgoingReply,
+    );
     setState(() {
       _quote = null;
       _streaming = true;
       _followStream = true;
+      _showScrollToBottom = false;
       _streamingText = '';
     });
     WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
@@ -223,9 +348,20 @@ class _ChatScreenState extends State<ChatScreen> {
     final conv = controller.conversationById(widget.conversationId);
     final bot = conv == null || conv.botIds.isEmpty ? null : controller.botById(conv.botIds.first);
     final messages = <ChatMessage>[
-      ...ChatShowcase.extraFor(widget.conversationId),
+      if (!controller.isLive) ...ChatShowcase.extraFor(widget.conversationId),
       ...controller.messagesFor(widget.conversationId),
     ];
+    final threadItems = <Widget>[
+      ..._buildThread(context, messages, s, conv, controller),
+      if (_streaming && _streamingText.isNotEmpty) ...<Widget>[
+        _BotBubble(
+          key: const ValueKey<String>('chat-streaming-bubble'),
+          child: MarkdownView(data: _streamingText, streaming: true, enableRichBlocks: true),
+        ),
+        const SizedBox(height: 10),
+      ],
+    ];
+    final reversedItems = threadItems.reversed.toList(growable: false);
     final activeTasks = bot == null ? const <ActiveTask>[] : controller.tasksFor(bot.id);
     final title = conv?.title.resolve(s.locale) ?? bot?.name.resolve(s.locale) ?? s.tr('对话', 'Chat');
     final working = activeTasks.isNotEmpty || (bot?.working ?? false);
@@ -244,42 +380,98 @@ class _ChatScreenState extends State<ChatScreen> {
               child: ScrollEdgeFeather.underBars(
                 context,
                 hasBottomBar: true,
-                child: ListView(
+                child: ListView.builder(
                   key: const ValueKey<String>('chat-thread'),
                   controller: _scrollController,
+                  reverse: true,
                   padding: EdgeInsets.fromLTRB(
-                    BotSeatMetrics.pagePaddingX,
-                    BotSeatMetrics.contentTop(safe) + 8,
-                    BotSeatMetrics.pagePaddingX,
-                    BotSeatMetrics.contentBottom(safe) + 28,
+                    BotSeatMetrics.pagePaddingX + 2,
+                    BotSeatMetrics.contentTop(safe) + 12,
+                    BotSeatMetrics.pagePaddingX + 2,
+                    BotSeatMetrics.contentBottom(safe) + 32,
                   ),
-                  children: <Widget>[
-                    ..._buildThread(context, messages, s),
-                    if (_streaming && _streamingText.isNotEmpty) ...<Widget>[
-                      _BotBubble(
-                        key: const ValueKey<String>('chat-streaming-bubble'),
-                        child: MarkdownView(data: _streamingText, streaming: true),
-                      ),
-                      const SizedBox(height: 10),
-                    ],
-                  ],
+                  itemCount: reversedItems.length,
+                  itemBuilder: (context, index) => reversedItems[index],
                 ),
               ),
             ),
-            if (!_followStream && _streaming)
+            // Soft ceramic top & bottom atmospheric fade matching `glass.css` `.edge-top` / `.edge-bottom`
+            // (zero live-blur budget cost) so scrolled text dissolves gently beneath floating bars.
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: safe.top + BotSeatMetrics.topBarSafeGap + BotSeatMetrics.topBarHeight + 18,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: <Color>[
+                        p.background,
+                        p.background.withValues(alpha: 0.92),
+                        p.background.withValues(alpha: 0),
+                      ],
+                      stops: const <double>[0, 0.52, 1],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: safe.bottom + BotSeatMetrics.bottomBarSafeGap + BotSeatMetrics.bottomBarHeight + 26,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.bottomCenter,
+                      end: Alignment.topCenter,
+                      colors: <Color>[
+                        p.background,
+                        p.background.withValues(alpha: 0.88),
+                        p.background.withValues(alpha: 0),
+                      ],
+                      stops: const <double>[0, 0.55, 1],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (_showScrollToBottom || (!_followStream && _streaming))
               Positioned(
-                right: 18,
-                bottom: BotSeatMetrics.contentBottom(safe) + 8,
-                child: GestureDetector(
+                right: BotSeatMetrics.barSideInset + 2,
+                bottom: BotSeatMetrics.contentBottom(safe) + (_quote != null ? 46 : 10),
+                child: GlassPressable(
                   key: const ValueKey<String>('chat-jump-bottom'),
-                  onTap: () {
-                    setState(() => _followStream = true);
-                    _scrollToBottom();
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                    decoration: BoxDecoration(color: p.primary, borderRadius: BorderRadius.circular(18)),
-                    child: Text(s.tr('回到底部 ↓', 'Latest ↓'), style: theme.typography.caption.copyWith(color: p.onPrimary)),
+                  semanticLabel: s.tr('回到底部', 'Scroll to bottom'),
+                  onPressed: _jumpToBottom,
+                  builder: (context, _) => Center(
+                    child: Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: p.isDark ? p.settingsSurface.withValues(alpha: 0.94) : const Color(0xF5FFFFFF),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: p.isDark ? const Color(0x1FFFFFFF) : const Color(0x14000000),
+                          width: 0.5,
+                        ),
+                        boxShadow: <BoxShadow>[
+                          BoxShadow(
+                            color: p.isDark ? const Color(0x4D000000) : const Color(0x12000000),
+                            blurRadius: 12,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: Center(
+                        child: Icon(BotSeatIcons.arrowDown, size: 18, color: p.text),
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -289,6 +481,7 @@ class _ChatScreenState extends State<ChatScreen> {
               right: 0,
               child: FloatingTopCapsuleBar(
                 scrollController: _scrollController,
+                centerTitle: true,
                 leading: GlassIconCapsuleButton(
                   key: const ValueKey<String>('chat-back'),
                   icon: BotSeatIcons.chevronLeft,
@@ -296,11 +489,17 @@ class _ChatScreenState extends State<ChatScreen> {
                   onPressed: () => Navigator.of(context).maybePop(),
                 ),
                 title: GestureDetector(
-                  onLongPress: () => _openProfile(conv, bot),
+                  onLongPress: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
                   child: GlassTitlePill(
                     key: const ValueKey<String>('chat-title-pill'),
                     title: title,
-                    leading: bot == null ? null : BotAvatar(spec: bot.avatar, size: 28),
+                    leading: bot == null
+                        ? null
+                        : BotAvatar(
+                            spec: bot.avatar,
+                            size: 28,
+                            imageBytes: controller.avatarBytesFor(bot.avatarUrl),
+                          ),
                     subtitle: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
@@ -315,27 +514,15 @@ class _ChatScreenState extends State<ChatScreen> {
                         Flexible(child: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis)),
                       ],
                     ),
-                    onPressed: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
+                    onPressed: () => _openProfile(conv, bot),
                   ),
                 ),
                 trailing: <Widget>[
-                  GlassCapsuleGroup(
-                    children: <Widget>[
-                      GlassIconCapsuleButton(
-                        key: const ValueKey<String>('chat-call-btn'),
-                        icon: BotSeatIcons.phone,
-                        embedded: true,
-                        semanticLabel: s.tr('实时语音', 'Voice call'),
-                        onPressed: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
-                      ),
-                      GlassIconCapsuleButton(
-                        key: const ValueKey<String>('chat-details-btn'),
-                        icon: BotSeatIcons.display,
-                        embedded: true,
-                        semanticLabel: s.tr('机器人详情 / 云电脑', 'Bot details / Computer'),
-                        onPressed: () => _openProfile(conv, bot),
-                      ),
-                    ],
+                  GlassIconCapsuleButton(
+                    key: const ValueKey<String>('chat-call-btn'),
+                    icon: BotSeatIcons.phone,
+                    semanticLabel: s.tr('实时语音', 'Voice call'),
+                    onPressed: () => showActivityPanelSheet(context, botId: bot?.id, outbox: widget.outboxStore),
                   ),
                 ],
               ),
@@ -369,7 +556,155 @@ class _ChatScreenState extends State<ChatScreen> {
           m.kind == ChatBlockKind.barChart ||
           m.kind == ChatBlockKind.attachment);
 
-  List<Widget> _buildThread(BuildContext context, List<ChatMessage> messages, S s) {
+  static const Duration _kIdleGap = Duration(minutes: 15);
+
+  static bool _sameAuthorGroup(ChatMessage? prev, ChatMessage? next) {
+    if (prev == null || next == null) return false;
+    if (prev.kind == ChatBlockKind.timeDivider || next.kind == ChatBlockKind.timeDivider) return false;
+    if (prev.role != next.role) return false;
+    if (prev.role == ChatRole.assistant &&
+        (prev.data['senderBotId']?.toString() ?? '') != (next.data['senderBotId']?.toString() ?? '')) {
+      return false;
+    }
+    final prevAt = DateTime.tryParse(prev.data['createdAt']?.toString() ?? '');
+    final nextAt = DateTime.tryParse(next.data['createdAt']?.toString() ?? '');
+    if (prevAt != null && nextAt != null) {
+      final diff = nextAt.difference(prevAt).abs();
+      if (diff >= _kIdleGap) return false;
+      final pLocal = prevAt.toLocal();
+      final nLocal = nextAt.toLocal();
+      if (pLocal.year != nLocal.year || pLocal.month != nLocal.month || pLocal.day != nLocal.day) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static MessageGroupPosition _groupPosition(List<ChatMessage> messages, int index) {
+    final withPrev = index > 0 && _sameAuthorGroup(messages[index - 1], messages[index]);
+    final withNext = index + 1 < messages.length && _sameAuthorGroup(messages[index], messages[index + 1]);
+    if (withPrev && withNext) return MessageGroupPosition.middle;
+    if (withPrev) return MessageGroupPosition.last;
+    if (withNext) return MessageGroupPosition.first;
+    return MessageGroupPosition.single;
+  }
+
+  Future<void> _openChatAttachment(
+    ChatAttachmentItem tapped,
+    Uint8List? tappedBytes,
+    List<ChatMessage> messages,
+    AppController controller,
+  ) async {
+    if (tapped.isImage) {
+      final gallery = <MediaItem>[];
+      var initialIndex = 0;
+      for (final msg in messages) {
+        final atts = ChatAttachmentItem.parseList(msg.data['attachments']);
+        for (final att in atts) {
+          if (!att.isImage) continue;
+          final resolved = att.bytes ?? controller.assetBytesFor(att.cacheKey);
+          if (att.id == tapped.id && att.cacheKey == tapped.cacheKey) {
+            initialIndex = gallery.length;
+          }
+          gallery.add(MediaItem(
+            id: '${msg.id}:${att.id}',
+            title: att.name,
+            colors: const <Color>[Color(0xFF23262E), Color(0xFF3A3F4B)],
+            kind: MediaItemKind.image,
+            sha256: att.sha256,
+            imageBytes: resolved,
+          ));
+        }
+      }
+      if (gallery.isEmpty) {
+        gallery.add(MediaItem(
+          id: tapped.id,
+          title: tapped.name,
+          colors: const <Color>[Color(0xFF23262E), Color(0xFF3A3F4B)],
+          kind: MediaItemKind.image,
+          sha256: tapped.sha256,
+          imageBytes: tappedBytes,
+        ));
+      }
+      await _openMedia(gallery, initialIndex);
+      return;
+    }
+    if (tapped.isVideo) {
+      await _openMedia(<MediaItem>[
+        MediaItem(
+          id: tapped.id,
+          title: tapped.name,
+          colors: const <Color>[Color(0xFF1A2232), Color(0xFF31415C)],
+          kind: MediaItemKind.video,
+          sha256: tapped.sha256,
+          imageBytes: tappedBytes,
+        ),
+      ], 0);
+      return;
+    }
+    await _openDocument(tapped.name);
+  }
+
+  ({String? senderName, String excerpt})? _resolveReplyPreview(
+    ChatMessage msg,
+    List<ChatMessage> messages,
+    S s,
+  ) {
+    final raw = msg.data['replyTo'];
+    if (raw is! Map) return null;
+    final senderName = raw['senderName']?.toString();
+    var excerpt = raw['excerpt']?.toString().trim() ?? '';
+    if (excerpt.isEmpty) {
+      final refId = raw['id']?.toString();
+      if (refId != null && refId.isNotEmpty) {
+        final target = messages.where((m) => m.id == refId).firstOrNull;
+        if (target != null) {
+          excerpt = target.text.resolve(s.locale).trim();
+        }
+      }
+    }
+    if (excerpt.isEmpty) return null;
+    return (senderName: senderName, excerpt: excerpt);
+  }
+
+  static bool _shouldShowIdleGap(ChatMessage? prev, ChatMessage current) {
+    if (current.kind == ChatBlockKind.timeDivider) return false;
+    final curAt = DateTime.tryParse(current.data['createdAt']?.toString() ?? '');
+    if (curAt == null) return false;
+    if (prev == null) return true;
+    if (prev.kind == ChatBlockKind.timeDivider) return false;
+    final prevAt = DateTime.tryParse(prev.data['createdAt']?.toString() ?? '');
+    if (prevAt == null) return false;
+    if (curAt.difference(prevAt).abs() >= _kIdleGap) return true;
+    final pLocal = prevAt.toLocal();
+    final cLocal = curAt.toLocal();
+    return pLocal.year != cLocal.year || pLocal.month != cLocal.month || pLocal.day != cLocal.day;
+  }
+
+  static String _formatIdleTimestamp(DateTime dt, S s) {
+    final local = dt.toLocal();
+    final now = DateTime.now();
+    final hh = local.hour.toString().padLeft(2, '0');
+    final mm = local.minute.toString().padLeft(2, '0');
+    final time = '$hh:$mm';
+    final today = DateTime(now.year, now.month, now.day);
+    final target = DateTime(local.year, local.month, local.day);
+    final diffDays = today.difference(target).inDays;
+    if (diffDays == 0) return s.tr('今天 $time', 'Today $time');
+    if (diffDays == 1) return s.tr('昨天 $time', 'Yesterday $time');
+    if (local.year == now.year) {
+      return s.tr('${local.month}月${local.day}日 $time', '${local.month}/${local.day} $time');
+    }
+    return '${local.year}/${local.month}/${local.day} $time';
+  }
+
+  List<Widget> _buildThread(
+    BuildContext context,
+    List<ChatMessage> messages,
+    S s,
+    ConversationSummary? conv,
+    AppController controller,
+  ) {
     final out = <Widget>[];
     var i = 0;
     while (i < messages.length) {
@@ -380,9 +715,16 @@ class _ChatScreenState extends State<ChatScreen> {
           group.add(messages[i]);
           i++;
         }
+        final groupId = group.first.id;
         out.add(_BotBubble(
-          key: ValueKey<String>('chat-msg-${group.first.id}'),
-          wide: true,
+          key: ValueKey<String>('chat-msg-$groupId'),
+          selected: _selectedMessageId == groupId,
+          onLongPress: () => _showMessageActions(
+            context,
+            messageId: groupId,
+            author: s.tr('机器人', 'Bot'),
+            copyText: group.map((g) => g.text.resolve(s.locale)).where((t) => t.isNotEmpty).join('\n'),
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
@@ -393,11 +735,35 @@ class _ChatScreenState extends State<ChatScreen> {
             ],
           ),
         ));
-        out.add(const SizedBox(height: 10));
+        out.add(const SizedBox(height: 18));
         continue;
       }
-      out.add(KeyedSubtree(key: ValueKey<String>('chat-msg-${msg.id}'), child: _buildMessageWidget(context, msg, s)));
-      out.add(SizedBox(height: msg.kind == ChatBlockKind.timeDivider ? 4 : 10));
+      final prev = i > 0 ? messages[i - 1] : null;
+      if (_shouldShowIdleGap(prev, msg)) {
+        final dt = DateTime.tryParse(msg.data['createdAt']?.toString() ?? '');
+        if (dt != null) {
+          if (out.isNotEmpty) out.add(const SizedBox(height: 4));
+          out.add(ChatTimeDivider(label: _formatIdleTimestamp(dt, s)));
+          out.add(const SizedBox(height: 10));
+        }
+      }
+      final groupPos = _groupPosition(messages, i);
+      final continuesNext = i + 1 < messages.length && _sameAuthorGroup(msg, messages[i + 1]);
+      out.add(KeyedSubtree(
+        key: ValueKey<String>('chat-msg-${msg.id}'),
+        child: _buildMessageWidget(
+          context,
+          msg,
+          s,
+          messages: messages,
+          conv: conv,
+          controller: controller,
+          groupPosition: groupPos,
+        ),
+      ));
+      out.add(SizedBox(
+        height: msg.kind == ChatBlockKind.timeDivider ? 10 : (continuesNext ? 6 : 20),
+      ));
       i++;
     }
     return out;
@@ -454,16 +820,69 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Widget _buildMessageWidget(BuildContext context, ChatMessage msg, S s) {
+  Widget _buildMessageWidget(
+    BuildContext context,
+    ChatMessage msg,
+    S s, {
+    required List<ChatMessage> messages,
+    required ConversationSummary? conv,
+    required AppController controller,
+    required MessageGroupPosition groupPosition,
+  }) {
     final text = msg.text.resolve(s.locale);
     if (msg.kind == ChatBlockKind.timeDivider) return ChatTimeDivider(label: text);
+    final attachments = ChatAttachmentItem.parseList(msg.data['attachments']);
+    final caption = attachmentCaption(text, attachments);
+    final replyPreview = _resolveReplyPreview(msg, messages, s);
+
     if (msg.role == ChatRole.user) {
-      return UserMessageBubble(
-        text: text,
-        status: UserMessageStatus.read,
-        onLongPress: () => setState(
-          () => _quote = QuotedReply(messageId: msg.id, author: s.tr('我', 'Me'), excerpt: text),
-        ),
+      final copyText = caption.isNotEmpty ? caption : attachments.map((a) => a.name).join('\n');
+      void handleLongPress() => _showMessageActions(
+            context,
+            messageId: msg.id,
+            author: s.tr('我', 'Me'),
+            copyText: copyText,
+          );
+      final Widget body;
+      if (attachments.isNotEmpty) {
+        body = MessageAttachmentsBlock(
+          attachments: attachments,
+          role: ChatRole.user,
+          selected: _selectedMessageId == msg.id,
+          onOpenAttachment: (att, bytes) => _openChatAttachment(att, bytes, messages, controller),
+          onLongPress: handleLongPress,
+          renderBubble: caption.isNotEmpty
+              ? (media) => UserMessageBubble(
+                    text: caption,
+                    media: media,
+                    groupPosition: groupPosition,
+                    status: UserMessageStatus.sent,
+                    selected: _selectedMessageId == msg.id,
+                    onLongPress: handleLongPress,
+                  )
+              : null,
+        );
+      } else {
+        body = UserMessageBubble(
+          text: text,
+          groupPosition: groupPosition,
+          status: UserMessageStatus.sent,
+          selected: _selectedMessageId == msg.id,
+          onLongPress: handleLongPress,
+        );
+      }
+      if (replyPreview == null) return body;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          MessageReplyPreviewHeader(
+            senderName: replyPreview.senderName,
+            excerpt: replyPreview.excerpt,
+            alignRight: true,
+          ),
+          body,
+        ],
       );
     }
     if (msg.role == ChatRole.tool || msg.kind == ChatBlockKind.toolSummary) {
@@ -474,14 +893,93 @@ class _ChatScreenState extends State<ChatScreen> {
       );
     }
     if (msg.kind == ChatBlockKind.question) return _buildQuestion(msg, s);
-    if (_isPresentationBlock(msg)) return _BotBubble(wide: true, child: _buildPresentationBlock(msg, s));
+    if (_isPresentationBlock(msg)) {
+      return _BotBubble(
+        selected: _selectedMessageId == msg.id,
+        onLongPress: () => _showMessageActions(context, messageId: msg.id, author: s.tr('机器人', 'Bot'), copyText: text),
+        child: _buildPresentationBlock(msg, s),
+      );
+    }
     final card = msg.data['card'];
     if (card is String && card != RichCardType.markdown) return _buildRichCard(msg, card, s);
-    return GestureDetector(
-      onLongPress: () => setState(
-        () => _quote = QuotedReply(messageId: msg.id, author: s.tr('机器人', 'Bot'), excerpt: text),
-      ),
-      child: _BotBubble(wide: card == RichCardType.markdown, child: MarkdownView(data: text)),
+
+    final rawPresentation = msg.data['presentation'];
+    final hasPresentation = rawPresentation is Map;
+    final hasBubbleContent = hasPresentation || caption.isNotEmpty;
+    final copyText = caption.isNotEmpty ? caption : attachments.map((a) => a.name).join('\n');
+    void handleBotLongPress() => _showMessageActions(
+          context,
+          messageId: msg.id,
+          author: s.tr('机器人', 'Bot'),
+          copyText: copyText,
+        );
+
+    Widget buildBotBody(Widget? media) {
+      final children = <Widget>[
+        if (media != null) media,
+        if (media != null && hasBubbleContent) const SizedBox(height: 8),
+        if (hasPresentation)
+          RichPresentationView(presentation: Map<String, dynamic>.from(rawPresentation))
+        else if (caption.isNotEmpty)
+          MarkdownView(data: caption, enableRichBlocks: true),
+      ];
+      return _BotBubble(
+        selected: _selectedMessageId == msg.id,
+        onLongPress: handleBotLongPress,
+        child: children.length == 1
+            ? children.first
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: children,
+              ),
+      );
+    }
+
+    final Widget mainContent = attachments.isNotEmpty
+        ? MessageAttachmentsBlock(
+            attachments: attachments,
+            role: ChatRole.assistant,
+            selected: _selectedMessageId == msg.id,
+            onOpenAttachment: (att, bytes) => _openChatAttachment(att, bytes, messages, controller),
+            onLongPress: handleBotLongPress,
+            renderBubble: hasBubbleContent ? buildBotBody : null,
+          )
+        : buildBotBody(null);
+
+    final startsGroup = groupPosition == MessageGroupPosition.single || groupPosition == MessageGroupPosition.first;
+    final showGroupSender = (conv?.isGroup ?? false) && startsGroup;
+    BotProfile? senderBot;
+    if (showGroupSender) {
+      final senderBotId = msg.data['senderBotId']?.toString();
+      if (senderBotId != null && senderBotId.isNotEmpty) {
+        senderBot = controller.botById(senderBotId);
+      }
+      senderBot ??= (conv != null && conv.botIds.isNotEmpty) ? controller.botById(conv.botIds.first) : null;
+    }
+
+    if (!showGroupSender && replyPreview == null) return mainContent;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (showGroupSender && senderBot != null)
+          GroupBotSenderHeader(
+            name: senderBot.name.resolve(s.locale),
+            avatar: BotAvatar(
+              spec: senderBot.avatar,
+              size: 22,
+              imageBytes: controller.avatarBytesFor(senderBot.avatarUrl),
+            ),
+          ),
+        if (replyPreview != null)
+          MessageReplyPreviewHeader(
+            senderName: replyPreview.senderName,
+            excerpt: replyPreview.excerpt,
+            alignRight: false,
+          ),
+        mainContent,
+      ],
     );
   }
 
@@ -579,7 +1077,6 @@ class _ChatScreenState extends State<ChatScreen> {
       case RichCardType.images:
         final items = MediaSamples.snapshots();
         child = _BotBubble(
-          wide: true,
           child: ImageThumbnailStrip(
             key: ValueKey<String>('images-${msg.id}'),
             title: title,
@@ -594,40 +1091,42 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 }
 
-/// Assistant bubble (`05-chat.html` `.bub.bot`): surface fill, 19dp corners
-/// with a 7dp bottom-left tail; `wide` stretches to 94% for presentations.
+/// Frameless assistant message container matching desktop `chat-transcript.css`:
+/// completely transparent with zero bubble background by default, smoothly
+/// highlighting in soft light gray ONLY while long-pressed & selected.
 class _BotBubble extends StatelessWidget {
-  const _BotBubble({super.key, required this.child, this.wide = false});
+  const _BotBubble({
+    super.key,
+    required this.child,
+    this.selected = false,
+    this.onLongPress,
+  });
 
   final Widget child;
-  final bool wide;
+  final bool selected;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
-    final p = BotSeatTheme.of(context).palette;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final maxWidth = constraints.maxWidth * (wide ? 0.94 : 0.86);
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxWidth, minWidth: wide ? maxWidth : 0),
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(13, 9, 13, 9),
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: const BorderRadius.only(
-                  topLeft: Radius.circular(19),
-                  topRight: Radius.circular(19),
-                  bottomRight: Radius.circular(19),
-                  bottomLeft: Radius.circular(7),
-                ),
-              ),
-              child: child,
-            ),
-          ),
-        );
-      },
+    final theme = BotSeatTheme.of(context);
+    final selectedBg = theme.isDark ? const Color(0x14F5F5F5) : const Color(0x0F1C1C1C);
+    final content = AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      width: double.infinity,
+      padding: selected
+          ? const EdgeInsets.fromLTRB(10, 8, 10, 8)
+          : const EdgeInsets.symmetric(vertical: 4),
+      decoration: BoxDecoration(
+        color: selected ? selectedBg : const Color(0x00000000),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: child,
+    );
+    if (onLongPress == null) return content;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onLongPress: onLongPress,
+      child: content,
     );
   }
 }

@@ -54,16 +54,36 @@ class FileTypeIcon extends StatelessWidget {
   }
 }
 
-/// Generated artwork for preview-mode media (gradients + the sunset scene
-/// for 4-stop palettes, matching the `11-media-viewer` illustration).
+/// Media visual for both live downloaded image bytes and preview-mode artwork.
 class MediaArtwork extends StatelessWidget {
-  const MediaArtwork({super.key, required this.item, this.borderRadius = BorderRadius.zero});
+  const MediaArtwork({
+    super.key,
+    required this.item,
+    this.borderRadius = BorderRadius.zero,
+    this.fit = BoxFit.cover,
+  });
 
   final MediaItem item;
   final BorderRadius borderRadius;
+  final BoxFit fit;
 
   @override
   Widget build(BuildContext context) {
+    final bytes = item.imageBytes;
+    if (bytes != null && bytes.isNotEmpty) {
+      return ClipRRect(
+        borderRadius: borderRadius,
+        child: Image.memory(
+          bytes,
+          fit: fit,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => CustomPaint(
+            painter: MediaArtworkPainter(item.colors, video: item.isVideo),
+            child: const SizedBox.expand(),
+          ),
+        ),
+      );
+    }
     return ClipRRect(
       borderRadius: borderRadius,
       child: CustomPaint(painter: MediaArtworkPainter(item.colors, video: item.isVideo), child: const SizedBox.expand()),

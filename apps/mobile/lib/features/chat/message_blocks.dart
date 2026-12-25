@@ -26,73 +26,246 @@ class ChatTimeDivider extends StatelessWidget {
 
 enum UserMessageStatus { sent, read, pending, sending, failed }
 
-/// Right-aligned user bubble (`#1C1C1C` light / white 18% dark) with quote
-/// header and delivery status.
+/// Position within a consecutive same-author message run (matching desktop `transcript.ts`).
+enum MessageGroupPosition { single, first, middle, last }
+
+/// Reply preview header placed above a bubble (matching desktop `.bs-message-reply-preview`).
+class MessageReplyPreviewHeader extends StatelessWidget {
+  const MessageReplyPreviewHeader({
+    super.key,
+    required this.excerpt,
+    this.senderName,
+    required this.alignRight,
+  });
+
+  final String excerpt;
+  final String? senderName;
+  final bool alignRight;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    return Align(
+      alignment: alignRight ? Alignment.centerRight : Alignment.centerLeft,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 0, 8, 3),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(BotSeatIcons.reply, size: 12, color: p.muted),
+              const SizedBox(width: 5),
+              if (senderName != null && senderName!.isNotEmpty) ...<Widget>[
+                Text(
+                  senderName!,
+                  style: theme.typography.caption.copyWith(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: p.muted,
+                  ),
+                ),
+                const SizedBox(width: 5),
+              ],
+              Flexible(
+                child: Text(
+                  excerpt,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.typography.caption.copyWith(fontSize: 12, color: p.muted),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Group chat sender header above the first message of a bot run (matching desktop `.bs-group-sender`).
+class GroupBotSenderHeader extends StatelessWidget {
+  const GroupBotSenderHeader({
+    super.key,
+    required this.name,
+    this.avatar,
+  });
+
+  final String name;
+  final Widget? avatar;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = BotSeatTheme.of(context);
+    final p = theme.palette;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, bottom: 2),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (avatar != null) ...<Widget>[
+            avatar!,
+            const SizedBox(width: 8),
+          ],
+          Flexible(
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.typography.caption.copyWith(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: p.text2,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Right-aligned user bubble matching desktop `chat-transcript.css` and `attachments.css`:
+/// uses the global accent color (`theme.accent.userBubble` / `userBubbleText`),
+/// desktop bubble-group corner radii, optional combined [media] grid inside the
+/// bubble above the caption, and subtle top specular sheen.
 class UserMessageBubble extends StatelessWidget {
-  const UserMessageBubble({super.key, required this.text, this.status = UserMessageStatus.sent, this.quote, this.attachments = const <String>[], this.onRetry, this.onLongPress});
+  const UserMessageBubble({
+    super.key,
+    required this.text,
+    this.status = UserMessageStatus.sent,
+    this.selected = false,
+    this.groupPosition = MessageGroupPosition.single,
+    this.media,
+    this.quote,
+    this.attachments = const <String>[],
+    this.onRetry,
+    this.onLongPress,
+  });
 
   final String text;
   final UserMessageStatus status;
+  final bool selected;
+  final MessageGroupPosition groupPosition;
+  final Widget? media;
   final QuotedReply? quote;
   final List<String> attachments;
   final VoidCallback? onRetry;
   final VoidCallback? onLongPress;
 
+  BorderRadius _bubbleRadius() {
+    const full = Radius.circular(19);
+    const tail = Radius.circular(7);
+    final topRight =
+        (groupPosition == MessageGroupPosition.middle || groupPosition == MessageGroupPosition.last)
+            ? tail
+            : full;
+    final bottomRight =
+        (groupPosition == MessageGroupPosition.last) ? full : tail;
+    return BorderRadius.only(
+      topLeft: full,
+      topRight: topRight,
+      bottomLeft: full,
+      bottomRight: bottomRight,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = BotSeatTheme.of(context);
-    final bg = theme.accent.userBubble;
+    final isDark = theme.isDark;
+    final baseBg = theme.accent.userBubble;
+    final bg = selected
+        ? Color.lerp(baseBg, isDark ? const Color(0xFFFFFFFF) : const Color(0xFF000000), isDark ? 0.14 : 0.08)!
+        : baseBg;
     final fg = theme.accent.userBubbleText;
-    final bubble = Container(
-      padding: const EdgeInsets.fromLTRB(13, 9, 13, 9),
+    final sheenAlpha = theme.accent.accent == AccentColor.black ? (isDark ? 0.02 : 0.06) : (isDark ? 0.08 : 0.12);
+    final hasMedia = media != null;
+
+    final captionColumn = Column(
+      crossAxisAlignment: hasMedia ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (quote != null)
+          Container(
+            key: const ValueKey<String>('user-bubble-quote'),
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.only(left: 8),
+            decoration: BoxDecoration(border: Border(left: BorderSide(color: fg.withValues(alpha: 0.45), width: 2.5))),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(quote!.author, style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.8), fontWeight: FontWeight.w600)),
+                Text(quote!.excerpt, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.7))),
+              ],
+            ),
+          ),
+        for (final a in attachments)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(BotSeatIcons.clip, size: 13, color: fg.withValues(alpha: 0.8)),
+                const SizedBox(width: 4),
+                Flexible(child: Text(a, style: theme.typography.secondary.copyWith(color: fg.withValues(alpha: 0.85)))),
+              ],
+            ),
+          ),
+        if (text.isNotEmpty)
+          Text(
+            text,
+            style: theme.typography.body.copyWith(
+              fontSize: 14.5,
+              height: 1.44,
+              letterSpacing: -0.1,
+              color: fg,
+            ),
+          ),
+      ],
+    );
+
+    final bubble = AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
+      padding: hasMedia ? const EdgeInsets.all(4) : const EdgeInsets.symmetric(horizontal: 14, vertical: 9.5),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: const BorderRadius.only(
-          topLeft: Radius.circular(19),
-          topRight: Radius.circular(19),
-          bottomLeft: Radius.circular(19),
-          bottomRight: Radius.circular(7),
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[
+            Color.alphaBlend(const Color(0xFFFFFFFF).withValues(alpha: sheenAlpha), bg),
+            bg,
+          ],
         ),
+        borderRadius: _bubbleRadius(),
+        boxShadow: isDark
+            ? null
+            : const <BoxShadow>[
+                BoxShadow(color: Color(0x14000000), blurRadius: 8, offset: Offset(0, 2)),
+              ],
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          if (quote != null)
-            Container(
-              key: const ValueKey<String>('user-bubble-quote'),
-              margin: const EdgeInsets.only(bottom: 6),
-              padding: const EdgeInsets.only(left: 8),
-              decoration: BoxDecoration(border: Border(left: BorderSide(color: fg.withValues(alpha: 0.45), width: 2.5))),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(quote!.author, style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.8), fontWeight: FontWeight.w600)),
-                  Text(quote!.excerpt, maxLines: 2, overflow: TextOverflow.ellipsis, style: theme.typography.caption.copyWith(color: fg.withValues(alpha: 0.7))),
-                ],
-              ),
-            ),
-          for (final a in attachments)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 5),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(BotSeatIcons.clip, size: 13, color: fg.withValues(alpha: 0.8)),
-                  const SizedBox(width: 4),
-                  Flexible(child: Text(a, style: theme.typography.secondary.copyWith(color: fg.withValues(alpha: 0.85)))),
-                ],
-              ),
-            ),
-          if (text.isNotEmpty) Text(text, style: theme.typography.body.copyWith(fontSize: 14.5, height: 1.42, letterSpacing: -0.1, color: fg)),
-        ],
-      ),
+      child: hasMedia
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                media!,
+                if (text.isNotEmpty || quote != null || attachments.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
+                    child: captionColumn,
+                  ),
+              ],
+            )
+          : captionColumn,
     );
     final statusRow = _statusLabel(context);
     return Align(
       alignment: Alignment.centerRight,
       child: FractionallySizedBox(
-        widthFactor: 0.86,
+        widthFactor: 0.82,
         alignment: Alignment.centerRight,
         child: Align(
           alignment: Alignment.centerRight,

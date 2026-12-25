@@ -1,5 +1,6 @@
 import Flutter
 import UIKit
+import WebKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -16,6 +17,10 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    engineBridge.applicationRegistrar.register(
+      HtmlPreviewPlatformViewFactory(messenger: engineBridge.applicationRegistrar.messenger()),
+      withId: "com.botseat.mobile/html_preview"
+    )
     let hapticsChannel = FlutterMethodChannel(
       name: HapticsBridge.channelName,
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
@@ -130,5 +135,104 @@ final class HapticsBridge {
       return false
     }
     return true
+  }
+}
+
+/// Sandboxed WKWebView PlatformView for Spec 016 `html-preview` / `html` blocks.
+final class HtmlPreviewPlatformViewFactory: NSObject, FlutterPlatformViewFactory {
+  private let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.messenger = messenger
+    super.init()
+  }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
+    HtmlPreviewPlatformView(frame: frame, viewId: viewId, args: args as? [String: Any] ?? [:], messenger: messenger)
+  }
+}
+
+final class HtmlPreviewPlatformView: NSObject, FlutterPlatformView, WKScriptMessageHandler, WKNavigationDelegate {
+  private let webView: WKWebView
+  private let channel: FlutterMethodChannel
+
+  init(frame: CGRect, viewId: Int64, args: [String: Any], messenger: FlutterBinaryMessenger) {
+    self.channel = FlutterMethodChannel(name: "com.botseat.mobile/html_preview_\(viewId)", binaryMessenger: messenger)
+    let config = WKWebViewConfiguration()
+    let userController = WKUserContentController()
+    config.userContentController = userController
+    config.websiteDataStore = .nonPersistent()
+    self.webView = WKWebView(frame: frame, configuration: config)
+    super.init()
+
+    userController.add(self, name: "BotSeatPreview")
+    webView.navigationDelegate = self
+    webView.isOpaque = false
+    webView.backgroundColor = .clear
+    webView.scrollView.backgroundColor = .clear
+    webView.scrollView.isScrollEnabled = false
+
+    let rawHtml = args["html"] as? String ?? ""
+    let themeCss = args["themeCss"] as? String ?? ""
+    let isDark = args["isDark"] as? Bool ?? false
+    webView.loadHTMLString(Self.wrap(rawHtml: rawHtml, themeCss: themeCss, isDark: isDark), baseURL: nil)
+  }
+
+  func view() -> UIView { webView }
+
+  func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    if let h = message.body as? NSNumber {
+      channel.invokeMethod("onHeight", arguments: h.doubleValue)
+    }
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    decidePolicyFor navigationAction: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    if navigationAction.navigationType == .other {
+      decisionHandler(.allow)
+    } else {
+      decisionHandler(.cancel)
+    }
+  }
+
+  private static func wrap(rawHtml: String, themeCss: String, isDark: Bool) -> String {
+    let scheme = isDark ? "dark" : "light"
+    let fallbackFg = isDark ? "#f5f5f5" : "#1c1c1c"
+    let head = """
+    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+    <style>
+      :root { \(themeCss) color-scheme: \(scheme); }
+      html, body { margin: 0; padding: 10px; background: transparent; color: var(--text-primary, \(fallbackFg)); font-family: -apple-system, sans-serif; font-size: 14px; line-height: 1.5; box-sizing: border-box; }
+      *, *::before, *::after { box-sizing: border-box; }
+      img, svg, canvas, table { max-width: 100%; }
+    </style>
+    """
+    let script = """
+    <script>
+      (function(){
+        function send(){
+          var h = Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0);
+          if (h > 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.BotSeatPreview) {
+            window.webkit.messageHandlers.BotSeatPreview.postMessage(h);
+          }
+        }
+        window.addEventListener('load', send);
+        if (typeof ResizeObserver !== 'undefined' && document.body) { new ResizeObserver(send).observe(document.body); }
+        setTimeout(send, 80);
+      })();
+    </script>
+    """
+    let trimmed = rawHtml.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.lowercased().hasPrefix("<!doctype") || trimmed.lowercased().hasPrefix("<html") {
+      return "\(head)\(trimmed)\(script)"
+    }
+    return "<!doctype html><html><head><meta charset=\"utf-8\">\(head)</head><body>\(trimmed)\(script)</body></html>"
   }
 }

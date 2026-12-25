@@ -357,89 +357,106 @@ class _ChatComposerState extends State<ChatComposer> {
               ),
             ),
           GlassSharedBackdrop(
-            child: LiquidGlassSurface(
-              key: const ValueKey<String>('chat-composer-surface'),
-              tier: GlassTier.floating,
-              borderRadius: BorderRadius.circular(_expanded ? 22 : 24),
-              debugLabel: 'chat-composer',
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: <Widget>[
-                  GlassIconCapsuleButton(
-                    key: const ValueKey<String>('composer-attach-btn'),
-                    icon: BotSeatIcons.plus,
-                    embedded: true,
-                    size: 38,
-                    semanticLabel: s.tr('添加附件', 'Attach'),
-                    onPressed: _openAttachmentMenu,
-                  ),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                      child: Stack(
+            debugLabel: 'chat-composer-bar',
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: <Widget>[
+                GlassIconCapsuleButton(
+                  key: const ValueKey<String>('composer-attach-btn'),
+                  icon: BotSeatIcons.plus,
+                  size: BotSeatMetrics.bottomBarHeight,
+                  iconSize: 21,
+                  semanticLabel: s.tr('添加附件', 'Attach'),
+                  onPressed: _openAttachmentMenu,
+                ),
+                const SizedBox(width: BotSeatMetrics.bottomBarGap),
+                Expanded(
+                  child: LiquidGlassSurface(
+                    key: const ValueKey<String>('chat-composer-surface'),
+                    tier: GlassTier.floating,
+                    borderRadius: BorderRadius.circular(_expanded ? 22 : 24),
+                    debugLabel: 'chat-composer',
+                    padding: const EdgeInsets.fromLTRB(15, 5, 5, 5),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 38),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: <Widget>[
-                          ValueListenableBuilder<TextEditingValue>(
-                            valueListenable: _textController,
-                            builder: (context, value, _) => value.text.isEmpty
-                                ? IgnorePointer(
-                                    child: Text(
-                                      widget.placeholder,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: theme.typography.body.copyWith(color: p.muted),
-                                    ),
-                                  )
-                                : const SizedBox.shrink(),
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 5),
+                              child: Stack(
+                                alignment: Alignment.centerLeft,
+                                children: <Widget>[
+                                  ValueListenableBuilder<TextEditingValue>(
+                                    valueListenable: _textController,
+                                    builder: (context, value, _) => value.text.isEmpty
+                                        ? IgnorePointer(
+                                            child: Text(
+                                              widget.placeholder,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: theme.typography.body.copyWith(
+                                                fontSize: 14.5,
+                                                color: p.muted,
+                                              ),
+                                            ),
+                                          )
+                                        : const SizedBox.shrink(),
+                                  ),
+                                  BotSeatTextInput(
+                                    key: const ValueKey<String>('composer-text-input'),
+                                    controller: _textController,
+                                    focusNode: _focusNode,
+                                    maxLines: _expanded ? 4 : 1,
+                                    minLines: 1,
+                                    textInputAction: TextInputAction.send,
+                                    onSubmitted: (_) => _submit(),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                          BotSeatTextInput(
-                            key: const ValueKey<String>('composer-text-input'),
-                            controller: _textController,
-                            focusNode: _focusNode,
-                            maxLines: _expanded ? 4 : 1,
-                            minLines: 1,
-                            textInputAction: TextInputAction.send,
-                            onSubmitted: (_) => _submit(),
-                          ),
+                          const SizedBox(width: 6),
+                          if (widget.streaming)
+                            GestureDetector(
+                              key: const ValueKey<String>('composer-stop-btn'),
+                              onTap: widget.onStopGeneration,
+                              child: Container(
+                                width: 34,
+                                height: 34,
+                                margin: const EdgeInsets.all(2),
+                                decoration: BoxDecoration(color: p.danger, shape: BoxShape.circle),
+                                child: Icon(BotSeatIcons.stop, size: 16, color: const Color(0xFFFFFFFF)),
+                              ),
+                            )
+                          else if (_hasContent)
+                            GestureDetector(
+                              key: const ValueKey<String>('composer-send-btn'),
+                              onTap: _submit,
+                              child: Container(
+                                width: 34,
+                                height: 34,
+                                margin: const EdgeInsets.all(2),
+                                decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
+                                child: Icon(BotSeatIcons.arrowUp, size: 18, color: p.onPrimary),
+                              ),
+                            )
+                          else
+                            GlassIconCapsuleButton(
+                              key: const ValueKey<String>('composer-mic-btn'),
+                              icon: BotSeatIcons.mic,
+                              embedded: true,
+                              size: 38,
+                              semanticLabel: s.tr('语音备忘录', 'Voice memo'),
+                              onPressed: _openVoiceMemoSheet,
+                            ),
                         ],
                       ),
                     ),
                   ),
-                  if (widget.streaming)
-                    GestureDetector(
-                      key: const ValueKey<String>('composer-stop-btn'),
-                      onTap: widget.onStopGeneration,
-                      child: Container(
-                        width: 34,
-                        height: 34,
-                        margin: const EdgeInsets.all(2),
-                        decoration: BoxDecoration(color: p.danger, shape: BoxShape.circle),
-                        child: Icon(BotSeatIcons.stop, size: 16, color: const Color(0xFFFFFFFF)),
-                      ),
-                    )
-                  else if (_hasContent)
-                    GestureDetector(
-                      key: const ValueKey<String>('composer-send-btn'),
-                      onTap: _submit,
-                      child: Container(
-                        width: 34,
-                        height: 34,
-                        margin: const EdgeInsets.all(2),
-                        decoration: BoxDecoration(color: p.primary, shape: BoxShape.circle),
-                        child: Icon(BotSeatIcons.arrowUp, size: 18, color: p.onPrimary),
-                      ),
-                    )
-                  else
-                    GlassIconCapsuleButton(
-                      key: const ValueKey<String>('composer-mic-btn'),
-                      icon: BotSeatIcons.mic,
-                      embedded: true,
-                      size: 38,
-                      semanticLabel: s.tr('语音备忘录', 'Voice memo'),
-                      onPressed: _openVoiceMemoSheet,
-                    ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ],

@@ -10,6 +10,14 @@ class MainActivity : FlutterActivity() {
         val keystoreBridge = KeystoreBridge(applicationContext)
         val migrationBridge = LegacyStoreMigrationBridge(applicationContext)
 
+        flutterEngine
+            .platformViewsController
+            .registry
+            .registerViewFactory(
+                "com.botseat.mobile/html_preview",
+                HtmlPreviewPlatformViewFactory(flutterEngine.dartExecutor.binaryMessenger),
+            )
+
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             HapticsBridge.CHANNEL,
