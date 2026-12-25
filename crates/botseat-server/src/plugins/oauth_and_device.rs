@@ -9,8 +9,13 @@ use axum::response::{Html, IntoResponse, Response};
 use base64::Engine as _;
 use botseat_core::PluginPolicyAction;
 use botseat_core::enums::PluginConnectionStatus;
-use botseat_db::Spec010PluginRepo;
-use botseat_plugins::manifest::sha256_hex_bytes;
+use botseat_core::event_topics;
+use botseat_core::models::NewEvent;
+use botseat_db::{EventLogRepo, Spec010PluginRepo};
+use botseat_plugins::connectors::find_builtin_manifest;
+use botseat_plugins::host_gate::filter_bot_visible_tools;
+use botseat_plugins::manifest::{PluginConnectorDef, PluginManifest, sha256_hex_bytes};
+use botseat_plugins::mcp_client::{McpTransport, parse_mcp_call_json_content};
 use botseat_plugins::redactor::redact_text;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
@@ -916,6 +921,34 @@ pub async fn poll_device_link(
         validate_png_qr_data_url(qr)?;
     }
 
+    // Spec 010.5 (`FP-101`): For persistent computer-hosted device-link connectors (e.g. WhatsApp),
+    // drive real `startTool` / `statusTool` / `finishTool` / `cancelTool` unless caller explicitly
+    // passed mock test fields (`qrCodeDataUrl` / `linked`).
+    let conn_def = load_connector_def_for_device_link(&repo, &conn.plugin_key).await;
+    if req.qr_code_data_url.is_none()
+        && req.linked.is_none()
+        && let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone())
+        && let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+            &state,
+            &auth,
+            &conn,
+            conn_def.as_ref(),
+        )
+        .await?
+    {
+        return drive_live_persistent_device_link(
+            &state,
+            &repo,
+            &conn,
+            conn_def.as_ref(),
+            dl_def,
+            &transport,
+            &req,
+            now,
+        )
+        .await;
+    }
+
     match req.action.as_str() {
         "start" => {
             let session_id = req
@@ -1033,9 +1066,315 @@ pub async fn cancel_device_link(
         Some(&conn.plugin_key),
         PluginPolicyAction::Disconnect,
     )?;
+    let conn_def = load_connector_def_for_device_link(&repo, &conn.plugin_key).await;
+    if let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone())
+        && let Some(sid) = conn
+            .device_link_state
+            .as_ref()
+            .and_then(|s| s.get("sessionId"))
+            .and_then(Value::as_str)
+        && let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+            &state,
+            &auth,
+            &conn,
+            conn_def.as_ref(),
+        )
+        .await
+    {
+        let _ = transport
+            .call_tool(&dl_def.cancel_tool, json!({ "sessionId": sid }))
+            .await;
+    }
     repo.update_device_link_state(id, None, Some(PluginConnectionStatus::Disconnected))
         .await?;
     Ok(Json(json!({ "status": "idle", "cancelled": true })))
+}
+
+async fn load_connector_def_for_device_link(
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<PluginConnectorDef> {
+    if let Ok(Some(inst)) = repo.get_installation(plugin_key).await
+        && let Ok(manifest) = serde_json::from_value::<PluginManifest>(inst.manifest)
+        && let Some(c) = manifest.connections.into_iter().next()
+    {
+        return Some(c);
+    }
+    find_builtin_manifest(plugin_key).and_then(|m| m.connections.into_iter().next())
+}
+
+fn epoch_ms_to_rfc3339(val: Option<&Value>, fallback: DateTime<Utc>) -> String {
+    if let Some(ms) = val.and_then(Value::as_i64)
+        && let Some(dt) = DateTime::from_timestamp_millis(ms)
+    {
+        return dt.to_rfc3339();
+    }
+    if let Some(s) = val.and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        return s.to_owned();
+    }
+    fallback.to_rfc3339()
+}
+
+async fn mark_persistent_device_link_ready(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &botseat_core::models::PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    transport: &botseat_plugins::SupervisedConnectorTransport,
+) -> ApiResult<()> {
+    let mut cfg = conn.config.clone();
+    if let Ok(discovered) = transport.list_tools().await {
+        let visible = filter_bot_visible_tools(conn_def, &discovered);
+        cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+    }
+    repo.update_connection_state(conn.id, PluginConnectionStatus::Ready, &cfg, None, None)
+        .await?;
+    repo.update_device_link_state(conn.id, None, Some(PluginConnectionStatus::Ready))
+        .await?;
+    let mut tx = state.pool.begin().await?;
+    EventLogRepo::append_in_tx(
+        &mut tx,
+        &NewEvent {
+            topic: event_topics::PLUGIN_CONNECTION_READY.to_owned(),
+            entity_id: Some(conn.id.to_string()),
+            payload: json!({ "connectionId": conn.id, "pluginKey": conn.plugin_key }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    state.wakeup.notify();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_live_persistent_device_link(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &botseat_core::models::PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    dl_def: &botseat_plugins::manifest::ConnectorDeviceLinkDef,
+    transport: &botseat_plugins::SupervisedConnectorTransport,
+    req: &DeviceLinkPollRequest,
+    now: DateTime<Utc>,
+) -> ApiResult<Json<Value>> {
+    // When localized setup instructions exist in the manifest (`instructions_i18n`), let the
+    // frontend render the locale-appropriate text instead of pinning English-only `instructions`.
+    let instructions = conn_def.and_then(|d| d.setup.as_ref()).and_then(|s| {
+        if s.instructions_i18n.is_empty() {
+            s.instructions.clone()
+        } else {
+            None
+        }
+    });
+
+    match req.action.as_str() {
+        "start" | "rotate" => {
+            if req.action == "rotate"
+                && let Some(prev_sid) = conn
+                    .device_link_state
+                    .as_ref()
+                    .and_then(|s| s.get("sessionId"))
+                    .and_then(Value::as_str)
+            {
+                let _ = transport
+                    .call_tool(&dl_def.cancel_tool, json!({ "sessionId": prev_sid }))
+                    .await;
+            }
+
+            let start_res = transport.call_tool(&dl_def.start_tool, json!({})).await;
+            let start_payload = match start_res {
+                Ok(res) if !res.is_error => parse_mcp_call_json_content(&res),
+                Ok(res) => {
+                    // Fallback check: account may already be linked & ready (e.g. reconnecting persisted state)
+                    if let Ok(st_res) = transport.call_tool(&dl_def.status_tool, json!({})).await
+                        && !st_res.is_error
+                    {
+                        let st = parse_mcp_call_json_content(&st_res);
+                        if st.get("linked").and_then(Value::as_bool) == Some(true) {
+                            mark_persistent_device_link_ready(
+                                state, repo, conn, conn_def, transport,
+                            )
+                            .await?;
+                            return Ok(Json(json!({ "status": "ready" })));
+                        }
+                    }
+                    let msg = res
+                        .content
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|i| i.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Failed to start device pairing");
+                    return Err(ApiError::unavailable("plugin_device_link_failed", msg));
+                }
+                Err(err) => return Err(ApiError::from(err.to_core_error())),
+            };
+
+            let sid = start_payload
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4().simple()));
+            let qr = start_payload
+                .get("qrCodeDataUrl")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(ref q) = qr {
+                validate_png_qr_data_url(q)?;
+            }
+            let challenge_gen = start_payload
+                .get("challengeGeneration")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let session_expires_at = epoch_ms_to_rfc3339(
+                start_payload.get("sessionExpiresAt"),
+                now + Duration::seconds(600),
+            );
+            let expires_at =
+                epoch_ms_to_rfc3339(start_payload.get("expiresAt"), now + Duration::seconds(60));
+            let dl_state = json!({
+                "status": "pending",
+                "sessionId": sid,
+                "challengeGeneration": challenge_gen,
+                "sessionExpiresAt": session_expires_at,
+                "expiresAt": expires_at,
+                "qrCodeDataUrl": qr,
+                "instructions": instructions,
+            });
+            repo.update_device_link_state(
+                conn.id,
+                Some(&dl_state),
+                Some(PluginConnectionStatus::NeedsAuth),
+            )
+            .await?;
+            Ok(Json(json!({ "deviceLink": dl_state })))
+        }
+        "poll" | "finish" => {
+            let current = conn.device_link_state.clone().unwrap_or_else(|| json!({}));
+            let stored_sid = current
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| req.session_id.clone())
+                .unwrap_or_default();
+
+            if req.action == "finish" && !stored_sid.is_empty() {
+                let _ = transport
+                    .call_tool(&dl_def.finish_tool, json!({ "sessionId": stored_sid }))
+                    .await;
+            }
+
+            let status_res = transport
+                .call_tool(&dl_def.status_tool, json!({}))
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))?;
+            let st = parse_mcp_call_json_content(&status_res);
+
+            if st.get("linked").and_then(Value::as_bool) == Some(true) {
+                mark_persistent_device_link_ready(state, repo, conn, conn_def, transport).await?;
+                return Ok(Json(json!({
+                    "status": "ready",
+                    "sessionId": stored_sid,
+                })));
+            }
+
+            let linking = st.get("linking").and_then(Value::as_bool).unwrap_or(false);
+            let recovering = st
+                .get("recovering")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if linking || recovering {
+                let challenge = st.get("challenge");
+                let qr = challenge
+                    .and_then(|c| c.get("qrCodeDataUrl"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(ref q) = qr {
+                    validate_png_qr_data_url(q)?;
+                }
+                let challenge_gen = challenge
+                    .and_then(|c| c.get("generation"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| {
+                        current
+                            .get("challengeGeneration")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1)
+                    });
+                let fixed_session_exp = current
+                    .get("sessionExpiresAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| (now + Duration::seconds(600)).to_rfc3339());
+                let expires_at = epoch_ms_to_rfc3339(
+                    challenge.and_then(|c| c.get("expiresAt")),
+                    now + Duration::seconds(20),
+                );
+                let live_sid = st
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(stored_sid);
+                let phase = st.get("phase").and_then(Value::as_str);
+                let dl_status = if recovering || phase == Some("syncing") {
+                    "syncing"
+                } else if qr.is_some() {
+                    "pending"
+                } else {
+                    "starting"
+                };
+                let updated = json!({
+                    "status": dl_status,
+                    "sessionId": live_sid,
+                    "challengeGeneration": challenge_gen,
+                    "sessionExpiresAt": fixed_session_exp,
+                    "expiresAt": expires_at,
+                    "qrCodeDataUrl": if dl_status == "syncing" { None } else { qr },
+                    "instructions": instructions,
+                });
+                repo.update_device_link_state(conn.id, Some(&updated), None)
+                    .await?;
+                return Ok(Json(json!({ "deviceLink": updated })));
+            }
+
+            let auth_err = st
+                .get("authorizationError")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            repo.update_device_link_state(
+                conn.id,
+                None,
+                Some(if auth_err.is_some() {
+                    PluginConnectionStatus::Error
+                } else {
+                    PluginConnectionStatus::Disconnected
+                }),
+            )
+            .await?;
+            if let Some(ref err_msg) = auth_err {
+                let _ = repo
+                    .update_connection_state(
+                        conn.id,
+                        PluginConnectionStatus::Error,
+                        &conn.config,
+                        None,
+                        Some(err_msg),
+                    )
+                    .await;
+            }
+            Ok(Json(json!({
+                "status": "expired",
+                "authorizationError": auth_err,
+            })))
+        }
+        _ => Err(ApiError::bad_request(
+            "plugin_link_session_invalid",
+            "Unsupported device-link action",
+        )),
+    }
 }
 
 fn validate_png_qr_data_url(raw: &str) -> ApiResult<()> {

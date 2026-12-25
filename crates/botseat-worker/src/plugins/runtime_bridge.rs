@@ -52,11 +52,12 @@ use botseat_plugins::manifest::{
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpCallResult, McpClientError, McpInitializeResult,
-    McpTransport,
+    McpTransport, build_persistent_connector_spec,
 };
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, OpenApiParsedSpec};
 use botseat_plugins::permission_gate::{ToolGateDecision, ToolPermissionGate, ToolPermissionMode};
 use botseat_plugins::work_tracking::RawExternalWorkSession;
+use botseat_plugins::{PersistentConnectorSupervisor, SupervisedConnectorTransport};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -160,6 +161,35 @@ impl McpTransport for BuiltinConnectorTransport {
             ))),
         }
     }
+}
+
+fn resolve_supervised_connector_transport(
+    supervisor: &Arc<PersistentConnectorSupervisor>,
+    conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    timeout: std::time::Duration,
+) -> Option<SupervisedConnectorTransport> {
+    let spec = build_persistent_connector_spec(conn.id, &conn.plugin_key, &conn.config, conn_def)?;
+    Some(SupervisedConnectorTransport::new(
+        Arc::clone(supervisor),
+        spec,
+        timeout,
+    ))
+}
+
+fn build_transport_for_connection_with_supervisor(
+    supervisor: &Arc<PersistentConnectorSupervisor>,
+    conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    secrets: &Value,
+    timeout: std::time::Duration,
+) -> Option<Box<dyn McpTransport>> {
+    if let Some(sup_transport) =
+        resolve_supervised_connector_transport(supervisor, conn, conn_def, timeout)
+    {
+        return Some(Box::new(sup_transport));
+    }
+    build_transport_for_connection(conn, secrets)
 }
 
 fn build_transport_for_connection(
@@ -462,6 +492,10 @@ pub struct Spec010BackgroundCoordinator {
     outbound_transport: LiveConnectorOutboundTransport,
     last_event_poll_at: std::sync::Mutex<BTreeMap<Uuid, chrono::DateTime<Utc>>>,
     enforce_event_poll_interval: bool,
+    enterprise_id: Option<String>,
+    policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
+    connector_supervisor: Arc<PersistentConnectorSupervisor>,
+    long_poll_supervisor_active: std::sync::atomic::AtomicBool,
 }
 
 impl Spec010BackgroundCoordinator {
@@ -483,15 +517,240 @@ impl Spec010BackgroundCoordinator {
             ),
             last_event_poll_at: std::sync::Mutex::new(BTreeMap::new()),
             enforce_event_poll_interval: true,
+            enterprise_id: None,
+            policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
+            connector_supervisor: PersistentConnectorSupervisor::global(),
+            long_poll_supervisor_active: std::sync::atomic::AtomicBool::new(false),
             pool,
             auth_secret,
         }
+    }
+
+    pub fn with_connector_supervisor(
+        mut self,
+        supervisor: Arc<PersistentConnectorSupervisor>,
+    ) -> Self {
+        self.connector_supervisor = supervisor;
+        self
+    }
+
+    pub fn with_enterprise_policy(
+        mut self,
+        enterprise_id: Option<String>,
+        policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
+    ) -> Self {
+        self.enterprise_id = enterprise_id;
+        self.policy_hook = policy_hook;
+        self
     }
 
     /// Allow deterministic tests to bypass wall-clock interval throttling between consecutive passes.
     pub fn with_event_poll_interval_enforced(mut self, enforce: bool) -> Self {
         self.enforce_event_poll_interval = enforce;
         self
+    }
+
+    /// Execute one long-poll cycle for a single `events.longPoll == true` connection (used by
+    /// both `spawn_long_poll_supervisor` and deterministic integration tests).
+    pub async fn poll_long_poll_connection_once(
+        &self,
+        conn: &PluginConnection,
+        wait_seconds: u64,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<crate::plugins::PollEventsOutcome, CoreError> {
+        let repo = Spec010PluginRepo::new(self.pool.clone());
+        let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
+            return Err(CoreError::not_found(
+                "connector_not_found",
+                format!("No connector manifest found for '{}'", conn.plugin_key),
+            ));
+        };
+        let Some(ref ev_def) = conn_def.events else {
+            return Err(CoreError::validation(
+                "events_not_declared",
+                format!("Connector '{}' does not declare events", conn.plugin_key),
+            ));
+        };
+        if let Some(ref eid) = self.enterprise_id {
+            let owner = conn
+                .config
+                .get("ownerUserId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let req = PluginPolicyRequest::new(
+                SpaceType::Enterprise,
+                Some(eid.clone()),
+                owner.to_owned(),
+                Some(conn.plugin_key.clone()),
+                PluginPolicyAction::InvokeTool,
+            );
+            self.policy_hook.authorize(&req)?;
+        }
+        let secrets = repo
+            .decrypt_connection_secrets(conn, &self.auth_secret)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let Some(transport) = build_transport_for_connection_with_supervisor(
+            &self.connector_supervisor,
+            conn,
+            Some(&conn_def),
+            &secrets,
+            std::time::Duration::from_secs(30),
+        ) else {
+            return Err(CoreError::unavailable(
+                "connector_transport_unavailable",
+                format!("No transport available for '{}'", conn.plugin_key),
+            ));
+        };
+        let source_str = match ev_def.source {
+            PluginEventSourceKind::Email => "email",
+            PluginEventSourceKind::Plugin => "plugin",
+        };
+        self.event_poller
+            .poll_connection_once_with_wait(
+                conn.id,
+                &conn.plugin_key,
+                &conn.account_label,
+                source_str,
+                &ev_def.poll_tool,
+                wait_seconds.min(20),
+                transport.as_ref(),
+                now,
+            )
+            .await
+    }
+
+    /// Spawn a dedicated long-poll supervisor (`Spec 010.5`, `FP-101`):
+    /// maintains one independent cancellable Tokio task per ready `events.longPoll == true`
+    /// connection so 20-second long-polls never block periodic sweeps or other connections.
+    pub fn spawn_long_poll_supervisor(
+        self: Arc<Self>,
+        cancel: tokio_util::sync::CancellationToken,
+        allow_background: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> tokio::task::JoinHandle<()> {
+        self.long_poll_supervisor_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        tokio::spawn(async move {
+            let mut active: HashMap<Uuid, (u64, tokio_util::sync::CancellationToken)> =
+                HashMap::new();
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        for (_, (_, tok)) in active.drain() {
+                            tok.cancel();
+                        }
+                        self.long_poll_supervisor_active
+                            .store(false, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        if !allow_background() {
+                            for (_, (_, tok)) in active.drain() {
+                                tok.cancel();
+                            }
+                            continue;
+                        }
+                        let repo = Spec010PluginRepo::new(self.pool.clone());
+                        let Ok(conns) = repo.list_connections(None).await else {
+                            continue;
+                        };
+                        let mut wanted: HashMap<Uuid, (PluginConnection, u64)> = HashMap::new();
+                        for conn in conns {
+                            if conn.status != PluginConnectionStatus::Ready {
+                                continue;
+                            }
+                            let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
+                                continue;
+                            };
+                            if !conn_def.events.as_ref().is_some_and(|e| e.long_poll) {
+                                continue;
+                            }
+                            let runtime_gen = conn
+                                .config
+                                .get("runtime_generation")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1);
+                            wanted.insert(conn.id, (conn, runtime_gen));
+                        }
+
+                        // Cancel tasks for connections that disconnected, were deleted, or changed generation
+                        active.retain(|cid, (runtime_gen, tok)| {
+                            let keep = wanted.get(cid).is_some_and(|(_, wg)| wg == runtime_gen);
+                            if !keep {
+                                tok.cancel();
+                            }
+                            keep
+                        });
+
+                        // Spawn one task per newly ready long-poll connection
+                        for (cid, (conn, runtime_gen)) in wanted {
+                            if active.contains_key(&cid) {
+                                continue;
+                            }
+                            let conn_tok = cancel.child_token();
+                            active.insert(cid, (runtime_gen, conn_tok.clone()));
+                            let coord = Arc::clone(&self);
+                            let allow_bg = Arc::clone(&allow_background);
+                            tokio::spawn(async move {
+                                let mut backoff_secs = 2u64;
+                                loop {
+                                    if conn_tok.is_cancelled() {
+                                        break;
+                                    }
+                                    if !allow_bg() {
+                                        tokio::select! {
+                                            _ = conn_tok.cancelled() => break,
+                                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => continue,
+                                        }
+                                    }
+                                    let poll_fut = coord.poll_long_poll_connection_once(
+                                        &conn,
+                                        20,
+                                        Utc::now(),
+                                    );
+                                    let outcome = tokio::select! {
+                                        _ = conn_tok.cancelled() => break,
+                                        res = poll_fut => res,
+                                    };
+                                    match outcome {
+                                        Ok(crate::plugins::PollEventsOutcome::Dispatched { .. }) => {
+                                            backoff_secs = 2;
+                                        }
+                                        Ok(crate::plugins::PollEventsOutcome::LeaseHeldByOther) => {
+                                            tokio::select! {
+                                                _ = conn_tok.cancelled() => break,
+                                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                                            }
+                                        }
+                                        Ok(crate::plugins::PollEventsOutcome::QuietBackoffUntil(_)) => {
+                                            tokio::select! {
+                                                _ = conn_tok.cancelled() => break,
+                                                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                connection_id = %conn.id,
+                                                plugin_key = %conn.plugin_key,
+                                                error = %err,
+                                                backoff_secs,
+                                                "Long-poll event cycle failed; backing off"
+                                            );
+                                            tokio::select! {
+                                                _ = conn_tok.cancelled() => break,
+                                                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {}
+                                            }
+                                            backoff_secs = (backoff_secs * 2).min(15);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        })
     }
 
     /// Execute one non-blocking sweep across all Spec 010 background responsibilities.
@@ -550,14 +809,29 @@ impl Spec010BackgroundCoordinator {
                 .decrypt_connection_secrets(conn, &self.auth_secret)
                 .await
                 .unwrap_or_else(|_| json!({}));
-            let Some(transport) = build_transport_for_connection(conn, &secrets) else {
+            let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
                 continue;
             };
-            let Some(conn_def) = load_connector_def(&repo, &conn.plugin_key).await else {
+            let Some(transport) = build_transport_for_connection_with_supervisor(
+                &self.connector_supervisor,
+                conn,
+                Some(&conn_def),
+                &secrets,
+                DEFAULT_HTTP_MCP_TIMEOUT,
+            ) else {
                 continue;
             };
 
             if let Some(ref ev_def) = conn_def.events {
+                // Dedicated concurrent long-poll connections are driven by `spawn_long_poll_supervisor`
+                // when active so a 20s wait never stalls periodic passes or double-polls.
+                if ev_def.long_poll
+                    && self
+                        .long_poll_supervisor_active
+                        .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    continue;
+                }
                 let min_interval_secs = i64::from(ev_def.interval_seconds.unwrap_or(0));
                 let should_poll = if self.enforce_event_poll_interval && min_interval_secs > 0 {
                     let last = self
@@ -845,6 +1119,7 @@ pub struct DbPluginToolBridge {
     internal_server_url: Option<String>,
     control_token: Option<String>,
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
+    connector_supervisor: Arc<PersistentConnectorSupervisor>,
 }
 
 impl DbPluginToolBridge {
@@ -866,7 +1141,16 @@ impl DbPluginToolBridge {
             internal_server_url: None,
             control_token: None,
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
+            connector_supervisor: PersistentConnectorSupervisor::global(),
         }
+    }
+
+    pub fn with_connector_supervisor(
+        mut self,
+        supervisor: Arc<PersistentConnectorSupervisor>,
+    ) -> Self {
+        self.connector_supervisor = supervisor;
+        self
     }
 
     /// Bind the authoritative bot identity executing this turn (required for Spec 017 storage tools).
@@ -1021,7 +1305,28 @@ impl DbPluginToolBridge {
         }
         for conn in non_storage_conns {
             let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-            let raw_tools = resolve_connection_raw_tools(&conn);
+            let mut raw_tools = resolve_connection_raw_tools(&conn);
+            if conn.plugin_key == "whatsapp" {
+                let read_only = conn
+                    .config
+                    .get("values")
+                    .and_then(|v| v.get("WHATSAPP_READ_ONLY"))
+                    .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
+                    .unwrap_or(false);
+                if read_only {
+                    raw_tools.retain(|t| {
+                        !matches!(
+                            t.name.as_str(),
+                            "send_text"
+                                | "send_file"
+                                | "react_to_message"
+                                | "edit_message"
+                                | "update_chat"
+                                | "backfill_history"
+                        )
+                    });
+                }
+            }
             // ALWAYS pass through `filter_bot_visible_tools` so host-only tools can NEVER leak
             let safe_tools = filter_bot_visible_tools(conn_def.as_ref(), &raw_tools);
             let multi_account = counts_by_plugin.get(&conn.plugin_key).copied().unwrap_or(0) > 1;
@@ -1564,6 +1869,34 @@ impl DbPluginToolBridge {
                 .execute_action(&self.owner_user_id, tool_name, safe_args)
                 .await?;
             Ok(res.content.to_string())
+        } else if let Some(transport) = resolve_supervised_connector_transport(
+            &self.connector_supervisor,
+            &conn,
+            conn_def.as_ref(),
+            if matches!(tool_name, "send_file" | "backfill_history") {
+                std::time::Duration::from_secs(130)
+            } else {
+                std::time::Duration::from_secs(50)
+            },
+        ) {
+            match transport
+                .call_tool(tool_name, forwarded_args.clone())
+                .await
+                .map_err(|e| e.to_core_error())
+            {
+                Ok(res) if res.is_error => {
+                    let err_text = res
+                        .content
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|i| i.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Persistent connector tool returned an error");
+                    Err(CoreError::unavailable("plugin_tool_error", err_text))
+                }
+                Ok(res) => Ok(res.content.to_string()),
+                Err(err) => Err(err),
+            }
         } else if let Some(client) = build_http_mcp_client_for_connection(&conn, &secrets)? {
             let safe_args =
                 botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);

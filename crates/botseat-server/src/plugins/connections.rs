@@ -262,6 +262,20 @@ pub async fn put_connection_configuration(
         + 1;
     cfg["runtime_generation"] = json!(next_gen);
 
+    // Stop any running supervised persistent connector so the next connect/invoke starts cleanly
+    // with the updated settings (`WHATSAPP_READ_ONLY`, `WHATSAPP_MAX_MESSAGES`, etc.).
+    let conn_def_cfg = load_connector_def(&repo, &conn.plugin_key).await;
+    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+        &state,
+        &auth,
+        &conn,
+        conn_def_cfg.as_ref(),
+    )
+    .await
+    {
+        let _ = transport.stop().await;
+    }
+
     repo.set_connection_secrets(id, &state.config.auth_secret, &existing_secrets)
         .await?;
     repo.update_connection_state(id, PluginConnectionStatus::Disconnected, &cfg, None, None)
@@ -304,7 +318,17 @@ pub async fn connect_connection(
         .plugins
         .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
 
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let is_computer_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def.as_ref(),
+    )
+    .is_some();
+
     if auth.space_type == SpaceType::Enterprise
+        && !is_computer_persistent
         && conn
             .config
             .get("command")
@@ -318,7 +342,172 @@ pub async fn connect_connection(
     }
 
     let mut cfg = conn.config.clone();
-    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+
+    // Spec 010.5 (`FP-101`): Route persistent stdio connectors (e.g. WhatsApp) to the
+    // worker-hosted `PersistentConnectorSupervisor` (zero `botseat-computer` dependency).
+    if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+        &state,
+        &auth,
+        &conn,
+        conn_def.as_ref(),
+    )
+    .await?
+    {
+        cfg["persistentState"] = json!(true);
+        if let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone()) {
+            let status_res = transport
+                .call_tool(&dl_def.status_tool, json!({}))
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))?;
+            let mut st = botseat_plugins::mcp_client::parse_mcp_call_json_content(&status_res);
+            let mut is_linked = st.get("linked").and_then(Value::as_bool) == Some(true);
+
+            // If an already-linked account is still opening `.send.sock` right after reconnect,
+            // give it a short grace window before falling back to `syncing` (NEVER call `start_tool`).
+            if !is_linked
+                && (st.get("recovering").and_then(Value::as_bool) == Some(true)
+                    || st.get("phase").and_then(Value::as_str) == Some("syncing"))
+            {
+                for _ in 0..8 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if let Ok(retry_res) = transport.call_tool(&dl_def.status_tool, json!({})).await
+                        && !retry_res.is_error
+                    {
+                        st = botseat_plugins::mcp_client::parse_mcp_call_json_content(&retry_res);
+                        if st.get("linked").and_then(Value::as_bool) == Some(true) {
+                            is_linked = true;
+                            break;
+                        }
+                    }
+                }
+                if !is_linked {
+                    let now = Utc::now();
+                    let sid = st
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("dl-sync-{}", Uuid::new_v4().simple()));
+                    let dl_state = json!({
+                        "status": "syncing",
+                        "sessionId": sid,
+                        "challengeGeneration": 1,
+                        "sessionExpiresAt": (now + Duration::seconds(600)).to_rfc3339(),
+                        "expiresAt": (now + Duration::seconds(60)).to_rfc3339(),
+                        "qrCodeDataUrl": Value::Null,
+                        "instructions": Value::Null,
+                    });
+                    repo.update_connection_state(
+                        id,
+                        PluginConnectionStatus::NeedsAuth,
+                        &cfg,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    let updated = repo
+                        .update_device_link_state(
+                            id,
+                            Some(&dl_state),
+                            Some(PluginConnectionStatus::NeedsAuth),
+                        )
+                        .await?
+                        .unwrap_or(conn);
+                    return Ok(Json(
+                        json!({ "connection": updated, "deviceLink": dl_state }),
+                    ));
+                }
+            }
+
+            if !is_linked {
+                let start_res = transport
+                    .call_tool(&dl_def.start_tool, json!({}))
+                    .await
+                    .map_err(|e| ApiError::from(e.to_core_error()))?;
+                if start_res.is_error {
+                    // Fallback check: account may have finished syncing while `start_tool` ran.
+                    if let Ok(recheck) = transport.call_tool(&dl_def.status_tool, json!({})).await
+                        && !recheck.is_error
+                    {
+                        let r_st =
+                            botseat_plugins::mcp_client::parse_mcp_call_json_content(&recheck);
+                        if r_st.get("linked").and_then(Value::as_bool) == Some(true) {
+                            is_linked = true;
+                        }
+                    }
+                    if !is_linked {
+                        let msg = start_res
+                            .content
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|i| i.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("Failed to start device pairing");
+                        return Err(ApiError::unavailable("plugin_device_link_failed", msg));
+                    }
+                }
+                if !is_linked {
+                    let sp = botseat_plugins::mcp_client::parse_mcp_call_json_content(&start_res);
+                    let sid = sp
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("dl-{}", Uuid::new_v4().simple()));
+                    let now = Utc::now();
+                    let dl_state = json!({
+                        "status": "pending",
+                        "sessionId": sid,
+                        "challengeGeneration": sp.get("challengeGeneration").and_then(Value::as_u64).unwrap_or(1),
+                        "sessionExpiresAt": sp.get("sessionExpiresAt").and_then(Value::as_i64).and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.to_rfc3339()).unwrap_or_else(|| (now + Duration::seconds(600)).to_rfc3339()),
+                        "expiresAt": sp.get("expiresAt").and_then(Value::as_i64).and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.to_rfc3339()).unwrap_or_else(|| (now + Duration::seconds(60)).to_rfc3339()),
+                        "qrCodeDataUrl": sp.get("qrCodeDataUrl").cloned().unwrap_or(Value::Null),
+                        "instructions": conn_def.as_ref().and_then(|d| d.setup.as_ref()).and_then(|s| if s.instructions_i18n.is_empty() { s.instructions.clone() } else { None }),
+                    });
+                    repo.update_connection_state(
+                        id,
+                        PluginConnectionStatus::NeedsAuth,
+                        &cfg,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    let updated = repo
+                        .update_device_link_state(
+                            id,
+                            Some(&dl_state),
+                            Some(PluginConnectionStatus::NeedsAuth),
+                        )
+                        .await?
+                        .unwrap_or(conn);
+                    return Ok(Json(
+                        json!({ "connection": updated, "deviceLink": dl_state }),
+                    ));
+                }
+            }
+        }
+        let discovered = transport
+            .list_tools()
+            .await
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        let visible = filter_bot_visible_tools(conn_def.as_ref(), &discovered);
+        cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+        let updated = repo
+            .update_connection_state(id, PluginConnectionStatus::Ready, &cfg, None, None)
+            .await?
+            .unwrap_or(conn);
+        let mut tx = state.pool.begin().await?;
+        EventLogRepo::append_in_tx(
+            &mut tx,
+            &NewEvent {
+                topic: event_topics::PLUGIN_CONNECTION_READY.to_owned(),
+                entity_id: Some(id.to_string()),
+                payload: json!({"connectionId": id, "pluginKey": updated.plugin_key}),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        state.wakeup.notify();
+        return Ok(Json(json!({ "connection": updated })));
+    }
 
     // Spec 017 (I6): Perform real root probe for built-in storage connections before marking Ready
     if crate::plugins::storage_service::resolve_effective_storage_def(&repo, &conn.plugin_key)
@@ -534,6 +723,19 @@ pub async fn disconnect_connection(
         PluginPolicyAction::Disconnect,
     )?;
 
+    // Stop supervised persistent connector while PRESERVING private state (`Spec 010.5`)
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+        &state,
+        &auth,
+        &conn,
+        conn_def.as_ref(),
+    )
+    .await
+    {
+        let _ = transport.stop().await;
+    }
+
     // Immediately cancel pending outbound notifications for disconnected connection (Req 8.2)
     let cancelled = repo
         .cancel_pending_notifications_for_connection(id, "connection_disconnected")
@@ -704,7 +906,50 @@ pub async fn test_connection(
         }
     }
 
-    if let Some(endpoint) = resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets) {
+    if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+        &state,
+        &auth,
+        &conn,
+        conn_def.as_ref(),
+    )
+    .await?
+    {
+        if let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone()) {
+            let status_res = transport
+                .call_tool(&dl_def.status_tool, json!({}))
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))?;
+            let st = botseat_plugins::mcp_client::parse_mcp_call_json_content(&status_res);
+            if st.get("linked").and_then(Value::as_bool) != Some(true) {
+                let msg = if st.get("phase").and_then(Value::as_str) == Some("syncing")
+                    || st.get("recovering").and_then(Value::as_bool) == Some(true)
+                {
+                    "WhatsApp is still syncing initial session state; please wait a moment and try again."
+                } else {
+                    "This account is not linked yet. Complete QR device pairing first."
+                };
+                return Ok(Json(json!({
+                    "ok": false,
+                    "message": msg,
+                    "connection": conn,
+                })));
+            }
+        } else if let Err(err) = transport.list_tools().await {
+            let core_err = err.to_core_error();
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &conn.config,
+                    None,
+                    Some(core_err.message()),
+                )
+                .await;
+            return Err(ApiError::from(core_err));
+        }
+    } else if let Some(endpoint) =
+        resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets)
+    {
         let headers = build_http_mcp_headers(&secrets);
         let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
             .map_err(|e| ApiError::from(e.to_core_error()))?;
@@ -831,6 +1076,30 @@ pub async fn delete_connection_account(
         Some(&existing.plugin_key),
         PluginPolicyAction::ConfigureConnection,
     )?;
+    // Spec 010.5 (`FP-101`): For persistent supervised connectors, stop the process and
+    // permanently delete its private per-account state directory before removing the DB row.
+    let conn_def = load_connector_def(&repo, &existing.plugin_key).await;
+    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+        &state,
+        &auth,
+        &existing,
+        conn_def.as_ref(),
+    )
+    .await
+    {
+        let remove_tool = conn_def
+            .as_ref()
+            .and_then(|d| d.device_link.as_ref())
+            .map(|dl| dl.remove_tool.as_str());
+        if let Err(err) = transport.remove_state(remove_tool).await {
+            tracing::warn!(
+                connection_id = %id,
+                plugin_key = %existing.plugin_key,
+                error = ?err,
+                "Failed removing persistent connector private state during account deletion"
+            );
+        }
+    }
     if let Err(err) = repo
         .cancel_pending_notifications_for_connection(id, "connection_deleted")
         .await
@@ -951,7 +1220,17 @@ pub async fn invoke_plugin_tool(
         return Ok(Json(out));
     }
 
+    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let is_computer_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def.as_ref(),
+    )
+    .is_some();
+
     if auth.space_type == SpaceType::Enterprise
+        && !is_computer_persistent
         && conn
             .config
             .get("command")
@@ -963,8 +1242,6 @@ pub async fn invoke_plugin_tool(
             "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
         ));
     }
-
-    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
     let discovered: Vec<DiscoveredMcpTool> =
         if let Some(builtin_tools) = native_connection_tools(&conn.plugin_key, &conn.config) {
             builtin_tools
@@ -1329,6 +1606,24 @@ pub async fn invoke_plugin_tool(
             botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
         let res = client
             .call_tool(&req.tool_name, safe_args)
+            .await
+            .map_err(|e| ApiError::from(e.to_core_error()))?;
+        Ok(json!({ "content": res.content, "isError": res.is_error }))
+    } else if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+        &state,
+        &auth,
+        &conn,
+        conn_def.as_ref(),
+    )
+    .await?
+    {
+        let timeout = if matches!(req.tool_name.as_str(), "send_file" | "backfill_history") {
+            std::time::Duration::from_secs(130)
+        } else {
+            std::time::Duration::from_secs(50)
+        };
+        let res = transport
+            .call_tool_with_timeout(&req.tool_name, req.arguments.clone(), timeout)
             .await
             .map_err(|e| ApiError::from(e.to_core_error()))?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))

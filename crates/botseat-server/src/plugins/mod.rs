@@ -309,6 +309,31 @@ pub async fn save_owner_lazy_catalog_config(
     Ok(cfg_val)
 }
 
+/// Resolve the worker-hosted in-process `SupervisedConnectorTransport` for a persistent `stdio`
+/// connector (such as `whatsapp`), returning `Ok(None)` when the connection is not a persistent
+/// supervised connector (`Spec 010.5`, `FP-101`). Requires ZERO `botseat-computer` dependency.
+pub async fn resolve_persistent_connector_transport(
+    state: &AppState,
+    _auth: &AuthContext,
+    conn: &botseat_core::models::PluginConnection,
+    conn_def: Option<&botseat_plugins::manifest::PluginConnectorDef>,
+) -> ApiResult<Option<botseat_plugins::SupervisedConnectorTransport>> {
+    let Some(spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def,
+    ) else {
+        return Ok(None);
+    };
+    let transport = botseat_plugins::SupervisedConnectorTransport::new(
+        Arc::clone(&state.connector_supervisor),
+        spec,
+        std::time::Duration::from_secs(45),
+    );
+    Ok(Some(transport))
+}
+
 /// Atomically persist a per-owner `ToolPermissionMode` override into `system_settings(namespace = 'tool_catalog')`
 /// using a single PostgreSQL `INSERT ... ON CONFLICT DO UPDATE` with `jsonb_set` (zero lost updates under concurrency, `P2-1`).
 pub async fn save_owner_tool_permission(

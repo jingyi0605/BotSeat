@@ -333,6 +333,28 @@ impl WorkerRuntime {
     /// Attach shared `EnterprisePluginPolicyService` so directive polling invalidates the
     /// unified Server + Worker plugin policy cache immediately.
     pub fn set_enterprise_plugin_policy(&mut self, svc: Arc<EnterprisePluginPolicyService>) {
+        if let Some(ref eid) = self.config.enterprise_id
+            && let Some(ref hub_url) = self.config.hub_url
+        {
+            let hook = Arc::new(botseat_plugins::HubEnterprisePluginPolicyHook::new(
+                Arc::clone(&svc),
+                botseat_plugins::EnterprisePluginHubConfig {
+                    is_enterprise: true,
+                    hub_url: Some(hub_url.clone()),
+                    enterprise_id: Some(eid.clone()),
+                    hub_instance_token: self.config.hub_instance_token.clone(),
+                    policy_ttl_ms: 60_000,
+                },
+            ));
+            self.plugin_coordinator = Arc::new(
+                Spec010BackgroundCoordinator::new(
+                    self.pool.clone(),
+                    self.config.worker_id.clone(),
+                    self.config.auth_secret.clone(),
+                )
+                .with_enterprise_policy(Some(eid.clone()), hook),
+            );
+        }
         self.enterprise_plugin_policy = Some(svc);
     }
 
@@ -708,6 +730,19 @@ impl WorkerRuntime {
                         rt.periodic_spec010_plugins_pass().await
                     })
                     .await;
+            });
+        }
+
+        // 8. Spec 010.5 dedicated long-poll event supervisor for `events.longPoll == true`
+        //    persistent stdio connectors (e.g. WhatsApp new-message wake)
+        {
+            let runtime = Arc::clone(&self);
+            let coord = Arc::clone(&self.plugin_coordinator);
+            let token = cancel.clone();
+            let allow_bg = Arc::new(move || runtime.is_background_consumption_allowed());
+            let lp_handle = coord.spawn_long_poll_supervisor(token, allow_bg);
+            tasks.spawn(async move {
+                let _ = lp_handle.await;
             });
         }
 

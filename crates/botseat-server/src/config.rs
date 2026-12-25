@@ -58,6 +58,8 @@ pub struct ServerConfig {
     pub pi_bridge_socket_path: PathBuf,
     pub pi_bridge_idle_timeout_secs: u64,
     pub asset_root: PathBuf,
+    pub plugin_state_root: PathBuf,
+    pub plugin_media_root: PathBuf,
     pub web_root: Option<PathBuf>,
     pub location_enabled: bool,
     pub release_version: String,
@@ -89,6 +91,20 @@ impl ServerConfig {
         let asset_root = env_non_empty("BOTSEAT_ASSET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/data/assets"));
+
+        // Keep private persistent connector state OUTSIDE `asset_root` so Portable Archive
+        // never accidentally exports live WhatsApp Signal session keys (`Spec 010.5`).
+        let data_parent = asset_root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/data"));
+        let plugin_state_root = env_non_empty("BOTSEAT_PLUGIN_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_parent.join("plugin-state"));
+        let plugin_media_root = env_non_empty("WHATSAPP_MEDIA_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_parent.join("plugin-media"));
 
         let auth_secret = match env_non_empty("BOTSEAT_AUTH_SECRET") {
             Some(s) => s.into_bytes(),
@@ -195,6 +211,8 @@ impl ServerConfig {
             pi_bridge_socket_path,
             pi_bridge_idle_timeout_secs,
             asset_root,
+            plugin_state_root,
+            plugin_media_root,
             web_root,
             location_enabled,
             release_version,
@@ -211,6 +229,13 @@ impl ServerConfig {
 
     /// Build a deterministic configuration for unit/integration tests.
     pub fn for_tests(asset_root: PathBuf) -> Self {
+        let data_parent = asset_root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| asset_root.clone());
+        let plugin_state_root = data_parent.join("plugin-state");
+        let plugin_media_root = data_parent.join("plugin-media");
         Self {
             host: "127.0.0.1".to_owned(),
             port: 0,
@@ -246,6 +271,8 @@ impl ServerConfig {
             pi_bridge_socket_path: PathBuf::from(DEFAULT_PI_BRIDGE_SOCKET),
             pi_bridge_idle_timeout_secs: DEFAULT_PI_BRIDGE_IDLE_TIMEOUT_SECS,
             asset_root,
+            plugin_state_root,
+            plugin_media_root,
             web_root: None,
             location_enabled: true,
             release_version: "0.1.0".to_owned(),

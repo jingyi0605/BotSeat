@@ -2536,6 +2536,7 @@ pub async fn post_internal_tool_call(
                             }
                         } else {
                             let trig = trigger_opt.unwrap().clone();
+                            botseat_core::plugin_triggers::validate_routine_trigger_value(&trig)?;
                             (RoutineScheduleKind::Event, None, None, trig, None)
                         };
 
@@ -2721,6 +2722,7 @@ pub async fn post_internal_tool_call(
                             }
                         }
                     } else if let Some(trig) = trigger_opt {
+                        botseat_core::plugin_triggers::validate_routine_trigger_value(trig)?;
                         patch.schedule_kind = Some(RoutineScheduleKind::Event);
                         patch.cron_expression = Some(None);
                         patch.interval_seconds = Some(None);

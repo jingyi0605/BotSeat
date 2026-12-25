@@ -307,6 +307,9 @@ pub async fn delete_uninstall_plugin(
     Path(raw_key): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let plugin_key = normalize_enterprise_plugin_key(&raw_key);
+    let p_repo = botseat_db::Spec010PluginRepo::new(state.pool.clone());
+    crate::plugins::lifecycle::cleanup_persistent_plugin_on_uninstall(&state, &p_repo, &plugin_key)
+        .await;
     let repo = Spec011PluginRepo::new(state.pool.clone());
     let removed = repo.uninstall_plugin(&plugin_key).await?;
 

@@ -1,10 +1,13 @@
 # syntax=docker/dockerfile:1.7
-# Single-container BotSeat `worker` image (Spec 004 `FP-017` + 2026-12-22 Plan B1 + Spec 012 `FP-089`)
-# - Combines botseat-worker-init (PID 1) + botseat-daemon (server + worker + 83-table migrations)
+# Single-container BotSeat `worker` image (Spec 004 `FP-017` + 2026-12-22 Plan B1 + Spec 010.5 `FP-101` + Spec 012 `FP-089`)
+# - Combines botseat-worker-init (PID 1) + botseat-daemon (server + worker + 83-table migrations + built-in connector subcommand)
 # - Bundles static hosted Web UI (`/app/web`, < 25 MB) built cleanly from `apps/desktop` (ZERO desktop Rust binaries)
 # - Includes optional embedded PostgreSQL 17 (postgres, initdb, pg_ctl, pg_isready, pg_dump, psql)
 # - Includes lightweight Bun runtime + `/app/pi-model-bridge` (lazy on-demand Unix socket in
 #   personal space; ZERO processes / ZERO memory in enterprise space)
+# - Stays on slim `alpine:3.21` with ZERO pre-installed WhatsApp/`wacli` binaries: WhatsApp's pinned
+#   `wacli v0.26.0` + minimal Debian `libc6` loader (~3.5 MB) are downloaded and SHA-256-verified on
+#   demand into `/data/plugin-state/_runtime/` ONLY when a user installs the WhatsApp plugin.
 # - Enterprise / external DB mode starts ZERO embedded PostgreSQL processes (0 procs, 0 MB)
 
 FROM rust:1.93-alpine AS builder
@@ -62,8 +65,10 @@ RUN apk add --no-cache \
         postgresql17 \
         postgresql17-client && \
     rm -rf /usr/share/doc /usr/share/man /var/cache/apk/* && \
-    mkdir -p /data/postgres /data/assets /run/postgresql /run/botseat /app/pi-model-bridge /app/web && \
-    chmod 700 /run/botseat && \
+    mkdir -p /data/postgres /data/assets /data/plugin-state /data/plugin-media \
+             /run/postgresql /run/botseat /app/pi-model-bridge /app/web \
+             /usr/share/botseat/licenses/whatsapp && \
+    chmod 700 /run/botseat /data/plugin-state && \
     chown -R postgres:postgres /data/postgres /run/postgresql
 
 COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun
@@ -72,10 +77,16 @@ COPY --from=builder /src/target/release/botseat-worker-init /usr/local/bin/botse
 COPY --from=builder /src/target/release/botseat-daemon /usr/local/bin/botseat-daemon
 COPY --from=web-build /src/apps/desktop/dist /app/web
 COPY services/pi-model-bridge/package.json services/pi-model-bridge/index.ts /app/pi-model-bridge/
+COPY crates/botseat-plugins/plugins/whatsapp/LICENSE /usr/share/botseat/licenses/whatsapp/LICENSE
+COPY crates/botseat-plugins/plugins/whatsapp/NOTICE.md /usr/share/botseat/licenses/whatsapp/NOTICE.md
+COPY crates/botseat-plugins/plugins/whatsapp/THIRD-PARTY-NOTICES.txt /usr/share/botseat/licenses/whatsapp/THIRD-PARTY-NOTICES.txt
+COPY crates/botseat-plugins/plugins/whatsapp/release.json /usr/share/botseat/licenses/whatsapp/release.json
 
 ENV BOTSEAT_SERVER_HOST=0.0.0.0 \
     BOTSEAT_PORT=8787 \
     BOTSEAT_ASSET_DIR=/data/assets \
+    BOTSEAT_PLUGIN_STATE_DIR=/data/plugin-state \
+    WHATSAPP_MEDIA_ROOT=/data/plugin-media \
     BOTSEAT_WEB_ROOT=/app/web \
     BOTSEAT_DAEMON_ROLE=all \
     BOTSEAT_SANDBOX_PROVIDER=docker \

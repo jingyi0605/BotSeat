@@ -17,7 +17,9 @@ use botseat_core::enterprise::EnterpriseRuntimePolicy;
 use botseat_core::enums::{ComputerLifecycleState, JobQueueName, SettingsNamespace};
 use botseat_core::{EnterprisePluginPolicyHook, SandboxProviderKind};
 use botseat_db::{ComputersRepo, IdentityRepo, PgPoolFactory, decrypt_secret, run_migrations};
-use botseat_plugins::{EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook};
+use botseat_plugins::{
+    EnterprisePluginPolicyService, HubEnterprisePluginPolicyHook, PersistentConnectorSupervisor,
+};
 use botseat_server::{
     AppState, EventWakeupHub, LlmGateway, OwnerCredentialsInput, OwnerCredentialsOperation,
     SandboxDriver, ServerConfig, build_app, ensure_default_computer_seeded_for_personal_owner,
@@ -194,13 +196,39 @@ struct Cli {
 enum Commands {
     /// Manage local owner credentials (reads JSON strictly from stdin, revokes all sessions).
     OwnerCredentials,
+    /// Run a built-in persistent stdio MCP connector in an isolated child process (e.g. `whatsapp`).
+    #[command(hide = true)]
+    Connector {
+        /// Plugin key (e.g. `whatsapp`).
+        plugin_key: String,
+        /// Extra arguments passed to the connector entrypoint.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() {
-    init_tracing();
-
     let cli = Cli::parse();
+
+    if let Some(Commands::Connector { plugin_key, args }) = cli.command {
+        let res = match plugin_key.as_str() {
+            "whatsapp" => {
+                botseat_plugins::connectors::whatsapp::run_whatsapp_stdio_server(&args).await
+            }
+            other => Err(botseat_core::CoreError::not_found(
+                "connector_not_found",
+                format!("Unsupported built-in persistent connector '{other}'"),
+            )),
+        };
+        if let Err(err) = res {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    init_tracing();
 
     if let Some(Commands::OwnerCredentials) = cli.command {
         if let Err(err) = run_owner_credentials_cmd().await {
@@ -470,6 +498,22 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         });
     }
 
+    // Shared persistent stdio connector supervisor (`Spec 010.5`, `FP-101`):
+    // initialized once before server & worker start so both share a single process per account.
+    let connector_supervisor = PersistentConnectorSupervisor::init_global(
+        config.plugin_state_root.clone(),
+        config.plugin_media_root.clone(),
+    )
+    .map_err(|e| format!("Failed initializing persistent connector supervisor: {e}"))?;
+    let restored_connectors = connector_supervisor.restore_persisted().await;
+    if restored_connectors > 0 {
+        info!(
+            restored_connectors,
+            state_root = %connector_supervisor.plugin_state_root().display(),
+            "Restored active persistent connectors on daemon startup"
+        );
+    }
+
     // Shared runtime enterprise policy state (mutable via Hub directives / disconnect / startup reconcile)
     let enterprise_policy = Arc::new(EnterpriseRuntimePolicy::new(
         config.effective_policy_state(),
@@ -684,6 +728,7 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         info!(%addr, "HTTP/SSE server listening");
 
         let mut state = AppState::new(pool.clone(), config, Arc::clone(&wakeup), cancel.clone())
+            .with_connector_supervisor(Arc::clone(&connector_supervisor))
             .with_enterprise_policy(Arc::clone(&enterprise_policy))
             .with_enterprise_plugin_policy_service(Arc::clone(&enterprise_plugin_policy_svc));
         state.outcome_briefs = outcome_briefs;
@@ -726,6 +771,10 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     if let Some(bg_task) = bg_shell_monitor_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), bg_task).await;
     }
+
+    // Gracefully stop all supervised persistent connectors while preserving `supervisor.json`
+    // so the next container startup resumes WhatsApp background sync without re-linking.
+    connector_supervisor.stop_all().await;
 
     // Synchronously shut down `pi-model-bridge` (if lazily started in personal mode)
     pi_bridge.shutdown().await;

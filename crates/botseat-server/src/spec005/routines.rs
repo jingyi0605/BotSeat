@@ -482,7 +482,10 @@ async fn create_routine_common(
                 Some(Utc::now() + Duration::seconds(i64::from(secs))),
             )
         }
-        RoutineScheduleKind::Event => (None, None, None),
+        RoutineScheduleKind::Event => {
+            botseat_core::plugin_triggers::validate_routine_trigger_value(&trigger_config)?;
+            (None, None, None)
+        }
     };
 
     let base_slug = req
@@ -763,6 +766,10 @@ pub async fn patch_routine(
                 patch_next_run = Some(None);
             }
         }
+    }
+
+    if effective_kind == RoutineScheduleKind::Event && trigger_cfg_changed {
+        botseat_core::plugin_triggers::validate_routine_trigger_value(&merged_trigger_cfg)?;
     }
 
     let repo = Spec005RoutineRepo::new(state.pool.clone());

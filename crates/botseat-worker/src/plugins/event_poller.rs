@@ -15,8 +15,14 @@ use botseat_core::CoreError;
 use botseat_core::enums::{JobQueueName, RoutineExecutionKind};
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::EnqueueJob;
+pub use botseat_core::plugin_triggers::{
+    MAX_PLUGIN_TRIGGER_ITEM_CHARS as MAX_TRIGGER_ITEM_CHARS,
+    MAX_PLUGIN_TRIGGER_LIST_ITEMS as MAX_TRIGGER_LIST_ITEMS, PluginEventMatchInput,
+    PluginEventTriggerConfig, matches_plugin_event_trigger, plugin_account_key,
+    validate_plugin_event_trigger,
+};
 use botseat_db::{JobQueueRepo, Spec010PluginRepo};
-use botseat_plugins::mcp_client::{McpClientError, McpTransport};
+use botseat_plugins::mcp_client::{McpClientError, McpTransport, parse_mcp_call_json_content};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,45 +31,10 @@ use uuid::Uuid;
 
 pub const MAX_EVENTS_PER_POLL_BATCH: usize = 50;
 pub const QUIET_UNSUPPORTED_BACKOFF_SECS: i64 = 15 * 60;
-pub const MAX_TRIGGER_LIST_ITEMS: usize = 50;
-pub const MAX_TRIGGER_ITEM_CHARS: usize = 200;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginEventTriggerConfig {
-    #[serde(default)]
-    pub resource_ids: Vec<String>,
-    #[serde(default)]
-    pub actors: Vec<String>,
-    #[serde(default)]
-    pub events: Vec<String>,
-}
-
-/// Validate a `type = "plugin"` Routine trigger configuration (Requirement 3.5):
-/// must provide at least one of `resourceIds` or `actors` (each ≤ 50 items, each item ≤ 200 chars).
+/// Validate a `type = "plugin"` Routine trigger configuration (Requirement 3.5 & Spec 010.5).
 pub fn validate_plugin_routine_trigger(cfg: &PluginEventTriggerConfig) -> Result<(), CoreError> {
-    if cfg.resource_ids.is_empty() && cfg.actors.is_empty() {
-        return Err(CoreError::validation(
-            "invalid_plugin_trigger",
-            "Plugin routine trigger must specify at least one of resourceIds or actors",
-        ));
-    }
-    if cfg.resource_ids.len() > MAX_TRIGGER_LIST_ITEMS || cfg.actors.len() > MAX_TRIGGER_LIST_ITEMS
-    {
-        return Err(CoreError::validation(
-            "invalid_plugin_trigger",
-            format!("resourceIds and actors each allow at most {MAX_TRIGGER_LIST_ITEMS} items"),
-        ));
-    }
-    for item in cfg.resource_ids.iter().chain(cfg.actors.iter()) {
-        if item.trim().is_empty() || item.chars().count() > MAX_TRIGGER_ITEM_CHARS {
-            return Err(CoreError::validation(
-                "invalid_plugin_trigger",
-                format!("Each trigger filter item must be 1..={MAX_TRIGGER_ITEM_CHARS} characters"),
-            ));
-        }
-    }
-    Ok(())
+    validate_plugin_event_trigger(cfg)
 }
 
 /// Construct the unforgeable namespaced plugin event ID (`plugin:<plugin_key>:<connection_id>:<raw_id>`).
@@ -133,7 +104,11 @@ pub struct RawPluginEvent {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
     pub occurred_at: Option<String>,
+    #[serde(default)]
+    pub received_at: Option<String>,
     #[serde(default)]
     pub payload: Value,
 }
@@ -187,7 +162,7 @@ impl PluginEventPoller {
         }
     }
 
-    /// Execute a single lease-guarded poll tick for `connection_id`.
+    /// Execute a single lease-guarded poll tick for `connection_id` (`wait_seconds = 0`).
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_connection_once(
         &self,
@@ -196,6 +171,32 @@ impl PluginEventPoller {
         account_label: &str,
         declared_source: &str,
         poll_tool: &str,
+        transport: &dyn McpTransport,
+        now: DateTime<Utc>,
+    ) -> Result<PollEventsOutcome, CoreError> {
+        self.poll_connection_once_with_wait(
+            connection_id,
+            plugin_key,
+            account_label,
+            declared_source,
+            poll_tool,
+            0,
+            transport,
+            now,
+        )
+        .await
+    }
+
+    /// Execute a single lease-guarded poll (or long-poll when `wait_seconds > 0`) for `connection_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_connection_once_with_wait(
+        &self,
+        connection_id: Uuid,
+        plugin_key: &str,
+        account_label: &str,
+        declared_source: &str,
+        poll_tool: &str,
+        wait_seconds: u64,
         transport: &dyn McpTransport,
         now: DateTime<Utc>,
     ) -> Result<PollEventsOutcome, CoreError> {
@@ -232,6 +233,11 @@ impl PluginEventPoller {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let cursor_arg: Value = match current_cursor.as_deref() {
+            Some(s) if plugin_key == "whatsapp" => s
+                .trim()
+                .parse::<u64>()
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or(Value::Null),
             Some(s) if s.trim_start().starts_with('{') => {
                 serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.to_owned()))
             }
@@ -251,22 +257,28 @@ impl PluginEventPoller {
             .and_then(|v| v.get("EMAIL_ADDRESS"))
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase());
+        let authoritative_account_key = plugin_account_key(&connection_id.to_string());
 
-        let call_res = transport
-            .call_tool(
-                poll_tool,
-                json!({
-                    "cursor": cursor_arg,
-                    "waitSeconds": 0,
-                    "limit": MAX_EVENTS_PER_POLL_BATCH,
-                }),
-            )
-            .await;
+        let poll_args = if plugin_key == "whatsapp" {
+            json!({
+                "cursor": cursor_arg,
+                "waitSeconds": wait_seconds.min(20),
+            })
+        } else {
+            json!({
+                "cursor": cursor_arg,
+                "waitSeconds": wait_seconds.min(20),
+                "limit": MAX_EVENTS_PER_POLL_BATCH,
+            })
+        };
+
+        let call_res = transport.call_tool(poll_tool, poll_args).await;
 
         let batch: PluginEventBatch = match call_res {
             Ok(res) => {
+                let batch_val = parse_mcp_call_json_content(&res);
                 let mut parsed: PluginEventBatch =
-                    serde_json::from_value(res.content).map_err(|e| {
+                    serde_json::from_value(batch_val).map_err(|e| {
                         CoreError::unavailable(
                             "plugin_event_batch_invalid",
                             format!("Plugin event poll returned an invalid batch: {e}"),
@@ -296,21 +308,34 @@ impl PluginEventPoller {
             Err(other) => return Err(other.to_core_error()),
         };
 
-        // Load enabled event routines. A routine only sees events from connections its bot's owner
-        // owns, so one user's smart-home or coding events never wake another user's bot.
-        let routine_rows = sqlx::query(
-            r#"
-            SELECT r.id, r.bot_id, r.trigger_config
-            FROM routines r
-            LEFT JOIN bots b ON b.id = COALESCE(r.bot_id, r.executor_bot_id)
-            WHERE r.enabled = true AND r.schedule_kind = 'event'
-              AND ($1::text IS NULL OR b.owner_user_id = $1)
-            "#,
-        )
-        .bind(conn_owner.as_deref())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
+        // Load enabled event routines with their latest subscription revision creation timestamp
+        // (for Spec 005.5 / Spec 010.5 pre-subscription backlog watermark filtering).
+        // Fail closed for WhatsApp when `ownerUserId` is missing so no event ever crosses owners.
+        let routine_rows = if plugin_key == "whatsapp" && conn_owner.is_none() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                r#"
+                SELECT r.id, r.bot_id, r.trigger_config,
+                       COALESCE(
+                           (SELECT rr.created_at
+                            FROM routine_revisions rr
+                            WHERE rr.routine_id = r.id
+                            ORDER BY rr.revision DESC
+                            LIMIT 1),
+                           r.created_at
+                       ) AS subscription_since
+                FROM routines r
+                LEFT JOIN bots b ON b.id = COALESCE(r.bot_id, r.executor_bot_id)
+                WHERE r.enabled = true AND r.schedule_kind = 'event'
+                  AND ($1::text IS NULL OR b.owner_user_id = $1)
+                "#,
+            )
+            .bind(conn_owner.as_deref())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?
+        };
 
         let mut events_processed = 0usize;
         let mut routines_triggered = 0usize;
@@ -326,20 +351,29 @@ impl PluginEventPoller {
                 continue;
             };
 
-            // Force-overwrite source, plugin, account metadata so remote plugins cannot spoof identity
+            let event_received_at = raw_ev
+                .received_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+
+            // Force-overwrite source, plugin, account, accountKey metadata so connectors cannot spoof identity
             let sanitized_event = json!({
                 "id": namespaced_id,
                 "source": declared_source,
                 "plugin": plugin_key,
                 "account": account_label,
+                "accountKey": authoritative_account_key,
                 "connectionId": connection_id,
                 "eventType": raw_ev.event_type,
                 "resourceId": raw_ev.resource_id,
                 "channel": raw_ev.channel.clone().or_else(|| conn_inbox.clone()),
                 "actor": raw_ev.actor,
+                "messageId": raw_ev.message_id,
                 "authenticatedUser": raw_ev.authenticated_user,
                 "text": raw_ev.text,
                 "occurredAt": raw_ev.occurred_at,
+                "receivedAt": raw_ev.received_at,
                 "payload": raw_ev.payload,
             });
             let prompt_block = if declared_source == "email" {
@@ -361,9 +395,23 @@ impl PluginEventPoller {
                 let routine_id: Uuid = r.try_get("id").unwrap();
                 let bot_id: Option<Uuid> = r.try_get("bot_id").unwrap_or(None);
                 let trigger_cfg: Value = r.try_get("trigger_config").unwrap_or_else(|_| json!({}));
+                let subscription_since: Option<DateTime<Utc>> =
+                    r.try_get("subscription_since").unwrap_or(None);
+
+                // Spec 005.5 Req 3.2: do not fire a WhatsApp routine for older queued events
+                // that arrived before the current subscription revision was created.
+                if plugin_key == "whatsapp"
+                    && let (Some(ev_ts), Some(sub_since)) = (event_received_at, subscription_since)
+                    && ev_ts < sub_since
+                {
+                    continue;
+                }
+
                 if !matches_trigger_any(
                     &trigger_cfg,
                     declared_source,
+                    plugin_key,
+                    Some(&authoritative_account_key),
                     conn_inbox.as_deref(),
                     &raw_ev,
                 ) {
@@ -478,26 +526,42 @@ impl PluginEventPoller {
 fn matches_trigger_any(
     trigger_cfg: &Value,
     declared_source: &str,
+    plugin_key: &str,
+    account_key: Option<&str>,
     conn_inbox: Option<&str>,
     ev: &RawPluginEvent,
 ) -> bool {
     if let Some(arr) = trigger_cfg.as_array() {
-        return arr
-            .iter()
-            .any(|item| matches_trigger_any(item, declared_source, conn_inbox, ev));
+        return arr.iter().any(|item| {
+            matches_trigger_any(
+                item,
+                declared_source,
+                plugin_key,
+                account_key,
+                conn_inbox,
+                ev,
+            )
+        });
     }
     if trigger_cfg.get("type").and_then(Value::as_str) == Some("group")
         && let Some(listeners) = trigger_cfg.get("listeners").and_then(Value::as_array)
     {
-        return listeners
-            .iter()
-            .any(|item| matches_trigger_any(item, declared_source, conn_inbox, ev));
+        return listeners.iter().any(|item| {
+            matches_trigger_any(
+                item,
+                declared_source,
+                plugin_key,
+                account_key,
+                conn_inbox,
+                ev,
+            )
+        });
     }
     match trigger_cfg.get("type").and_then(Value::as_str) {
         Some("email") if declared_source == "email" => {
             matches_email_trigger(trigger_cfg, conn_inbox, ev)
         }
-        Some("plugin") => matches_plugin_trigger(trigger_cfg, ev),
+        Some("plugin") => matches_plugin_trigger(trigger_cfg, plugin_key, account_key, ev),
         _ => false,
     }
 }
@@ -544,38 +608,24 @@ fn matches_email_trigger(
     true
 }
 
-fn matches_plugin_trigger(trigger_cfg: &Value, ev: &RawPluginEvent) -> bool {
+fn matches_plugin_trigger(
+    trigger_cfg: &Value,
+    plugin_key: &str,
+    account_key: Option<&str>,
+    ev: &RawPluginEvent,
+) -> bool {
     let parsed: PluginEventTriggerConfig = match serde_json::from_value(trigger_cfg.clone()) {
         Ok(c) => c,
         Err(_) => return false,
     };
-    if validate_plugin_routine_trigger(&parsed).is_err() {
-        return false;
-    }
-
-    if !parsed.events.is_empty()
-        && !parsed
-            .events
-            .iter()
-            .any(|t| t == &ev.event_type || ev.event_type.ends_with(&format!(".{t}")))
-    {
-        return false;
-    }
-
-    let resource_match = if parsed.resource_ids.is_empty() {
-        false
-    } else {
-        ev.resource_id
-            .as_deref()
-            .is_some_and(|r| parsed.resource_ids.iter().any(|x| x == r))
-    };
-    let actor_match = if parsed.actors.is_empty() {
-        false
-    } else {
-        ev.actor
-            .as_deref()
-            .is_some_and(|a| parsed.actors.iter().any(|x| x == a))
-    };
-
-    resource_match || actor_match
+    matches_plugin_event_trigger(
+        &parsed,
+        &PluginEventMatchInput {
+            plugin_key,
+            account_key,
+            event_type: &ev.event_type,
+            resource_id: ev.resource_id.as_deref(),
+            actor: ev.actor.as_deref(),
+        },
+    )
 }

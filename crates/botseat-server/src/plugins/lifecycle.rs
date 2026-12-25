@@ -147,7 +147,7 @@ pub async fn list_plugins(
                 ToolPermissionMode::Ask => "ask",
                 ToolPermissionMode::Block => "block",
                 ToolPermissionMode::Default => {
-                    if read_only {
+                    if read_only || conn.plugin_key == "whatsapp" {
                         "allow"
                     } else {
                         "ask"
@@ -461,6 +461,23 @@ pub async fn install_plugin(
         obj.insert("_previousManifest".to_owned(), p.manifest);
     }
 
+    // Spec 010.5 (`FP-101`): Download & double-SHA-256-verify the on-demand WhatsApp runtime
+    // (`wacli v0.26.0` + minimal Debian `libc6` loader on musl/Alpine) at plugin install time so
+    // the base `worker` image stays slim (`alpine:3.21`) with zero pre-installed bloat for users
+    // who never install WhatsApp. Skipped during ephemeral PG17 offline tests.
+    if manifest.key == "whatsapp"
+        && std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() != Ok("1")
+        && botseat_plugins::connectors::whatsapp::current_platform_key().is_some()
+    {
+        let runtime_root = state
+            .connector_supervisor
+            .plugin_state_root()
+            .join("_runtime");
+        botseat_plugins::connectors::whatsapp::ensure_whatsapp_runtime(&runtime_root)
+            .await
+            .map_err(ApiError::from)?;
+    }
+
     let inst = PluginInstallation {
         id: new_uuid_v7(),
         plugin_key: manifest.key.clone(),
@@ -525,6 +542,11 @@ pub async fn install_plugin(
             "tool_snapshot": visible,
             "runtime_generation": 1,
         });
+        if conn_def.persistent_state
+            && let Some(obj) = conn_config.as_object_mut()
+        {
+            obj.insert("persistentState".to_owned(), json!(true));
+        }
         // Preserve custom MCP transport target (`url` / `command` / `args`) when recreating a
         // default connection for non-built-in packages so connect & invoke continue to work.
         if find_builtin_manifest(&manifest.key).is_none()
@@ -581,6 +603,63 @@ pub async fn install_plugin(
     ))
 }
 
+/// Shared teardown helper invoked by both personal (`lifecycle::uninstall_plugin`) and
+/// enterprise (`enterprise::plugin_routes::delete_uninstall_plugin`) uninstall handlers so
+/// persistent stdio processes, private state directories, and on-demand WhatsApp runtime are
+/// always stopped and deleted cleanly.
+pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    key: &str,
+) {
+    let uninstall_def = repo
+        .get_installation(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|inst| serde_json::from_value::<PluginManifest>(inst.manifest).ok())
+        .or_else(|| find_builtin_manifest(key))
+        .and_then(|m| m.connections.into_iter().next());
+    let remove_tool = uninstall_def
+        .as_ref()
+        .and_then(|d| d.device_link.as_ref())
+        .map(|dl| dl.remove_tool.as_str());
+
+    if let Ok(conns) = repo.list_connections(Some(key)).await {
+        for conn in conns {
+            if let Some(spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
+                conn.id,
+                &conn.plugin_key,
+                &conn.config,
+                uninstall_def.as_ref(),
+            ) {
+                let _ = state
+                    .connector_supervisor
+                    .remove_state(
+                        &spec.connection_id,
+                        &spec.plugin_key,
+                        remove_tool,
+                        Some(&spec),
+                    )
+                    .await;
+            }
+            if let Err(err) = repo
+                .cancel_pending_notifications_for_connection(conn.id, "plugin_uninstalled")
+                .await
+            {
+                tracing::warn!(connection_id = %conn.id, error = %err, "Failed cancelling pending notifications during plugin uninstall");
+            }
+        }
+    }
+    if key == "whatsapp" {
+        let runtime_root = state
+            .connector_supervisor
+            .plugin_state_root()
+            .join("_runtime");
+        botseat_plugins::connectors::whatsapp::remove_whatsapp_runtime(&runtime_root);
+    }
+}
+
 /// `DELETE /api/plugins/:key`
 pub async fn uninstall_plugin(
     State(state): State<AppState>,
@@ -591,15 +670,7 @@ pub async fn uninstall_plugin(
         .plugins
         .check_policy(&auth, Some(&key), PluginPolicyAction::UninstallPlugin)?;
     let repo = Spec010PluginRepo::new(state.pool.clone());
-    // Cancel pending notifications for all connections of this plugin before deleting
-    for conn in repo.list_connections(Some(&key)).await? {
-        if let Err(err) = repo
-            .cancel_pending_notifications_for_connection(conn.id, "plugin_uninstalled")
-            .await
-        {
-            tracing::warn!(connection_id = %conn.id, error = %err, "Failed cancelling pending notifications during plugin uninstall");
-        }
-    }
+    cleanup_persistent_plugin_on_uninstall(&state, &repo, &key).await;
     let deleted = repo.uninstall_plugin(&key).await?;
     if !deleted {
         return Err(ApiError::not_found(
