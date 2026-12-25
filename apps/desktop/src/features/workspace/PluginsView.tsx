@@ -52,6 +52,7 @@ import type {
   BotSummary,
   ConnectComposioInput,
   ConnectPipedreamInput,
+  DingTalkStatus,
   ManagedCatalogConfigUpdate,
   ManagedCatalogConfigView,
   OnlineDirectoryApp,
@@ -65,7 +66,11 @@ import type {
 import { PLUGIN_CATEGORIES, categoryMeta } from "../plugins/pluginCategories";
 import { builtinPluginIcon } from "../plugins/pluginIcons";
 import { ConnectionPanel } from "../plugins/ConnectionPanel";
-import { DingTalkWorkspacePanel } from "../plugins/DingTalkWorkspacePanel";
+import {
+  DingTalkWorkspacePanel,
+  getCachedDingTalkStatus,
+  setCachedDingTalkStatus,
+} from "../plugins/DingTalkWorkspacePanel";
 import { PluginToastContext, usePluginToast } from "../plugins/PluginToast";
 import {
   formatOnlineCount,
@@ -211,6 +216,38 @@ export function PluginsView({
     }
   }, [view, onlineLoaded, onlineLoading, onlineQuery, loadOnlineDirectory]);
 
+  const applyDingTalkStatus = useCallback(
+    (items: PluginItem[], status: DingTalkStatus | null): PluginItem[] => {
+      if (!status) return items;
+      const isConnected = status.connection === "connected";
+      let changed = false;
+      const next = items.map((p) => {
+        if (p.id !== "dingtalk-workspace" || !p.installed) return p;
+        const nextConnectionStatus: PluginItem["connectionStatus"] = isConnected ? "ready" : null;
+        if (p.connectionStatus === nextConnectionStatus && p.connected === isConnected) {
+          return p;
+        }
+        changed = true;
+        return {
+          ...p,
+          connected: isConnected,
+          connectionStatus: nextConnectionStatus,
+        };
+      });
+      return changed ? next : items;
+    },
+    [],
+  );
+
+  const handleDingTalkStatusChange = useCallback(
+    (status: DingTalkStatus) => {
+      setPlugins((prev) => (prev ? applyDingTalkStatus(prev, status) : prev));
+    },
+    [applyDingTalkStatus],
+  );
+
+  const dingTalkProbedApiRef = useRef<WorkspaceApi | null>(null);
+
   const reload = useCallback(async () => {
     if (!api) return;
     try {
@@ -218,13 +255,36 @@ export function PluginsView({
         api.getPluginCenter(),
         api.listPluginSkills ? api.listPluginSkills() : Promise.resolve([]),
       ]);
-      setPlugins(center.plugins);
+      const cachedDt = getCachedDingTalkStatus(api);
+      const nextPlugins = applyDingTalkStatus(center.plugins, cachedDt);
+      setPlugins(nextPlugins);
       setSkills(skillList);
       setLoadError(null);
+
+      // Warm DWS status once if dingtalk-workspace is installed and neither server nor client
+      // has a cached connected status yet, so the plugin badge updates without requiring the
+      // user to open the detail panel first.
+      const dtPlugin = nextPlugins.find((p) => p.id === "dingtalk-workspace" && p.installed);
+      if (
+        dtPlugin &&
+        !dtPlugin.connected &&
+        !cachedDt &&
+        api.getDingTalkWorkspaceRuntime &&
+        dingTalkProbedApiRef.current !== api
+      ) {
+        dingTalkProbedApiRef.current = api;
+        void api
+          .getDingTalkWorkspaceRuntime(false)
+          .then((status) => {
+            setCachedDingTalkStatus(api, status);
+            setPlugins((prev) => (prev ? applyDingTalkStatus(prev, status) : prev));
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [api]);
+  }, [api, applyDingTalkStatus]);
 
   useEffect(() => {
     void reload();
@@ -1073,6 +1133,7 @@ export function PluginsView({
             }}
             onToggleInstall={() => void toggleInstall(detail)}
             onConnectionsChanged={() => void reload()}
+            onDingTalkStatusChange={handleDingTalkStatusChange}
             onUseRecipe={onUseRecipe ? (prompt) => {
               setDetailId(null);
               setFocusSetup(false);
@@ -1569,6 +1630,7 @@ function PluginDetailPanel({
   onClose,
   onToggleInstall,
   onConnectionsChanged,
+  onDingTalkStatusChange,
   onUseRecipe,
 }: {
   api: WorkspaceApi | null;
@@ -1587,6 +1649,7 @@ function PluginDetailPanel({
   onClose: () => void;
   onToggleInstall: () => void;
   onConnectionsChanged: () => void;
+  onDingTalkStatusChange?: (status: DingTalkStatus) => void;
   onUseRecipe?: (prompt: string) => void;
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -1778,6 +1841,7 @@ function PluginDetailPanel({
                     api={api}
                     locale={locale}
                     disabled={disabled}
+                    onStatusChange={onDingTalkStatusChange}
                   />
                 )}
 

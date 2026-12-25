@@ -2595,7 +2595,6 @@ export const ZH_CN = {
   dtConnected: "已连接",
   dtDisconnected: "未连接",
   dtStatusUnavailable: "状态不可用",
-  dtScopeNote: "DWS 与钉钉登录态直接运行在当前 BotSeat 服务端，无需部署 Bot 计算机容器即可使用。",
   dtVersion: "DWS 版本",
   dtUnknown: "未知",
   dtLatest: "最新版本",

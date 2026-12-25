@@ -2608,7 +2608,6 @@ export const EN_US: Record<AppMessageKey, string> = {
   dtConnected: "Connected",
   dtDisconnected: "Not connected",
   dtStatusUnavailable: "Status unavailable",
-  dtScopeNote: "DWS and your DingTalk login run directly on this BotSeat host — no Bot Computer container is required.",
   dtVersion: "DWS version",
   dtUnknown: "Unknown",
   dtLatest: "Latest",

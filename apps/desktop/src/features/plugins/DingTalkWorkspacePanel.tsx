@@ -8,6 +8,16 @@ import { usePluginToast } from "./PluginToast";
 
 const DEFAULT_DOMAINS = new Set(["chat", "contact", "doc", "drive", "todo"]);
 
+const cachedStatusByApi = new WeakMap<WorkspaceApi, DingTalkStatus>();
+
+export function getCachedDingTalkStatus(api: WorkspaceApi): DingTalkStatus | null {
+  return cachedStatusByApi.get(api) ?? null;
+}
+
+export function setCachedDingTalkStatus(api: WorkspaceApi, status: DingTalkStatus): void {
+  cachedStatusByApi.set(api, status);
+}
+
 export interface DingTalkWorkspacePanelProps {
   api: WorkspaceApi;
   locale: Locale;
@@ -23,12 +33,15 @@ export function DingTalkWorkspacePanel({
 }: DingTalkWorkspacePanelProps) {
   const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
   const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
-  const [status, setStatus] = useState<DingTalkStatus | null>(null);
+  const [status, setStatus] = useState<DingTalkStatus | null>(() => getCachedDingTalkStatus(api));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [selection, setSelection] = useState<string[]>([]);
   const mounted = useRef(false);
   const fetching = useRef(false);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
   const openedUrls = useRef(new Set<string>());
 
   const operation = status?.operation;
@@ -40,11 +53,13 @@ export function DingTalkWorkspacePanel({
   const refresh = useCallback(async (force = false) => {
     if (fetching.current || !api.getDingTalkWorkspaceRuntime) return;
     fetching.current = true;
+    if (force && mounted.current) setRefreshing(true);
     try {
       const next = await api.getDingTalkWorkspaceRuntime(force);
+      setCachedDingTalkStatus(api, next);
       if (mounted.current) {
         setStatus(next);
-        onStatusChange?.(next);
+        onStatusChangeRef.current?.(next);
         setError("");
       }
     } catch (cause) {
@@ -53,24 +68,32 @@ export function DingTalkWorkspacePanel({
       }
     } finally {
       fetching.current = false;
+      if (force && mounted.current) setRefreshing(false);
     }
-  }, [api, onStatusChange, locale]);
+  }, [api, locale]);
 
   useEffect(() => {
     mounted.current = true;
-    void refresh();
-    const onFocus = () => void refresh();
-    window.addEventListener("focus", onFocus);
+    const cached = getCachedDingTalkStatus(api);
+    if (cached) {
+      setStatus(cached);
+      onStatusChangeRef.current?.(cached);
+    }
+    void refresh(false);
     return () => {
       mounted.current = false;
-      window.removeEventListener("focus", onFocus);
     };
-  }, [refresh]);
+  }, [api, refresh]);
 
   useEffect(() => {
     if (!running) return;
-    const timer = window.setInterval(() => void refresh(), 2000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => void refresh(false), 2000);
+    const onFocus = () => void refresh(false);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [running, refresh]);
 
   useEffect(() => {
@@ -98,9 +121,10 @@ export function DingTalkWorkspacePanel({
     dismissToast();
     try {
       const next = await api.postDingTalkWorkspaceRuntime(input);
+      setCachedDingTalkStatus(api, next);
       if (mounted.current) {
         setStatus(next);
-        onStatusChange?.(next);
+        onStatusChangeRef.current?.(next);
       }
     } catch (cause) {
       if (mounted.current) {
@@ -144,8 +168,6 @@ export function DingTalkWorkspacePanel({
           {statusLabel}
         </span>
       </div>
-
-      <p className="mt-2 text-[12px] leading-5 text-[var(--ink-secondary)]">{t("dtScopeNote")}</p>
 
       {status?.installed && (
         <p className="mt-2 text-[12px] text-[var(--ink-primary)]">
@@ -205,7 +227,8 @@ export function DingTalkWorkspacePanel({
           size="sm"
           pill
           variant="secondary"
-          disabled={disabled || busy || running}
+          loading={refreshing}
+          disabled={disabled || busy || running || refreshing}
           onClick={() => void refresh(true)}
         >
           {t("dtRefresh")}
