@@ -1,6 +1,6 @@
 # 任务清单 - 跨平台移动端客户端（Flutter + Rust Core，iOS 26 液态玻璃风格）（人话版）
 
-状态：IN_PROGRESS（2026-12-25 实测更新：阶段 0 原型定稿；阶段 1 除 1.4/1.6 真机原版签名覆盖升级 `BLOCKED` 外均已完成；阶段 2～5 核心能力——目标工作项/决策收件箱/活动面板、插件 OAuth 2.1 PKCE 与二维码配对、APNs/FCM 注册与 `/share` + `botseat://` 深链、云电脑真实 PNG 与一次性 VNC 票据代次互斥接管、Rust Core 原生 `libopus` + 无锁 SPSC C-ABI 环缓实时语音、复用 `botseat-host-bridge` 的浏览器网络出口以及旧版 Android/iOS FFI 迁移——已全部通过临时 PG17 + `botseat-daemon` + 远端调试 `computer`（`10.255.0.45:28790`）端到端测试、469 项 Flutter 全量单测、iOS Simulator 冷启动/深链及 Android `arm64-v8a` Debug APK 构建验证，详见 `docs/20261225-阶段2至5验收记录.md`；真机 120Hz Profile、原版签名覆盖升级、原生语音硬件直连/静态 `libopus.a`、企业 Hub 联调与签名更新仍待闭环）。共 6 个阶段 26 个任务；仅 `状态：DONE` 的任务可勾选。
+状态：IN_PROGRESS（2026-12-26 第 2 轮独立复核整改实测更新：阶段 0 原型定稿；阶段 1 除 1.4/1.6 真机原版签名覆盖升级 `BLOCKED` 外均已完成；阶段 2～5 核心能力与两轮复核整改——`LockFreeRingSlot` 原子序与 C-ABI 多线程压力单测、服务端四项实时 DTO 契约对齐、冷/热启动深链预填与 OAuth 回调交换及 `/share` 去重、iOS 18 Share Extension 3 参 `openURL:options:completionHandler:` 唤起与兜底、Android URI 解码加固与半截文件清理、写路径错误保留与回滚——已通过 `botseat-mobile-ffi` 27/27、`browser_network_provider` 4/4、`botseat-server` OAuth/DTO 契约 6/6、`spec010_plugins_server_pg` 4/4、Flutter 483/483 全量单测及双端编译验证，详见 `docs/20261225-阶段2至5验收记录.md`；真机 120Hz Profile、iOS 18 扩展唤起宿主与 App Group/APNs 真机实测、原版签名覆盖升级、原生语音硬件直连/静态 `libopus.a`、企业 Hub 联调与签名更新仍待闭环）。共 6 个阶段 26 个任务；仅 `状态：DONE` 的任务可勾选。
 
 ## 这份文档是干什么的
 
@@ -531,7 +531,7 @@
   - 对应设计：`design.md` §2.3.4、§4.2.3、§6.4
 
 - [ ] 5.2 实现 APNs（含 Notification Service Extension）/ FCM 推送、精简流式系统分享与深链路由（`FP-096.8`）
-  - 状态：IN_PROGRESS（`LivePushAndShareGateway`（`/api/v0/notification-devices`、Rust 持久化单调 `notification-presence`、真实流式 `POST /api/v0/assets` 分享上传与失败保留暂存文件）、`ShareTargetScreen`、`DeepLinkRouter`（支持短格式与 `botseat://app/v1/...` 强校验并接入 `BotSeatMobileApp` 冷热启动）、加固后的 Android `MainActivity`/`PushTokenStore`/`AndroidManifest` 及 iOS `AppDelegate`/`SceneDelegate`/`ShareViewController`/三目标 `.entitlements` 已落地并通过 PG17 E2E 与 476 项 Flutter 单测，见 `docs/20261225-阶段2至5验收记录.md`；Android 真实 FCM 推送受缺 `google-services.json` 受阻，iOS 真机签名 App Group/APNs 与 Instruments 200 MiB 分享峰值内存待补齐）
+  - 状态：IN_PROGRESS（`LivePushAndShareGateway`（`/api/v0/notification-devices`、Rust 持久化单调 `notification-presence`、`PATCH /api/v0/notification-preferences` 对齐 `smartEnabled`/`botMessageLevel`、真实流式 `POST /api/v0/assets` 分享上传与失败保留暂存文件）、`ShareTargetScreen`、`DeepLinkRouter`（支持短格式与 `botseat://app/v1/...`、拒绝 URL userinfo、接入 `AppRouter`/`BotSeatMobileApp` 冷热启动参数传递与 `/share` 栈顶去重）、加固后的 Android `MainActivity`/`PushTokenStore`/`AndroidManifest` 及 iOS `AppDelegate`（`onPushToken` 推送与去重）/`SceneDelegate`/`ShareViewController`（3 参 `openURL:options:completionHandler:` + 1.5s 兜底）/三目标 `.entitlements` 已落地并通过 PG17 E2E、483 项 Flutter 单测及双端编译校验，见 `docs/20261225-阶段2至5验收记录.md`；Android 真实 FCM 推送受缺 `google-services.json` 受阻，iOS 18 扩展打开宿主、真机签名 App Group/APNs 与 Instruments 200 MiB 分享峰值内存均需真机实测）
   - 这一步到底做什么：接入 iOS APNs（**首期保留原生 Notification Service Extension** 处理富内容解码与通知附件预处理，零 Flutter Engine）与 Android FCM 设备令牌注册（`/api/v0/notification-devices`），上报前台在线活跃态防重推（`notification-presence`）；在无 FCM 的 Android 设备上保留前台同步服务驱动的本地提醒兜底；实现 Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 分享入口与 `/share` 投放页，以及精简独立链接目标的原生 iOS Share Extension（仅链接最小 C-ABI 静态库子集，实现大文件分块流式上传与 App Group 临时文件即时/启动回收，绝不假设固定 120 MB 上限且不启动 Flutter Engine）；打通全部 `botseat://` 深链冷热启动直达。
   - 做完你能看到什么：App 在后台或锁屏能准时收到消息/决策富推送，点通知直达对应聊天或决策卡；从浏览器、相册或微信点“分享给 BotSeat”能流式投递文字、链接或大文件给任意 Bot 且不留临时垃圾文件。
   - 先依赖什么：3.6
