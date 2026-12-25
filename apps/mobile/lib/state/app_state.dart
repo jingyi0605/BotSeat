@@ -46,9 +46,6 @@ class AppController extends ChangeNotifier {
     _events = List<CalendarEvent>.of(s.events);
     _library = List<LibraryEntry>.of(s.library);
     _plugins = List<PluginItem>.of(s.plugins);
-    _communityPlugins = List<OnlineMarketplaceApp>.of(s.communityPlugins);
-    _onlineMarketApps = List<OnlineMarketplaceApp>.of(s.onlineMarketApps);
-    _pluginSources = List<PluginSourceSummary>.of(s.pluginSources);
     _routines = List<RoutineItem>.of(s.routines);
     _memories = List<BotMemory>.of(s.memories);
     _tasks = List<ActiveTask>.of(s.tasks);
@@ -196,9 +193,6 @@ class AppController extends ChangeNotifier {
   late List<CalendarEvent> _events;
   late List<LibraryEntry> _library;
   late List<PluginItem> _plugins;
-  late List<OnlineMarketplaceApp> _communityPlugins;
-  late List<OnlineMarketplaceApp> _onlineMarketApps;
-  late List<PluginSourceSummary> _pluginSources;
   late List<RoutineItem> _routines;
   late List<BotMemory> _memories;
   late List<ActiveTask> _tasks;
@@ -266,9 +260,6 @@ class AppController extends ChangeNotifier {
   List<CalendarEvent> get events => List<CalendarEvent>.unmodifiable(_events);
   List<LibraryEntry> get library => List<LibraryEntry>.unmodifiable(_library);
   List<PluginItem> get plugins => List<PluginItem>.unmodifiable(_plugins);
-  List<OnlineMarketplaceApp> get communityPlugins => List<OnlineMarketplaceApp>.unmodifiable(_communityPlugins);
-  List<OnlineMarketplaceApp> get onlineMarketApps => List<OnlineMarketplaceApp>.unmodifiable(_onlineMarketApps);
-  List<PluginSourceSummary> get pluginSources => List<PluginSourceSummary>.unmodifiable(_pluginSources);
   List<RoutineItem> get routines => List<RoutineItem>.unmodifiable(_routines);
   List<BotMemory> get memories => List<BotMemory>.unmodifiable(_memories);
   List<ActiveTask> get tasks => List<ActiveTask>.unmodifiable(_tasks);
@@ -416,32 +407,6 @@ class AppController extends ChangeNotifier {
   void applyEvents(List<CalendarEvent> value) => _set(() => _events = List<CalendarEvent>.of(value), true);
   void applyLibrary(List<LibraryEntry> value) => _set(() => _library = List<LibraryEntry>.of(value), true);
   void applyPlugins(List<PluginItem> value) => _set(() => _plugins = List<PluginItem>.of(value), true);
-  void applyCommunityPlugins(List<OnlineMarketplaceApp> value) =>
-      _set(() => _communityPlugins = List<OnlineMarketplaceApp>.of(value), true);
-  void applyOnlineMarketApps(List<OnlineMarketplaceApp> value) =>
-      _set(() => _onlineMarketApps = List<OnlineMarketplaceApp>.of(value), true);
-  void applyPluginSources(List<PluginSourceSummary> value) =>
-      _set(() => _pluginSources = List<PluginSourceSummary>.of(value), true);
-  void addPluginSource(PluginSourceSummary source) =>
-      _set(() => _pluginSources = <PluginSourceSummary>[..._pluginSources, source], true);
-  void updatePluginSource(PluginSourceSummary updated) => _set(() {
-        _pluginSources = <PluginSourceSummary>[
-          for (final s in _pluginSources) s.id == updated.id ? updated : s,
-        ];
-      }, true);
-  void removePluginSource(String id) =>
-      _set(() => _pluginSources = _pluginSources.where((s) => s.id != id).toList(), true);
-  void markCommunityPluginInstalled(String appId, {PluginItem? installedPlugin}) => _set(() {
-        _communityPlugins = <OnlineMarketplaceApp>[
-          for (final c in _communityPlugins) c.id == appId ? c.copyWith(installed: true) : c,
-        ];
-        _onlineMarketApps = <OnlineMarketplaceApp>[
-          for (final c in _onlineMarketApps) c.id == appId ? c.copyWith(installed: true) : c,
-        ];
-        if (installedPlugin != null && !_plugins.any((p) => p.id == installedPlugin.id)) {
-          _plugins = <PluginItem>[..._plugins, installedPlugin];
-        }
-      }, true);
   void applyRoutines(List<RoutineItem> value) => _set(() => _routines = List<RoutineItem>.of(value), true);
   void applyBotMemories(String botId, List<BotMemory> value) => _set(() {
         _memories = <BotMemory>[..._memories.where((m) => m.botId != botId), ...value];
