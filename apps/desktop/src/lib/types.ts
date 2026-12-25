@@ -1082,6 +1082,8 @@ export interface PluginItem {
   personalModeOnly?: boolean;
   /** Plugin author / publisher; built-in plugins are authored by "BotSeat". */
   author?: string | null;
+  /** True when the plugin is not a built-in BotSeat official plugin. */
+  thirdParty?: boolean;
   /** Package-provided icon (`data:image/...` or https URL); built-ins use bundled icons. */
   logoUrl?: string | null;
   hasStorage?: boolean;

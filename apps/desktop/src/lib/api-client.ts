@@ -683,6 +683,7 @@ export interface WorkspaceApi {
     q?: string;
     cursor?: string;
     limit?: number;
+    source?: string;
   }): Promise<OnlineDirectoryPage>;
   getOnlineDirectoryApp?(id: string): Promise<OnlineDirectoryApp>;
   getOnlineDirectoryStats?(): Promise<OnlineDirectoryStats>;
@@ -2703,11 +2704,13 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     q?: string;
     cursor?: string;
     limit?: number;
+    source?: string;
   }): Promise<OnlineDirectoryPage> {
     const qs = new URLSearchParams();
     if (params?.q?.trim()) qs.set("q", params.q.trim());
     if (params?.cursor?.trim()) qs.set("cursor", params.cursor.trim());
     if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.source?.trim()) qs.set("source", params.source.trim());
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const raw = await this.request<Partial<OnlineDirectoryPage>>(
       `/api/v0/plugins/online-directory${suffix}`,
@@ -5289,7 +5292,16 @@ function normalizePluginItem(raw: unknown): PluginItem {
         })
       : undefined,
     personalModeOnly: r.personalModeOnly === true,
-    author: typeof r.author === "string" && r.author.trim() ? r.author.trim() : null,
+    author:
+      typeof r.author === "string" && r.author.trim()
+        ? r.author.trim()
+        : r.author && typeof r.author === "object" && typeof (r.author as { name?: unknown }).name === "string"
+          ? ((r.author as { name: string }).name.trim() || null)
+          : null,
+    thirdParty:
+      typeof r.thirdParty === "boolean"
+        ? r.thirdParty
+        : source !== "marketplace" || (typeof r.author === "string" && r.author.trim() !== "" && r.author.trim().toLowerCase() !== "botseat"),
     logoUrl: safeLogoUrl(r.logoUrl ?? r.iconDataUrl),
     hasStorage: r.hasStorage === true ? true : undefined,
     storageCapabilities:

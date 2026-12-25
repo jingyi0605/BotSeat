@@ -466,3 +466,70 @@ describe("Online market — cached app count", () => {
     expect(input.confirmLocalPackage).toBe(true);
   });
 });
+
+describe("Plugin Center — BotSeat Plugins, third-party badges, release gating, and Plugin Source Settings", () => {
+  it("renames All Plugins to BotSeat Plugins, shows third-party plugins directly with logo badge and third-party description, hides Develop Plugins in release, removes sidebar Plugin Sources, and opens unified Plugin Source Settings", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    render(
+      <TooltipProvider>
+        <PluginsView
+          api={api}
+          isEnterprise={false}
+          enterprisePaused={false}
+          initialView="all"
+          showDevelopPlugins={false}
+        />
+      </TooltipProvider>,
+    );
+
+    const nav = await screen.findByRole("navigation", { name: "插件中心" });
+    // 1. Renamed to "BotSeat 插件"
+    expect(within(nav).getByRole("button", { name: /BotSeat 插件/ })).toBeInTheDocument();
+    expect(within(nav).queryByRole("button", { name: /全部插件/ })).toBeNull();
+
+    // 2. "开发插件" is hidden in release mode (`showDevelopPlugins={false}`)
+    expect(within(nav).queryByRole("button", { name: /开发插件/ })).toBeNull();
+
+    // 3. "插件来源" is removed from the sidebar rail
+    expect(within(nav).queryByRole("button", { name: /^插件来源$/ })).toBeNull();
+
+    // 1b. Third-party plugin appears directly in "BotSeat 插件" with upper-right logo badge & description declaration
+    const thirdPartySection = await screen.findByTestId("botseat-third-party-section");
+    const card = within(thirdPartySection).getByTestId(
+      "community-plugin-card-github:botseat-community/weather-helper",
+    );
+    expect(within(card).getByTestId("third-party-logo-badge")).toHaveTextContent("第三方");
+    expect(card).toHaveTextContent(/第三方插件/);
+
+    // 4. Bottom button is "插件源设置" and supports 插件源 / MCP / OpenAPI / Pipedream / Composio
+    const settingsBtn = within(nav).getByRole("button", { name: /插件源设置/ });
+    expect(within(nav).queryByRole("button", { name: /手动添加/ })).toBeNull();
+    fireEvent.click(settingsBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: "插件源设置" });
+    expect(within(dialog).getByRole("radio", { name: "插件源" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("radio", { name: "MCP" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("radio", { name: "OpenAPI" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("radio", { name: "Pipedream" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("radio", { name: "Composio" })).toBeInTheDocument();
+    expect(await within(dialog).findByTestId("plugin-sources")).toBeInTheDocument();
+  });
+
+  it("shows Develop Plugins in dev mode (`showDevelopPlugins={true}`)", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    (api as { importPluginFiles?: unknown }).importPluginFiles = vi.fn();
+    render(
+      <TooltipProvider>
+        <PluginsView
+          api={api}
+          isEnterprise={false}
+          enterprisePaused={false}
+          initialView="all"
+          showDevelopPlugins={true}
+        />
+      </TooltipProvider>,
+    );
+    const nav = await screen.findByRole("navigation", { name: "插件中心" });
+    expect(within(nav).getByRole("button", { name: /开发插件/ })).toBeInTheDocument();
+  });
+});

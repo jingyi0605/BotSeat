@@ -19,11 +19,11 @@ import {
   LayoutGrid,
   Lock,
   Hammer,
-  Library,
   PackageCheck,
   Pencil,
   Plus,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -64,6 +64,7 @@ import type {
   PluginCategoryId,
   PluginItem,
   PluginSkillSummary,
+  PluginSourceView,
 } from "../../lib/types";
 import { PLUGIN_CATEGORIES, categoryMeta } from "../plugins/pluginCategories";
 import { builtinPluginIcon } from "../plugins/pluginIcons";
@@ -75,6 +76,7 @@ import {
 } from "../plugins/DingTalkWorkspacePanel";
 import { PluginToastContext, usePluginToast } from "../plugins/PluginToast";
 import { PluginDevPage } from "../plugins/PluginDevPage";
+import { PluginSourcesPanel } from "../plugins/PluginSourcesPanel";
 import {
   formatOnlineCount,
   isOnlineStatsCapped,
@@ -107,6 +109,8 @@ export interface PluginsViewProps {
   enterprisePaused: boolean;
   bots?: BotSummary[];
   initialView?: PluginCenterView;
+  /** Whether to show the developer "Develop plugins" page (defaults to `import.meta.env.DEV`; hidden in release packages). */
+  showDevelopPlugins?: boolean;
   /** Close handler when rendered inside `PluginCenterModal`. */
   onClose?: () => void;
   /** Fill main Bot chat composer with a usage tip prompt (without auto-sending). */
@@ -125,6 +129,35 @@ const skillScopeOf = (skill: PluginSkillSummary): Exclude<SkillScope, "all"> =>
 
 const ATTENTION_STATES = new Set(["needs_auth", "error", "revoked"]);
 
+function isThirdPartyPlugin(plugin: PluginItem): boolean {
+  if (typeof plugin.thirdParty === "boolean") return plugin.thirdParty;
+  if (plugin.source !== "marketplace") return true;
+  if (plugin.author && plugin.author.trim().toLowerCase() !== "botseat") return true;
+  return false;
+}
+
+function formatThirdPartyDescription(
+  rawDesc: string,
+  thirdParty: boolean,
+  locale: Locale,
+  author?: string | null,
+): string {
+  const trimmed = rawDesc.trim();
+  if (!thirdParty) return trimmed;
+  const declared = translate(locale, "pcThirdPartyDeclared");
+  const alreadyDeclared =
+    trimmed.startsWith("第三方插件") ||
+    trimmed.toLowerCase().startsWith("third-party plugin");
+  if (alreadyDeclared) return trimmed;
+  const authorLabel =
+    author && author.trim() && author.trim().toLowerCase() !== "botseat"
+      ? locale === "zh-CN"
+        ? `（${author.trim()}）`
+        : ` (${author.trim()})`
+      : "";
+  return trimmed ? `${declared}${authorLabel} · ${trimmed}` : `${declared}${authorLabel}`;
+}
+
 /**
  * Plugin Center: a two-column browser (rail of fixed categories + "My" library,
  * scrollable content) with a slide-over detail panel. Mountable inline for tests;
@@ -139,6 +172,7 @@ export function PluginsView({
   enterprisePaused,
   bots = [],
   initialView = "featured",
+  showDevelopPlugins = import.meta.env.DEV,
   onClose,
   onUseRecipe,
 }: PluginsViewProps) {
@@ -173,9 +207,24 @@ export function PluginsView({
   // Sources that failed while others still returned results (e.g. registry unreachable).
   const [onlineFailedSources, setOnlineFailedSources] = useState<string[]>([]);
   const [onlineSelected, setOnlineSelected] = useState<OnlineDirectoryApp | null>(null);
+  // Third-party GitHub `botseat-plugin` community plugins surfaced directly inside "BotSeat Plugins".
+  const [communityPlugins, setCommunityPlugins] = useState<OnlineDirectoryApp[]>([]);
   // Cached app count of the online market (server refreshes it daily).
   const onlineStats = useOnlineDirectoryStats(api?.getOnlineDirectoryStats ? api : null);
   const onlineReqSeqRef = useRef(0);
+
+  const loadCommunityPlugins = useCallback(async () => {
+    if (!api?.getOnlineDirectory) return;
+    try {
+      const page = await api.getOnlineDirectory({
+        source: "github_community",
+        limit: 30,
+      });
+      setCommunityPlugins(page.items.filter((item) => item.source === "github_community"));
+    } catch {
+      // Community discovery is best-effort and must never block official plugins.
+    }
+  }, [api]);
 
   const loadOnlineDirectory = useCallback(
     async (q: string, cursor?: string, append = false) => {
@@ -295,7 +344,8 @@ export function PluginsView({
 
   useEffect(() => {
     void reload();
-  }, [reload]);
+    void loadCommunityPlugins();
+  }, [reload, loadCommunityPlugins]);
 
   /** Run a mutation with a busy marker, then refresh everything. */
   const mutate = async (key: string, action: () => Promise<unknown>) => {
@@ -369,11 +419,23 @@ export function PluginsView({
   };
 
   const pluginName = (p: PluginItem) => (locale === "en-US" ? p.nameEn || p.name : p.name);
-  const pluginDesc = (p: PluginItem) =>
-    locale === "en-US" ? p.descriptionEn || p.description : p.description;
+  const pluginDesc = (p: PluginItem) => {
+    const raw = locale === "en-US" ? p.descriptionEn || p.description : p.description;
+    return formatThirdPartyDescription(raw, isThirdPartyPlugin(p), locale, p.author);
+  };
 
   const list = plugins ?? [];
   const installedList = list.filter((p) => p.installed);
+  const visibleCommunityPlugins = useMemo(() => {
+    const knownKeys = new Set(list.map((p) => p.id.toLowerCase()));
+    return communityPlugins.filter((app) => {
+      if (app.installed) return false;
+      if (app.appSlug && knownKeys.has(app.appSlug.toLowerCase())) return false;
+      if (knownKeys.has(app.id.toLowerCase())) return false;
+      return true;
+    });
+  }, [communityPlugins, list]);
+  const botseatPluginsCount = list.length + visibleCommunityPlugins.length;
   const countByCategory = useMemo(() => {
     const counts = new Map<PluginCategoryId, number>();
     for (const p of plugins ?? []) {
@@ -447,6 +509,58 @@ export function PluginsView({
       <EmptyState icon={<Blocks strokeWidth={1.6} />} title={t(empty)} />
     );
 
+  const renderCommunityCard = (app: OnlineDirectoryApp) => {
+    const title = onlineAppTitle(app);
+    const desc = formatThirdPartyDescription(onlineAppDesc(app), true, locale);
+    return (
+      <div
+        key={app.id}
+        className="bs-plugin-card"
+        role="button"
+        tabIndex={0}
+        aria-label={title}
+        data-testid={`community-plugin-card-${app.id}`}
+        onClick={() => setOnlineSelected(app)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setOnlineSelected(app);
+          }
+        }}
+      >
+        <OnlineAppIcon app={app} thirdParty locale={locale} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
+              {title}
+            </span>
+          </div>
+          <p className="bs-plugin-desc">{desc}</p>
+          <div className="bs-plugin-meta">
+            <span>{t("pcThirdPartyDeclared")}</span>
+            <span aria-hidden="true">·</span>
+            <span>{onlineSourceLabel(app.source)}</span>
+          </div>
+        </div>
+        <div className="shrink-0 self-center">
+          <Button
+            size="xs"
+            variant="secondary"
+            pill
+            disabled={enterprisePaused}
+            onClick={(e) => {
+              e.stopPropagation();
+              setOnlineSelected(app);
+            }}
+          >
+            {t("pcInstall")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
   const renderSection = (title: string, items: PluginItem[], action?: ReactNode) =>
     items.length ? (
       <section className="bs-plugin-section" key={title}>
@@ -478,6 +592,9 @@ export function PluginsView({
       const found = list.filter((p) =>
         matches(p.name, p.nameEn, p.description, p.descriptionEn, p.id),
       );
+      const foundCommunity = visibleCommunityPlugins.filter((app) =>
+        matches(app.title, app.titleZh, app.description, app.descriptionZh, app.id, app.appSlug),
+      );
       const foundSkills = skills.filter((s) => matches(s.name, s.slug, s.description));
       const trimmedQ = query.trim();
       const jumpToOnlineSearch = () => {
@@ -488,8 +605,11 @@ export function PluginsView({
       };
       return (
         <>
-          {found.length ? (
-            <div className="bs-plugin-grid">{found.map(renderCard)}</div>
+          {found.length > 0 || foundCommunity.length > 0 ? (
+            <div className="bs-plugin-grid">
+              {found.map(renderCard)}
+              {foundCommunity.map(renderCommunityCard)}
+            </div>
           ) : (
             <EmptyState
               icon={<Blocks strokeWidth={1.6} />}
@@ -508,7 +628,7 @@ export function PluginsView({
               }
             />
           )}
-          {found.length > 0 && api?.getOnlineDirectory && (
+          {(found.length > 0 || foundCommunity.length > 0) && api?.getOnlineDirectory && (
             <div className="mt-4 flex justify-center">
               <Button
                 size="sm"
@@ -573,15 +693,32 @@ export function PluginsView({
     }
 
     if (view === "all") {
+      const officialList = list.filter((p) => !isThirdPartyPlugin(p));
+      const installedThirdParty = list.filter((p) => isThirdPartyPlugin(p));
       return (
         <>
           {PLUGIN_CATEGORIES.map((c) =>
             renderSection(
               t(c.label),
-              list.filter((p) => (p.category ?? "custom") === c.id),
+              officialList.filter((p) => (p.category ?? "custom") === c.id),
             ),
           )}
-          {list.length === 0 && (
+          {(installedThirdParty.length > 0 || visibleCommunityPlugins.length > 0) && (
+            <section
+              className="bs-plugin-section"
+              key="third-party"
+              data-testid="botseat-third-party-section"
+            >
+              <div className="bs-plugin-section-head">
+                <h3>{t("pcThirdPartySectionTitle")}</h3>
+              </div>
+              <div className="bs-plugin-grid">
+                {installedThirdParty.map(renderCard)}
+                {visibleCommunityPlugins.map(renderCommunityCard)}
+              </div>
+            </section>
+          )}
+          {botseatPluginsCount === 0 && (
             <EmptyState icon={<Blocks strokeWidth={1.6} />} title={t("pcEmptyCategory")} />
           )}
         </>
@@ -754,7 +891,8 @@ export function PluginsView({
             {onlineItems.map((app) => {
               const kind = onlineKindBadge(app.installKind);
               const title = onlineAppTitle(app);
-              const desc = onlineAppDesc(app);
+              const isThirdParty = app.source === "github_community";
+              const desc = formatThirdPartyDescription(onlineAppDesc(app), isThirdParty, locale);
               return (
                 <div
                   key={app.id}
@@ -771,7 +909,7 @@ export function PluginsView({
                     }
                   }}
                 >
-                  <OnlineAppIcon app={app} />
+                  <OnlineAppIcon app={app} thirdParty={isThirdParty} locale={locale} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">
@@ -1052,7 +1190,7 @@ export function PluginsView({
         />
         <div className="bs-plugin-rail-label">{t("pcNavBrowse")}</div>
         {navItem("featured", <Sparkles strokeWidth={1.75} />, t("pcNavFeatured"))}
-        {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), list.length)}
+        {navItem("all", <LayoutGrid strokeWidth={1.75} />, t("pcNavAll"), botseatPluginsCount)}
         {api?.getOnlineDirectory &&
           navItem(
             "explore",
@@ -1080,12 +1218,9 @@ export function PluginsView({
           installedList.length,
         )}
         {navItem("skills", <Wand2 strokeWidth={1.75} />, t("pcNavSkills"), skills.length)}
-        {(allowCustomSources ?? !isEnterprise) && api?.importPluginFiles ? (
-          <>
-            {navItem("develop", <Hammer strokeWidth={1.75} />, t("pcNavDevelop"))}
-            {navItem("sources", <Library strokeWidth={1.75} />, t("pcNavSources"))}
-          </>
-        ) : null}
+        {showDevelopPlugins && (allowCustomSources ?? !isEnterprise) && api?.importPluginFiles
+          ? navItem("develop", <Hammer strokeWidth={1.75} />, t("pcNavDevelop"))
+          : null}
         <div className="mt-auto pt-3">
           <button
             type="button"
@@ -1096,7 +1231,7 @@ export function PluginsView({
               setCustomMcpOpen(true);
             }}
           >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
             {t("pcAddCustomMcp")}
           </button>
         </div>
@@ -1220,6 +1355,9 @@ export function PluginsView({
             setOnlineItems((prev) =>
               prev.map((item) => (item.id === target.id ? { ...item, installed: true } : item)),
             );
+            setCommunityPlugins((prev) =>
+              prev.map((item) => (item.id === target.id ? { ...item, installed: true } : item)),
+            );
             setOnlineSelected(null);
             go("installed");
           }
@@ -1232,6 +1370,9 @@ export function PluginsView({
         bridge={bridge}
         locale={locale}
         busy={busy === "custom-mcp"}
+        allowCustomSources={allowCustomSources ?? !isEnterprise}
+        disabled={enterprisePaused}
+        onSourcesChanged={reload}
         onOpenChange={setCustomMcpOpen}
         onSubmitMcp={async (rawJson) => {
           if (!api) return;
@@ -1332,13 +1473,22 @@ function markStyle(hue: number, sat: number) {
   return { "--plg-hue": hue, "--plg-sat": `${sat}%` } as CSSProperties;
 }
 
-function PluginMark({ plugin, size }: { plugin: PluginItem; size?: "sm" | "md" | "lg" }) {
+function PluginMark({
+  plugin,
+  size,
+  locale = "zh-CN",
+}: {
+  plugin: PluginItem;
+  size?: "sm" | "md" | "lg";
+  locale?: Locale;
+}) {
   const meta = categoryMeta(plugin.category);
   const Icon = meta.icon;
   const logo = plugin.logoUrl || builtinPluginIcon(plugin.id);
   const [failed, setFailed] = useState<string | null>(null);
-  if (logo && logo !== failed) {
-    return (
+  const thirdParty = isThirdPartyPlugin(plugin);
+  const mark =
+    logo && logo !== failed ? (
       <span
         className="bs-plugin-mark"
         data-size={size ?? "md"}
@@ -1348,16 +1498,23 @@ function PluginMark({ plugin, size }: { plugin: PluginItem; size?: "sm" | "md" |
       >
         <img src={logo} alt="" draggable={false} onError={() => setFailed(logo)} />
       </span>
+    ) : (
+      <span
+        className="bs-plugin-mark"
+        data-size={size ?? "md"}
+        style={markStyle(meta.hue, meta.sat)}
+        aria-hidden="true"
+      >
+        <Icon strokeWidth={1.75} />
+      </span>
     );
-  }
+  if (!thirdParty) return mark;
   return (
-    <span
-      className="bs-plugin-mark"
-      data-size={size ?? "md"}
-      style={markStyle(meta.hue, meta.sat)}
-      aria-hidden="true"
-    >
-      <Icon strokeWidth={1.75} />
+    <span className="bs-plugin-mark-wrap">
+      {mark}
+      <span className="bs-plugin-third-party-badge" data-testid="third-party-logo-badge">
+        {translate(locale, "pcThirdPartyBadge")}
+      </span>
     </span>
   );
 }
@@ -1465,7 +1622,7 @@ function PluginCard({ plugin, name, description, locale, busy, disabled, onOpen,
         }
       }}
     >
-      <PluginMark plugin={plugin} />
+      <PluginMark plugin={plugin} locale={locale} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="truncate text-body-sm font-medium text-[var(--text-primary)]">{name}</span>
@@ -1521,7 +1678,7 @@ function FeaturedCard({ plugin, name, description, locale, busy, disabled, onOpe
       }}
     >
       <div className="flex items-start justify-between gap-2">
-        <PluginMark plugin={plugin} size="lg" />
+        <PluginMark plugin={plugin} size="lg" locale={locale} />
         <InstallAction
           plugin={plugin}
           locale={locale}
@@ -1562,7 +1719,7 @@ function InstalledRow({
   return (
     <div className="bs-settings-row">
       <button type="button" className="bs-plugin-row-main" onClick={onOpen}>
-        <PluginMark plugin={plugin} size="sm" />
+        <PluginMark plugin={plugin} size="sm" locale={locale} />
         <span className="min-w-0">
           <span className="block truncate text-body-sm font-medium text-[var(--text-primary)]">
             {name}
@@ -1770,7 +1927,7 @@ function PluginDetailPanel({
                   {/* Hero header (OutcomeGo-inspired wide layout) */}
                   <div className="bs-plugin-detail-hero">
                     <div className="flex items-start gap-4 min-w-0 flex-1">
-                      <PluginMark plugin={plugin} size="lg" />
+                      <PluginMark plugin={plugin} size="lg" locale={locale} />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="truncate text-h2 text-[var(--text-primary)]">{name}</h3>
@@ -2074,7 +2231,7 @@ function SkillEditorModal({
   );
 }
 
-type ConnectorTab = "mcp" | "openapi" | "pipedream" | "composio";
+type ConnectorTab = "sources" | "mcp" | "openapi" | "pipedream" | "composio";
 type OpenApiAuthTab = "none" | "bearer" | "api_key_header";
 
 const PIPEDREAM_GUIDE_LINKS = {
@@ -2094,6 +2251,9 @@ function CustomConnectorModal({
   bridge,
   locale,
   busy,
+  allowCustomSources = true,
+  disabled = false,
+  onSourcesChanged,
   onOpenChange,
   onSubmitMcp,
   onSubmitOpenApi,
@@ -2105,6 +2265,9 @@ function CustomConnectorModal({
   bridge?: HostBridge;
   locale: Locale;
   busy: boolean;
+  allowCustomSources?: boolean;
+  disabled?: boolean;
+  onSourcesChanged?: () => Promise<unknown> | void;
   onOpenChange: (open: boolean) => void;
   onSubmitMcp: (rawJson: string) => void;
   onSubmitOpenApi: (name: string, specText: string, options: OpenApiImportOptions) => void;
@@ -2113,7 +2276,10 @@ function CustomConnectorModal({
 }) {
   const t = (key: AppMessageKey) => translate(locale, key);
   const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
-  const [tab, setTab] = useState<ConnectorTab>("mcp");
+  const showSourcesTab = Boolean(allowCustomSources && api?.getPluginManagement);
+  const [tab, setTab] = useState<ConnectorTab>(showSourcesTab ? "sources" : "mcp");
+  const [sources, setSources] = useState<PluginSourceView[]>([]);
+  const [sourcesLoading, setSourcesLoading] = useState(false);
 
   // MCP fields (simple Name + URL by default; JSON mode optional)
   const [mcpJsonMode, setMcpJsonMode] = useState(false);
@@ -2174,9 +2340,22 @@ function CustomConnectorModal({
     setCompApiKey("");
   }, []);
 
+  const reloadSources = useCallback(async () => {
+    if (!api?.getPluginManagement) return;
+    setSourcesLoading(true);
+    try {
+      const mgmt = await api.getPluginManagement();
+      setSources(mgmt.sources ?? []);
+    } catch {
+      // Keep previous list on transient error
+    } finally {
+      setSourcesLoading(false);
+    }
+  }, [api]);
+
   useEffect(() => {
     if (!open) return;
-    setTab("mcp");
+    setTab(showSourcesTab ? "sources" : "mcp");
     setMcpJsonMode(false);
     setMcpName("");
     setMcpUrl("");
@@ -2200,6 +2379,9 @@ function CustomConnectorModal({
     setCompGuideOpen(false);
 
     let cancelled = false;
+    if (showSourcesTab) {
+      void reloadSources();
+    }
     if (api?.getManagedCatalogConfig) {
       void api
         .getManagedCatalogConfig()
@@ -2213,7 +2395,7 @@ function CustomConnectorModal({
     return () => {
       cancelled = true;
     };
-  }, [open, api, applyManagedConfig]);
+  }, [open, api, applyManagedConfig, showSourcesTab, reloadSources]);
 
   const pdConfigured = Boolean(managedCfg?.pipedream.configured);
   const compConfigured = Boolean(managedCfg?.composio.configured);
@@ -2362,6 +2544,7 @@ function CustomConnectorModal({
   })();
 
   const tabTipText = (() => {
+    if (tab === "sources") return t("pcSourcesTip");
     if (tab === "mcp") return t("pcMcpTip");
     if (tab === "openapi") return t("pcOpenApiTip");
     if (tab === "pipedream") {
@@ -2400,24 +2583,30 @@ function CustomConnectorModal({
       open={open}
       onOpenChange={onOpenChange}
       title={t("pcAddCustomMcp")}
-      icon={<Blocks strokeWidth={1.75} />}
-      size="md"
+      icon={<SlidersHorizontal strokeWidth={1.75} />}
+      size={tab === "sources" ? "lg" : "md"}
       closeLabel={t("close")}
       footer={
-        <>
+        tab === "sources" ? (
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-            {t("cancel")}
+            {t("close")}
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            loading={busy}
-            disabled={!canSubmit}
-            onClick={handleSubmit}
-          >
-            {submitLabel}
-          </Button>
-        </>
+        ) : (
+          <>
+            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              {t("cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={busy}
+              disabled={!canSubmit}
+              onClick={handleSubmit}
+            >
+              {submitLabel}
+            </Button>
+          </>
+        )
       }
     >
       <div className="space-y-3.5">
@@ -2430,6 +2619,9 @@ function CustomConnectorModal({
               setTab(next);
             }}
             options={[
+              ...(showSourcesTab
+                ? [{ value: "sources" as const, label: t("pcConnectorTabSources") }]
+                : []),
               { value: "mcp", label: t("pcConnectorTabMcp") },
               { value: "openapi", label: t("pcConnectorTabOpenApi") },
               { value: "pipedream", label: t("pcConnectorTabPipedream") },
@@ -2446,6 +2638,27 @@ function CustomConnectorModal({
             </button>
           </Tooltip>
         </div>
+
+        {tab === "sources" && (
+          <div className="max-h-[60vh] overflow-y-auto pr-1">
+            {sourcesLoading && sources.length === 0 ? (
+              <div className="flex justify-center py-8">
+                <Spinner size={18} />
+              </div>
+            ) : (
+              <PluginSourcesPanel
+                api={api}
+                locale={locale}
+                sources={sources}
+                disabled={disabled}
+                onChanged={async () => {
+                  await reloadSources();
+                  await onSourcesChanged?.();
+                }}
+              />
+            )}
+          </div>
+        )}
 
         {tab === "mcp" && (
           <div className="space-y-3">
@@ -2911,27 +3124,38 @@ function onlineAppHue(id: string): number {
 function OnlineAppIcon({
   app,
   size = "md",
+  thirdParty = false,
+  locale = "zh-CN",
 }: {
   app: OnlineDirectoryApp;
   size?: "sm" | "md" | "lg";
+  thirdParty?: boolean;
+  locale?: Locale;
 }) {
   const [failed, setFailed] = useState(false);
-  if (app.iconUrl && !failed) {
-    return (
+  const initial = (app.title.trim()[0] || "A").toUpperCase();
+  const mark =
+    app.iconUrl && !failed ? (
       <span className="bs-plugin-mark" data-size={size} data-logo="true" aria-hidden="true">
         <img src={app.iconUrl} alt="" draggable={false} onError={() => setFailed(true)} />
       </span>
+    ) : (
+      <span
+        className="bs-plugin-mark text-body-sm font-semibold"
+        data-size={size}
+        style={markStyle(onlineAppHue(app.id), 68)}
+        aria-hidden="true"
+      >
+        {initial}
+      </span>
     );
-  }
-  const initial = (app.title.trim()[0] || "A").toUpperCase();
+  if (!thirdParty) return mark;
   return (
-    <span
-      className="bs-plugin-mark text-body-sm font-semibold"
-      data-size={size}
-      style={markStyle(onlineAppHue(app.id), 68)}
-      aria-hidden="true"
-    >
-      {initial}
+    <span className="bs-plugin-mark-wrap">
+      {mark}
+      <span className="bs-plugin-third-party-badge" data-testid="third-party-logo-badge">
+        {translate(locale, "pcThirdPartyBadge")}
+      </span>
     </span>
   );
 }
@@ -3130,8 +3354,12 @@ function OnlineAppInstallModal({
   const showSetup = !app.installed && !detailLoading && !detailError;
 
   const displayTitle = locale === "zh-CN" ? app.titleZh || app.title : app.title;
-  const displayDesc =
-    locale === "zh-CN" ? app.descriptionZh || app.description : app.description || app.descriptionZh;
+  const isThirdPartyApp = app.source === "github_community";
+  const displayDesc = formatThirdPartyDescription(
+    locale === "zh-CN" ? app.descriptionZh || app.description : app.description || app.descriptionZh || "",
+    isThirdPartyApp,
+    locale,
+  );
 
   const sourceLabel =
     app.source === "pipedream"
@@ -3232,7 +3460,7 @@ function OnlineAppInstallModal({
             <div className="bs-plugin-detail-inner">
               <div className="bs-plugin-detail-hero">
                 <div className="flex items-start gap-4 min-w-0 flex-1">
-                  <OnlineAppIcon app={app} size="lg" />
+                  <OnlineAppIcon app={app} size="lg" thirdParty={isThirdPartyApp} locale={locale} />
                   <div className="min-w-0 flex-1">
                     <h3 className="truncate text-h2 text-[var(--text-primary)]">{displayTitle}</h3>
                     <div className="bs-detail-subline">

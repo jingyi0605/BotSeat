@@ -3055,6 +3055,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     q?: string;
     cursor?: string;
     limit?: number;
+    source?: string;
   }): Promise<OnlineDirectoryPage> {
     const installedIds = new Set(this.pluginCenter.plugins.map((p) => p.id));
     const catalog: OnlineDirectoryApp[] = [
@@ -3201,9 +3202,19 @@ export class DemoWorkspaceApi implements WorkspaceApi {
         needsDetail: true,
       },
     ];
+    const filteredGithub = githubCommunity.filter(matches);
+    if (params?.source === "github_community") {
+      return {
+        items: filteredGithub,
+        nextCursor: null,
+        hasMore: false,
+        sources: ["github_community"],
+        failedSources: [],
+      };
+    }
     const registryItems = hasCjk ? [] : catalog.filter(matches);
     const items = [
-      ...githubCommunity.filter(matches),
+      ...filteredGithub,
       ...registryItems,
       ...modelscope.filter(matches),
       ...managed,
