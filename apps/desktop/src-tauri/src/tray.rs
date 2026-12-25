@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -45,6 +45,7 @@ pub struct TrayMenuItemSpec {
 
 pub struct TrayController {
     is_quitting: AtomicBool,
+    refresh_gen: AtomicU64,
     last_mode: Mutex<TrayMode>,
     last_autostart: Mutex<TrayAutostartInfo>,
 }
@@ -53,6 +54,7 @@ impl Default for TrayController {
     fn default() -> Self {
         Self {
             is_quitting: AtomicBool::new(false),
+            refresh_gen: AtomicU64::new(0),
             last_mode: Mutex::new(TrayMode::Remote),
             last_autostart: Mutex::new(TrayAutostartInfo::default()),
         }
@@ -60,6 +62,14 @@ impl Default for TrayController {
 }
 
 impl TrayController {
+    pub fn begin_refresh(&self) -> u64 {
+        self.refresh_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_current_refresh(&self, generation: u64) -> bool {
+        self.refresh_gen.load(Ordering::SeqCst) == generation
+    }
+
     pub fn mark_quitting(&self) {
         self.is_quitting.store(true, Ordering::SeqCst);
     }
@@ -112,11 +122,14 @@ pub fn parse_stack_state_to_tray_mode(json: Option<&serde_json::Value>) -> TrayM
     }
 }
 
-/// Pure deterministic menu layout builder for all tray states, autostart capability, and locales.
+/// Pure deterministic menu layout builder for all tray states, autostart capability, locales,
+/// quit behavior (`stop_service_on_quit`), and active operation busy gating (Req 6.3).
 pub fn build_tray_menu_spec(
     mode: TrayMode,
     autostart: TrayAutostartInfo,
     locale: &str,
+    stop_service_on_quit: bool,
+    busy: bool,
 ) -> Vec<TrayMenuItemSpec> {
     let zh = !locale.eq_ignore_ascii_case("en-US");
     let mut items = vec![TrayMenuItemSpec {
@@ -191,7 +204,7 @@ pub fn build_tray_menu_spec(
                         "Start Local Server"
                     }
                     .to_string(),
-                    enabled: true,
+                    enabled: !busy,
                     separator: false,
                 });
             } else {
@@ -203,7 +216,7 @@ pub fn build_tray_menu_spec(
                         "Restart Local Server"
                     }
                     .to_string(),
-                    enabled: true,
+                    enabled: !busy,
                     separator: false,
                 });
                 items.push(TrayMenuItemSpec {
@@ -214,7 +227,7 @@ pub fn build_tray_menu_spec(
                         "Stop Local Server"
                     }
                     .to_string(),
-                    enabled: true,
+                    enabled: !busy,
                     separator: false,
                 });
             }
@@ -239,7 +252,7 @@ pub fn build_tray_menu_spec(
             items.push(TrayMenuItemSpec {
                 id: "tray:toggle-autostart",
                 label: autostart_label.to_string(),
-                enabled: autostart.supported,
+                enabled: autostart.supported && !busy,
                 separator: false,
             });
 
@@ -274,9 +287,22 @@ pub fn build_tray_menu_spec(
         enabled: false,
         separator: true,
     });
+    let quit_label = if mode == TrayMode::Remote {
+        if zh { "退出 BotSeat" } else { "Quit BotSeat" }
+    } else if stop_service_on_quit {
+        if zh {
+            "退出并停止本地服务"
+        } else {
+            "Quit & Stop Local Server"
+        }
+    } else if zh {
+        "退出 BotSeat（后台保持服务运行）"
+    } else {
+        "Quit BotSeat (Keep Server Running)"
+    };
     items.push(TrayMenuItemSpec {
         id: "tray:quit",
-        label: if zh { "退出 BotSeat" } else { "Quit BotSeat" }.to_string(),
+        label: quit_label.to_string(),
         enabled: true,
         separator: false,
     });
@@ -289,9 +315,11 @@ fn build_native_tray_menu(
     mode: TrayMode,
     autostart: TrayAutostartInfo,
     locale: &str,
+    stop_service_on_quit: bool,
+    busy: bool,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let mut builder = MenuBuilder::new(app);
-    for item in build_tray_menu_spec(mode, autostart, locale) {
+    for item in build_tray_menu_spec(mode, autostart, locale, stop_service_on_quit, busy) {
         if item.separator {
             let sep = PredefinedMenuItem::separator(app)?;
             builder = builder.item(&sep);
@@ -335,27 +363,37 @@ fn create_macos_monochrome_template_icon() -> Image<'static> {
 }
 
 pub fn init_system_tray(app: &AppHandle) {
-    let locale = app
+    let (locale, stop_on_quit) = app
         .try_state::<PrefsStore>()
-        .map(|p| p.get().locale)
-        .unwrap_or_else(|| "zh-CN".to_string());
-    let initial_mode = app
+        .map(|p| {
+            let cfg = p.get();
+            (cfg.locale, cfg.stop_service_on_quit)
+        })
+        .unwrap_or_else(|| ("zh-CN".to_string(), false));
+    let (initial_mode, busy) = app
         .try_state::<LocalDeployManager>()
         .map(|m| {
-            if m.load_meta().installed {
+            let mode = if m.load_meta().installed {
                 TrayMode::LocalStopped
             } else {
                 TrayMode::Remote
-            }
+            };
+            (mode, m.is_busy())
         })
-        .unwrap_or(TrayMode::Remote);
+        .unwrap_or((TrayMode::Remote, false));
 
     if let Some(ctrl) = app.try_state::<TrayController>() {
         ctrl.set_mode(initial_mode);
     }
 
-    let Ok(menu) = build_native_tray_menu(app, initial_mode, TrayAutostartInfo::default(), &locale)
-    else {
+    let Ok(menu) = build_native_tray_menu(
+        app,
+        initial_mode,
+        TrayAutostartInfo::default(),
+        &locale,
+        stop_on_quit,
+        busy,
+    ) else {
         tracing::warn!("Failed to build initial system tray menu");
         return;
     };
@@ -458,19 +496,36 @@ fn install_windows_shutdown_hook(app: &AppHandle) {
 }
 
 /// Refreshes tray state asynchronously (status + autostart) without blocking UI interactions.
+/// Uses a monotonic generation counter so a slower, stale refresh never overwrites newer state.
 pub fn schedule_tray_refresh(app: AppHandle) {
+    let generation = app
+        .try_state::<TrayController>()
+        .map(|c| c.begin_refresh())
+        .unwrap_or(0);
     tauri::async_runtime::spawn(async move {
         let (mode, autostart) = detect_tray_state(&app).await;
         if let Some(ctrl) = app.try_state::<TrayController>() {
+            if generation != 0 && !ctrl.is_current_refresh(generation) {
+                return;
+            }
             ctrl.set_mode(mode);
             ctrl.set_autostart(autostart);
         }
-        let locale = app
+        let (locale, stop_on_quit) = app
             .try_state::<PrefsStore>()
-            .map(|p| p.get().locale)
-            .unwrap_or_else(|| "zh-CN".to_string());
+            .map(|p| {
+                let cfg = p.get();
+                (cfg.locale, cfg.stop_service_on_quit)
+            })
+            .unwrap_or_else(|| ("zh-CN".to_string(), false));
+        let busy = app
+            .try_state::<LocalDeployManager>()
+            .map(|m| m.is_busy())
+            .unwrap_or(false);
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
-            if let Ok(menu) = build_native_tray_menu(&app, mode, autostart, &locale) {
+            if let Ok(menu) =
+                build_native_tray_menu(&app, mode, autostart, &locale, stop_on_quit, busy)
+            {
                 let _ = tray.set_menu(Some(menu));
             }
         }
@@ -601,18 +656,18 @@ fn open_logs_directory(app: &AppHandle) {
     let _ = std::fs::create_dir_all(&dir);
     let dir_str = dir.to_string_lossy().into_owned();
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&dir_str).spawn();
-    }
+    let spawned = std::process::Command::new("open").arg(&dir_str).spawn();
     #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(&dir_str)
-            .spawn();
-    }
+    let spawned = std::process::Command::new("explorer.exe")
+        .arg(&dir_str)
+        .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&dir_str).spawn();
+    let spawned = std::process::Command::new("xdg-open").arg(&dir_str).spawn();
+
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 
@@ -647,6 +702,7 @@ pub fn handle_tray_menu_action(app: &AppHandle, id: &str) -> bool {
             tauri::async_runtime::spawn(async move {
                 if let Some(mgr) = app_clone.try_state::<LocalDeployManager>() {
                     if let Ok(_guard) = mgr.try_acquire_mutation_lock() {
+                        schedule_tray_refresh(app_clone.clone());
                         let _ = mgr
                             .run_cli(
                                 &[
@@ -675,6 +731,7 @@ pub fn handle_tray_menu_action(app: &AppHandle, id: &str) -> bool {
             tauri::async_runtime::spawn(async move {
                 if let Some(mgr) = app_clone.try_state::<LocalDeployManager>() {
                     if let Ok(_guard) = mgr.try_acquire_mutation_lock() {
+                        schedule_tray_refresh(app_clone.clone());
                         let args = match action.as_str() {
                             "start" => vec!["start".to_string()],
                             "stop" => vec!["stop".to_string()],
@@ -781,20 +838,68 @@ mod tests {
             enabled: false,
         };
 
-        let running_zh = build_tray_menu_spec(TrayMode::LocalRunning, managed_auto, "zh-CN");
+        let running_zh =
+            build_tray_menu_spec(TrayMode::LocalRunning, managed_auto, "zh-CN", false, false);
         assert!(
             running_zh
                 .iter()
                 .any(|i| i.id == "tray:toggle-autostart" && i.enabled)
         );
         assert!(running_zh.iter().any(|i| i.id == "tray:open-log-dir"));
+        assert!(
+            running_zh
+                .iter()
+                .any(|i| i.id == "tray:quit" && i.label.contains("保持服务运行"))
+        );
 
-        let running_ext = build_tray_menu_spec(TrayMode::LocalRunning, ext_auto, "en-US");
+        let running_stop_on_quit =
+            build_tray_menu_spec(TrayMode::LocalRunning, managed_auto, "en-US", true, false);
+        assert!(
+            running_stop_on_quit
+                .iter()
+                .any(|i| i.id == "tray:quit" && i.label.contains("Stop Local Server"))
+        );
+
+        let running_ext =
+            build_tray_menu_spec(TrayMode::LocalRunning, ext_auto, "en-US", false, false);
         assert!(
             running_ext
                 .iter()
                 .any(|i| i.id == "tray:toggle-autostart" && !i.enabled)
         );
+
+        // Busy state disables start/stop/restart/autostart while keeping show/quit enabled
+        let busy_running =
+            build_tray_menu_spec(TrayMode::LocalRunning, managed_auto, "en-US", false, true);
+        assert!(
+            busy_running
+                .iter()
+                .any(|i| i.id == "tray:stop" && !i.enabled)
+        );
+        assert!(
+            busy_running
+                .iter()
+                .any(|i| i.id == "tray:restart" && !i.enabled)
+        );
+        assert!(
+            busy_running
+                .iter()
+                .any(|i| i.id == "tray:toggle-autostart" && !i.enabled)
+        );
+        let busy_stopped =
+            build_tray_menu_spec(TrayMode::LocalStopped, managed_auto, "en-US", false, true);
+        assert!(
+            busy_stopped
+                .iter()
+                .any(|i| i.id == "tray:start" && !i.enabled)
+        );
+
+        // Monotonic refresh generation rejects stale refresh overwrites
+        let ctrl = TrayController::default();
+        let g1 = ctrl.begin_refresh();
+        let g2 = ctrl.begin_refresh();
+        assert!(!ctrl.is_current_refresh(g1));
+        assert!(ctrl.is_current_refresh(g2));
     }
 
     #[test]

@@ -1,16 +1,17 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { RefreshCw, WifiOff } from "lucide-react";
 import { Button } from "../components/ui/Button";
+import { ChunkErrorBoundary, lazyWithRetry } from "../components/ui/ChunkErrorBoundary";
 import { Spinner } from "../components/ui/Spinner";
 import { translate } from "../i18n";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
 import { SignInFlow } from "./SignInFlow";
 
-const LazyOnboardingGate = lazy(() =>
+const LazyOnboardingGate = lazyWithRetry(() =>
   import("../features/onboarding").then((m) => ({ default: m.OnboardingGate })),
 );
-const LazyWorkspaceShell = lazy(() =>
+const LazyWorkspaceShell = lazyWithRetry(() =>
   import("./WorkspaceShell").then((m) => ({ default: m.WorkspaceShell })),
 );
 
@@ -127,16 +128,18 @@ export function AuthGate(props: AuthGateProps) {
   }
 
   return (
-    <Suspense fallback={loadingFallback}>
-      <LazyOnboardingGate
-        locale={props.locale}
-        appearance={props.appearance}
-        desktopHost={props.desktopHost}
-        onChangeLocale={props.onChangeLocale}
-        onChangeAppearance={props.onChangeAppearance}
-      >
-        <LazyWorkspaceShell {...props} />
-      </LazyOnboardingGate>
-    </Suspense>
+    <ChunkErrorBoundary locale={props.locale}>
+      <Suspense fallback={loadingFallback}>
+        <LazyOnboardingGate
+          locale={props.locale}
+          appearance={props.appearance}
+          desktopHost={props.desktopHost}
+          onChangeLocale={props.onChangeLocale}
+          onChangeAppearance={props.onChangeAppearance}
+        >
+          <LazyWorkspaceShell {...props} />
+        </LazyOnboardingGate>
+      </Suspense>
+    </ChunkErrorBoundary>
   );
 }

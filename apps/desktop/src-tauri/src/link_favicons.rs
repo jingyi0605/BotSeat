@@ -15,11 +15,21 @@ use crate::error::{DesktopError, DesktopResult};
 use crate::window::ensure_main_window;
 
 pub const MAX_FAVICON_BYTES: usize = 256 * 1024;
+pub const MAX_HTML_DISCOVERY_BYTES: usize = 128 * 1024;
 pub const MAX_REDIRECTS: usize = 3;
 pub const FETCH_TIMEOUT_SECS: u64 = 5;
 pub const CACHE_TTL_SECS: u64 = 24 * 3600;
+pub const NEGATIVE_CACHE_TTL_SECS: u64 = 15 * 60;
 
 const DIRECT_ICON_EXTENSIONS: &[&str] = &[".ico", ".png", ".svg", ".webp", ".jpg", ".jpeg", ".gif"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FaviconNegativeCacheMeta {
+    fetched_at_secs: u64,
+    error_code: String,
+    error_message: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -352,30 +362,142 @@ async fn resolve_and_validate_addr(
     Ok((host, addrs[0]))
 }
 
-/// Core SSRF-hardened favicon fetcher (`link-favicons`, `FP-100`).
-/// Validates DNS + IP on initial request AND every manual redirect hop (`<= 3`),
-/// disables ambient HTTP proxies (`.no_proxy()`) so DNS pinning cannot be bypassed,
-/// caps response body at 256 KiB and timeout at 5 s, and caches validated images on disk.
-pub async fn fetch_favicon_with_policy(
-    raw_page_or_icon_url: &str,
-    cache_dir: &Path,
-    allow_initial_loopback_for_test: bool,
-) -> DesktopResult<FaviconResult> {
-    let initial_url =
-        validate_public_http_url(raw_page_or_icon_url, allow_initial_loopback_for_test)?;
-    let origin_host = initial_url
-        .host_str()
-        .ok_or_else(|| DesktopError::invalid_input("Missing host"))?
-        .to_ascii_lowercase();
+/// Extracts the first `<link rel="...icon..." href="...">` URL from an HTML document.
+pub fn extract_html_icon_href(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<link") {
+        let start = cursor + rel_start;
+        let after = start + 5;
+        if after >= html.len() {
+            break;
+        }
+        let next_byte = html.as_bytes()[after];
+        if !next_byte.is_ascii_whitespace() && next_byte != b'>' {
+            cursor = after;
+            continue;
+        }
+        let Some(rel_end) = html[after..].find('>') else {
+            break;
+        };
+        let tag_body = &html[after..after + rel_end];
+        cursor = after + rel_end + 1;
 
-    let mut current_url = resolve_favicon_target_url(&initial_url);
-    let cache_key = cache_key_for_url(&current_url);
-
-    if let Some(cached) = read_valid_cache(cache_dir, &cache_key) {
-        return Ok(cached);
+        let rel_val = extract_html_attr(tag_body, "rel")?;
+        let is_icon = rel_val.split_whitespace().any(|tok| {
+            tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("apple-touch-icon")
+        });
+        if !is_icon {
+            continue;
+        }
+        if let Some(href) = extract_html_attr(tag_body, "href") {
+            let cleaned = href.trim().replace("&amp;", "&");
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
     }
+    None
+}
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(FETCH_TIMEOUT_SECS);
+fn extract_html_attr(tag_body: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag_body[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let v = &tag_body[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(v.to_string())
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                Some(tag_body[val_start..i].to_string())
+            }
+        } else {
+            None
+        };
+
+        if name.eq_ignore_ascii_case(attr_name) {
+            return value;
+        }
+    }
+    None
+}
+
+fn read_valid_negative_cache(cache_dir: &Path, key: &str) -> Option<DesktopError> {
+    let path = cache_dir.join(format!("{key}.miss.json"));
+    let meta: FaviconNegativeCacheMeta =
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    if now_secs().saturating_sub(meta.fetched_at_secs) > NEGATIVE_CACHE_TTL_SECS {
+        return None;
+    }
+    let code: &'static str = match meta.error_code.as_str() {
+        "FAVICON_HTTP_ERROR" => "FAVICON_HTTP_ERROR",
+        "FAVICON_FETCH_FAILED" => "FAVICON_FETCH_FAILED",
+        "FAVICON_TIMEOUT" => "FAVICON_TIMEOUT",
+        "FAVICON_TOO_LARGE" => "FAVICON_TOO_LARGE",
+        "UNSUPPORTED_FAVICON_MIME" => "UNSUPPORTED_FAVICON_MIME",
+        "UNSAFE_FAVICON_SVG" => "UNSAFE_FAVICON_SVG",
+        "TOO_MANY_REDIRECTS" => "TOO_MANY_REDIRECTS",
+        "DNS_ERROR" => "DNS_ERROR",
+        _ => "FAVICON_FETCH_FAILED",
+    };
+    Some(DesktopError::new(code, meta.error_message))
+}
+
+fn write_negative_cache(cache_dir: &Path, key: &str, err: &DesktopError) {
+    let _ = fs::create_dir_all(cache_dir);
+    let meta = FaviconNegativeCacheMeta {
+        fetched_at_secs: now_secs(),
+        error_code: err.code.to_string(),
+        error_message: err.message.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&meta) {
+        let path = cache_dir.join(format!("{key}.miss.json"));
+        let tmp = cache_dir.join(format!("{key}.miss.json.next"));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+async fn fetch_guarded_bytes(
+    start_url: &Url,
+    allow_initial_loopback_for_test: bool,
+    deadline: tokio::time::Instant,
+    max_bytes: usize,
+) -> DesktopResult<(Url, String, Vec<u8>)> {
+    let mut current_url = start_url.clone();
 
     for hop in 0..=MAX_REDIRECTS {
         let allow_loopback = allow_initial_loopback_for_test && hop == 0;
@@ -428,10 +550,10 @@ pub async fn fetch_favicon_with_policy(
         }
 
         if let Some(len) = resp.content_length() {
-            if len as usize > MAX_FAVICON_BYTES {
+            if len as usize > max_bytes {
                 return Err(DesktopError::new(
                     "FAVICON_TOO_LARGE",
-                    "Favicon exceeds 256 KiB size limit",
+                    "Favicon exceeds size limit",
                 ));
             }
         }
@@ -452,37 +574,134 @@ pub async fn fetch_favicon_with_policy(
             let chunk = chunk.map_err(|e| {
                 DesktopError::new("FAVICON_FETCH_FAILED", format!("Stream error: {e}"))
             })?;
-            if bytes.len() + chunk.len() > MAX_FAVICON_BYTES {
+            if bytes.len() + chunk.len() > max_bytes {
                 return Err(DesktopError::new(
                     "FAVICON_TOO_LARGE",
-                    "Favicon exceeds 256 KiB size limit",
+                    "Favicon exceeds size limit",
                 ));
             }
             bytes.extend_from_slice(&chunk);
         }
 
-        let (canonical_mime, ext) = validate_favicon_payload(&content_type, &bytes)?;
-        let cache_path = write_cache_atomic(
-            cache_dir,
-            &cache_key,
-            &origin_host,
-            &canonical_mime,
-            ext,
-            &bytes,
-        )?;
-        return Ok(FaviconResult {
-            host: origin_host,
-            mime_type: canonical_mime,
-            cache_path: cache_path.to_string_lossy().into_owned(),
-            from_cache: false,
-            byte_size: bytes.len(),
-        });
+        return Ok((current_url, content_type, bytes));
     }
 
     Err(DesktopError::new(
         "TOO_MANY_REDIRECTS",
         "Favicon fetch exceeded maximum 3 redirects",
     ))
+}
+
+/// Core SSRF-hardened favicon fetcher (`link-favicons`, `FP-100`).
+/// Validates DNS + IP on initial request AND every manual redirect hop (`<= 3`),
+/// disables ambient HTTP proxies (`.no_proxy()`) so DNS pinning cannot be bypassed,
+/// falls back to HTML `<link rel="icon">` discovery under the exact same SSRF guards,
+/// caps response body at 256 KiB and timeout at 5 s, and caches both hits (24h) and misses (15m).
+pub async fn fetch_favicon_with_policy(
+    raw_page_or_icon_url: &str,
+    cache_dir: &Path,
+    allow_initial_loopback_for_test: bool,
+) -> DesktopResult<FaviconResult> {
+    let initial_url =
+        validate_public_http_url(raw_page_or_icon_url, allow_initial_loopback_for_test)?;
+    let origin_host = initial_url
+        .host_str()
+        .ok_or_else(|| DesktopError::invalid_input("Missing host"))?
+        .to_ascii_lowercase();
+
+    let primary_target = resolve_favicon_target_url(&initial_url);
+    let is_direct_icon = primary_target == initial_url;
+    let cache_key = cache_key_for_url(&primary_target);
+
+    if let Some(cached) = read_valid_cache(cache_dir, &cache_key) {
+        return Ok(cached);
+    }
+    if let Some(cached_err) = read_valid_negative_cache(cache_dir, &cache_key) {
+        return Err(cached_err);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(FETCH_TIMEOUT_SECS);
+
+    let primary_attempt = fetch_guarded_bytes(
+        &primary_target,
+        allow_initial_loopback_for_test,
+        deadline,
+        MAX_FAVICON_BYTES,
+    )
+    .await
+    .and_then(|(_, ct, bytes)| {
+        let (canonical_mime, ext) = validate_favicon_payload(&ct, &bytes)?;
+        Ok((canonical_mime, ext, bytes))
+    });
+
+    let resolved = match primary_attempt {
+        Ok(ok) => Ok(ok),
+        Err(err) if err.code == "SSRF_BLOCKED" || is_direct_icon => Err(err),
+        Err(primary_err) => {
+            // Fall back to HTML `<link rel="icon">` discovery under the exact same SSRF guards.
+            match fetch_guarded_bytes(
+                &initial_url,
+                allow_initial_loopback_for_test,
+                deadline,
+                MAX_HTML_DISCOVERY_BYTES,
+            )
+            .await
+            {
+                Ok((final_page_url, _page_ct, page_bytes)) => {
+                    let html = String::from_utf8_lossy(&page_bytes);
+                    if let Some(href) = extract_html_icon_href(&html) {
+                        match final_page_url.join(&href) {
+                            Ok(icon_url) => fetch_guarded_bytes(
+                                &icon_url,
+                                allow_initial_loopback_for_test,
+                                deadline,
+                                MAX_FAVICON_BYTES,
+                            )
+                            .await
+                            .and_then(|(_, ct, bytes)| {
+                                let (canonical_mime, ext) = validate_favicon_payload(&ct, &bytes)?;
+                                Ok((canonical_mime, ext, bytes))
+                            }),
+                            Err(e) => Err(DesktopError::new(
+                                "SSRF_BLOCKED",
+                                format!("Invalid discovered icon URL: {e}"),
+                            )),
+                        }
+                    } else {
+                        Err(primary_err)
+                    }
+                }
+                Err(html_err) if html_err.code == "SSRF_BLOCKED" => Err(html_err),
+                Err(_) => Err(primary_err),
+            }
+        }
+    };
+
+    match resolved {
+        Ok((canonical_mime, ext, bytes)) => {
+            let cache_path = write_cache_atomic(
+                cache_dir,
+                &cache_key,
+                &origin_host,
+                &canonical_mime,
+                ext,
+                &bytes,
+            )?;
+            Ok(FaviconResult {
+                host: origin_host,
+                mime_type: canonical_mime,
+                cache_path: cache_path.to_string_lossy().into_owned(),
+                from_cache: false,
+                byte_size: bytes.len(),
+            })
+        }
+        Err(err) => {
+            if err.code != "SSRF_BLOCKED" {
+                write_negative_cache(cache_dir, &cache_key, &err);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -621,5 +840,117 @@ mod tests {
         .await
         .unwrap();
         assert!(second.from_cache);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_html_link_icon_blocks_ssrf_href_and_caches_negative_misses() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let png_clone = png_bytes.clone();
+        let miss_hits = Arc::new(AtomicUsize::new(0));
+        let miss_hits_srv = miss_hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let png = png_clone.clone();
+                let misses = miss_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /favicon.ico") {
+                        misses.fetch_add(1, Ordering::SeqCst);
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if req.starts_with("GET /app") {
+                        let html = r#"<html><head><link rel="shortcut icon" href="/brand/icon.png"></head></html>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /brand/icon.png") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(&png).await;
+                    } else if req.starts_with("GET /evil-page") {
+                        let html = r#"<html><head><link rel="icon" href="http://169.254.169.254/latest/meta-data"></head></html>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        // 1. `<link rel="shortcut icon">` fallback succeeds when `/favicon.ico` returns 404
+        let cache1 = tempdir().unwrap();
+        let discovered =
+            fetch_favicon_with_policy(&format!("http://127.0.0.1:{port}/app"), cache1.path(), true)
+                .await
+                .unwrap();
+        assert_eq!(discovered.mime_type, "image/png");
+        assert!(!discovered.from_cache);
+
+        // 2. Discovered `<link rel="icon">` pointing to cloud metadata IP is blocked by SSRF guard
+        let cache2 = tempdir().unwrap();
+        let ssrf_err = fetch_favicon_with_policy(
+            &format!("http://127.0.0.1:{port}/evil-page"),
+            cache2.path(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ssrf_err.code, "SSRF_BLOCKED");
+
+        // 3. Negative-result TTL cache prevents hammering dead host on subsequent requests
+        let cache3 = tempdir().unwrap();
+        let before = miss_hits.load(Ordering::SeqCst);
+        let err1 = fetch_favicon_with_policy(
+            &format!("http://127.0.0.1:{port}/dead-page"),
+            cache3.path(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err1.code, "FAVICON_HTTP_ERROR");
+        let after_first = miss_hits.load(Ordering::SeqCst);
+        assert_eq!(after_first, before + 1);
+
+        let err2 = fetch_favicon_with_policy(
+            &format!("http://127.0.0.1:{port}/dead-page"),
+            cache3.path(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2.code, "FAVICON_HTTP_ERROR");
+        assert_eq!(
+            miss_hits.load(Ordering::SeqCst),
+            after_first,
+            "second fetch must hit negative TTL cache without touching network"
+        );
     }
 }

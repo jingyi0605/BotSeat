@@ -1,0 +1,12 @@
+PASS [1]: Ephemeral PG17 + botseat-daemon startup — PG17:55888, daemon:55896
+PASS [2]: Task 6.1 web_static caching, HEAD, gzip & ETag/304 — GET / no-cache, /assets/main-D4envxhQ.js immutable+gzip+304
+PASS [3]: Task 6.1 web_static security isolation — desktop overlay HTMLs, manifest.json & path traversal all 404 + no-store + nosniff
+PASS [4]: Task 6.1 effectiveOrigin anti-spoofing (login + sign-out) — forged login & cross-site sign-out rejected 403 invalid_origin; same-origin login 200
+PASS [5]: Task 5.3 Desktop OAuth loopback -> server PKCE exchange (C3) — POST /authenticate (unified state + S256) -> 127.0.0.1:55930/callback -> POST /authenticate/callback -> status=ready
+PASS [6]: Task 6.2 Hosted Web address-free login & localStorage token — direct sign-in form on http://127.0.0.1:55896, token len=43, uuid=c5c9f8bd...
+PASS [7]: Task 6.2 & FP-085 Real PDF upload + clientId idempotency — PDF sha256=98c078927031, 2x POST -> 1 persisted message
+PASS [8]: Task 6.2 & FP-085 Live Chromium PDF.js worker + canvas render — canvas=600x400, pdfWorker200=true, non-white pixels verified
+PASS [9]: Task 6.2 Cross-tab localStorage sign-out sync — clearing token in Tab 2 returned Tab 1 to login screen
+PASS [10]: Task 6.2 Mobile browser 375x812 dvh/safe-area/drawer ergonomics — overflow=false, vpHeight=812px, expandBtn=44x44px, backdropZ=25<sidebarZ=30
+
+ALL 10 LIVE E2E CHECKS PASSED (pageErrors=0, server5xx=0)!

@@ -298,7 +298,7 @@ pub async fn download_engine_asset(
         // accepting any digest or downloading large engine artifacts (constant memory).
         let sig_url = config.asset_url("SHA256SUMS.sigstore.json");
         let sig_bytes = fetch_metadata_with_retry(&client, &sig_url, config).await?;
-        verify_sigstore_bundle(&sig_bytes, &sums_bytes, &config.repository)?;
+        verify_sigstore_bundle(&sig_bytes, &sums_bytes, &config.repository, &config.version)?;
     }
     let sums_text = String::from_utf8(sums_bytes).map_err(|e| {
         CliError::new(

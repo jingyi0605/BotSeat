@@ -379,12 +379,37 @@ async fn login_scrypt_transparent_upgrade_rate_limit_origin_signout_and_owner_cr
         .await;
     assert_eq!(pres.status(), StatusCode::OK);
 
-    // Sign out
+    // Cross-site Origin on sign-out MUST be rejected with 403 invalid_origin and keep session active
+    let bad_signout = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/sign-out")
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "https://evil.example.com")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(bad_signout.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(bad_signout).await["error"]["code"],
+        "invalid_origin"
+    );
+    assert!(
+        !vnc_cancel.is_cancelled(),
+        "rejected cross-site sign-out must NOT revoke active session"
+    );
+
+    // Same-origin sign-out succeeds with 200 and cascades revocation
     let signout = app
         .send(
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/auth/sign-out")
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "http://127.0.0.1:8787")
                 .header(header::AUTHORIZATION, format!("Bearer {bearer_token}"))
                 .body(Body::empty())
                 .unwrap(),

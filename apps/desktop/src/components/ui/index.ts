@@ -77,3 +77,8 @@ export {
   type SelectOption,
   type SelectProps,
 } from "./Select";
+export {
+  ChunkErrorBoundary,
+  lazyWithRetry,
+  type ChunkErrorBoundaryProps,
+} from "./ChunkErrorBoundary";

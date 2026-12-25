@@ -160,60 +160,79 @@ const mermaidSvgCache = new Map<string, string>();
 const shikiHtmlCache = new Map<string, string>();
 
 type ShikiLangLoader = () => Promise<{ default: unknown }>;
+export interface ShikiLangEntry {
+  id: string;
+  load: ShikiLangLoader;
+}
 
-const SHIKI_LANG_LOADERS: Record<string, ShikiLangLoader> = {
-  javascript: () => import("shiki/langs/javascript.mjs"),
-  js: () => import("shiki/langs/javascript.mjs"),
-  typescript: () => import("shiki/langs/typescript.mjs"),
-  ts: () => import("shiki/langs/typescript.mjs"),
-  tsx: () => import("shiki/langs/tsx.mjs"),
-  jsx: () => import("shiki/langs/jsx.mjs"),
-  json: () => import("shiki/langs/json.mjs"),
-  jsonc: () => import("shiki/langs/jsonc.mjs"),
-  bash: () => import("shiki/langs/bash.mjs"),
-  sh: () => import("shiki/langs/bash.mjs"),
-  shell: () => import("shiki/langs/bash.mjs"),
-  zsh: () => import("shiki/langs/bash.mjs"),
-  python: () => import("shiki/langs/python.mjs"),
-  py: () => import("shiki/langs/python.mjs"),
-  rust: () => import("shiki/langs/rust.mjs"),
-  rs: () => import("shiki/langs/rust.mjs"),
-  go: () => import("shiki/langs/go.mjs"),
-  java: () => import("shiki/langs/java.mjs"),
-  c: () => import("shiki/langs/c.mjs"),
-  cpp: () => import("shiki/langs/cpp.mjs"),
-  "c++": () => import("shiki/langs/cpp.mjs"),
-  csharp: () => import("shiki/langs/csharp.mjs"),
-  cs: () => import("shiki/langs/csharp.mjs"),
-  swift: () => import("shiki/langs/swift.mjs"),
-  kotlin: () => import("shiki/langs/kotlin.mjs"),
-  ruby: () => import("shiki/langs/ruby.mjs"),
-  rb: () => import("shiki/langs/ruby.mjs"),
-  php: () => import("shiki/langs/php.mjs"),
-  sql: () => import("shiki/langs/sql.mjs"),
-  yaml: () => import("shiki/langs/yaml.mjs"),
-  yml: () => import("shiki/langs/yaml.mjs"),
-  toml: () => import("shiki/langs/toml.mjs"),
-  html: () => import("shiki/langs/html.mjs"),
-  css: () => import("shiki/langs/css.mjs"),
-  scss: () => import("shiki/langs/scss.mjs"),
-  xml: () => import("shiki/langs/xml.mjs"),
-  markdown: () => import("shiki/langs/markdown.mjs"),
-  md: () => import("shiki/langs/markdown.mjs"),
-  diff: () => import("shiki/langs/diff.mjs"),
-  docker: () => import("shiki/langs/docker.mjs"),
-  dockerfile: () => import("shiki/langs/docker.mjs"),
-  graphql: () => import("shiki/langs/graphql.mjs"),
-  ini: () => import("shiki/langs/ini.mjs"),
-  powershell: () => import("shiki/langs/powershell.mjs"),
-  ps1: () => import("shiki/langs/powershell.mjs"),
-  lua: () => import("shiki/langs/lua.mjs"),
-  makefile: () => import("shiki/langs/make.mjs"),
-  make: () => import("shiki/langs/make.mjs"),
-  nginx: () => import("shiki/langs/nginx.mjs"),
-  hcl: () => import("shiki/langs/hcl.mjs"),
-  terraform: () => import("shiki/langs/hcl.mjs"),
-  proto: () => import("shiki/langs/proto.mjs"),
+const loadJavaScript: ShikiLangLoader = () => import("shiki/langs/javascript.mjs");
+const loadTypeScript: ShikiLangLoader = () => import("shiki/langs/typescript.mjs");
+const loadBash: ShikiLangLoader = () => import("shiki/langs/bash.mjs");
+const loadPython: ShikiLangLoader = () => import("shiki/langs/python.mjs");
+const loadRust: ShikiLangLoader = () => import("shiki/langs/rust.mjs");
+const loadCpp: ShikiLangLoader = () => import("shiki/langs/cpp.mjs");
+const loadCsharp: ShikiLangLoader = () => import("shiki/langs/csharp.mjs");
+const loadRuby: ShikiLangLoader = () => import("shiki/langs/ruby.mjs");
+const loadYaml: ShikiLangLoader = () => import("shiki/langs/yaml.mjs");
+const loadMarkdown: ShikiLangLoader = () => import("shiki/langs/markdown.mjs");
+const loadDocker: ShikiLangLoader = () => import("shiki/langs/docker.mjs");
+const loadPowerShell: ShikiLangLoader = () => import("shiki/langs/powershell.mjs");
+const loadMake: ShikiLangLoader = () => import("shiki/langs/make.mjs");
+const loadHcl: ShikiLangLoader = () => import("shiki/langs/hcl.mjs");
+
+export const SHIKI_LANG_LOADERS: Record<string, ShikiLangEntry> = {
+  javascript: { id: "javascript", load: loadJavaScript },
+  js: { id: "javascript", load: loadJavaScript },
+  typescript: { id: "typescript", load: loadTypeScript },
+  ts: { id: "typescript", load: loadTypeScript },
+  tsx: { id: "tsx", load: () => import("shiki/langs/tsx.mjs") },
+  jsx: { id: "jsx", load: () => import("shiki/langs/jsx.mjs") },
+  json: { id: "json", load: () => import("shiki/langs/json.mjs") },
+  jsonc: { id: "jsonc", load: () => import("shiki/langs/jsonc.mjs") },
+  bash: { id: "shellscript", load: loadBash },
+  sh: { id: "shellscript", load: loadBash },
+  shell: { id: "shellscript", load: loadBash },
+  zsh: { id: "shellscript", load: loadBash },
+  python: { id: "python", load: loadPython },
+  py: { id: "python", load: loadPython },
+  rust: { id: "rust", load: loadRust },
+  rs: { id: "rust", load: loadRust },
+  go: { id: "go", load: () => import("shiki/langs/go.mjs") },
+  java: { id: "java", load: () => import("shiki/langs/java.mjs") },
+  c: { id: "c", load: () => import("shiki/langs/c.mjs") },
+  cpp: { id: "cpp", load: loadCpp },
+  "c++": { id: "cpp", load: loadCpp },
+  csharp: { id: "csharp", load: loadCsharp },
+  cs: { id: "csharp", load: loadCsharp },
+  swift: { id: "swift", load: () => import("shiki/langs/swift.mjs") },
+  kotlin: { id: "kotlin", load: () => import("shiki/langs/kotlin.mjs") },
+  ruby: { id: "ruby", load: loadRuby },
+  rb: { id: "ruby", load: loadRuby },
+  php: { id: "php", load: () => import("shiki/langs/php.mjs") },
+  sql: { id: "sql", load: () => import("shiki/langs/sql.mjs") },
+  yaml: { id: "yaml", load: loadYaml },
+  yml: { id: "yaml", load: loadYaml },
+  toml: { id: "toml", load: () => import("shiki/langs/toml.mjs") },
+  html: { id: "html", load: () => import("shiki/langs/html.mjs") },
+  css: { id: "css", load: () => import("shiki/langs/css.mjs") },
+  scss: { id: "scss", load: () => import("shiki/langs/scss.mjs") },
+  xml: { id: "xml", load: () => import("shiki/langs/xml.mjs") },
+  markdown: { id: "markdown", load: loadMarkdown },
+  md: { id: "markdown", load: loadMarkdown },
+  diff: { id: "diff", load: () => import("shiki/langs/diff.mjs") },
+  docker: { id: "docker", load: loadDocker },
+  dockerfile: { id: "docker", load: loadDocker },
+  graphql: { id: "graphql", load: () => import("shiki/langs/graphql.mjs") },
+  ini: { id: "ini", load: () => import("shiki/langs/ini.mjs") },
+  powershell: { id: "powershell", load: loadPowerShell },
+  ps1: { id: "powershell", load: loadPowerShell },
+  lua: { id: "lua", load: () => import("shiki/langs/lua.mjs") },
+  makefile: { id: "make", load: loadMake },
+  make: { id: "make", load: loadMake },
+  nginx: { id: "nginx", load: () => import("shiki/langs/nginx.mjs") },
+  hcl: { id: "hcl", load: loadHcl },
+  terraform: { id: "hcl", load: loadHcl },
+  proto: { id: "proto", load: () => import("shiki/langs/proto.mjs") },
 };
 
 type ShikiCoreInstance = Awaited<
@@ -236,27 +255,30 @@ async function getShikiHighlighter(): Promise<ShikiCoreInstance> {
         langs: [],
         engine: createJavaScriptRegexEngine(),
       });
-    })();
+    })().catch((err) => {
+      shikiHighlighterPromise = null;
+      throw err;
+    });
   }
   return shikiHighlighterPromise;
 }
 
-async function highlightCodeWithShiki(
+export async function highlightCodeWithShiki(
   source: string,
   lang: string,
   theme: "github-dark" | "github-light",
 ): Promise<string> {
   const highlighter = await getShikiHighlighter();
   const key = lang.trim().toLowerCase();
-  const loader = SHIKI_LANG_LOADERS[key];
+  const entry = SHIKI_LANG_LOADERS[key];
   let resolvedLang = "text";
-  if (loader) {
+  if (entry) {
     const loaded = new Set(highlighter.getLoadedLanguages());
-    if (!loaded.has(key)) {
-      const mod = await loader();
+    if (!loaded.has(entry.id)) {
+      const mod = await entry.load();
       await highlighter.loadLanguage(mod.default as never);
     }
-    resolvedLang = key;
+    resolvedLang = entry.id;
   }
   return highlighter.codeToHtml(source, { lang: resolvedLang, theme });
 }

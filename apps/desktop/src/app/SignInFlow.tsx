@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { usePersonalSpaceName } from "../lib/space-names";
 import {
   ArrowLeft,
@@ -15,6 +15,7 @@ import {
 import { Badge } from "../components/ui/Badge";
 import { Banner } from "../components/ui/Card";
 import { Button, IconButton } from "../components/ui/Button";
+import { ChunkErrorBoundary, lazyWithRetry } from "../components/ui/ChunkErrorBoundary";
 import { Input, PasswordInput } from "../components/ui/Input";
 import { Switch } from "../components/ui/Switch";
 import { BotMatrix, EntryChrome, EntryControls } from "../components/brand";
@@ -22,7 +23,7 @@ import { translate, type AppMessageKey } from "../i18n";
 import type { AppearanceMode, Locale } from "../lib/theme";
 import { useAuth } from "../stores/auth";
 
-const LazyLocalDeployWizard = lazy(() =>
+const LazyLocalDeployWizard = lazyWithRetry(() =>
   import("../features/settings/LocalDeployWizard").then((m) => ({
     default: m.LocalDeployWizard,
   })),
@@ -315,22 +316,24 @@ export function SignInFlow(props: SignInFlowProps) {
         {viewHeader(t("entryDeployLocal"), t("deploySubtitle"), () => go("choose", "back"))}
         <div className="space-y-4">
           {errorBanner}
-          <Suspense fallback={null}>
-            <LazyLocalDeployWizard
-              locale={locale}
-              embedded
-              onDeployedConnect={(localUrl, creds) => {
-                setServerUrl(localUrl);
-                setWantEnterprise(false);
-                void probeServer(localUrl, false).then(() => {
-                  if (creds) {
-                    setUsername(creds.username);
-                    void signIn(creds.username, creds.password);
-                  }
-                });
-              }}
-            />
-          </Suspense>
+          <ChunkErrorBoundary locale={locale} compact>
+            <Suspense fallback={null}>
+              <LazyLocalDeployWizard
+                locale={locale}
+                embedded
+                onDeployedConnect={(localUrl, creds) => {
+                  setServerUrl(localUrl);
+                  setWantEnterprise(false);
+                  void probeServer(localUrl, false).then(() => {
+                    if (creds) {
+                      setUsername(creds.username);
+                      void signIn(creds.username, creds.password);
+                    }
+                  });
+                }}
+              />
+            </Suspense>
+          </ChunkErrorBoundary>
         </div>
       </>
     );

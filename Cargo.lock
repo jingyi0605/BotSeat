@@ -503,6 +503,7 @@ dependencies = [
  "botseat-core",
  "botseat-db",
  "botseat-os-sandbox",
+ "botseat-sigstore",
  "chrono",
  "clap",
  "flate2",
@@ -857,6 +858,19 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "botseat-sigstore"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "ring",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
