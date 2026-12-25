@@ -503,6 +503,7 @@ async fn execute_verified_draft_send(
                 "cardState": final_state,
                 "callId": call_id,
                 "error": err.code(),
+                "errorMessage": err.message(),
             }))
         }
     }

@@ -463,3 +463,319 @@ async fn spec010_3_new_mail_poll_dedup_triggers_routine_and_wakes_bot() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+#[ignore = "live Gmail new-mail routine wakeup test; requires LIVE_EMAIL_ADDRESS, LIVE_EMAIL_PASSWORD, LIVE_EMAIL_BASELINE_UIDNEXT"]
+async fn spec010_3_live_gmail_new_mail_routine_wake_pg() {
+    let email_address =
+        std::env::var("LIVE_EMAIL_ADDRESS").expect("LIVE_EMAIL_ADDRESS must be set");
+    let email_password =
+        std::env::var("LIVE_EMAIL_PASSWORD").expect("LIVE_EMAIL_PASSWORD must be set");
+    let baseline_uid_next: u32 = std::env::var("LIVE_EMAIL_BASELINE_UIDNEXT")
+        .expect("LIVE_EMAIL_BASELINE_UIDNEXT must be set")
+        .parse()
+        .expect("valid u32 uidNext");
+    let uid_validity = std::env::var("LIVE_EMAIL_UID_VALIDITY").unwrap_or_else(|_| "1".to_owned());
+
+    let pool = isolated_pg_pool().await;
+    let now = Utc::now();
+
+    let owner_id = new_uuid_v7().to_string();
+    IdentityRepo::new(pool.clone())
+        .upsert_user(&User {
+            id: owner_id.clone(),
+            username: Some("liveowner".to_owned()),
+            display_name: Some("Live Owner".to_owned()),
+            email: Some(email_address.clone()),
+            account_source: "local".to_owned(),
+            password_hash: None,
+            password_algo: PasswordAlgo::Argon2id,
+            is_shadow: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    let bot_id = new_uuid_v7();
+    BotRepo::new(pool.clone())
+        .insert_bot(&Bot {
+            id: bot_id,
+            owner_user_id: owner_id.clone(),
+            name: "LiveInboxBot".to_owned(),
+            title: None,
+            description: None,
+            instructions: String::new(),
+            voice: None,
+            icon: None,
+            color: None,
+            named_by: None,
+            is_primary: true,
+            status: BotStatus::Active,
+            onboarding_status: "completed".to_owned(),
+            space_type: SpaceType::Personal,
+            enterprise_lifecycle: EnterpriseLifecycle::Active,
+            freeze_reason: None,
+            ownership_epoch: 1,
+            environment_mode: "none".to_owned(),
+            target_computer_id: None,
+            required_isolation_rank: 0,
+            default_working_directory: None,
+            inference_config: None,
+            drafting_policy: json!({}),
+            template_recipe: None,
+            notify_level: "all".to_owned(),
+            preferences: json!({}),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .unwrap();
+
+    let routine_id = new_uuid_v7();
+    let rev_id = new_uuid_v7();
+    let r_repo = AutomationRepo::new(pool.clone());
+    r_repo
+        .insert_routine(&Routine {
+            id: routine_id,
+            bot_id: Some(bot_id),
+            channel_id: None,
+            executor_bot_id: Some(bot_id),
+            slug: "live-watch-gmail".to_owned(),
+            name: "Live watch Gmail".to_owned(),
+            prompt: "Handle incoming real email.".to_owned(),
+            schedule_kind: RoutineScheduleKind::Event,
+            cron_expression: None,
+            interval_seconds: None,
+            timezone_mode: "iana".to_owned(),
+            timezone: Some("UTC".to_owned()),
+            trigger_config: json!({
+                "type": "email",
+                "inbox": email_address,
+                "requireAuthPass": false
+            }),
+            required_isolation_rank: 0,
+            target_computer_id: None,
+            desktop_required: false,
+            enabled: true,
+            current_revision: 1,
+            next_run_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    r_repo
+        .insert_routine_revision(&RoutineRevision {
+            id: rev_id,
+            routine_id,
+            revision: 1,
+            snapshot: json!({ "prompt": "Handle incoming real email." }),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Seed baseline cursor recorded right before the user sent the real inbound email
+    let baseline_cursor = json!({
+        "mailbox": format!("{email_address}|imap.gmail.com"),
+        "uidValidity": uid_validity,
+        "uidNext": baseline_uid_next
+    })
+    .to_string();
+
+    let plugin_repo = Spec010PluginRepo::new(pool.clone());
+    let conn_id = new_uuid_v7();
+    plugin_repo
+        .insert_connection(&PluginConnection {
+            id: conn_id,
+            plugin_key: "email".to_owned(),
+            account_label: "Live Gmail Wake".to_owned(),
+            status: PluginConnectionStatus::Ready,
+            config: json!({
+                "ownerUserId": owner_id,
+                "event_cursor": baseline_cursor,
+                "values": {
+                    "EMAIL_ADDRESS": email_address,
+                    "EMAIL_USERNAME": "auto",
+                    "IMAP_SERVER": "auto",
+                    "SMTP_SERVER": "auto",
+                    "OWNER_ADDRESSES": "none"
+                }
+            }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    plugin_repo
+        .set_connection_secrets(
+            conn_id,
+            AUTH_SECRET,
+            &json!({ "EMAIL_PASSWORD": email_password }),
+        )
+        .await
+        .unwrap();
+
+    let coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-live-103", AUTH_SECRET.to_vec())
+            .with_event_poll_interval_enforced(false);
+
+    // 1. Poll live Gmail -> capture newly arrived real email & trigger routine
+    let pass1 = coord.run_periodic_pass().await.unwrap();
+    assert_eq!(pass1.event_connections_polled, 1);
+    assert!(
+        pass1.event_routines_triggered >= 1,
+        "expected >= 1 real incoming email to trigger routine, got 0 (baseline uidNext={baseline_uid_next})"
+    );
+
+    let job_repo = JobQueueRepo::new(pool.clone());
+    let claimed = job_repo
+        .claim_batch(&[JobQueueName::Automation], "worker-live-103", 60, 10)
+        .await
+        .unwrap();
+    assert!(!claimed.is_empty());
+    let job = claimed.into_iter().next().unwrap();
+    let prompt_block = job.payload["promptBlock"].as_str().unwrap().to_owned();
+    assert!(prompt_block.contains("<email_received>"));
+    println!("[LIVE-WAKE] 1/4 Captured real email event & enqueued routine job:\n{prompt_block}");
+
+    // 2. Wake BotRunExecutor through AutomationQueueHandler
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = AutomationQueueHandler::new(
+        pool.clone(),
+        Some(Arc::new(RecordingExecutor {
+            seen: Arc::clone(&seen),
+        })),
+    );
+    handler.handle(&job).await.unwrap();
+    {
+        let turns = seen.lock().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].routine_id, routine_id);
+        assert_eq!(turns[0].bot_id, Some(bot_id));
+    }
+    println!(
+        "[LIVE-WAKE] 2/4 AutomationQueueHandler woke BotRunExecutor (bot_id={bot_id}, routine_id={routine_id})"
+    );
+
+    // 3. Deduplication / idempotency: immediate next pass must trigger 0 routines
+    let pass2 = coord.run_periodic_pass().await.unwrap();
+    assert_eq!(pass2.event_routines_triggered, 0);
+    println!("[LIVE-WAKE] 3/4 Re-poll deduplicated cleanly (event_routines_triggered=0)");
+
+    // 4. Read the captured real thread (verifying decoded Subject/body & attachment if present)
+    let expected_subject = std::env::var("LIVE_EMAIL_EXPECTED_SUBJECT").ok();
+    let owner_addr =
+        std::env::var("LIVE_EMAIL_OWNER_ADDRESS").unwrap_or_else(|_| "none".to_owned());
+    let thread_id = prompt_block
+        .split("thread_id ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("")
+        .to_owned();
+    if let Some(ref subj) = expected_subject {
+        assert!(
+            prompt_block.contains(subj),
+            "expected decoded Subject '{subj}' in <email_received>, got:\n{prompt_block}"
+        );
+    }
+    if !thread_id.is_empty() {
+        let rt = botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool(
+            "email",
+            "ReadEmailThread",
+            &json!({ "thread_id": thread_id }),
+            &json!({
+                "EMAIL_ADDRESS": email_address,
+                "EMAIL_USERNAME": "auto",
+                "IMAP_SERVER": "auto",
+                "SMTP_SERVER": "auto",
+                "OWNER_ADDRESSES": owner_addr
+            }),
+            &json!({ "EMAIL_PASSWORD": email_password }),
+        )
+        .await
+        .expect("live ReadEmailThread failed");
+        let rt_txt = rt["content"].as_str().unwrap_or("");
+        if let Some(ref subj) = expected_subject {
+            assert!(
+                rt_txt.contains(subj),
+                "thread missing subject '{subj}':\n{rt_txt}"
+            );
+        }
+        println!(
+            "[LIVE-WAKE] 4a/4 ReadEmailThread on real incoming mail ({thread_id}) succeeded (len={})",
+            rt_txt.len()
+        );
+        if let Some(att_pos) = rt_txt.find("attachment_id ") {
+            let att_after = &rt_txt[att_pos + "attachment_id ".len()..];
+            let att_id = att_after
+                .split(':')
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(":")
+                .trim_end_matches(|c: char| {
+                    !c.is_ascii_alphanumeric() && c != ':' && c != '-' && c != '_'
+                })
+                .to_owned();
+            let ra = botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool(
+                "email",
+                "ReadEmailAttachment",
+                &json!({ "attachment_id": att_id }),
+                &json!({
+                    "EMAIL_ADDRESS": email_address,
+                    "EMAIL_USERNAME": "auto",
+                    "IMAP_SERVER": "auto",
+                    "SMTP_SERVER": "auto",
+                    "OWNER_ADDRESSES": owner_addr
+                }),
+                &json!({ "EMAIL_PASSWORD": email_password }),
+            )
+            .await
+            .expect("live ReadEmailAttachment failed");
+            println!(
+                "[LIVE-WAKE] 4b/4 ReadEmailAttachment ({att_id}) succeeded: {}",
+                ra["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+            );
+        }
+    }
+
+    // 4c. Optional: verify real aligned DKIM/DMARC OWNER_SENDER banner on a configured thread
+    if let (Ok(auth_tid), Ok(auth_owner)) = (
+        std::env::var("LIVE_EMAIL_AUTH_THREAD_ID"),
+        std::env::var("LIVE_EMAIL_AUTH_OWNER"),
+    ) {
+        let rt_auth = botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool(
+            "email",
+            "ReadEmailThread",
+            &json!({ "thread_id": auth_tid, "max_messages": 1, "body_max_chars": 200 }),
+            &json!({
+                "EMAIL_ADDRESS": email_address,
+                "EMAIL_USERNAME": "auto",
+                "IMAP_SERVER": "auto",
+                "SMTP_SERVER": "auto",
+                "OWNER_ADDRESSES": auth_owner
+            }),
+            &json!({ "EMAIL_PASSWORD": email_password }),
+        )
+        .await
+        .expect("live ReadEmailThread auth check failed");
+        let rt_auth_txt = rt_auth["content"].as_str().unwrap_or("");
+        assert!(
+            rt_auth_txt.contains("Sender: your owner, authenticated from their account address."),
+            "expected OWNER_SENDER on {auth_tid}, got:\n{rt_auth_txt}"
+        );
+        println!("[LIVE-WAKE] 4c/4 Verified real OWNER_SENDER banner on {auth_tid}");
+    }
+}
