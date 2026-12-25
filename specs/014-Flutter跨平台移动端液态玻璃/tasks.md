@@ -1,6 +1,6 @@
 # 任务清单 - 跨平台移动端客户端（Flutter + Rust Core，iOS 26 液态玻璃风格）（人话版）
 
-状态：IN_PROGRESS（2026-12-25 同步实况：阶段 0 原型已定稿；阶段 1 内核/FFI/服务端控屏兼容端点已完成，1.4/1.6 实机覆盖升级受缺签名原版安装包与实体 iPhone `BLOCKED`；阶段 2 液态玻璃设计系统与单测已落地；阶段 3–5 目标工作项/决策收件箱/活动面板、插件 OAuth 与二维码配对、APNs/FCM 推送与 `/share`、云电脑 VNC 接管视图、Rust Core 原生 `libopus` 实时语音、以及复用 `botseat-host-bridge` 的浏览器网络出口均已实现，正在执行临时 PG17 + 实机/模拟器验收）。共 6 个阶段 26 个任务；仅 `状态：DONE` 的任务可勾选。
+状态：IN_PROGRESS（2026-12-25 实测更新：阶段 0 原型定稿；阶段 1 除 1.4/1.6 真机原版签名覆盖升级 `BLOCKED` 外均已完成；阶段 2～5 核心能力——目标工作项/决策收件箱/活动面板、插件 OAuth 2.1 PKCE 与二维码配对、APNs/FCM 注册与 `/share` + `botseat://` 深链、云电脑真实 PNG 与一次性 VNC 票据代次互斥接管、Rust Core 原生 `libopus` + 无锁 SPSC C-ABI 环缓实时语音、复用 `botseat-host-bridge` 的浏览器网络出口以及旧版 Android/iOS FFI 迁移——已全部通过临时 PG17 + `botseat-daemon` + 远端调试 `computer`（`10.255.0.45:28790`）端到端测试、469 项 Flutter 全量单测、iOS Simulator 冷启动/深链及 Android `arm64-v8a` Debug APK 构建验证，详见 `docs/20261225-阶段2至5验收记录.md`；真机 120Hz Profile、原版签名覆盖升级、原生语音硬件直连/静态 `libopus.a`、企业 Hub 联调与签名更新仍待闭环）。共 6 个阶段 26 个任务；仅 `状态：DONE` 的任务可勾选。
 
 ## 这份文档是干什么的
 
@@ -125,7 +125,7 @@
   - 对应设计：`design.md` §2.3.4、§2.3.5、§4.1、§4.2.4、§6.1
 
 - [ ] 1.4 实现旧版 Android 草稿/发件箱与 iOS 草稿/发件箱/钥匙串的首次启动一次性可重入迁移（`FP-096.1`）
-  - 状态：BLOCKED（2026-12-25：Rust 全量迁移单测与 Android/iOS 原生桥接构建均已通过并通过 2 轮独立复核；受阻于本机未连接可用实体 Android 手机与 iPhone，无法完成原版同包名/同签名覆盖安装升级实测，详见 `docs/20261225-阶段1验收记录.md`）
+  - 状态：BLOCKED（2026-12-25：Rust 全量迁移单测、Android/iOS 原生桥接构建，以及 `integration_test/spec014_live_features_test.dart` Step 7 在真实 PG17 + `botseat-daemon` 上完成 Android & iOS 草稿/发件箱/附件幂等迁移与一次性对账送达验证，详见 `docs/20261225-阶段2至5验收记录.md`；仍受阻于缺少原版生产签名包 `com.botseat.android` 与实体 iPhone，无法完成同签名覆盖安装升级实测）
   - 这一步到底做什么：
     1. Android：Kotlin 用 `androidx.security.crypto` 打开旧 `EncryptedSharedPreferences` 文件 `conversation-drafts`（键 `<partitionHash>|<conversationId>`，兼容旧键三种形式，且旧形式键只归入个人空间，见 `design.md` §2.3.6）、`mobile-outbox`（键 `outbox:<partitionHash>`，`PendingSend` JSON 数组）与 `mobile-sessions`（各空间会话与活动账号索引，用于重算分区），交 Rust `migrate_legacy_android` 幂等写入 `drafts` 与 `outbox_items`（`PendingSend.id` 即 `clientId`，同 `clientId` 跳过，新草稿优先，按分区检查点可重入，无法识别的旧分区暂存待重新登录归入，标记 `migration-android-v1`，不删源文件）；
     2. iOS：Swift 按原版文件名规则读取 `Library/Application Support/BotSeat/` 下的 `DiskStore` JSON（`drafts`、`outbox`）及同名 `.attachments/` 暂存附件，以及钥匙串服务 `dev.botseat.mobile.swift.session`（`current`、`active-partition`、`partition:<hash>`）与 `dev.botseat.mobile.swift.network-provider`（`machine-id`、`credential:<server>|<machineId>`、`consent:<server>|<deploymentId>`），交 Rust `migrate_legacy_ios`：附件先复制再写记录并提交检查点，保留 `deliveryUnconfirmed`、`uploadedFileIDs`、`draftKey`，`machine-id` 原样沿用。
@@ -326,7 +326,7 @@
   - 对应设计：`design.md` §3.2.4、§3.4
 
 - [ ] 3.3 实现核心聊天画布、活动面板、离线发件箱、全格式富媒体卡片与相机/语音备忘录（`FP-096.4`）
-  - 状态：IN_PROGRESS（`features/chat/*`、`features/outbox/*`、`features/rich_media/*`、Spec 016 富文本/HTML 预览与真实 `/api/v0/activity/panel` 活动面板/任务忽略/审批动作已实现；原生相机/语音备忘录转写、网盘多选导入与真机回归待补齐）
+  - 状态：IN_PROGRESS（`features/chat/*`、`features/outbox/*`、`features/rich_media/*`、Spec 016 富文本/HTML 预览与真实 `/api/v0/activity/panel` 活动面板/任务忽略/审批动作已实现并通过 PG17 E2E，见 `docs/20261225-阶段2至5验收记录.md`；原生相机/语音备忘录转写、网盘多选导入与真机回归待补齐）
   - 这一步到底做什么：实现 `/chat/:id` 与 `/outbox`：自适应弹性输入胶囊（失焦折叠 / 聚焦展开）、草稿恢复、分页历史、已读回执、引用回复、即时停止生成按钮；顶部活动状态面板（活动任务详情、A2A Bot 交互窗、`NeedsMe` 聚合）；全格式流式 Markdown（高亮/表格/公式）与全套 Rich Message 交互卡片（提问卡、用户表单卡、敏感凭据安全输入卡 `process-secrets`、外部草稿审阅卡、控屏登录接管卡、富媒体/地图卡）；附件菜单（相册/文件/相机/已连接网盘 `Spec 017`）、原生相机拍照、离线语音备忘录录制与转写、全屏缩放画廊与 8 类有效文档预览（PDF/DOCX/表格/Markdown/JSON/文本/视频/音频）+ PPTX 预览（`Spec 018.1`）；对话内图表/指标卡/HTML 富内容（`Spec 016`）与流式平滑渲染（`Spec 016.1`）；机器人生成附件卡片与桌面文档作业状态卡（`Spec 018`）。具体用户操作须覆盖：`Spec 016` presentation 按块顺序渲染并隐藏重复的降级正文；`Spec 016.1` 流式时滚动跟随、用户上滑即暂停跟随；`Spec 017` 网盘目录多选导入与导入失败恢复；`Spec 018.1` 附件同名气泡去重、PPTX 内容预览、预览内回复/追问（有效预览类型为 8 种，原版 `DocumentPreview.kt` 的第 9 种 `None` 为不可预览降级）。服务端缺口：附件转发/保存（`/api/assets/{sha256}/forward`、`/save`）改用 `/api/library/files` 与 `/api/library/entries/{eid}/forward` 等价端点或补齐，演示图片（`GET /api/presentation-image?url=…`）按需补齐，结论登记到契约文档 §4.2。
   - 对应原型：`docs/mockups/05-chat.html`（含深色版本）、`docs/mockups/11-media-viewer.html`、`docs/mockups/12-document-viewer.html`
   - 做完你能看到什么：在手机上能完整与单个或多个 Bot 顺滑对话、中途叫停、填写表单/安全凭据卡、拍照片或录语音备忘录转文字发送、点开 PDF/图片缩放预览，弱网消息自动进发件箱管理。
@@ -350,7 +350,7 @@
   - 对应设计：`design.md` §2.3.2、§3.2.3、§3.4、§6.2
 
 - [ ] 3.4 实现全功能 Outcome 工作台、决策收件箱、人工动作与企业委派/模板逐操作协作子视图（`FP-096.5`）
-  - 状态：IN_PROGRESS（`features/outcomes/*` 主视图与 6 子路由、`LiveOutcomeGateway` 真实服务端目标/工作项/执行日志 Transcript/决策收件箱/人工动作回执/知识检索/插件工作确认均已接入；待企业委派与模板真实 Hub 联调闭环）
+  - 状态：IN_PROGRESS（`features/outcomes/*` 主视图与 6 子路由、`LiveOutcomeGateway` 真实服务端目标/工作项/执行日志 Transcript/决策收件箱/人工动作回执/知识检索/插件工作确认均已接入并通过 PG17 E2E，见 `docs/20261225-阶段2至5验收记录.md`；待企业委派与模板真实 Hub 联调闭环）
   - 这一步到底做什么：完整实现 `/outcomes` 底部三大主视图（目标[总览/全部记录/待我处理，对齐 `Spec 019`；智能收集快速输入；待办行内完成、延期与转为目标]、日历[日/周/月/日程]、资料库）及全部 6 个内部子路由：`NewOutcome`（规划向导 + 异步轮询草案）、`Outcome`（详情/合同修订与批准/启动运行/取消/工作项执行日志 Transcript 分页/5 级可信度证据评审/预审采纳/退回返工）、`Decision`（裁决/撤回）、`HumanAction`（开始/暂停/提交回执/知识检索与阅读）、`EnterpriseCollab`（逐操作落地企业委派命令：创建/列表/详情/接受/拒绝/提交进展/完成/取消，以及企业模板命令：浏览/同步/一键实例化/受限策略提示）；并支持推送与深链直达具体 Outcome 或 Decision。`Spec 019` 具体操作须覆盖：智能收集带附件、混合内容拆分为多条、重放幂等、组合筛选、延期不提前原期限、审批绑定合同版本与处理期间暂停批准；原版已实现的关联插件会话折叠、历史查看与按 `revision` 确认处理（原版 `OutcomeOverviewTab.kt`、`LiveFeatureGateway.kt`）同步承接；新增 `POST /api/outcomes/{id}/actions`、`GET /api/plugin-work` 与 `POST /api/plugin-work/{id}/acknowledge` 调用。
   - 对应原型：`docs/mockups/08-goals.html`、`docs/mockups/09-calendar.html`、`docs/mockups/10-library.html`
   - 做完你能看到什么：目录左滑直接进入液态玻璃 Outcome 工作台，在手机上就能独立走完从“发起规划 → 批准合同 → 裁决决策/完成人工步骤 → 验收通过或打回返工”以及企业委派与模板协作全闭环，再也没有“请去桌面端操作”的死胡同。
@@ -419,7 +419,7 @@
 ## 阶段 4：落地全功能插件管理、实时语音（Opus）与云电脑 VNC 接管视图
 
 - [ ] 4.1 实现全功能插件中心、多账号连接（OAuth / 二维码）与插件工作区（`FP-096.6`）
-  - 状态：IN_PROGRESS（`features/plugins/plugins_screen.dart` 与 `LivePluginsGateway` 已接入真实插件安装/卸载、多账号 OAuth 2.1 PKCE + 手动回调、真实二维码 `device-link` 轮询/离页退后台停轮询、工具测试、网盘机器人权限与自定义 MCP；插件源/技能/草稿工作区及需求 10 服务端缺口端点待补齐）
+  - 状态：IN_PROGRESS（`features/plugins/plugins_screen.dart` 与 `LivePluginsGateway` 已接入真实插件安装/卸载、多账号 OAuth 2.1 PKCE + 手动回调、真实二维码 `device-link` 轮询/离页退后台停轮询、工具测试、网盘机器人权限与自定义 MCP，并通过 PG17 E2E，见 `docs/20261225-阶段2至5验收记录.md`；插件源/技能/草稿工作区及需求 10 服务端缺口端点待补齐）
   - 这一步到底做什么：实现全屏 `/plugins` 页面（推荐/分类/搜索、目录与已安装计数切换）、插件详情与多账号连接管理（字段与密钥配置、OAuth 浏览器回调与手动回调、二维码扫码配对、重连/断开/刷新、工具测试、更新/回滚/导出）以及插件工作区（插件源管理、私有技能 CRUD 与同步、URL/ZIP/清单草稿导入安装、自定义 MCP-JSON 添加）；联动企业空间插件策略并在离开页面或退后台时立刻停止轮询。
   - `Spec 017` 网盘连接须覆盖：连接级机器人读写权限设置、写/删操作审批与审批后恢复执行。
   - 服务端缺口（原版实际调用）：插件机器人可见性 `GET /api/plugins/{key}/bot-access`、插件启用 `POST /api/plugins/{key}/enablement`、按账号授权 `POST /api/plugin-connections/{id}/grant`（原版 iOS `PluginsView.swift`）、插件运行模式 `POST /api/plugins/{key}/mode`（原版 Android `PluginWorkspaceScreens.kt`、iOS `PluginManagementViews.swift`）补齐服务端端点（现有 `/api/plugin-connections/{id}/storage/bot-access` 只管网盘存储权限，不能替代），结论登记到契约文档 §4.2；同时接入已有的 `GET /api/plugin-management`、`POST /api/plugins/sync`、`GET /api/plugins/{key}/package`。
@@ -443,7 +443,7 @@
   - 对应设计：`design.md` §3.4、§5.3
 
 - [ ] 4.2 实现原生音频 ↔ Rust 环形缓冲直连、静态 `libopus` 实时语音引擎与声纹悬浮胶囊（`FP-096.7`）
-  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/voice/mod.rs` 原生 `libopus` 48k/24k 编解码、无锁 SPSC C-ABI 环缓、`botseat-voice.v1` 18 字节帧与 `stopped_generation` 抢话拦截、以及 Flutter `LiveVoiceSheet` 已实现并通过 Rust/Widget 单测；双端原生 `AVAudioEngine`/`AudioRecord` 实时采集直连与真机通话/蓝牙/来电打断联调待补齐）
+  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/voice/mod.rs` 原生 `libopus` 48k/24k 编解码、无锁 SPSC C-ABI 环缓、`botseat-voice.v1` 18 字节帧与 `stopped_generation` 抢话拦截、`POST /api/v0/voice/sessions` 对接与 Flutter `LiveVoiceSheet` 已通过 Rust/Widget 单测及 PG17 E2E 路由验证，见 `docs/20261225-阶段2至5验收记录.md`；移动端预编译静态 `libopus.a`、原生 `AVAudioEngine`/`AudioRecord` 实时采集直连与真机双向通话/蓝牙/来电打断联调待补齐）
   - 这一步到底做什么：在 `crates/botseat-mobile-ffi` 内静态编译 `libopus`，实现无锁 SPSC 上/下行 PCM 环形缓冲区与 C-ABI 直连函数（`botseat_voice_ring_{write_uplink,read_downlink,release}`，明确句柄所有权、停机排空屏障与实时回调零分配零锁安全）、`botseat-voice.v1` 18 字节大端二进制帧（Magic `0x4F56`）、48kHz 上行 / 24kHz 下行 20ms 单声道 Opus 编解码、VAD 尾静音预设（500/900/1500/2500ms）、PTT、候选打断与确定抢话 `stopped_generation` 过滤；在 Android 接入 `AudioRecord`/`AudioTrack` 直连 C-ABI 环缓 + 前台语音 Service + 音频焦点打断恢复 + 蓝牙权限，在 iOS 接入 `AVAudioEngine` 直连 C-ABI 环缓 + `AVAudioSession(voiceChat)` + 来电/路由变更打断恢复；在 Flutter 根 Overlay 仅消费低频状态/RMS 能量/字幕渲染全屏液态玻璃声纹光环、群聊最多 6 Bot 成员选择、可拖拽迷你动态胶囊（`live-voice-floating-pill`）与 `/realtime-voice` 设置页（企业模式隐藏自定义语音模型/密钥入口）。
   - 做完你能看到什么：双端原生音频线程直连 Rust 环形缓冲区，零 Dart PCM 搬运抖动，单聊与群聊实时语音清晰低延迟、来电/切蓝牙自动平滑恢复、随时可自然抢话打断，收起后化作一颗会呼吸的液态玻璃迷你悬浮药丸。
   - 先依赖什么：3.6
@@ -468,7 +468,7 @@
   - 对应设计：`design.md` §2.3.1、§2.3.3、§4.2.2、§6.5
 
 - [ ] 4.3 实现云电脑 VNC 一次性票据只读观察与代次互斥接管视图（`FP-096.7`）
-  - 状态：IN_PROGRESS（`LiveComputerGateway` 与 `ComputerViewerScreen`（`/bot/:id/computer`）已实现默认只读观察、缩放平移、一次性 VNC 票据（URL 零 Token/密码）、代次互斥接管、暂停/恢复与虚拟键盘；待真机联调 `worker` + 远端 `computer`）
+  - 状态：IN_PROGRESS（`LiveComputerGateway` 与 `ComputerViewerScreen`（`/bot/:id/computer`）已实现默认只读观察、缩放平移、一次性 VNC 票据（URL 零 Token/密码）、代次互斥接管、暂停/恢复与虚拟键盘，并已对远端调试专用 `computer` `http://10.255.0.45:28790` 实测通过真实 PNG 帧/VNC 票据/代次接管/`409` 过期拦截/暂停恢复，见 `docs/20261225-阶段2至5验收记录.md`；待实体手机 RFB 长连接交互与抓包归档）
   - 这一步到底做什么：实现 `/bot/:id/computer`：屏幕状态与预览帧使用 1.1 补齐的 `/screen`、`/screen/frame`、`/screen/stream`，暂停/恢复使用 `/screen/pause`，接管后键鼠动作走 `/screen/actions`；实时画面先经 Rust Core 申请短期一次性 VNC 票据再建立 `/api/v0/bots/:botId/screen/vnc` 握手（URL 绝不携带会话 Token 或 VNC 密码）；默认以只读观察态连入并忽略所有触控输入，支持双指缩放与平滑平移；点击“接管控制”申请最新 `generation` 控制租约后解锁触控点击/拖拽与悬浮液态玻璃虚拟键盘快捷键栏，失权或断连时立即退回只读态。
   - 做完你能看到什么：在手机上能像远程桌面一样清楚观看 Bot 操作云电脑，遇到需要登录验证时一键安全接管、操作完一键归还，全程不泄漏任何令牌。
   - 先依赖什么：3.6
@@ -509,7 +509,7 @@
 ## 阶段 5：落地移动网络出口、系统推送/分享、签名更新与双端真机发布验收
 
 - [ ] 5.1 接入共享 Rust 浏览器网络出口引擎、Android 前台共享服务与 iOS 前台共享（`FP-096.8`）
-  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/egress.rs` 已直接复用 `botseat-host-bridge::browser_network::BrowserNetworkProviderEngine` 与 `MobileNetworkLifecycle`，`NetworkSettingsScreen` 已接入真实状态/开关与前后台栅栏并通过 Rust 单测；Android 显式 Foreground Service 通知与真机公网/私网联调待补齐）
+  - 状态：IN_PROGRESS（`crates/botseat-mobile-ffi/src/egress.rs` 已直接复用 `botseat-host-bridge::browser_network::BrowserNetworkProviderEngine` 与 `MobileNetworkLifecycle` 并修复移动端交叉编译，`NetworkSettingsScreen` 已接入真实开关/状态并在 PG17 E2E 跑通 `machines/enroll` `deviceKind=mobile` 与前后台栅栏，见 `docs/20261225-阶段2至5验收记录.md`；Android 显式 Foreground Service 通知与真机公网/私网联调待补齐）
   - 这一步到底做什么：在 `crates/botseat-mobile-ffi/src/egress.rs` 编写轻量移动生命周期包装层，**直接复用 `crates/botseat-host-bridge::browser_network::BrowserNetworkProviderEngine` 唯一纯 Rust 实现**（零重复编写 `botseat-browser-network.v1` 帧编解码、2 秒/6 秒租约、Route Epoch Fencing、128/256 KiB 窗口与 16 MiB 流控及 Public-Only 拨号器）；在 Android 上接入显式 Foreground Service（常驻可停止通知）+ `ConnectivityManager` 切网回调；在 iOS 上接入前台活跃生命周期与 `NWPathMonitor`（退后台立即停用并标不可用）；在 Flutter 实现 `/network-sharing-details` 授权与监控页。
   - 做完你能看到什么：开启授权后手机作为稳定 `deviceKind = "mobile"` 设备注册到服务器，云电脑浏览器可安全经手机公共网络访问外网；访问局域网/私网/metadata 地址必被拒绝；切网或退出后台立即清理旧连接。
   - 先依赖什么：1.6、3.6、`Spec 013` `botseat-host-bridge::browser_network`
@@ -531,7 +531,7 @@
   - 对应设计：`design.md` §2.3.4、§4.2.3、§6.4
 
 - [ ] 5.2 实现 APNs（含 Notification Service Extension）/ FCM 推送、精简流式系统分享与深链路由（`FP-096.8`）
-  - 状态：IN_PROGRESS（`LivePushAndShareGateway`（`/api/v0/notification-devices` 与单调 `notification-presence`）、`ShareTargetScreen`（`/share`）、`DeepLinkRouter`（`botseat://`）、Android `ACTION_SEND`/`ACTION_SEND_MULTIPLE` 与 iOS `AppDelegate`/`ShareViewController`/`NotificationService` 已落地；真机 APNs/FCM 凭证投递与 iOS Instruments 200 MiB 分享峰值内存实测待补齐）
+  - 状态：IN_PROGRESS（`LivePushAndShareGateway`（`/api/v0/notification-devices` 与单调 `notification-presence`）、`ShareTargetScreen`（`/share`）、`DeepLinkRouter`（`botseat://`）、Android `ACTION_SEND`/`ACTION_SEND_MULTIPLE` 与 iOS `AppDelegate`/`ShareViewController`/`NotificationService` 及双 `.appex`/`Runner` `Info.plist` 已落地，并通过 PG17 E2E、iOS Simulator 双 `.appex` 安装冷启动与 `botseat://app/v1/share` 深链验证及 Android Debug APK 打包，见 `docs/20261225-阶段2至5验收记录.md`；真机 APNs/FCM 凭证投递与 iOS Instruments 200 MiB 分享峰值内存实测待补齐）
   - 这一步到底做什么：接入 iOS APNs（**首期保留原生 Notification Service Extension** 处理富内容解码与通知附件预处理，零 Flutter Engine）与 Android FCM 设备令牌注册（`/api/v0/notification-devices`），上报前台在线活跃态防重推（`notification-presence`）；在无 FCM 的 Android 设备上保留前台同步服务驱动的本地提醒兜底；实现 Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 分享入口与 `/share` 投放页，以及精简独立链接目标的原生 iOS Share Extension（仅链接最小 C-ABI 静态库子集，实现大文件分块流式上传与 App Group 临时文件即时/启动回收，绝不假设固定 120 MB 上限且不启动 Flutter Engine）；打通全部 `botseat://` 深链冷热启动直达。
   - 做完你能看到什么：App 在后台或锁屏能准时收到消息/决策富推送，点通知直达对应聊天或决策卡；从浏览器、相册或微信点“分享给 BotSeat”能流式投递文字、链接或大文件给任意 Bot 且不留临时垃圾文件。
   - 先依赖什么：3.6
