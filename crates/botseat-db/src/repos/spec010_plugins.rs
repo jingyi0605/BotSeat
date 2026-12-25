@@ -979,6 +979,33 @@ impl Spec010PluginRepo {
         row.as_ref().map(row_to_binding).transpose()
     }
 
+    /// Observed external chat peers for a connection: `(external_chat_id, last_inbound_at, updated_at)`.
+    pub async fn list_external_chat_peers(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<Vec<(String, Option<DateTime<Utc>>, DateTime<Utc>)>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT external_chat_id, last_inbound_at, updated_at
+            FROM external_channel_mappings
+            WHERE connection_id = $1
+            ORDER BY external_chat_id ASC
+            "#,
+        )
+        .bind(connection_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("external_chat_id")?,
+                    row.try_get("last_inbound_at")?,
+                    row.try_get("updated_at")?,
+                ))
+            })
+            .collect()
+    }
+
     pub async fn list_enabled_messaging_bindings(
         &self,
     ) -> Result<Vec<ExternalMessagingBinding>, DbError> {

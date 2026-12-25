@@ -53,6 +53,32 @@ pub fn is_lan_or_local_host(url: &Url) -> bool {
     }
 }
 
+/// Parse a user-supplied URL for a personal self-hosted service (SiYuan, Home Assistant,
+/// CodexHost). Only the scheme is checked (`http`/`https`, a host, no embedded credentials): users
+/// legitimately reach these over LAN hostnames such as `http://homeassistant:8123`, matching the
+/// original connectors, so no LAN-only/HTTPS rule applies.
+pub fn parse_service_url(raw: &str) -> Result<Url, CoreError> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| {
+        CoreError::validation(
+            "invalid_service_url",
+            format!("'{}' is not a valid http(s) URL.", raw.trim()),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return Err(CoreError::validation(
+            "invalid_service_url",
+            "The service URL must use http:// or https:// and include a host.",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::validation(
+            "invalid_service_url",
+            "The service URL must not contain embedded credentials.",
+        ));
+    }
+    Ok(parsed)
+}
+
 /// Validate a self-hosted connector URL (`Requirement 8.3`):
 /// - Rejects embedded credentials or sensitive query params.
 /// - Public hosts MUST use `https`.
