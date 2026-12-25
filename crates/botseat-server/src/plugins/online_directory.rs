@@ -33,7 +33,12 @@ use botseat_plugins::manifest::{
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+    is_enterprise_whitelisted_persistent_connector,
 };
+use botseat_plugins::package_cache::{
+    PluginPackageCache, resolve_stdio_connector_launch_with_manifest,
+};
+use botseat_plugins::package_import::{import_plugin_zip, resolve_skill_content_from_files};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,6 +46,7 @@ use serde_json::{Value, json};
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::plugins::managed_snapshot::{self, Vendor};
+use crate::plugins::online_github;
 use crate::plugins::online_modelscope;
 use crate::plugins::webhooks_and_catalog::{
     ConnectComposioRequest, ConnectPipedreamRequest, connect_composio_app, connect_pipedream_app,
@@ -78,7 +84,7 @@ pub struct OnlineDirectoryField {
 #[serde(rename_all = "camelCase")]
 pub struct OnlineDirectoryApp {
     pub id: String,
-    /// `"mcp_registry"` | `"modelscope"` | `"pipedream"` | `"composio"`
+    /// `"mcp_registry"` | `"modelscope"` | `"github_community"` | `"pipedream"` | `"composio"`
     pub source: String,
     pub title: String,
     #[serde(default)]
@@ -93,8 +99,8 @@ pub struct OnlineDirectoryApp {
     pub website_url: Option<String>,
     #[serde(default)]
     pub repository_url: Option<String>,
-    /// `"remote_free"` | `"remote_key"` | `"local_package"` | `"pipedream_oauth"` |
-    /// `"composio_oauth"` | `"unsupported"` (no recipe BotSeat can run)
+    /// `"remote_free"` | `"remote_key"` | `"local_package"` | `"github_package"` |
+    /// `"pipedream_oauth"` | `"composio_oauth"` | `"unsupported"` (no recipe BotSeat can run)
     pub install_kind: String,
     #[serde(default)]
     pub endpoint_url: Option<String>,
@@ -102,6 +108,10 @@ pub struct OnlineDirectoryApp {
     pub package_command: Option<String>,
     #[serde(default)]
     pub package_args: Vec<String>,
+    #[serde(default)]
+    pub package_url: Option<String>,
+    #[serde(default)]
+    pub requires_local_confirm: bool,
     #[serde(default)]
     pub app_slug: Option<String>,
     #[serde(default)]
@@ -149,11 +159,13 @@ struct DirectoryCursor {
     r: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     m: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    g: Option<u32>,
 }
 
 impl DirectoryCursor {
     fn encode(&self) -> Option<String> {
-        if self.r.is_none() && self.m.is_none() {
+        if self.r.is_none() && self.m.is_none() && self.g.is_none() {
             return None;
         }
         serde_json::to_vec(self)
@@ -171,6 +183,7 @@ impl DirectoryCursor {
             .unwrap_or_else(|| Self {
                 r: Some(raw.to_owned()),
                 m: None,
+                g: None,
             })
     }
 }
@@ -202,15 +215,27 @@ pub async fn get_online_directory(
         .into_iter()
         .map(|i| i.plugin_key)
         .collect();
+    let installed_online_ids: BTreeSet<String> = repo
+        .list_connections(None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| {
+            c.config
+                .get("onlineDirectoryId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
 
-    // The MCP Registry only indexes English metadata, so Chinese keywords go to ModelScope alone.
+    // The MCP Registry only indexes English metadata, so Chinese keywords go to ModelScope + GitHub.
     let cjk_query = q_trimmed.as_deref().is_some_and(contains_cjk);
     let first_page = cursor.is_none();
-    let (reg_cursor, ms_page) = match cursor.as_deref() {
-        None => (None, Some(1)),
+    let (reg_cursor, ms_page, gh_page) = match cursor.as_deref() {
+        None => (None, Some(1), Some(1)),
         Some(raw) => {
             let c = DirectoryCursor::decode(raw);
-            (c.r, c.m)
+            (c.r, c.m, c.g)
         }
     };
     let want_registry = !cjk_query && (first_page || reg_cursor.is_some());
@@ -219,9 +244,10 @@ pub async fn get_online_directory(
     } else {
         (limit / 2).clamp(6, 24)
     };
+    let gh_page_size = (limit / 2).clamp(6, 12);
 
     let q_ref = q_trimmed.as_deref();
-    let (reg_res, ms_res) = tokio::join!(
+    let (reg_res, ms_res, gh_res) = tokio::join!(
         async {
             if want_registry {
                 Some(fetch_mcp_registry_page(q_ref, reg_cursor.as_deref(), limit).await)
@@ -234,6 +260,15 @@ pub async fn get_online_directory(
                 Some(page) => Some(online_modelscope::fetch_list(q_ref, page, ms_page_size).await),
                 None => None,
             }
+        },
+        async {
+            if !online_github::is_enabled_for_runtime() {
+                return None;
+            }
+            match gh_page {
+                Some(page) => Some(online_github::fetch_list(q_ref, page, gh_page_size).await),
+                None => None,
+            }
         }
     );
 
@@ -242,6 +277,21 @@ pub async fn get_online_directory(
     let mut failed_sources: Vec<&'static str> = Vec::new();
     let mut first_error: Option<ApiError> = None;
     let mut next = DirectoryCursor::default();
+
+    // Place GitHub community `botseat-plugin` tagged plugins first so third-party ecosystem plugins
+    // are immediately discoverable in the marketplace.
+    match (gh_res, gh_page) {
+        (Some(Ok(page)), Some(current)) => {
+            items.extend(page.items);
+            next.g = page.has_more.then_some(current + 1);
+            sources.push("github_community");
+        }
+        (Some(Err(err)), _) => {
+            failed_sources.push("github_community");
+            first_error.get_or_insert(err);
+        }
+        _ => {}
+    }
 
     match reg_res {
         Some(Ok((page_items, next_cursor))) => {
@@ -292,7 +342,14 @@ pub async fn get_online_directory(
     for item in &mut items {
         if matches!(item.source.as_str(), "mcp_registry" | "modelscope") {
             let pkey = online_mcp_plugin_key(&item.id, &item.title);
-            item.installed = installed_keys.contains(&pkey);
+            item.installed =
+                installed_keys.contains(&pkey) || installed_online_ids.contains(&item.id);
+        } else if item.source == "github_community" {
+            let slug_installed = item
+                .app_slug
+                .as_deref()
+                .is_some_and(|s| installed_keys.contains(s));
+            item.installed = installed_online_ids.contains(&item.id) || slug_installed;
         }
     }
 
@@ -311,21 +368,44 @@ pub struct OnlineDirectoryAppQuery {
     pub id: String,
 }
 
-/// `GET /api/plugins/online-directory/app?id=modelscope:<id>` — resolve a list card into a fully
-/// guided app (install kind, endpoint / package command and form fields).
+/// `GET /api/plugins/online-directory/app?id=modelscope:<id>|github:<owner>/<repo>` — resolve a
+/// list card into a fully guided app (install kind, endpoint / package URL / command & form fields).
 pub async fn get_online_directory_app(
     State(state): State<AppState>,
     Query(query): Query<OnlineDirectoryAppQuery>,
 ) -> ApiResult<Json<Value>> {
     let id = query.id.trim();
+    let repo = Spec010PluginRepo::new(state.pool.clone());
+    if let Some(raw_repo) = id.strip_prefix("github:") {
+        let mut app = online_github::fetch_detail(raw_repo).await?;
+        let installed_keys: BTreeSet<String> = repo
+            .list_installations()
+            .await?
+            .into_iter()
+            .map(|i| i.plugin_key)
+            .collect();
+        let installed_by_conn = repo
+            .list_connections(None)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|c| {
+                c.config.get("onlineDirectoryId").and_then(Value::as_str) == Some(app.id.as_str())
+            });
+        app.installed = installed_by_conn
+            || app
+                .app_slug
+                .as_deref()
+                .is_some_and(|k| installed_keys.contains(k));
+        return Ok(Json(json!({ "app": app })));
+    }
     let raw_id = id.strip_prefix("modelscope:").ok_or_else(|| {
         ApiError::bad_request(
             "unsupported_online_app",
-            "Only ModelScope list cards need a detail lookup",
+            "Only ModelScope and GitHub community list cards need a detail lookup",
         )
     })?;
     let mut app = online_modelscope::fetch_detail(raw_id).await?;
-    let repo = Spec010PluginRepo::new(state.pool.clone());
     let pkey = online_mcp_plugin_key(&app.id, &app.title);
     app.installed = repo
         .list_installations()
@@ -383,6 +463,8 @@ fn managed_app_card(
         endpoint_url: None,
         package_command: None,
         package_args: Vec::new(),
+        package_url: None,
+        requires_local_confirm: false,
         app_slug: Some(slug),
         fields: Vec::new(),
         installed,
@@ -727,6 +809,8 @@ fn normalize_registry_entry(entry: &Value) -> Option<OnlineDirectoryApp> {
                 endpoint_url: Some(endpoint),
                 package_command: None,
                 package_args: Vec::new(),
+                package_url: None,
+                requires_local_confirm: false,
                 app_slug: None,
                 fields,
                 installed: false,
@@ -776,6 +860,8 @@ fn normalize_registry_entry(entry: &Value) -> Option<OnlineDirectoryApp> {
                 endpoint_url: None,
                 package_command: Some(cmd),
                 package_args: args,
+                package_url: None,
+                requires_local_confirm: true,
                 app_slug: None,
                 fields,
                 installed: false,
@@ -1315,6 +1401,8 @@ pub async fn install_online_directory_app(
                     endpoint: Some(endpoint.clone()),
                     command: None,
                     args: Vec::new(),
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
                     persistent_state: false,
                     setup: None,
                     tools: Vec::new(),
@@ -1493,6 +1581,8 @@ pub async fn install_online_directory_app(
                     endpoint: None,
                     command: Some(cmd.clone()),
                     args: app.package_args.clone(),
+                    cwd: None,
+                    env: std::collections::BTreeMap::new(),
                     persistent_state: false,
                     setup: None,
                     tools: Vec::new(),
@@ -1588,6 +1678,260 @@ pub async fn install_online_directory_app(
                     "ok": true,
                     "pluginKey": plugin_key,
                     "connection": conn,
+                    "toolCount": visible_tools.len(),
+                    "tools": visible_tools,
+                })),
+            ))
+        }
+        "github_package" => {
+            let package_url = app
+                .package_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_online_app",
+                        "GitHub community plugin is missing a package archive URL",
+                    )
+                })?;
+
+            let zip_bytes = online_github::download_package_zip(package_url).await?;
+            let imported = import_plugin_zip(&zip_bytes, &BTreeSet::new())?;
+            let manifest = imported.manifest;
+            let has_stdio = manifest
+                .connections
+                .iter()
+                .any(|c| c.transport == ConnectorTransport::Stdio);
+            let enterprise_blocked_stdio = manifest.connections.iter().any(|c| {
+                c.transport == ConnectorTransport::Stdio
+                    && !is_enterprise_whitelisted_persistent_connector(
+                        &manifest.key,
+                        c.command.as_deref().unwrap_or(""),
+                    )
+            });
+            if auth.space_type == SpaceType::Enterprise && enterprise_blocked_stdio {
+                return Err(ApiError::forbidden(
+                    "enterprise_stdio_forbidden",
+                    "Enterprise space forbids running local stdio plugin packages on the server",
+                ));
+            }
+            if has_stdio && !req.confirm_local_package {
+                return Err(ApiError::bad_request(
+                    "local_package_confirm_required",
+                    "Please confirm running this community plugin package on your server",
+                ));
+            }
+
+            let cache =
+                PluginPackageCache::from_state_root(state.connector_supervisor.plugin_state_root());
+            let materialized = cache.materialize_zip(&imported.archive_bytes)?;
+
+            let gh_plugin_key = manifest.key.clone();
+            let manifest_val = serde_json::to_value(&manifest).unwrap_or_else(|_| json!({}));
+            repo.upsert_installation(&PluginInstallation {
+                id: new_uuid_v7(),
+                plugin_key: gh_plugin_key.clone(),
+                version: manifest.version.clone(),
+                source_id: None,
+                status: PluginInstallationStatus::Installed,
+                manifest: manifest_val,
+                install_path: materialized.root_dir.display().to_string(),
+                sha256: materialized.sha256,
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+            repo.set_installation_package_archive(&gh_plugin_key, Some(&imported.archive_bytes))
+                .await?;
+
+            // Hydrate bundled `SKILL.md` skills into `saved_skills`
+            let skills_to_sync: Vec<(String, String, Option<String>, String)> = manifest
+                .skills
+                .iter()
+                .map(|s| {
+                    (
+                        s.slug.clone(),
+                        s.name.clone(),
+                        s.description.clone(),
+                        resolve_skill_content_from_files(s, &imported.files).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let synced_skills = repo
+                .sync_plugin_skills(&gh_plugin_key, &skills_to_sync)
+                .await
+                .unwrap_or(0);
+
+            // Split user-supplied setup fields into non-secret `values` and encrypted `secrets`
+            let mut plain_values = serde_json::Map::new();
+            let mut secret_values = serde_json::Map::new();
+            for f in &app.fields {
+                if let Some(val) = resolve_field_value(&req.values, f) {
+                    if f.secret {
+                        secret_values.insert(f.key.clone(), json!(val));
+                    } else {
+                        plain_values.insert(f.key.clone(), json!(val));
+                    }
+                }
+            }
+            let secrets_obj = if secret_values.is_empty() {
+                json!({})
+            } else {
+                let mut m = secret_values.clone();
+                m.insert("env".to_owned(), Value::Object(secret_values));
+                Value::Object(m)
+            };
+
+            let first_conn = manifest.connections.first();
+            let mut conn_cfg = json!({
+                "ownerUserId": auth.user_id,
+                "websiteUrl": app.website_url,
+                "repositoryUrl": app.repository_url,
+                "onlineDirectoryId": app.id,
+                "values": Value::Object(plain_values),
+                "runtime_generation": 1,
+            });
+            if let Some(cdef) = first_conn {
+                match cdef.transport {
+                    ConnectorTransport::Http => {
+                        conn_cfg["transport"] = json!("http");
+                        if let Some(ep) = &cdef.endpoint {
+                            conn_cfg["url"] = json!(ep);
+                        }
+                    }
+                    ConnectorTransport::Stdio => {
+                        conn_cfg["transport"] = json!("stdio");
+                        if let Some(cmd) = &cdef.command {
+                            conn_cfg["command"] = json!(cmd);
+                        }
+                        if !cdef.args.is_empty() {
+                            conn_cfg["args"] = json!(cdef.args);
+                        }
+                        if let Some(cwd) = &cdef.cwd {
+                            conn_cfg["cwd"] = json!(cwd);
+                        }
+                        if cdef.persistent_state {
+                            conn_cfg["persistentState"] = json!(true);
+                        }
+                    }
+                    ConnectorTransport::Builtin => {
+                        conn_cfg["transport"] = json!("builtin");
+                    }
+                }
+            }
+
+            let mut visible_tools: Vec<DiscoveredMcpTool> = Vec::new();
+            let mut last_error: Option<String> = None;
+            let status = if first_conn.is_none() || req.skip_probe {
+                PluginConnectionStatus::Ready
+            } else if let Some(cdef) = first_conn {
+                match cdef.transport {
+                    ConnectorTransport::Http => {
+                        if let Some(ep) = cdef.endpoint.as_deref().filter(|e| !e.contains("${")) {
+                            let mut headers = BTreeMap::new();
+                            if let Some(tok) = secrets_obj
+                                .get("API_TOKEN")
+                                .or_else(|| secrets_obj.get("token"))
+                                .and_then(Value::as_str)
+                            {
+                                headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
+                            }
+                            match HttpMcpClient::new(ep, headers, DEFAULT_HTTP_MCP_TIMEOUT) {
+                                Ok(client) => match client.list_tools().await {
+                                    Ok(tools) => {
+                                        visible_tools =
+                                            filter_bot_visible_tools(Some(cdef), &tools);
+                                        PluginConnectionStatus::Ready
+                                    }
+                                    Err(e) => {
+                                        last_error = Some(e.to_core_error().message().to_owned());
+                                        PluginConnectionStatus::Error
+                                    }
+                                },
+                                Err(e) => {
+                                    last_error = Some(e.to_core_error().message().to_owned());
+                                    PluginConnectionStatus::Error
+                                }
+                            }
+                        } else {
+                            PluginConnectionStatus::Ready
+                        }
+                    }
+                    ConnectorTransport::Stdio => {
+                        let runtime_env =
+                            crate::plugins::resolve_plugin_runtime_env(&state, Some(&manifest))
+                                .await?;
+                        if let Some(launch) = resolve_stdio_connector_launch_with_manifest(
+                            &conn_cfg,
+                            Some(cdef),
+                            Some(&manifest),
+                            &secrets_obj,
+                            Some(&materialized.root_dir),
+                            &runtime_env,
+                        ) {
+                            let client = StdioMcpClient::new(
+                                launch.command,
+                                launch.args,
+                                launch.env,
+                                DEFAULT_HTTP_MCP_TIMEOUT,
+                            )
+                            .with_cwd(launch.cwd);
+                            match client.list_tools().await {
+                                Ok(tools) => {
+                                    visible_tools = filter_bot_visible_tools(Some(cdef), &tools);
+                                    PluginConnectionStatus::Ready
+                                }
+                                Err(e) => {
+                                    last_error = Some(e.to_core_error().message().to_owned());
+                                    PluginConnectionStatus::Error
+                                }
+                            }
+                        } else {
+                            PluginConnectionStatus::Ready
+                        }
+                    }
+                    ConnectorTransport::Builtin => PluginConnectionStatus::Ready,
+                }
+            } else {
+                PluginConnectionStatus::Ready
+            };
+
+            conn_cfg["tool_snapshot"] =
+                serde_json::to_value(&visible_tools).unwrap_or_else(|_| json!([]));
+
+            let conn_id = new_uuid_v7();
+            let conn = PluginConnection {
+                id: conn_id,
+                plugin_key: gh_plugin_key.clone(),
+                account_label: if manifest.name.en.trim().is_empty() {
+                    app.title
+                } else {
+                    manifest.name.en
+                },
+                status,
+                config: conn_cfg,
+                secrets_enc: None,
+                device_link_state: None,
+                poll_lease_owner: None,
+                poll_lease_expires_at: None,
+                last_error,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.insert_connection(&conn).await?;
+            if secrets_obj.as_object().is_some_and(|m| !m.is_empty()) {
+                repo.set_connection_secrets(conn_id, &state.config.auth_secret, &secrets_obj)
+                    .await?;
+            }
+
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "ok": true,
+                    "pluginKey": gh_plugin_key,
+                    "connection": conn,
+                    "syncedSkills": synced_skills,
                     "toolCount": visible_tools.len(),
                     "tools": visible_tools,
                 })),

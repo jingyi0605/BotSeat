@@ -283,6 +283,8 @@ fn card_from(v: &Value, use_readme: bool) -> Option<OnlineDirectoryApp> {
         endpoint_url: None,
         package_command: None,
         package_args: Vec::new(),
+        package_url: None,
+        requires_local_confirm: false,
         app_slug: None,
         fields: Vec::new(),
         installed: false,

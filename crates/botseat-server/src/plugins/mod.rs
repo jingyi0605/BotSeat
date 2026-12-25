@@ -8,6 +8,7 @@ pub mod lifecycle;
 pub mod managed_snapshot;
 pub mod oauth_and_device;
 pub mod online_directory;
+pub mod online_github;
 pub mod online_modelscope;
 pub mod online_stats;
 pub mod storage_routes;

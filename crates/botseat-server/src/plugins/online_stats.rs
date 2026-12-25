@@ -22,11 +22,18 @@ use sqlx::PgPool;
 
 use crate::error::ApiResult;
 use crate::plugins::managed_snapshot::{self, Vendor};
+use crate::plugins::online_github;
 use crate::plugins::online_modelscope;
 use crate::state::AppState;
 
 /// Data sources in display order. Ids match `OnlineDirectoryApp.source`.
-const SOURCES: [&str; 4] = ["mcp_registry", "modelscope", "pipedream", "composio"];
+const SOURCES: [&str; 5] = [
+    "mcp_registry",
+    "modelscope",
+    "github_community",
+    "pipedream",
+    "composio",
+];
 /// Fixed lower bound shown as `100,000+` for MCP Registry (searched live on demand only).
 const MCP_REGISTRY_FLOOR_COUNT: u64 = 100_000;
 /// Dynamic counts (ModelScope) are recomputed when older than this.
@@ -120,7 +127,12 @@ impl Drop for RefreshGuard {
 }
 
 fn source_key() -> String {
-    online_modelscope::base_url()
+    format!(
+        "{}|{}|{}",
+        online_modelscope::base_url(),
+        online_github::api_base_url(),
+        online_github::plugin_topic()
+    )
 }
 
 /// Apply `f` to the in-memory stats when they still belong to `key`.
@@ -192,9 +204,15 @@ fn start_refresh(pool: &PgPool, key: &str) -> bool {
 }
 
 async fn refresh(pool: &PgPool, key: &str) {
-    let modelscope = online_modelscope::fetch_total().await;
+    let (modelscope, github) = tokio::join!(
+        online_modelscope::fetch_total(),
+        online_github::fetch_total()
+    );
     if let Err(err) = &modelscope {
         tracing::warn!(error = ?err, "Failed counting ModelScope MCP servers");
+    }
+    if let Err(err) = &github {
+        tracing::warn!(error = ?err, "Failed counting GitHub community plugins");
     }
 
     let finished = update(key, |s| {
@@ -202,6 +220,16 @@ async fn refresh(pool: &PgPool, key: &str) {
             .insert("mcp_registry".to_owned(), MCP_REGISTRY_FLOOR_COUNT);
         if let Ok(n) = modelscope {
             s.counts.insert("modelscope".to_owned(), n);
+        }
+        // Always record a numeric value for github_community (falling back to cached/0 on rate limit)
+        // so optional GitHub rate limits never block the overall stats snapshot from completing.
+        match github {
+            Ok(n) => {
+                s.counts.insert("github_community".to_owned(), n);
+            }
+            Err(_) => {
+                s.counts.entry("github_community".to_owned()).or_insert(0);
+            }
         }
         s.counts.insert(
             "pipedream".to_owned(),
@@ -236,6 +264,7 @@ mod tests {
         s.counts
             .insert("mcp_registry".to_owned(), MCP_REGISTRY_FLOOR_COUNT);
         s.counts.insert("modelscope".to_owned(), 10);
+        s.counts.insert("github_community".to_owned(), 4);
         s.counts.insert("pipedream".to_owned(), 10);
         s.counts.insert("composio".to_owned(), 10);
         s.updated_at = Some(Utc::now() - ChronoDuration::seconds(updated_ago_secs));
@@ -291,7 +320,8 @@ mod tests {
         assert_eq!(sources[0]["capped"], true);
         assert_eq!(sources[1]["count"], 5);
         assert_eq!(sources[1]["capped"], false);
-        assert!(sources[3]["count"].is_null(), "unknown count is null");
+        assert!(sources[2]["count"].is_null(), "unknown count is null");
+        assert!(sources[4]["count"].is_null(), "unknown count is null");
     }
 
     #[test]
