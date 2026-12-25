@@ -2,7 +2,7 @@
 
 - 验收日期：2026-12-25
 - 对应 Spec：`specs/010.4-Bitwarden凭据解密与读取闭环/`
-- 架构选型：Bitwarden / Vaultwarden 采用纯 Rust KDF（PBKDF2-HMAC-SHA256 / Argon2id）+ HKDF-Expand + EncString（Type 0/2 + Per-Cipher Key）+ RFC 6238 TOTP（详见 `design.md` §1.3）；1Password 复刻 `OutcomeGo` 官方 `op` CLI Service Account 路径并同步提供纯 Rust 1Password Connect Server 客户端。
+- 架构选型：Bitwarden / Vaultwarden 采用纯 Rust KDF（PBKDF2-HMAC-SHA256 / Argon2id）+ HKDF-Expand + EncString（Type 0/2 + Per-Cipher Key）+ RFC 6238 TOTP（详见 `design.md` §1.3）；1Password 采用原生 Rust 客户端（`onepassword.rs`），支持隔离调用本机官方 `op` CLI（Service Account 模式，不内置第三方 shell 安装脚本）与纯 Rust 1Password Connect Server REST 客户端。
 
 ---
 
@@ -39,34 +39,69 @@
      - PG17 `approval_requests`
   10. 一次性 Vaultwarden 容器与临时 PG17 容器均已自动销毁，无残留。
 
+### 1.3 可复现运行命令说明（默认进程内 Mock 模式 vs 一次性 Docker Vaultwarden 实机模式）
+
+- **默认自动化复现命令（无需外部容器，进程内真实 Type 2 EncString + 真实 `botseat-daemon` + 真实 Chromium CDP + 临时 PG17）**：
+  ```bash
+  bash scripts/test-db.sh -p botseat-daemon --test spec010_4_credentials_browser_fill_e2e
+  ```
+- **一次性 Docker Vaultwarden 实机复现步骤**：
+  1. 启动临时无状态 Vaultwarden 容器：
+     ```bash
+     docker run -d --rm --name vw-e2e -p 127.0.0.1:18080:80 \
+       -e I_REALLY_WANT_VOLATILE_STORAGE=true -e SIGNUPS_ALLOWED=true \
+       vaultwarden/server:latest
+     ```
+  2. 注册测试账号、调用 `/api/accounts/api-key` 签发 `client_id` / `client_secret` 并写入一条 Type 2 EncString 加密登录项。
+  3. 注入全部实机环境变量并执行 E2E 测试（完成后 `docker rm -f vw-e2e` 销毁）：
+     ```bash
+     BOTSEAT_LIVE_VAULTWARDEN_URL=http://127.0.0.1:18080 \
+     BOTSEAT_LIVE_VAULTWARDEN_EMAIL=... \
+     BOTSEAT_LIVE_VAULTWARDEN_CLIENT_ID=... \
+     BOTSEAT_LIVE_VAULTWARDEN_CLIENT_SECRET=... \
+     BOTSEAT_LIVE_VAULTWARDEN_MASTER_PASSWORD=... \
+     BOTSEAT_LIVE_VAULTWARDEN_SECRET_USER=... \
+     BOTSEAT_LIVE_VAULTWARDEN_SECRET_PASS=... \
+     BOTSEAT_LIVE_VAULTWARDEN_TOTP_SEED=... \
+     bash scripts/test-db.sh -p botseat-daemon --test spec010_4_credentials_browser_fill_e2e
+     ```
+  （注：本轮 Round-1 整改后已重新跑通默认模式 `spec010_4_credentials_browser_fill_e2e` 全链路 + 真实 Chromium 表单提交；一次性 Docker Vaultwarden `v1.38.0` 实机回放为初版实测记录，本轮未另行重跑容器实例。）
+
 ---
 
 ## 二、自动化单元测试与临时 PG17 集成测试结果
 
 | 测试集 | 执行命令 | 结果 | 覆盖重点 |
 | --- | --- | --- | --- |
-| `botseat-plugins` 密码学与 1Password 单测 | `cargo test -p botseat-plugins --lib -- bitwarden onepassword catalog` | `12 passed; 0 failed` | PBKDF2-SHA256、Argon2id、HKDF-Expand、EncString Type 0/2、MAC 篡改拒绝、RFC 6238 TOTP、1Password Connect REST、1Password `op` CLI 隔离与令牌脱敏、插件目录与中英文本地化完整性 |
-| `botseat-core` 工具契约单一真源 | `TZ=UTC` / `TZ=Asia/Shanghai` `node scripts/sync-tool-contracts.mjs` + `cargo test -p botseat-core tool_contracts` | `3 passed; 0 failed`（跨时区 SHA-256 一致） | `GetCredentialProviderStatus`、`ListCredentials`、`RequestCredentialReadApproval`、`ReadCredential` 全归 Tier 3 `builtin` |
-| `botseat-computer` 浏览器工具单测 | `cargo test -p botseat-computer --lib browser` | `3 passed; 0 failed` | 浏览器 CDP 与主机名/脱敏逻辑 |
-| `botseat-server` 工具路由 Parity（PG17） | `bash scripts/test-db.sh -p botseat-server --test spec004_2_tools_and_scheduling` | `5 passed; 0 failed` | `IMPLEMENTED_BUILTIN_TOOLS` 全量服务端路由零 404 |
-| `botseat-server` 凭据闭环（PG17） | `bash scripts/test-db.sh -p botseat-server --test spec010_4_credentials_pg` | `1 passed; 0 failed` | Bitwarden（含错误主密码拒绝、Per-Cipher Key 解密 + TOTP）+ 1Password Connect 校验/状态/检索/审批/多字段原子消费/重放 403/跨 Bot 隔离/`secure-fill/resolve` |
-| `botseat-server` 存量插件回归（PG17） | `bash scripts/test-db.sh -p botseat-server --test spec010_plugins_server_pg` | `4 passed; 0 failed`（1 ignored 在线市场） | 存量 `/api/bitwarden/*` 路由已升级为真实 EncString 密文验证，向后兼容 |
-| `botseat-worker` 前缀稳定性与 Parity（PG17） | `bash scripts/test-db.sh -p botseat-worker --test spec004_2_prefix_and_parity` | `4 passed; 0 failed` | 加入 4 个 Tier 3 凭据工具后跨轮 `tools_sha`/`system_sha`/`prompt_cache_key` 100% 恒定 |
-| `botseat-daemon` 全栈实机 E2E（PG17 + Vaultwarden 1.38.0 + Chromium） | `bash scripts/test-db.sh -p botseat-daemon --test spec010_4_credentials_browser_fill_e2e`（直连一次性 Vaultwarden 1.38.0 容器） | `1 passed; 0 failed` | 搜索 → 审批 → 真解密 → 安全 DOM 填充与表单提交 → 7 个面零明文泄漏 |
+| `botseat-plugins` 密码学、1Password 与分发单测 | `~/.cache/botseat-agents/build.sh cargo test -p botseat-plugins --lib -- bitwarden onepassword catalog dispatcher` | `15 passed; 0 failed` | 独立黄金向量（Python PBKDF2-SHA256、Node Argon2id、RFC 5869 HKDF-Expand、OpenSSL AES-256-CBC EncString Type 0/2）、MAC 篡改拒绝、RFC 6238 TOTP、1Password Connect REST、隔离 `op` CLI 与 `-` 参数注入拦截、密钥结构体 `Debug` 脱敏与 `Drop` 清零、`get_cfg_raw` 保留密码空白、目录与本地化完整性 |
+| `botseat-core` 子代理门禁单测 | `~/.cache/botseat-agents/build.sh cargo test -p botseat-core --lib subagent` | `1 passed; 0 failed` | 非 `computerUse` 子代理禁用全部 4 个凭据工具 |
+| `botseat-computer` 浏览器安全填充单测 | `~/.cache/botseat-agents/build.sh cargo test -p botseat-computer --lib browser` | `9 passed; 0 failed`（含 `browser::tools::tests` 6 项） | `__secretFill` 缺主机名失败关闭、主机名归一化与失配拒绝、凭据引用标记识别、表单/焦点脚本生成、原始/Debug/JSON/URL 多编码脱敏、`browser_type` 焦点失败关闭 |
+| `botseat-server` 工具路由 Parity（PG17） | `~/.cache/botseat-agents/build.sh bash scripts/test-db.sh -p botseat-server --test spec004_2_tools_and_scheduling` | `5 passed; 0 failed` | `IMPLEMENTED_BUILTIN_TOOLS` 全量服务端路由零 404 |
+| `botseat-server` 凭据闭环与安全回归（PG17） | `~/.cache/botseat-agents/build.sh bash scripts/test-db.sh -p botseat-server --test spec010_4_credentials_pg` | `1 passed; 0 failed` | Bitwarden/1Password 全流程、单次消费 `SecureFillLease` 默认值与 `owner_user_id`/`bot_id`/`run_id` 作用域绑定、`/api/internal/secure-fill/purge`、Activity Panel 撤销已批未消费审批、断开连接自动吊销审批与租约、`vaultId` 绑定、空 `targetHostname` 拒绝、1Password `test` 错配切 `Error`、`executor`/例程拦截 |
+| `botseat-server` 存量插件回归（PG17） | `~/.cache/botseat-agents/build.sh bash scripts/test-db.sh -p botseat-server --test spec010_plugins_server_pg` | `4 passed; 0 failed`（1 ignored 在线市场） | 存量 `/api/bitwarden/*` 路由向后兼容 |
+| `botseat-worker` 前缀稳定性与 Parity（PG17） | `~/.cache/botseat-agents/build.sh bash scripts/test-db.sh -p botseat-worker --test spec004_2_prefix_and_parity` | `4 passed; 0 failed` | Tier 3 凭据工具跨轮 `tools_sha`/`system_sha`/`prompt_cache_key` 100% 恒定 |
+| `botseat-daemon` 全栈浏览器填充 E2E（PG17 + Chromium） | `~/.cache/botseat-agents/build.sh bash scripts/test-db.sh -p botseat-daemon --test spec010_4_credentials_browser_fill_e2e` | `1 passed; 0 failed` | 默认进程内加密 Vault + 真实 `botseat-daemon` + 真实 Chromium 表单填充提交 + 单次消费租约 + 7 个面零明文泄漏 |
 
 ---
 
-## 三、独立复核整改闭环（Round 1）
+## 三、独立复核整改闭环（含功能复核 Round 1 全量整改）
 
-独立复核 Agent 首轮审查发现 5 项阻塞问题与 5 项非阻塞改进，均已全部整改并完成回归验证：
+### 3.1 初轮结构复核整改
 
-1. **跨轮交互审批 `run_id` 失配**：`internal_tools.rs` 中 `ReadCredential` 改为 `run_id: None`，`spec010_plugins.rs` 中 SQL 条件改为 `($9::uuid IS NULL OR run_id IS NULL OR run_id = $9)`；已新增 `run_1` 申请 → Activity Panel 批准 → `run_2` 读取回归测试并通过。
-2. **`bitwarden:*` / `1password:*` 插件工具死路**：在 `daemon_executor.rs`（`ChannelSendToUserHandler::handle_tool_rich`）统一拦截 6 个凭据插件工具并透明转发至服务端 `ListCredentials` / `RequestCredentialReadApproval` / `ReadCredential`。
-3. **`connect_connection` 未实测校验与 `test_connection` 空字段放行**：在 `connections.rs` 两侧对 Bitwarden 与 1Password 均执行真实 `verify_connection()`，缺少必要凭据时返回 `501` 并置 `Error`；已新增 `connect` 错密码拒绝与 `test` 缺字段 `501` 回归测试并通过。
-4. **`Computer` `type` 绕过 `targetHostname` 校验**：在 `handle_secure_computer_type` 补齐 `expected_hostname` 一致性检查与活动浏览器页面 `location.hostname` 失败关闭核验。
-5. **Activity Panel 批准未生成 `read_lease_digest`**：在 `activity/mod.rs` 批准 `bitwarden_read` 时生成 SHA-256 `read_lease_digest` 并同步更新 DM 卡片 `cardState`。
-6. **非阻塞改进**：`bitwarden.rs` / `onepassword.rs` 增加 8 MiB HTTP 响应上限；`onepassword.rs` 尊重 `allow_local_test_http` 并兼容 `BOTSEAT_OP_CLI_DIR` 及 `/workspace/.local/share/botseat/1password-cli/2.40.0/op`。
-7. **Round 2 独立复核结论**：**PASS**（无阻塞问题，所有 5 项阻塞修复、非阻塞修复、文档与实机/PG17 回归测试均已逐行核验通过）。
+首轮结构复核发现的跨轮审批 `run_id`、插件工具转发、`connect/test` 实连校验、`Computer type` 主机名校验与 Activity Panel `read_lease_digest` 问题均已闭环。
+
+### 3.2 独立功能复核 Round 1 整改（2026-12-25）
+
+针对独立功能复核 Round 1 提出的全部阻塞、主要、次要与合规意见，已逐项完成代码修复与自动化回归：
+
+1. **BLOCKER 1（`SecureFillLease` 单次消费与作用域绑定）**：Worker 两侧（`handle_secure_browser_fill` / `handle_secure_computer_type`）与服务端 `ResolveSecureFillRequest` 默认值统一改为 `consume = true`；`post_internal_secure_fill_resolve` 查询解析 Bot 的权威 `owner_user_id` 并强校验 `lease.owner_user_id == bot.owner_user_id`（未知 Bot 返 `403`，即使 `lease.bot_id == None` 也不得跨所有者读取）、校验 `bot_id` 与 `run_id`；新增 `POST /api/internal/secure-fill/purge` 并在轮次结束/报错/取消与连接断开/删除/重配置时清空租约。
+2. **BLOCKER 2（云电脑明文防泄漏与多编码脱敏）**：`screen/actions.rs` 的 `type` 动作改为通过 stdin（`xdotool type --clearmodifiers --delay 12 --file -`）传参，彻底消除 `/proc/<pid>/cmdline` 明文；Unicode `xclip` 粘贴后立即清空 X11 `clipboard`/`primary`；错误字符串绝不格式化 `args` 或输入文本；`daemon_executor.rs` 与 `browser/tools.rs` 的脱敏器升级覆盖原文、Rust `Debug` 转义、JSON 转义及大小写/`+` URL 编码。
+3. **MAJOR 3（审批撤销、连接变更吊销、`vaultId` 与 `targetHostname` 强校验）**：`deny_request` 与 Activity Panel `reject` 支持所有者撤销已批准但未消费的 `bitwarden_read` 审批（清空 `read_lease_digest` 并清理对应租约）；连接断开/删除/重配置自动吊销待批与已批未消费凭据审批并清空租约；消费时严格以审批行内 `vaultId` 为准且拒绝请求传参篡改；审批申请/读取拒绝空或不可解析 `targetHostname`，`browser/tools.rs` 在 `__secretFill = true` 且缺主机名时失败关闭。
+4. **MAJOR 4（密钥结构体脱敏 `Debug`、去 `Serialize` 与 `Drop` 清零）**：`BitwardenVaultConfig`、`BitwardenFetchedCredential`、`AuthenticatedVaultSession`、`BitwardenVaultClient`、`OnePasswordConfig`、`OnePasswordFetchedCredential`、`OnePasswordBackend`、`SecureFillLease`、`ResolvedSecureFill`、`ResolvedSecureFillEntry` 全部实现手工脱敏 `Debug` 与 `Drop` 挥发清零（`zeroize_string`），并移除敏感配置结构体的 `Serialize` 派生。
+5. **MAJOR 5（子代理与例程门禁对齐）**：在 `botseat-core::subagent::dispatch` 将 4 个凭据工具从所有非 `computerUse` 子代理（含 `executor`/`knowledgeWork`）屏蔽；在 `internal_tool_bridge.rs` 对无人值守例程/自动化计划隐藏全部 4 个凭据工具；在服务端 `internal_tools.rs` 对 `GetCredentialProviderStatus` 与 `ListCredentials` 补齐与审批/读取一致的子代理及例程拦截。
+6. **MAJOR 6（文档与单测诚实性）**：在 `browser/tools.rs` 新增 6 项真实单元测试；修正 `tasks.md` 错误路径为 `tests/blackbox/spec010_4_credentials_browser_fill_e2e.rs`；在本记录补齐可复现的默认模式与一次性 Docker Vaultwarden 启动命令及诚实范围说明。
+7. **MINOR 7 & MINOR 8**：`1password` `test_connection` 凭据缺失时同步置 `Error`；`onepassword.rs` 拒绝 `-` 开头或含控制字符的 `item_id`/`vault_id`；`dispatcher.rs` 新增 `get_cfg_raw` 保留 `BW_MASTER_PASSWORD` 首尾空白；`browser_type` 焦点定位失败时失败关闭；`bitwarden.rs` 补充 Python/Node/OpenSSL 独立计算的 PBKDF2/Argon2id/HKDF/EncString Type 0 & 2 黄金向量单测；`list_credentials_core` 在无历史 `vault_index` 时将配置错误如实写入 `providerErrors`。
+8. **MINOR 9 & EXTRA（禁止照搬原仓库代码）**：删除照搬的 `ensure-cli.sh` 与 `op.sh` 脚本并从 `catalog.rs` 与全部 Spec 010.4 文档中移除相关引用，改由 `onepassword.rs` 纯 Rust 路径定位器查找本机 `op` 二进制；在 `requirements.md` 的 Out of Scope 明确列出并说明原因：Outcome 级跨轮凭据授权、Bitwarden 邮箱别名消歧、细分传输失败分类枚举（`tls_untrusted` 等）与 1Password CLI 首次自动安装脚本（轮次级租约清理已在 BLOCKER 1 实现）。
 
 ---
 

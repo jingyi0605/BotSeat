@@ -13,7 +13,7 @@
 
 ---
 
-## 阶段 1：密码库真解密与 1Password 插件复刻
+## 阶段 1：密码库真解密与 1Password 原生插件实现
 
 - [x] 1.1 实现 Bitwarden / Vaultwarden 纯 Rust KDF、EncString 解密、TOTP 与实时同步检索
   - 状态：DONE
@@ -36,9 +36,9 @@
   - 对应需求：`requirements.md` 需求 1 / 验收 1.1–1.4
   - 对应设计：`design.md` §1.3、§2.3.1、§3.1
 
-- [x] 1.2 从 `OutcomeGo` 复刻 1Password 插件并实现双模式读取解密闭环
+- [x] 1.2 实现原生 Rust 1Password 插件与双模式读取解密闭环
   - 状态：DONE
-  - 这一步到底做什么：把 `OutcomeGo/packages/plugins/1password` 的资产（技能 `SKILL.md`、`ensure-cli.sh`、`op.sh`、中英文 locale）复刻到 `crates/botseat-plugins/plugins/1password/`，实现 `onepassword.rs` 客户端（支持官方 `op` CLI Service Account 与 1Password Connect Server REST API），并注册到插件目录、locales 与分发器。
+  - 这一步到底做什么：在 `crates/botseat-plugins/plugins/1password/` 维护原创技能文档 `SKILL.md` 与中英文 locale（不照搬原仓库 shell 脚本），实现 `onepassword.rs` 原生 Rust 客户端（支持纯 Rust 路径定位的官方 `op` CLI Service Account 与 1Password Connect Server REST API，含参数防注入与脱敏 `Debug`/Drop 清零），并注册到插件目录、locales 与分发器。
   - 做完你能看到什么：插件目录出现 `1password`（`security` 分类），支持校验、只读检索 Login 条目与读取 username / password / TOTP。
   - 先依赖什么：无
   - 开始前先看：
@@ -148,7 +148,7 @@
   - 主要改哪里：
     - `specs/010.4-Bitwarden凭据解密与读取闭环/docs/20261225-Bitwarden与1Password凭据闭环验收记录.md`
     - `crates/botseat-server/tests/spec010_4_credentials_pg.rs`
-    - `crates/botseat-worker/tests/spec010_4_secure_fill_e2e.rs`
+    - `tests/blackbox/spec010_4_credentials_browser_fill_e2e.rs`
   - 这一步先不做什么：不把测试连到 `.env` 开发库，不遗留临时 Docker 容器。
   - 怎么算完成：
     1. 真实 Vaultwarden 容器实机登录表单测试通过且零明文泄漏

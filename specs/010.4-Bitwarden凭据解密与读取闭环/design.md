@@ -7,14 +7,14 @@
 ### 1.1 目标
 
 - 将 Bitwarden / Vaultwarden 连接器从“裸读密文”升级为**纯 Rust 全协议解密客户端**（支持真实 Bitwarden Cloud 与自托管 Vaultwarden 的 PBKDF2-SHA256 / Argon2id KDF、HKDF-Expand、EncString Type 0/2 解密、Per-Cipher Key、RFC 6238 TOTP 与实时 `/api/sync` 检索）。
-- 从 `OutcomeGo` 复刻并完善 **1Password 插件**，同时支持官方 `op` CLI Service Account（`OP_SERVICE_ACCOUNT_TOKEN`）与自托管 1Password Connect Server（`OP_CONNECT_HOST` + `OP_CONNECT_TOKEN`），纳入统一的按次审批门禁与安全填充闭环。
+- 原生实现 **1Password 插件**，同时支持官方 `op` CLI Service Account（`OP_SERVICE_ACCOUNT_TOKEN`，纯 Rust 路径定位与隔离执行，零照搬 shell 脚本）与自托管 1Password Connect Server（`OP_CONNECT_HOST` + `OP_CONNECT_TOKEN`），纳入统一的按次审批门禁与安全填充闭环。
 - 完整路由 `GetCredentialProviderStatus`、`ListCredentials`、`RequestCredentialReadApproval`、`ReadCredential` 及插件级工具（`bitwarden:*` / `1password:*`），严格遵循静态三级工具注入规范（全部 Tier 3）。
 - 打通服务端 `SecureFillLease` → Worker 内部解析拦截 → `botseat-computer` 真实 DOM 表单填充与主机名校验的全链路，实现**零明文进入模型上下文、聊天记录、事件流、日志和 Transcript**。
 
 ### 1.2 覆盖需求
 
 - `requirements.md` 需求 1（Bitwarden/Vaultwarden 纯 Rust 解密、搜索与连通性校验）
-- `requirements.md` 需求 2（1Password 插件复刻与双模式读取闭环）
+- `requirements.md` 需求 2（1Password 原生双模式读取闭环）
 - `requirements.md` 需求 3（统一工具路由、按次审批门禁与前缀缓存合规）
 - `requirements.md` 需求 4（零明文安全浏览器填充闭环）
 
@@ -30,7 +30,7 @@
 | 性能与确定性 | 每次动作冷启动 Node CLI + config + login + unlock + sync，耗时数秒至十余秒 | 纯 Rust 单次 HTTP token + sync/cipher + 内存解密，毫秒级响应，跨平台完全一致 |
 | 兼容性 | 依赖官方 CLI 版本升级 | 严格实现 Bitwarden 官方公开加密规范（PBKDF2-SHA256/Argon2id + HKDF-Expand + AES-256-CBC/HMAC-SHA256 + Per-Cipher Key + RFC 6238 TOTP），经真实 Vaultwarden 容器实测验证 |
 
-**结论**：采用 **纯 Rust KDF + EncString** 是更轻量、更安全且与 `botseat-rs` 架构高度一致的方案。对于 1Password，由于 1Password Service Account（`ops_...`）使用 1Password 私有加密会话协议，因此复刻 `OutcomeGo` 的官方 `op` CLI 受控只读包装路径作为 Service Account 模式，同时补充纯 Rust 1Password Connect Server REST 客户端，覆盖官方云端 Service Account 与自托管 Connect 两种真实场景。
+**结论**：采用 **纯 Rust KDF + EncString** 是更轻量、更安全且与 `botseat-rs` 架构高度一致的方案。对于 1Password，由于 1Password Service Account（`ops_...`）使用 1Password 私有加密会话协议，因此采用纯 Rust 隔离调用本机官方 `op` CLI（受控只读子命令白名单与参数防注入检查，不照搬第三方 shell 安装脚本）作为 Service Account 模式，同时补充纯 Rust 1Password Connect Server REST 客户端，覆盖官方云端 Service Account 与自托管 Connect 两种真实场景。
 
 ## 2. 架构
 

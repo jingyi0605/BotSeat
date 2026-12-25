@@ -4,7 +4,7 @@
 
 ## 简介
 
-在现有 `botseat-rs` 中，`crates/botseat-plugins/src/connectors/bitwarden.rs` 仅调用 `/api/ciphers/{id}` 并原样返回 `login.<field>`，未实现 Bitwarden/Vaultwarden 的主密钥 KDF 派生与 EncString 密文解密；清单仅声明了 `search_bitwarden_items`；`botseat-core` 工具契约中已有 `ListCredentials` 与 `GetCredentialProviderStatus`，但服务端与 Worker 均未接入路由；安全浏览器填充（`SecureFillLease`）仅在服务端生成了 handle，未打通到 `botseat-worker` 和 `botseat-computer` 的真实浏览器 DOM 填充链路；同时 `1password` 插件尚未从 `OutcomeGo` 复刻迁移。
+在现有 `botseat-rs` 中，`crates/botseat-plugins/src/connectors/bitwarden.rs` 仅调用 `/api/ciphers/{id}` 并原样返回 `login.<field>`，未实现 Bitwarden/Vaultwarden 的主密钥 KDF 派生与 EncString 密文解密；清单仅声明了 `search_bitwarden_items`；`botseat-core` 工具契约中已有 `ListCredentials` 与 `GetCredentialProviderStatus`，但服务端与 Worker 均未接入路由；安全浏览器填充（`SecureFillLease`）仅在服务端生成了 handle，未打通到 `botseat-worker` 和 `botseat-computer` 的真实浏览器 DOM 填充链路；同时 `1password` 原生连接器尚未实现。
 
 本 Spec 旨在一次性打通 Bitwarden/Vaultwarden 与 1Password 两大密码库插件的真实检索、按次审批门禁、真实解密读取、状态查询与零明文浏览器自动填充闭环，并以一次性本地 Vaultwarden 容器 + 真实浏览器表单登录完成实机验收。
 
@@ -14,14 +14,14 @@
 - **EncString**：Bitwarden/Vaultwarden 密文编码格式，典型为 Type 2（`2.<iv_b64>|<ct_b64>|<mac_b64>`，AES-256-CBC + HMAC-SHA256）及遗留 Type 0（`0.<iv_b64>|<ct_b64>`）。
 - **SecureFillLease**：服务端内存中短时保存（默认 TTL 120s，单次/任务作用域绑定）的明文凭据租约，由不透明引用 `$BOTSEAT_CREDENTIAL_<FIELD>_<HEX>` 索引，严禁向 LLM 或聊天记录返回明文。
 - **Per-Read Approval Gate**：按实例、按条目、按请求字段与任务作用域绑定的主人审批门禁，记录于 PG17 `approval_requests`，审批通过后生成一次性 `read_lease_digest` 并在消费后置为 `consumed`。
-- **1Password 插件**：从 `OutcomeGo/packages/plugins/1password` 复刻并扩展的密码库连接器，支持 Service Account（官方 `op` CLI）与 Connect Server（REST API）。
+- **1Password 插件**：BotSeat 原生 Rust 实现的 1Password 密码库连接器，支持 Service Account（调用本机官方 `op` CLI）与 Connect Server（纯 Rust REST API）。
 
 ## 范围说明
 
 ### In Scope
 
 1. Bitwarden / Vaultwarden 纯 Rust KDF（PBKDF2-HMAC-SHA256 与 Argon2id）、HKDF-Expand、EncString（Type 0/2 与 Per-Cipher Key）真解密、RFC 6238 TOTP 计算、实时 `/api/sync` 只读元数据搜索及连通性真验证。
-2. 1Password 插件完整复刻（清单、双语 locale、技能 `SKILL.md`、校验安装脚本 `ensure-cli.sh` / `op.sh`）及真实读取/解密闭环（支持官方 `op` CLI Service Account 模式与 1Password Connect REST API 模式）。
+2. 1Password 原生插件（清单、双语 locale、技能 `SKILL.md` 与纯 Rust `op` CLI 路径解析，不照搬第三方 shell 脚本）及真实读取/解密闭环（支持官方 `op` CLI Service Account 模式与 1Password Connect REST API 模式）。
 3. 统一只读凭据工具与按次审批读取工具的完整契约、清单与路由：
    - 内置 Tier 3 工具：`GetCredentialProviderStatus`、`ListCredentials`、`RequestCredentialReadApproval`、`ReadCredential`
    - `bitwarden` 插件清单与分发工具：`search_bitwarden_items`、`request_bitwarden_read_approval`、`read_bitwarden_credential`
@@ -34,6 +34,10 @@
 - Bitwarden/1Password 密码库写操作（新建、修改、删除、共享、导出条目）。
 - 交互式 SSO、Passkey、CAPTCHA 与硬件安全密钥自动绕过。
 - 桌面端新增独立密码库管理页面（沿用现有插件配置页与审批卡片协议）。
+- **Outcome 作用域跨轮凭据授权（Outcome-scoped credential grants）**：当前坚持按单次请求与当前轮次（`taskScopeId` / `run_id`）绑定审批与单次消费 `SecureFillLease`（轮次结束/取消自动调用 `/api/internal/secure-fill/purge` 清理，已落盘轮次级清理闭环），不开放跨轮持久 Outcome 级授权以控制暴露面。
+- **Bitwarden 邮箱别名自动消歧（Email alias disambiguation）**：当前按连接显式配置的 `BW_EMAIL` 与同步返回的 `profile.email` 校验，不做隐式别名推断；多账号用户通过多个独立插件连接区分。
+- **细粒度网络失败分类枚举（`tls_untrusted`、`interactive_auth_required`、`server_unreachable`）**：当前返回统一脱敏错误码（`bitwarden_auth_failed`、`bitwarden_sync_failed`、`onepassword_auth_failed`、`onepassword_cli_unavailable` 等），细分网络诊断类型留待插件连接诊断统一演进。
+- **1Password `op` CLI 首次使用自动下载安装脚本（first-use install）**：遵守“禁止照搬原仓库代码/脚本”原则，不打包或分发 shell 安装脚本；Service Account 模式通过纯 Rust 定位器查找本机 `PATH`、`BOTSEAT_OP_CLI_PATH`、`BOTSEAT_OP_CLI_DIR` 或本地受管目录下的 `op` 二进制，无本地 CLI 时推荐使用免外部二进制的纯 Rust 1Password Connect Server 模式。
 
 ## 需求
 
@@ -48,13 +52,13 @@
 3. WHEN 读取获批的 Login 字段（`username`、`password`、`totp`）THEN System SHALL 使用用户对称密钥与可选 `cipher.key` 解密 EncString（支持 Type 2 HMAC-SHA256+AES-256-CBC 与 Type 0 AES-256-CBC）；对于 `totp` 字段 SHALL 依据 RFC 6238 计算当前有效一次性验证码（兼容 `otpauth://` 与原始 Base32 密钥）；严禁在生产路径跳过密文解密。
 4. WHEN 任何上游网络错误、认证失败或解析失败发生 THEN System SHALL 对 `clientSecret`、`masterPassword`、`access_token` 及明文凭据执行统一脱敏，不泄露至错误响应或日志。
 
-### 需求 2：1Password 插件复刻与真实解密读取闭环
+### 需求 2：1Password 原生双模式读取解密闭环
 
-**用户故事：** 作为 1Password 用户，我希望在 BotSeat 中像原版 `OutcomeGo` 一样配置 1Password 插件（Service Account 或自托管 Connect），让 Bot 在相同审批与安全填充门禁下搜索并读取我的 1Password 登录项与 TOTP。
+**用户故事：** 作为 1Password 用户，我希望在 BotSeat 中配置 1Password 插件（Service Account 或自托管 Connect），让 Bot 在相同审批与安全填充门禁下搜索并读取我的 1Password 登录项与 TOTP。
 
 #### 验收标准
 
-1. WHEN 查询内置插件目录或本地化资源 THEN System SHALL 提供 `1password` 内置插件清单、中英文文案、技能文档 `SKILL.md` 及校验版 `op` CLI 脚本（`ensure-cli.sh` / `op.sh`），归类至 `security` 分类。
+1. WHEN 查询内置插件目录或本地化资源 THEN System SHALL 提供 `1password` 内置插件清单、中英文文案及原创技能文档 `SKILL.md`（不内置外部 shell 脚本，由纯 Rust 解析本机 `op` 二进制路径），归类至 `security` 分类。
 2. WHEN 配置 `OP_SERVICE_ACCOUNT_TOKEN`（Service Account 模式）或 `OP_CONNECT_HOST` + `OP_CONNECT_TOKEN`（Connect 模式）并执行连通性测试 THEN System SHALL 真实校验令牌与保管库可读性（`op whoami` + `op vault list` 或 Connect `GET /v1/vaults`），仅实测通过才进入 `ready`。
 3. WHEN 通过 `ListCredentials` 或 `1password` 工具搜索登录项 THEN System SHALL 仅返回 Login 类条目的非敏感元数据（`provider: "1password"`、`connectionId`、`accountLabel`、`vaultId`、`itemId`、`title`、`uris`），绝不泄露明文或令牌。
 4. WHEN Bot 请求读取 1Password 条目字段（`username`、`password`、`totp`）THEN System SHALL 强制经过与 Bitwarden 一致的按次主人审批门禁，审批通过后经 `op` CLI（受限只读子命令白名单 + 隔离环境）或 Connect REST API 获取真实解密值与 TOTP，并仅写入服务端短时 `SecureFillLease` 返回不透明引用。
