@@ -48,11 +48,66 @@ pub struct BrowserToolExecutor<'a> {
     cdp: &'a NativeCdpClient,
 }
 
-fn redact_secrets_in_str(input: &str, secrets: &[String]) -> String {
-    let mut out = input.to_owned();
+fn percent_encode_secret(input: &str, space_as_plus: bool, lowercase_hex: bool) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if lowercase_hex {
+            out.push_str(&format!("%{b:02x}"));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn secret_redaction_variants(secret: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    if secret.is_empty() {
+        return variants;
+    }
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !variants.contains(&cand) {
+            variants.push(cand);
+        }
+    };
+    push_unique(secret.to_owned());
+    let dbg = format!("{secret:?}");
+    if dbg.len() >= 2 && dbg.starts_with('"') && dbg.ends_with('"') {
+        push_unique(dbg[1..dbg.len() - 1].to_owned());
+    }
+    if let Ok(json_s) = serde_json::to_string(secret)
+        && json_s.len() >= 2
+        && json_s.starts_with('"')
+        && json_s.ends_with('"')
+    {
+        push_unique(json_s[1..json_s.len() - 1].to_owned());
+    }
+    push_unique(percent_encode_secret(secret, false, false));
+    push_unique(percent_encode_secret(secret, false, true));
+    push_unique(percent_encode_secret(secret, true, false));
+    push_unique(percent_encode_secret(secret, true, true));
+    variants
+}
+
+pub(crate) fn redact_secrets_in_str(input: &str, secrets: &[String]) -> String {
+    let mut variants: Vec<String> = Vec::new();
     for s in secrets {
-        if !s.is_empty() {
-            out = out.replace(s, "[REDACTED]");
+        for v in secret_redaction_variants(s) {
+            if !variants.contains(&v) {
+                variants.push(v);
+            }
+        }
+    }
+    // Replace longest encoded variants first so partial substrings never leave fragments behind.
+    variants.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let mut out = input.to_owned();
+    for v in &variants {
+        if !v.is_empty() {
+            out = out.replace(v, "[REDACTED]");
         }
     }
     out
@@ -111,18 +166,153 @@ fn contains_credential_ref_marker(text: &str) -> bool {
         || text.contains("${BOTSEAT_BITWARDEN_")
 }
 
+fn check_hostname_policy(args: &Value) -> Result<Option<String>, String> {
+    let secret_fill = args
+        .get("__secretFill")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expected = args
+        .get("__expectedHostname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if secret_fill && expected.is_none() {
+        return Err(
+            "credential_hostname_missing: secret fill requires a non-empty approved target hostname"
+                .to_owned(),
+        );
+    }
+    Ok(expected)
+}
+
+fn verify_hostname_match(expected: &str, actual: &str) -> Result<(), String> {
+    let actual_norm = actual.trim().trim_end_matches('.').to_ascii_lowercase();
+    let expected_norm = expected.trim().trim_end_matches('.').to_ascii_lowercase();
+    if expected_norm.is_empty() {
+        return Err(
+            "credential_hostname_missing: secret fill requires a non-empty approved target hostname"
+                .to_owned(),
+        );
+    }
+    if actual_norm.is_empty() || actual_norm != expected_norm {
+        return Err(format!(
+            "credential_hostname_mismatch: active page hostname '{actual_norm}' does not match approved target '{expected_norm}'"
+        ));
+    }
+    Ok(())
+}
+
+fn build_focus_script(target_sel: &str) -> String {
+    format!(
+        r#"(() => {{
+            const q = {sel};
+            let el = null;
+            try {{ el = document.querySelector(q); }} catch (_) {{}}
+            if (!el) el = document.getElementById(q) || document.querySelector('[name=' + JSON.stringify(q) + ']');
+            if (el) {{ el.focus(); return true; }}
+            return false;
+        }})()"#,
+        sel = serde_json::to_string(target_sel).unwrap_or_else(|_| "\"\"".to_owned())
+    )
+}
+
+fn check_focus_eval_result(eval: &Value, target_sel: &str) -> Result<(), String> {
+    let focused = eval
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !focused {
+        return Err(format!(
+            "browser_type_focus_failed: could not find or focus target selector '{target_sel}'"
+        ));
+    }
+    Ok(())
+}
+
+fn build_fill_form_script(fields: &Value, submit_form: bool) -> String {
+    let fields_json = serde_json::to_string(fields).unwrap_or_else(|_| "[]".to_owned());
+    format!(
+        r#"(() => {{
+            const fields = {fields_json};
+            const findEl = (f) => {{
+                if (f.selector) {{
+                    try {{ const e = document.querySelector(f.selector); if (e) return e; }} catch (_) {{}}
+                }}
+                if (f.id) {{
+                    const e = document.getElementById(f.id); if (e) return e;
+                }}
+                if (f.name) {{
+                    const e = document.querySelector('[name=' + JSON.stringify(f.name) + ']'); if (e) return e;
+                }}
+                if (f.ref) {{
+                    try {{ const e = document.querySelector(f.ref); if (e) return e; }} catch (_) {{}}
+                    const byId = document.getElementById(f.ref); if (byId) return byId;
+                    const byName = document.querySelector('[name=' + JSON.stringify(f.ref) + ']'); if (byName) return byName;
+                    const byAria = document.querySelector('[aria-label=' + JSON.stringify(f.ref) + ']'); if (byAria) return byAria;
+                }}
+                if (f.label) {{
+                    const lbl = Array.from(document.querySelectorAll('label')).find(
+                        (l) => (l.textContent || '').trim().toLowerCase().includes(String(f.label).toLowerCase())
+                    );
+                    if (lbl) {{
+                        if (lbl.htmlFor) {{ const e = document.getElementById(lbl.htmlFor); if (e) return e; }}
+                        const nested = lbl.querySelector('input,textarea,select');
+                        if (nested) return nested;
+                    }}
+                }}
+                if (f.type) {{
+                    const e = document.querySelector('input[type=' + JSON.stringify(f.type) + ']'); if (e) return e;
+                }}
+                return null;
+            }};
+            const setNativeValue = (el, val) => {{
+                const proto = el.tagName === 'TEXTAREA'
+                    ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
+                    : el.tagName === 'SELECT'
+                        ? window.HTMLSelectElement && window.HTMLSelectElement.prototype
+                        : window.HTMLInputElement && window.HTMLInputElement.prototype;
+                const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(el, val);
+                else el.value = val;
+            }};
+            let filled = 0;
+            let lastEl = null;
+            const results = [];
+            for (let i = 0; i < fields.length; i++) {{
+                const f = fields[i] || {{}};
+                const el = findEl(f);
+                if (!el) {{
+                    results.push({{ index: i, matched: false }});
+                    continue;
+                }}
+                el.focus();
+                setNativeValue(el, f.value == null ? '' : String(f.value));
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                filled += 1;
+                lastEl = el;
+                results.push({{ index: i, matched: true, tagName: el.tagName, inputType: el.type || null }});
+            }}
+            let submitted = false;
+            if ({submit_form} && lastEl && lastEl.form) {{
+                if (typeof lastEl.form.requestSubmit === 'function') lastEl.form.requestSubmit();
+                else lastEl.form.submit();
+                submitted = true;
+            }}
+            return {{ filled, total: fields.length, results, submitted }};
+        }})()"#
+    )
+}
+
 impl<'a> BrowserToolExecutor<'a> {
     pub fn new(cdp: &'a NativeCdpClient) -> Self {
         Self { cdp }
     }
 
     async fn verify_expected_hostname(&self, args: &Value) -> Result<(), String> {
-        let Some(expected) = args
-            .get("__expectedHostname")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(expected) = check_hostname_policy(args)? else {
             return Ok(());
         };
         let eval = self
@@ -139,17 +329,8 @@ impl<'a> BrowserToolExecutor<'a> {
             .get("result")
             .and_then(|r| r.get("value"))
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let expected_norm = expected.trim_end_matches('.').to_ascii_lowercase();
-        if actual.is_empty() || actual != expected_norm {
-            return Err(format!(
-                "credential_hostname_mismatch: active page hostname '{actual}' does not match approved target '{expected_norm}'"
-            ));
-        }
-        Ok(())
+            .unwrap_or("");
+        verify_hostname_match(&expected, actual)
     }
 
     pub async fn execute(&self, req: &BrowserToolRequest) -> Result<BrowserToolResult, String> {
@@ -333,25 +514,20 @@ impl<'a> BrowserToolExecutor<'a> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let focus_expr = format!(
-                        r#"(() => {{
-                            const q = {sel};
-                            let el = null;
-                            try {{ el = document.querySelector(q); }} catch (_) {{}}
-                            if (!el) el = document.getElementById(q) || document.querySelector('[name=' + JSON.stringify(q) + ']');
-                            if (el) {{ el.focus(); return true; }}
-                            return false;
-                        }})()"#,
-                        sel =
-                            serde_json::to_string(target_sel).unwrap_or_else(|_| "\"\"".to_owned())
-                    );
-                    let _ = self
+                    let focus_expr = build_focus_script(target_sel);
+                    let focus_eval = self
                         .cdp
                         .send_command(
                             "Runtime.evaluate",
                             json!({ "expression": focus_expr, "returnByValue": true }),
                         )
-                        .await;
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "browser_type_focus_failed: failed evaluating focus selector: {e}"
+                            )
+                        })?;
+                    check_focus_eval_result(&focus_eval, target_sel)?;
                 }
                 let raw = self
                     .cdp
@@ -427,79 +603,7 @@ impl<'a> BrowserToolExecutor<'a> {
                     .get("submit")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let fields_json =
-                    serde_json::to_string(&fields).unwrap_or_else(|_| "[]".to_owned());
-                let expr = format!(
-                    r#"(() => {{
-                        const fields = {fields_json};
-                        const findEl = (f) => {{
-                            if (f.selector) {{
-                                try {{ const e = document.querySelector(f.selector); if (e) return e; }} catch (_) {{}}
-                            }}
-                            if (f.id) {{
-                                const e = document.getElementById(f.id); if (e) return e;
-                            }}
-                            if (f.name) {{
-                                const e = document.querySelector('[name=' + JSON.stringify(f.name) + ']'); if (e) return e;
-                            }}
-                            if (f.ref) {{
-                                try {{ const e = document.querySelector(f.ref); if (e) return e; }} catch (_) {{}}
-                                const byId = document.getElementById(f.ref); if (byId) return byId;
-                                const byName = document.querySelector('[name=' + JSON.stringify(f.ref) + ']'); if (byName) return byName;
-                                const byAria = document.querySelector('[aria-label=' + JSON.stringify(f.ref) + ']'); if (byAria) return byAria;
-                            }}
-                            if (f.label) {{
-                                const lbl = Array.from(document.querySelectorAll('label')).find(
-                                    (l) => (l.textContent || '').trim().toLowerCase().includes(String(f.label).toLowerCase())
-                                );
-                                if (lbl) {{
-                                    if (lbl.htmlFor) {{ const e = document.getElementById(lbl.htmlFor); if (e) return e; }}
-                                    const nested = lbl.querySelector('input,textarea,select');
-                                    if (nested) return nested;
-                                }}
-                            }}
-                            if (f.type) {{
-                                const e = document.querySelector('input[type=' + JSON.stringify(f.type) + ']'); if (e) return e;
-                            }}
-                            return null;
-                        }};
-                        const setNativeValue = (el, val) => {{
-                            const proto = el.tagName === 'TEXTAREA'
-                                ? window.HTMLTextAreaElement && window.HTMLTextAreaElement.prototype
-                                : el.tagName === 'SELECT'
-                                    ? window.HTMLSelectElement && window.HTMLSelectElement.prototype
-                                    : window.HTMLInputElement && window.HTMLInputElement.prototype;
-                            const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
-                            if (desc && desc.set) desc.set.call(el, val);
-                            else el.value = val;
-                        }};
-                        let filled = 0;
-                        let lastEl = null;
-                        const results = [];
-                        for (let i = 0; i < fields.length; i++) {{
-                            const f = fields[i] || {{}};
-                            const el = findEl(f);
-                            if (!el) {{
-                                results.push({{ index: i, matched: false }});
-                                continue;
-                            }}
-                            el.focus();
-                            setNativeValue(el, f.value == null ? '' : String(f.value));
-                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                            filled += 1;
-                            lastEl = el;
-                            results.push({{ index: i, matched: true, tagName: el.tagName, inputType: el.type || null }});
-                        }}
-                        let submitted = false;
-                        if ({submit_form} && lastEl && lastEl.form) {{
-                            if (typeof lastEl.form.requestSubmit === 'function') lastEl.form.requestSubmit();
-                            else lastEl.form.submit();
-                            submitted = true;
-                        }}
-                        return {{ filled, total: fields.length, results, submitted }};
-                    }})()"#
-                );
+                let expr = build_fill_form_script(&fields, submit_form);
                 let eval = self
                     .cdp
                     .send_command(
@@ -651,5 +755,140 @@ impl<'a> BrowserToolExecutor<'a> {
         };
 
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostname_policy_fails_closed_when_secret_fill_missing_hostname() {
+        // Non-secret fill without hostname is allowed
+        assert_eq!(
+            check_hostname_policy(&json!({ "text": "hello" })).unwrap(),
+            None
+        );
+
+        // Secret fill with missing or blank hostname MUST fail closed
+        let err_missing = check_hostname_policy(&json!({ "__secretFill": true })).unwrap_err();
+        assert!(err_missing.contains("credential_hostname_missing"));
+        let err_blank = check_hostname_policy(&json!({
+            "__secretFill": true,
+            "__expectedHostname": "   "
+        }))
+        .unwrap_err();
+        assert!(err_blank.contains("credential_hostname_missing"));
+
+        // Secret fill with valid hostname returns normalized host
+        assert_eq!(
+            check_hostname_policy(&json!({
+                "__secretFill": true,
+                "__expectedHostname": "login.example.com"
+            }))
+            .unwrap()
+            .as_deref(),
+            Some("login.example.com")
+        );
+    }
+
+    #[test]
+    fn verify_hostname_match_normalizes_and_rejects_mismatches() {
+        assert!(verify_hostname_match("Login.Example.COM.", "login.example.com").is_ok());
+        assert!(verify_hostname_match("127.0.0.1", "127.0.0.1").is_ok());
+        assert!(
+            verify_hostname_match("login.example.com", "evil.example.com")
+                .unwrap_err()
+                .contains("credential_hostname_mismatch")
+        );
+        assert!(
+            verify_hostname_match("login.example.com", "")
+                .unwrap_err()
+                .contains("credential_hostname_mismatch")
+        );
+    }
+
+    #[test]
+    fn credential_reference_markers_detected_for_all_prefixes() {
+        assert!(contains_credential_ref_marker(
+            "$BOTSEAT_CREDENTIAL_PASSWORD_1234"
+        ));
+        assert!(contains_credential_ref_marker(
+            "${BOTSEAT_CREDENTIAL_TOTP_abcd}"
+        ));
+        assert!(contains_credential_ref_marker(
+            "$BOTSEAT_BITWARDEN_USERNAME_9999"
+        ));
+        assert!(contains_credential_ref_marker(
+            "${BOTSEAT_BITWARDEN_PASSWORD_0000}"
+        ));
+        assert!(!contains_credential_ref_marker("normal user text"));
+    }
+
+    #[test]
+    fn fill_form_and_focus_script_generation_handles_selectors_and_submit() {
+        let focus = build_focus_script("#password");
+        assert!(focus.contains("document.querySelector"));
+        assert!(focus.contains("\"#password\""));
+        assert!(focus.contains("el.focus()"));
+
+        let fill = build_fill_form_script(
+            &json!([
+                { "selector": "input[name=username]", "value": "alice" },
+                { "type": "password", "value": "pw" }
+            ]),
+            true,
+        );
+        assert!(fill.contains("requestSubmit"));
+        assert!(fill.contains("new Event('input'"));
+        assert!(fill.contains("if (true && lastEl && lastEl.form)"));
+    }
+
+    #[test]
+    fn redaction_strips_raw_debug_json_and_url_encoded_secrets() {
+        let secret = "P@ss \"quote\" \\slash\nspace!".to_owned();
+        let dbg_inner = {
+            let d = format!("{secret:?}");
+            d[1..d.len() - 1].to_owned()
+        };
+        let json_inner = {
+            let j = serde_json::to_string(&secret).unwrap();
+            j[1..j.len() - 1].to_owned()
+        };
+        let url_upper = percent_encode_secret(&secret, false, false);
+        let url_lower = percent_encode_secret(&secret, false, true);
+        let url_plus = percent_encode_secret(&secret, true, false);
+
+        let payload = format!(
+            "raw={secret} dbg={dbg_inner} json={json_inner} u1={url_upper} u2={url_lower} u3={url_plus}"
+        );
+        let redacted = redact_secrets_in_str(&payload, std::slice::from_ref(&secret));
+        assert!(!redacted.contains(&secret));
+        assert!(!redacted.contains(&dbg_inner));
+        assert!(!redacted.contains(&json_inner));
+        assert!(!redacted.contains(&url_upper));
+        assert!(!redacted.contains(&url_lower));
+        assert!(!redacted.contains(&url_plus));
+        assert_eq!(redacted.matches("[REDACTED]").count(), 6);
+
+        let mut val = json!({ "err": payload, "nested": [dbg_inner] });
+        redact_secrets_in_value(&mut val, &[secret]);
+        assert!(!val.to_string().contains("quote"));
+        assert!(!val.to_string().contains("slash"));
+    }
+
+    #[test]
+    fn browser_type_focus_eval_fails_closed_when_selector_not_found() {
+        assert!(check_focus_eval_result(&json!({ "result": { "value": true } }), "#pw").is_ok());
+        assert!(
+            check_focus_eval_result(&json!({ "result": { "value": false } }), "#pw")
+                .unwrap_err()
+                .contains("browser_type_focus_failed")
+        );
+        assert!(
+            check_focus_eval_result(&json!({}), "#pw")
+                .unwrap_err()
+                .contains("browser_type_focus_failed")
+        );
     }
 }

@@ -291,35 +291,81 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
                         format!("Failed to launch xclip for Unicode typing: {e}"),
                     )
                 })?;
-            if let Some(mut stdin) = clip.stdin.take() {
-                stdin.write_all(text.as_bytes()).map_err(|e| {
-                    CoreError::unavailable(
-                        "xclip_write_failed",
-                        format!("Failed writing Unicode text to xclip: {e}"),
-                    )
-                })?;
+            if let Some(mut stdin) = clip.stdin.take()
+                && let Err(e) = stdin.write_all(text.as_bytes())
+            {
+                let _ = clip.wait();
+                clear_x11_clipboard(display);
+                return Err(CoreError::unavailable(
+                    "xclip_write_failed",
+                    format!("Failed writing Unicode text to xclip: {e}"),
+                ));
             }
             let _ = clip.wait();
             std::thread::sleep(Duration::from_millis(30));
             let paste = Command::new("xdotool")
                 .env("DISPLAY", display)
                 .args(["key", "--clearmodifiers", "ctrl+v"])
-                .output()
-                .map_err(|e| {
-                    CoreError::unavailable(
-                        "xdotool_exec_failed",
-                        format!("Failed to paste Unicode text on {display}: {e}"),
-                    )
-                })?;
+                .output();
+            // Always clear X11 clipboard immediately after pasting so credentials never linger.
+            std::thread::sleep(Duration::from_millis(30));
+            clear_x11_clipboard(display);
+            let paste = paste.map_err(|e| {
+                CoreError::unavailable(
+                    "xdotool_exec_failed",
+                    format!("Failed to paste Unicode text on {display}: {e}"),
+                )
+            })?;
             if !paste.status.success() {
-                let stderr = String::from_utf8_lossy(&paste.stderr);
                 return Err(CoreError::unavailable(
                     "xdotool_failed",
-                    format!("xdotool ctrl+v on {display} failed: {stderr}"),
+                    format!(
+                        "xdotool clipboard paste on {display} failed (exit {:?})",
+                        paste.status.code()
+                    ),
                 ));
             }
             return Ok(());
         }
+
+        // Feed text over stdin (`--file -`) so typed text/secrets NEVER appear in `/proc/<pid>/cmdline` argv.
+        let mut child = Command::new("xdotool")
+            .env("DISPLAY", display)
+            .args(["type", "--clearmodifiers", "--delay", "12", "--file", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                CoreError::unavailable(
+                    "xdotool_exec_failed",
+                    format!("Failed to invoke xdotool type on {display}: {e}"),
+                )
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(|e| {
+                CoreError::unavailable(
+                    "xdotool_stdin_failed",
+                    format!("Failed writing text to xdotool stdin on {display}: {e}"),
+                )
+            })?;
+        }
+        let status = child.wait().map_err(|e| {
+            CoreError::unavailable(
+                "xdotool_exec_failed",
+                format!("Failed waiting for xdotool type on {display}: {e}"),
+            )
+        })?;
+        if !status.success() {
+            return Err(CoreError::unavailable(
+                "xdotool_failed",
+                format!(
+                    "xdotool type on {display} failed (exit {:?})",
+                    status.code()
+                ),
+            ));
+        }
+        return Ok(());
     }
 
     let mut args: Vec<String> = Vec::new();
@@ -378,16 +424,7 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
                 btn.to_string(),
             ]);
         }
-        "type" => {
-            let text = req.text.as_deref().unwrap_or_default();
-            args.extend([
-                "type".into(),
-                "--delay".into(),
-                "12".into(),
-                "--".into(),
-                text.to_owned(),
-            ]);
-        }
+        "type" => unreachable!("type action handled above via stdin/xclip"),
         "key" => {
             let key_list: Vec<String> = if let Some(keys) = req.keys.as_ref()
                 && !keys.is_empty()
@@ -454,11 +491,31 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
             )
         })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CoreError::unavailable(
             "xdotool_failed",
-            format!("xdotool {:?} on {display} failed: {stderr}", args),
+            format!(
+                "xdotool action '{}' on {display} failed (exit {:?})",
+                req.action,
+                output.status.code()
+            ),
         ));
     }
     Ok(())
+}
+
+/// Clear X11 clipboard and primary selections so pasted text/credentials never linger.
+fn clear_x11_clipboard(display: &str) {
+    for selection in ["clipboard", "primary"] {
+        if let Ok(mut child) = Command::new("xclip")
+            .env("DISPLAY", display)
+            .args(["-selection", selection, "-in"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+    }
 }
