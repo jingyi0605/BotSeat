@@ -16,7 +16,8 @@ use crate::prefs::{DesktopPrefsPatch, PrefsStore};
 use crate::window::{MAIN_WINDOW_LABEL, focus_main_window};
 
 pub const TRAY_ID: &str = "botseat-main-tray";
-pub const TRAY_SYNC_TIMEOUT_MS: u64 = 5000;
+/// Maximum wall-clock timeout for tray state refresh (`Spec 012` Req 6.3: `<= 1.5s`).
+pub const TRAY_SYNC_TIMEOUT_MS: u64 = 1500;
 pub const TRAY_FIRST_HIDE_EVENT: &str = "tray:first-hide-notice";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -485,17 +486,32 @@ async fn detect_tray_state(app: &AppHandle) -> (TrayMode, TrayAutostartInfo) {
         return (TrayMode::Remote, TrayAutostartInfo::default());
     }
 
-    let status_res = mgr
-        .run_cli(
-            &["status".to_string(), "--json".to_string()],
+    let status_args = ["status".to_string(), "--json".to_string()];
+    let autostart_args = [
+        "autostart".to_string(),
+        "status".to_string(),
+        "--json".to_string(),
+    ];
+    let (status_res, autostart_res) = tokio::join!(
+        mgr.run_cli(
+            &status_args,
             None,
             Vec::new(),
             HashMap::new(),
             Duration::from_millis(TRAY_SYNC_TIMEOUT_MS),
             None,
             None,
-        )
-        .await;
+        ),
+        mgr.run_cli(
+            &autostart_args,
+            None,
+            Vec::new(),
+            HashMap::new(),
+            Duration::from_millis(TRAY_SYNC_TIMEOUT_MS),
+            None,
+            None,
+        ),
+    );
 
     let mode = match status_res {
         Ok(res) if res.ok => parse_stack_state_to_tray_mode(res.json.as_ref()),
@@ -503,22 +519,6 @@ async fn detect_tray_state(app: &AppHandle) -> (TrayMode, TrayAutostartInfo) {
         Err(err) if err.code == "CLI_TIMEOUT" => TrayMode::LocalDegraded,
         Err(_) => TrayMode::LocalStopped,
     };
-
-    let autostart_res = mgr
-        .run_cli(
-            &[
-                "autostart".to_string(),
-                "status".to_string(),
-                "--json".to_string(),
-            ],
-            None,
-            Vec::new(),
-            HashMap::new(),
-            Duration::from_millis(TRAY_SYNC_TIMEOUT_MS),
-            None,
-            None,
-        )
-        .await;
 
     let autostart = match autostart_res {
         Ok(res) if res.ok => {

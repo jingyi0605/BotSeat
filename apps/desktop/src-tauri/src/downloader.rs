@@ -13,13 +13,49 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::error::{DesktopError, DesktopResult};
+use crate::sigstore::{SigstoreTrustRoot, verify_sigstore_bundle_with_root};
 
-/// Compile-time official Ed25519 verifying key (64 hex chars) injected by the release build pipeline
-/// (`BOTSEAT_RELEASE_PUBKEY_HEX`). Never falls back to any public RFC test vector!
+/// Compile-time optional Ed25519 verifying key (64 hex chars) for custom Ed25519 release mirrors.
+/// When unset, official releases use Spec 003.1 keyless Sigstore verification against the embedded
+/// Sigstore Public Good trust root and `DEFAULT_OFFICIAL_REPOSITORY`.
 pub const COMPILE_TIME_RELEASE_PUBKEY_HEX: Option<&str> = option_env!("BOTSEAT_RELEASE_PUBKEY_HEX");
 
-/// Official HTTPS release base URL prefix for standalone `botseat` CLI and managed engine assets.
-pub const DEFAULT_OFFICIAL_RELEASE_BASE_URL: &str = "https://releases.botseat.dev/cli";
+/// Official GitHub repository aligned with `crates/botseat-cli/src/config/manifest.rs`
+/// and `.github/workflows/cli-release.yml` (Spec 003.1).
+pub const DEFAULT_OFFICIAL_REPOSITORY: &str = "jingyi0605/BotSeat";
+
+/// Official HTTPS release base URL prefix for standalone `botseat` CLI and managed engine assets,
+/// aligned with `.github/workflows/cli-release.yml` GitHub Releases (`<base>/<version>/<asset>`).
+pub const DEFAULT_OFFICIAL_RELEASE_BASE_URL: &str =
+    "https://github.com/jingyi0605/BotSeat/releases/download";
+
+/// Resolves the official HTTPS release base URL (allows optional HTTPS `BOTSEAT_RELEASE_BASE_URL`
+/// mirror override while rejecting non-HTTPS URLs).
+pub fn resolve_official_release_base_url() -> DesktopResult<String> {
+    let raw = std::env::var("BOTSEAT_RELEASE_BASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_OFFICIAL_RELEASE_BASE_URL.to_string());
+    let parsed = Url::parse(&raw).map_err(|e| {
+        DesktopError::invalid_input(format!("Invalid BOTSEAT_RELEASE_BASE_URL: {e}"))
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(DesktopError::invalid_input(
+            "BOTSEAT_RELEASE_BASE_URL must use HTTPS",
+        ));
+    }
+    Ok(raw.trim_end_matches('/').to_string())
+}
+
+#[derive(Debug, Clone)]
+enum VerificationMode {
+    Sigstore {
+        repository: String,
+        trust_root: SigstoreTrustRoot,
+    },
+    Ed25519(VerifyingKey),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,10 +120,46 @@ pub struct DownloadResult {
 pub struct VerifiedDownloader {
     cache_dir: PathBuf,
     client: reqwest::Client,
-    verifying_key: VerifyingKey,
+    verification: VerificationMode,
 }
 
 impl VerifiedDownloader {
+    /// Creates a production downloader aligned with Spec 003.1 `.github/workflows/cli-release.yml`:
+    /// - If `BOTSEAT_RELEASE_PUBKEY_HEX` is explicitly injected at compile time, uses Ed25519;
+    /// - Otherwise verifies keyless Sigstore `.sigstore.json` bundles against the embedded
+    ///   Sigstore Public Good trust root and `DEFAULT_OFFICIAL_REPOSITORY` (`jingyi0605/BotSeat`).
+    pub fn for_official_releases(cache_dir: PathBuf) -> DesktopResult<Self> {
+        if let Some(hex_key) = COMPILE_TIME_RELEASE_PUBKEY_HEX
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Self::with_pinned_key(cache_dir, hex_key);
+        }
+        let trust_root = SigstoreTrustRoot::embedded_public_good()?;
+        Self::with_sigstore(
+            cache_dir,
+            DEFAULT_OFFICIAL_REPOSITORY.to_string(),
+            trust_root,
+        )
+    }
+
+    /// Creates a Sigstore-verified downloader pinned to `repository` and `trust_root`.
+    pub fn with_sigstore(
+        cache_dir: PathBuf,
+        repository: String,
+        trust_root: SigstoreTrustRoot,
+    ) -> DesktopResult<Self> {
+        let client = build_download_client()?;
+        Ok(Self {
+            cache_dir,
+            client,
+            verification: VerificationMode::Sigstore {
+                repository,
+                trust_root,
+            },
+        })
+    }
+
     /// Creates a production downloader pinned strictly to the compile-time release Ed25519 key.
     /// Fails closed if `BOTSEAT_RELEASE_PUBKEY_HEX` was not injected at build time.
     pub fn from_compile_time_key(cache_dir: PathBuf) -> DesktopResult<Self> {
@@ -105,19 +177,31 @@ impl VerifiedDownloader {
 
     pub fn with_pinned_key(cache_dir: PathBuf, pubkey_hex: &str) -> DesktopResult<Self> {
         let verifying_key = parse_verifying_key(pubkey_hex)?;
-        // Per-chunk read timeout (60s) + connect timeout (15s), NO short total-request timeout
-        // so large managed engine images (Lima/WSL2 rootfs) never get truncated mid-stream.
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent("BotSeat-Desktop-VerifiedDownloader/0.2")
-            .build()
-            .map_err(|e| DesktopError::internal(format!("Failed to build HTTP client: {e}")))?;
+        let client = build_download_client()?;
         Ok(Self {
             cache_dir,
             client,
-            verifying_key,
+            verification: VerificationMode::Ed25519(verifying_key),
         })
+    }
+
+    fn signature_filename(&self) -> &'static str {
+        match self.verification {
+            VerificationMode::Sigstore { .. } => "SHA256SUMS.sigstore.json",
+            VerificationMode::Ed25519(_) => "SHA256SUMS.sig",
+        }
+    }
+
+    fn verify_payload_signature(&self, payload: &[u8], sig_bytes: &[u8]) -> DesktopResult<()> {
+        match &self.verification {
+            VerificationMode::Sigstore {
+                repository,
+                trust_root,
+            } => verify_sigstore_bundle_with_root(sig_bytes, payload, repository, trust_root),
+            VerificationMode::Ed25519(verifying_key) => {
+                verify_ed25519_signature(verifying_key, payload, sig_bytes)
+            }
+        }
     }
 
     fn validate_download_url(raw: &str) -> DesktopResult<Url> {
@@ -206,8 +290,9 @@ impl VerifiedDownloader {
         validate_safe_release_token(asset_name, "asset_name")?;
 
         let base = release_base_url.trim_end_matches('/');
+        let sig_file = self.signature_filename();
         let sums_url = format!("{base}/{version}/SHA256SUMS");
-        let sig_url = format!("{base}/{version}/SHA256SUMS.sig");
+        let sig_url = format!("{base}/{version}/{sig_file}");
         let asset_url = format!("{base}/{version}/{asset_name}");
 
         let sums_parsed = Self::validate_download_url(&sums_url)?;
@@ -217,9 +302,9 @@ impl VerifiedDownloader {
             .fetch_verification_material(&sums_parsed, "SHA256SUMS")
             .await?;
         let sig_bytes = self
-            .fetch_verification_material(&sig_parsed, "SHA256SUMS.sig")
+            .fetch_verification_material(&sig_parsed, sig_file)
             .await?;
-        verify_ed25519_signature(&self.verifying_key, &sums_bytes, &sig_bytes)?;
+        self.verify_payload_signature(&sums_bytes, &sig_bytes)?;
 
         let sums_text = std::str::from_utf8(&sums_bytes).map_err(|_| {
             DesktopError::new(
@@ -528,9 +613,9 @@ impl VerifiedDownloader {
         }
 
         // Verify signature: if manifest bytes were already verified, re-assert digest membership;
-        // otherwise fetch `SHA256SUMS` (if configured) + `.sig` and verify with pinned Ed25519 key.
+        // otherwise fetch `SHA256SUMS` (if configured) + signature bundle and verify.
         if let (Some(sums), Some(sig)) = (preverified_sums, preverified_sig) {
-            if let Err(err) = verify_ed25519_signature(&self.verifying_key, sums, sig) {
+            if let Err(err) = self.verify_payload_signature(sums, sig) {
                 Self::cleanup_part(&part_path, &meta_path);
                 return Err(err);
             }
@@ -549,7 +634,7 @@ impl VerifiedDownloader {
                 }
             };
             let sig_bytes = match self
-                .fetch_verification_material(&sig_url, "SHA256SUMS.sig")
+                .fetch_verification_material(&sig_url, self.signature_filename())
                 .await
             {
                 Ok(b) => b,
@@ -558,8 +643,7 @@ impl VerifiedDownloader {
                     return Err(e);
                 }
             };
-            if let Err(err) = verify_ed25519_signature(&self.verifying_key, &sums_bytes, &sig_bytes)
-            {
+            if let Err(err) = self.verify_payload_signature(&sums_bytes, &sig_bytes) {
                 Self::cleanup_part(&part_path, &meta_path);
                 return Err(err);
             }
@@ -583,9 +667,7 @@ impl VerifiedDownloader {
                     return Err(e);
                 }
             };
-            if let Err(err) =
-                verify_ed25519_signature(&self.verifying_key, actual_sha.as_bytes(), &sig_bytes)
-            {
+            if let Err(err) = self.verify_payload_signature(actual_sha.as_bytes(), &sig_bytes) {
                 Self::cleanup_part(&part_path, &meta_path);
                 return Err(err);
             }
@@ -676,6 +758,44 @@ pub fn canonical_cli_asset_name() -> &'static str {
     {
         "botseat-linux-aarch64"
     }
+}
+
+/// Resolves the canonical platform managed engine asset filenames aligned with Spec 003.1
+/// `.github/workflows/cli-release.yml`.
+pub fn canonical_engine_asset_names() -> &'static [&'static str] {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        &[
+            "botseat-engine-darwin-arm64.tar.gz",
+            "botseat-engine-darwin-arm64.qcow2",
+        ]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        &[
+            "botseat-engine-darwin-x86_64.tar.gz",
+            "botseat-engine-darwin-x86_64.qcow2",
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &["botseat-engine-windows-x86_64.tar.gz"]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &[]
+    }
+}
+
+fn build_download_client() -> DesktopResult<reqwest::Client> {
+    // Per-chunk read timeout (60s) + connect timeout (15s), NO short total-request timeout
+    // so large managed engine images (Lima/WSL2 rootfs) never get truncated mid-stream.
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .user_agent("BotSeat-Desktop-VerifiedDownloader/0.2")
+        .build()
+        .map_err(|e| DesktopError::internal(format!("Failed to build HTTP client: {e}")))
 }
 
 async fn stream_response_to_file<F>(
@@ -1150,5 +1270,307 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err_404.code, "ASSET_VERIFICATION_FAILED");
+    }
+
+    #[tokio::test]
+    async fn verifies_spec003_1_sigstore_bundle_resumes_206_handles_if_range_mismatch_and_blocks_bad_sha()
+     {
+        use crate::sigstore::GITHUB_ACTIONS_OIDC_ISSUER;
+        use crate::sigstore::test_support::build_synthetic_sigstore_bundle;
+
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 7) % 253) as u8).collect();
+        let mut hasher = Sha256::new();
+        hasher.update(&payload);
+        let payload_sha = hex::encode(hasher.finalize());
+
+        let asset_name = canonical_cli_asset_name();
+        let sums_manifest = format!("{payload_sha}  {asset_name}\n");
+        let (trust_root, valid_bundle) = build_synthetic_sigstore_bundle(
+            sums_manifest.as_bytes(),
+            "https://github.com/jingyi0605/BotSeat/.github/workflows/cli-release.yml@refs/tags/v0.1.0",
+            GITHUB_ACTIONS_OIDC_ISSUER,
+        );
+        let (_other_root, wrong_repo_bundle) = build_synthetic_sigstore_bundle(
+            sums_manifest.as_bytes(),
+            "https://github.com/evil/NotBotSeat/.github/workflows/cli-release.yml@refs/tags/v0.1.0",
+            GITHUB_ACTIONS_OIDC_ISSUER,
+        );
+        let bad_sums_manifest = format!("{}  {asset_name}\n", "0".repeat(64));
+        let (bad_sha_root, bad_sha_bundle) = build_synthetic_sigstore_bundle(
+            bad_sums_manifest.as_bytes(),
+            "https://github.com/jingyi0605/BotSeat/.github/workflows/cli-release.yml@refs/tags/v0.1.0",
+            GITHUB_ACTIONS_OIDC_ISSUER,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let if_range_calls = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = attempts.clone();
+        let if_range_srv = if_range_calls.clone();
+        let payload_srv = payload.clone();
+        let sums_srv = sums_manifest.clone();
+        let bad_sums_srv = bad_sums_manifest.clone();
+        let valid_bundle_srv = valid_bundle.clone();
+        let wrong_repo_srv = wrong_repo_bundle.clone();
+        let bad_sha_bundle_srv = bad_sha_bundle.clone();
+        let asset_path_v1 = format!("/v0.1.0/{asset_name}");
+        let asset_path_ifrange = format!("/v0.1.0-ifrange/{asset_name}");
+        let asset_path_badsha = format!("/v0.1.0-badsha/{asset_name}");
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempts_c = attempts_srv.clone();
+                let if_range_c = if_range_srv.clone();
+                let data = payload_srv.clone();
+                let sums = sums_srv.clone();
+                let bad_sums = bad_sums_srv.clone();
+                let v_bundle = valid_bundle_srv.clone();
+                let w_bundle = wrong_repo_srv.clone();
+                let bs_bundle = bad_sha_bundle_srv.clone();
+                let p_v1 = asset_path_v1.clone();
+                let p_ir = asset_path_ifrange.clone();
+                let p_bs = asset_path_badsha.clone();
+
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("");
+                    let range_start = req.lines().find_map(|l| {
+                        if l.to_ascii_lowercase().starts_with("range: bytes=") {
+                            l.split('=')
+                                .nth(1)?
+                                .split('-')
+                                .next()?
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                        } else {
+                            None
+                        }
+                    });
+                    let if_range = req.lines().find_map(|l| {
+                        if l.to_ascii_lowercase().starts_with("if-range:") {
+                            Some(l.split_once(':')?.1.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    if path == "/v0.1.0/SHA256SUMS"
+                        || path == "/v0.1.0-ifrange/SHA256SUMS"
+                        || path == "/v0.1.0-wrongrepo/SHA256SUMS"
+                    {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sums.len(),
+                            sums
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path == "/v0.1.0/SHA256SUMS.sigstore.json"
+                        || path == "/v0.1.0-ifrange/SHA256SUMS.sigstore.json"
+                    {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            v_bundle.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&v_bundle).await;
+                    } else if path == "/v0.1.0-wrongrepo/SHA256SUMS.sigstore.json" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            w_bundle.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&w_bundle).await;
+                    } else if path == "/v0.1.0-badsha/SHA256SUMS" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            bad_sums.len(),
+                            bad_sums
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path == "/v0.1.0-badsha/SHA256SUMS.sigstore.json" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bs_bundle.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&bs_bundle).await;
+                    } else if path == p_v1 {
+                        let c = attempts_c.fetch_add(1, Ordering::SeqCst);
+                        if c == 0 {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"sig-etag-1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data[..16 * 1024]).await;
+                        } else if let Some(start) = range_start
+                            && if_range.as_deref() == Some("\"sig-etag-1\"")
+                        {
+                            let slice = &data[start..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"sig-etag-1\"\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                start,
+                                data.len() - 1,
+                                data.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"sig-etag-1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                    } else if path == p_ir {
+                        let c = if_range_c.fetch_add(1, Ordering::SeqCst);
+                        if c == 0 {
+                            // First attempt drops after 8 KiB with stale ETag
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"old-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data[..8 * 1024]).await;
+                        } else {
+                            // Server sees If-Range mismatch -> returns full 200 OK with new ETag
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"new-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                    } else if path == p_bs {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let downloader = VerifiedDownloader::with_sigstore(
+            dir.path().to_path_buf(),
+            DEFAULT_OFFICIAL_REPOSITORY.to_string(),
+            trust_root,
+        )
+        .unwrap();
+
+        // 1) Mid-stream disconnect preserves .part, then 206 resumes and commits via Sigstore
+        let dest = dir.path().join("bin").join("botseat");
+        let e1 = downloader
+            .download_signed_release_asset(
+                &base_url,
+                "v0.1.0",
+                asset_name,
+                dest.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e1.code, "ASSET_DOWNLOAD_FAILED");
+        let ok = downloader
+            .download_signed_release_asset(
+                &base_url,
+                "v0.1.0",
+                asset_name,
+                dest.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.resumed_from_bytes, 16 * 1024);
+        assert_eq!(ok.sha256, payload_sha);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        // 2) If-Range mismatch returns 200 OK -> resets from 0 and succeeds cleanly
+        let dest_ir = dir.path().join("bin").join("botseat-ir");
+        let _ = downloader
+            .download_signed_release_asset(
+                &base_url,
+                "v0.1.0-ifrange",
+                asset_name,
+                dest_ir.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        let ok_ir = downloader
+            .download_signed_release_asset(
+                &base_url,
+                "v0.1.0-ifrange",
+                asset_name,
+                dest_ir.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_ir.resumed_from_bytes, 0);
+        assert_eq!(fs::read(&dest_ir).unwrap(), payload);
+
+        // 3) Wrong repository SAN / untrusted Sigstore bundle rejected before commit
+        let dest_bad = dir.path().join("bin").join("botseat-wrongrepo");
+        let err_repo = downloader
+            .download_signed_release_asset(
+                &base_url,
+                "v0.1.0-wrongrepo",
+                asset_name,
+                dest_bad.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_repo.code, "ASSET_VERIFICATION_FAILED");
+        assert!(!dest_bad.exists());
+
+        // 4) SHA-256 mismatch against signed manifest removes .part and leaves destination untouched
+        let downloader_bad_sha = VerifiedDownloader::with_sigstore(
+            dir.path().to_path_buf(),
+            DEFAULT_OFFICIAL_REPOSITORY.to_string(),
+            bad_sha_root,
+        )
+        .unwrap();
+        let dest_sha = dir.path().join("bin").join("botseat-badsha");
+        let err_sha = downloader_bad_sha
+            .download_signed_release_asset(
+                &base_url,
+                "v0.1.0-badsha",
+                asset_name,
+                dest_sha.clone(),
+                true,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_sha.code, "ASSET_VERIFICATION_FAILED");
+        assert!(!dest_sha.exists());
+
+        // 5) Official release downloader initializes cleanly from embedded Sigstore Public Good root
+        assert!(VerifiedDownloader::for_official_releases(dir.path().to_path_buf()).is_ok());
+        assert!(!canonical_engine_asset_names().is_empty() || cfg!(target_os = "linux"));
     }
 }

@@ -20,8 +20,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::downloader::{
-    DEFAULT_OFFICIAL_RELEASE_BASE_URL, DownloadProgress, VerifiedDownloader,
-    canonical_cli_asset_name,
+    DownloadProgress, VerifiedDownloader, canonical_cli_asset_name,
+    resolve_official_release_base_url,
 };
 use crate::error::{DesktopError, DesktopResult};
 use crate::prefs::{DesktopPrefsPatch, PrefsStore};
@@ -1186,10 +1186,12 @@ pub async fn local_deploy_set_location(
         .map_err(|e| DesktopError::internal(format!("Pointer write task failed: {e}")))?
 }
 
-/// Host-controlled verified download of the standalone `botseat` CLI binary (P0-3 & P1-5).
+/// Host-controlled verified download of the standalone `botseat` CLI binary (Spec 012 Task 5.1,
+/// aligned with Spec 003.1 `.github/workflows/cli-release.yml`).
 /// The renderer can ONLY pass the desired release `version` (defaults to desktop app version);
-/// the host fetches official `SHA256SUMS` + `SHA256SUMS.sig` and verifies against the compile-time
-/// Ed25519 verifying key (`BOTSEAT_RELEASE_PUBKEY_HEX`) — never accepting untrusted keys or URLs!
+/// the host fetches official `SHA256SUMS` + `SHA256SUMS.sigstore.json` (or `.sig` if
+/// `BOTSEAT_RELEASE_PUBKEY_HEX` is explicitly configured) and verifies cryptographically before
+/// atomic replacement — never accepting untrusted keys or URLs.
 #[tauri::command]
 pub async fn local_deploy_ensure_cli(
     window: WebviewWindow,
@@ -1210,14 +1212,15 @@ pub async fn local_deploy_ensure_cli(
         .app_cache_dir()
         .unwrap_or_else(|_| manager.app_data_dir().join("cache"));
 
-    let downloader = VerifiedDownloader::from_compile_time_key(cache_dir)?;
+    let release_base_url = resolve_official_release_base_url()?;
+    let downloader = VerifiedDownloader::for_official_releases(cache_dir)?;
     let deploy_id = uuid::Uuid::new_v4().to_string();
     let app_clone = app.clone();
     let deploy_id_clone = deploy_id.clone();
 
     let result = downloader
         .download_signed_release_asset(
-            DEFAULT_OFFICIAL_RELEASE_BASE_URL,
+            &release_base_url,
             &release_version,
             asset_name,
             dest,

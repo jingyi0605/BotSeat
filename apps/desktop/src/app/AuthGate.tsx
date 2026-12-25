@@ -1,11 +1,18 @@
+import { lazy, Suspense } from "react";
 import { RefreshCw, WifiOff } from "lucide-react";
-import { Button, Spinner } from "../components/ui";
+import { Button } from "../components/ui/Button";
+import { Spinner } from "../components/ui/Spinner";
 import { translate } from "../i18n";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../lib/theme";
-import { OnboardingGate } from "../features/onboarding";
 import { useAuth } from "../stores/auth";
 import { SignInFlow } from "./SignInFlow";
-import { WorkspaceShell } from "./WorkspaceShell";
+
+const LazyOnboardingGate = lazy(() =>
+  import("../features/onboarding").then((m) => ({ default: m.OnboardingGate })),
+);
+const LazyWorkspaceShell = lazy(() =>
+  import("./WorkspaceShell").then((m) => ({ default: m.WorkspaceShell })),
+);
 
 export interface AuthGateProps {
   locale: Locale;
@@ -100,6 +107,13 @@ export function AuthGate(props: AuthGateProps) {
     );
   }
 
+  const loadingFallback = (
+    <div className="h-screen w-screen flex items-center justify-center gap-2.5 text-body-sm text-[var(--text-secondary)]">
+      <Spinner size={16} />
+      <span>{translate(props.locale, "loading")}</span>
+    </div>
+  );
+
   if (phase !== "authenticated") {
     return (
       <SignInFlow
@@ -113,14 +127,16 @@ export function AuthGate(props: AuthGateProps) {
   }
 
   return (
-    <OnboardingGate
-      locale={props.locale}
-      appearance={props.appearance}
-      desktopHost={props.desktopHost}
-      onChangeLocale={props.onChangeLocale}
-      onChangeAppearance={props.onChangeAppearance}
-    >
-      <WorkspaceShell {...props} />
-    </OnboardingGate>
+    <Suspense fallback={loadingFallback}>
+      <LazyOnboardingGate
+        locale={props.locale}
+        appearance={props.appearance}
+        desktopHost={props.desktopHost}
+        onChangeLocale={props.onChangeLocale}
+        onChangeAppearance={props.onChangeAppearance}
+      >
+        <LazyWorkspaceShell {...props} />
+      </LazyOnboardingGate>
+    </Suspense>
   );
 }

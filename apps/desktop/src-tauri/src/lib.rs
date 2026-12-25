@@ -20,6 +20,7 @@ pub mod plugin_oauth;
 pub mod prefs;
 pub mod screenbot;
 pub mod shortcuts;
+pub mod sigstore;
 pub mod system_settings;
 pub mod tailscale;
 pub mod tray;
