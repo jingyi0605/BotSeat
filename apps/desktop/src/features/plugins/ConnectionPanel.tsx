@@ -684,6 +684,7 @@ export function ConnectionPanel({
               bridge={bridge}
               connection={conn}
               hasDeviceLink={Boolean(primaryConnector?.hasDeviceLink)}
+              setupInstructions={setupInstructions}
               notice={deviceLinkNotices[conn.id] ?? null}
               onDismissNotice={() => clearDeviceLinkNotice(conn.id)}
               locale={locale}

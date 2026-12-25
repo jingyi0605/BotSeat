@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ExternalLink, QrCode, RefreshCw, Wifi, X } from "lucide-react";
-import { Button } from "../../components/ui";
+import { Button, Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
@@ -14,6 +14,7 @@ export interface DeviceLinkBlockProps {
   bridge?: HostBridge;
   connection: PluginConnection;
   hasDeviceLink: boolean;
+  setupInstructions?: string | null;
   notice?: DeviceLinkNoticeKind | null;
   onDismissNotice?: () => void;
   locale: Locale;
@@ -47,6 +48,7 @@ export function DeviceLinkBlock({
   bridge,
   connection,
   hasDeviceLink,
+  setupInstructions = null,
   notice = null,
   onDismissNotice,
   locale,
@@ -62,6 +64,8 @@ export function DeviceLinkBlock({
   const isDshWeb = connection.pluginKey === "dsh-web";
   const linkState = connection.deviceLink;
   const showQr = hasDeviceLink || Boolean(linkState);
+  const qrImage = safeQrDataUrl(linkState?.qrCodeDataUrl);
+  const isSyncingAfterScan = Boolean(linkState && linkState.status === "syncing");
 
   const [qrBusy, setQrBusy] = useState(false);
 
@@ -144,10 +148,18 @@ export function DeviceLinkBlock({
         }),
       );
       if (!mountedRef.current) return;
-      if (res.status === "expired") {
+      if (res.status === "ready") {
+        showToast("success", t("pcConnQrSuccess"));
+        onConnectionUpdated({ ...connection, status: "ready", deviceLink: null, lastError: null });
+        onChanged?.();
+      } else if (res.status === "expired") {
         const fresh = await api.pollPluginDeviceLink!(connection.id, { action: "start" });
         if (!mountedRef.current) return;
-        if (fresh.deviceLink) {
+        if (fresh.status === "ready") {
+          showToast("success", t("pcConnQrSuccess"));
+          onConnectionUpdated({ ...connection, status: "ready", deviceLink: null, lastError: null });
+          onChanged?.();
+        } else if (fresh.deviceLink) {
           onConnectionUpdated({ ...connection, status: "needs_auth", deviceLink: fresh.deviceLink });
         }
       } else if (res.deviceLink) {
@@ -160,7 +172,7 @@ export function DeviceLinkBlock({
     } finally {
       if (mountedRef.current) setQrBusy(false);
     }
-  }, [api, connection, dismissToast, linkState?.sessionId, onConnectionUpdated, onDismissNotice, run, showToast]);
+  }, [api, connection, dismissToast, linkState?.sessionId, onChanged, onConnectionUpdated, onDismissNotice, run, showToast, t]);
 
   const cancelSession = useCallback(async () => {
     if (!api?.cancelPluginDeviceLink) return;
@@ -227,6 +239,10 @@ export function DeviceLinkBlock({
     return toastPortal;
   }
 
+  if (!isDshWeb && connection.status === "ready" && !linkState) {
+    return toastPortal;
+  }
+
   return (
     <div className="bs-plugin-conn-block" data-testid={`device-link-block-${connection.id}`}>
       {showQr && (
@@ -251,9 +267,29 @@ export function DeviceLinkBlock({
 
           {linkState && (
             <div className="space-y-2" data-testid={`device-link-session-${linkState.sessionId}`}>
-              {(() => {
-                const qrImage = safeQrDataUrl(linkState.qrCodeDataUrl);
-                return qrImage ? (
+              {isSyncingAfterScan ? (
+                <div
+                  className="rounded-[var(--radius-md)] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-3 space-y-1.5"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="device-link-syncing-state"
+                >
+                  <div className="flex items-center gap-2 text-caption font-medium text-[var(--text-primary)]">
+                    <Spinner size={14} />
+                    <span>
+                      {locale === "zh-CN"
+                        ? "手机已完成关联，正在同步初始消息…"
+                        : "Phone linked — finishing initial history sync…"}
+                    </span>
+                  </div>
+                  <p className="text-micro text-[var(--text-secondary)] leading-relaxed">
+                    {locale === "zh-CN"
+                      ? "请保持手机端保持打开状态。首次关联会自动同步近期会话与历史消息，通常需要 15～60 秒，完成后会自动刷新为「已连接」，无需重新扫码或刷新。"
+                      : "Keep the app open on your phone. Initial pairing syncs recent chats and history (typically 15–60 seconds) and will switch to Connected automatically—no need to scan again."}
+                  </p>
+                </div>
+              ) : qrImage ? (
+                <>
                   <div className="bs-plugin-conn-qr-frame">
                     <img
                       src={qrImage}
@@ -263,15 +299,34 @@ export function DeviceLinkBlock({
                       draggable={false}
                     />
                   </div>
-                ) : (
-                  <p className="text-micro text-[var(--text-tertiary)] leading-relaxed">
+                  <div
+                    className="flex items-center gap-1.5 text-micro text-[var(--text-secondary)]"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <Spinner size={14} />
+                    <span>
+                      {locale === "zh-CN"
+                        ? "等待手机扫码确认…（二维码会自动刷新，扫码后请保持手机页面打开等待同步完成）"
+                        : "Waiting for phone scan… (code refreshes automatically; keep your phone open while initial sync finishes)"}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div
+                  className="flex items-center gap-2 text-micro text-[var(--text-secondary)] py-1"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <Spinner size={14} />
+                  <span>
                     {locale === "zh-CN"
-                      ? "正在等待新的二维码或手机确认，也可以点击刷新二维码。"
-                      : "Waiting for an updated code or phone approval. You can also get a new code."}
-                  </p>
-                );
-              })()}
-              {linkState.pairingUrl && (
+                      ? "正在生成配对二维码，请稍候…"
+                      : "Generating pairing QR code…"}
+                  </span>
+                </div>
+              )}
+              {linkState.pairingUrl && !isSyncingAfterScan && (
                 <Button
                   size="xs"
                   variant="secondary"
@@ -287,20 +342,24 @@ export function DeviceLinkBlock({
                   {t("pcConnQrOpenLink")}
                 </Button>
               )}
-              <p className="text-micro text-[var(--text-secondary)] leading-relaxed">
-                {linkState.instructions || t("pcConnQrWaiting")}
-              </p>
+              {!isSyncingAfterScan && (
+                <p className="text-micro text-[var(--text-tertiary)] leading-relaxed">
+                  {setupInstructions || linkState.instructions || t("pcConnQrWaiting")}
+                </p>
+              )}
               <div className="flex flex-wrap gap-2">
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  leftIcon={<RefreshCw strokeWidth={1.75} />}
-                  loading={qrBusy}
-                  disabled={disabled}
-                  onClick={() => void rotateSession()}
-                >
-                  {t("pcConnQrRefresh")}
-                </Button>
+                {!isSyncingAfterScan && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    leftIcon={<RefreshCw strokeWidth={1.75} />}
+                    loading={qrBusy}
+                    disabled={disabled}
+                    onClick={() => void rotateSession()}
+                  >
+                    {t("pcConnQrRefresh")}
+                  </Button>
+                )}
                 <Button
                   size="xs"
                   variant="ghost"

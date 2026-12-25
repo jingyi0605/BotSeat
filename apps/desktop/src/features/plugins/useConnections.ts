@@ -241,7 +241,15 @@ export function useConnections({
                       action: "start",
                     });
                     if (!mountedRef.current) return;
-                    if (restarted.deviceLink) {
+                    if (restarted.status === "ready") {
+                      autoRotatedExpiredRef.current.delete(conn.id);
+                      qrUpdates.set(conn.id, {
+                        status: "ready",
+                        deviceLink: null,
+                        lastError: null,
+                        notice: "ready",
+                      });
+                    } else if (restarted.deviceLink) {
                       qrUpdates.set(conn.id, {
                         status: "needs_auth",
                         deviceLink: restarted.deviceLink,
@@ -305,8 +313,19 @@ export function useConnections({
         for (const [cid, upd] of qrUpdates) {
           if (upd.notice) nextNotices[cid] = upd.notice;
         }
-        if (Object.keys(nextNotices).length > 0) {
-          setDeviceLinkNotices((prev) => ({ ...prev, ...nextNotices }));
+        const readyIdsFromStatus = [...statusById.entries()]
+          .filter(([, s]) => s.status === "ready")
+          .map(([cid]) => cid);
+        if (Object.keys(nextNotices).length > 0 || readyIdsFromStatus.length > 0) {
+          setDeviceLinkNotices((prev) => {
+            const next = { ...prev, ...nextNotices };
+            for (const cid of readyIdsFromStatus) {
+              if (next[cid] === "expired") {
+                delete next[cid];
+              }
+            }
+            return next;
+          });
         }
 
         setConnections((prev) => {
@@ -416,7 +435,16 @@ export function useConnections({
   const mergeConnection = useCallback(
     (updated: PluginConnection, options?: MergeConnectionOptions) => {
       const replaceConfig = options?.replaceConfig === true;
-      setConnections((prev) => {
+      if (updated.status === "ready") {
+      autoRotatedExpiredRef.current.delete(updated.id);
+      setDeviceLinkNotices((prev) => {
+        if (prev[updated.id] !== "expired") return prev;
+        const copy = { ...prev };
+        delete copy[updated.id];
+        return copy;
+      });
+    }
+    setConnections((prev) => {
         const idx = prev.findIndex((c) => c.id === updated.id);
         if (idx === -1) return [...prev, updated];
         const next = [...prev];

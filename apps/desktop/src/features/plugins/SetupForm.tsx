@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Badge, Button } from "../../components/ui";
+import { Badge, Button, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { Locale } from "../../lib/theme";
 import { usePluginToast } from "./PluginToast";
@@ -30,6 +30,26 @@ function stringValue(val: unknown): string {
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   return "";
+}
+
+function isBooleanField(field: PluginSetupField): boolean {
+  const fmt = field.format?.trim().toLowerCase();
+  if (fmt === "boolean") return true;
+  if (fmt) return false;
+  if (typeof field.default === "boolean") return true;
+  if (typeof field.default === "string") {
+    const d = field.default.trim().toLowerCase();
+    return d === "true" || d === "false";
+  }
+  return false;
+}
+
+function parseBooleanSetting(val: unknown): boolean {
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  if (typeof val !== "string") return false;
+  const normalized = val.trim().toLowerCase();
+  return normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on";
 }
 
 function isLocalNetworkHost(hostname: string): boolean {
@@ -247,6 +267,8 @@ export function SetupForm({
         } else {
           reqSecrets[field.name] = { mode: "keep" };
         }
+      } else if (isBooleanField(field)) {
+        reqValues[field.name] = parseBooleanSetting(draftValues[field.name]) ? "true" : "false";
       } else {
         const raw = (draftValues[field.name] ?? "").trim();
         if (raw.length > 0) {
@@ -375,6 +397,56 @@ export function SetupForm({
         }
 
         const val = draftValues[field.name] ?? "";
+        if (isBooleanField(field)) {
+          const checked = parseBooleanSetting(val);
+          return (
+            <div key={field.name} className="bs-plugin-conn-field">
+              <div className="bs-plugin-conn-field-head">
+                <label
+                  htmlFor={inputId}
+                  className="text-caption font-medium text-[var(--text-secondary)]"
+                >
+                  {label}
+                  {field.required && (
+                    <span className="ml-0.5 text-[var(--status-danger-fg)]" aria-hidden="true">
+                      *
+                    </span>
+                  )}
+                </label>
+              </div>
+              <div className="bs-plugin-conn-switch-row">
+                <Switch
+                  id={inputId}
+                  checked={checked}
+                  ariaLabel={label}
+                  disabled={disabled || busy}
+                  onCheckedChange={(next) => {
+                    setDraftValues((prev) => ({
+                      ...prev,
+                      [field.name]: next ? "true" : "false",
+                    }));
+                    if (err) {
+                      setFieldErrors((prev) => {
+                        const copy = { ...prev };
+                        delete copy[field.name];
+                        return copy;
+                      });
+                    }
+                  }}
+                />
+              </div>
+              {description && (
+                <span className="text-micro text-[var(--text-tertiary)]">{description}</span>
+              )}
+              {err && (
+                <span role="alert" className="text-micro text-[var(--status-danger-fg)]">
+                  {err}
+                </span>
+              )}
+            </div>
+          );
+        }
+
         const inputType =
           field.format === "email"
             ? "email"
