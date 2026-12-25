@@ -181,31 +181,95 @@ async fn control_plane_8790_auth_epoch_paths_pty_excel_storage_drain_and_wipe_e2
     assert_eq!(revival.status, "completed");
     assert!(revival.output_tail.contains("bg_done_marker"));
 
-    // Promote another slow command and AwaitShell it -> MUST NOT emit duplicate quiet revival!
-    let bg_awaited = state
-        .shells
-        .run_command(
-            "bot-alpha".into(),
-            Some("run-await".into()),
-            "sleep 0.2 && echo awaited_ok".into(),
-            Some(state.workspace_root.clone()),
-            Duration::from_millis(50),
-        )
+    // Promote another slow command and AwaitShell it via HTTP `/v1/sandbox/await-shell` ->
+    // MUST return completed result and suppress duplicate quiet revival!
+    let exec_bg = client
+        .post(format!("{base}/v1/sandbox/exec"))
+        .bearer_auth(token)
+        .json(&json!({
+            "botId": "bot-alpha",
+            "runId": "run-await",
+            "command": "sleep 0.2 && echo awaited_http_ok",
+            "timeoutMs": 40
+        }))
+        .send()
         .await
         .unwrap();
-    assert_eq!(bg_awaited.status, "running");
-    let awaited = state
-        .shells
-        .await_shell(&bg_awaited.shell_id, Duration::from_secs(5))
+    assert_eq!(exec_bg.status(), 200);
+    let exec_bg_body: Value = exec_bg.json().await.unwrap();
+    assert_eq!(exec_bg_body["status"], "running");
+    let awaited_sid = exec_bg_body["shellId"].as_str().unwrap().to_owned();
+
+    let await_http = client
+        .post(format!("{base}/v1/sandbox/await-shell"))
+        .bearer_auth(token)
+        .json(&json!({
+            "botId": "bot-alpha",
+            "shellId": awaited_sid,
+            "blockUntilMs": 5000
+        }))
+        .send()
         .await
         .unwrap();
-    assert_eq!(awaited.status, "completed");
-    assert!(awaited.output.contains("awaited_ok"));
+    assert_eq!(await_http.status(), 200);
+    let await_body: Value = await_http.json().await.unwrap();
+    assert_eq!(await_body["status"], "completed");
+    assert!(
+        await_body["output"]
+            .as_str()
+            .unwrap()
+            .contains("awaited_http_ok")
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(120), revival_rx.recv())
             .await
             .is_err(),
         "AwaitShell must suppress duplicate quiet revival"
+    );
+
+    // Pull pending revivals via `/v1/sandbox/shell-completions` & acknowledge via `/ack`
+    let comp_list = client
+        .get(format!(
+            "{base}/v1/sandbox/shell-completions?botId=bot-alpha"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_list.status(), 200);
+    let comp_json: Value = comp_list.json().await.unwrap();
+    let completions = comp_json["completions"].as_array().unwrap();
+    assert!(
+        completions.iter().any(|c| c["shellId"] == bg_res.shell_id),
+        "Unawaited background shell must appear in GET /v1/sandbox/shell-completions"
+    );
+    assert!(
+        !completions.iter().any(|c| c["shellId"] == awaited_sid),
+        "Awaited background shell must NOT appear in GET /v1/sandbox/shell-completions"
+    );
+    let ack_resp = client
+        .post(format!("{base}/v1/sandbox/shell-completions/ack"))
+        .bearer_auth(token)
+        .json(&json!({ "shellIds": [bg_res.shell_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status(), 200);
+    assert_eq!(ack_resp.json::<Value>().await.unwrap()["acked"], 1);
+    let comp_after: Value = client
+        .get(format!(
+            "{base}/v1/sandbox/shell-completions?botId=bot-alpha"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        comp_after["completions"].as_array().unwrap().is_empty(),
+        "Acknowledged completion must no longer appear in pending list"
     );
 
     // Stop long-running shell via HTTP endpoint

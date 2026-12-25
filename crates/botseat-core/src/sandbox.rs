@@ -82,6 +82,12 @@ impl Default for SandboxCapabilitiesMetadata {
     }
 }
 
+/// Maximum allowed `block_until_ms` for `AwaitShell` (13 minutes, matching tool contract).
+pub const MAX_AWAIT_SHELL_BLOCK_MS: u64 = 780_000;
+
+/// Default `block_until_ms` for `AwaitShell` when omitted (30 seconds).
+pub const DEFAULT_AWAIT_SHELL_BLOCK_MS: u64 = 30_000;
+
 /// Request to execute a command inside a sandbox via `SandboxDriver`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +99,10 @@ pub struct SandboxExecRequest {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Result returned by a sandbox command execution.
@@ -106,6 +116,116 @@ pub struct SandboxExecResponse {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Request to poll or wait for a backgrounded sandbox shell (`AwaitShell`, `FP-049`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxAwaitShellRequest {
+    pub bot_id: String,
+    pub shell_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+}
+
+/// Result returned by `POST /v1/sandbox/await-shell` (`FP-049`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxAwaitShellResponse {
+    pub shell_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub output: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub waited_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex_match: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Unnotified terminal background shell completion reported by a sandbox (`FP-049`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxShellCompletion {
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    pub shell_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+/// Instruction appended to routine-origin quiet revivals (matching `OutcomeGo/packages/messaging/src/quiet-revival.ts`).
+pub const QUIET_REVIVAL_INSTRUCTION: &str = "Pick the work back up. Everything above came out of your own quiet routine(s). The user did not ask to hear about it, so the saved instruction's delivery rule governs. If the outcome is a genuine change, a new actionable result, or a real blocker the user must know about, tell them once with a single useful SendToUser. If it amounts to no change, nothing new, or still waiting, end the turn with no SendToUser at all and no \"still waiting\" or progress notes; if the routine says to keep watching, just keep the watch going quietly. Never message the user just to say that nothing has changed.";
+
+/// Instruction appended to foreground background-shell revivals (matching `OutcomeGo` revival semantics).
+pub const BACKGROUND_SHELL_REVIVAL_INSTRUCTION: &str = "Pick the work back up. Review the finished background command result above, decide what it means for the user's request, and reply concisely with the outcome (or continue with any remaining steps). Do not mention internal Shell IDs to the user.";
+
+/// Render a deterministic summary block for a finished background shell.
+pub fn render_shell_completion_block(
+    title_or_command: Option<&str>,
+    status: &str,
+    exit_code: Option<i32>,
+    elapsed_ms: u64,
+    output_tail: &str,
+) -> String {
+    let label = title_or_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Background shell command");
+    let failed = status == "failed" || exit_code.is_some_and(|c| c != 0);
+    let verb = if failed { "failed" } else { "finished" };
+    let mut lines = vec![format!("Background task \"{label}\" (shell) {verb}:")];
+    if let Some(code) = exit_code {
+        lines.push(format!("exit_code={code}"));
+    }
+    if elapsed_ms > 0 {
+        lines.push(format!("elapsed_ms={elapsed_ms}"));
+    }
+    let trimmed_tail = output_tail.trim();
+    if !trimmed_tail.is_empty() {
+        lines.push(format!("Output summary:\n```\n{trimmed_tail}\n```"));
+    } else {
+        lines.push("Output summary: (no output)".to_owned());
+    }
+    lines.join("\n")
+}
+
+/// Render the full quiet revival prompt for a completed background shell (`FP-049`).
+pub fn render_shell_revival_prompt(
+    title_or_command: Option<&str>,
+    status: &str,
+    exit_code: Option<i32>,
+    elapsed_ms: u64,
+    output_tail: &str,
+    routine_origin: Option<(&str, &str)>,
+) -> String {
+    let block =
+        render_shell_completion_block(title_or_command, status, exit_code, elapsed_ms, output_tail);
+    match routine_origin {
+        Some((routine_name, routine_slug)) => format!(
+            "[A background task just completed] A background task you started has finished.\n\n{block}\n(You started this during your routine \"{routine_name}\" (folder {routine_slug}), and nobody is waiting on it.)\n\n{QUIET_REVIVAL_INSTRUCTION}"
+        ),
+        None => format!(
+            "[A background task just completed] A background task you started has finished.\n\n{block}\n\n{BACKGROUND_SHELL_REVIVAL_INSTRUCTION}"
+        ),
+    }
 }
 
 /// Filesystem operation executed across the `SandboxDriver` boundary.

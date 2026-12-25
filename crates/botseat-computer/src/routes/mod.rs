@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -26,6 +26,7 @@ use botseat_core::enums::SpaceType;
 use botseat_core::execution_env::RuntimeEngineKind;
 use botseat_core::network_policy::ComputerNetworkPolicy;
 use botseat_core::sandbox::{
+    DEFAULT_AWAIT_SHELL_BLOCK_MS, MAX_AWAIT_SHELL_BLOCK_MS, SandboxAwaitShellRequest,
     SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult,
     is_excluded_workspace_path,
 };
@@ -56,8 +57,8 @@ use crate::network::{
 };
 use crate::paths::{resolve_confined_path, validate_safe_segment};
 use crate::runtime::{
-    AcpRuntimeAdapter, AcpToolBridge, AgentRuntimeAdapter, ComputerTurnRequest, PtyShellManager,
-    RuntimeRegistry, SendToUserSpeech,
+    AcpRuntimeAdapter, AcpToolBridge, AgentRuntimeAdapter, AwaitShellError, ComputerTurnRequest,
+    PtyShellManager, RuntimeRegistry, SendToUserSpeech,
 };
 use crate::screen::frame_stream::{capture_x11_jpeg, capture_x11_png, format_mjpeg_part};
 use crate::screen::{
@@ -149,7 +150,7 @@ impl ComputerAppState {
                 display_computer_id,
             )),
             box_clock: Arc::new(BoxClock::new(false)),
-            shells: Arc::new(PtyShellManager::new()),
+            shells: Arc::new(PtyShellManager::open(state_dir.join("shell-jobs"))?),
             screens,
             control_store,
             clipboard: Arc::new(ClipboardStore::default()),
@@ -253,6 +254,15 @@ pub fn build_computer_router(state: ComputerAppState) -> Router {
         )
         // Sandbox execution primitives (called by worker `DockerComputerDriver` — ZERO LLM keys here!)
         .route("/v1/sandbox/exec", post(post_sandbox_exec))
+        .route("/v1/sandbox/await-shell", post(post_sandbox_await_shell))
+        .route(
+            "/v1/sandbox/shell-completions",
+            get(get_sandbox_shell_completions),
+        )
+        .route(
+            "/v1/sandbox/shell-completions/ack",
+            post(post_sandbox_shell_completions_ack),
+        )
         .route("/v1/sandbox/fs", post(post_sandbox_fs))
         .route("/v1/sandbox/excel/read", post(post_excel_read))
         .route("/v1/sandbox/excel/write", post(post_excel_write))
@@ -519,10 +529,22 @@ async fn post_sandbox_exec(
         },
         None => Some(state.workspace_root.clone()),
     };
-    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(10_000).clamp(50, 300_000));
+    let timeout = Duration::from_millis(
+        req.timeout_ms
+            .unwrap_or(10_000)
+            .min(MAX_AWAIT_SHELL_BLOCK_MS),
+    );
     match state
         .shells
-        .run_command(req.bot_id, req.run_id, req.command, cwd, timeout)
+        .run_command_with_context(
+            req.bot_id,
+            req.run_id,
+            req.channel_id,
+            req.command,
+            req.title,
+            cwd,
+            timeout,
+        )
         .await
     {
         Ok(res) => (
@@ -542,6 +564,184 @@ async fn post_sandbox_exec(
         )
             .into_response(),
     }
+}
+
+async fn post_sandbox_await_shell(
+    State(state): State<ComputerAppState>,
+    Json(req): Json<SandboxAwaitShellRequest>,
+) -> Response {
+    if req.shell_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "message": "shellId must be a non-empty string",
+            })),
+        )
+            .into_response();
+    }
+    let block_ms = req.block_until_ms.unwrap_or(DEFAULT_AWAIT_SHELL_BLOCK_MS);
+    if block_ms > MAX_AWAIT_SHELL_BLOCK_MS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "message": format!("blockUntilMs must not exceed {MAX_AWAIT_SHELL_BLOCK_MS}"),
+            })),
+        )
+            .into_response();
+    }
+    match state
+        .shells
+        .await_shell_with_options(
+            Some(req.bot_id.as_str()),
+            req.shell_id.trim(),
+            Duration::from_millis(block_ms),
+            req.pattern.as_deref(),
+        )
+        .await
+    {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(AwaitShellError::NotFound(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "shell_not_found", "message": msg })),
+        )
+            .into_response(),
+        Err(AwaitShellError::InvalidPattern(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_pattern", "message": msg })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellCompletionsQuery {
+    #[serde(default)]
+    bot_id: Option<String>,
+}
+
+async fn get_sandbox_shell_completions(
+    State(state): State<ComputerAppState>,
+    Query(query): Query<ShellCompletionsQuery>,
+) -> Response {
+    let completions = state
+        .shells
+        .pending_revivals(query.bot_id.as_deref().filter(|s| !s.trim().is_empty()));
+    (StatusCode::OK, Json(json!({ "completions": completions }))).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AckShellCompletionsRequest {
+    #[serde(default)]
+    shell_ids: Vec<String>,
+}
+
+async fn post_sandbox_shell_completions_ack(
+    State(state): State<ComputerAppState>,
+    Json(req): Json<AckShellCompletionsRequest>,
+) -> Response {
+    let acked = state.shells.mark_notified(&req.shell_ids);
+    (StatusCode::OK, Json(json!({ "acked": acked }))).into_response()
+}
+
+/// Background push forwarder delivering unnotified background shell completions from
+/// `botseat-computer` to `botseat-server`'s `POST /api/internal/shell-completions`.
+/// Retries automatically on transient outage or when the server defers delivery until the
+/// originating turn ends (`deferred: true`).
+pub fn spawn_shell_revival_forwarder(
+    state: ComputerAppState,
+    server_base_url: String,
+    computer_id: Option<String>,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let url = format!(
+        "{}/api/internal/shell-completions",
+        server_base_url.trim_end_matches('/')
+    );
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    tokio::spawn(async move {
+        let mut rx = state.shells.subscribe_revivals();
+        let mut interval = tokio::time::interval(Duration::from_millis(1500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = rx.recv() => {
+                    if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {}
+            }
+
+            let pending = state.shells.pending_revivals(None);
+            for item in pending {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let mut req_builder = http.post(&url).json(&json!({
+                    "runId": item.run_id,
+                    "botId": item.bot_id,
+                    "channelId": item.channel_id,
+                    "shellId": item.shell_id,
+                    "command": item.command,
+                    "status": item.status,
+                    "exitCode": item.exit_code,
+                    "summary": item.output_tail,
+                    "outputTail": item.output_tail,
+                    "elapsedMs": item.elapsed_ms,
+                    "wakeBot": true,
+                }));
+                if !state.control_token.trim().is_empty() {
+                    req_builder = req_builder.bearer_auth(&state.control_token);
+                }
+                if let Some(cid) = computer_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    req_builder = req_builder.header("x-botseat-computer-id", cid);
+                }
+                let epoch = state.lifecycle.current_epoch();
+                if epoch > 0 {
+                    req_builder = req_builder.header("x-botseat-control-epoch", epoch.to_string());
+                }
+
+                match req_builder.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                        let deferred = body
+                            .get("deferred")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !deferred {
+                            state
+                                .shells
+                                .mark_notified(std::slice::from_ref(&item.shell_id));
+                        }
+                    }
+                    Ok(resp) => {
+                        tracing::debug!(
+                            shell_id = %item.shell_id,
+                            status = resp.status().as_u16(),
+                            "Shell completion push delivery not accepted; will retry"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            shell_id = %item.shell_id,
+                            error = %err,
+                            "Shell completion push delivery failed (worker may pull instead)"
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn post_sandbox_fs(

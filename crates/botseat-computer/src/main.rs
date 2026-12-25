@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use botseat_computer::browser_tunnel::{BrowserTunnelConfig, start_configured_browser_tunnel};
 use botseat_computer::network::{DohProxyConfig, build_marked_tcp_socket, spawn_doh_udp_proxy};
-use botseat_computer::{ComputerAppState, build_computer_router};
+use botseat_computer::{
+    ComputerAppState, build_computer_router, routes::spawn_shell_revival_forwarder,
+};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -49,6 +51,22 @@ async fn main() {
     };
 
     let bg_cancel = CancellationToken::new();
+
+    // Forward completed background shell quiet revivals to `botseat-server` when reachable.
+    let _shell_revival_task = std::env::var("BOTSEAT_WORKER_INTERNAL_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|server_url| {
+            let comp_id = std::env::var("BOTSEAT_COMPUTER_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            info!(
+                server_url = %server_url,
+                "Background shell quiet-revival push forwarder enabled"
+            );
+            spawn_shell_revival_forwarder(state.clone(), server_url, comp_id, bg_cancel.clone())
+        });
 
     // Wire local `:5353` DoH UDP proxy on startup unless explicitly disabled.
     let doh_enabled = std::env::var("BOTSEAT_DOH_ENABLED")
