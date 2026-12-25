@@ -296,12 +296,20 @@ pub fn update_status_from_output(output: &str) -> Option<UpdateCheckResult> {
 }
 
 pub fn failure_message(output: &str) -> String {
-    let raw = if is_dingtalk_cli_access_denied(output) {
+    let clean = strip_ansi(output);
+    let raw = if is_dingtalk_cli_access_denied(&clean) {
         "Your organization has not enabled CLI access to personal data.".to_owned()
-    } else if let Some(caps) = JSON_MSG_RE.captures(output)
+    } else if let Some(caps) = JSON_MSG_RE.captures(&clean)
         && let Ok(parsed) = serde_json::from_str::<String>(&caps[1])
     {
         parsed
+    } else if let Some(line) = clean
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('{') && !l.starts_with('}'))
+    {
+        line.to_owned()
     } else {
         "DWS could not complete the operation. Check the organization permissions and try again."
             .to_owned()
@@ -1065,6 +1073,13 @@ Enter a number between 0 and 2: ";
         assert!(!redacted.contains("secret123"));
         assert!(redacted.contains("[authorization page]"));
         assert!(redacted.contains("[credential]"));
+
+        let plain = failure_message("curl: (28) Connection timed out\n");
+        assert_eq!(plain, "curl: (28) Connection timed out");
+        assert_eq!(
+            failure_message("   \n"),
+            "DWS could not complete the operation. Check the organization permissions and try again."
+        );
     }
 
     #[tokio::test]

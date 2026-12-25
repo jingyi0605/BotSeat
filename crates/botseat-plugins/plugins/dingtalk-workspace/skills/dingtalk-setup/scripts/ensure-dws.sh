@@ -87,7 +87,12 @@ if [[ "${actual_checksum%% *}" != "$checksum" ]]; then
   echo "DWS archive checksum mismatch; nothing installed." >&2
   exit 1
 fi
-tar -xzf "$archive" -C "$temporary" dws
+tar_member="$(tar -tzf "$archive" | awk '/^(\.\/)?dws$/ { if (found == "") found = $0 } END { print found }')"
+if [[ -z "$tar_member" ]]; then
+  echo "DWS binary not found in archive." >&2
+  exit 1
+fi
+tar -xzf "$archive" -C "$temporary" "$tar_member"
 install -m 755 "$temporary/dws" "$executable"
 if ! actual_version="$(DWS_NO_UPDATE_CHECK=1 "$executable" --version)" || [[ "$actual_version" != "dws version $version ("* ]]; then
   echo "DWS release version check failed; inspect $executable before use." >&2
