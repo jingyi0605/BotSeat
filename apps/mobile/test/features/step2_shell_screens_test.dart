@@ -1,0 +1,369 @@
+import 'package:botseat_mobile/design_system/design_system.dart';
+import 'package:botseat_mobile/dev/stage1_harness.dart';
+import 'package:botseat_mobile/features/conversation/conversation_layout_store.dart';
+import 'package:botseat_mobile/features/outcomes/outcomes_workspace_screen.dart';
+import 'package:botseat_mobile/features/settings/model_settings_screen.dart';
+import 'package:botseat_mobile/features/settings/settings_screen.dart';
+import 'package:botseat_mobile/router/app_routes.dart';
+import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../support/app_harness.dart';
+
+Finder _keyPrefix(String prefix) => find.byWidgetPredicate((w) {
+      final key = w.key;
+      return key is ValueKey<String> && key.value.startsWith(prefix);
+    });
+
+/// The [CapsuleToggle] inside the row identified by [rowKey].
+Finder _toggleIn(Finder row) => find.descendant(of: row, matching: find.byType(CapsuleToggle));
+
+String _textOf(WidgetTester tester, String key) => tester.widget<Text>(byKey(key)).data ?? '';
+
+void main() {
+  group('DirectoryScreen (01)', () {
+    testWidgets('pending capsule follows needsMeCount and hides at zero', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.directory);
+
+      expect(controller.needsMeCount, greaterThan(0));
+      expect(byKey('directory-pending-capsule'), findsOneWidget);
+      expect(
+        find.descendant(of: byKey('directory-pending-capsule'), matching: find.text('${controller.needsMeCount}')),
+        findsWidgets,
+      );
+
+      for (final item in List<NeedsMeItem>.of(controller.needsMe)) {
+        controller.resolveNeedsMe(item.id);
+        await pumpFrames(tester, frames: 3);
+        if (controller.needsMeCount > 0) {
+          expect(byKey('directory-pending-capsule'), findsOneWidget);
+        }
+      }
+      expect(controller.needsMeCount, 0);
+      expect(byKey('directory-pending-capsule'), findsNothing);
+      expect(tester.takeException(), isNull);
+      expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('renders 5 pinned bots and collapsible Work & Life groups', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.directory);
+
+      expect(controller.pinnedBots, hasLength(5));
+      expect(_keyPrefix('pinned-'), findsNWidgets(5));
+      for (final bot in controller.pinnedBots) {
+        expect(byKey('pinned-${bot.id}'), findsOneWidget);
+      }
+
+      expect(byKey('directory-section-work'), findsOneWidget);
+      expect(byKey('directory-section-life'), findsOneWidget);
+      final work = controller.conversationsIn(ConversationSection.work);
+      final life = controller.conversationsIn(ConversationSection.life);
+      expect(work, isNotEmpty);
+      expect(life, isNotEmpty);
+      for (final c in <ConversationSummary>[...work, ...life]) {
+        expect(byKey('conv-row-${c.id}'), findsOneWidget, reason: c.id);
+      }
+
+      // Collapsing Work hides only Work rows.
+      await tapAndPump(tester, byKey('directory-section-work'));
+      expect(byKey('conv-row-${work.first.id}'), findsNothing);
+      expect(byKey('conv-row-${life.first.id}'), findsOneWidget);
+      await tapAndPump(tester, byKey('directory-section-work'));
+      expect(byKey('conv-row-${work.first.id}'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('72dp right swipe opens Settings, left swipe opens Outcomes', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.directory);
+      final list = byKey('directory-list');
+
+      // A short slow drag below the 72dp threshold stays on the directory.
+      await tester.timedDrag(list, const Offset(48, 0), const Duration(milliseconds: 900));
+      await pumpFrames(tester, frames: 8);
+      expect(find.byType(SettingsScreen), findsNothing);
+      expect(find.byType(OutcomesWorkspaceScreen), findsNothing);
+
+      // Slow drag past 72dp → Settings drawer.
+      await tester.timedDrag(list, const Offset(96, 0), const Duration(milliseconds: 900));
+      await pumpFrames(tester, frames: 10);
+      expect(find.byType(SettingsScreen), findsOneWidget);
+
+      // Settings drawer closes with the mirrored (left) swipe.
+      await tester.timedDrag(byKey('settings-screen'), const Offset(-96, 0), const Duration(milliseconds: 900));
+      await pumpFrames(tester, frames: 10);
+      expect(find.byType(SettingsScreen), findsNothing);
+
+      // Slow drag left past 72dp → Outcomes workspace.
+      await tester.timedDrag(list, const Offset(-96, 0), const Duration(milliseconds: 900));
+      await pumpFrames(tester, frames: 10);
+      expect(find.byType(OutcomesWorkspaceScreen), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+  });
+
+  group('SettingsScreen (02)', () {
+    const writeEntries = <String>[
+      'settings-ai-models',
+      'settings-image-gen',
+      'settings-realtime-voice',
+      'settings-web-search',
+    ];
+
+    testWidgets('space switcher toggles personal ↔ enterprise and hides model writes', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.settings);
+
+      expect(controller.isEnterprise, isFalse);
+      for (final key in writeEntries) {
+        expect(byKey(key), findsOneWidget, reason: key);
+      }
+      expect(byKey('settings-token-usage'), findsOneWidget);
+      expect(byKey('settings-space-space-personal'), findsOneWidget);
+      expect(byKey('settings-space-$kEnterpriseSpaceId'), findsOneWidget);
+
+      await tapAndPump(tester, byKey('settings-space-$kEnterpriseSpaceId'));
+      expect(controller.isEnterprise, isTrue);
+      expect(controller.modelSettingsVisible, isFalse);
+      for (final key in writeEntries) {
+        expect(byKey(key), findsNothing, reason: key);
+      }
+      // Token usage stays, as a read-only entry.
+      expect(byKey('settings-token-usage'), findsOneWidget);
+      expect(find.descendant(of: byKey('settings-token-usage'), matching: find.text('只读')), findsOneWidget);
+
+      await tapAndPump(tester, byKey('settings-space-space-personal'));
+      expect(controller.isEnterprise, isFalse);
+      for (final key in writeEntries) {
+        expect(byKey(key), findsOneWidget, reason: key);
+      }
+      expect(tester.takeException(), isNull);
+      expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('Developer entry opens the Stage 1 harness route', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.settings);
+
+      expect(byKey('settings-stage1-harness'), findsOneWidget);
+      await tapAndPump(tester, byKey('settings-stage1-harness'), frames: 12);
+      expect(find.byType(Stage1HarnessPage), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+  });
+
+  group('ModelSettingsScreen (03) & TokenUsageScreen (03b)', () {
+    testWidgets('personal model settings list providers; enterprise shows Hub notice', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final personal = makeController();
+      await pumpRoute(tester, personal, AppRoutes.settingsModels);
+      expect(byKey('model-settings-screen'), findsOneWidget);
+      expect(byKey('model-default-name'), findsOneWidget);
+      for (final provider in personal.providers) {
+        expect(byKey('provider-${provider.id}'), findsOneWidget, reason: provider.id);
+      }
+      expect(byKey(kEnterpriseModelManagedByHub), findsNothing);
+      await disposeApp(tester, personal);
+
+      final enterprise = makeController(enterprise: true);
+      await pumpRoute(tester, enterprise, AppRoutes.settingsModels);
+      expect(byKey(kEnterpriseModelManagedByHub), findsOneWidget);
+      expect(byKey('model-settings-screen'), findsNothing);
+      expect(byKey('model-add-provider'), findsNothing);
+      expect(byKey('model-change'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, enterprise);
+    });
+
+    for (final enterprise in <bool>[false, true]) {
+      testWidgets('token usage shows personal usage only (${enterprise ? 'enterprise' : 'personal'})', (tester) async {
+        useViewport(tester, logical: kTallViewport);
+        final controller = makeController(enterprise: enterprise);
+        await pumpRoute(tester, controller, AppRoutes.settingsTokenUsage);
+
+        expect(byKey('token-usage-screen'), findsOneWidget);
+        expect(byKey('token-usage-header'), findsOneWidget);
+        expect(byKey('token-usage-readonly'), enterprise ? findsOneWidget : findsNothing);
+        expect(
+          find.descendant(of: byKey('token-usage-header'), matching: find.text(enterprise ? '星河科技' : '个人空间')),
+          findsOneWidget,
+        );
+        // Personal figures; unknown stays "未知", never 0.
+        expect(_textOf(tester, 'token-today-value'), '180,000');
+        expect(_textOf(tester, 'token-week-value'), '936,000');
+        expect(_textOf(tester, 'token-last-month-value'), '未知');
+        // Never an enterprise total or quota.
+        expect(find.textContaining(RegExp('配额|额度|企业总|全员|[Qq]uota|[Oo]rg(anization)? total')), findsNothing);
+        expect(tester.takeException(), isNull);
+        expectGlassBudget(tester);
+        await disposeApp(tester, controller);
+      });
+    }
+  });
+
+  group('PluginsScreen (04)', () {
+    testWidgets('Catalog / Installed segmented toggle filters rows', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.plugins);
+
+      final notInstalled = controller.plugins.where((p) => p.state == PluginConnectionState.notInstalled).toList();
+      final installed = controller.plugins.where((p) => p.state != PluginConnectionState.notInstalled).toList();
+      expect(notInstalled, isNotEmpty);
+      expect(installed, isNotEmpty);
+      expect(byKey('plugins-tab-seg'), findsOneWidget);
+      expect(_keyPrefix('featured-'), findsWidgets);
+
+      await tapAndPump(tester, find.descendant(of: byKey('plugins-tab-seg'), matching: find.textContaining('已安装')));
+      for (final p in installed) {
+        expect(byKey('plugin-row-${p.id}'), findsOneWidget, reason: p.id);
+      }
+      for (final p in notInstalled) {
+        expect(byKey('plugin-row-${p.id}'), findsNothing, reason: p.id);
+      }
+      expect(_keyPrefix('featured-'), findsNothing);
+
+      await tapAndPump(tester, find.descendant(of: byKey('plugins-tab-seg'), matching: find.text('目录')));
+      expect(_keyPrefix('featured-'), findsWidgets);
+      expect(tester.takeException(), isNull);
+      expectGlassBudget(tester);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('Custom MCP sheet validates JSON and installs the server', (tester) async {
+      useViewport(tester);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.plugins);
+
+      await tapAndPump(tester, byKey('plugins-add-custom-mcp'), frames: 10);
+      expect(byKey('custom-mcp-json'), findsOneWidget);
+
+      await tester.enterText(byKey('custom-mcp-json'), '{ not json');
+      await tester.pump();
+      await tapAndPump(tester, byKey('custom-mcp-submit'));
+      expect(byKey('custom-mcp-error'), findsOneWidget);
+
+      await tester.enterText(byKey('custom-mcp-json'), '{"mcpServers": {"team-kb": {"url": "https://mcp.example.com/sse"}}}');
+      await tester.pump();
+      expect(byKey('custom-mcp-error'), findsNothing);
+      await tapAndPump(tester, byKey('custom-mcp-submit'), frames: 10);
+
+      expect(byKey('custom-mcp-json'), findsNothing);
+      expect(controller.plugins.any((p) => p.id == 'custom-mcp-team-kb'), isTrue);
+      expect(byKey('plugin-row-custom-mcp-team-kb'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+  });
+
+  group('Sidebar, search & account', () {
+    testWidgets('SidebarScreen pins, reorders and hides conversations', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      final layout = ConversationLayoutStore.of(controller);
+      await pumpRoute(tester, controller, AppRoutes.sidebar);
+
+      // Unpin a pinned bot.
+      expect(controller.pinnedBots.map((b) => b.id), contains('bot-researcher'));
+      await tapAndPump(tester, _toggleIn(byKey('sidebar-pin-bot-researcher')));
+      expect(controller.pinnedBots.map((b) => b.id), isNot(contains('bot-researcher')));
+      expect(controller.pinnedBots, hasLength(4));
+
+      // Move the first Work conversation down one slot.
+      final before = controller.conversationsIn(ConversationSection.work).map((c) => c.id).toList();
+      expect(before.length, greaterThanOrEqualTo(2));
+      await tapAndPump(tester, byKey('sidebar-down-${before.first}'));
+      final after = controller.conversationsIn(ConversationSection.work).map((c) => c.id).toList();
+      expect(after[0], before[1]);
+      expect(after[1], before[0]);
+
+      // Move it back up.
+      await tapAndPump(tester, byKey('sidebar-up-${before.first}'));
+      expect(controller.conversationsIn(ConversationSection.work).map((c) => c.id).toList(), before);
+
+      // Hide a Life conversation from the directory.
+      final lifeId = controller.conversationsIn(ConversationSection.life).first.id;
+      expect(layout.isHidden(lifeId), isFalse);
+      await tapAndPump(tester, _toggleIn(byKey('sidebar-conv-$lifeId')));
+      expect(layout.isHidden(lifeId), isTrue);
+      expect(layout.visibleIn(controller, ConversationSection.life).map((c) => c.id), isNot(contains(lifeId)));
+      expect(find.descendant(of: byKey('sidebar-conv-$lifeId'), matching: find.text('已在首页隐藏')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('MessageSearchScreen filters by query and scope', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController();
+      await pumpRoute(tester, controller, AppRoutes.messageSearch);
+
+      // Empty query lists every channel.
+      for (final c in controller.conversations) {
+        expect(byKey('search-ch-${c.id}'), findsOneWidget, reason: c.id);
+      }
+
+      await tester.enterText(byKey('global-search-input'), 'SAML');
+      await pumpFrames(tester, frames: 3);
+      expect(byKey('search-msg-m2'), findsOneWidget);
+      expect(byKey('search-ch-conv-home'), findsNothing);
+
+      // Library scope hides message hits.
+      await tester.enterText(byKey('global-search-input'), '');
+      await pumpFrames(tester, frames: 2);
+      await tapAndPump(tester, find.text('资料库'));
+      expect(_keyPrefix('search-msg-'), findsNothing);
+      expect(_keyPrefix('search-ch-'), findsNothing);
+      for (final e in controller.library) {
+        expect(byKey('search-lib-${e.id}'), findsOneWidget, reason: e.id);
+      }
+
+      // No match → empty state.
+      await tester.enterText(byKey('global-search-input'), 'zzz-no-match');
+      await pumpFrames(tester, frames: 2);
+      expect(_keyPrefix('search-lib-'), findsNothing);
+      expect(find.textContaining('未找到与「zzz-no-match」匹配的内容'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+
+    testWidgets('AccountScreen shows the enterprise Fail-Closed banner and reconnects', (tester) async {
+      useViewport(tester, logical: kTallViewport);
+      final controller = makeController(enterprise: true);
+      await pumpRoute(tester, controller, AppRoutes.account);
+
+      expect(byKey('enterprise-fail-closed-banner'), findsNothing);
+      final simulateRow = find.ancestor(of: find.text('模拟企业 Hub 断连（Fail-Closed）'), matching: find.byType(GroupedRow));
+      await tapAndPump(tester, _toggleIn(simulateRow));
+      expect(controller.enterpriseFailClosed, isTrue);
+      expect(byKey('enterprise-fail-closed-banner'), findsOneWidget);
+      expect(find.text('企业 Hub 已断开（Fail-Closed 保护中）'), findsOneWidget);
+
+      await tapAndPump(tester, find.text('重新连接企业 Hub'));
+      expect(controller.enterpriseFailClosed, isFalse);
+      expect(byKey('enterprise-fail-closed-banner'), findsNothing);
+
+      // Personal spaces never show the enterprise banner.
+      controller.switchSpace('space-personal');
+      controller.setEnterpriseFailClosed(true);
+      await pumpFrames(tester, frames: 3);
+      expect(controller.enterpriseFailClosed, isFalse);
+      expect(byKey('enterprise-fail-closed-banner'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await disposeApp(tester, controller);
+    });
+  });
+}
