@@ -114,6 +114,7 @@ export const formatOnlineCount = (locale: Locale, n: number, capped?: boolean) =
 
 function sourceLabel(locale: Locale, source: OnlineDirectorySourceCount["source"]): string {
   if (source === "modelscope") return translate(locale, "pcOnlineSourceModelScope");
+  if (source === "github_community") return translate(locale, "pcOnlineSourceGitHub");
   if (source === "pipedream") return "Pipedream";
   if (source === "composio") return "Composio";
   return "MCP Registry";

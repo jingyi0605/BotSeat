@@ -913,6 +913,7 @@ export type OnlineAppInstallKind =
   | "remote_free"
   | "remote_key"
   | "local_package"
+  | "github_package"
   | "pipedream_oauth"
   | "composio_oauth"
   /** No recipe BotSeat can run (other runtimes, docker, hosted-only). */
@@ -933,7 +934,7 @@ export interface OnlineDirectoryField {
 
 export interface OnlineDirectoryApp {
   id: string;
-  source: "mcp_registry" | "modelscope" | "pipedream" | "composio";
+  source: "mcp_registry" | "modelscope" | "github_community" | "pipedream" | "composio";
   title: string;
   titleZh?: string | null;
   description: string;
@@ -946,6 +947,8 @@ export interface OnlineDirectoryApp {
   endpointUrl?: string | null;
   packageCommand?: string | null;
   packageArgs?: string[];
+  packageUrl?: string | null;
+  requiresLocalConfirm?: boolean;
   appSlug?: string | null;
   fields: OnlineDirectoryField[];
   installed: boolean;
@@ -964,7 +967,7 @@ export interface OnlineDirectoryPage {
 
 /** Per-source app count of the online market, cached server-side and refreshed daily. */
 export interface OnlineDirectorySourceCount {
-  source: "mcp_registry" | "modelscope" | "pipedream" | "composio";
+  source: "mcp_registry" | "modelscope" | "github_community" | "pipedream" | "composio";
   /** `null` while the source has not been counted yet. */
   count: number | null;
   /** True when counting stopped at the crawl limit (actual catalog is larger, e.g. `100,000+`). */
@@ -1366,6 +1369,14 @@ export interface PluginDraftView {
   status: string;
   createdAt: string;
   updatedAt: string;
+  /** Spec 010.6: Detected import format (`botseat`, `cursor-plugin`, `agent-plugin`). */
+  format?: "botseat" | "cursor-plugin" | "agent-plugin";
+  /** Spec 010.6: Non-fatal import warnings (e.g. skipped shell hooks or stripped upstream OAuth client). */
+  warnings?: string[];
+  /** Spec 010.6: Relative paths of supporting non-manifest files bundled in the draft archive. */
+  files?: string[];
+  /** Spec 010.6: Human-readable diff against an already-installed plugin of the same key. */
+  changes?: string[];
 }
 
 /** Server `plugin_sources` row; `catalogCache` holds the last refreshed catalog JSON. */

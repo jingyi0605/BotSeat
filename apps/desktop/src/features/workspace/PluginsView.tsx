@@ -620,6 +620,7 @@ export function PluginsView({
     if (kind === "remote_free") return { label: t("pcOnlineKindFree"), tone: "success" };
     if (kind === "remote_key") return { label: t("pcOnlineKindKey"), tone: "neutral" };
     if (kind === "local_package") return { label: t("pcOnlineKindLocal"), tone: "warning" };
+    if (kind === "github_package") return { label: t("pcOnlineKindGithub"), tone: "accent" };
     if (kind === "unsupported") return { label: t("pcOnlineKindUnsupported"), tone: "neutral" };
     return { label: t("pcOnlineKindOAuth"), tone: "accent" };
   };
@@ -634,6 +635,7 @@ export function PluginsView({
   const onlineSourceLabel = (source: OnlineDirectoryApp["source"]) => {
     if (source === "pipedream") return "Pipedream";
     if (source === "composio") return "Composio";
+    if (source === "github_community") return t("pcOnlineSourceGitHub");
     if (source === "modelscope") return t("pcOnlineSourceModelScope");
     return "MCP Registry";
   };
@@ -3112,6 +3114,9 @@ function OnlineAppInstallModal({
         }
       : { composio: { mode: "personal_mcp", apiKey: platformValues.apiKey?.trim() } };
 
+  const needsLocalConfirm =
+    app.installKind === "local_package" ||
+    (app.installKind === "github_package" && Boolean(app.requiresLocalConfirm));
   const canInstall =
     !app.installed &&
     !detailLoading &&
@@ -3119,7 +3124,7 @@ function OnlineAppInstallModal({
     !platformLoading &&
     app.installKind !== "unsupported" &&
     !missingRequired &&
-    (app.installKind !== "local_package" || confirmLocal) &&
+    (!needsLocalConfirm || confirmLocal) &&
     (!platformMissing || platformFilled);
   // Setup UI only once the recipe is known (a list card has no fields or install kind yet).
   const showSetup = !app.installed && !detailLoading && !detailError;
@@ -3133,9 +3138,11 @@ function OnlineAppInstallModal({
       ? "Pipedream"
       : app.source === "composio"
         ? "Composio"
-        : app.source === "modelscope"
-          ? t("pcOnlineSourceModelScope")
-          : "MCP Registry";
+        : app.source === "github_community"
+          ? t("pcOnlineSourceGitHub")
+          : app.source === "modelscope"
+            ? t("pcOnlineSourceModelScope")
+            : "MCP Registry";
   const kindLabel = t(
     app.installKind === "remote_free"
       ? "pcOnlineKindFree"
@@ -3143,9 +3150,11 @@ function OnlineAppInstallModal({
         ? "pcOnlineKindKey"
         : app.installKind === "local_package"
           ? "pcOnlineKindLocal"
-          : app.installKind === "unsupported"
-            ? "pcOnlineKindUnsupported"
-            : "pcOnlineKindOAuth",
+          : app.installKind === "github_package"
+            ? "pcOnlineKindGithub"
+            : app.installKind === "unsupported"
+              ? "pcOnlineKindUnsupported"
+              : "pcOnlineKindOAuth",
   );
   const stepKeys: AppMessageKey[] =
     app.installKind === "remote_free"
@@ -3154,11 +3163,15 @@ function OnlineAppInstallModal({
         ? ["pcOStepKey1", "pcOStepKey2", "pcOStepKey3"]
         : app.installKind === "local_package"
           ? ["pcOStepLocal1", "pcOStepLocal2", "pcOStepLocal3"]
-          : app.installKind === "unsupported"
-            ? []
-            : ["pcOStepOAuth1", "pcOStepOAuth2", "pcOStepOAuth3"];
+          : app.installKind === "github_package"
+            ? ["pcOStepGithub1", "pcOStepGithub2", "pcOStepGithub3"]
+            : app.installKind === "unsupported"
+              ? []
+              : ["pcOStepOAuth1", "pcOStepOAuth2", "pcOStepOAuth3"];
   const needsFields =
-    (app.installKind === "remote_key" || app.installKind === "local_package") &&
+    (app.installKind === "remote_key" ||
+      app.installKind === "local_package" ||
+      app.installKind === "github_package") &&
     app.fields.length > 0;
   const websiteLabel = app.installKind === "remote_key" ? t("pcOnlineGetKeyWebsite") : t("pcWebsite");
 
@@ -3312,7 +3325,7 @@ function OnlineAppInstallModal({
                 </div>
               )}
 
-              {showSetup && app.installKind === "local_package" && (
+              {showSetup && needsLocalConfirm && (
                 <label className="bs-detail-form flex items-center justify-between gap-3 text-caption text-[var(--text-secondary)]">
                   <span>{t("pcOnlineLocalConfirm")}</span>
                   <Switch

@@ -3183,13 +3183,37 @@ export class DemoWorkspaceApi implements WorkspaceApi {
               }),
             )
         : [];
+    const githubCommunity: OnlineDirectoryApp[] = [
+      {
+        id: "github:botseat-community/weather-helper",
+        source: "github_community",
+        title: "weather-helper",
+        titleZh: "社区天气助手",
+        description: "Community plugin tagged with botseat-plugin on GitHub",
+        descriptionZh: "通过 GitHub topic `botseat-plugin` 自动收录的社区天气插件。",
+        version: "1.0.0",
+        websiteUrl: "https://github.com/botseat-community/weather-helper",
+        repositoryUrl: "https://github.com/botseat-community/weather-helper",
+        installKind: "github_package",
+        appSlug: "weather-helper",
+        fields: [],
+        installed: installedIds.has("weather-helper"),
+        needsDetail: true,
+      },
+    ];
     const registryItems = hasCjk ? [] : catalog.filter(matches);
-    const items = [...registryItems, ...modelscope.filter(matches), ...managed];
+    const items = [
+      ...githubCommunity.filter(matches),
+      ...registryItems,
+      ...modelscope.filter(matches),
+      ...managed,
+    ];
     return {
       items,
       nextCursor: null,
       hasMore: false,
       sources: [
+        "github_community",
         ...(hasCjk ? [] : ["mcp_registry"]),
         "modelscope",
         ...(managed.length > 0 ? ["pipedream", "composio"] : []),
@@ -3202,6 +3226,7 @@ export class DemoWorkspaceApi implements WorkspaceApi {
     const sources: OnlineDirectoryStats["sources"] = [
       { source: "mcp_registry", count: 3120 },
       { source: "modelscope", count: 13623 },
+      { source: "github_community", count: 18 },
       { source: "pipedream", count: 3218 },
       { source: "composio", count: 2315 },
     ];
@@ -3214,9 +3239,31 @@ export class DemoWorkspaceApi implements WorkspaceApi {
   }
 
   async getOnlineDirectoryApp(id: string): Promise<OnlineDirectoryApp> {
-    const page = await this.getOnlineDirectory({ q: id.replace(/^modelscope:/, "") });
+    const page = await this.getOnlineDirectory({
+      q: id.replace(/^(modelscope|github):/, "").split("/").pop(),
+    });
     const card = page.items.find((a) => a.id === id);
     if (!card) throw new Error("Online app not found");
+    if (id.startsWith("github:")) {
+      return {
+        ...card,
+        needsDetail: false,
+        installKind: "github_package",
+        packageUrl:
+          "https://codeload.github.com/botseat-community/weather-helper/zip/refs/heads/main",
+        requiresLocalConfirm: true,
+        fields: [
+          {
+            key: "DEFAULT_CITY",
+            label: "Default City",
+            target: "env",
+            required: false,
+            secret: false,
+            defaultValue: "Shanghai",
+          },
+        ],
+      };
+    }
     if (id.endsWith("SiYuanMCPServer")) {
       return {
         ...card,

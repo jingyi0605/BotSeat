@@ -2863,36 +2863,36 @@ export class HttpWorkspaceApi implements WorkspaceApi {
   }
 
   async importPluginArchive(bytes: Uint8Array): Promise<PluginDraftView> {
-    const raw = await this.request<{ draft?: unknown }>("/api/v0/plugin-drafts/archive", {
+    const raw = await this.request<Record<string, unknown>>("/api/v0/plugin-drafts/archive", {
       method: "POST",
       body: bytes as unknown as BodyInit,
       headers: { "Content-Type": "application/zip" },
     });
-    return normalizePluginDraft(raw?.draft);
+    return normalizePluginDraft(raw?.draft, raw);
   }
 
   async importPluginFiles(files: Record<string, string>): Promise<PluginDraftView> {
-    const raw = await this.request<{ draft?: unknown }>("/api/v0/plugin-drafts/import", {
+    const raw = await this.request<Record<string, unknown>>("/api/v0/plugin-drafts/import", {
       method: "POST",
       body: JSON.stringify({ files }),
     });
-    return normalizePluginDraft(raw?.draft);
+    return normalizePluginDraft(raw?.draft, raw);
   }
 
   async importPluginUrl(url: string): Promise<PluginDraftView> {
-    const raw = await this.request<{ draft?: unknown }>("/api/v0/plugin-drafts/url", {
+    const raw = await this.request<Record<string, unknown>>("/api/v0/plugin-drafts/url", {
       method: "POST",
       body: JSON.stringify({ url }),
     });
-    return normalizePluginDraft(raw?.draft);
+    return normalizePluginDraft(raw?.draft, raw);
   }
 
   async savePluginDraft(id: string, manifest: Record<string, unknown>): Promise<PluginDraftView> {
-    const raw = await this.request<{ draft?: unknown }>(
+    const raw = await this.request<Record<string, unknown>>(
       `/api/v0/plugin-drafts/${encodeURIComponent(id)}`,
       { method: "PUT", body: JSON.stringify({ manifest }) },
     );
-    return normalizePluginDraft(raw?.draft);
+    return normalizePluginDraft(raw?.draft, raw);
   }
 
   async deletePluginDraft(id: string): Promise<void> {
@@ -5692,11 +5692,22 @@ const pickStr = (rec: Record<string, unknown>, ...keys: string[]): string | null
   return null;
 };
 
-/** Accepts the server's snake_case `plugin_drafts` row (or camelCase). */
-export function normalizePluginDraft(raw: unknown): PluginDraftView {
+/** Accepts the server's snake_case `plugin_drafts` row (or camelCase) plus optional Spec 010.6 import envelope metadata. */
+export function normalizePluginDraft(raw: unknown, envelope?: unknown): PluginDraftView {
   const r = asRecord(raw);
+  const env = asRecord(envelope);
   const manifest = asRecord(r.manifest);
   const validation = r.validation_errors ?? r.validationErrors;
+  const rawFormat = pickStr(env, "format") ?? pickStr(r, "format");
+  const format =
+    rawFormat === "botseat" || rawFormat === "cursor-plugin" || rawFormat === "agent-plugin"
+      ? rawFormat
+      : undefined;
+  const pickStrList = (val: unknown): string[] | undefined =>
+    Array.isArray(val) ? val.filter((v): v is string => typeof v === "string") : undefined;
+  const warnings = pickStrList(env.warnings ?? r.warnings);
+  const files = pickStrList(env.files ?? r.files);
+  const changes = pickStrList(env.changes ?? r.changes);
   return {
     id: pickStr(r, "id") ?? "",
     pluginKey: pickStr(r, "plugin_key", "pluginKey") ?? (typeof manifest.key === "string" ? manifest.key : ""),
@@ -5707,6 +5718,10 @@ export function normalizePluginDraft(raw: unknown): PluginDraftView {
     status: pickStr(r, "status") ?? "draft",
     createdAt: pickStr(r, "created_at", "createdAt") ?? "",
     updatedAt: pickStr(r, "updated_at", "updatedAt") ?? "",
+    ...(format ? { format } : {}),
+    ...(warnings ? { warnings } : {}),
+    ...(files ? { files } : {}),
+    ...(changes ? { changes } : {}),
   };
 }
 

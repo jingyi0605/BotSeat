@@ -264,23 +264,24 @@ describe("Online market — cached app count", () => {
     const api = new DemoWorkspaceApi("personal");
     renderExplore(api);
 
-    // 3120 + 13623 + 3218 + 2315 = 22276 (the demo adapter's fixed per-source counts).
+    // 3120 + 13623 + 18 + 3218 + 2315 = 22294 (the demo adapter's fixed per-source counts).
     const nav = await screen.findByRole("navigation", { name: "插件中心" });
-    await waitFor(() => expect(within(nav).getByText("22,276")).toBeInTheDocument());
-    expect(within(nav).getByRole("button", { name: /在线市场/ })).toHaveTextContent("22,276");
+    await waitFor(() => expect(within(nav).getByText("22,294")).toBeInTheDocument());
+    expect(within(nav).getByRole("button", { name: /在线市场/ })).toHaveTextContent("22,294");
 
     expect(screen.getByText(/直接搜索并接入全网数千个公开应用，点击应用按指引完成安装，当前应用数量：/)).toBeInTheDocument();
     const link = screen.getByRole("button", { name: /查看各数据源提供的应用数量/ });
-    expect(link).toHaveTextContent("22,276 个");
+    expect(link).toHaveTextContent("22,294 个");
     expect(screen.queryByTestId("online-stats-popover")).toBeNull();
 
     fireEvent.click(link);
     const pop = await screen.findByTestId("online-stats-popover");
     expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("3,120");
     expect(within(pop).getByText("魔搭社区").nextSibling).toHaveTextContent("13,623");
+    expect(within(pop).getByText("GitHub 社区").nextSibling).toHaveTextContent("18");
     expect(within(pop).getByText("Pipedream").nextSibling).toHaveTextContent("3,218");
     expect(within(pop).getByText("Composio").nextSibling).toHaveTextContent("2,315");
-    expect(within(pop).getByText("合计").nextSibling).toHaveTextContent("22,276");
+    expect(within(pop).getByText("合计").nextSibling).toHaveTextContent("22,294");
     expect(within(pop).getByText(/同一应用可能被多个数据源同时收录/)).toBeInTheDocument();
     expect(link).toHaveAttribute("aria-expanded", "true");
 
@@ -334,9 +335,9 @@ describe("Online market — cached app count", () => {
       expect(screen.queryByText(/当前应用数量/)).toBeNull();
 
       await vi.advanceTimersByTimeAsync(5000);
-      await waitFor(() => expect(within(nav).getByText("22,276")).toBeInTheDocument());
+      await waitFor(() => expect(within(nav).getByText("22,294")).toBeInTheDocument());
       expect(spy).toHaveBeenCalledTimes(2);
-      expect(JSON.parse(window.localStorage.getItem("botseat.onlineDirectoryStats.v1") ?? "{}").total).toBe(22276);
+      expect(JSON.parse(window.localStorage.getItem("botseat.onlineDirectoryStats.v1") ?? "{}").total).toBe(22294);
     } finally {
       vi.useRealTimers();
     }
@@ -434,5 +435,34 @@ describe("Online market — cached app count", () => {
     const pop = await screen.findByTestId("online-stats-popover");
     expect(within(pop).getByText("MCP Registry").nextSibling).toHaveTextContent("100,000+");
     expect(within(pop).getByText("合计").nextSibling).toHaveTextContent("119,157+");
+  });
+
+  it("discovers GitHub community (botseat-plugin topic) plugins, resolves detail, requires confirm for stdio, and installs", async () => {
+    const api = new DemoWorkspaceApi("personal");
+    const detailSpy = vi.spyOn(api, "getOnlineDirectoryApp");
+    const installSpy = vi.spyOn(api, "installOnlineApp");
+    renderExplore(api);
+
+    await search("weather");
+    const card = await screen.findByRole("button", { name: "社区天气助手" });
+    expect(within(card).getByText("GitHub 社区")).toBeInTheDocument();
+
+    fireEvent.click(card);
+    const page = await screen.findByTestId("online-app-detail");
+    await within(page).findByTestId("online-app-fields");
+    expect(detailSpy).toHaveBeenCalledWith("github:botseat-community/weather-helper");
+    expect(within(page).getByDisplayValue("Shanghai")).toBeInTheDocument();
+
+    const install = within(page).getByRole("button", { name: "安装" });
+    expect(install).toBeDisabled();
+    fireEvent.click(within(page).getByRole("switch", { name: /允许在服务器上运行/ }));
+    await waitFor(() => expect(install).toBeEnabled());
+
+    fireEvent.click(install);
+    await waitFor(() => expect(installSpy).toHaveBeenCalledTimes(1));
+    const input = installSpy.mock.calls[0][0];
+    expect(input.app.source).toBe("github_community");
+    expect(input.app.installKind).toBe("github_package");
+    expect(input.confirmLocalPackage).toBe(true);
   });
 });
