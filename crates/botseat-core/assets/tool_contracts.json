@@ -1183,6 +1183,15 @@
       },
       "name": "GetTokenUsage"
     },
+    "GetUserLocation": {
+      "description": "Read the deployment owner's latest shared phone or computer location. Returns latitude, longitude, optional accuracyMeters, capturedAt, ageMinutes and device, or available:false. This is a saved fix, not live tracking or a confirmed address. Explain stale or coarse fixes and never infer street-level precision. Sharing must be explicitly enabled; if no location is available, ask where the user is.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "name": "GetUserLocation"
+    },
     "HostScreen": {
       "description": "Observe and control the user's connected personal desktop screen (macOS/Windows). Personal space only (blocked in enterprise spaces). Always take a `screenshot` first to establish frame coordinates before clicking, typing, scrolling, dragging, or running accessibility actions (`ax_press`, `ax_focus`, `ax_insert_text`, `focus_app`). High-risk actions (payment, delete, credentials, send) require on-screen user countdown confirmation; never retry automatically if the user cancels or stops.",
       "inputSchema": {

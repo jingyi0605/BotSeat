@@ -878,6 +878,92 @@ pub async fn post_internal_tool_call(
             })))
         }
 
+        "GetUserLocation" => {
+            if !state.config.location_enabled {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "available": false,
+                    "reason": "Location sharing is disabled on this server.",
+                })));
+            }
+            let existing: Option<Value> = sqlx::query_scalar(
+                "SELECT value FROM system_settings WHERE namespace = 'user_location'",
+            )
+            .fetch_optional(&state.pool)
+            .await?;
+
+            let entry = existing
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get(&bot.owner_user_id));
+
+            let sharing_enabled = entry
+                .and_then(|e| e.get("sharing"))
+                .and_then(|s| s.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if !sharing_enabled {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "available": false,
+                    "reason": "No location is currently shared.",
+                })));
+            }
+
+            let loc = entry
+                .and_then(|e| e.get("location"))
+                .and_then(Value::as_object);
+            let parsed = loc.and_then(|m| {
+                let lat = m.get("latitude").and_then(Value::as_f64)?;
+                let lon = m.get("longitude").and_then(Value::as_f64)?;
+                let captured_raw = m.get("capturedAt").and_then(Value::as_str)?;
+                let captured_dt = chrono::DateTime::parse_from_rfc3339(captured_raw).ok()?;
+                let device = m.get("device").and_then(Value::as_str)?;
+                if !matches!(device, "phone" | "computer") {
+                    return None;
+                }
+                let accuracy = m
+                    .get("accuracyMeters")
+                    .and_then(Value::as_f64)
+                    .map(|v| v.round() as i64);
+                let age_minutes = ((chrono::Utc::now() - captured_dt.with_timezone(&chrono::Utc))
+                    .num_seconds() as f64
+                    / 60.0)
+                    .round()
+                    .max(0.0) as i64;
+                Some((
+                    lat,
+                    lon,
+                    accuracy,
+                    captured_dt.with_timezone(&chrono::Utc).to_rfc3339(),
+                    age_minutes,
+                    device.to_owned(),
+                ))
+            });
+
+            if let Some((lat, lon, accuracy, captured_at, age_minutes, device)) = parsed {
+                let mut payload = serde_json::Map::new();
+                payload.insert("ok".to_owned(), json!(true));
+                payload.insert("available".to_owned(), json!(true));
+                payload.insert("latitude".to_owned(), json!(lat));
+                payload.insert("longitude".to_owned(), json!(lon));
+                if let Some(acc) = accuracy {
+                    payload.insert("accuracyMeters".to_owned(), json!(acc));
+                }
+                payload.insert("capturedAt".to_owned(), json!(captured_at));
+                payload.insert("ageMinutes".to_owned(), json!(age_minutes));
+                payload.insert("device".to_owned(), json!(device));
+                Ok(Json(Value::Object(payload)))
+            } else {
+                Ok(Json(json!({
+                    "ok": true,
+                    "available": false,
+                    "reason": "No location is currently shared.",
+                })))
+            }
+        }
+
         "GetTokenUsage" => {
             if !bot.is_primary {
                 return Err(ApiError::forbidden(

@@ -254,6 +254,7 @@ pub fn build_internal_tool_plan_with_frozen(
     // Profile & Avatar
     push_builtin("UpdateProfile");
     push_builtin("UpdateAvatar");
+    push_builtin("GetUserLocation");
 
     // Workspace admin & Bot management
     push_builtin("ListAgents");

@@ -1262,6 +1262,16 @@ function buildToolContracts(upstreamRev) {
       },
     },
   };
+  tools.GetUserLocation = {
+    name: "GetUserLocation",
+    description:
+      "Read the deployment owner's latest shared phone or computer location. Returns latitude, longitude, optional accuracyMeters, capturedAt, ageMinutes and device, or available:false. This is a saved fix, not live tracking or a confirmed address. Explain stale or coarse fixes and never infer street-level precision. Sharing must be explicitly enabled; if no location is available, ask where the user is.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  };
 
   return sortDeep({
     schemaVersion: "botseat-tool-contracts-v1",
