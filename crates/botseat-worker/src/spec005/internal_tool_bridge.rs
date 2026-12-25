@@ -276,8 +276,14 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("ReadTranscript");
     push_builtin("ReadAgentActivity");
 
-    // Computer & device control
+    // Computer & host machine bridge control (`Spec 013` / `Spec 013.1`, all Tier 3 `builtin`)
     push_builtin("ListMachines");
+    push_builtin("CopyToBox");
+    push_builtin("CopyFromBox");
+    push_builtin("RequestCookieOriginApproval");
+    if !is_enterprise {
+        push_builtin("HostScreen");
+    }
     if has_channel {
         push_builtin("request_box_help");
         push_builtin("UpdateComputerNetworkPolicy");
@@ -704,6 +710,173 @@ impl InternalToolsHttpClient {
         }
 
         Ok(body_text)
+    }
+
+    /// Stream raw bytes from a server internal endpoint (e.g. `CopyToBox` downloadEndpoint)
+    /// enforcing the 256 MiB transfer limit.
+    pub async fn download_internal_bytes(
+        &self,
+        relative_path: &str,
+    ) -> Result<(Vec<u8>, Option<String>), CoreError> {
+        use futures_util::StreamExt;
+
+        let path = if relative_path.starts_with('/') {
+            relative_path.to_owned()
+        } else {
+            format!("/{relative_path}")
+        };
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.http.get(&url);
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "file_transfer_download_failed",
+                format!("Failed downloading staged transfer '{path}': {e}"),
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::unavailable(
+                "file_transfer_download_failed",
+                format!(
+                    "Staged transfer download failed (HTTP {}): {err_text}",
+                    status.as_u16()
+                ),
+            ));
+        }
+        let sha_header = resp
+            .headers()
+            .get("x-botseat-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| {
+                CoreError::unavailable(
+                    "file_transfer_download_failed",
+                    format!("Stream read error during CopyToBox download: {e}"),
+                )
+            })?;
+            if (out.len() + bytes.len()) as u64
+                > botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES
+            {
+                return Err(CoreError::validation(
+                    "file_transfer_too_large",
+                    "Staged file exceeds 256 MiB limit",
+                ));
+            }
+            out.extend_from_slice(&bytes);
+        }
+        Ok((out, sha_header))
+    }
+
+    /// Stage and dispatch a `CopyFromBox` transfer directly over the server's 256 MiB binary
+    /// streaming endpoint (`PUT /api/internal/machines/{machine_id}/bridge/v1/file-transfer/{transfer_id}`),
+    /// bypassing the 10 MiB JSON RPC body limit on `/api/internal/tools/call`.
+    pub async fn stage_copy_from_box(
+        &self,
+        ctx: &InternalToolTurnContext,
+        machine_id: &str,
+        host_path: &str,
+        box_path: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value, CoreError> {
+        let byte_size = bytes.len() as u64;
+        if byte_size > botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES {
+            return Err(CoreError::validation(
+                "file_transfer_too_large",
+                "Box file exceeds 256 MiB transfer limit",
+            ));
+        }
+        let init_text = self
+            .call_tool(
+                ctx,
+                "CopyFromBox",
+                &json!({
+                    "machineId": machine_id,
+                    "box_path": box_path,
+                    "computer_path": host_path,
+                    "byteSize": byte_size,
+                    "initUpload": true,
+                }),
+            )
+            .await?;
+        let init_val: Value = serde_json::from_str(&init_text).map_err(|e| {
+            CoreError::unavailable(
+                "file_transfer_init_failed",
+                format!("Invalid CopyFromBox init response JSON: {e}"),
+            )
+        })?;
+        let transfer_id = init_val["result"]["transferId"]
+            .as_str()
+            .ok_or_else(|| {
+                CoreError::unavailable(
+                    "file_transfer_init_failed",
+                    "Missing transferId in CopyFromBox init response",
+                )
+            })?
+            .to_owned();
+        let upload_ep = init_val["result"]["uploadEndpoint"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!("/api/internal/machines/{machine_id}/bridge/v1/file-transfer/{transfer_id}")
+            });
+
+        let put_url = format!("{}{upload_ep}", self.base_url);
+        let mut put_req = self
+            .http
+            .put(&put_url)
+            .header("content-type", "application/octet-stream")
+            .body(bytes);
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            put_req = put_req.bearer_auth(tok);
+        }
+        let put_resp = put_req.send().await.map_err(|e| {
+            CoreError::unavailable(
+                "file_transfer_upload_failed",
+                format!("Failed uploading CopyFromBox transfer stream: {e}"),
+            )
+        })?;
+        let put_status = put_resp.status();
+        let put_text = put_resp.text().await.unwrap_or_default();
+        if !put_status.is_success() {
+            return Err(match put_status.as_u16() {
+                400 => CoreError::validation("invalid_tool_args", put_text),
+                401 | 403 => CoreError::forbidden("file_transfer_not_allowed", put_text),
+                409 => CoreError::conflict("machine_disconnected", put_text),
+                413 => CoreError::validation("file_transfer_too_large", put_text),
+                _ => CoreError::unavailable("file_transfer_upload_failed", put_text),
+            });
+        }
+        let complete_val: Value = serde_json::from_str(&put_text).unwrap_or_else(|_| json!({}));
+        Ok(json!({
+            "ok": true,
+            "result": {
+                "transferId": transfer_id,
+                "machineId": machine_id,
+                "boxPath": box_path,
+                "computerPath": host_path,
+                "byteSize": complete_val.get("byteSize").and_then(Value::as_u64).unwrap_or(byte_size),
+                "sha256": complete_val.get("sha256").and_then(Value::as_str).unwrap_or(""),
+            }
+        }))
     }
 }
 

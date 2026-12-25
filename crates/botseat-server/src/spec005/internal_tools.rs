@@ -3944,23 +3944,1138 @@ pub async fn post_internal_tool_call(
         "ListMachines" => {
             let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
             let machines = repo.list_host_machines(&bot.owner_user_id).await?;
-            let items: Vec<Value> = machines
-                .into_iter()
-                .map(|m| {
-                    json!({
-                        "id": m.id,
-                        "machineId": m.machine_id,
-                        "name": m.display_name,
-                        "deviceKind": m.device_kind.as_str(),
-                        "enabled": m.enabled,
-                        "lastSeenAt": m.last_seen_at,
-                    })
-                })
-                .collect();
+            let online_set = state.host_bridge.relay.online_machine_ids().await;
+            let is_ent = state.config.is_enterprise();
+            let scope_id = bot.id.to_string();
+            let mut items = Vec::with_capacity(machines.len());
+            for m in machines {
+                let effective_online = if m.transport == "bridge" {
+                    m.enabled && m.bridge_url.is_some()
+                } else {
+                    online_set.contains(&m.machine_id)
+                };
+                let caps: botseat_core::host_bridge::HostMachineCapabilities =
+                    serde_json::from_value(m.capabilities.clone()).unwrap_or_default();
+                let screen =
+                    if is_ent || m.device_kind != botseat_core::enums::HostDeviceKind::Desktop {
+                        "unavailable".to_owned()
+                    } else {
+                        caps.screen
+                            .as_ref()
+                            .map(botseat_core::host_bridge::HostScreenCapability::effective_status)
+                            .unwrap_or("off")
+                            .to_owned()
+                    };
+                let grants = repo.list_active_grants_for_machine(m.id).await?;
+                let has_history = repo.has_any_grant_for_machine(m.id).await?;
+                let matching =
+                    |pred: &dyn Fn(&botseat_core::models::HostMachineGrant) -> bool| -> bool {
+                        if is_ent || has_history {
+                            grants
+                                .iter()
+                                .filter(|g| g.scope_type != "bot" || g.scope_id == scope_id)
+                                .any(pred)
+                        } else {
+                            m.enabled
+                        }
+                    };
+                items.push(json!({
+                    "id": m.id,
+                    "machineId": m.machine_id,
+                    "name": m.display_name,
+                    "label": m.display_name,
+                    "deviceKind": m.device_kind.as_str(),
+                    "transport": m.transport,
+                    "bridgeUrl": m.bridge_url,
+                    "enabled": m.enabled,
+                    "online": effective_online,
+                    "connected": effective_online,
+                    "screen": screen,
+                    "allowHostShell": matching(&|g| g.allow_host_shell),
+                    "allowFileTransfer": matching(&|g| g.allow_file_transfer),
+                    "allowBrowserEgress": matching(&|g| g.allow_browser_egress),
+                    "lastSeenAt": m.last_seen_at,
+                }));
+            }
             Ok(Json(json!({
                 "ok": true,
                 "result": { "machines": items }
             })))
+        }
+
+        "Shell" => {
+            let machine_id_str = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "machine_id_required",
+                        "Host Shell via internal tools requires a non-empty 'machineId'",
+                    )
+                })?;
+            let machine_id = Uuid::parse_str(machine_id_str).map_err(|_| {
+                ApiError::bad_request("invalid_machine_id", "machineId must be a valid UUID")
+            })?;
+            let command = req
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("invalid_tool_args", "Shell requires non-empty 'command'")
+                })?
+                .to_owned();
+            let cwd = req
+                .arguments
+                .get("working_directory")
+                .or_else(|| req.arguments.get("cwd"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let timeout_ms = req
+                .arguments
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(60_000)
+                .clamp(1_000, 300_000);
+            let block_until_ms = req
+                .arguments
+                .get("block_until_ms")
+                .or_else(|| req.arguments.get("blockUntilMs"))
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000)
+                .min(120_000);
+
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let machine = repo
+                .get_host_machine_by_any_id(machine_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found("machine_not_found", "Host machine not found")
+                })?;
+            let enforce_grant =
+                state.config.is_enterprise() || repo.has_any_grant_for_machine(machine.id).await?;
+            let scope_id = bot.id.to_string();
+            crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
+                &state.pool,
+                state.config.is_enterprise(),
+                &machine,
+                &crate::host_bridge::grants::GrantAuthRequest {
+                    owner_user_id: &bot.owner_user_id,
+                    scope_type: if enforce_grant { Some("bot") } else { None },
+                    scope_id: if enforce_grant {
+                        Some(scope_id.as_str())
+                    } else {
+                        None
+                    },
+                    capability: Some("host_shell"),
+                    require_browser_egress: false,
+                    require_host_shell: true,
+                    require_file_transfer: false,
+                    enforce_grant,
+                },
+            )
+            .await?;
+
+            let job_id = new_uuid_v7();
+            state
+                .host_bridge
+                .host_jobs
+                .register_job(job_id, machine.machine_id, None)
+                .await;
+
+            let spawn_body = json!({
+                "jobId": job_id,
+                "botId": bot.id,
+                "scopeType": "bot",
+                "scopeId": scope_id,
+                "command": command,
+                "cwd": cwd,
+                "timeoutMs": timeout_ms,
+            });
+            let spawn_resp = crate::host_bridge::routes::forward_to_host_machine(
+                &state,
+                &machine,
+                crate::host_bridge::RelayForwardRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/shell".to_owned(),
+                    headers: std::collections::HashMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: bytes::Bytes::from(serde_json::to_vec(&spawn_body).unwrap_or_default()),
+                    timeout: std::time::Duration::from_secs(20),
+                },
+            )
+            .await?;
+            if spawn_resp.status >= 400 {
+                return Err(ApiError::custom(
+                    axum::http::StatusCode::from_u16(spawn_resp.status)
+                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                    "host_shell_failed",
+                    String::from_utf8_lossy(&spawn_resp.body).into_owned(),
+                    false,
+                ));
+            }
+            let mut latest: Value = serde_json::from_slice(&spawn_resp.body).unwrap_or_else(|_| {
+                json!({ "jobId": job_id, "machineId": machine.machine_id, "status": "running" })
+            });
+
+            if block_until_ms > 0 && latest.get("status").and_then(Value::as_str) == Some("running")
+            {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(block_until_ms);
+                while std::time::Instant::now() < deadline {
+                    if let Some(tracked) = state.host_bridge.host_jobs.get_job(job_id).await
+                        && tracked.revoked
+                    {
+                        latest = json!({
+                            "jobId": job_id,
+                            "machineId": machine.machine_id,
+                            "status": "revoked",
+                            "stdout": "",
+                            "stderr": "Host shell job revoked and terminated",
+                            "truncated": false,
+                        });
+                        break;
+                    }
+                    let remaining_ms = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis()
+                        .min(20_000) as u64;
+                    if remaining_ms == 0 {
+                        break;
+                    }
+                    let await_res = crate::host_bridge::routes::forward_to_host_machine(
+                        &state,
+                        &machine,
+                        crate::host_bridge::RelayForwardRequest {
+                            method: "POST".to_owned(),
+                            path: "/v1/await-shell".to_owned(),
+                            headers: std::collections::HashMap::from([(
+                                "content-type".to_owned(),
+                                "application/json".to_owned(),
+                            )]),
+                            body: bytes::Bytes::from(
+                                serde_json::to_vec(&json!({
+                                    "jobId": job_id,
+                                    "waitMs": remaining_ms,
+                                }))
+                                .unwrap_or_default(),
+                            ),
+                            timeout: std::time::Duration::from_millis(remaining_ms + 5_000),
+                        },
+                    )
+                    .await;
+                    match await_res {
+                        Ok(resp) if resp.status < 400 => {
+                            latest = serde_json::from_slice(&resp.body).unwrap_or(latest);
+                            if latest.get("status").and_then(Value::as_str) != Some("running") {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(tracked) = state.host_bridge.host_jobs.get_job(job_id).await
+                                && tracked.revoked
+                            {
+                                latest = json!({
+                                    "jobId": job_id,
+                                    "machineId": machine.machine_id,
+                                    "status": "revoked",
+                                    "stdout": "",
+                                    "stderr": "Host shell job revoked and terminated",
+                                    "truncated": false,
+                                });
+                            }
+                            break;
+                        }
+                        Ok(_) => break,
+                    }
+                }
+            }
+
+            Ok(Json(json!({ "ok": true, "result": latest })))
+        }
+
+        "AwaitShell" => {
+            let machine_id = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_machine_id",
+                        "AwaitShell requires a valid UUID 'machineId'",
+                    )
+                })?;
+            let job_id = req
+                .arguments
+                .get("jobId")
+                .or_else(|| req.arguments.get("shell_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_job_id",
+                        "AwaitShell requires a valid UUID 'jobId' (or 'shell_id')",
+                    )
+                })?;
+            let cancel = req
+                .arguments
+                .get("cancel")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let wait_ms = req
+                .arguments
+                .get("waitMs")
+                .or_else(|| req.arguments.get("block_until_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000)
+                .min(25_000);
+
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let machine = repo
+                .get_host_machine_by_any_id(machine_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found("machine_not_found", "Host machine not found")
+                })?;
+            if machine.owner_user_id != bot.owner_user_id {
+                return Err(ApiError::forbidden(
+                    "env_host_machine_unauthorized",
+                    "Host machine does not belong to this bot's owner",
+                ));
+            }
+            if let Some(tracked) = state.host_bridge.host_jobs.get_job(job_id).await
+                && tracked.revoked
+            {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "result": {
+                        "jobId": job_id,
+                        "machineId": machine.machine_id,
+                        "status": "revoked",
+                        "stdout": "",
+                        "stderr": "Host shell job revoked and terminated",
+                        "truncated": false,
+                    }
+                })));
+            }
+            let payload = if cancel {
+                let _ = state
+                    .host_bridge
+                    .host_jobs
+                    .mark_job_cancelled(machine.machine_id, job_id, false)
+                    .await;
+                json!({ "jobId": job_id, "cancel": true })
+            } else {
+                json!({ "jobId": job_id, "waitMs": wait_ms })
+            };
+            let resp = crate::host_bridge::routes::forward_to_host_machine(
+                &state,
+                &machine,
+                crate::host_bridge::RelayForwardRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/await-shell".to_owned(),
+                    headers: std::collections::HashMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: bytes::Bytes::from(serde_json::to_vec(&payload).unwrap_or_default()),
+                    timeout: std::time::Duration::from_millis(wait_ms + 5_000),
+                },
+            )
+            .await?;
+            let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
+            Ok(Json(json!({ "ok": true, "result": parsed })))
+        }
+
+        "CopyToBox" => {
+            let machine_id = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_machine_id",
+                        "CopyToBox requires a valid UUID 'machineId'",
+                    )
+                })?;
+            let computer_path = req
+                .arguments
+                .get("computer_path")
+                .or_else(|| req.arguments.get("hostPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_tool_args",
+                        "CopyToBox requires non-empty 'computer_path'",
+                    )
+                })?
+                .to_owned();
+            let file_name = std::path::Path::new(&computer_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("upload.bin");
+            let box_path = req
+                .arguments
+                .get("box_path")
+                .or_else(|| req.arguments.get("boxPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("/workspace/uploads/{file_name}"));
+            let declared_bytes = req
+                .arguments
+                .get("byteSize")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if declared_bytes > botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES {
+                return Err(ApiError::payload_too_large(
+                    "file_transfer_too_large",
+                    "Requested file exceeds 256 MiB transfer limit",
+                ));
+            }
+
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let machine = repo
+                .get_host_machine_by_any_id(machine_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found("machine_not_found", "Host machine not found")
+                })?;
+            let enforce_grant =
+                state.config.is_enterprise() || repo.has_any_grant_for_machine(machine.id).await?;
+            let scope_id = bot.id.to_string();
+            crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
+                &state.pool,
+                state.config.is_enterprise(),
+                &machine,
+                &crate::host_bridge::grants::GrantAuthRequest {
+                    owner_user_id: &bot.owner_user_id,
+                    scope_type: if enforce_grant { Some("bot") } else { None },
+                    scope_id: if enforce_grant {
+                        Some(scope_id.as_str())
+                    } else {
+                        None
+                    },
+                    capability: Some("file_transfer"),
+                    require_browser_egress: false,
+                    require_host_shell: false,
+                    require_file_transfer: true,
+                    enforce_grant,
+                },
+            )
+            .await?;
+
+            let transfer_id = state
+                .host_bridge
+                .host_jobs
+                .create_transfer(crate::host_bridge::host_jobs::CreateTransferInput {
+                    machine_id: machine.machine_id,
+                    direction: botseat_core::host_bridge::FileTransferDirection::CopyToBox,
+                    host_path: computer_path.clone(),
+                    box_path: box_path.clone(),
+                    declared_bytes,
+                    expected_sha256: None,
+                    scope_type: Some("bot".to_owned()),
+                    scope_id: Some(scope_id),
+                })
+                .await?;
+
+            let cmd_body = json!({
+                "transferId": transfer_id,
+                "direction": "copy_to_box",
+                "hostPath": computer_path,
+                "boxPath": box_path,
+                "byteSize": declared_bytes,
+            });
+            let relay_resp = crate::host_bridge::routes::forward_to_host_machine(
+                &state,
+                &machine,
+                crate::host_bridge::RelayForwardRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/file-transfer".to_owned(),
+                    headers: std::collections::HashMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: bytes::Bytes::from(serde_json::to_vec(&cmd_body).unwrap_or_default()),
+                    timeout: std::time::Duration::from_secs(120),
+                },
+            )
+            .await?;
+            if relay_resp.status == 413 {
+                state.host_bridge.host_jobs.fail_transfer(transfer_id).await;
+                return Err(ApiError::payload_too_large(
+                    "file_transfer_too_large",
+                    "Host file exceeds 256 MiB transfer limit",
+                ));
+            }
+            if relay_resp.status >= 400 {
+                state.host_bridge.host_jobs.fail_transfer(transfer_id).await;
+                return Err(ApiError::custom(
+                    axum::http::StatusCode::from_u16(relay_resp.status)
+                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                    "file_transfer_failed",
+                    String::from_utf8_lossy(&relay_resp.body).into_owned(),
+                    false,
+                ));
+            }
+            let host_out: Value =
+                serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
+            Ok(Json(json!({
+                "ok": true,
+                "result": {
+                    "transferId": transfer_id,
+                    "machineId": machine.machine_id,
+                    "computerPath": computer_path,
+                    "boxPath": box_path,
+                    "byteSize": host_out.get("byteSize").and_then(Value::as_u64).unwrap_or(0),
+                    "sha256": host_out.get("sha256").and_then(Value::as_str).unwrap_or(""),
+                    "downloadEndpoint": format!(
+                        "/api/internal/machines/{}/bridge/v1/file-transfer/{}",
+                        machine.machine_id, transfer_id
+                    ),
+                }
+            })))
+        }
+
+        "CopyFromBox" => {
+            let machine_id = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_machine_id",
+                        "CopyFromBox requires a valid UUID 'machineId'",
+                    )
+                })?;
+            let box_path = req
+                .arguments
+                .get("box_path")
+                .or_else(|| req.arguments.get("boxPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "invalid_tool_args",
+                        "CopyFromBox requires non-empty 'box_path'",
+                    )
+                })?
+                .to_owned();
+            let file_name = std::path::Path::new(&box_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin");
+            let computer_path = req
+                .arguments
+                .get("computer_path")
+                .or_else(|| req.arguments.get("hostPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("./{file_name}"));
+
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let machine = repo
+                .get_host_machine_by_any_id(machine_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found("machine_not_found", "Host machine not found")
+                })?;
+            let enforce_grant =
+                state.config.is_enterprise() || repo.has_any_grant_for_machine(machine.id).await?;
+            let scope_id = bot.id.to_string();
+            crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
+                &state.pool,
+                state.config.is_enterprise(),
+                &machine,
+                &crate::host_bridge::grants::GrantAuthRequest {
+                    owner_user_id: &bot.owner_user_id,
+                    scope_type: if enforce_grant { Some("bot") } else { None },
+                    scope_id: if enforce_grant {
+                        Some(scope_id.as_str())
+                    } else {
+                        None
+                    },
+                    capability: Some("file_transfer"),
+                    require_browser_egress: false,
+                    require_host_shell: false,
+                    require_file_transfer: true,
+                    enforce_grant,
+                },
+            )
+            .await?;
+
+            // Streaming two-step mode for worker sandbox uploads up to 256 MiB: allocate staging slot
+            // under the chat tool's Personal/Enterprise authorization policy and return the binary PUT endpoint.
+            if req
+                .arguments
+                .get("initUpload")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                let declared_bytes = req
+                    .arguments
+                    .get("byteSize")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if declared_bytes > botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES {
+                    return Err(ApiError::payload_too_large(
+                        "file_transfer_too_large",
+                        "Box file exceeds 256 MiB transfer limit",
+                    ));
+                }
+                let tid = state
+                    .host_bridge
+                    .host_jobs
+                    .create_transfer(crate::host_bridge::host_jobs::CreateTransferInput {
+                        machine_id: machine.machine_id,
+                        direction: botseat_core::host_bridge::FileTransferDirection::CopyFromBox,
+                        host_path: computer_path.clone(),
+                        box_path: box_path.clone(),
+                        declared_bytes,
+                        expected_sha256: None,
+                        scope_type: Some("bot".to_owned()),
+                        scope_id: Some(scope_id),
+                    })
+                    .await?;
+                return Ok(Json(json!({
+                    "ok": true,
+                    "result": {
+                        "transferId": tid,
+                        "machineId": machine.machine_id,
+                        "computerPath": computer_path,
+                        "boxPath": box_path,
+                        "uploadEndpoint": format!(
+                            "/api/internal/machines/{}/bridge/v1/file-transfer/{}",
+                            machine.machine_id, tid
+                        ),
+                    }
+                })));
+            }
+
+            // If caller passed inline `contentBase64` (e.g., from direct test),
+            // stage it via `host_jobs` and trigger the host pull immediately.
+            let inline_bytes = if let Some(b64) =
+                req.arguments.get("contentBase64").and_then(Value::as_str)
+            {
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        ApiError::bad_request("invalid_base64", format!("Bad contentBase64: {e}"))
+                    })?;
+                if decoded.len() as u64 > botseat_core::host_bridge::MAX_HOST_FILE_TRANSFER_BYTES {
+                    return Err(ApiError::payload_too_large(
+                        "file_transfer_too_large",
+                        "Box file exceeds 256 MiB transfer limit",
+                    ));
+                }
+                Some(decoded)
+            } else {
+                None
+            };
+
+            let transfer_id = if let Some(existing_tid) = req
+                .arguments
+                .get("transferId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            {
+                existing_tid
+            } else {
+                let tid = state
+                    .host_bridge
+                    .host_jobs
+                    .create_transfer(crate::host_bridge::host_jobs::CreateTransferInput {
+                        machine_id: machine.machine_id,
+                        direction: botseat_core::host_bridge::FileTransferDirection::CopyFromBox,
+                        host_path: computer_path.clone(),
+                        box_path: box_path.clone(),
+                        declared_bytes: inline_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0),
+                        expected_sha256: None,
+                        scope_type: Some("bot".to_owned()),
+                        scope_id: Some(scope_id),
+                    })
+                    .await?;
+                if let Some(bytes_vec) = inline_bytes {
+                    let stream =
+                        futures_util::stream::iter(vec![Ok::<bytes::Bytes, std::io::Error>(
+                            bytes::Bytes::from(bytes_vec),
+                        )]);
+                    let _ = state
+                        .host_bridge
+                        .host_jobs
+                        .write_transfer_stream(machine.machine_id, tid, stream)
+                        .await?;
+                } else {
+                    return Err(ApiError::bad_request(
+                        "box_file_not_staged",
+                        "CopyFromBox requires a staged box transferId or active sandbox upload",
+                    ));
+                }
+                tid
+            };
+
+            let cmd_body = json!({
+                "transferId": transfer_id,
+                "direction": "copy_from_box",
+                "hostPath": computer_path,
+                "boxPath": box_path,
+            });
+            let relay_resp = crate::host_bridge::routes::forward_to_host_machine(
+                &state,
+                &machine,
+                crate::host_bridge::RelayForwardRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/file-transfer".to_owned(),
+                    headers: std::collections::HashMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: bytes::Bytes::from(serde_json::to_vec(&cmd_body).unwrap_or_default()),
+                    timeout: std::time::Duration::from_secs(120),
+                },
+            )
+            .await?;
+            if relay_resp.status >= 400 {
+                return Err(ApiError::custom(
+                    axum::http::StatusCode::from_u16(relay_resp.status)
+                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                    "file_transfer_failed",
+                    String::from_utf8_lossy(&relay_resp.body).into_owned(),
+                    false,
+                ));
+            }
+            let host_out: Value =
+                serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
+            Ok(Json(json!({
+                "ok": true,
+                "result": {
+                    "transferId": transfer_id,
+                    "machineId": machine.machine_id,
+                    "boxPath": box_path,
+                    "computerPath": computer_path,
+                    "byteSize": host_out.get("byteSize").and_then(Value::as_u64).unwrap_or(0),
+                    "sha256": host_out.get("sha256").and_then(Value::as_str).unwrap_or(""),
+                }
+            })))
+        }
+
+        "RequestCookieOriginApproval" => {
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let online_set = state.host_bridge.relay.online_machine_ids().await;
+            let machine = if let Some(mid) = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            {
+                repo.get_host_machine_by_any_id(mid).await?.ok_or_else(|| {
+                    ApiError::not_found("machine_not_found", "Host machine not found")
+                })?
+            } else {
+                let machines = repo.list_host_machines(&bot.owner_user_id).await?;
+                machines
+                    .into_iter()
+                    .find(|m| {
+                        m.enabled
+                            && m.device_kind == botseat_core::enums::HostDeviceKind::Desktop
+                            && (m.transport == "bridge" || online_set.contains(&m.machine_id))
+                    })
+                    .ok_or_else(|| {
+                        ApiError::conflict(
+                            "machine_disconnected",
+                            "No online desktop computer connected for Chrome cookie access",
+                        )
+                    })?
+            };
+            let enforce_grant =
+                state.config.is_enterprise() || repo.has_any_grant_for_machine(machine.id).await?;
+            let scope_id = bot.id.to_string();
+            crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
+                &state.pool,
+                state.config.is_enterprise(),
+                &machine,
+                &crate::host_bridge::grants::GrantAuthRequest {
+                    owner_user_id: &bot.owner_user_id,
+                    scope_type: if enforce_grant { Some("bot") } else { None },
+                    scope_id: if enforce_grant {
+                        Some(scope_id.as_str())
+                    } else {
+                        None
+                    },
+                    capability: Some("RequestCookieOriginApproval"),
+                    require_browser_egress: false,
+                    require_host_shell: false,
+                    require_file_transfer: false,
+                    enforce_grant,
+                },
+            )
+            .await?;
+
+            let origins = req
+                .arguments
+                .get("origins")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if origins.len() > botseat_core::host_bridge::MAX_COOKIE_ORIGINS_PER_REQUEST {
+                return Err(ApiError::bad_request(
+                    "too_many_cookie_origins",
+                    "At most 32 cookie origins may be requested at once",
+                ));
+            }
+
+            // Stage 2 (non-empty origins) strictly requires owner approval via `approval_requests(kind = 'host_action')`
+            let mut consumed_approval_id: Option<Uuid> = None;
+            if !origins.is_empty() {
+                let requested_summary: Vec<String> = origins
+                    .iter()
+                    .filter_map(|item| {
+                        if let Some(s) = item.as_str() {
+                            Some(s.trim().to_ascii_lowercase())
+                        } else {
+                            let o = item.get("origin")?.as_str()?.trim().to_ascii_lowercase();
+                            let p = item.get("profileId").and_then(Value::as_str).unwrap_or("*");
+                            Some(format!("{p}:{o}"))
+                        }
+                    })
+                    .collect();
+
+                let approval_matches = |payload: &Value| -> bool {
+                    if payload.get("capability").and_then(Value::as_str)
+                        != Some("RequestCookieOriginApproval")
+                    {
+                        return false;
+                    }
+                    if payload.get("machineId").and_then(Value::as_str)
+                        != Some(machine.machine_id.to_string().as_str())
+                    {
+                        return false;
+                    }
+                    let Some(approved_origins) = payload.get("origins").and_then(Value::as_array)
+                    else {
+                        return false;
+                    };
+                    let approved_set: std::collections::HashSet<&str> =
+                        approved_origins.iter().filter_map(Value::as_str).collect();
+                    !requested_summary.is_empty()
+                        && requested_summary
+                            .iter()
+                            .all(|req_o| approved_set.contains(req_o.as_str()))
+                };
+
+                if let Some(aid) = req
+                    .arguments
+                    .get("approvalId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                {
+                    let appr = repo
+                        .get_host_action_approval(aid, &bot.owner_user_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiError::not_found(
+                                "approval_not_found",
+                                "Host action approval not found",
+                            )
+                        })?;
+                    if !approval_matches(&appr.request_payload) {
+                        return Err(ApiError::forbidden(
+                            "approval_scope_mismatch",
+                            "Host action approval does not cover the requested machine or cookie origins",
+                        ));
+                    }
+                    if appr.status == botseat_core::enums::ApprovalStatus::Consumed {
+                        return Err(ApiError::conflict(
+                            "approval_already_consumed",
+                            "Host action approval was already consumed; request a new approval",
+                        ));
+                    }
+                    if appr.status != botseat_core::enums::ApprovalStatus::Approved {
+                        return Ok(Json(json!({
+                            "ok": true,
+                            "result": {
+                                "mode": "approval_required",
+                                "status": appr.status.as_str(),
+                                "approvalId": appr.id,
+                                "machineId": machine.machine_id,
+                                "requestedOrigins": requested_summary,
+                            }
+                        })));
+                    }
+                    if appr.expires_at.is_some_and(|exp| exp <= chrono::Utc::now()) {
+                        return Err(ApiError::conflict(
+                            "approval_expired",
+                            "Host action approval has expired; request a new approval",
+                        ));
+                    }
+                    let consumed = repo
+                        .mark_host_action_approval_consumed(aid, &bot.owner_user_id)
+                        .await?;
+                    if consumed.is_none() {
+                        return Err(ApiError::conflict(
+                            "approval_already_consumed",
+                            "Host action approval was already consumed or expired",
+                        ));
+                    }
+                    consumed_approval_id = Some(aid);
+                } else {
+                    // Check if owner already approved a matching pending request for these exact origins
+                    let existing = repo.list_host_action_approvals(&bot.owner_user_id).await?;
+                    let mut consumed_existing = None;
+                    for appr in existing {
+                        if appr.status == botseat_core::enums::ApprovalStatus::Approved
+                            && appr.expires_at.is_none_or(|exp| exp > chrono::Utc::now())
+                            && approval_matches(&appr.request_payload)
+                            && repo
+                                .mark_host_action_approval_consumed(appr.id, &bot.owner_user_id)
+                                .await?
+                                .is_some()
+                        {
+                            consumed_existing = Some(appr.id);
+                            break;
+                        }
+                    }
+                    if let Some(aid) = consumed_existing {
+                        consumed_approval_id = Some(aid);
+                    } else {
+                        let payload = json!({
+                            "machineId": machine.machine_id,
+                            "scopeType": "bot",
+                            "scopeId": bot.id.to_string(),
+                            "capability": "RequestCookieOriginApproval",
+                            "origins": requested_summary,
+                            "targetSummary": format!("Chrome cookies for {}", requested_summary.join(", ")),
+                        });
+                        let created = repo
+                            .insert_host_action_approval(
+                                &bot.owner_user_id,
+                                Some(bot.id),
+                                req.run_id,
+                                None,
+                                &payload,
+                                Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+                            )
+                            .await?;
+                        crate::host_bridge::grants::HostMachineGrantService::record_audit_event(
+                            &state.pool,
+                            "host_action_approval.requested",
+                            Some(created.id.to_string()),
+                            payload,
+                        )
+                        .await;
+                        state.wakeup.notify();
+                        return Ok(Json(json!({
+                            "ok": true,
+                            "result": {
+                                "mode": "approval_required",
+                                "status": "pending",
+                                "approvalId": created.id,
+                                "machineId": machine.machine_id,
+                                "requestedOrigins": requested_summary,
+                                "message": "User approval is required before reading Chrome cookies. Approve via POST /api/v0/host-action-approvals/{approvalId}/decide and retry with approvalId.",
+                            }
+                        })));
+                    }
+                }
+            }
+
+            let cap_payload = json!({
+                "tool": "RequestCookieOriginApproval",
+                "botId": bot.id.to_string(),
+                "callId": format!("cookie-{}", new_uuid_v7().simple()),
+                "machineId": machine.machine_id.to_string(),
+                "arguments": { "origins": origins },
+            });
+            let relay_resp = crate::host_bridge::routes::forward_to_host_machine(
+                &state,
+                &machine,
+                crate::host_bridge::RelayForwardRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/capabilities".to_owned(),
+                    headers: std::collections::HashMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: bytes::Bytes::from(serde_json::to_vec(&cap_payload).unwrap_or_default()),
+                    timeout: std::time::Duration::from_secs(30),
+                },
+            )
+            .await?;
+            if relay_resp.status >= 400 {
+                return Err(ApiError::custom(
+                    axum::http::StatusCode::from_u16(relay_resp.status)
+                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                    "chrome_cookies_failed",
+                    String::from_utf8_lossy(&relay_resp.body).into_owned(),
+                    false,
+                ));
+            }
+            let mut result: Value =
+                serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("machineId".to_owned(), json!(machine.machine_id));
+                if let Some(aid) = consumed_approval_id {
+                    obj.insert("approvalId".to_owned(), json!(aid));
+                }
+            }
+            Ok(Json(json!({ "ok": true, "result": result })))
+        }
+
+        "HostScreen" => {
+            if state.config.is_enterprise() {
+                return Err(ApiError::forbidden(
+                    "screen_space_unsupported",
+                    "Screen control of the user's computer is not available in an enterprise space.",
+                ));
+            }
+            let repo = botseat_db::HostMachineGrantsRepo::new(state.pool.clone());
+            let online_set = state.host_bridge.relay.online_machine_ids().await;
+            let machines = repo.list_host_machines(&bot.owner_user_id).await?;
+            let explicit_id = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok());
+            let machine = if let Some(mid) = explicit_id {
+                machines
+                    .into_iter()
+                    .find(|m| m.machine_id == mid || m.id == mid)
+                    .ok_or_else(|| {
+                        ApiError::not_found("screen_machine_unknown", "Target machine not found")
+                    })?
+            } else {
+                let candidates: Vec<_> = machines
+                    .into_iter()
+                    .filter(|m| {
+                        if !m.enabled
+                            || m.device_kind != botseat_core::enums::HostDeviceKind::Desktop
+                        {
+                            return false;
+                        }
+                        let is_online =
+                            m.transport == "bridge" || online_set.contains(&m.machine_id);
+                        if !is_online {
+                            return false;
+                        }
+                        let caps: botseat_core::host_bridge::HostMachineCapabilities =
+                            serde_json::from_value(m.capabilities.clone()).unwrap_or_default();
+                        caps.screen.as_ref().is_some_and(|s| {
+                            matches!(s.effective_status(), "ready" | "needs_permission")
+                        })
+                    })
+                    .collect();
+                match candidates.len() {
+                    0 => {
+                        return Err(ApiError::conflict(
+                            "screen_machine_offline",
+                            "No online desktop machine with screen control enabled",
+                        ));
+                    }
+                    1 => candidates.into_iter().next().expect("1 candidate"),
+                    _ => {
+                        return Err(ApiError::conflict(
+                            "screen_machine_ambiguous",
+                            "Multiple desktop machines are available; specify machineId explicitly",
+                        ));
+                    }
+                }
+            };
+            if !machine.enabled {
+                return Err(ApiError::conflict(
+                    "screen_machine_disabled",
+                    "Target machine is disabled",
+                ));
+            }
+            if machine.transport != "bridge" && !online_set.contains(&machine.machine_id) {
+                return Err(ApiError::conflict(
+                    "screen_machine_offline",
+                    "Target machine is offline",
+                ));
+            }
+            let enforce_grant = repo.has_any_grant_for_machine(machine.id).await?;
+            let scope_id = bot.id.to_string();
+            crate::host_bridge::grants::HostMachineGrantService::assert_authorized(
+                &state.pool,
+                false,
+                &machine,
+                &crate::host_bridge::grants::GrantAuthRequest {
+                    owner_user_id: &bot.owner_user_id,
+                    scope_type: if enforce_grant { Some("bot") } else { None },
+                    scope_id: if enforce_grant {
+                        Some(scope_id.as_str())
+                    } else {
+                        None
+                    },
+                    capability: Some("HostScreen"),
+                    require_browser_egress: false,
+                    require_host_shell: false,
+                    require_file_transfer: false,
+                    enforce_grant,
+                },
+            )
+            .await?;
+
+            let cap_payload = json!({
+                "tool": "HostScreen",
+                "botId": bot.id.to_string(),
+                "callId": format!("screen-{}", new_uuid_v7().simple()),
+                "machineId": machine.machine_id.to_string(),
+                "arguments": req.arguments,
+            });
+            let relay_resp = crate::host_bridge::routes::forward_to_host_machine(
+                &state,
+                &machine,
+                crate::host_bridge::RelayForwardRequest {
+                    method: "POST".to_owned(),
+                    path: "/v1/capabilities".to_owned(),
+                    headers: std::collections::HashMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: bytes::Bytes::from(serde_json::to_vec(&cap_payload).unwrap_or_default()),
+                    timeout: std::time::Duration::from_secs(60),
+                },
+            )
+            .await?;
+            if relay_resp.status >= 400 {
+                let err_val: Value =
+                    serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
+                let err_code = err_val["error"]["code"]
+                    .as_str()
+                    .unwrap_or("host_screen_failed")
+                    .to_owned();
+                let err_msg = err_val["error"]["message"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&relay_resp.body).into_owned());
+                return Err(ApiError::custom(
+                    axum::http::StatusCode::from_u16(relay_resp.status)
+                        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                    err_code,
+                    err_msg,
+                    false,
+                ));
+            }
+            let parsed: Value =
+                serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
+            Ok(Json(json!({ "ok": true, "result": parsed })))
         }
 
         "UpdateComputerNetworkPolicy" => {

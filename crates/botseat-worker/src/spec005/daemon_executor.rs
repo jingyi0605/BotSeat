@@ -905,6 +905,202 @@ impl CustomToolHandler for ChannelSendToUserHandler {
                 .await
                 .map(Some);
         }
+        // Host-targeted Shell / AwaitShell (`machineId` provided) routes to the host bridge via
+        // `botseat-server` instead of the cloud sandbox container (`FP-098`).
+        if matches!(tool_name, "Shell" | "AwaitShell")
+            && args
+                .get("machineId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    format!("Internal server URL is not configured to invoke host {tool_name}"),
+                ));
+            };
+            let out = client
+                .call_tool(&self.internal_ctx, tool_name, args)
+                .await?;
+            return Ok(Some(ToolExecutionOutput::text(out)));
+        }
+        // `HostScreen` returns multimodal JPEG frames preserving exact screenshot pixel dimensions
+        // (`preserveDimensions = true`, zero downscaling drift) alongside structured metadata.
+        if tool_name == "HostScreen"
+            && self
+                .internal_descriptors
+                .iter()
+                .any(|t| t.name == "HostScreen")
+        {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke HostScreen",
+                ));
+            };
+            let raw_text = client
+                .call_tool(&self.internal_ctx, "HostScreen", args)
+                .await?;
+            if let Some((meta_text, mime, b64)) = extract_host_screen_image(&raw_text) {
+                return Ok(Some(ToolExecutionOutput::with_image(
+                    meta_text,
+                    botseat_messaging::gateway::MessageImage {
+                        mime_type: mime,
+                        data_base64: b64,
+                    },
+                )));
+            }
+            return Ok(Some(ToolExecutionOutput::text(raw_text)));
+        }
+        // `CopyToBox` with an active sandbox pulls the staged host bytes from `botseat-server`
+        // (up to 256 MiB), verifies SHA-256, and writes the file directly into the sandbox.
+        if tool_name == "CopyToBox"
+            && let Some(handle) = sandbox_handle
+        {
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke CopyToBox",
+                ));
+            };
+            let raw_text = client
+                .call_tool(&self.internal_ctx, "CopyToBox", args)
+                .await?;
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_text)
+                && let Some(download_ep) = parsed
+                    .get("result")
+                    .and_then(|r| r.get("downloadEndpoint"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                && let Some(box_path) = parsed
+                    .get("result")
+                    .and_then(|r| r.get("boxPath"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            {
+                let expected_sha = parsed
+                    .get("result")
+                    .and_then(|r| r.get("sha256"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (bytes, hdr_sha) = client.download_internal_bytes(&download_ep).await?;
+                let actual_sha = {
+                    use sha2::Digest as _;
+                    hex::encode(sha2::Sha256::digest(&bytes))
+                };
+                let check_sha = if !expected_sha.is_empty() {
+                    Some(expected_sha.as_str())
+                } else {
+                    hdr_sha.as_deref()
+                };
+                if let Some(exp) = check_sha
+                    && !exp.eq_ignore_ascii_case(&actual_sha)
+                {
+                    return Err(CoreError::unavailable(
+                        "file_transfer_sha256_mismatch",
+                        format!(
+                            "CopyToBox SHA-256 mismatch for '{box_path}': expected {exp}, got {actual_sha}"
+                        ),
+                    ));
+                }
+                write_bytes_to_sandbox(sandbox, handle, &self.internal_ctx, &box_path, &bytes)
+                    .await?;
+                if let Some(res_obj) = parsed.get_mut("result").and_then(Value::as_object_mut) {
+                    res_obj.insert("writtenToBox".to_owned(), json!(true));
+                    res_obj.insert("byteSize".to_owned(), json!(bytes.len() as u64));
+                    res_obj.insert("sha256".to_owned(), json!(actual_sha));
+                }
+                return Ok(Some(ToolExecutionOutput::text(
+                    serde_json::to_string(&parsed).unwrap_or(raw_text),
+                )));
+            }
+            return Ok(Some(ToolExecutionOutput::text(raw_text)));
+        }
+        // `CopyFromBox` with an active sandbox reads the file bytes from the sandbox and streams
+        // them directly over the server's 256 MiB binary transfer endpoint (bypassing the 10 MiB JSON cap).
+        if tool_name == "CopyFromBox"
+            && let Some(handle) = sandbox_handle
+            && args.get("transferId").is_none()
+            && args.get("contentBase64").is_none()
+            && let Some(box_path) = args
+                .get("box_path")
+                .or_else(|| args.get("boxPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let machine_id = args
+                .get("machineId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::validation(
+                        "invalid_machine_id",
+                        "CopyFromBox requires a valid UUID 'machineId'",
+                    )
+                })?;
+            let file_name = std::path::Path::new(box_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin");
+            let computer_path = args
+                .get("computer_path")
+                .or_else(|| args.get("hostPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("./{file_name}"));
+
+            let res = sandbox
+                .fs_op(
+                    handle,
+                    &botseat_core::sandbox::SandboxFsOp::ReadFile {
+                        path: box_path.to_owned(),
+                    },
+                )
+                .await?;
+            if !res.ok {
+                return Err(CoreError::not_found(
+                    "sandbox_read_failed",
+                    res.error
+                        .unwrap_or_else(|| format!("Failed reading sandbox file '{box_path}'")),
+                ));
+            }
+            let raw_bytes = if let Some(b64) = res.content_base64 {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        CoreError::unavailable(
+                            "sandbox_read_failed",
+                            format!("Invalid base64 returned by sandbox ReadFile: {e}"),
+                        )
+                    })?
+            } else {
+                res.content.unwrap_or_default().into_bytes()
+            };
+            let Some(client) = &self.internal_client else {
+                return Err(CoreError::unavailable(
+                    "internal_tools_unconfigured",
+                    "Internal server URL is not configured to invoke CopyFromBox",
+                ));
+            };
+            let out_val = client
+                .stage_copy_from_box(
+                    &self.internal_ctx,
+                    machine_id,
+                    &computer_path,
+                    box_path,
+                    raw_bytes,
+                )
+                .await?;
+            return Ok(Some(ToolExecutionOutput::text(
+                serde_json::to_string(&out_val).unwrap_or_default(),
+            )));
+        }
         self.handle_tool(call_id, tool_name, args, cfg)
             .await
             .map(|opt| opt.map(ToolExecutionOutput::text))
@@ -2629,9 +2825,159 @@ fn is_unexpected_empty_user_turn(
         && is_silent_pass
 }
 
+/// Extract a multimodal image frame from a `HostScreen` tool JSON payload (inspecting the
+/// canonical `/api/internal/tools/call` `result` object first, with top-level fallback),
+/// strip the base64 field from the JSON metadata, and mark `imageAttached = true`.
+fn extract_host_screen_image(raw_text: &str) -> Option<(String, String, String)> {
+    let mut parsed: Value = serde_json::from_str(raw_text).ok()?;
+    let target_obj = if parsed.get("result").and_then(Value::as_object).is_some() {
+        parsed.get_mut("result").and_then(Value::as_object_mut)?
+    } else {
+        parsed.as_object_mut()?
+    };
+
+    let (key, b64) = target_obj
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| ("data", s.to_owned()))
+        .or_else(|| {
+            target_obj
+                .get("imageBase64")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| ("imageBase64", s.to_owned()))
+        })?;
+    let mime = target_obj
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("image/jpeg")
+        .to_owned();
+    target_obj.remove(key);
+    target_obj.insert("imageAttached".to_owned(), json!(true));
+    let meta_text = serde_json::to_string(&parsed).unwrap_or_else(|_| raw_text.to_owned());
+    Some((meta_text, mime, b64))
+}
+
+/// Write transferred bytes into the bot's sandbox at `box_path`, supporting both UTF-8 text
+/// (direct `SandboxFsOp::WriteFile`) and arbitrary binary files (staged `.b64` + `base64 -d`).
+async fn write_bytes_to_sandbox(
+    sandbox: &dyn crate::sandbox::SandboxExecutionDriver,
+    handle: &crate::sandbox::SandboxInstanceHandle,
+    ctx: &InternalToolTurnContext,
+    box_path: &str,
+    bytes: &[u8],
+) -> Result<(), CoreError> {
+    if let Some(parent) = std::path::Path::new(box_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|p| !p.is_empty() && *p != "." && *p != "/")
+    {
+        let _ = sandbox
+            .fs_op(
+                handle,
+                &botseat_core::sandbox::SandboxFsOp::Mkdir {
+                    path: parent.to_owned(),
+                },
+            )
+            .await;
+    }
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let res = sandbox
+            .fs_op(
+                handle,
+                &botseat_core::sandbox::SandboxFsOp::WriteFile {
+                    path: box_path.to_owned(),
+                    content: text.to_owned(),
+                },
+            )
+            .await?;
+        if res.ok {
+            return Ok(());
+        }
+        return Err(CoreError::unavailable(
+            "sandbox_write_failed",
+            res.error
+                .unwrap_or_else(|| format!("Failed writing sandbox file '{box_path}'")),
+        ));
+    }
+
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let tmp_b64 = format!("{box_path}.botseat-tmp-{}.b64", Uuid::now_v7().simple());
+    let wr = sandbox
+        .fs_op(
+            handle,
+            &botseat_core::sandbox::SandboxFsOp::WriteFile {
+                path: tmp_b64.clone(),
+                content: b64,
+            },
+        )
+        .await?;
+    if !wr.ok {
+        return Err(CoreError::unavailable(
+            "sandbox_write_failed",
+            wr.error
+                .unwrap_or_else(|| format!("Failed staging binary transfer '{tmp_b64}'")),
+        ));
+    }
+    let esc_tmp = tmp_b64.replace('\'', "'\\''");
+    let esc_dst = box_path.replace('\'', "'\\''");
+    let cmd = format!(
+        "base64 -d '{esc_tmp}' > '{esc_dst}' && rm -f '{esc_tmp}' || (rm -f '{esc_tmp}'; exit 1)"
+    );
+    let exec_res = sandbox
+        .execute_command(
+            handle,
+            &botseat_core::sandbox::SandboxExecRequest {
+                bot_id: ctx.bot_id.to_string(),
+                run_id: ctx.run_id.map(|id| id.to_string()),
+                command: cmd,
+                cwd: None,
+                timeout_ms: Some(30_000),
+                channel_id: ctx.channel_id.map(|id| id.to_string()),
+                title: Some("Decode binary CopyToBox transfer".to_owned()),
+            },
+        )
+        .await?;
+    if exec_res.exit_code.unwrap_or(-1) != 0 {
+        return Err(CoreError::unavailable(
+            "sandbox_write_failed",
+            format!(
+                "Failed decoding binary CopyToBox file '{box_path}': {}",
+                exec_res.stderr
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+
+    #[test]
+    fn host_screen_extracts_nested_result_image_and_strips_base64() {
+        let raw = json!({
+            "ok": true,
+            "result": {
+                "kind": "image",
+                "mimeType": "image/jpeg",
+                "data": "/9j/4AAQSkZJRg==",
+                "frame": { "width": 1280, "height": 720 }
+            }
+        })
+        .to_string();
+        let (meta_text, mime, b64) =
+            extract_host_screen_image(&raw).expect("must extract nested result.data");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(b64, "/9j/4AAQSkZJRg==");
+        let meta: Value = serde_json::from_str(&meta_text).unwrap();
+        assert_eq!(meta["result"]["imageAttached"], true);
+        assert!(meta["result"].get("data").is_none());
+        assert_eq!(meta["result"]["frame"]["width"], 1280);
+    }
 
     #[test]
     fn empty_direct_user_turn_without_send_to_user_is_flagged() {

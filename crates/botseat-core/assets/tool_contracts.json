@@ -118,8 +118,16 @@
             "maximum": 780000,
             "type": "number"
           },
+          "cancel": {
+            "description": "Set true to terminate the running host shell process tree immediately",
+            "type": "boolean"
+          },
+          "jobId": {
+            "description": "Optional host shell job UUID returned by Shell(machineId) (alias of shell_id)",
+            "type": "string"
+          },
           "machineId": {
-            "description": "Registered machine identifier.",
+            "description": "Optional registered host machine UUID owning a host shell job (omit for cloud sandbox shells)",
             "type": "string"
           },
           "pattern": {
@@ -129,6 +137,12 @@
           "shell_id": {
             "description": "Optional shell id to poll. If omitted, this tool sleeps for the full block_until_ms duration and then returns. Required when block_until_ms is 0.",
             "type": "string"
+          },
+          "waitMs": {
+            "description": "Optional milliseconds to wait for host shell completion (alias of block_until_ms)",
+            "maximum": 25000,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "type": "object"
@@ -431,11 +445,11 @@
       "name": "Computer"
     },
     "CopyFromBox": {
-      "description": "Copy a file from your box out to the user's computer, verbatim. Use this to hand the user a file you generated or downloaded in the box (a spreadsheet, report, log, archive, anything) by placing it on their selected computer where machine-targeted Shell, their editor, and apps can reach it. Any type, up to 100 MiB; the bytes are copied exactly (no truncation, binaries are safe). This is for putting a file ON their disk; to instead show a file inline in chat (an image, a video, or a downloadable attachment) use SendToUser with the box path. Give the box_path of the file and its machineId; it lands under its own name in that computer's working directory by default, or at a computer_path you choose.",
+      "description": "Copy a file from your box out to the user's computer, verbatim. Use this to hand the user a file you generated or downloaded in the box (a spreadsheet, report, log, archive, anything) by placing it on their selected computer where machine-targeted Shell, their editor, and apps can reach it. Any type, up to 256 MiB; the bytes are copied exactly (no truncation, binaries are safe). This is for putting a file ON their disk; to instead show a file inline in chat (an image, a video, or a downloadable attachment) use SendToUser with the box path. Give the box_path of the file and its machineId; it lands under its own name in that computer's working directory by default, or at a computer_path you choose.",
       "inputSchema": {
         "properties": {
           "box_path": {
-            "description": "Path of the file in your box to push out. Absolute (e.g. /workspace/report.pdf) or relative to /workspace. Any file type, up to 100 MiB; copied verbatim. Expand any glob in Shell first and pass a concrete path.",
+            "description": "Path of the file in your box to push out. Absolute (e.g. /workspace/report.pdf) or relative to /workspace. Any file type, up to 256 MiB; copied verbatim. Expand any glob in Shell first and pass a concrete path.",
             "minLength": 1,
             "type": "string"
           },
@@ -458,7 +472,7 @@
       "name": "CopyFromBox"
     },
     "CopyToBox": {
-      "description": "Copy a file from the user's computer into your box, verbatim. Use this to bring a user's file (any type, up to 100 MiB: a CSV, PDF, archive, image, dataset, binary) onto your box so you can work on it with Shell or Read, or open it in the box browser (parent agents delegate that GUI interaction to computerUse). This is the deliberate way to get a file into the box: the user does not have to drag it into chat first, and unlike reading the file and re-writing it, the bytes are copied exactly (no truncation, binaries are safe). Copy large files one at a time, and wait for each copy to finish before you start the next. Give the file's absolute path on the selected user's computer and its machineId; it lands in /workspace/uploads by default, or at a box_path you choose. Then open it with Shell at the path reported back.",
+      "description": "Copy a file from the user's computer into your box, verbatim. Use this to bring a user's file (any type, up to 256 MiB: a CSV, PDF, archive, image, dataset, binary) onto your box so you can work on it with Shell or Read, or open it in the box browser (parent agents delegate that GUI interaction to computerUse). This is the deliberate way to get a file into the box: the user does not have to drag it into chat first, and unlike reading the file and re-writing it, the bytes are copied exactly (no truncation, binaries are safe). Copy large files one at a time, and wait for each copy to finish before you start the next. Give the file's absolute path on the selected user's computer and its machineId; it lands in /workspace/uploads by default, or at a box_path you choose. Then open it with Shell at the path reported back.",
       "inputSchema": {
         "properties": {
           "box_path": {
@@ -467,7 +481,7 @@
             "type": "string"
           },
           "computer_path": {
-            "description": "Absolute path of the file to pull, on the selected user's computer. Any file type, up to 100 MiB; copied verbatim, so binaries and large files are safe, unlike reading then re-writing it as text.",
+            "description": "Absolute path of the file to pull, on the selected user's computer. Any file type, up to 256 MiB; copied verbatim, so binaries and large files are safe, unlike reading then re-writing it as text.",
             "minLength": 1,
             "type": "string"
           },
@@ -1169,6 +1183,175 @@
       },
       "name": "GetTokenUsage"
     },
+    "HostScreen": {
+      "description": "Observe and control the user's connected personal desktop screen (macOS/Windows). Personal space only (blocked in enterprise spaces). Always take a `screenshot` first to establish frame coordinates before clicking, typing, scrolling, dragging, or running accessibility actions (`ax_press`, `ax_focus`, `ax_insert_text`, `focus_app`). High-risk actions (payment, delete, credentials, send) require on-screen user countdown confirmation; never retry automatically if the user cancels or stops.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "description": "Primary screen control action to execute.",
+            "enum": [
+              "screenshot",
+              "click",
+              "move",
+              "drag",
+              "type",
+              "key",
+              "scroll",
+              "wait",
+              "ax_press",
+              "ax_focus",
+              "ax_insert_text",
+              "focus_app"
+            ],
+            "type": "string"
+          },
+          "amount": {
+            "description": "Scroll distance ticks.",
+            "type": "integer"
+          },
+          "app": {
+            "description": "Application name for `focus_app` or accessibility target.",
+            "type": "string"
+          },
+          "bundleId": {
+            "description": "macOS bundle identifier for `focus_app`.",
+            "type": "string"
+          },
+          "button": {
+            "description": "Mouse button for click.",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "type": "string"
+          },
+          "count": {
+            "description": "Click count (1=single, 2=double, 3=triple).",
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Scroll direction.",
+            "enum": [
+              "up",
+              "down",
+              "left",
+              "right"
+            ],
+            "type": "string"
+          },
+          "display": {
+            "description": "Optional display ID (defaults to primary display).",
+            "type": "string"
+          },
+          "holdDurationMs": {
+            "description": "Optional drag hold duration in ms.",
+            "maximum": 5000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key": {
+            "description": "Named key to press (e.g. 'Return', 'Escape', 'Tab', 'a').",
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional target desktop machine UUID from ListMachines.",
+            "type": "string"
+          },
+          "modifiers": {
+            "description": "Optional modifier keys (e.g. ['meta'], ['ctrl', 'shift']).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ms": {
+            "description": "Wait duration in milliseconds.",
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pid": {
+            "description": "Process ID for `focus_app`.",
+            "type": "integer"
+          },
+          "points": {
+            "description": "Ordered drag path points in frame coordinates (for `drag`).",
+            "items": {
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "replace": {
+            "description": "Replace existing control value (`ax_insert_text`).",
+            "type": "boolean"
+          },
+          "target": {
+            "description": "Accessibility target selector (`ax_press` / `ax_focus` / `ax_insert_text`).",
+            "properties": {
+              "app": {
+                "type": "string"
+              },
+              "bundleId": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "integer"
+              },
+              "role": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "text": {
+            "description": "Text to type or insert (`type` / `ax_insert_text`).",
+            "type": "string"
+          },
+          "then": {
+            "description": "Optional follow-up actions executed sequentially without intermediate screenshots.",
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 9,
+            "type": "array"
+          },
+          "x": {
+            "description": "Horizontal pixel coordinate in the latest screenshot frame.",
+            "type": "number"
+          },
+          "y": {
+            "description": "Vertical pixel coordinate in the latest screenshot frame.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "HostScreen"
+    },
     "InstallEnterpriseSkill": {
       "description": "Enterprise mode only. Install a standalone Hub-approved Enterprise Skill into managed enterprise-skills storage.",
       "inputSchema": {
@@ -1769,6 +1952,14 @@
       "description": "List Chrome cookie origins on the user's computer, or ask the user to approve importing cookies for one or more origins. Omit origins to list. Pass origins to open the approval dialog and wait for Approve once, Always allow, or Deny. Already-granted pairs are skipped. Do not invent origins. Listing origins (omitting origins) is always fine. Do not request origins for Linear, Okta, United Airlines (united.com), Rippling, Databricks, or Airtable unless the listing shows the user's Chrome has the site: for those, a login made fresh just to feed the import does not persist, so with no existing Chrome session send the user to the normal sign-in on the box instead.",
       "inputSchema": {
         "properties": {
+          "approvalId": {
+            "description": "Optional approved host_action approval UUID to complete cookie extraction after owner approval.",
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional registered desktop machine UUID (defaults to the user's active desktop machine).",
+            "type": "string"
+          },
           "origins": {
             "description": "Chrome cookie hosts to request. Omit or pass [] to list available profile and origin pairs. A bare host asks across every profile that has it; pass { origin, profileId } to ask for one profile only. Pass one or more entries to open the approval dialog and wait.",
             "items": {
@@ -2305,15 +2496,25 @@
       "name": "SetMcpInstructions"
     },
     "Shell": {
-      "description": "Execute a shell command inside the bot's isolated cloud computer sandbox. Use for scripts, builds, CLI tools, data processing, and media conversion.",
+      "description": "Execute a shell command inside the bot's isolated cloud computer sandbox, or on one of the user's connected host computers when `machineId` is provided (discover available machines with `ListMachines`). Use for scripts, builds, CLI tools, data processing, and media conversion.",
       "inputSchema": {
         "properties": {
+          "block_until_ms": {
+            "description": "Optional wait duration in milliseconds before returning a background host shell job handle",
+            "maximum": 300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "command": {
             "description": "Shell command to execute",
             "type": "string"
           },
           "cwd": {
-            "description": "Optional working directory inside the sandbox",
+            "description": "Optional working directory (alias: working_directory)",
+            "type": "string"
+          },
+          "machineId": {
+            "description": "Optional registered host machine UUID from ListMachines. Omit to run in the cloud sandbox.",
             "type": "string"
           },
           "timeoutMs": {
@@ -2321,6 +2522,10 @@
             "maximum": 300000,
             "minimum": 1000,
             "type": "integer"
+          },
+          "working_directory": {
+            "description": "Optional absolute working directory on the target sandbox or host computer",
+            "type": "string"
           }
         },
         "required": [

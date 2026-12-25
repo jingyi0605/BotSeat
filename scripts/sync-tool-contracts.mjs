@@ -573,19 +573,157 @@ function buildToolContracts(upstreamRev) {
     },
   };
 
-  // 9. Sandbox primitives matching botseat-rs SandboxExecutionDriver
+  // 9. Sandbox primitives matching botseat-rs SandboxExecutionDriver (plus host machineId targeting)
   tools.Shell = {
     name: "Shell",
     description:
-      "Execute a shell command inside the bot's isolated cloud computer sandbox. Use for scripts, builds, CLI tools, data processing, and media conversion.",
+      "Execute a shell command inside the bot's isolated cloud computer sandbox, or on one of the user's connected host computers when `machineId` is provided (discover available machines with `ListMachines`). Use for scripts, builds, CLI tools, data processing, and media conversion.",
     inputSchema: {
       type: "object",
       properties: {
         command: { type: "string", description: "Shell command to execute" },
-        cwd: { type: "string", description: "Optional working directory inside the sandbox" },
+        cwd: { type: "string", description: "Optional working directory (alias: working_directory)" },
+        working_directory: { type: "string", description: "Optional absolute working directory on the target sandbox or host computer" },
         timeoutMs: { type: "integer", minimum: 1000, maximum: 300000, description: "Optional command timeout in milliseconds" },
+        block_until_ms: { type: "integer", minimum: 0, maximum: 300000, description: "Optional wait duration in milliseconds before returning a background host shell job handle" },
+        machineId: { type: "string", description: "Optional registered host machine UUID from ListMachines. Omit to run in the cloud sandbox." },
       },
       required: ["command"],
+    },
+  };
+
+  // 9b. Host bridge Tier 3 capabilities (FP-090 / FP-095 / FP-098)
+  if (tools.CopyToBox) {
+    tools.CopyToBox.description = tools.CopyToBox.description.replaceAll("100 MiB", "256 MiB");
+    if (tools.CopyToBox.inputSchema?.properties?.computer_path?.description) {
+      tools.CopyToBox.inputSchema.properties.computer_path.description =
+        tools.CopyToBox.inputSchema.properties.computer_path.description.replaceAll("100 MiB", "256 MiB");
+    }
+  }
+  if (tools.CopyFromBox) {
+    tools.CopyFromBox.description = tools.CopyFromBox.description.replaceAll("100 MiB", "256 MiB");
+    if (tools.CopyFromBox.inputSchema?.properties?.box_path?.description) {
+      tools.CopyFromBox.inputSchema.properties.box_path.description =
+        tools.CopyFromBox.inputSchema.properties.box_path.description.replaceAll("100 MiB", "256 MiB");
+    }
+  }
+  if (tools.AwaitShell) {
+    tools.AwaitShell.inputSchema = {
+      ...tools.AwaitShell.inputSchema,
+      properties: {
+        ...(tools.AwaitShell.inputSchema?.properties || {}),
+        machineId: {
+          type: "string",
+          description: "Optional registered host machine UUID owning a host shell job (omit for cloud sandbox shells)",
+        },
+        jobId: {
+          type: "string",
+          description: "Optional host shell job UUID returned by Shell(machineId) (alias of shell_id)",
+        },
+        waitMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: 25000,
+          description: "Optional milliseconds to wait for host shell completion (alias of block_until_ms)",
+        },
+        cancel: {
+          type: "boolean",
+          description: "Set true to terminate the running host shell process tree immediately",
+        },
+      },
+    };
+  }
+  if (tools.RequestCookieOriginApproval) {
+    tools.RequestCookieOriginApproval.inputSchema = {
+      ...tools.RequestCookieOriginApproval.inputSchema,
+      properties: {
+        ...tools.RequestCookieOriginApproval.inputSchema.properties,
+        machineId: {
+          type: "string",
+          description: "Optional registered desktop machine UUID (defaults to the user's active desktop machine).",
+        },
+        approvalId: {
+          type: "string",
+          description: "Optional approved host_action approval UUID to complete cookie extraction after owner approval.",
+        },
+      },
+    };
+  }
+  tools.HostScreen = {
+    name: "HostScreen",
+    description:
+      "Observe and control the user's connected personal desktop screen (macOS/Windows). Personal space only (blocked in enterprise spaces). Always take a `screenshot` first to establish frame coordinates before clicking, typing, scrolling, dragging, or running accessibility actions (`ax_press`, `ax_focus`, `ax_insert_text`, `focus_app`). High-risk actions (payment, delete, credentials, send) require on-screen user countdown confirmation; never retry automatically if the user cancels or stops.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "screenshot",
+            "click",
+            "move",
+            "drag",
+            "type",
+            "key",
+            "scroll",
+            "wait",
+            "ax_press",
+            "ax_focus",
+            "ax_insert_text",
+            "focus_app",
+          ],
+          description: "Primary screen control action to execute.",
+        },
+        machineId: { type: "string", description: "Optional target desktop machine UUID from ListMachines." },
+        display: { type: "string", description: "Optional display ID (defaults to primary display)." },
+        x: { type: "number", description: "Horizontal pixel coordinate in the latest screenshot frame." },
+        y: { type: "number", description: "Vertical pixel coordinate in the latest screenshot frame." },
+        button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button for click." },
+        count: { type: "integer", minimum: 1, maximum: 3, description: "Click count (1=single, 2=double, 3=triple)." },
+        modifiers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional modifier keys (e.g. ['meta'], ['ctrl', 'shift']).",
+        },
+        points: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { x: { type: "number" }, y: { type: "number" } },
+            required: ["x", "y"],
+          },
+          description: "Ordered drag path points in frame coordinates (for `drag`).",
+        },
+        holdDurationMs: { type: "integer", minimum: 0, maximum: 5000, description: "Optional drag hold duration in ms." },
+        text: { type: "string", description: "Text to type or insert (`type` / `ax_insert_text`)." },
+        replace: { type: "boolean", description: "Replace existing control value (`ax_insert_text`)." },
+        key: { type: "string", description: "Named key to press (e.g. 'Return', 'Escape', 'Tab', 'a')." },
+        direction: { type: "string", enum: ["up", "down", "left", "right"], description: "Scroll direction." },
+        amount: { type: "integer", description: "Scroll distance ticks." },
+        ms: { type: "integer", minimum: 0, maximum: 10000, description: "Wait duration in milliseconds." },
+        app: { type: "string", description: "Application name for `focus_app` or accessibility target." },
+        bundleId: { type: "string", description: "macOS bundle identifier for `focus_app`." },
+        pid: { type: "integer", description: "Process ID for `focus_app`." },
+        target: {
+          type: "object",
+          description: "Accessibility target selector (`ax_press` / `ax_focus` / `ax_insert_text`).",
+          properties: {
+            app: { type: "string" },
+            bundleId: { type: "string" },
+            pid: { type: "integer" },
+            role: { type: "string" },
+            title: { type: "string" },
+            identifier: { type: "string" },
+          },
+        },
+        then: {
+          type: "array",
+          maxItems: 9,
+          description: "Optional follow-up actions executed sequentially without intermediate screenshots.",
+          items: { type: "object" },
+        },
+      },
+      required: ["action"],
     },
   };
 

@@ -994,6 +994,95 @@ impl HostMachineGrantsRepo {
         .await?;
         row.as_ref().map(row_to_approval).transpose()
     }
+
+    pub async fn get_host_action_approval(
+        &self,
+        approval_id: Uuid,
+        owner_user_id: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                   source_call_id, status, policy_version, read_lease_digest,
+                   request_payload, decision_payload, expires_at, decided_at, consumed_at,
+                   created_at, updated_at
+            FROM approval_requests
+            WHERE id = $1
+              AND owner_user_id = $2
+              AND kind = 'host_action'
+            "#,
+        )
+        .bind(approval_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    pub async fn list_host_action_approvals(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<Vec<ApprovalRequest>, DbError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                   source_call_id, status, policy_version, read_lease_digest,
+                   request_payload, decision_payload, expires_at, decided_at, consumed_at,
+                   created_at, updated_at
+            FROM approval_requests
+            WHERE owner_user_id = $1
+              AND kind = 'host_action'
+            ORDER BY created_at DESC
+            LIMIT 50
+            "#,
+        )
+        .bind(owner_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_approval).collect()
+    }
+
+    pub async fn mark_host_action_approval_consumed(
+        &self,
+        approval_id: Uuid,
+        owner_user_id: &str,
+    ) -> Result<Option<ApprovalRequest>, DbError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'consumed',
+                consumed_at = now(),
+                updated_at = now()
+            WHERE id = $1
+              AND owner_user_id = $2
+              AND kind = 'host_action'
+              AND status = 'approved'
+              AND (expires_at IS NULL OR expires_at > now())
+            RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id,
+                      source_call_id, status, policy_version, read_lease_digest,
+                      request_payload, decision_payload, expires_at, decided_at, consumed_at,
+                      created_at, updated_at
+            "#,
+        )
+        .bind(approval_id)
+        .bind(owner_user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Returns `true` if ANY grant row (active or revoked/expired) exists for this host machine,
+    /// allowing personal-space callers to honor explicit grant revocation rather than silently
+    /// falling back to unrestricted access after a grant is revoked.
+    pub async fn has_any_grant_for_machine(&self, machine_pk: Uuid) -> Result<bool, DbError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM host_machine_grants WHERE machine_id = $1)",
+        )
+        .bind(machine_pk)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(exists)
+    }
 }
 
 pub fn has_real_hardware_fingerprint(fp: &str) -> bool {
