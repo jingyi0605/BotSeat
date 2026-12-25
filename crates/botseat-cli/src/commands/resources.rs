@@ -54,12 +54,14 @@ pub async fn run(ctx: &CommandContext, cmd: &ResourcesCommand) -> CliResult<Stri
         .get("BOTSEAT_ENGINE_MEMORY_LIMIT")
         .and_then(|s| parse_memory_size(s).ok())
         .or_else(|| det.as_ref().and_then(|d| d.memory_bytes))
-        .unwrap_or(host.memory_bytes);
+        .unwrap_or(host.memory_bytes)
+        .min(host.memory_bytes);
     let current_engine_cpu = file_env
         .get("BOTSEAT_ENGINE_CPU_LIMIT")
         .and_then(|s| s.parse::<u32>().ok())
         .or_else(|| det.as_ref().and_then(|d| d.cpu_cores))
-        .unwrap_or(host.cpu_cores);
+        .unwrap_or(host.cpu_cores)
+        .min(host.cpu_cores);
 
     let current_computer_mem = file_env
         .get("BOTSEAT_COMPUTER_MEMORY_LIMIT")

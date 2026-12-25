@@ -78,21 +78,22 @@ fn blackbox_typo_password_and_desktop_prepare_handshake() {
     assert_eq!(mismatch.status.code(), Some(3));
 
     // P1-11: `BOTSEAT_DESKTOP_CLI_PREPARE=1` with unavailable engine (empty PATH) -> exit 2 (`ENGINE_UNAVAILABLE`).
-    let tmp = tempfile::tempdir().unwrap();
-    let no_eng = Command::new(botseat_bin())
-        .arg("--dir")
-        .arg(tmp.path())
-        .env("PATH", "/nonexistent-empty-path")
-        .env("BOTSEAT_DESKTOP_CLI_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("BOTSEAT_DESKTOP_CLI_PREPARE", "1")
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert_eq!(no_eng.status.code(), Some(2));
-
-    // With fake ready `docker` in PATH -> exit 0 with executable, directory, and engine metadata.
+    // Windows `CreateProcess` always searches System32 (where `docker.exe` exists on CI runners) regardless of `PATH`.
     #[cfg(unix)]
     {
+        let tmp = tempfile::tempdir().unwrap();
+        let no_eng = Command::new(botseat_bin())
+            .arg("--dir")
+            .arg(tmp.path())
+            .env("PATH", "/nonexistent-empty-path")
+            .env("BOTSEAT_DESKTOP_CLI_VERSION", env!("CARGO_PKG_VERSION"))
+            .env("BOTSEAT_DESKTOP_CLI_PREPARE", "1")
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(no_eng.status.code(), Some(2));
+
+        // With fake ready `docker` in PATH -> exit 0 with executable, directory, and engine metadata.
         let bin_dir = write_fake_docker_script(tmp.path(), 0);
         let prep = Command::new(botseat_bin())
             .arg("--dir")
