@@ -39,11 +39,16 @@ use botseat_plugins::manifest::{
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+    is_enterprise_whitelisted_persistent_connector, parse_mcp_call_json_content,
 };
 use botseat_plugins::notifications::{
     NotificationCategory, NotificationSubscriptionConfig, PluginNotificationDeliveryInput,
 };
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiParsedSpec};
+use botseat_plugins::package_cache::{
+    build_template_vars_with_defaults, resolve_stdio_connector_launch_with_manifest,
+    substitute_template,
+};
 use botseat_plugins::permission_gate::ToolGateDecision;
 use botseat_plugins::redactor::redact_text;
 use botseat_plugins::url_guard::{validate_bitwarden_server_origin, validate_self_hosted_endpoint};
@@ -318,22 +323,36 @@ pub async fn connect_connection(
         .plugins
         .check_policy(&auth, Some(&conn.plugin_key), PluginPolicyAction::Connect)?;
 
-    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-    let is_computer_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+    let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
+    let conn_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
+    let persistent_spec = botseat_plugins::mcp_client::build_persistent_connector_spec(
         conn.id,
         &conn.plugin_key,
         &conn.config,
         conn_def.as_ref(),
-    )
-    .is_some();
+    );
+    let is_enterprise_allowed_persistent = persistent_spec
+        .as_ref()
+        .is_some_and(|s| is_enterprise_whitelisted_persistent_connector(&s.plugin_key, &s.command));
 
-    if auth.space_type == SpaceType::Enterprise
-        && !is_computer_persistent
-        && conn
+    let is_external_stdio = persistent_spec.is_some()
+        || conn
             .config
             .get("command")
             .and_then(Value::as_str)
-            .is_some_and(|c| !c.trim().is_empty())
+            .map(str::trim)
+            .is_some_and(|c| !c.is_empty() && c != "botseat-connector")
+        || (find_builtin_manifest(&conn.plugin_key).is_none()
+            && conn_def
+                .as_ref()
+                .is_some_and(|d| d.transport == ConnectorTransport::Stdio));
+
+    if auth.space_type == SpaceType::Enterprise
+        && !is_enterprise_allowed_persistent
+        && is_external_stdio
     {
         return Err(ApiError::forbidden(
             "enterprise_stdio_forbidden",
@@ -578,7 +597,7 @@ pub async fn connect_connection(
 
     // Spec 010.3: Probe real native IMAP login for built-in email connections (unless HTTP gateway test mode)
     if conn.plugin_key == "email"
-        && resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), &secrets).is_none()
+        && resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), manifest.as_ref(), &secrets).is_none()
         && !email_uses_http_gateway(&cfg)
     {
         let empty = json!({});
@@ -617,7 +636,9 @@ pub async fn connect_connection(
 
     // If HTTP MCP endpoint is configured (explicitly or via built-in manifest endpoint with credentials),
     // run real initialize + tools/list probe and persist Error/NeedsAuth status on failure.
-    if let Some(endpoint) = resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), &secrets) {
+    if let Some(endpoint) =
+        resolve_http_mcp_endpoint(&cfg, conn_def.as_ref(), manifest.as_ref(), &secrets)
+    {
         let headers = build_http_mcp_headers(&secrets);
         let probe_res: Result<Vec<DiscoveredMcpTool>, botseat_core::CoreError> = async {
             let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
@@ -656,6 +677,30 @@ pub async fn connect_connection(
                     .update_connection_state(id, next_status, &cfg, None, Some(&safe_msg))
                     .await;
                 return Err(ApiError::from(err));
+            }
+        }
+    } else if let Some(client) =
+        build_stdio_mcp_client(&state, &repo, &conn, conn_def.as_ref(), &secrets).await?
+    {
+        // Spec 010.6: Probe ordinary / packaged stdio MCP servers on connect & persist tool_snapshot
+        match client.list_tools().await {
+            Ok(discovered) => {
+                let visible = filter_bot_visible_tools(conn_def.as_ref(), &discovered);
+                cfg["tool_snapshot"] = serde_json::to_value(&visible).unwrap_or_else(|_| json!([]));
+            }
+            Err(err) => {
+                let core_err = err.to_core_error();
+                let safe_msg = redact_text(core_err.message(), &[]);
+                let _ = repo
+                    .update_connection_state(
+                        id,
+                        PluginConnectionStatus::Error,
+                        &cfg,
+                        None,
+                        Some(&safe_msg),
+                    )
+                    .await;
+                return Err(ApiError::from(core_err));
             }
         }
     } else if let Some(ref def) = conn_def {
@@ -880,13 +925,18 @@ pub async fn test_connection(
         }
     }
 
-    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
+    let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
+    let conn_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
     let secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
         .await
         .unwrap_or_else(|_| json!({}));
     if conn.plugin_key == "email"
-        && resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets).is_none()
+        && resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
+            .is_none()
         && !email_uses_http_gateway(&conn.config)
     {
         let empty = json!({});
@@ -965,7 +1015,7 @@ pub async fn test_connection(
             return Err(ApiError::from(core_err));
         }
     } else if let Some(endpoint) =
-        resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets)
+        resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
         let headers = build_http_mcp_headers(&secrets);
         let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
@@ -976,6 +1026,41 @@ pub async fn test_connection(
             if let Some(tok) = resolve_bearer_token(&secrets) {
                 secret_vals.push(tok);
             }
+            let safe_msg = redact_text(core_err.message(), &secret_vals);
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &conn.config,
+                    None,
+                    Some(&safe_msg),
+                )
+                .await;
+            return Err(ApiError::from(core_err));
+        }
+    } else {
+        let is_external_stdio = conn
+            .config
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|c| !c.is_empty() && c != "botseat-connector")
+            || (find_builtin_manifest(&conn.plugin_key).is_none()
+                && conn_def
+                    .as_ref()
+                    .is_some_and(|d| d.transport == ConnectorTransport::Stdio));
+        if auth.space_type == SpaceType::Enterprise && is_external_stdio {
+            return Err(ApiError::forbidden(
+                "enterprise_stdio_forbidden",
+                "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
+            ));
+        }
+        if let Some(client) =
+            build_stdio_mcp_client(&state, &repo, &conn, conn_def.as_ref(), &secrets).await?
+            && let Err(e) = client.initialize().await
+        {
+            let core_err = e.to_core_error();
+            let secret_vals = collect_secret_values(&secrets);
             let safe_msg = redact_text(core_err.message(), &secret_vals);
             let _ = repo
                 .update_connection_state(
@@ -1237,22 +1322,36 @@ pub async fn invoke_plugin_tool(
         return Ok(Json(out));
     }
 
-    let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-    let is_computer_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+    let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
+    let conn_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
+    let persistent_spec = botseat_plugins::mcp_client::build_persistent_connector_spec(
         conn.id,
         &conn.plugin_key,
         &conn.config,
         conn_def.as_ref(),
-    )
-    .is_some();
+    );
+    let is_enterprise_allowed_persistent = persistent_spec
+        .as_ref()
+        .is_some_and(|s| is_enterprise_whitelisted_persistent_connector(&s.plugin_key, &s.command));
 
-    if auth.space_type == SpaceType::Enterprise
-        && !is_computer_persistent
-        && conn
+    let is_external_stdio = persistent_spec.is_some()
+        || conn
             .config
             .get("command")
             .and_then(Value::as_str)
-            .is_some_and(|c| !c.trim().is_empty())
+            .map(str::trim)
+            .is_some_and(|c| !c.is_empty() && c != "botseat-connector")
+        || (find_builtin_manifest(&conn.plugin_key).is_none()
+            && conn_def
+                .as_ref()
+                .is_some_and(|d| d.transport == ConnectorTransport::Stdio));
+
+    if auth.space_type == SpaceType::Enterprise
+        && !is_enterprise_allowed_persistent
+        && is_external_stdio
     {
         return Err(ApiError::forbidden(
             "enterprise_stdio_forbidden",
@@ -1614,7 +1713,7 @@ pub async fn invoke_plugin_tool(
             .await?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))
     } else if let Some(endpoint) =
-        resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), &secrets)
+        resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
     {
         let headers = build_http_mcp_headers(&secrets);
         let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
@@ -1644,28 +1743,9 @@ pub async fn invoke_plugin_tool(
             .await
             .map_err(|e| ApiError::from(e.to_core_error()))?;
         Ok(json!({ "content": res.content, "isError": res.is_error }))
-    } else if let Some(cmd) = conn.config.get("command").and_then(Value::as_str)
-        && !cmd.trim().is_empty()
+    } else if let Some(client) =
+        build_stdio_mcp_client(&state, &repo, &conn, conn_def.as_ref(), &secrets).await?
     {
-        let args: Vec<String> = conn
-            .config
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut env = BTreeMap::new();
-        if let Some(em) = secrets.get("env").and_then(Value::as_object) {
-            for (k, v) in em {
-                if let Some(s) = v.as_str() {
-                    env.insert(k.clone(), s.to_owned());
-                }
-            }
-        }
-        let client = StdioMcpClient::new(cmd, args, env, DEFAULT_HTTP_MCP_TIMEOUT);
         let safe_args =
             botseat_core::chat::degrade_recognized_mcp_tool_args(&req.tool_name, &req.arguments);
         let res = client
@@ -2027,6 +2107,107 @@ pub async fn test_notification_subscription(
         PluginPolicyAction::ConfigureNotifications,
     )?;
 
+    let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
+    let conn_def = manifest
+        .as_ref()
+        .and_then(|m| m.connections.first())
+        .cloned();
+    let secrets = repo
+        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
+        .await
+        .unwrap_or_else(|_| json!({}));
+
+    // Spec 010.6: Generic manifest-driven `notifications.deliverTool` dispatch for external MCP plugins
+    if let Some(notif_def) = conn_def.as_ref().and_then(|d| d.notifications.as_ref())
+        && NotificationChannelKind::from_plugin_key(&conn.plugin_key).is_none()
+    {
+        let now = Utc::now();
+        let delivery_id = new_uuid_v7();
+        let payload = json!({
+            "deliveryId": delivery_id,
+            "category": "test",
+            "title": "BotSeat Notification Test",
+            "body": "Outbound notification channel is connected and working.",
+            "occurredAt": now.to_rfc3339(),
+            "notification": {
+                "category": "test",
+                "title": "BotSeat Notification Test",
+                "body": "Outbound notification channel is connected and working.",
+                "occurredAt": now.to_rfc3339(),
+            }
+        });
+        let call_res = if let Some(transport) =
+            crate::plugins::resolve_persistent_connector_transport(
+                &state,
+                &auth,
+                &conn,
+                conn_def.as_ref(),
+            )
+            .await?
+        {
+            transport
+                .call_tool(&notif_def.deliver_tool, payload)
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))?
+        } else if let Some(endpoint) =
+            resolve_http_mcp_endpoint(&conn.config, conn_def.as_ref(), manifest.as_ref(), &secrets)
+        {
+            let headers = build_http_mcp_headers(&secrets);
+            let client = HttpMcpClient::new(&endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
+                .map_err(|e| ApiError::from(e.to_core_error()))?;
+            client
+                .call_tool(&notif_def.deliver_tool, payload)
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))?
+        } else {
+            if auth.space_type == SpaceType::Enterprise {
+                return Err(ApiError::forbidden(
+                    "enterprise_stdio_forbidden",
+                    "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
+                ));
+            }
+            if let Some(client) =
+                build_stdio_mcp_client(&state, &repo, &conn, conn_def.as_ref(), &secrets).await?
+            {
+                client
+                    .call_tool(&notif_def.deliver_tool, payload)
+                    .await
+                    .map_err(|e| ApiError::from(e.to_core_error()))?
+            } else {
+                return Err(ApiError::bad_request(
+                    "notifications_unsupported",
+                    format!(
+                        "Plugin '{}' has no reachable MCP transport for '{}'",
+                        conn.plugin_key, notif_def.deliver_tool
+                    ),
+                ));
+            }
+        };
+        let secret_vals = collect_secret_values(&secrets);
+        let parsed = redact_json_value(parse_mcp_call_json_content(&call_res), &secret_vals);
+        let sent = !call_res.is_error
+            && (parsed.get("status").and_then(Value::as_str) == Some("sent")
+                || parsed.get("sent").and_then(Value::as_bool) == Some(true)
+                || parsed.get("status").is_none() && parsed.get("sent").is_none());
+        let retryable = parsed
+            .get("retryable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let err_msg = parsed
+            .get("message")
+            .or_else(|| parsed.get("error"))
+            .and_then(Value::as_str)
+            .map(|s| redact_text(s, &secret_vals));
+        return Ok(Json(json!({
+            "outcome": {
+                "sent": sent,
+                "retryable": retryable,
+                "error": err_msg,
+                "providerResponse": parsed,
+            }
+        })));
+    }
+
     let kind = NotificationChannelKind::from_plugin_key(&conn.plugin_key).ok_or_else(|| {
         ApiError::bad_request(
             "notifications_unsupported",
@@ -2036,10 +2217,6 @@ pub async fn test_notification_subscription(
             ),
         )
     })?;
-    let secrets = repo
-        .decrypt_connection_secrets(&conn, &state.config.auth_secret)
-        .await
-        .unwrap_or_else(|_| json!({}));
     let empty_values = json!({});
     let values = conn.config.get("values").unwrap_or(&empty_values);
     let req = build_notification_channel_request(
@@ -2090,11 +2267,70 @@ fn build_http_mcp_headers(secrets: &Value) -> BTreeMap<String, String> {
     headers
 }
 
+fn collect_secret_values(secrets: &Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    fn walk<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
+        match val {
+            Value::String(s) if !s.trim().is_empty() => out.push(s.as_str()),
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(secrets, &mut out);
+    out
+}
+
+fn redact_json_value(val: Value, secrets: &[&str]) -> Value {
+    if secrets.is_empty() {
+        return val;
+    }
+    match val {
+        Value::String(s) => Value::String(redact_text(&s, secrets)),
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|v| redact_json_value(v, secrets))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_value(v, secrets)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn resolve_http_mcp_endpoint(
     cfg: &Value,
     conn_def: Option<&PluginConnectorDef>,
+    manifest: Option<&PluginManifest>,
     secrets: &Value,
 ) -> Option<String> {
+    let resolve_candidate = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains("${") {
+            let vars = build_template_vars_with_defaults(None, cfg, conn_def, manifest, secrets);
+            let substituted = substitute_template(trimmed, &vars);
+            if substituted.contains("${") || substituted.trim().is_empty() {
+                return None;
+            }
+            Some(substituted)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
     if let Some(explicit) = cfg
         .get("url")
         .or_else(|| cfg.get("values").and_then(|v| v.get("MCP_URL")))
@@ -2103,24 +2339,82 @@ fn resolve_http_mcp_endpoint(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(explicit.to_owned());
+        return resolve_candidate(explicit);
     }
     let def = conn_def?;
     if def.transport != ConnectorTransport::Http {
         return None;
     }
     let ep = def.endpoint.as_deref()?.trim();
-    if ep.is_empty() || ep.contains("${") {
-        return None;
-    }
+    let resolved_ep = resolve_candidate(ep)?;
     let has_headers = secrets
         .get("headers")
         .and_then(Value::as_object)
         .is_some_and(|h| !h.is_empty());
     if def.auth == ConnectorAuth::None || resolve_bearer_token(secrets).is_some() || has_headers {
-        return Some(ep.to_owned());
+        return Some(resolved_ep);
     }
     None
+}
+
+async fn load_plugin_manifest(
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<PluginManifest> {
+    if let Some(m) = find_builtin_manifest(plugin_key) {
+        return Some(m);
+    }
+    repo.get_installation(plugin_key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|inst| serde_json::from_value::<PluginManifest>(inst.manifest).ok())
+}
+
+async fn build_stdio_mcp_client(
+    state: &AppState,
+    repo: &Spec010PluginRepo,
+    conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    secrets: &Value,
+) -> ApiResult<Option<StdioMcpClient>> {
+    let explicit_cmd = conn
+        .config
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if find_builtin_manifest(&conn.plugin_key).is_some()
+        && explicit_cmd.is_none_or(|c| c == "botseat-connector")
+    {
+        return Ok(None);
+    }
+    let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
+    let plugin_root =
+        crate::plugins::resolve_installed_package_root(state, repo, &conn.plugin_key).await;
+    let runtime_env = crate::plugins::resolve_plugin_runtime_env(state, manifest.as_ref()).await?;
+    let Some(launch) = resolve_stdio_connector_launch_with_manifest(
+        &conn.config,
+        conn_def,
+        manifest.as_ref(),
+        secrets,
+        plugin_root.as_deref(),
+        &runtime_env,
+    ) else {
+        return Ok(None);
+    };
+    if launch.command == "botseat-connector" {
+        return Ok(None);
+    }
+    Ok(Some(
+        StdioMcpClient::new(
+            launch.command,
+            launch.args,
+            launch.env,
+            DEFAULT_HTTP_MCP_TIMEOUT,
+        )
+        .with_cwd(launch.cwd),
+    ))
 }
 
 fn replace_core_error_message(

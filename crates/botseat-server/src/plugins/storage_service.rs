@@ -219,44 +219,66 @@ pub async fn build_storage_provider(
     }
 
     // External Stdio MCP storage plugin (strictly forbidden in Enterprise space)
-    if let Some(cmd) = conn
+    let explicit_cmd = conn
         .config
         .get("command")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        && cmd != "botseat-connector"
-    {
+        .filter(|s| !s.is_empty());
+    let is_external_stdio_storage = explicit_cmd.is_some_and(|c| c != "botseat-connector")
+        || (find_builtin_manifest(&conn.plugin_key).is_none()
+            && repo
+                .get_installation(&conn.plugin_key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|i| serde_json::from_value::<PluginManifest>(i.manifest).ok())
+                .and_then(|m| m.connections.into_iter().next())
+                .is_some_and(|c| {
+                    c.transport == botseat_plugins::manifest::ConnectorTransport::Stdio
+                }));
+    if is_external_stdio_storage {
         if space_type == SpaceType::Enterprise {
             return Err(ApiError::forbidden(
                 "enterprise_stdio_forbidden",
                 "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
             ));
         }
-        let args: Vec<String> = conn
-            .config
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut env = BTreeMap::new();
-        if let Some(em) = secrets.get("env").and_then(Value::as_object) {
-            for (k, v) in em {
-                if let Some(s) = v.as_str() {
-                    env.insert(k.clone(), s.to_owned());
-                }
-            }
+        let manifest_opt = repo
+            .get_installation(&conn.plugin_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|i| serde_json::from_value::<PluginManifest>(i.manifest).ok());
+        let conn_def = manifest_opt.as_ref().and_then(|m| m.connections.first());
+        let plugin_root =
+            crate::plugins::resolve_installed_package_root(state, &repo, &conn.plugin_key).await;
+        let runtime_env =
+            crate::plugins::resolve_plugin_runtime_env(state, manifest_opt.as_ref()).await?;
+        if let Some(launch) =
+            botseat_plugins::package_cache::resolve_stdio_connector_launch_with_manifest(
+                &conn.config,
+                conn_def,
+                manifest_opt.as_ref(),
+                &secrets,
+                plugin_root.as_deref(),
+                &runtime_env,
+            )
+            && launch.command != "botseat-connector"
+        {
+            let client = StdioMcpClient::new(
+                launch.command,
+                launch.args,
+                launch.env,
+                DEFAULT_HTTP_MCP_TIMEOUT,
+            )
+            .with_cwd(launch.cwd);
+            return Ok(Box::new(ExternalMcpStorageAdapter::new(
+                Arc::new(client),
+                def.clone(),
+                true,
+            )));
         }
-        let client = StdioMcpClient::new(cmd, args, env, DEFAULT_HTTP_MCP_TIMEOUT);
-        return Ok(Box::new(ExternalMcpStorageAdapter::new(
-            Arc::new(client),
-            def.clone(),
-            true,
-        )));
     }
 
     let empty_vals = json!({});

@@ -14,7 +14,8 @@ pub mod storage_routes;
 pub mod storage_service;
 pub mod webhooks_and_catalog;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{DefaultBodyLimit, Extension, Path, State};
@@ -309,16 +310,70 @@ pub async fn save_owner_lazy_catalog_config(
     Ok(cfg_val)
 }
 
+/// Resolve or materialize the on-disk content-addressed root directory (`PLUGIN_ROOT`)
+/// for an installed plugin package (`Spec 010.6`). Returns `None` for manifest-only/built-in plugins.
+pub async fn resolve_installed_package_root(
+    state: &AppState,
+    repo: &botseat_db::Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<PathBuf> {
+    if let Ok(Some(inst)) = repo.get_installation(plugin_key).await {
+        let p = PathBuf::from(&inst.install_path);
+        if p.is_absolute() && p.is_dir() && p.join(".package.json").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(Some(archive)) = repo.get_installation_package_archive(plugin_key).await {
+        let cache = botseat_plugins::package_cache::PluginPackageCache::from_state_root(
+            state.connector_supervisor.plugin_state_root(),
+        );
+        if let Ok(mat) = cache.materialize_zip(&archive) {
+            return Some(mat.root_dir);
+        }
+    }
+    None
+}
+
+/// Resolve generic `runtimeAssets` declared on a non-WhatsApp plugin manifest into
+/// `BOTSEAT_RUNTIME_<NAME>` child environment entries (`Spec 010.6`).
+pub async fn resolve_plugin_runtime_env(
+    state: &AppState,
+    manifest: Option<&botseat_plugins::manifest::PluginManifest>,
+) -> ApiResult<BTreeMap<String, String>> {
+    let Some(m) = manifest else {
+        return Ok(BTreeMap::new());
+    };
+    if m.runtime_assets.is_empty() || m.key == "whatsapp" {
+        return Ok(BTreeMap::new());
+    }
+    if std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() == Ok("1")
+        && m.runtime_assets.iter().all(|a| {
+            a.url.starts_with("https://")
+                || a.sources.values().all(|s| s.url.starts_with("https://"))
+        })
+    {
+        return Ok(BTreeMap::new());
+    }
+    let cache = botseat_plugins::package_cache::ManagedRuntimeCache::from_state_root(
+        state.connector_supervisor.plugin_state_root(),
+    );
+    let env = cache.resolve(&m.runtime_assets).await?;
+    Ok(env)
+}
+
 /// Resolve the worker-hosted in-process `SupervisedConnectorTransport` for a persistent `stdio`
 /// connector (such as `whatsapp`), returning `Ok(None)` when the connection is not a persistent
 /// supervised connector (`Spec 010.5`, `FP-101`). Requires ZERO `botseat-computer` dependency.
+/// Enforces Enterprise `stdio` prohibition for non-whitelisted persistent connectors, NEVER writes
+/// decrypted secrets into persisted `supervisor.json` fields, and injects `BOTSEAT_RUNTIME_*`
+/// assets when declared (`Spec 010.6`).
 pub async fn resolve_persistent_connector_transport(
     state: &AppState,
-    _auth: &AuthContext,
+    auth: &AuthContext,
     conn: &botseat_core::models::PluginConnection,
     conn_def: Option<&botseat_plugins::manifest::PluginConnectorDef>,
 ) -> ApiResult<Option<botseat_plugins::SupervisedConnectorTransport>> {
-    let Some(spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
+    let Some(mut spec) = botseat_plugins::mcp_client::build_persistent_connector_spec(
         conn.id,
         &conn.plugin_key,
         &conn.config,
@@ -326,6 +381,55 @@ pub async fn resolve_persistent_connector_transport(
     ) else {
         return Ok(None);
     };
+    if auth.space_type == botseat_core::enums::SpaceType::Enterprise
+        && !botseat_plugins::mcp_client::is_enterprise_whitelisted_persistent_connector(
+            &conn.plugin_key,
+            &spec.command,
+        )
+    {
+        return Err(ApiError::forbidden(
+            "enterprise_stdio_forbidden",
+            "Enterprise space strictly forbids executing non-whitelisted persistent stdio MCP subprocesses",
+        ));
+    }
+    let repo = botseat_db::Spec010PluginRepo::new(state.pool.clone());
+    let manifest = match botseat_plugins::connectors::find_builtin_manifest(&conn.plugin_key) {
+        Some(m) => Some(m),
+        None => repo
+            .get_installation(&conn.plugin_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|inst| {
+                serde_json::from_value::<botseat_plugins::manifest::PluginManifest>(inst.manifest)
+                    .ok()
+            }),
+    };
+    let plugin_root = resolve_installed_package_root(state, &repo, &conn.plugin_key).await;
+    // IMPORTANT (Spec 010.6 P0-3): NEVER pass decrypted secrets into `build_template_vars`
+    // for persisted `PersistentConnectorSpec` so `supervisor.json` stays 100% secret-free.
+    let empty_secrets = json!({});
+    let vars = botseat_plugins::package_cache::build_template_vars_with_defaults(
+        plugin_root.as_deref(),
+        &conn.config,
+        conn_def,
+        manifest.as_ref(),
+        &empty_secrets,
+    );
+    spec.command = botseat_plugins::package_cache::substitute_template(&spec.command, &vars);
+    spec.args = spec
+        .args
+        .into_iter()
+        .map(|a| botseat_plugins::package_cache::substitute_template(&a, &vars))
+        .collect();
+    if let Some(ref root) = plugin_root {
+        spec.env
+            .insert("BOTSEAT_PLUGIN_ROOT".to_owned(), root.display().to_string());
+    }
+    let runtime_env = resolve_plugin_runtime_env(state, manifest.as_ref()).await?;
+    for (k, v) in runtime_env {
+        spec.env.insert(k, v);
+    }
     let transport = botseat_plugins::SupervisedConnectorTransport::new(
         Arc::clone(&state.connector_supervisor),
         spec,
@@ -646,6 +750,10 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
     router
         // Catalog, installations, environment, export & custom MCP-JSON (`FP-071`)
         .route("/api/plugins", get(lifecycle::list_plugins))
+        .route(
+            "/api/plugins/schema",
+            get(lifecycle::get_plugin_manifest_schema),
+        )
         .route(
             "/api/plugin-management",
             get(lifecycle::get_plugin_management),

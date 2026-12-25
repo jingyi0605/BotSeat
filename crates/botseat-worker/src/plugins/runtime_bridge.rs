@@ -47,14 +47,19 @@ use botseat_plugins::managed_catalog::{
     PipedreamConnector,
 };
 use botseat_plugins::manifest::{
-    ConnectorStorageDef, PluginConnectorDef, PluginEventSourceKind, PluginManifest, ToolRisk,
-    sha256_hex_bytes,
+    ConnectorStorageDef, ConnectorTransport, PluginConnectorDef, PluginEventSourceKind,
+    PluginManifest, ToolRisk, sha256_hex_bytes,
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpCallResult, McpClientError, McpInitializeResult,
-    McpTransport, build_persistent_connector_spec,
+    McpTransport, StdioMcpClient, build_persistent_connector_spec,
+    is_enterprise_whitelisted_persistent_connector, parse_mcp_call_json_content,
 };
 use botseat_plugins::openapi::{OpenApiAuthConfig, OpenApiExecutor, OpenApiParsedSpec};
+use botseat_plugins::package_cache::{
+    ManagedRuntimeCache, PluginPackageCache, build_template_vars_with_defaults,
+    resolve_stdio_connector_launch_with_manifest, substitute_template,
+};
 use botseat_plugins::permission_gate::{ToolGateDecision, ToolPermissionGate, ToolPermissionMode};
 use botseat_plugins::work_tracking::RawExternalWorkSession;
 use botseat_plugins::{PersistentConnectorSupervisor, SupervisedConnectorTransport};
@@ -71,18 +76,142 @@ use crate::plugins::{
     PluginWorkSyncer,
 };
 
+async fn resolve_worker_installed_package_root(
+    supervisor: &PersistentConnectorSupervisor,
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<std::path::PathBuf> {
+    if let Ok(Some(inst)) = repo.get_installation(plugin_key).await {
+        let p = std::path::PathBuf::from(&inst.install_path);
+        if p.is_absolute() && p.is_dir() && p.join(".package.json").is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(Some(archive)) = repo.get_installation_package_archive(plugin_key).await {
+        let cache = PluginPackageCache::from_state_root(supervisor.plugin_state_root());
+        if let Ok(mat) = cache.materialize_zip(&archive) {
+            return Some(mat.root_dir);
+        }
+    }
+    None
+}
+
+async fn resolve_worker_plugin_runtime_env(
+    supervisor: &PersistentConnectorSupervisor,
+    manifest: Option<&PluginManifest>,
+) -> Result<BTreeMap<String, String>, CoreError> {
+    let Some(m) = manifest else {
+        return Ok(BTreeMap::new());
+    };
+    if m.runtime_assets.is_empty() || m.key == "whatsapp" {
+        return Ok(BTreeMap::new());
+    }
+    if std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() == Ok("1")
+        && m.runtime_assets.iter().all(|a| {
+            a.url.starts_with("https://")
+                || a.sources.values().all(|s| s.url.starts_with("https://"))
+        })
+    {
+        return Ok(BTreeMap::new());
+    }
+    let cache = ManagedRuntimeCache::from_state_root(supervisor.plugin_state_root());
+    cache.resolve(&m.runtime_assets).await
+}
+
+async fn load_plugin_manifest(
+    repo: &Spec010PluginRepo,
+    plugin_key: &str,
+) -> Option<PluginManifest> {
+    if let Some(m) = find_builtin_manifest(plugin_key) {
+        return Some(m);
+    }
+    repo.get_installation(plugin_key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|inst| serde_json::from_value::<PluginManifest>(inst.manifest).ok())
+}
+
+async fn build_worker_stdio_client(
+    supervisor: &PersistentConnectorSupervisor,
+    repo: &Spec010PluginRepo,
+    conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    secrets: &Value,
+    timeout: std::time::Duration,
+) -> Result<Option<StdioMcpClient>, CoreError> {
+    let explicit_cmd = conn
+        .config
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if find_builtin_manifest(&conn.plugin_key).is_some()
+        && explicit_cmd.is_none_or(|c| c == "botseat-connector")
+    {
+        return Ok(None);
+    }
+    let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
+    let plugin_root =
+        resolve_worker_installed_package_root(supervisor, repo, &conn.plugin_key).await;
+    let runtime_env = resolve_worker_plugin_runtime_env(supervisor, manifest.as_ref()).await?;
+    let Some(launch) = resolve_stdio_connector_launch_with_manifest(
+        &conn.config,
+        conn_def,
+        manifest.as_ref(),
+        secrets,
+        plugin_root.as_deref(),
+        &runtime_env,
+    ) else {
+        return Ok(None);
+    };
+    if launch.command == "botseat-connector" {
+        return Ok(None);
+    }
+    Ok(Some(
+        StdioMcpClient::new(launch.command, launch.args, launch.env, timeout).with_cwd(launch.cwd),
+    ))
+}
+
 fn build_http_mcp_client_for_connection(
     conn: &PluginConnection,
+    conn_def: Option<&PluginConnectorDef>,
+    manifest: Option<&PluginManifest>,
     secrets: &Value,
 ) -> Result<Option<HttpMcpClient>, CoreError> {
-    let Some(endpoint) = conn
+    let resolve_candidate = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains("${") {
+            let vars =
+                build_template_vars_with_defaults(None, &conn.config, conn_def, manifest, secrets);
+            let resolved = substitute_template(trimmed, &vars);
+            if resolved.contains("${") || resolved.trim().is_empty() {
+                return None;
+            }
+            Some(resolved)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    };
+    let endpoint_opt = conn
         .config
         .get("url")
         .or_else(|| conn.config.get("values").and_then(|v| v.get("MCP_URL")))
+        .or_else(|| conn.config.get("values").and_then(|v| v.get("mcpUrl")))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+        .and_then(resolve_candidate)
+        .or_else(|| {
+            let def = conn_def?;
+            if def.transport != ConnectorTransport::Http {
+                return None;
+            }
+            let ep = def.endpoint.as_deref()?;
+            resolve_candidate(ep)
+        });
+    let Some(endpoint) = endpoint_opt else {
         return Ok(None);
     };
 
@@ -94,15 +223,20 @@ fn build_http_mcp_client_for_connection(
             }
         }
     }
-    if let Some(tok) = secrets
-        .get("API_TOKEN")
-        .or_else(|| secrets.get("access_token"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    if !headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"))
+        && let Some(tok) = secrets
+            .get("token")
+            .or_else(|| secrets.get("API_TOKEN"))
+            .or_else(|| secrets.get("GITHUB_TOKEN"))
+            .or_else(|| secrets.get("access_token"))
+            .or_else(|| secrets.get("oauth").and_then(|o| o.get("access_token")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
-        headers
-            .entry("Authorization".to_owned())
-            .or_insert_with(|| format!("Bearer {tok}"));
+        headers.insert("Authorization".to_owned(), format!("Bearer {tok}"));
     }
 
     let client = HttpMcpClient::new(endpoint, headers, DEFAULT_HTTP_MCP_TIMEOUT)
@@ -163,41 +297,92 @@ impl McpTransport for BuiltinConnectorTransport {
     }
 }
 
-fn resolve_supervised_connector_transport(
+async fn resolve_supervised_connector_transport(
     supervisor: &Arc<PersistentConnectorSupervisor>,
+    repo: &Spec010PluginRepo,
     conn: &PluginConnection,
     conn_def: Option<&PluginConnectorDef>,
+    manifest: Option<&PluginManifest>,
+    allow_stdio: bool,
     timeout: std::time::Duration,
-) -> Option<SupervisedConnectorTransport> {
-    let spec = build_persistent_connector_spec(conn.id, &conn.plugin_key, &conn.config, conn_def)?;
-    Some(SupervisedConnectorTransport::new(
+) -> Result<Option<SupervisedConnectorTransport>, CoreError> {
+    let Some(mut spec) =
+        build_persistent_connector_spec(conn.id, &conn.plugin_key, &conn.config, conn_def)
+    else {
+        return Ok(None);
+    };
+    if !allow_stdio
+        && !is_enterprise_whitelisted_persistent_connector(&spec.plugin_key, &spec.command)
+    {
+        return Err(CoreError::forbidden(
+            "enterprise_stdio_forbidden",
+            "Enterprise space strictly forbids executing local persistent stdio MCP connectors",
+        ));
+    }
+    let plugin_root =
+        resolve_worker_installed_package_root(supervisor, repo, &conn.plugin_key).await;
+    // NEVER pass decrypted secrets into `PersistentConnectorSpec` (persisted to `supervisor.json`).
+    let empty_secrets = json!({});
+    let vars = build_template_vars_with_defaults(
+        plugin_root.as_deref(),
+        &conn.config,
+        conn_def,
+        manifest,
+        &empty_secrets,
+    );
+    spec.command = substitute_template(&spec.command, &vars);
+    spec.args = spec
+        .args
+        .into_iter()
+        .map(|a| substitute_template(&a, &vars))
+        .collect();
+    if let Some(ref root) = plugin_root {
+        spec.env
+            .insert("BOTSEAT_PLUGIN_ROOT".to_owned(), root.display().to_string());
+    }
+    for (k, v) in resolve_worker_plugin_runtime_env(supervisor, manifest).await? {
+        spec.env.insert(k, v);
+    }
+    Ok(Some(SupervisedConnectorTransport::new(
         Arc::clone(supervisor),
         spec,
         timeout,
-    ))
+    )))
 }
 
-fn build_transport_for_connection_with_supervisor(
+async fn build_transport_for_connection_with_supervisor(
     supervisor: &Arc<PersistentConnectorSupervisor>,
+    repo: &Spec010PluginRepo,
     conn: &PluginConnection,
     conn_def: Option<&PluginConnectorDef>,
     secrets: &Value,
     timeout: std::time::Duration,
+    allow_stdio: bool,
 ) -> Option<Box<dyn McpTransport>> {
-    if let Some(sup_transport) =
-        resolve_supervised_connector_transport(supervisor, conn, conn_def, timeout)
+    let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
+    if let Ok(Some(sup_transport)) = resolve_supervised_connector_transport(
+        supervisor,
+        repo,
+        conn,
+        conn_def,
+        manifest.as_ref(),
+        allow_stdio,
+        timeout,
+    )
+    .await
     {
         return Some(Box::new(sup_transport));
     }
-    build_transport_for_connection(conn, secrets)
-}
-
-fn build_transport_for_connection(
-    conn: &PluginConnection,
-    secrets: &Value,
-) -> Option<Box<dyn McpTransport>> {
-    if let Ok(Some(http)) = build_http_mcp_client_for_connection(conn, secrets) {
+    if let Ok(Some(http)) =
+        build_http_mcp_client_for_connection(conn, conn_def, manifest.as_ref(), secrets)
+    {
         return Some(Box::new(http));
+    }
+    if allow_stdio
+        && let Ok(Some(stdio)) =
+            build_worker_stdio_client(supervisor, repo, conn, conn_def, secrets, timeout).await
+    {
+        return Some(Box::new(stdio));
     }
     if find_builtin_manifest(&conn.plugin_key).is_some() {
         let values = conn
@@ -336,16 +521,36 @@ async fn load_connector_def(
     None
 }
 
-/// Real `OutboundTransport` dispatching outbound external messages over configured HTTP MCP
-/// `messaging.send_tool` or built-in protocol clients (never fakes delivery).
+/// Real `OutboundTransport` dispatching outbound external messages over configured HTTP MCP,
+/// supervised persistent stdio, ordinary stdio, or built-in protocol clients (never fakes delivery).
 pub struct LiveConnectorOutboundTransport {
     pool: PgPool,
     auth_secret: Vec<u8>,
+    connector_supervisor: Arc<PersistentConnectorSupervisor>,
+    allow_stdio: bool,
 }
 
 impl LiveConnectorOutboundTransport {
     pub fn new(pool: PgPool, auth_secret: Vec<u8>) -> Self {
-        Self { pool, auth_secret }
+        Self {
+            pool,
+            auth_secret,
+            connector_supervisor: PersistentConnectorSupervisor::global(),
+            allow_stdio: true,
+        }
+    }
+
+    pub fn with_connector_supervisor(
+        mut self,
+        supervisor: Arc<PersistentConnectorSupervisor>,
+    ) -> Self {
+        self.connector_supervisor = supervisor;
+        self
+    }
+
+    pub fn with_allow_stdio(mut self, allow_stdio: bool) -> Self {
+        self.allow_stdio = allow_stdio;
+        self
     }
 }
 
@@ -403,64 +608,45 @@ impl OutboundTransport for LiveConnectorOutboundTransport {
             "payload": degraded_payload,
         });
 
-        match build_http_mcp_client_for_connection(&conn, &secrets) {
-            Ok(Some(client)) => match client.call_tool(&send_tool, args).await {
-                Ok(res) if !res.is_error => {
-                    let provider_id = res
-                        .content
-                        .get("messageId")
-                        .or_else(|| res.content.get("providerMessageId"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(delivery_key)
-                        .to_owned();
-                    ExternalDeliveryOutcome::Delivered {
-                        provider_message_id: provider_id,
-                    }
+        let Some(transport) = build_transport_for_connection_with_supervisor(
+            &self.connector_supervisor,
+            &repo,
+            &conn,
+            conn_def.as_ref(),
+            &secrets,
+            DEFAULT_HTTP_MCP_TIMEOUT,
+            self.allow_stdio,
+        )
+        .await
+        else {
+            return ExternalDeliveryOutcome::Failed {
+                error: "connector_transport_unavailable".to_owned(),
+            };
+        };
+
+        match transport.call_tool(&send_tool, args).await {
+            Ok(res) if !res.is_error => {
+                let parsed = botseat_plugins::mcp_client::parse_mcp_call_json_content(&res);
+                let provider_id = parsed
+                    .get("messageId")
+                    .or_else(|| parsed.get("providerMessageId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(delivery_key)
+                    .to_owned();
+                ExternalDeliveryOutcome::Delivered {
+                    provider_message_id: provider_id,
                 }
-                Ok(res) => ExternalDeliveryOutcome::Failed {
-                    error: res.content.to_string(),
-                },
-                Err(err)
-                    if matches!(err, botseat_plugins::mcp_client::McpClientError::Timeout(_)) =>
-                {
-                    ExternalDeliveryOutcome::TimeoutOrUnparseable {
-                        reason: format!("{err:?}"),
-                    }
-                }
-                Err(err) => ExternalDeliveryOutcome::Failed {
-                    error: format!("{err:?}"),
-                },
+            }
+            Ok(res) => ExternalDeliveryOutcome::Failed {
+                error: res.content.to_string(),
             },
-            Ok(None) => {
-                let empty = json!({});
-                let values = conn.config.get("values").unwrap_or(&empty);
-                match dispatch_builtin_connector_tool(
-                    &conn.plugin_key,
-                    &send_tool,
-                    &args,
-                    values,
-                    &secrets,
-                )
-                .await
-                {
-                    Ok(val) => {
-                        let provider_id = val
-                            .get("messageId")
-                            .or_else(|| val.get("providerMessageId"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(delivery_key)
-                            .to_owned();
-                        ExternalDeliveryOutcome::Delivered {
-                            provider_message_id: provider_id,
-                        }
-                    }
-                    Err(err) => ExternalDeliveryOutcome::Failed {
-                        error: format!("{}: {}", err.code(), err.message()),
-                    },
+            Err(err) if matches!(err, McpClientError::Timeout(_)) => {
+                ExternalDeliveryOutcome::TimeoutOrUnparseable {
+                    reason: format!("{err:?}"),
                 }
             }
             Err(err) => ExternalDeliveryOutcome::Failed {
-                error: err.message().to_owned(),
+                error: format!("{err:?}"),
             },
         }
     }
@@ -530,6 +716,12 @@ impl Spec010BackgroundCoordinator {
         mut self,
         supervisor: Arc<PersistentConnectorSupervisor>,
     ) -> Self {
+        self.notification_dispatcher = self
+            .notification_dispatcher
+            .with_connector_supervisor(Arc::clone(&supervisor));
+        self.outbound_transport = self
+            .outbound_transport
+            .with_connector_supervisor(Arc::clone(&supervisor));
         self.connector_supervisor = supervisor;
         self
     }
@@ -539,6 +731,9 @@ impl Spec010BackgroundCoordinator {
         enterprise_id: Option<String>,
         policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     ) -> Self {
+        let is_ent = enterprise_id.is_some();
+        self.notification_dispatcher = self.notification_dispatcher.with_allow_stdio(!is_ent);
+        self.outbound_transport = self.outbound_transport.with_allow_stdio(!is_ent);
         self.enterprise_id = enterprise_id;
         self.policy_hook = policy_hook;
         self
@@ -592,11 +787,15 @@ impl Spec010BackgroundCoordinator {
             .unwrap_or_else(|_| json!({}));
         let Some(transport) = build_transport_for_connection_with_supervisor(
             &self.connector_supervisor,
+            &repo,
             conn,
             Some(&conn_def),
             &secrets,
             std::time::Duration::from_secs(30),
-        ) else {
+            self.enterprise_id.is_none(),
+        )
+        .await
+        else {
             return Err(CoreError::unavailable(
                 "connector_transport_unavailable",
                 format!("No transport available for '{}'", conn.plugin_key),
@@ -814,11 +1013,15 @@ impl Spec010BackgroundCoordinator {
             };
             let Some(transport) = build_transport_for_connection_with_supervisor(
                 &self.connector_supervisor,
+                &repo,
                 conn,
                 Some(&conn_def),
                 &secrets,
                 DEFAULT_HTTP_MCP_TIMEOUT,
-            ) else {
+                self.enterprise_id.is_none(),
+            )
+            .await
+            else {
                 continue;
             };
 
@@ -892,7 +1095,8 @@ impl Spec010BackgroundCoordinator {
             if let Some(ref wt_def) = conn_def.work_tracking {
                 match transport.call_tool(&wt_def.list_tool, json!({})).await {
                     Ok(res) if !res.is_error => {
-                        let sessions = parse_work_sessions_response(&res.content);
+                        let parsed = parse_mcp_call_json_content(&res);
+                        let sessions = parse_work_sessions_response(&parsed);
                         if !sessions.is_empty() {
                             let created_by = wt_def.created_by_tool.as_deref();
                             if let Err(err) = self
@@ -937,11 +1141,21 @@ impl Spec010BackgroundCoordinator {
                 .decrypt_connection_secrets(conn, &self.auth_secret)
                 .await
                 .unwrap_or_else(|_| json!({}));
-            let Some(transport) = build_transport_for_connection(conn, &secrets) else {
+            let conn_def_in = load_connector_def(&repo, &conn.plugin_key).await;
+            let Some(transport) = build_transport_for_connection_with_supervisor(
+                &self.connector_supervisor,
+                &repo,
+                conn,
+                conn_def_in.as_ref(),
+                &secrets,
+                DEFAULT_HTTP_MCP_TIMEOUT,
+                self.enterprise_id.is_none(),
+            )
+            .await
+            else {
                 continue;
             };
-            let poll_tool = load_connector_def(&repo, &conn.plugin_key)
-                .await
+            let poll_tool = conn_def_in
                 .and_then(|d| d.messaging)
                 .map(|m| m.inbound.poll_tool)
                 .unwrap_or_else(|| "poll_messages".to_owned());
@@ -951,12 +1165,12 @@ impl Spec010BackgroundCoordinator {
                 .await
             {
                 Ok(res) if !res.is_error => {
-                    let raw_val = res
-                        .content
+                    let parsed = parse_mcp_call_json_content(&res);
+                    let raw_val = parsed
                         .get("messages")
-                        .or_else(|| res.content.get("envelopes"))
+                        .or_else(|| parsed.get("envelopes"))
                         .cloned()
-                        .unwrap_or(res.content);
+                        .unwrap_or(parsed);
                     if let Ok(envelopes) =
                         serde_json::from_value::<Vec<ExternalMessageEnvelope>>(raw_val)
                     {
@@ -1727,6 +1941,39 @@ impl DbPluginToolBridge {
             }
         }
 
+        // Enterprise stdio enforcement BEFORE `begin_invocation` so blocked calls never leave
+        // a stuck `Running` row in `plugin_invocations`.
+        let manifest = load_plugin_manifest(&repo, &conn.plugin_key).await;
+        let persistent_spec = build_persistent_connector_spec(
+            conn.id,
+            &conn.plugin_key,
+            &conn.config,
+            conn_def.as_ref(),
+        );
+        let is_enterprise_allowed_persistent = persistent_spec.as_ref().is_some_and(|s| {
+            is_enterprise_whitelisted_persistent_connector(&s.plugin_key, &s.command)
+        });
+        let is_external_stdio = persistent_spec.is_some()
+            || conn
+                .config
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|c| !c.is_empty() && c != "botseat-connector")
+            || (find_builtin_manifest(&conn.plugin_key).is_none()
+                && conn_def
+                    .as_ref()
+                    .is_some_and(|d| d.transport == ConnectorTransport::Stdio));
+        if self.space_type == SpaceType::Enterprise
+            && !is_enterprise_allowed_persistent
+            && is_external_stdio
+        {
+            return Err(CoreError::forbidden(
+                "enterprise_stdio_forbidden",
+                "Enterprise space strictly forbids executing local stdio MCP subprocesses on the server",
+            ));
+        }
+
         // R-3: Record idempotent `63 plugin_invocations` row for Bot-path execution audit & attribution
         let now = Utc::now();
         let inv = PluginInvocation {
@@ -1871,14 +2118,19 @@ impl DbPluginToolBridge {
             Ok(res.content.to_string())
         } else if let Some(transport) = resolve_supervised_connector_transport(
             &self.connector_supervisor,
+            &repo,
             &conn,
             conn_def.as_ref(),
+            manifest.as_ref(),
+            self.space_type != SpaceType::Enterprise,
             if matches!(tool_name, "send_file" | "backfill_history") {
                 std::time::Duration::from_secs(130)
             } else {
                 std::time::Duration::from_secs(50)
             },
-        ) {
+        )
+        .await?
+        {
             match transport
                 .call_tool(tool_name, forwarded_args.clone())
                 .await
@@ -1897,7 +2149,29 @@ impl DbPluginToolBridge {
                 Ok(res) => Ok(res.content.to_string()),
                 Err(err) => Err(err),
             }
-        } else if let Some(client) = build_http_mcp_client_for_connection(&conn, &secrets)? {
+        } else if let Some(client) = build_http_mcp_client_for_connection(
+            &conn,
+            conn_def.as_ref(),
+            manifest.as_ref(),
+            &secrets,
+        )? {
+            let safe_args =
+                botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
+            let res = client
+                .call_tool(tool_name, safe_args)
+                .await
+                .map_err(|e| e.to_core_error())?;
+            Ok(res.content.to_string())
+        } else if let Some(client) = build_worker_stdio_client(
+            &self.connector_supervisor,
+            &repo,
+            &conn,
+            conn_def.as_ref(),
+            &secrets,
+            DEFAULT_HTTP_MCP_TIMEOUT,
+        )
+        .await?
+        {
             let safe_args =
                 botseat_core::chat::degrade_recognized_mcp_tool_args(tool_name, &forwarded_args);
             let res = client

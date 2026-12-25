@@ -28,10 +28,14 @@ use botseat_plugins::lazy_catalog::ToolPinMode;
 use botseat_plugins::manifest::{
     ComponentKind, ConnectorAuth, ConnectorTransport, MAX_PACKAGE_BYTES, PluginConnectorDef,
     PluginLocalizedText, PluginManifest, export_sanitized_zip, sha256_hex_bytes, validate_manifest,
-    validate_package_files, validate_zip_package,
 };
 use botseat_plugins::mcp_client::{
     DEFAULT_HTTP_MCP_TIMEOUT, HttpMcpClient, McpTransport, StdioMcpClient,
+};
+use botseat_plugins::package_cache::PluginPackageCache;
+use botseat_plugins::package_import::{
+    extract_extra_files_from_zip, import_plugin_files, import_plugin_zip,
+    package_changes_with_files, resolve_skill_content_from_files,
 };
 use botseat_plugins::permission_gate::ToolPermissionMode;
 use chrono::Utc;
@@ -43,6 +47,16 @@ use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::plugins::{connection_visible_to, load_owner_tool_catalog_state};
 use crate::state::AppState;
+
+/// `GET /api/plugins/schema`
+/// Returns the canonical JSON Schema for `PluginManifest` (`Spec 010.6`).
+pub async fn get_plugin_manifest_schema(
+    Extension(_auth): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        botseat_plugins::manifest::plugin_manifest_json_schema(),
+    ))
+}
 
 /// `GET /api/plugins`
 ///
@@ -409,6 +423,15 @@ pub async fn install_plugin(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<InstallPluginRequest>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    install_plugin_with_archive(state, auth, req, None).await
+}
+
+async fn install_plugin_with_archive(
+    state: AppState,
+    auth: AuthContext,
+    req: InstallPluginRequest,
+    incoming_archive: Option<Vec<u8>>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let manifest = match (req.manifest, req.plugin_key) {
         (Some(m), _) => m,
@@ -446,9 +469,28 @@ pub async fn install_plugin(
     let existing_envs = collect_existing_global_envs(&repo, Some(&manifest.key)).await?;
     validate_manifest(&manifest, &existing_envs)?;
 
+    // Preserve previous archive extra files on manifest-only upgrade if no new archive was provided
+    let effective_archive_raw = match incoming_archive {
+        Some(bytes) => Some(bytes),
+        None => repo.get_installation_package_archive(&manifest.key).await?,
+    };
+    let extra_files = match effective_archive_raw.as_deref() {
+        Some(bytes) => extract_extra_files_from_zip(bytes)?,
+        None => BTreeMap::new(),
+    };
+
+    // Hydrate `skill.path` -> `SKILL.md` into manifest/saved_skills when inline content is empty
+    let mut manifest = manifest;
+    for skill in &mut manifest.skills {
+        if skill.content.as_deref().is_none_or(|c| c.trim().is_empty())
+            && let Some(resolved) = resolve_skill_content_from_files(skill, &extra_files)
+        {
+            skill.content = Some(resolved);
+        }
+    }
+
     let manifest_val = serde_json::to_value(&manifest)
         .map_err(|e| ApiError::bad_request("invalid_manifest", e.to_string()))?;
-    let sha = sha256_hex_bytes(manifest_val.to_string().as_bytes());
     let now = Utc::now();
 
     // Preserve previous manifest in config if upgrading for rollback support
@@ -462,9 +504,6 @@ pub async fn install_plugin(
     }
 
     // Spec 010.5 (`FP-101`): Download & double-SHA-256-verify the on-demand WhatsApp runtime
-    // (`wacli v0.26.0` + minimal Debian `libc6` loader on musl/Alpine) at plugin install time so
-    // the base `worker` image stays slim (`alpine:3.21`) with zero pre-installed bloat for users
-    // who never install WhatsApp. Skipped during ephemeral PG17 offline tests.
     if manifest.key == "whatsapp"
         && std::env::var("BOTSEAT_TEST_DB_EPHEMERAL").as_deref() != Ok("1")
         && botseat_plugins::connectors::whatsapp::current_platform_key().is_some()
@@ -478,6 +517,26 @@ pub async fn install_plugin(
             .map_err(ApiError::from)?;
     }
 
+    // Spec 010.6: Materialize sanitized ZIP package to content-addressed cache when package files exist
+    let (final_archive, install_path, sha) =
+        if effective_archive_raw.is_some() || !extra_files.is_empty() {
+            let rebuilt_zip = export_sanitized_zip(&manifest, &extra_files)?;
+            let cache =
+                PluginPackageCache::from_state_root(state.connector_supervisor.plugin_state_root());
+            let materialized = cache.materialize_zip(&rebuilt_zip)?;
+            (
+                Some(rebuilt_zip),
+                materialized.root_dir.display().to_string(),
+                materialized.sha256,
+            )
+        } else {
+            (
+                None,
+                format!("plugins/{}", manifest.key),
+                sha256_hex_bytes(manifest_val.to_string().as_bytes()),
+            )
+        };
+
     let inst = PluginInstallation {
         id: new_uuid_v7(),
         plugin_key: manifest.key.clone(),
@@ -485,14 +544,18 @@ pub async fn install_plugin(
         source_id: req.source_id,
         status: PluginInstallationStatus::Installed,
         manifest: stored_manifest,
-        install_path: format!("plugins/{}", manifest.key),
+        install_path,
         sha256: sha,
         created_at: now,
         updated_at: now,
     };
     repo.upsert_installation(&inst).await?;
+    if let Some(ref archive_bytes) = final_archive {
+        repo.set_installation_package_archive(&manifest.key, Some(archive_bytes))
+            .await?;
+    }
 
-    // Sync skills into `14 saved_skills`
+    // Sync skills into `14 saved_skills` (including `skill.path` hydrated from package archive)
     let skills: Vec<(String, String, Option<String>, String)> = manifest
         .skills
         .iter()
@@ -501,7 +564,7 @@ pub async fn install_plugin(
                 s.slug.clone(),
                 s.name.clone(),
                 s.description.clone(),
-                s.content.clone().unwrap_or_default(),
+                resolve_skill_content_from_files(s, &extra_files).unwrap_or_default(),
             )
         })
         .collect();
@@ -542,28 +605,7 @@ pub async fn install_plugin(
             "tool_snapshot": visible,
             "runtime_generation": 1,
         });
-        if conn_def.persistent_state
-            && let Some(obj) = conn_config.as_object_mut()
-        {
-            obj.insert("persistentState".to_owned(), json!(true));
-        }
-        // Preserve custom MCP transport target (`url` / `command` / `args`) when recreating a
-        // default connection for non-built-in packages so connect & invoke continue to work.
-        if find_builtin_manifest(&manifest.key).is_none()
-            && let Some(obj) = conn_config.as_object_mut()
-        {
-            if let Some(ref endpoint) = conn_def.endpoint
-                && !endpoint.trim().is_empty()
-            {
-                obj.insert("url".to_owned(), json!(endpoint));
-            }
-            if let Some(ref command) = conn_def.command
-                && !command.trim().is_empty()
-            {
-                obj.insert("command".to_owned(), json!(command));
-                obj.insert("args".to_owned(), json!(conn_def.args));
-            }
-        }
+        apply_manifest_transport_to_conn_config(&manifest.key, conn_def, &mut conn_config);
         let conn = PluginConnection {
             id: new_uuid_v7(),
             plugin_key: manifest.key.clone(),
@@ -579,6 +621,30 @@ pub async fn install_plugin(
             updated_at: now,
         };
         repo.insert_connection(&conn).await?;
+    } else if find_builtin_manifest(&manifest.key).is_none()
+        && let Some(conn_def) = manifest.connections.first()
+    {
+        // Spec 010.6 (P1-6): Refresh manifest-derived transport fields on existing connections
+        // during plugin upgrade while preserving account `values` and `secrets_enc`.
+        for conn in existing_conns {
+            let mut next_cfg = conn.config.clone();
+            apply_manifest_transport_to_conn_config(&manifest.key, conn_def, &mut next_cfg);
+            let next_gen = next_cfg
+                .get("runtime_generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                + 1;
+            next_cfg["runtime_generation"] = json!(next_gen);
+            let _ = repo
+                .update_connection_state(
+                    conn.id,
+                    conn.status,
+                    &next_cfg,
+                    None,
+                    conn.last_error.as_deref(),
+                )
+                .await;
+        }
     }
 
     let mut tx = state.pool.begin().await?;
@@ -753,13 +819,78 @@ pub async fn rollback_plugin(
         .and_then(Value::as_str)
         .unwrap_or("0.0.0")
         .to_owned();
+
+    // Spec 010.6 (P1-6): Restore previous package archive, re-materialize install_path,
+    // re-sync skills, and refresh non-builtin connection transport metadata.
+    let restored_archive = repo
+        .restore_previous_installation_package_archive(&key)
+        .await?;
+    let extra_files = match restored_archive.as_deref() {
+        Some(bytes) => extract_extra_files_from_zip(bytes)?,
+        None => BTreeMap::new(),
+    };
+    let (install_path, sha256) = if let Some(ref bytes) = restored_archive {
+        let cache =
+            PluginPackageCache::from_state_root(state.connector_supervisor.plugin_state_root());
+        let mat = cache.materialize_zip(bytes)?;
+        (mat.root_dir.display().to_string(), mat.sha256)
+    } else {
+        (
+            format!("plugins/{key}"),
+            sha256_hex_bytes(prev_manifest.to_string().as_bytes()),
+        )
+    };
+
     let rolled = PluginInstallation {
         version: prev_version,
-        manifest: prev_manifest,
+        manifest: prev_manifest.clone(),
+        install_path,
+        sha256,
         updated_at: Utc::now(),
         ..current
     };
     repo.upsert_installation(&rolled).await?;
+
+    if let Ok(parsed_prev) = serde_json::from_value::<PluginManifest>(prev_manifest) {
+        let skills: Vec<(String, String, Option<String>, String)> = parsed_prev
+            .skills
+            .iter()
+            .map(|s| {
+                (
+                    s.slug.clone(),
+                    s.name.clone(),
+                    s.description.clone(),
+                    resolve_skill_content_from_files(s, &extra_files).unwrap_or_default(),
+                )
+            })
+            .collect();
+        let _ = repo.sync_plugin_skills(&key, &skills).await;
+        if find_builtin_manifest(&key).is_none()
+            && let Some(conn_def) = parsed_prev.connections.first()
+            && let Ok(conns) = repo.list_connections(Some(&key)).await
+        {
+            for conn in conns {
+                let mut next_cfg = conn.config.clone();
+                apply_manifest_transport_to_conn_config(&key, conn_def, &mut next_cfg);
+                let next_gen = next_cfg
+                    .get("runtime_generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    + 1;
+                next_cfg["runtime_generation"] = json!(next_gen);
+                let _ = repo
+                    .update_connection_state(
+                        conn.id,
+                        conn.status,
+                        &next_cfg,
+                        None,
+                        conn.last_error.as_deref(),
+                    )
+                    .await;
+            }
+        }
+    }
+
     Ok(Json(json!({ "rolledBack": true, "installation": rolled })))
 }
 
@@ -847,17 +978,30 @@ pub async fn get_plugin_package(
     let inst = repo.get_installation(&key).await?.ok_or_else(|| {
         ApiError::not_found("plugin_not_found", format!("Plugin '{key}' not installed"))
     })?;
-    let files = builtin_plugin_package_files(&inst.plugin_key);
+    let files = if let Some(archive) = repo
+        .get_installation_package_archive(&inst.plugin_key)
+        .await?
+    {
+        let extra = extract_extra_files_from_zip(&archive)?;
+        let map: BTreeMap<String, String> = extra
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned()))
+            .collect();
+        map
+    } else {
+        builtin_plugin_package_files(&inst.plugin_key)
+    };
     Ok(Json(json!({
         "pluginKey": inst.plugin_key,
         "version": inst.version,
         "sha256": inst.sha256,
+        "installPath": inst.install_path,
         "manifest": inst.manifest,
         "files": files,
     })))
 }
 
-/// `GET /api/plugins/:key/export` (credential-free sanitized ZIP)
+/// `GET /api/plugins/:key/export` (credential-free sanitized ZIP including supporting package files)
 pub async fn export_plugin_zip(
     State(state): State<AppState>,
     Extension(_auth): Extension<AuthContext>,
@@ -870,7 +1014,14 @@ pub async fn export_plugin_zip(
     let manifest: PluginManifest = serde_json::from_value(inst.manifest).map_err(|e| {
         ApiError::bad_request("invalid_manifest", format!("Stored manifest invalid: {e}"))
     })?;
-    let zip_bytes = export_sanitized_zip(&manifest, &BTreeMap::new())?;
+    let extra_files = match repo
+        .get_installation_package_archive(&inst.plugin_key)
+        .await?
+    {
+        Some(archive) => extract_extra_files_from_zip(&archive)?,
+        None => BTreeMap::new(),
+    };
+    let zip_bytes = export_sanitized_zip(&manifest, &extra_files)?;
     let mut resp = (StatusCode::OK, zip_bytes).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -882,6 +1033,98 @@ pub async fn export_plugin_zip(
 // -----------------------------------------------------------------------------
 // Independent Plugin Drafts (`61 plugin_drafts`)
 // -----------------------------------------------------------------------------
+
+fn apply_manifest_transport_to_conn_config(
+    plugin_key: &str,
+    conn_def: &PluginConnectorDef,
+    conn_config: &mut Value,
+) {
+    let Some(obj) = conn_config.as_object_mut() else {
+        return;
+    };
+    if conn_def.persistent_state {
+        obj.insert("persistentState".to_owned(), json!(true));
+    } else {
+        obj.remove("persistentState");
+    }
+    if find_builtin_manifest(plugin_key).is_none() {
+        match conn_def.endpoint.as_deref().map(str::trim) {
+            Some(ep) if !ep.is_empty() => {
+                obj.insert("url".to_owned(), json!(ep));
+            }
+            _ => {
+                obj.remove("url");
+            }
+        }
+        match conn_def.command.as_deref().map(str::trim) {
+            Some(cmd) if !cmd.is_empty() => {
+                obj.insert("command".to_owned(), json!(cmd));
+                obj.insert("args".to_owned(), json!(conn_def.args));
+                if let Some(ref cwd) = conn_def.cwd {
+                    obj.insert("cwd".to_owned(), json!(cwd));
+                } else {
+                    obj.remove("cwd");
+                }
+            }
+            _ => {
+                obj.remove("command");
+                obj.remove("args");
+                obj.remove("cwd");
+            }
+        }
+    }
+}
+
+async fn persist_imported_draft(
+    repo: &Spec010PluginRepo,
+    source_kind: &str,
+    imported: botseat_plugins::package_import::ImportedPluginPackage,
+) -> ApiResult<Json<Value>> {
+    let changes = if let Some(installed) = repo.get_installation(&imported.manifest.key).await?
+        && let Ok(prev_manifest) = serde_json::from_value::<PluginManifest>(installed.manifest)
+    {
+        let prev_files = match repo
+            .get_installation_package_archive(&imported.manifest.key)
+            .await?
+        {
+            Some(bytes) => extract_extra_files_from_zip(&bytes).ok(),
+            None => None,
+        };
+        package_changes_with_files(
+            &prev_manifest,
+            &imported.manifest,
+            prev_files.as_ref(),
+            Some(&imported.files),
+        )
+    } else {
+        Vec::new()
+    };
+
+    let file_names: Vec<String> = imported.files.keys().cloned().collect();
+    let now = Utc::now();
+    let draft = PluginDraft {
+        id: new_uuid_v7(),
+        plugin_key: imported.manifest.key.clone(),
+        source_kind: source_kind.to_owned(),
+        manifest: serde_json::to_value(&imported.manifest).unwrap_or_else(|_| json!({})),
+        archive_sha256: Some(imported.package_sha256),
+        validation_errors: json!([]),
+        status: "draft".to_owned(),
+        created_at: now,
+        updated_at: now,
+    };
+    repo.insert_draft(&draft).await?;
+    repo.set_draft_package_archive(draft.id, Some(&imported.archive_bytes))
+        .await?;
+
+    Ok(Json(json!({
+        "draft": draft,
+        "format": imported.format,
+        "warnings": imported.warnings,
+        "files": file_names,
+        "changes": changes,
+    })))
+}
 
 /// `POST /api/plugin-drafts/archive` (raw ZIP body, strict ≤ 20 MiB + path/symlink/SHA-256 checks)
 pub async fn create_draft_from_archive(
@@ -901,28 +1144,15 @@ pub async fn create_draft_from_archive(
 
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let existing_envs = collect_existing_global_envs(&repo, None).await?;
-    let pkg = validate_zip_package(&body, &existing_envs).map_err(|e| {
+    let imported = import_plugin_zip(&body, &existing_envs).map_err(|e| {
         if e.code() == "plugin_package_too_large" {
             ApiError::payload_too_large(e.code(), e.message())
         } else {
             ApiError::from(e)
         }
     })?;
-
-    let now = Utc::now();
-    let draft = PluginDraft {
-        id: new_uuid_v7(),
-        plugin_key: pkg.manifest.key.clone(),
-        source_kind: "archive".to_owned(),
-        manifest: serde_json::to_value(&pkg.manifest).unwrap_or_else(|_| json!({})),
-        archive_sha256: Some(pkg.package_sha256),
-        validation_errors: json!([]),
-        status: "draft".to_owned(),
-        created_at: now,
-        updated_at: now,
-    };
-    repo.insert_draft(&draft).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "draft": draft }))))
+    let payload = persist_imported_draft(&repo, "archive", imported).await?;
+    Ok((StatusCode::CREATED, payload))
 }
 
 #[derive(Debug, Deserialize)]
@@ -947,28 +1177,15 @@ pub async fn create_draft_from_import(
         .into_iter()
         .map(|(k, v)| (k, v.into_bytes()))
         .collect();
-    let pkg = validate_package_files(byte_files, &existing_envs).map_err(|e| {
+    let imported = import_plugin_files(byte_files, &existing_envs).map_err(|e| {
         if e.code() == "plugin_package_too_large" {
             ApiError::payload_too_large(e.code(), e.message())
         } else {
             ApiError::from(e)
         }
     })?;
-
-    let now = Utc::now();
-    let draft = PluginDraft {
-        id: new_uuid_v7(),
-        plugin_key: pkg.manifest.key.clone(),
-        source_kind: "import".to_owned(),
-        manifest: serde_json::to_value(&pkg.manifest).unwrap_or_else(|_| json!({})),
-        archive_sha256: Some(pkg.package_sha256),
-        validation_errors: json!([]),
-        status: "draft".to_owned(),
-        created_at: now,
-        updated_at: now,
-    };
-    repo.insert_draft(&draft).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "draft": draft }))))
+    let payload = persist_imported_draft(&repo, "import", imported).await?;
+    Ok((StatusCode::CREATED, payload))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1016,28 +1233,15 @@ pub async fn create_draft_from_url(
 
     let repo = Spec010PluginRepo::new(state.pool.clone());
     let existing_envs = collect_existing_global_envs(&repo, None).await?;
-    let pkg = if bytes.starts_with(b"PK") {
-        validate_zip_package(&bytes, &existing_envs)?
+    let imported = if bytes.starts_with(b"PK") {
+        import_plugin_zip(&bytes, &existing_envs)?
     } else {
         let mut files = BTreeMap::new();
         files.insert("plugin.json".to_owned(), bytes.to_vec());
-        validate_package_files(files, &existing_envs)?
+        import_plugin_files(files, &existing_envs)?
     };
-
-    let now = Utc::now();
-    let draft = PluginDraft {
-        id: new_uuid_v7(),
-        plugin_key: pkg.manifest.key.clone(),
-        source_kind: "url".to_owned(),
-        manifest: serde_json::to_value(&pkg.manifest).unwrap_or_else(|_| json!({})),
-        archive_sha256: Some(pkg.package_sha256),
-        validation_errors: json!([]),
-        status: "draft".to_owned(),
-        created_at: now,
-        updated_at: now,
-    };
-    repo.insert_draft(&draft).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "draft": draft }))))
+    let payload = persist_imported_draft(&repo, "url", imported).await?;
+    Ok((StatusCode::CREATED, payload))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1066,7 +1270,39 @@ pub async fn update_draft(
         .update_draft(id, &mval, &json!([]), "draft")
         .await?
         .ok_or_else(|| ApiError::not_found("draft_not_found", "Plugin draft not found"))?;
-    Ok(Json(json!({ "draft": updated })))
+    // Preserve attached non-manifest package files while updating plugin.json inside the archive
+    let mut file_names: Vec<String> = Vec::new();
+    let mut extra_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if let Some(existing_archive) = repo.get_draft_package_archive(id).await? {
+        extra_files = extract_extra_files_from_zip(&existing_archive)?;
+        file_names = extra_files.keys().cloned().collect();
+        let rebuilt = export_sanitized_zip(&req.manifest, &extra_files)?;
+        repo.set_draft_package_archive(id, Some(&rebuilt)).await?;
+    }
+    let changes = if let Some(installed) = repo.get_installation(&req.manifest.key).await?
+        && let Ok(prev_manifest) = serde_json::from_value::<PluginManifest>(installed.manifest)
+    {
+        let prev_files = match repo
+            .get_installation_package_archive(&req.manifest.key)
+            .await?
+        {
+            Some(bytes) => extract_extra_files_from_zip(&bytes).ok(),
+            None => None,
+        };
+        package_changes_with_files(
+            &prev_manifest,
+            &req.manifest,
+            prev_files.as_ref(),
+            Some(&extra_files),
+        )
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "draft": updated,
+        "files": file_names,
+        "changes": changes,
+    })))
 }
 
 /// `DELETE /api/plugin-drafts/:id`
@@ -1099,17 +1335,19 @@ pub async fn install_draft(
         .get_draft(id)
         .await?
         .ok_or_else(|| ApiError::not_found("draft_not_found", "Plugin draft not found"))?;
+    let draft_archive = repo.get_draft_package_archive(id).await?;
     let manifest: PluginManifest = serde_json::from_value(draft.manifest).map_err(|e| {
         ApiError::bad_request("invalid_manifest", format!("Draft manifest invalid: {e}"))
     })?;
-    let res = install_plugin(
-        State(state.clone()),
-        Extension(auth),
-        Json(InstallPluginRequest {
+    let res = install_plugin_with_archive(
+        state.clone(),
+        auth,
+        InstallPluginRequest {
             plugin_key: Some(manifest.key.clone()),
             manifest: Some(manifest),
             source_id: None,
-        }),
+        },
+        draft_archive,
     )
     .await?;
     repo.delete_draft(id).await?;
@@ -1130,7 +1368,11 @@ pub async fn export_draft_zip(
     let manifest: PluginManifest = serde_json::from_value(draft.manifest).map_err(|e| {
         ApiError::bad_request("invalid_manifest", format!("Draft manifest invalid: {e}"))
     })?;
-    let zip_bytes = export_sanitized_zip(&manifest, &BTreeMap::new())?;
+    let extra_files = match repo.get_draft_package_archive(id).await? {
+        Some(archive) => extract_extra_files_from_zip(&archive)?,
+        None => BTreeMap::new(),
+    };
+    let zip_bytes = export_sanitized_zip(&manifest, &extra_files)?;
     let mut resp = (StatusCode::OK, zip_bytes).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -1414,6 +1656,8 @@ pub async fn import_custom_mcp(
                 endpoint: srv.url.clone(),
                 command: srv.command.clone(),
                 args: srv.args.clone(),
+                cwd: None,
+                env: std::collections::BTreeMap::new(),
                 persistent_state: false,
                 setup: None,
                 tools: Vec::new(),
