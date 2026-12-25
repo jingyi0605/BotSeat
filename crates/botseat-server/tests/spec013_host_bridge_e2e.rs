@@ -1099,6 +1099,7 @@ async fn fp098_host_shell_process_tree_revocation_256mib_transfer_and_grants_pg1
             cwd: None,
             env: BTreeMap::new(),
             timeout_ms: Some(5000),
+            sandbox_policy: None,
         })
         .send()
         .await
@@ -1308,6 +1309,7 @@ async fn fp098_host_shell_process_tree_revocation_256mib_transfer_and_grants_pg1
             cwd: None,
             env: BTreeMap::new(),
             timeout_ms: Some(30_000),
+            sandbox_policy: None,
         })
         .send()
         .await
