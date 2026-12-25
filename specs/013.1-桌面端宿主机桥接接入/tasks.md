@@ -155,7 +155,7 @@
 
 - [ ] 5.3 Windows 真机本机控屏与 DPAPI 实机验收
   - 状态：BLOCKED
-  - 阻塞原因：当前开发环境为 macOS（`aarch64-apple-darwin`），无可用 Windows 真机以执行 Win32 GDI 抓屏、`SendInput`、`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 急停、`WDA_EXCLUDEFROMCAPTURE` 防截屏浮窗与 DPAPI `CryptUnprotectData` 实机测试；代码实现已在任务 `3.1`/`3.2` 完成，待接入 Windows 真机复测。
+  - 当前进展与阻塞原因：已在远程 Windows 11 真机（`10.255.0.85` / `JACKSON-HOME`，`rustc 1.94.0`）完成 `botseat-desktop.exe` 原生编译、4 项 `windows 0.61` 编译修复，并实机通过 `MachineGuid` 身份、手动桥接 `cmd.exe`、DPAPI `CryptUnprotectData` 32 字节往返及 `EnumDisplayMonitors`/`EnumWindows`/`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 测试（详见 `docs/20261225-实机端到端验收记录.md` §2.2）；但因该机当前无已登录的交互式桌面会话（OpenSSH 处于 Session 0 `WinDisc` + S4U 公钥登录），物理屏 GDI `BitBlt` 抓屏、`SendInput`、`WDA_EXCLUDEFROMCAPTURE` 视觉实测与交互式用户态 Chrome DPAPI 解密仍待在 Console/RDP 交互登录后补测。
   - 先依赖什么：3.1、3.2、真实 Windows 设备
   - 对应需求：`requirements.md` 需求 3、6、非功能需求 2.2
   - 对应设计：`design.md` §7.3、§8.2

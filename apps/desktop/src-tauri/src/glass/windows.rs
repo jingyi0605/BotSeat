@@ -1,10 +1,11 @@
 use std::ffi::c_void;
 
 use tauri::WebviewWindow;
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::core::BOOL;
 
 use super::{GlassBackend, GlassRegionSpec, GlassThemeMode, PlatformKind, PlatformProbe};
 use crate::error::{DesktopError, DesktopResult};

@@ -315,9 +315,9 @@
   - 对应设计：`design.md` §3.3.4、§3.3.5、§6.1、§6.6
 
 - [ ] 4.3 在 Tauri v2 桌面端实现 macOS 与 Windows 原生 `HostScreenPlatform`、防截屏控屏边框与倒计时确认浮层（并预留 Linux 后端）
-  - 状态：BLOCKED（代码实现与 macOS 原生实机验证已通过子规格 [`Spec 013.1：桌面端宿主机桥接接入`](../013.1-桌面端宿主机桥接接入/README.md) 完成，详见 `specs/013.1-桌面端宿主机桥接接入/docs/20261225-实机端到端验收记录.md`；因当前无可用 Windows 真机，`Spec 013.1` 任务 `5.3` 保持 `BLOCKED`，待 Windows 真机复测后勾选完成）
+  - 状态：BLOCKED（代码实现、macOS 原生实机验证及 Windows 11 真机 `10.255.0.85` 原生编译/DPAPI/钩子/桥接测试已通过子规格 [`Spec 013.1：桌面端宿主机桥接接入`](../013.1-桌面端宿主机桥接接入/README.md) 完成，详见 `specs/013.1-桌面端宿主机桥接接入/docs/20261225-实机端到端验收记录.md`；仅因 `10.255.0.85` 无已登录交互式桌面会话，物理屏 `BitBlt`/`SendInput`/`WDA_EXCLUDEFROMCAPTURE` 交互实测待 Console/RDP 登录后关闭 `Spec 013.1` 任务 `5.3`）
   - 这一步到底做什么：将已完整落地在 `crates/botseat-host-bridge/src/screen/` 的 `HostScreenPlatform` / `ConfirmResponder` Trait 与 `ScreenController` 挂载到 `apps/desktop/src-tauri` 原生壳（macOS ScreenCaptureKit/CGEvent/AXUIElement/`NSGlassEffectView` + `NSWindowSharingNone`、Windows DXGI/SendInput/UIA/`WDA_EXCLUDEFROMCAPTURE`、Linux X11 可插拔适配）。
-  - 当前边界与实机验证说明：共享纯 Rust 控屏引擎、`/v1/screen/*`（`voice-session`/`sync-frame`/`ax-list`）的 `HostBridgeWorker` 分发消费、`apps/desktop/src-tauri/src/host_screen/`（macOS/Windows/Linux 原生实现、防截屏边框浮窗与高风险倒计时确认窗）以及 macOS 本机实机验证（TCC/CoreGraphics Retina 缩放/`screencapture`/窗口列表/AX）均已在 `Spec 013.1` 落地并通过；仅 Windows 真机实测（`Spec 013.1` 任务 `5.3`）因缺少 Windows 设备保持 `BLOCKED`。
+  - 当前边界与实机验证说明：共享纯 Rust 控屏引擎、`/v1/screen/*`（`voice-session`/`sync-frame`/`ax-list`）的 `HostBridgeWorker` 分发消费、`apps/desktop/src-tauri/src/host_screen/`（macOS/Windows/Linux 原生实现、防截屏边框浮窗与高风险倒计时确认窗）、macOS 本机实机验证及 Windows 11（`10.255.0.85`）原生编译/钩子/DPAPI/手动桥接验证均已在 `Spec 013.1` 完成；仅 Windows 交互式桌面会话下的物理屏 `BitBlt`/`SendInput`/`WDA_EXCLUDEFROMCAPTURE` 实测（`Spec 013.1` 任务 `5.3`）保持 `BLOCKED`。
   - 先依赖什么：4.1、4.2、`Spec 012`（Tauri v2 桌面宿主合并）
   - 主要改哪里：
     - 共享引擎与 Trait：`crates/botseat-host-bridge/src/screen/{platform.rs,controller.rs,confirmation.rs,frame_stream.rs,capture_budget.rs,privacy_mask.rs,stability.rs}`

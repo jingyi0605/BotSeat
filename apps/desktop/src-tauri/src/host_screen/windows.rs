@@ -20,7 +20,7 @@ use botseat_host_bridge::screen::{
     PrivacyWindowRect, RawRgbaFrame, ScreenPermissionsSnapshot, UserInputEvent,
 };
 use tokio::sync::mpsc;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
@@ -34,10 +34,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10,
-    VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, SetFocus, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
+    VK_F9, VK_F10, VK_F11, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, CallNextHookEx, DispatchMessageW, ES_PASSWORD, EnumChildWindows, EnumWindows,
@@ -45,10 +45,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK, IsWindowVisible,
     KBDLLHOOKSTRUCT, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendMessageW,
-    SetFocus, SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT,
-    WM_RBUTTONDOWN, WM_SETTEXT, WindowFromPoint,
+    SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SETTEXT, WindowFromPoint,
 };
+use windows::core::BOOL;
 
 pub const BOTSEAT_INJECTION_TAG: usize = 0x4253_4853_4352_4E01;
 
@@ -661,7 +662,7 @@ pub fn drive_type(text: &str) -> Result<(), CoreError> {
             continue;
         }
         let mut buf = [0u16; 2];
-        for &unit in ch.encode_utf16(&mut buf) {
+        for unit in ch.encode_utf16(&mut buf).iter().copied() {
             let down = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
@@ -1098,4 +1099,78 @@ pub fn list_running_apps() -> Result<Vec<(String, Option<String>, u32)>, CoreErr
     };
     let _ = unsafe { EnumWindows(Some(enum_apps), LPARAM(&mut ctx as *mut AppCtx as isize)) };
     Ok(ctx.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_native_displays_capture_windows_hooks_and_apps() {
+        let perms = check_permissions();
+        assert!(perms.screen_recording && perms.accessibility);
+
+        let displays = list_displays().expect("EnumDisplayMonitors should succeed on Windows");
+        assert!(
+            !displays.is_empty(),
+            "Windows host must report at least one display"
+        );
+        let primary = displays.iter().find(|d| d.primary).unwrap_or(&displays[0]);
+        eprintln!(
+            "[Windows-live] primary display: id={} name={} bounds={}x{} scale={}",
+            primary.id,
+            primary.name,
+            primary.bounds.width,
+            primary.bounds.height,
+            primary.scale_factor
+        );
+        assert!(primary.bounds.width > 0.0 && primary.bounds.height > 0.0);
+
+        if primary.id != "WinDisc" {
+            let frame = capture_display_rgba(&primary.id)
+                .expect("Win32 GDI BitBlt/GetDIBits capture should succeed in interactive session");
+            eprintln!(
+                "[Windows-live] real capture_display_rgba: {}x{} ({} bytes)",
+                frame.width,
+                frame.height,
+                frame.rgba.len()
+            );
+            assert!(frame.width > 0 && frame.height > 0);
+            assert_eq!(
+                frame.rgba.len(),
+                (frame.width as usize) * (frame.height as usize) * 4
+            );
+        } else {
+            eprintln!(
+                "[Windows-live] Running in non-interactive Session 0 (WinDisc); skipping interactive GDI BitBlt pixel assertion"
+            );
+        }
+
+        let windows =
+            list_visible_windows(&primary.id).expect("EnumWindows should succeed on Windows");
+        eprintln!(
+            "[Windows-live] visible windows on primary display: {}",
+            windows.len()
+        );
+
+        let apps = list_running_apps().expect("list_running_apps should succeed");
+        eprintln!("[Windows-live] running apps: {}", apps.len());
+
+        let inspected = inspect_target(Some((100.0, 100.0)), None)
+            .expect("WindowFromPoint inspect_target should succeed");
+        eprintln!("[Windows-live] inspect_target(100,100): {inspected:?}");
+
+        let (nx, ny) = to_abs_virtual_coords(primary.bounds.x, primary.bounds.y);
+        assert!((0..=65535).contains(&nx) && (0..=65535).contains(&ny));
+
+        // Verify real low-level hook installation & clean teardown
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let hook_handle =
+            install_input_monitor(tx).expect("WH_KEYBOARD_LL + WH_MOUSE_LL hooks should install");
+        eprintln!(
+            "[Windows-live] WH_KEYBOARD_LL/WH_MOUSE_LL monitor thread_id={}",
+            hook_handle.thread_id
+        );
+        uninstall_input_monitor(hook_handle);
+    }
 }

@@ -308,6 +308,11 @@ mod tests {
         );
 
         // Real host shell command through local manual bridge -> HostBridgeWorker -> /v1/await-shell
+        #[cfg(target_os = "windows")]
+        let test_cmd = "echo live-local-bridge-ok";
+        #[cfg(not(target_os = "windows"))]
+        let test_cmd = "printf 'live-local-bridge-ok'";
+
         let shell_resp: serde_json::Value = http
             .post(format!("{base}/v1/shell"))
             .bearer_auth(token)
@@ -315,7 +320,7 @@ mod tests {
                 "botId": "bot-live-test",
                 "scopeType": "bot",
                 "scopeId": "bot-live-test",
-                "command": "printf 'live-local-bridge-ok'",
+                "command": test_cmd,
                 "timeoutMs": 5000
             }))
             .send()
@@ -342,10 +347,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(await_resp["status"], "completed");
-        assert_eq!(await_resp["stdout"], "live-local-bridge-ok");
+        assert_eq!(
+            await_resp["stdout"].as_str().map(str::trim),
+            Some("live-local-bridge-ok")
+        );
         eprintln!(
-            "[macOS-live] local manual bridge /v1/shell + /v1/await-shell ok at {base}: stdout={}",
-            await_resp["stdout"]
+            "[host-live] local manual bridge /v1/shell + /v1/await-shell ok at {base}: stdout={:?}",
+            await_resp["stdout"].as_str().map(str::trim)
         );
 
         cancel.cancel();
