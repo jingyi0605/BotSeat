@@ -587,6 +587,7 @@ pub async fn build_panel_bot_detail(
     let approvals: Vec<Value> = approval_rows
         .iter()
         .map(|r| -> Result<Value, sqlx::Error> {
+            let kind: String = r.try_get("kind")?;
             let payload: Value = r.try_get("request_payload")?;
             let raw_title = payload
                 .get("title")
@@ -598,15 +599,33 @@ pub async fn build_panel_bot_detail(
                 .or_else(|| payload.get("detail"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            Ok(json!({
+            let mut item = json!({
                 "id": r.try_get::<Uuid, _>("id")?,
-                "kind": r.try_get::<String, _>("kind")?,
+                "kind": kind,
                 "status": r.try_get::<String, _>("status")?,
                 "title": mask_line(raw_title, MAX_TITLE_CHARS, &known),
                 "preview": mask_line(raw_preview, MAX_DETAIL_CHARS, &known),
                 "createdAt": r.try_get::<DateTime<Utc>, _>("created_at")?,
                 "expiresAt": r.try_get::<Option<DateTime<Utc>>, _>("expires_at")?,
-            }))
+            });
+            if kind == "imessage_send" {
+                if let Some(recipient) = payload.get("recipient").and_then(Value::as_str) {
+                    item["recipient"] = json!(mask_line(recipient, MAX_DETAIL_CHARS, &known));
+                }
+                if let Some(machine) = payload.get("machineLabel").and_then(Value::as_str) {
+                    item["detail"] = json!(mask_line(machine, MAX_DETAIL_CHARS, &known));
+                }
+                if let Some(body) = payload.get("preview").and_then(Value::as_str) {
+                    item["bodyPreview"] = json!(mask_line(body, 600, &known));
+                }
+                if let Some(mid) = payload.get("messageId") {
+                    item["messageId"] = mid.clone();
+                }
+                if let Some(cid) = payload.get("channelId") {
+                    item["channelId"] = cid.clone();
+                }
+            }
+            Ok(item)
         })
         .collect::<Result<_, _>>()?;
 
@@ -932,6 +951,71 @@ pub async fn decide_panel_approval(
                 "Approval does not belong to the current user",
             ));
         }
+    }
+
+    // Specialize `imessage_send` approvals so panel Approve/Reject executes real Mac delivery or discard
+    let imessage_row = sqlx::query(
+        r#"
+        SELECT kind, status, message_id
+        FROM approval_requests
+        WHERE id = $1
+        "#,
+    )
+    .bind(approval_id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    if let Some(row) = imessage_row
+        && row.try_get::<String, _>("kind")? == "imessage_send"
+        && let Some(msg_id) = row.try_get::<Option<Uuid>, _>("message_id")?
+    {
+        let prior_status: String = row.try_get("status")?;
+        let target_action = match action {
+            PanelApprovalAction::Approve => "send",
+            PanelApprovalAction::Reject => "cancel",
+        };
+        if (action == PanelApprovalAction::Approve
+            && matches!(prior_status.as_str(), "approved" | "consumed"))
+            || (action == PanelApprovalAction::Reject && prior_status == "denied")
+        {
+            return Ok(json!({
+                "id": approval_id,
+                "kind": "imessage_send",
+                "action": action.as_str(),
+                "status": prior_status,
+                "pending": false,
+                "idempotent": true,
+            }));
+        }
+        let mutated = crate::host_bridge::messages_send::mutate_imessage_send_core(
+            state,
+            auth,
+            msg_id,
+            target_action,
+        )
+        .await?;
+        let card_state = mutated
+            .get("message")
+            .and_then(|m| m.get("metadata"))
+            .and_then(|md| md.get("cardState"))
+            .and_then(Value::as_str)
+            .unwrap_or("pending");
+        let still_pending = card_state == "pending";
+        let resolved_status = match card_state {
+            "sent" => "consumed",
+            "dismissed" => "denied",
+            "pending" => "pending",
+            other => other,
+        };
+        return Ok(json!({
+            "id": approval_id,
+            "kind": "imessage_send",
+            "action": action.as_str(),
+            "status": resolved_status,
+            "pending": still_pending,
+            "idempotent": false,
+            "message": mutated.get("message"),
+        }));
     }
 
     let decision = state

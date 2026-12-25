@@ -39,6 +39,7 @@ pub const BASE_PARENT_ONLY_TOOLS: &[&str] = &[
     "GetPlugin",
     "GetMcpServerStatus",
     "DraftExternalMessage",
+    "SendIMessage",
     "Task",
     "CheckSubagent",
     "MessageSubagent",

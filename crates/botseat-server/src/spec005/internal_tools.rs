@@ -4054,6 +4054,15 @@ pub async fn post_internal_tool_call(
                             .unwrap_or("off")
                             .to_owned()
                     };
+                let messages = if m.device_kind != botseat_core::enums::HostDeviceKind::Desktop {
+                    "unsupported".to_owned()
+                } else {
+                    caps.messages()
+                        .as_ref()
+                        .map(botseat_core::host_bridge::HostMessagesCapability::effective_status)
+                        .unwrap_or("unsupported")
+                        .to_owned()
+                };
                 let grants = repo.list_active_grants_for_machine(m.id).await?;
                 let has_history = repo.has_any_grant_for_machine(m.id).await?;
                 let matching =
@@ -4079,6 +4088,7 @@ pub async fn post_internal_tool_call(
                     "online": effective_online,
                     "connected": effective_online,
                     "screen": screen,
+                    "messages": messages,
                     "allowHostShell": matching(&|g| g.allow_host_shell),
                     "allowFileTransfer": matching(&|g| g.allow_file_transfer),
                     "allowBrowserEgress": matching(&|g| g.allow_browser_egress),
@@ -5164,6 +5174,58 @@ pub async fn post_internal_tool_call(
             let parsed: Value =
                 serde_json::from_slice(&relay_resp.body).unwrap_or_else(|_| json!({}));
             Ok(Json(json!({ "ok": true, "result": parsed })))
+        }
+
+        "FindIMessageChats"
+        | "ChatItems"
+        | "SearchIMessages"
+        | "IMessageActivity"
+        | "FetchIMessageAttachment"
+        | "CheckIMessagePermissions"
+        | "FindContacts" => {
+            let explicit_mid = req
+                .arguments
+                .get("machineId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok());
+            let machine =
+                crate::host_bridge::messages_send::select_and_authorize_messages_machine(
+                    &state,
+                    &bot,
+                    explicit_mid,
+                    &req.tool_name,
+                )
+                .await?;
+            let call_id = format!("msg-{}", new_uuid_v7().simple());
+            let result = crate::host_bridge::messages_send::forward_messages_capability(
+                &state,
+                &machine,
+                bot.id,
+                &req.tool_name,
+                call_id,
+                req.arguments.clone(),
+                std::time::Duration::from_secs(60),
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": result })))
+        }
+
+        "SendIMessage" => {
+            if is_background_automation_origin(effective_origin.as_deref()) {
+                return Err(ApiError::forbidden(
+                    "imessage_send_background_forbidden",
+                    "Background routines cannot invoke SendIMessage directly; call WakeParent instead.",
+                ));
+            }
+            let result = crate::host_bridge::messages_send::create_imessage_send(
+                &state,
+                &bot,
+                effective_channel_id,
+                req.run_id,
+                &req.arguments,
+            )
+            .await?;
+            Ok(Json(json!({ "ok": true, "result": result })))
         }
 
         "UpdateComputerNetworkPolicy" => {

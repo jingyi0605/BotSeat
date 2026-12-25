@@ -397,7 +397,39 @@ export type ChatInteractiveCard =
       argumentsPreview?: string | null;
       cardState: "pending" | "approved" | "rejected" | "failed";
       isStorageWrite?: boolean;
+    }
+  | {
+      kind: "imessage_send";
+      cardId: string;
+      approvalId?: string | null;
+      cardState: "pending" | "sending" | "sent" | "failed" | "unknown" | "dismissed";
+      text: string;
+      to?: string | null;
+      chatId?: string | null;
+      service?: string | null;
+      recipientName?: string | null;
+      recipientLabel: string;
+      machineId?: string | null;
+      machineLabel: string;
+      allowable: boolean;
+      attachments: Array<{ assetId: string; fileName: string; byteSize: number }>;
+      allowedRecipient?: string | null;
+      sentUnder?: boolean;
+      sendError?: string | null;
     };
+
+export interface MessagesAllowedRecipientView {
+  recipient: string;
+  recipientName?: string | null;
+}
+
+export interface MachineMessagesSettingsView {
+  machineId: string;
+  messagesSupported: boolean;
+  messagesEnabled: boolean;
+  sendWithoutAsking: boolean;
+  allowedRecipients: MessagesAllowedRecipientView[];
+}
 
 /** Display snapshot of a quoted message (sender + short excerpt). */
 export interface ReplyQuoteSnapshot {

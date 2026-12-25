@@ -400,6 +400,67 @@ export function mapMetadataToInteractiveCard(
     };
   }
 
+  if (metaType === "imessage-send") {
+    const rawIm = asOptionalRecord(meta.imessage);
+    const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
+    const validStates: ReadonlySet<string> = new Set([
+      "pending",
+      "sending",
+      "sent",
+      "failed",
+      "unknown",
+      "dismissed",
+    ]);
+    const cardState = (validStates.has(rawState) ? rawState : "pending") as
+      | "pending"
+      | "sending"
+      | "sent"
+      | "failed"
+      | "unknown"
+      | "dismissed";
+    const to = typeof rawIm?.to === "string" ? rawIm.to : null;
+    const recipientName =
+      typeof rawIm?.recipientName === "string" && rawIm.recipientName
+        ? rawIm.recipientName
+        : null;
+    const recipientLabel =
+      typeof rawIm?.recipientLabel === "string" && rawIm.recipientLabel
+        ? rawIm.recipientLabel
+        : recipientName ?? to ?? "Group chat";
+    const rawAtts = Array.isArray(rawIm?.attachments) ? rawIm.attachments : [];
+    const attachments = rawAtts
+      .map((a) => asOptionalRecord(a))
+      .filter((a): a is Record<string, unknown> => Boolean(a))
+      .map((a) => ({
+        assetId: typeof a.assetId === "string" ? a.assetId : "",
+        fileName: typeof a.fileName === "string" ? a.fileName : "attachment",
+        byteSize: typeof a.byteSize === "number" ? a.byteSize : 0,
+      }));
+    return {
+      kind: "imessage_send",
+      cardId: messageId,
+      approvalId: typeof meta.approvalId === "string" ? meta.approvalId : null,
+      cardState,
+      text: typeof rawIm?.text === "string" ? rawIm.text : "",
+      to,
+      chatId: typeof rawIm?.chatId === "string" ? rawIm.chatId : null,
+      service: typeof rawIm?.service === "string" ? rawIm.service : null,
+      recipientName,
+      recipientLabel,
+      machineId: typeof rawIm?.machineId === "string" ? rawIm.machineId : null,
+      machineLabel:
+        typeof rawIm?.machineLabel === "string" && rawIm.machineLabel
+          ? rawIm.machineLabel
+          : "Mac",
+      allowable: rawIm?.allowable === true,
+      attachments,
+      allowedRecipient:
+        typeof meta.allowedRecipient === "string" ? meta.allowedRecipient : null,
+      sentUnder: meta.sentUnder === true,
+      sendError: typeof meta.sendError === "string" ? meta.sendError : null,
+    };
+  }
+
   if (metaType === "plugin-tool-write") {
     const rawState = typeof meta.cardState === "string" ? meta.cardState : "pending";
     const cardState =
@@ -578,6 +639,16 @@ export interface WorkspaceApi {
     action: "save" | "send" | "cancel" | "refresh" | "approval",
     draft?: ExternalDraftContent,
   ): Promise<{ detail: ChannelDetailSnapshot; cardState?: ExternalDraftCardState }>;
+  actOnIMessageSend?(
+    channelId: string,
+    messageId: string,
+    action: "send" | "allow" | "cancel" | "refresh",
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: string; sendError?: string | null }>;
+  getMachineMessagesSettings?(machineId: string): Promise<import("./types").MachineMessagesSettingsView>;
+  updateMachineMessagesSettings?(
+    machineId: string,
+    patch: { sendWithoutAsking?: boolean; removeRecipient?: string },
+  ): Promise<import("./types").MachineMessagesSettingsView>;
   submitChannelSecret(
     channelId: string,
     messageId: string,
@@ -1853,6 +1924,47 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     );
     const detail = await this.getChannelDetail(channelId);
     return { detail, cardState: resp?.cardState };
+  }
+
+  async actOnIMessageSend(
+    channelId: string,
+    messageId: string,
+    action: "send" | "allow" | "cancel" | "refresh",
+  ): Promise<{ detail: ChannelDetailSnapshot; cardState?: string; sendError?: string | null }> {
+    const resp = await this.request<{
+      message?: { metadata?: Record<string, unknown> };
+    }>(`/api/v0/channel-messages/${encodeURIComponent(messageId)}/imessage-send`, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+    const detail = await this.getChannelDetail(channelId);
+    const meta = resp?.message?.metadata;
+    return {
+      detail,
+      cardState: typeof meta?.cardState === "string" ? meta.cardState : undefined,
+      sendError: typeof meta?.sendError === "string" ? meta.sendError : null,
+    };
+  }
+
+  async getMachineMessagesSettings(
+    machineId: string,
+  ): Promise<import("./types").MachineMessagesSettingsView> {
+    return this.request<import("./types").MachineMessagesSettingsView>(
+      `/api/v0/machines/${encodeURIComponent(machineId)}/messages`,
+    );
+  }
+
+  async updateMachineMessagesSettings(
+    machineId: string,
+    patch: { sendWithoutAsking?: boolean; removeRecipient?: string },
+  ): Promise<import("./types").MachineMessagesSettingsView> {
+    return this.request<import("./types").MachineMessagesSettingsView>(
+      `/api/v0/machines/${encodeURIComponent(machineId)}/messages`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
   }
 
   async submitChannelSecret(

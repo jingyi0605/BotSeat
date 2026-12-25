@@ -424,6 +424,14 @@ export interface BrowserNetworkSharingView {
   lastError: string | null;
 }
 
+export type HostMessagesGrantState = "granted" | "denied" | "notAsked" | "unknown";
+
+export interface HostMessagesPermissionsView {
+  fullDiskAccess: boolean;
+  automation: HostMessagesGrantState;
+  contacts: HostMessagesGrantState;
+}
+
 export interface DesktopHostBridgeStatusView {
   machineId: string;
   label: string;
@@ -437,6 +445,9 @@ export interface DesktopHostBridgeStatusView {
     screenRecording: boolean;
     accessibility: boolean;
   };
+  messagesSupported?: boolean;
+  messagesEnabled?: boolean;
+  messagesPermissions?: HostMessagesPermissionsView;
   browserNetwork: BrowserNetworkSharingView;
 }
 
@@ -701,6 +712,12 @@ export interface HostBridge {
   requestHostScreenPermission?(
     permission: "screenRecording" | "accessibility",
   ): Promise<DesktopHostBridgeStatusView | null>;
+  // Spec 013.2 — macOS Messages & Contacts host bridge
+  setHostMessagesEnabled?(enabled: boolean): Promise<DesktopHostBridgeStatusView | null>;
+  getHostMessagesPermissions?(): Promise<HostMessagesPermissionsView | null>;
+  requestHostMessagesPermission?(
+    grant: "fullDiskAccess" | "automation" | "contacts",
+  ): Promise<HostMessagesPermissionsView | null>;
   // Spec 012.1 — OS settings deep links, BotDock Accessibility trust, Fn dictation, location
   openSystemSettings?(pane: SystemSettingsPane): Promise<void>;
   accessibilityStatus?(): Promise<AccessibilityStatusView | null>;
@@ -1628,6 +1645,23 @@ export const hostBridge: HostBridge = {
   ): Promise<DesktopHostBridgeStatusView | null> {
     if (!isTauriDesktop()) return null;
     return invoke<DesktopHostBridgeStatusView>("host_screen_request_permission", { permission });
+  },
+
+  async setHostMessagesEnabled(enabled: boolean): Promise<DesktopHostBridgeStatusView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<DesktopHostBridgeStatusView>("host_messages_set_enabled", { enabled });
+  },
+
+  async getHostMessagesPermissions(): Promise<HostMessagesPermissionsView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<HostMessagesPermissionsView>("host_messages_permissions");
+  },
+
+  async requestHostMessagesPermission(
+    grant: "fullDiskAccess" | "automation" | "contacts",
+  ): Promise<HostMessagesPermissionsView | null> {
+    if (!isTauriDesktop()) return null;
+    return invoke<HostMessagesPermissionsView>("host_messages_request_permission", { grant });
   },
 
   async openSystemSettings(pane: SystemSettingsPane): Promise<void> {

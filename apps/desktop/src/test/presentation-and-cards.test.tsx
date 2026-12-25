@@ -312,4 +312,84 @@ describe("Spec 016 Tasks 6.1 & 6.2 — Real server metadata mapping & typed card
     fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
     expect(onDraftAct).toHaveBeenCalledWith("refresh");
   });
+
+  it("maps and renders imessage-send approval cards for 1:1, group, and unknown states", async () => {
+    const imCard = mapMetadataToInteractiveCard({
+      type: "imessage-send",
+      cardState: "pending",
+      approvalId: "appr-im-1",
+      imessage: {
+        text: "Running 10 minutes late!",
+        to: "+14155550134",
+        recipientName: "Maya Chen",
+        recipientLabel: "Maya Chen",
+        machineId: "mac-1",
+        machineLabel: "Studio Mac",
+        allowable: true,
+        attachments: [{ assetId: "abc", fileName: "map.png", byteSize: 1024 }],
+      },
+    }, "m-im", "bot", "bot-1");
+    expect(imCard?.kind).toBe("imessage_send");
+    const onIMessageAct = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(
+      <ChatCardRenderer
+        locale="en-US"
+        card={imCard!}
+        onActOnIMessageSend={onIMessageAct}
+      />,
+    );
+    expect(screen.getByTestId("card-imessage-send")).toHaveAttribute("data-card-state", "pending");
+    expect(screen.getByTestId("imessage-allow-btn")).toHaveTextContent("Always allow Maya Chen");
+    fireEvent.click(screen.getByTestId("imessage-allow-btn"));
+    await waitFor(() => {
+      expect(onIMessageAct).toHaveBeenCalledWith("allow");
+    });
+
+    // Group chat imessage-send hides "Always allow"
+    const groupImCard = mapMetadataToInteractiveCard({
+      type: "imessage-send",
+      cardState: "pending",
+      imessage: {
+        text: "See you all at 7!",
+        chatId: "any;+;chat123",
+        recipientLabel: "Group chat",
+        machineLabel: "Studio Mac",
+        allowable: false,
+      },
+    }, "m-im-group", "bot", "bot-1");
+    rerender(
+      <ChatCardRenderer
+        locale="en-US"
+        card={groupImCard!}
+        onActOnIMessageSend={onIMessageAct}
+      />,
+    );
+    expect(screen.queryByTestId("imessage-allow-btn")).toBeNull();
+    fireEvent.click(screen.getByTestId("imessage-cancel-btn"));
+    await waitFor(() => {
+      expect(onIMessageAct).toHaveBeenCalledWith("cancel");
+    });
+
+    // Unknown state shows refresh-only bar, zero Send button
+    const unknownImCard = mapMetadataToInteractiveCard({
+      type: "imessage-send",
+      cardState: "unknown",
+      imessage: {
+        text: "Check in",
+        to: "+14155550134",
+        recipientLabel: "Maya Chen",
+        machineLabel: "Studio Mac",
+        allowable: true,
+      },
+    }, "m-im-unk", "bot", "bot-1");
+    rerender(
+      <ChatCardRenderer
+        locale="en-US"
+        card={unknownImCard!}
+        onActOnIMessageSend={onIMessageAct}
+      />,
+    );
+    expect(screen.getByTestId("imessage-refresh-only-bar")).toBeInTheDocument();
+    expect(screen.queryByTestId("imessage-send-btn")).toBeNull();
+  });
 });

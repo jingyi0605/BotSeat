@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::CoreError;
+use crate::host_bridge::messages::{HostContactsCapability, HostMessagesCapability};
 
 pub const FINGERPRINT_NAMESPACE: &str = "botseat:host-machine:fingerprint:v1";
 pub const MACHINE_ID_NAMESPACE: &str = "botseat:host-machine:id:v1";
@@ -165,9 +166,9 @@ impl HostScreenCapability {
 
 /// Canonical JSONB structure for `host_machines.capabilities` (`Spec 002` table 75).
 ///
-/// Explicitly preserves `extensions` and flattened unknown keys so deferred capabilities
-/// (`FP-093` iMessage / `FP-094` Contacts or future plugins) round-trip cleanly without
-/// requiring any database schema migration.
+/// Explicitly preserves `extensions` (`messages` for `FP-093`, `contacts` for `FP-094`, and future
+/// plugins) and flattened unknown keys so capability payloads round-trip cleanly without breaking
+/// older or newer desktop hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HostMachineCapabilities {
@@ -177,6 +178,43 @@ pub struct HostMachineCapabilities {
     pub extensions: BTreeMap<String, Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl HostMachineCapabilities {
+    pub const MESSAGES_EXTENSION_KEY: &'static str = "messages";
+    pub const CONTACTS_EXTENSION_KEY: &'static str = "contacts";
+
+    /// Read the typed macOS Messages capability block from `extensions["messages"]`.
+    pub fn messages(&self) -> Option<HostMessagesCapability> {
+        self.extensions
+            .get(Self::MESSAGES_EXTENSION_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    /// Persist a typed macOS Messages capability block into `extensions["messages"]`
+    /// and mirror Contacts readiness into `extensions["contacts"]`.
+    pub fn set_messages(&mut self, cap: HostMessagesCapability) {
+        let contacts = HostContactsCapability {
+            supported: cap.supported,
+            enabled: cap.enabled,
+            permission: cap.permissions.contacts,
+        };
+        if let Ok(val) = serde_json::to_value(&cap) {
+            self.extensions
+                .insert(Self::MESSAGES_EXTENSION_KEY.to_owned(), val);
+        }
+        if let Ok(val) = serde_json::to_value(&contacts) {
+            self.extensions
+                .insert(Self::CONTACTS_EXTENSION_KEY.to_owned(), val);
+        }
+    }
+
+    /// Read the typed macOS Contacts capability block from `extensions["contacts"]`.
+    pub fn contacts(&self) -> Option<HostContactsCapability> {
+        self.extensions
+            .get(Self::CONTACTS_EXTENSION_KEY)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
 }
 
 /// Cleanup mode for `POST /api/v0/machines/cleanup`.
@@ -205,7 +243,7 @@ pub fn validate_host_bridge_path(method: &str, path: &str) -> Result<(), CoreErr
     let m = method.to_ascii_uppercase();
     let clean_path = path.split('?').next().unwrap_or(path);
     let allowed = match (m.as_str(), clean_path) {
-        ("GET", "/health") => true,
+        ("GET", "/health" | "/v1/imessage/permissions") => true,
         (
             "POST",
             "/v1/machines"
@@ -223,7 +261,15 @@ pub fn validate_host_bridge_path(method: &str, path: &str) -> Result<(), CoreErr
             | "/v1/storage/delete"
             | "/v1/screen/voice-session"
             | "/v1/screen/sync-frame"
-            | "/v1/screen/ax-list",
+            | "/v1/screen/ax-list"
+            | "/v1/imessage/permissions"
+            | "/v1/imessage/chats"
+            | "/v1/imessage/items"
+            | "/v1/imessage/search"
+            | "/v1/imessage/activity"
+            | "/v1/imessage/attachment"
+            | "/v1/imessage/send"
+            | "/v1/contacts/find",
         ) => true,
         ("GET" | "PUT", p) if p.starts_with("/v1/file-transfer/") => {
             let id = &p["/v1/file-transfer/".len()..];
@@ -311,12 +357,21 @@ mod tests {
         assert!(validate_host_bridge_path("POST", "/v1/screen/voice-session").is_ok());
         assert!(validate_host_bridge_path("POST", "/v1/screen/sync-frame").is_ok());
         assert!(validate_host_bridge_path("POST", "/v1/screen/ax-list").is_ok());
+        assert!(validate_host_bridge_path("GET", "/v1/imessage/permissions").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/permissions").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/chats").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/items").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/search").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/activity").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/attachment").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/imessage/send").is_ok());
+        assert!(validate_host_bridge_path("POST", "/v1/contacts/find").is_ok());
 
         // Rejected paths
         assert!(validate_host_bridge_path("DELETE", "/v1/capabilities").is_err());
         assert!(validate_host_bridge_path("GET", "/v1/file-transfer/not-a-uuid").is_err());
-        assert!(validate_host_bridge_path("POST", "/v1/imessage/send").is_err());
-        assert!(validate_host_bridge_path("POST", "/v1/contacts/find").is_err());
+        assert!(validate_host_bridge_path("DELETE", "/v1/imessage/send").is_err());
+        assert!(validate_host_bridge_path("GET", "/v1/contacts/find").is_err());
         assert!(validate_host_bridge_path("GET", "/etc/passwd").is_err());
     }
 }

@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use botseat_core::enums::HostDeviceKind;
 use botseat_core::host_bridge::{
-    DEFAULT_STREAM_WINDOW, HostScreenCapability, HostScreenPermissions, ScreenSessionState,
+    DEFAULT_STREAM_WINDOW, HostMessagesCapability, HostMessagesPermissions, HostScreenCapability,
+    HostScreenPermissions, ScreenSessionState,
 };
 use botseat_host_bridge::browser_network::{
     BrowserNetworkProviderConfig, BrowserNetworkProviderEngine, DesktopNetworkWatcher,
@@ -30,8 +31,8 @@ use botseat_host_bridge::screen::{
 };
 use botseat_host_bridge::{
     HostBridgeDispatcher, HostBridgeWorker, HostCapabilityHandler, IdentityResolveOptions,
-    MachineEnrollmentClient, NativeActionReceipts, ResolvedMachineIdentity,
-    SystemHardwareIdProvider, resolve_or_persist_machine_identity,
+    MacMessagesCapabilityHandler, MachineEnrollmentClient, NativeActionReceipts,
+    ResolvedMachineIdentity, SystemHardwareIdProvider, resolve_or_persist_machine_identity,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -83,6 +84,9 @@ pub struct DesktopHostBridgeStatusView {
     pub screen_enabled: bool,
     pub screen_session_state: String,
     pub screen_permissions: ScreenPermissionsView,
+    pub messages_supported: bool,
+    pub messages_enabled: bool,
+    pub messages_permissions: HostMessagesPermissions,
     pub browser_network: BrowserNetworkSharingView,
 }
 
@@ -133,6 +137,8 @@ pub struct DesktopHostBridgeManager {
     screen_platform: Arc<DesktopHostScreenPlatform>,
     screen_controller: Arc<ScreenController>,
     screen_cap_slot: Arc<RwLock<Option<HostScreenCapability>>>,
+    messages_handler: Arc<MacMessagesCapabilityHandler>,
+    messages_cap_slot: Arc<RwLock<Option<HostMessagesCapability>>>,
     state: Arc<Mutex<ManagerState>>,
 }
 
@@ -184,10 +190,33 @@ impl DesktopHostBridgeManager {
         );
         screen_platform.attach_controller(&screen_controller);
 
-        let initial_screen_enabled = prefs.get().host_screen_enabled;
+        let initial_prefs = prefs.get();
+        let initial_screen_enabled = initial_prefs.host_screen_enabled;
+        let initial_messages_enabled = initial_prefs.host_messages_enabled;
+        let bundle_id = app.config().identifier.clone();
+        let mut bundle_ids = vec![bundle_id];
+        if !bundle_ids.iter().any(|b| b == "com.botseat.desktop") {
+            bundle_ids.push("com.botseat.desktop".to_owned());
+        }
+        let messages_handler = Arc::new(MacMessagesCapabilityHandler::system_default(
+            initial_messages_enabled,
+            bundle_ids,
+            Some(Arc::clone(&receipts)),
+        ));
+        let messages_cap_slot = Arc::new(RwLock::new(Some(HostMessagesCapability {
+            supported: messages_handler.is_platform_supported(),
+            enabled: messages_handler.is_enabled(),
+            permissions: Default::default(),
+        })));
         let ctrl_init = Arc::clone(&screen_controller);
+        let msg_init = Arc::clone(&messages_handler);
+        let msg_slot_init = Arc::clone(&messages_cap_slot);
         tauri::async_runtime::spawn(async move {
             ctrl_init.set_screen_enabled(initial_screen_enabled).await;
+            let snap = msg_init
+                .capability_snapshot(&CancellationToken::new())
+                .await;
+            *msg_slot_init.write().await = Some(snap);
         });
 
         let manager = Self {
@@ -199,6 +228,8 @@ impl DesktopHostBridgeManager {
             screen_platform,
             screen_controller,
             screen_cap_slot: Arc::new(RwLock::new(None)),
+            messages_handler,
+            messages_cap_slot,
             state: Arc::new(Mutex::new(ManagerState {
                 generation: 0,
                 session: None,
@@ -291,6 +322,10 @@ impl DesktopHostBridgeManager {
             dispatcher.register_capability("HostScreen", screen_handler);
         }
 
+        // Register all 8 macOS Messages/Contacts tools (+ SendIMessageWithAttachments).
+        // On non-macOS platforms the handler explicitly returns `messages_platform_unsupported`.
+        self.messages_handler.register_all(&mut dispatcher);
+
         Arc::new(dispatcher)
     }
 
@@ -376,6 +411,11 @@ impl DesktopHostBridgeManager {
             .compute_screen_capability(is_enterprise, screen_enabled)
             .await;
         *self.screen_cap_slot.write().await = cap;
+        let msg_cap = self
+            .messages_handler
+            .capability_snapshot(&CancellationToken::new())
+            .await;
+        *self.messages_cap_slot.write().await = Some(msg_cap);
         self.screen_controller
             .set_screen_enabled(!is_enterprise && screen_enabled)
             .await;
@@ -386,6 +426,7 @@ impl DesktopHostBridgeManager {
             consent_store: Arc::clone(&self.consent_store),
             screen_controller: Arc::clone(&self.screen_controller),
             screen_cap_slot: Arc::clone(&self.screen_cap_slot),
+            messages_cap_slot: Arc::clone(&self.messages_cap_slot),
             dispatcher: self.build_dispatcher(is_enterprise),
             state: Arc::clone(&self.state),
         };
@@ -596,12 +637,115 @@ impl DesktopHostBridgeManager {
         }
 
         if let Some(client) = client_opt {
-            let _ = client.heartbeat(&label, cap.as_ref()).await;
+            let msg_snap = self.messages_cap_slot.read().await.clone();
+            let _ = client
+                .heartbeat_with_capabilities(&label, cap.as_ref(), msg_snap.as_ref())
+                .await;
         }
 
         let status = self.status().await;
         self.emit_status(&status);
         Ok(status)
+    }
+
+    /// Toggle macOS Messages bridge (`FP-093`/`FP-094`) and immediately report a heartbeat.
+    pub async fn set_host_messages_enabled(
+        &self,
+        prefs: &PrefsStore,
+        enabled: bool,
+    ) -> DesktopResult<DesktopHostBridgeStatusView> {
+        if !self.messages_handler.is_platform_supported() {
+            return Err(DesktopError::invalid_input(
+                "Messages and Contacts are only supported on macOS.",
+            ));
+        }
+        let _ = prefs.update(DesktopPrefsPatch {
+            host_messages_enabled: Some(enabled),
+            ..Default::default()
+        })?;
+        self.messages_handler.set_enabled(enabled);
+        let msg_cap = self
+            .messages_handler
+            .capability_snapshot(&CancellationToken::new())
+            .await;
+        *self.messages_cap_slot.write().await = Some(msg_cap.clone());
+
+        let (client_opt, label) = {
+            let st = self.state.lock().await;
+            (
+                st.active_conn.as_ref().map(|a| a.client.clone()),
+                st.session
+                    .as_ref()
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| self.default_label.clone()),
+            )
+        };
+        if let Some(client) = client_opt {
+            let scr_snap = self.screen_cap_slot.read().await.clone();
+            let _ = client
+                .heartbeat_with_capabilities(&label, scr_snap.as_ref(), Some(&msg_cap))
+                .await;
+        }
+
+        let status = self.status().await;
+        self.emit_status(&status);
+        Ok(status)
+    }
+
+    /// Prompt-free macOS Messages/Contacts permission snapshot (`fullDiskAccess`, `automation`, `contacts`).
+    pub async fn messages_permissions(&self) -> HostMessagesPermissions {
+        let perms = self
+            .messages_handler
+            .access()
+            .permissions(Duration::ZERO, &CancellationToken::new())
+            .await;
+        let msg_cap = HostMessagesCapability {
+            supported: self.messages_handler.is_platform_supported(),
+            enabled: self.messages_handler.is_enabled(),
+            permissions: perms.clone(),
+        };
+        *self.messages_cap_slot.write().await = Some(msg_cap);
+        perms
+    }
+
+    /// Explicit user-initiated permission request or System Settings deep link for Messages grants.
+    pub async fn request_messages_permission(
+        &self,
+        grant: &str,
+    ) -> DesktopResult<HostMessagesPermissions> {
+        let perms = self
+            .messages_handler
+            .access()
+            .request_grant(grant, &CancellationToken::new())
+            .await
+            .map_err(|e| DesktopError::invalid_input(e.message().to_owned()))?;
+        let msg_cap = HostMessagesCapability {
+            supported: self.messages_handler.is_platform_supported(),
+            enabled: self.messages_handler.is_enabled(),
+            permissions: perms.clone(),
+        };
+        *self.messages_cap_slot.write().await = Some(msg_cap.clone());
+
+        let (client_opt, label) = {
+            let st = self.state.lock().await;
+            (
+                st.active_conn.as_ref().map(|a| a.client.clone()),
+                st.session
+                    .as_ref()
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| self.default_label.clone()),
+            )
+        };
+        if let Some(client) = client_opt {
+            let scr_snap = self.screen_cap_slot.read().await.clone();
+            let _ = client
+                .heartbeat_with_capabilities(&label, scr_snap.as_ref(), Some(&msg_cap))
+                .await;
+        }
+
+        let status = self.status().await;
+        self.emit_status(&status);
+        Ok(perms)
     }
 
     /// Trigger macOS TCC permission guidance and immediately push updated capabilities via heartbeat.
@@ -635,7 +779,10 @@ impl DesktopHostBridgeManager {
             .await;
         *self.screen_cap_slot.write().await = cap.clone();
         if let Some(client) = client_opt {
-            let _ = client.heartbeat(&label, cap.as_ref()).await;
+            let msg_snap = self.messages_cap_slot.read().await.clone();
+            let _ = client
+                .heartbeat_with_capabilities(&label, cap.as_ref(), msg_snap.as_ref())
+                .await;
         }
 
         let status = self.status().await;
@@ -710,6 +857,17 @@ impl DesktopHostBridgeManager {
             }
         };
 
+        let msg_snap = self
+            .messages_cap_slot
+            .read()
+            .await
+            .clone()
+            .unwrap_or(HostMessagesCapability {
+                supported: self.messages_handler.is_platform_supported(),
+                enabled: self.messages_handler.is_enabled(),
+                permissions: Default::default(),
+            });
+
         DesktopHostBridgeStatusView {
             machine_id: self.identity.machine_id.to_string(),
             label,
@@ -727,6 +885,9 @@ impl DesktopHostBridgeManager {
                 screen_recording: perms.screen_recording,
                 accessibility: perms.accessibility,
             },
+            messages_supported: msg_snap.supported,
+            messages_enabled: msg_snap.enabled,
+            messages_permissions: msg_snap.permissions,
             browser_network,
         }
     }
@@ -744,6 +905,7 @@ struct HostBridgeRunnerContext {
     consent_store: Arc<NetworkConsentStore>,
     screen_controller: Arc<ScreenController>,
     screen_cap_slot: Arc<RwLock<Option<HostScreenCapability>>>,
+    messages_cap_slot: Arc<RwLock<Option<HostMessagesCapability>>>,
     dispatcher: Arc<HostBridgeDispatcher>,
     state: Arc<Mutex<ManagerState>>,
 }
@@ -891,7 +1053,8 @@ impl HostBridgeRunnerContext {
             cfg.label.clone(),
             Arc::clone(&self.dispatcher),
         )
-        .with_screen_capability_handle(Arc::clone(&self.screen_cap_slot));
+        .with_screen_capability_handle(Arc::clone(&self.screen_cap_slot))
+        .with_messages_capability_handle(Arc::clone(&self.messages_cap_slot));
 
         if !cfg.is_enterprise {
             worker = worker.with_screen_controller(Arc::clone(&self.screen_controller));
@@ -1090,6 +1253,36 @@ pub async fn host_screen_request_permission(
 ) -> DesktopResult<DesktopHostBridgeStatusView> {
     ensure_main_window(&window, "host_screen_request_permission")?;
     mgr.request_host_screen_permission(&permission).await
+}
+
+#[tauri::command]
+pub async fn host_messages_set_enabled(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    prefs: State<'_, PrefsStore>,
+    enabled: bool,
+) -> DesktopResult<DesktopHostBridgeStatusView> {
+    ensure_main_window(&window, "host_messages_set_enabled")?;
+    mgr.set_host_messages_enabled(&prefs, enabled).await
+}
+
+#[tauri::command]
+pub async fn host_messages_permissions(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+) -> DesktopResult<HostMessagesPermissions> {
+    ensure_main_window(&window, "host_messages_permissions")?;
+    Ok(mgr.messages_permissions().await)
+}
+
+#[tauri::command]
+pub async fn host_messages_request_permission(
+    window: WebviewWindow,
+    mgr: State<'_, DesktopHostBridgeManager>,
+    grant: String,
+) -> DesktopResult<HostMessagesPermissions> {
+    ensure_main_window(&window, "host_messages_request_permission")?;
+    mgr.request_messages_permission(&grant).await
 }
 
 #[tauri::command]

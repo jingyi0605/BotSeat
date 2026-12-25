@@ -129,6 +129,8 @@ export function opLabelKey(
   if (/Memory|memory_/.test(tool)) return "alogOpMemory";
   if (/Todo/.test(tool)) return "alogOpTodo";
   if (tool === "Task") return "alogOpTask";
+  if (tool === "SendIMessage") return "alogOpSendToUser";
+  if (/IMessage|ChatItems|FindContacts/.test(tool)) return "alogOpReadFile";
   if (/screen/i.test(tool)) return "alogOpScreen";
   return null;
 }

@@ -1636,6 +1636,15 @@ export function ChatView({
     setLoadedDetail({ authScope, snapshot: next });
   };
 
+  const handleActOnIMessageSend = async (
+    messageId: string,
+    action: "send" | "allow" | "cancel" | "refresh",
+  ) => {
+    if (!api || !channelId || !api.actOnIMessageSend) return;
+    const { detail: next } = await api.actOnIMessageSend(channelId, messageId, action);
+    setLoadedDetail({ authScope, snapshot: next });
+  };
+
   const handleSubmitSecret = async (messageId: string, payload: SecretSubmissionPayload) => {
     if (!api || !channelId) return;
     const next = await api.submitChannelSecret(channelId, messageId, payload);
@@ -1963,6 +1972,9 @@ export function ChatView({
                       onSubmitUserForm={(values) => handleSubmitUserForm(msg.id, values)}
                       onActOnExternalDraft={(action, draft) =>
                         handleActOnExternalDraft(msg.id, action, draft)
+                      }
+                      onActOnIMessageSend={(action) =>
+                        handleActOnIMessageSend(msg.id, action)
                       }
                       onActOnPluginWrite={(action, approvalId) =>
                         handleActOnPluginWrite(action, approvalId)

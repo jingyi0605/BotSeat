@@ -289,7 +289,7 @@ pub fn build_internal_tool_plan_with_frozen(
     push_builtin("ReadTranscript");
     push_builtin("ReadAgentActivity");
 
-    // Computer & host machine bridge control (`Spec 013` / `Spec 013.1`, all Tier 3 `builtin`)
+    // Computer & host machine bridge control (`Spec 013` / `Spec 013.1` / `Spec 013.2`, all Tier 3 `builtin`)
     push_builtin("ListMachines");
     push_builtin("CopyToBox");
     push_builtin("CopyFromBox");
@@ -300,6 +300,21 @@ pub fn build_internal_tool_plan_with_frozen(
     if has_channel {
         push_builtin("request_box_help");
         push_builtin("UpdateComputerNetworkPolicy");
+    }
+    // macOS Messages (`FP-093`) & Contacts (`FP-094`) Tier 3 `builtin` tools
+    push_builtin("CheckIMessagePermissions");
+    push_builtin("FindContacts");
+    push_builtin("SendIMessage");
+    for untrusted_name in [
+        "FindIMessageChats",
+        "ChatItems",
+        "SearchIMessages",
+        "IMessageActivity",
+        "FetchIMessageAttachment",
+    ] {
+        if !builtin_tools.iter().any(|t| t.name == untrusted_name) {
+            builtin_tools.push(contract_tool(untrusted_name, "builtin", false, true));
+        }
     }
 
     // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext)

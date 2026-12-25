@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use botseat_core::CoreError;
 use botseat_core::enums::{ApprovalKind, ApprovalStatus, HostDeviceKind};
-use botseat_core::host_bridge::MachineCleanupMode;
+use botseat_core::host_bridge::{
+    HostMachineCapabilities, MachineCleanupMode, MachineMessagesSettingsView,
+    MessagesAllowedRecipientView, normalize_messages_recipient_key,
+};
 use botseat_core::models::{ApprovalRequest, HostMachine, HostMachineGrant};
 use botseat_core::network_policy::BrowserNetworkSettings;
 use botseat_core::new_uuid_v7;
@@ -1082,6 +1085,186 @@ impl HostMachineGrantsRepo {
         .fetch_one(&self.pool)
         .await?;
         Ok(exists)
+    }
+
+    /// Read a host machine's Messages auto-send setting and allowed recipients list (`FP-093`).
+    pub async fn get_messages_settings(
+        &self,
+        machine_id: Uuid,
+    ) -> Result<Option<MachineMessagesSettingsView>, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT capabilities, messages_send_without_asking
+            FROM host_machines
+            WHERE machine_id = $1
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let caps_json: Value = row.try_get("capabilities")?;
+        let caps: HostMachineCapabilities =
+            serde_json::from_value(caps_json).unwrap_or_default();
+        let msg_cap = caps.messages().unwrap_or_default();
+        let send_without_asking: bool = row.try_get("messages_send_without_asking")?;
+
+        let rec_rows = sqlx::query(
+            r#"
+            SELECT recipient, recipient_name
+            FROM messages_allowed_recipients
+            WHERE machine_id = $1
+            ORDER BY created_at ASC, recipient ASC
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut allowed_recipients = Vec::with_capacity(rec_rows.len());
+        for rr in rec_rows {
+            allowed_recipients.push(MessagesAllowedRecipientView {
+                recipient: rr.try_get("recipient")?,
+                recipient_name: rr.try_get("recipient_name")?,
+            });
+        }
+
+        Ok(Some(MachineMessagesSettingsView {
+            machine_id,
+            messages_supported: msg_cap.supported,
+            messages_enabled: msg_cap.enabled,
+            send_without_asking,
+            allowed_recipients,
+        }))
+    }
+
+    /// Update `messages_send_without_asking` and/or remove an allowed recipient for `machine_id`.
+    pub async fn update_messages_settings(
+        &self,
+        machine_id: Uuid,
+        send_without_asking: Option<bool>,
+        remove_recipient: Option<&str>,
+    ) -> Result<Option<MachineMessagesSettingsView>, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_machines WHERE machine_id = $1)")
+                .bind(machine_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        if let Some(flag) = send_without_asking {
+            sqlx::query(
+                "UPDATE host_machines SET messages_send_without_asking = $2, updated_at = now() WHERE machine_id = $1",
+            )
+            .bind(machine_id)
+            .bind(flag)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(raw_rec) = remove_recipient {
+            let norm = normalize_messages_recipient_key(raw_rec);
+            sqlx::query(
+                "DELETE FROM messages_allowed_recipients WHERE machine_id = $1 AND (recipient = $2 OR recipient = $3)",
+            )
+            .bind(machine_id)
+            .bind(raw_rec)
+            .bind(&norm)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_messages_settings(machine_id).await
+    }
+
+    /// Return `true` when sending via `machine_id` (optionally to `recipient`) skips the approval card.
+    pub async fn is_messages_send_allowed(
+        &self,
+        machine_id: Uuid,
+        recipient: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let row = sqlx::query(
+            r#"
+            SELECT capabilities, messages_send_without_asking
+            FROM host_machines
+            WHERE machine_id = $1 AND enabled = true
+            "#,
+        )
+        .bind(machine_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let caps_json: Value = row.try_get("capabilities")?;
+        let caps: HostMachineCapabilities =
+            serde_json::from_value(caps_json).unwrap_or_default();
+        let msg_cap = caps.messages().unwrap_or_default();
+        if !msg_cap.supported || !msg_cap.enabled {
+            return Ok(false);
+        }
+        let send_without_asking: bool = row.try_get("messages_send_without_asking")?;
+        if send_without_asking {
+            return Ok(true);
+        }
+        let Some(rec) = recipient else {
+            return Ok(false);
+        };
+        let key = normalize_messages_recipient_key(rec);
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM messages_allowed_recipients WHERE machine_id = $1 AND recipient = $2)",
+        )
+        .bind(machine_id)
+        .bind(&key)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(allowed)
+    }
+
+    /// Upsert an allowed recipient handle for `machine_id`.
+    pub async fn allow_messages_recipient(
+        &self,
+        machine_id: Uuid,
+        recipient: &str,
+        recipient_name: Option<&str>,
+    ) -> Result<(), DbError> {
+        let key = normalize_messages_recipient_key(recipient);
+        sqlx::query(
+            r#"
+            INSERT INTO messages_allowed_recipients (machine_id, recipient, recipient_name)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (machine_id, recipient) DO UPDATE
+            SET recipient_name = COALESCE(EXCLUDED.recipient_name, messages_allowed_recipients.recipient_name)
+            "#,
+        )
+        .bind(machine_id)
+        .bind(&key)
+        .bind(recipient_name)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Clear all auto-send rules (`messages_send_without_asking = false` and all allowed recipients)
+    /// when a host flips its Messages toggle (`requirements.md` 需求 4.7).
+    pub async fn clear_messages_send_rules(&self, machine_id: Uuid) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE host_machines SET messages_send_without_asking = false, updated_at = now() WHERE machine_id = $1",
+        )
+        .bind(machine_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM messages_allowed_recipients WHERE machine_id = $1")
+            .bind(machine_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }
 
