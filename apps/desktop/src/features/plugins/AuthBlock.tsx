@@ -6,6 +6,7 @@ import type { WorkspaceApi } from "../../lib/api-client";
 import { formatDesktopError, type HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type { PluginConnection, PluginConnectorSummary } from "../../lib/types";
+import { usePluginToast } from "./PluginToast";
 
 export interface AuthBlockProps {
   api: WorkspaceApi | null;
@@ -61,6 +62,7 @@ export function AuthBlock({
   onChanged,
 }: AuthBlockProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
 
   const [waiting, setWaiting] = useState(connection.status === "needs_auth");
   const [desktopFlowId, setDesktopFlowId] = useState<string | null>(null);
@@ -89,10 +91,6 @@ export function AuthBlock({
   const [scope, setScope] = useState(() =>
     typeof connection.values.OAUTH_SCOPE === "string" ? connection.values.OAUTH_SCOPE : "",
   );
-  const [feedback, setFeedback] = useState<{
-    tone: "success" | "danger" | "info";
-    text: string;
-  } | null>(null);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -129,17 +127,17 @@ export function AuthBlock({
           } else {
             onConnectionUpdated({ ...connection, status: "ready", lastError: null });
           }
-          setFeedback({ tone: "success", text: t("pcConnOauthSuccess") });
+          showToast("success", t("pcConnOauthSuccess"));
           onChanged?.();
         } catch (err) {
           if (mountedRef.current) {
             setWaiting(false);
-            setFeedback({ tone: "danger", text: formatDesktopError(err) });
+            showToast("danger", formatDesktopError(err));
           }
         }
       });
     },
-    [api, connection, onChanged, onConnectionUpdated, run, t],
+    [api, connection, onChanged, onConnectionUpdated, run, showToast, t],
   );
 
   // Desktop: listen for Tauri loopback OAuth callback event (Req 4.1)
@@ -156,11 +154,11 @@ export function AuthBlock({
         void exchangeCallbackCode(stateToUse, ev.code);
       } else if (ev.error) {
         setWaiting(false);
-        setFeedback({ tone: "danger", text: ev.errorDescription || ev.error });
+        showToast("danger", ev.errorDescription || ev.error);
       }
     });
     return () => unsub();
-  }, [bridge, connection.id, desktopFlowId, exchangeCallbackCode, pendingState]);
+  }, [bridge, connection.id, desktopFlowId, exchangeCallbackCode, pendingState, showToast]);
 
   // Web: listen for same-origin `postMessage` from `/api/v0/plugin-oauth/callback` popup (P0-2)
   useEffect(() => {
@@ -189,11 +187,11 @@ export function AuthBlock({
     const cleanAuthEp = authEndpoint.trim();
     if (!cleanClientId || !cleanAuthEp) {
       setShowAdvanced(true);
-      setFeedback({ tone: "info", text: t("pcConnOauthClientIdRequired") });
+      showToast("info", t("pcConnOauthClientIdRequired"));
       return;
     }
 
-    setFeedback(null);
+    dismissToast();
     await run(connection.id, async () => {
       let startedFlowId: string | null = null;
       try {
@@ -247,7 +245,7 @@ export function AuthBlock({
         if (mountedRef.current) {
           setDesktopFlowId(null);
           setWaiting(false);
-          setFeedback({ tone: "danger", text: formatDesktopError(err) });
+          showToast("danger", formatDesktopError(err));
         }
       }
     });
@@ -270,7 +268,7 @@ export function AuthBlock({
         onChanged?.();
       } catch (err) {
         if (mountedRef.current) {
-          setFeedback({ tone: "danger", text: formatDesktopError(err) });
+          showToast("danger", formatDesktopError(err));
         }
       }
     });
@@ -282,7 +280,7 @@ export function AuthBlock({
     const raw = manualInput.trim();
     if (!raw) return;
 
-    setFeedback(null);
+    dismissToast();
     await run(connection.id, async () => {
       try {
         // Safari may copy loopback callback URLs without the `http://` prefix
@@ -306,13 +304,13 @@ export function AuthBlock({
         } else {
           onConnectionUpdated({ ...connection, status: "ready", lastError: null });
         }
-        setFeedback({ tone: "success", text: t("pcConnOauthSuccess") });
+        showToast("success", t("pcConnOauthSuccess"));
         onChanged?.();
       } catch (err) {
         if (mountedRef.current) {
           const msg = formatDesktopError(err);
           const safe = raw.length >= 3 ? msg.split(raw).join("[REDACTED]") : msg;
-          setFeedback({ tone: "danger", text: safe });
+          showToast("danger", safe);
         }
       }
     });
@@ -497,16 +495,7 @@ export function AuthBlock({
           </div>
         </form>
       )}
-
-      {feedback && (
-        <Banner
-          tone={feedback.tone}
-          onDismiss={() => setFeedback(null)}
-          dismissLabel={t("close")}
-        >
-          {feedback.text}
-        </Banner>
-      )}
+      {toastPortal}
     </div>
   );
 }

@@ -29,6 +29,7 @@ import type {
 import { AuthBlock } from "./AuthBlock";
 import { DeviceLinkBlock } from "./DeviceLinkBlock";
 import { NotificationBlock } from "./NotificationBlock";
+import { PluginToastContext, usePluginToast } from "./PluginToast";
 import { SetupForm, areRequiredFieldsConfigured } from "./SetupForm";
 import { StorageAccessBlock } from "./StorageAccessBlock";
 import { localizeAccountLabel, localizeSetupInstructions } from "./setupLocale";
@@ -175,25 +176,20 @@ export function ConnectionPanel({
     [isControlled, onSelectConnection],
   );
 
-  const [feedbackById, setFeedbackById] = useState<
-    Record<string, { tone: "success" | "danger" | "info"; text: string }>
-  >({});
+  const { showToast, dismissToast, toastPortal, contextValue } = usePluginToast(locale);
   const [confirmDisconnectId, setConfirmDisconnectId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [addingAccount, setAddingAccount] = useState(false);
   const [newAccountLabel, setNewAccountLabel] = useState("");
   const [accountActionBusy, setAccountActionBusy] = useState(false);
-  const [accountError, setAccountError] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
 
   useEffect(() => {
-    setFeedbackById({});
     setConfirmDisconnectId(null);
     setConfirmDeleteId(null);
     setAddingAccount(false);
     setNewAccountLabel("");
-    setAccountError(null);
     setRenamingId(null);
     setRenameDraft("");
     if (!isControlled) {
@@ -231,10 +227,6 @@ export function ConnectionPanel({
     return () => window.clearTimeout(timer);
   }, [confirmDeleteId]);
 
-  const setFeedback = (id: string, tone: "success" | "danger" | "info", text: string) => {
-    setFeedbackById((prev) => ({ ...prev, [id]: { tone, text } }));
-  };
-
   const handleSave = (connId: string) => async (req: ConfigureConnectionRequest) => {
     if (!api?.savePluginConnectionConfiguration) return;
     await run(connId, async () => {
@@ -264,22 +256,18 @@ export function ConnectionPanel({
       : api?.connectPluginConnection;
     if (!fn) return;
     void run(conn.id, async () => {
-      setFeedbackById((prev) => {
-        const copy = { ...prev };
-        delete copy[conn.id];
-        return copy;
-      });
+      dismissToast();
       try {
         const updated = await fn.call(api, conn.id);
         mergeConnection(updated);
         if (updated.status === "ready") {
-          setFeedback(conn.id, "success", t("pcConnConnected"));
+          showToast("success", t("pcConnConnected"));
         } else if (updated.lastError) {
-          setFeedback(conn.id, "danger", updated.lastError);
+          showToast("danger", updated.lastError);
         }
         onChanged?.();
       } catch (err) {
-        setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     });
   };
@@ -295,10 +283,10 @@ export function ConnectionPanel({
       try {
         const updated = await api.disconnectPluginConnection!(conn.id);
         mergeConnection(updated);
-        setFeedback(conn.id, "info", t("pcConnDisconnected"));
+        showToast("info", t("pcConnDisconnected"));
         onChanged?.();
       } catch (err) {
-        setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     });
   };
@@ -313,12 +301,12 @@ export function ConnectionPanel({
           onChanged?.();
         }
         if (res.ok) {
-          setFeedback(conn.id, "success", res.message || t("pcConnTestOk"));
+          showToast("success", res.message || t("pcConnTestOk"));
         } else {
-          setFeedback(conn.id, "danger", res.message || t("pcConnTestFailed"));
+          showToast("danger", res.message || t("pcConnTestFailed"));
         }
       } catch (err) {
-        setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     });
   };
@@ -335,10 +323,10 @@ export function ConnectionPanel({
         const updated = await api.renamePluginConnectionAccount!(conn.id, trimmed);
         mergeConnection(updated);
         setRenamingId(null);
-        setFeedback(conn.id, "success", t("pcConnAccountRenamed"));
+        showToast("success", t("pcConnAccountRenamed"));
         onChanged?.();
       } catch (err) {
-        setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     });
   };
@@ -348,7 +336,7 @@ export function ConnectionPanel({
     if (!api || readonly || accountActionBusy) return;
     const label = newAccountLabel.trim() || `${plugin.name} #${connections.length + 1}`;
     setAccountActionBusy(true);
-    setAccountError(null);
+    dismissToast();
     try {
       if (connections.length > 0 && api.createPluginConnectionAccount) {
         const created = await api.createPluginConnectionAccount(connections[0].id, label);
@@ -370,7 +358,7 @@ export function ConnectionPanel({
       setAddingAccount(false);
       onChanged?.();
     } catch (err) {
-      setAccountError(err instanceof Error ? err.message : String(err));
+      showToast("danger", err instanceof Error ? err.message : String(err));
     } finally {
       setAccountActionBusy(false);
     }
@@ -392,7 +380,7 @@ export function ConnectionPanel({
         }
         onChanged?.();
       } catch (err) {
-        setFeedback(conn.id, "danger", err instanceof Error ? err.message : String(err));
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     });
   };
@@ -417,7 +405,6 @@ export function ConnectionPanel({
     );
     const badge = statusBadge(conn.status, locale);
     const isBusy = Boolean(busyById[conn.id]);
-    const feedback = feedbackById[conn.id];
     const configuredOk = areRequiredFieldsConfigured(
       setupFields,
       conn.values,
@@ -431,6 +418,7 @@ export function ConnectionPanel({
       `${t("pcConnAccountDefaultLabel")} ${index + 1}`;
 
     return (
+      <PluginToastContext.Provider value={contextValue}>
       <section
         ref={sectionRef}
         className="bs-plugin-account-detail-page"
@@ -555,22 +543,6 @@ export function ConnectionPanel({
           )}
 
           {conn.lastError && <Banner tone="danger">{conn.lastError}</Banner>}
-
-          {feedback && (
-            <Banner
-              tone={feedback.tone}
-              onDismiss={() =>
-                setFeedbackById((prev) => {
-                  const copy = { ...prev };
-                  delete copy[conn.id];
-                  return copy;
-                })
-              }
-              dismissLabel={t("close")}
-            >
-              {feedback.text}
-            </Banner>
-          )}
 
           {!readonly && (
             <div className="bs-plugin-conn-actions" data-testid={`lifecycle-bar-${conn.id}`}>
@@ -770,7 +742,9 @@ export function ConnectionPanel({
             />
           )}
         </div>
+        {toastPortal}
       </section>
+      </PluginToastContext.Provider>
     );
   }
 
@@ -778,6 +752,7 @@ export function ConnectionPanel({
   // LEVEL 1: Concise Instance / Account Records List
   // =========================================================================
   return (
+    <PluginToastContext.Provider value={contextValue}>
     <section
       ref={sectionRef}
       className="bs-plugin-conn-section"
@@ -811,7 +786,6 @@ export function ConnectionPanel({
             disabled={accountActionBusy}
             onClick={() => {
               setAddingAccount((v) => !v);
-              setAccountError(null);
             }}
           >
             {t("pcConnAccountAdd")}
@@ -881,7 +855,6 @@ export function ConnectionPanel({
                       e.stopPropagation();
                       setAddingAccount(false);
                       setNewAccountLabel("");
-                      setAccountError(null);
                     }
                   }}
                 />
@@ -896,13 +869,11 @@ export function ConnectionPanel({
                   onClick={() => {
                     setAddingAccount(false);
                     setNewAccountLabel("");
-                    setAccountError(null);
                   }}
                 >
                   {t("cancel")}
                 </Button>
               </div>
-              {accountError && <Banner tone="danger">{accountError}</Banner>}
             </form>
           )}
 
@@ -994,6 +965,8 @@ export function ConnectionPanel({
           })}
         </div>
       )}
+      {toastPortal}
     </section>
+    </PluginToastContext.Provider>
   );
 }

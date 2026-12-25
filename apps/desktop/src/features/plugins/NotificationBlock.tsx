@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Send } from "lucide-react";
-import { Banner, Button, Select, Switch } from "../../components/ui";
+import { Button, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { Locale } from "../../lib/theme";
@@ -9,6 +9,7 @@ import type {
   PluginNotificationMessageLevel,
   PluginNotificationSubscription,
 } from "../../lib/types";
+import { usePluginToast } from "./PluginToast";
 
 const ALL_NOTIFICATION_CATEGORIES: readonly PluginNotificationCategory[] = [
   "action",
@@ -51,12 +52,10 @@ export function NotificationBlock({
   run,
 }: NotificationBlockProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const [sub, setSub] = useState<PluginNotificationSubscription>(DEFAULT_SUB);
   const [loading, setLoading] = useState(true);
   const [sendingTest, setSendingTest] = useState(false);
-  const [feedback, setFeedback] = useState<{ tone: "success" | "danger" | "info"; text: string } | null>(
-    null,
-  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -94,7 +93,7 @@ export function NotificationBlock({
 
   const saveSubscription = async (nextSub: PluginNotificationSubscription) => {
     if (!api?.updatePluginNotificationSubscription || disabled || busy) return;
-    setFeedback(null);
+    dismissToast();
     const previous = sub;
     setSub(nextSub);
     await run(connectionId, async () => {
@@ -102,11 +101,11 @@ export function NotificationBlock({
         const saved = await api.updatePluginNotificationSubscription!(connectionId, nextSub);
         if (!mountedRef.current) return;
         setSub(saved);
-        setFeedback({ tone: "info", text: t("pcConnNotifSaved") });
+        showToast("info", t("pcConnNotifSaved"));
       } catch (err) {
         if (mountedRef.current) {
           setSub(previous);
-          setFeedback({ tone: "danger", text: err instanceof Error ? err.message : String(err) });
+          showToast("danger", err instanceof Error ? err.message : String(err));
         }
       }
     });
@@ -131,21 +130,18 @@ export function NotificationBlock({
   const handleSendTest = async () => {
     if (!api?.testPluginNotification || disabled || busy || !configured) return;
     setSendingTest(true);
-    setFeedback(null);
+    dismissToast();
     try {
       const outcome = await run(connectionId, () => api.testPluginNotification!(connectionId));
       if (!mountedRef.current) return;
       if (outcome.sent) {
-        setFeedback({ tone: "success", text: t("pcConnNotifTestOk") });
+        showToast("success", t("pcConnNotifTestOk"));
       } else {
-        setFeedback({
-          tone: "danger",
-          text: outcome.error || t("pcConnNotifTestFailed"),
-        });
+        showToast("danger", outcome.error || t("pcConnNotifTestFailed"));
       }
     } catch (err) {
       if (mountedRef.current) {
-        setFeedback({ tone: "danger", text: err instanceof Error ? err.message : String(err) });
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (mountedRef.current) setSendingTest(false);
@@ -276,16 +272,7 @@ export function NotificationBlock({
           </Button>
         </div>
       )}
-
-      {feedback && (
-        <Banner
-          tone={feedback.tone}
-          onDismiss={() => setFeedback(null)}
-          dismissLabel={t("close")}
-        >
-          {feedback.text}
-        </Banner>
-      )}
+      {toastPortal}
     </div>
   );
 }

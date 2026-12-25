@@ -4,6 +4,7 @@ import { translate } from "../../i18n";
 import type { Locale } from "../../lib/theme";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { DingTalkActionInput, DingTalkStatus } from "../../lib/types";
+import { usePluginToast } from "./PluginToast";
 
 const DEFAULT_DOMAINS = new Set(["chat", "contact", "doc", "drive", "todo"]);
 
@@ -21,6 +22,7 @@ export function DingTalkWorkspacePanel({
   onStatusChange,
 }: DingTalkWorkspacePanelProps) {
   const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const [status, setStatus] = useState<DingTalkStatus | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -93,6 +95,7 @@ export function DingTalkWorkspacePanel({
     if (busy || !api.postDingTalkWorkspaceRuntime) return;
     setBusy(true);
     setError("");
+    dismissToast();
     try {
       const next = await api.postDingTalkWorkspaceRuntime(input);
       if (mounted.current) {
@@ -101,7 +104,7 @@ export function DingTalkWorkspacePanel({
       }
     } catch (cause) {
       if (mounted.current) {
-        setError(cause instanceof Error ? cause.message : t("dtOperationFailed"));
+        showToast("danger", cause instanceof Error ? cause.message : t("dtOperationFailed"));
       }
     } finally {
       if (mounted.current) setBusy(false);
@@ -322,6 +325,7 @@ export function DingTalkWorkspacePanel({
       {operation?.status === "succeeded" && operation.kind !== "authenticate" && (
         <p className="mt-2 text-[12px] text-[var(--ink-secondary)]">{t("dtReadyNotice")}</p>
       )}
+      {toastPortal}
     </section>
   );
 }

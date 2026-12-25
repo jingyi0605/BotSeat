@@ -13,6 +13,7 @@ import type {
   StorageScope,
 } from "../../lib/types";
 import { RemoteFilePickerModal } from "../storage/RemoteFilePickerModal";
+import { usePluginToast } from "./PluginToast";
 
 export interface StorageAccessBlockProps {
   api: WorkspaceApi | null;
@@ -39,7 +40,6 @@ interface EditorState {
   allowedScopes: StorageScope[];
   requireWriteApproval: boolean;
   saving: boolean;
-  error: string | null;
 }
 
 function normalizePermissions(perms: StoragePermission[]): StoragePermission[] {
@@ -143,9 +143,9 @@ export function StorageAccessBlock({
   enterpriseLocked = false,
 }: StorageAccessBlockProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [serverLocked, setServerLocked] = useState(false);
   const [effectiveCaps, setEffectiveCaps] = useState<StorageCapabilities>(capabilities);
   const [grants, setGrants] = useState<GrantRecord[]>([]);
@@ -184,7 +184,7 @@ export function StorageAccessBlock({
 
   const openAddModal = () => {
     if (effectiveReadonly || availableBotsToAdd.length === 0) return;
-    setActionError(null);
+    dismissToast();
     setEditor({
       mode: "add",
       botId: availableBotsToAdd[0]!.id,
@@ -192,13 +192,12 @@ export function StorageAccessBlock({
       allowedScopes: [],
       requireWriteApproval: true,
       saving: false,
-      error: null,
     });
   };
 
   const openEditModal = (record: GrantRecord) => {
     if (effectiveReadonly) return;
-    setActionError(null);
+    dismissToast();
     setEditor({
       mode: "edit",
       botId: record.botId,
@@ -206,7 +205,6 @@ export function StorageAccessBlock({
       allowedScopes: [...record.allowedScopes],
       requireWriteApproval: record.requireWriteApproval,
       saving: false,
-      error: null,
     });
   };
 
@@ -228,7 +226,7 @@ export function StorageAccessBlock({
               ? effectiveCaps.write
               : effectiveCaps.delete,
       );
-      return { ...prev, permissions: normalizePermissions(supported), error: null };
+      return { ...prev, permissions: normalizePermissions(supported) };
     });
   };
 
@@ -247,7 +245,7 @@ export function StorageAccessBlock({
           set.add("list");
         }
       }
-      return { ...prev, permissions: normalizePermissions(Array.from(set)), error: null };
+      return { ...prev, permissions: normalizePermissions(Array.from(set)) };
     });
   };
 
@@ -255,11 +253,12 @@ export function StorageAccessBlock({
     if (!api?.patchStorageBotAccess || !editor || effectiveReadonly) return;
     if (!editor.botId) return;
     if (editor.permissions.length === 0) {
-      setEditor((prev) => (prev ? { ...prev, error: t("storageAccessSelectAtLeastOnePerm") } : prev));
+      showToast("danger", t("storageAccessSelectAtLeastOnePerm"));
       return;
     }
 
-    setEditor((prev) => (prev ? { ...prev, saving: true, error: null } : prev));
+    setEditor((prev) => (prev ? { ...prev, saving: true } : prev));
+    dismissToast();
     try {
       const snap = await api.patchStorageBotAccess(connection.id, editor.botId, {
         permissions: editor.permissions,
@@ -285,22 +284,15 @@ export function StorageAccessBlock({
       setEditor(null);
       setFolderPickerOpen(false);
     } catch (err) {
-      setEditor((prev) =>
-        prev
-          ? {
-              ...prev,
-              saving: false,
-              error: err instanceof Error ? err.message : t("storageAccessSaveFailed"),
-            }
-          : prev,
-      );
+      setEditor((prev) => (prev ? { ...prev, saving: false } : prev));
+      showToast("danger", err instanceof Error ? err.message : t("storageAccessSaveFailed"));
     }
   };
 
   const handleRemoveGrant = async (botId: string) => {
     if (!api?.patchStorageBotAccess || effectiveReadonly) return;
     setRemovingBotId(botId);
-    setActionError(null);
+    dismissToast();
     try {
       const snap = await api.patchStorageBotAccess(connection.id, botId, {
         permissions: [],
@@ -313,7 +305,7 @@ export function StorageAccessBlock({
         setGrants((prev) => prev.filter((r) => r.botId !== botId));
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : t("storageAccessSaveFailed"));
+      showToast("danger", err instanceof Error ? err.message : t("storageAccessSaveFailed"));
     } finally {
       setRemovingBotId(null);
     }
@@ -370,7 +362,6 @@ export function StorageAccessBlock({
       )}
 
       {loadError && <Banner tone="danger">{loadError}</Banner>}
-      {actionError && <Banner tone="danger">{actionError}</Banner>}
 
       {loading ? (
         <div className="flex items-center gap-2 py-2 text-caption text-[var(--text-secondary)]">
@@ -568,7 +559,7 @@ export function StorageAccessBlock({
                   data-testid="storage-grant-bot-select"
                   options={availableBotsToAdd.map((b) => ({ value: b.id, label: b.name }))}
                   onValueChange={(nextBotId) =>
-                    setEditor((prev) => (prev ? { ...prev, botId: nextBotId, error: null } : prev))
+                    setEditor((prev) => (prev ? { ...prev, botId: nextBotId } : prev))
                   }
                 />
               ) : (
@@ -719,8 +710,6 @@ export function StorageAccessBlock({
                 />
               </div>
             )}
-
-            {editor.error && <Banner tone="danger">{editor.error}</Banner>}
           </div>
         )}
       </Modal>
@@ -746,6 +735,7 @@ export function StorageAccessBlock({
           }}
         />
       )}
+      {toastPortal}
     </div>
   );
 }

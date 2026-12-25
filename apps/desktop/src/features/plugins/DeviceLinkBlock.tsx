@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ExternalLink, QrCode, RefreshCw, Wifi, X } from "lucide-react";
-import { Banner, Button } from "../../components/ui";
+import { Button } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
 import type { HostBridge } from "../../lib/host-bridge";
 import type { Locale } from "../../lib/theme";
 import type { PluginConnection } from "../../lib/types";
+import { usePluginToast } from "./PluginToast";
 import type { DeviceLinkNoticeKind } from "./useConnections";
 
 export interface DeviceLinkBlockProps {
@@ -57,14 +58,11 @@ export function DeviceLinkBlock({
   onChanged,
 }: DeviceLinkBlockProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
   const isDshWeb = connection.pluginKey === "dsh-web";
   const linkState = connection.deviceLink;
   const showQr = hasDeviceLink || Boolean(linkState);
 
-  const [localNotice, setLocalNotice] = useState<{
-    tone: "success" | "info" | "danger";
-    text: string;
-  } | null>(null);
   const [qrBusy, setQrBusy] = useState(false);
 
   // DSH-WEB LAN pairing state
@@ -72,15 +70,32 @@ export function DeviceLinkBlock({
     typeof connection.values.MCP_URL === "string" ? connection.values.MCP_URL : "",
   );
   const [dshCode, setDshCode] = useState<string>("");
-  const [dshFeedback, setDshFeedback] = useState<{ tone: "success" | "danger"; text: string } | null>(null);
 
   const mountedRef = useRef(true);
+  const lastNoticeRef = useRef<DeviceLinkNoticeKind | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!notice) {
+      lastNoticeRef.current = null;
+      return;
+    }
+    if (lastNoticeRef.current === notice) return;
+    if (notice === "ready") {
+      lastNoticeRef.current = notice;
+      showToast("success", t("pcConnQrSuccess"));
+      onDismissNotice?.();
+    } else if (notice === "expired" && connection.status !== "ready") {
+      lastNoticeRef.current = notice;
+      showToast("info", t("pcConnQrExpired"));
+      onDismissNotice?.();
+    }
+  }, [notice, connection.status, onDismissNotice, showToast, t]);
 
   useEffect(() => {
     if (typeof connection.values.MCP_URL === "string" && connection.values.MCP_URL) {
@@ -91,7 +106,7 @@ export function DeviceLinkBlock({
   const startSession = useCallback(async () => {
     if (!api?.pollPluginDeviceLink) return;
     setQrBusy(true);
-    setLocalNotice(null);
+    dismissToast();
     onDismissNotice?.();
     try {
       const res = await run(connection.id, () =>
@@ -99,7 +114,7 @@ export function DeviceLinkBlock({
       );
       if (!mountedRef.current) return;
       if (res.status === "ready") {
-        setLocalNotice({ tone: "success", text: t("pcConnQrSuccess") });
+        showToast("success", t("pcConnQrSuccess"));
         onConnectionUpdated({ ...connection, status: "ready", deviceLink: null, lastError: null });
         onChanged?.();
       } else if (res.deviceLink) {
@@ -108,17 +123,17 @@ export function DeviceLinkBlock({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setLocalNotice({ tone: "danger", text: err instanceof Error ? err.message : String(err) });
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (mountedRef.current) setQrBusy(false);
     }
-  }, [api, connection, onChanged, onConnectionUpdated, onDismissNotice, run, t]);
+  }, [api, connection, dismissToast, onChanged, onConnectionUpdated, onDismissNotice, run, showToast, t]);
 
   const rotateSession = useCallback(async () => {
     if (!api?.pollPluginDeviceLink) return;
     setQrBusy(true);
-    setLocalNotice(null);
+    dismissToast();
     onDismissNotice?.();
     try {
       const action = linkState?.sessionId ? "rotate" : "start";
@@ -140,17 +155,17 @@ export function DeviceLinkBlock({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setLocalNotice({ tone: "danger", text: err instanceof Error ? err.message : String(err) });
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (mountedRef.current) setQrBusy(false);
     }
-  }, [api, connection, linkState?.sessionId, onConnectionUpdated, onDismissNotice, run]);
+  }, [api, connection, dismissToast, linkState?.sessionId, onConnectionUpdated, onDismissNotice, run, showToast]);
 
   const cancelSession = useCallback(async () => {
     if (!api?.cancelPluginDeviceLink) return;
     setQrBusy(true);
-    setLocalNotice(null);
+    dismissToast();
     onDismissNotice?.();
     try {
       await run(connection.id, () => api.cancelPluginDeviceLink!(connection.id));
@@ -159,12 +174,12 @@ export function DeviceLinkBlock({
       onChanged?.();
     } catch (err) {
       if (mountedRef.current) {
-        setLocalNotice({ tone: "danger", text: err instanceof Error ? err.message : String(err) });
+        showToast("danger", err instanceof Error ? err.message : String(err));
       }
     } finally {
       if (mountedRef.current) setQrBusy(false);
     }
-  }, [api, connection, onChanged, onConnectionUpdated, onDismissNotice, run]);
+  }, [api, connection, dismissToast, onChanged, onConnectionUpdated, onDismissNotice, run, showToast]);
 
   const handleDshPair = async (e: FormEvent) => {
     e.preventDefault();
@@ -173,15 +188,15 @@ export function DeviceLinkBlock({
     try {
       const parsed = new URL(trimmedUrl);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        setDshFeedback({ tone: "danger", text: t("pcConnFieldInvalidUrl") });
+        showToast("danger", t("pcConnFieldInvalidUrl"));
         return;
       }
     } catch {
-      setDshFeedback({ tone: "danger", text: t("pcConnFieldInvalidUrl") });
+      showToast("danger", t("pcConnFieldInvalidUrl"));
       return;
     }
 
-    setDshFeedback(null);
+    dismissToast();
     const codeSnapshot = dshCode.trim();
     try {
       const res = await run(connection.id, () =>
@@ -197,28 +212,20 @@ export function DeviceLinkBlock({
       } else {
         await onRefresh();
       }
-      setDshFeedback({ tone: "success", text: t("pcConnDshPairSuccess") });
+      showToast("success", t("pcConnDshPairSuccess"));
       onChanged?.();
     } catch (err) {
       if (mountedRef.current) {
         const rawMsg = err instanceof Error ? err.message : String(err);
         const safeMsg = codeSnapshot ? rawMsg.split(codeSnapshot).join("[REDACTED]") : rawMsg;
-        setDshFeedback({ tone: "danger", text: safeMsg });
+        showToast("danger", safeMsg);
       }
     }
   };
 
   if (!showQr && !isDshWeb) {
-    return null;
+    return toastPortal;
   }
-
-  const effectiveNotice =
-    localNotice ??
-    (notice === "ready"
-      ? { tone: "success" as const, text: t("pcConnQrSuccess") }
-      : notice === "expired"
-        ? { tone: "info" as const, text: t("pcConnQrExpired") }
-        : null);
 
   return (
     <div className="bs-plugin-conn-block" data-testid={`device-link-block-${connection.id}`}>
@@ -306,8 +313,6 @@ export function DeviceLinkBlock({
               </div>
             </div>
           )}
-
-          {effectiveNotice && <Banner tone={effectiveNotice.tone}>{effectiveNotice.text}</Banner>}
         </div>
       )}
 
@@ -353,7 +358,6 @@ export function DeviceLinkBlock({
               onChange={(e) => setDshCode(e.target.value)}
             />
           </div>
-          {dshFeedback && <Banner tone={dshFeedback.tone}>{dshFeedback.text}</Banner>}
           <div className="flex justify-end">
             <Button
               type="submit"
@@ -367,6 +371,7 @@ export function DeviceLinkBlock({
           </div>
         </form>
       )}
+      {toastPortal}
     </div>
   );
 }

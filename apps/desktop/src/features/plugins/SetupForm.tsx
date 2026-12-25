@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Badge, Banner, Button } from "../../components/ui";
+import { Badge, Button } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { Locale } from "../../lib/theme";
+import { usePluginToast } from "./PluginToast";
 import { localizeSetupField } from "./setupLocale";
 import type {
   ConfigureConnectionRequest,
@@ -147,6 +148,7 @@ export function SetupForm({
   onSave,
 }: SetupFormProps) {
   const t = useCallback((key: AppMessageKey) => translate(locale, key), [locale]);
+  const { showToast, dismissToast, toastPortal } = usePluginToast(locale);
 
   const initialDraftValues = useMemo(() => {
     const out: Record<string, string> = {};
@@ -162,8 +164,6 @@ export function SetupForm({
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [secretModes, setSecretModes] = useState<Record<string, PluginSecretEditMode>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [savedNotice, setSavedNotice] = useState<boolean>(false);
 
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
@@ -172,8 +172,6 @@ export function SetupForm({
     setSecretDrafts({});
     setSecretModes({});
     setFieldErrors({});
-    setSubmitError(null);
-    setSavedNotice(false);
   }, [connectionId]);
 
   // Sync non-secret drafts when saved values refresh without wiping `savedNotice`
@@ -233,7 +231,6 @@ export function SetupForm({
 
     if (Object.keys(nextErrors).length > 0) {
       setFieldErrors(nextErrors);
-      setSavedNotice(false);
       return;
     }
 
@@ -259,17 +256,16 @@ export function SetupForm({
     }
 
     setFieldErrors({});
-    setSubmitError(null);
-    setSavedNotice(false);
+    dismissToast();
     try {
       await onSave({ values: reqValues, secrets: reqSecrets });
       // Wipe entered secrets immediately after successful save
       setSecretDrafts({});
       setSecretModes({});
-      setSavedNotice(true);
+      showToast("success", t("pcConnSaved"));
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
-      setSubmitError(redactErrorMessage(rawMsg, Object.values(secretDrafts)));
+      showToast("danger", redactErrorMessage(rawMsg, Object.values(secretDrafts)));
     }
   };
 
@@ -357,7 +353,6 @@ export function SetupForm({
                     ...prev,
                     [field.name]: val.length > 0 ? "replace" : "keep",
                   }));
-                  setSavedNotice(false);
                   if (err) {
                     setFieldErrors((prev) => {
                       const copy = { ...prev };
@@ -415,7 +410,6 @@ export function SetupForm({
               placeholder={placeholder}
               onChange={(e) => {
                 setDraftValues((prev) => ({ ...prev, [field.name]: e.target.value }));
-                setSavedNotice(false);
                 if (err) {
                   setFieldErrors((prev) => {
                     const copy = { ...prev };
@@ -438,18 +432,12 @@ export function SetupForm({
       })}
       </div>
 
-      {submitError && (
-        <Banner tone="danger" onDismiss={() => setSubmitError(null)} dismissLabel={t("close")}>
-          {submitError}
-        </Banner>
-      )}
-      {savedNotice && <Banner tone="success">{t("pcConnSaved")}</Banner>}
-
       <div className="flex justify-end">
         <Button type="submit" size="xs" variant="secondary" loading={busy} disabled={disabled}>
           {t("pcConnSave")}
         </Button>
       </div>
+      {toastPortal}
     </form>
   );
 }
