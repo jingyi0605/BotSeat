@@ -472,6 +472,7 @@ export const ZH_CN = {
   chatMenuReply: "回复",
   chatMessageCopied: "已复制消息",
   chatMessageSharedCopied: "已复制分享内容",
+  chatScrollToBottom: "回到底部",
   chatThinkingLabel: "思考过程",
   chatToolParamsLabel: "参数：",
   chatToolResultLabel: "返回：",

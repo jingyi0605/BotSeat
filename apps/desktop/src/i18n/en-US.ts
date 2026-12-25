@@ -482,6 +482,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   chatMenuReply: "Reply",
   chatMessageCopied: "Message copied",
   chatMessageSharedCopied: "Copied for sharing",
+  chatScrollToBottom: "Scroll to bottom",
   chatThinkingLabel: "Thinking",
   chatToolParamsLabel: "Args:",
   chatToolResultLabel: "Result:",

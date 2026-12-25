@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /** Distance from the bottom (px) within which scrolling down re-attaches to the bottom. */
-const ATTACH_THRESHOLD_PX = 80;
+export const ATTACH_THRESHOLD_PX = 80;
+/** Distance from the bottom (px) after which the one-click return-to-bottom button appears. */
+export const SCROLL_TO_BOTTOM_THRESHOLD_PX = 200;
 /** Time constant of the follow glide; ~95% of a newly added line is revealed within 3 tau. */
 const FOLLOW_TAU_MS = 70;
 const MAX_FRAME_MS = 64;
@@ -15,6 +17,8 @@ export interface StickToBottom {
   onScroll: () => void;
   /** Whether new content should keep the view pinned to the bottom. */
   isStuck: () => boolean;
+  /** Whether the reader has scrolled up far enough to display a return-to-bottom button. */
+  showScrollToBottom: boolean;
   /** Re-attach and glide to the bottom (or jump when `instant` or the distance is large). */
   scrollToBottom: (instant?: boolean) => void;
   /** Follow growth if still attached. */
@@ -41,6 +45,30 @@ export function useStickToBottom(): StickToBottom {
   const rafRef = useRef(0);
   const lastFrameRef = useRef<number | null>(null);
   const observerRef = useRef<ResizeObserver | null>(null);
+  const showScrollToBottomRef = useRef(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const setVisible = useCallback((next: boolean) => {
+    if (showScrollToBottomRef.current === next) return;
+    showScrollToBottomRef.current = next;
+    setShowScrollToBottom(next);
+  }, []);
+
+  const syncVisibility = useCallback(
+    (el: HTMLElement | null) => {
+      if (!el || stuckRef.current) {
+        setVisible(false);
+        return;
+      }
+      const distance = Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+      if (distance >= SCROLL_TO_BOTTOM_THRESHOLD_PX) {
+        setVisible(true);
+      } else if (distance <= ATTACH_THRESHOLD_PX) {
+        setVisible(false);
+      }
+    },
+    [setVisible],
+  );
 
   const stop = useCallback(() => {
     if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
@@ -52,7 +80,7 @@ export function useStickToBottom(): StickToBottom {
     const el = scrollElRef.current;
     if (!el) return;
     stop();
-    el.scrollTop = el.scrollHeight;
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
     lastTopRef.current = el.scrollTop;
   }, [stop]);
 
@@ -64,7 +92,7 @@ export function useStickToBottom(): StickToBottom {
         lastFrameRef.current = null;
         return;
       }
-      const target = el.scrollHeight - el.clientHeight;
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
       const gap = target - el.scrollTop;
       if (gap <= 0.5) {
         lastFrameRef.current = null;
@@ -102,10 +130,11 @@ export function useStickToBottom(): StickToBottom {
   const scrollToBottom = useCallback(
     (instant = false) => {
       stuckRef.current = true;
+      setVisible(false);
       if (instant) jump();
       else follow();
     },
-    [follow, jump],
+    [follow, jump, setVisible],
   );
 
   const onScroll = useCallback(() => {
@@ -114,7 +143,7 @@ export function useStickToBottom(): StickToBottom {
     const top = el.scrollTop;
     const movedUp = top < lastTopRef.current - 1;
     lastTopRef.current = top;
-    const distance = el.scrollHeight - el.clientHeight - top;
+    const distance = Math.max(0, el.scrollHeight - el.clientHeight - top);
     if (movedUp && distance > 1) {
       // The reader scrolled up (clamping after content shrinks leaves distance at 0).
       stuckRef.current = false;
@@ -122,7 +151,8 @@ export function useStickToBottom(): StickToBottom {
     } else if (!movedUp && distance <= ATTACH_THRESHOLD_PX) {
       stuckRef.current = true;
     }
-  }, [stop]);
+    syncVisibility(el);
+  }, [stop, syncVisibility]);
 
   const onWheel = useCallback(
     (event: WheelEvent) => {
@@ -130,20 +160,24 @@ export function useStickToBottom(): StickToBottom {
       if (event.deltaY < 0 && el && el.scrollHeight > el.clientHeight) {
         stuckRef.current = false;
         stop();
+        syncVisibility(el);
       }
     },
-    [stop],
+    [stop, syncVisibility],
   );
 
   const observe = useCallback(() => {
     observerRef.current?.disconnect();
     observerRef.current = null;
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => follow());
+    const observer = new ResizeObserver(() => {
+      follow();
+      syncVisibility(scrollElRef.current);
+    });
     if (scrollElRef.current) observer.observe(scrollElRef.current);
     if (contentElRef.current) observer.observe(contentElRef.current);
     observerRef.current = observer;
-  }, [follow]);
+  }, [follow, syncVisibility]);
 
   const scrollRef = useCallback(
     (el: HTMLElement | null) => {
@@ -177,5 +211,13 @@ export function useStickToBottom(): StickToBottom {
 
   const isStuck = useCallback(() => stuckRef.current, []);
 
-  return { scrollRef, contentRef, onScroll, isStuck, scrollToBottom, follow };
+  return {
+    scrollRef,
+    contentRef,
+    onScroll,
+    isStuck,
+    showScrollToBottom,
+    scrollToBottom,
+    follow,
+  };
 }

@@ -18,6 +18,7 @@ import {
 } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
   CheckCheck,
   Copy,
@@ -2761,6 +2762,20 @@ export function ChatView({
             </div>
           )}
         </div>
+        {stickToBottom.showScrollToBottom && !isHistoryLoading && mentionQuery === null && (
+          <div className="bs-scroll-to-bottom-wrap !mt-0">
+            <button
+              type="button"
+              className="bs-scroll-to-bottom-btn bs-touch-target"
+              data-testid="chat-scroll-to-bottom"
+              aria-label={t("chatScrollToBottom")}
+              title={t("chatScrollToBottom")}
+              onClick={() => stickToBottom.scrollToBottom()}
+            >
+              <ArrowDown strokeWidth={2} />
+            </button>
+          </div>
+        )}
       </form>
 
       {activeStoragePicker && (
