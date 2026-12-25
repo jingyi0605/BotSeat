@@ -121,7 +121,7 @@
 | `FP-046` | 单一 `computer` 容器自举：Rust PID 1 `botseat-box-init`（卷权限初始化、私有 `cgroup v2` 75% 宿主机内存封顶与子组隔离、禁用 swap、降权），彻底消除 `computer-memory-init` 与 4 个 `*-init` 容器 | 核心架构 | `SIMPLIFY` | Linux 容器内存上限/swap=0 验证与重启不死循环测试 | `DONE` |
 | `FP-047` | Computer 控制面 8790 全端点（`/health/*`、`/v1/runtime/{lifecycle,drain,wipe-user-state}`、`/v1/system/telemetry`、`/v1/task-capabilities`、`/v1/workspaces/*`、`/v1/directories`） | 基础核心 | `KEEP` | 8790 控制面契约与优雅排空/清理黑盒测试 | `DONE` |
 | `FP-048` | 原生 Rust Agent 工具循环（动态工具目录、参数修复、输出预算截断、不可信结果隔离包装、中断进度续接、结束轮次保持） | 基础核心 | `SIMPLIFY` | 多轮工具调用、输出限流与中断续接黑盒测试 | `DONE` |
-| `FP-049` | 后台长运行 Shell（PTY）与静默唤醒（`background-shells` + `quiet-revival`）及文件读写/Office 表格处理（`calamine`/`rust_xlsxwriter`） | 基础核心 | `SIMPLIFY` | 长任务后台完成异步唤醒与 Excel 读写黑盒测试 | `DONE` |
+| `FP-049` | 后台长运行 Shell（PTY）、`AwaitShell`（Tier 3 `sandbox` 命名空间，支持超时/多行正则/非阻塞查询/休眠）与精确一次静默完成唤醒（`background-shells` + `quiet-revival`，推送与远程/专属电脑 `BackgroundShellMonitor` 轮询双通道 + PG17 永久幂等 + 停止/分支停止/重启持久化回执防重，见 `Spec 007.1`）及文件读写/Office 表格处理（`calamine`/`rust_xlsxwriter`） | 基础核心 | `SIMPLIFY` | `AwaitShell` 端到端、未等待精确一次唤醒、停止/分支停止/重启零重复与前缀缓存稳定 PG17 + 双真实进程黑盒测试及 Excel 读写黑盒测试（真实外网大模型人工对话与真实第三方 BYO 云账号待实测） | `DONE` |
 | `FP-050` | 原生 WebSocket CDP 浏览器自动化（替代重型 Node 驱动）：多标签页、页面快照/点击/输入、下载/上传、Browser Profile 权威持久化与优雅关机保存登录态 | 基础核心 | `SIMPLIFY` | 浏览器导航/下载/崩溃恢复与重启保留 Cookie 测试 | `DONE` |
 | `FP-051` | 虚拟电脑 VNC 一次性票据代理（URL 零令牌零密码）、默认只读 RFB 逐帧拦截与 `generation` 原子控制权互斥接管（含 `computer-handoff` 人工登录接管卡） | 基础核心 | `KEEP` | 协议级屏幕接管混沌测试（随机 RFB 分片 + 延迟断连 + 代次切换 + 真实 `SIGKILL` 连续 20 轮零失败） | `DONE` |
 | `FP-052` | 虚拟电脑显示参数（分辨率/DPI `display-settings`）、容器时区同步（`box-clock`）、剪贴板与屏幕截图/帧流 | 基础核心 | `KEEP` | 分辨率切换、截图与剪贴板读写黑盒测试 | `DONE` |
