@@ -4033,40 +4033,113 @@ export class DemoWorkspaceApi implements WorkspaceApi {
 
   async getPersonalTokenUsageDetails(
     period: PersonalUsagePeriod,
+    tzOffsetMinutes = 0,
   ): Promise<PersonalTokenUsageDetailsView> {
     this.assertPersonalModelSurface();
+    const now = new Date();
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const formatDate = (d: Date) =>
+      `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+    const granularity =
+      period === "today" ? "hour" : period === "all" ? "month" : "day";
+
+    const byPeriod: PersonalTokenUsageDetailsView["byPeriod"] = [];
+    const sampleBuckets = [
+      { input: 74_000, output: 22_000, count: 24 },
+      { input: 108_000, output: 34_000, count: 31 },
+      { input: 89_100, output: 29_200, count: 27 },
+      { input: 124_000, output: 40_000, count: 38 },
+      { input: 100_000, output: 32_000, count: 29 },
+      { input: 145_000, output: 45_000, count: 37 },
+    ];
+
+    if (period === "today") {
+      const todayKey = formatDate(now);
+      const activeHours = [9, 10, 11, 14, 15, 16];
+      for (let h = 0; h < 24; h += 1) {
+        const sampleIdx = activeHours.indexOf(h);
+        const sample = sampleIdx >= 0 ? sampleBuckets[sampleIdx] : null;
+        byPeriod.push({
+          bucket: `${todayKey}T${pad2(h)}:00`,
+          totalTokens: sample ? sample.input + sample.output : null,
+          inputTokens: sample ? sample.input : null,
+          outputTokens: sample ? sample.output : null,
+          invocationCount: sample ? sample.count : 0,
+          knownInvocationCount: sample ? sample.count : 0,
+          unknownInvocationCount: 0,
+        });
+      }
+    } else if (period === "all") {
+      for (let i = 5; i >= 0; i -= 1) {
+        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+        const sample = sampleBuckets[5 - i];
+        byPeriod.push({
+          bucket: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`,
+          totalTokens: sample.input + sample.output,
+          inputTokens: sample.input,
+          outputTokens: sample.output,
+          invocationCount: sample.count,
+          knownInvocationCount: sample.count,
+          unknownInvocationCount: 0,
+        });
+      }
+    } else {
+      const dayCount =
+        period === "7d" ? 7 : period === "current_month" ? now.getDate() : 30;
+      const activeStart = Math.max(0, dayCount - sampleBuckets.length);
+      for (let i = 0; i < dayCount; i += 1) {
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (dayCount - 1 - i));
+        const sampleIdx = i - activeStart;
+        const sample = sampleIdx >= 0 && sampleIdx < sampleBuckets.length ? sampleBuckets[sampleIdx] : null;
+        byPeriod.push({
+          bucket: formatDate(d),
+          totalTokens: sample ? sample.input + sample.output : null,
+          inputTokens: sample ? sample.input : null,
+          outputTokens: sample ? sample.output : null,
+          invocationCount: sample ? sample.count : 0,
+          knownInvocationCount: sample ? sample.count : 0,
+          unknownInvocationCount: 0,
+        });
+      }
+    }
+
+    const totalInput = byPeriod.reduce((sum, b) => sum + (b.inputTokens ?? 0), 0);
+    const totalOutput = byPeriod.reduce((sum, b) => sum + (b.outputTokens ?? 0), 0);
+    const totalTokens = totalInput + totalOutput;
+    const totalInvocations = byPeriod.reduce((sum, b) => sum + b.invocationCount, 0);
+
     return {
-      status: "ready",
+      spaceMode: "personal",
       period,
+      granularity,
+      tzOffsetMinutes,
       summary: {
-        totalTokens: 842_300,
-        inputTokens: 640_100,
-        cachedInputTokens: 214_000,
-        outputTokens: 202_200,
-        reasoningTokens: 48_500,
-        invocationCount: 186,
+        status: totalInvocations > 0 ? "ready" : "empty",
+        totalTokens: totalInvocations > 0 ? totalTokens : null,
+        inputTokens: totalInvocations > 0 ? totalInput : null,
+        cacheReadTokens: totalInvocations > 0 ? 214_000 : null,
+        cacheWriteTokens: totalInvocations > 0 ? 18_200 : null,
+        outputTokens: totalInvocations > 0 ? totalOutput : null,
+        reasoningTokens: totalInvocations > 0 ? 48_500 : null,
+        invocationCount: totalInvocations,
+        knownInvocationCount: totalInvocations,
         unknownInvocationCount: 0,
       },
-      byPeriod: [
-        { bucketKey: "Day 1", label: "D-6", totalTokens: 96_000, inputTokens: 74_000, outputTokens: 22_000, invocationCount: 24 },
-        { bucketKey: "Day 2", label: "D-5", totalTokens: 142_000, inputTokens: 108_000, outputTokens: 34_000, invocationCount: 31 },
-        { bucketKey: "Day 3", label: "D-4", totalTokens: 118_300, inputTokens: 89_100, outputTokens: 29_200, invocationCount: 27 },
-        { bucketKey: "Day 4", label: "D-3", totalTokens: 164_000, inputTokens: 124_000, outputTokens: 40_000, invocationCount: 38 },
-        { bucketKey: "Day 5", label: "D-2", totalTokens: 132_000, inputTokens: 100_000, outputTokens: 32_000, invocationCount: 29 },
-        { bucketKey: "Day 6", label: "D-1", totalTokens: 190_000, inputTokens: 145_000, outputTokens: 45_000, invocationCount: 37 },
-      ],
+      byPeriod,
       byModel: [
-        { providerId: "openai", providerName: "OpenAI", modelId: "gpt-5.2", modelName: "GPT-5.2", totalTokens: 540_000, inputTokens: 410_000, outputTokens: 130_000, invocationCount: 112 },
-        { providerId: "anthropic", providerName: "Anthropic", modelId: "claude-sonnet-4-6", modelName: "Claude Sonnet 4.6", totalTokens: 302_300, inputTokens: 230_100, outputTokens: 72_200, invocationCount: 74 },
+        { providerId: "openai", providerName: "OpenAI", modelId: "gpt-5.2", modelName: "GPT-5.2", totalTokens: 540_000, inputTokens: 410_000, outputTokens: 130_000, invocationCount: 112, knownInvocationCount: 112, unknownInvocationCount: 0 },
+        { providerId: "anthropic", providerName: "Anthropic", modelId: "claude-sonnet-4-6", modelName: "Claude Sonnet 4.6", totalTokens: 302_300, inputTokens: 230_100, outputTokens: 72_200, invocationCount: 74, knownInvocationCount: 74, unknownInvocationCount: 0 },
       ],
       byBot: [
-        { botId: "bot-atlas", botName: "Atlas", totalTokens: 520_000, inputTokens: 396_000, outputTokens: 124_000, invocationCount: 118 },
-        { botId: "bot-ledger", botName: "Ledger", totalTokens: 322_300, inputTokens: 244_100, outputTokens: 78_200, invocationCount: 68 },
+        { botId: "bot-atlas", botName: "Atlas", deleted: false, totalTokens: 520_000, inputTokens: 396_000, outputTokens: 124_000, invocationCount: 118, knownInvocationCount: 118, unknownInvocationCount: 0 },
+        { botId: "bot-ledger", botName: "Ledger", deleted: false, totalTokens: 322_300, inputTokens: 244_100, outputTokens: 78_200, invocationCount: 68, knownInvocationCount: 68, unknownInvocationCount: 0 },
       ],
       byTaskType: [
-        { taskType: "chat", totalTokens: 480_000, inputTokens: 360_000, outputTokens: 120_000, invocationCount: 108 },
-        { taskType: "routine", totalTokens: 192_300, inputTokens: 150_100, outputTokens: 42_200, invocationCount: 44 },
-        { taskType: "cloud_computer", totalTokens: 170_000, inputTokens: 130_000, outputTokens: 40_000, invocationCount: 34 },
+        { taskType: "routine", totalTokens: 192_300, inputTokens: 150_100, outputTokens: 42_200, invocationCount: 44, knownInvocationCount: 44, unknownInvocationCount: 0 },
+        { taskType: "cloud_computer", totalTokens: 170_000, inputTokens: 130_000, outputTokens: 40_000, invocationCount: 34, knownInvocationCount: 34, unknownInvocationCount: 0 },
+        { taskType: "chat", totalTokens: 480_000, inputTokens: 360_000, outputTokens: 120_000, invocationCount: 108, knownInvocationCount: 108, unknownInvocationCount: 0 },
+        { taskType: "other", totalTokens: null, inputTokens: null, outputTokens: null, invocationCount: 0, knownInvocationCount: 0, unknownInvocationCount: 0 },
       ],
     };
   }

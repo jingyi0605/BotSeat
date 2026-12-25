@@ -1810,6 +1810,8 @@ export interface FeatureSettingsView {
 }
 
 export type PersonalUsagePeriod = "today" | "7d" | "30d" | "current_month" | "all";
+export type PersonalUsageSummaryStatus = "ready" | "empty" | "partial" | "unknown";
+export type PersonalUsageGranularity = "hour" | "day" | "month";
 export type UsageTaskType = "chat" | "routine" | "cloud_computer" | "other";
 
 export interface WorkspaceTokenUsageView {
@@ -1821,26 +1823,40 @@ export interface WorkspaceTokenUsageView {
   updatedAt?: string | null;
 }
 
+export interface PersonalUsagePeriodBucket {
+  bucket: string;
+  /** Legacy alias kept optional for backwards compatibility with older mocks. */
+  bucketKey?: string;
+  label?: string;
+  totalTokens: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  invocationCount: number;
+  knownInvocationCount?: number;
+  unknownInvocationCount?: number;
+}
+
 export interface PersonalTokenUsageDetailsView {
-  status: "ready" | "empty" | "partial" | "unknown";
+  spaceMode?: string;
+  /** Legacy top-level status; backend returns status inside `summary.status`. */
+  status?: PersonalUsageSummaryStatus;
   period: PersonalUsagePeriod;
+  granularity?: PersonalUsageGranularity;
+  tzOffsetMinutes?: number;
   summary: {
+    status?: PersonalUsageSummaryStatus;
     totalTokens: number | null;
     inputTokens: number | null;
+    cacheReadTokens?: number | null;
+    cacheWriteTokens?: number | null;
     cachedInputTokens?: number | null;
     outputTokens: number | null;
     reasoningTokens?: number | null;
     invocationCount: number;
+    knownInvocationCount?: number;
     unknownInvocationCount: number;
   };
-  byPeriod: Array<{
-    bucketKey: string;
-    label: string;
-    totalTokens: number | null;
-    inputTokens: number | null;
-    outputTokens: number | null;
-    invocationCount: number;
-  }>;
+  byPeriod: PersonalUsagePeriodBucket[];
   byModel: Array<{
     providerId: string | null;
     providerName?: string | null;
@@ -1850,6 +1866,8 @@ export interface PersonalTokenUsageDetailsView {
     inputTokens: number | null;
     outputTokens: number | null;
     invocationCount: number;
+    knownInvocationCount?: number;
+    unknownInvocationCount?: number;
   }>;
   byBot: Array<{
     botId: string | null;
@@ -1860,6 +1878,8 @@ export interface PersonalTokenUsageDetailsView {
     inputTokens: number | null;
     outputTokens: number | null;
     invocationCount: number;
+    knownInvocationCount?: number;
+    unknownInvocationCount?: number;
   }>;
   byTaskType: Array<{
     taskType: UsageTaskType;
@@ -1867,6 +1887,8 @@ export interface PersonalTokenUsageDetailsView {
     inputTokens: number | null;
     outputTokens: number | null;
     invocationCount: number;
+    knownInvocationCount?: number;
+    unknownInvocationCount?: number;
   }>;
 }
 
