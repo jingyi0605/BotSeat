@@ -170,6 +170,16 @@ impl ServerConfig {
         let release_version = env_non_empty("BOTSEAT_RELEASE_VERSION")
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
+        let api_protocol_version =
+            env_non_empty("BOTSEAT_API_PROTOCOL_VERSION").unwrap_or_else(|| "0".to_owned());
+        let minimum_client_version =
+            env_non_empty("BOTSEAT_MINIMUM_CLIENT_VERSION").unwrap_or_else(|| "0.1.0".to_owned());
+        let maximum_client_version_exclusive =
+            env_non_empty("BOTSEAT_MAXIMUM_CLIENT_VERSION_EXCLUSIVE")
+                .unwrap_or_else(|| "2.0.0".to_owned());
+        let recommended_client_version = env_non_empty("BOTSEAT_RECOMMENDED_CLIENT_VERSION")
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+
         let default_update_channel = std::env::var("BOTSEAT_UPDATE_CHANNEL")
             .ok()
             .filter(|s| matches!(s.as_str(), "stable" | "beta"))
@@ -216,10 +226,10 @@ impl ServerConfig {
             web_root,
             location_enabled,
             release_version,
-            api_protocol_version: "0".to_owned(),
-            minimum_client_version: "0.1.0".to_owned(),
-            maximum_client_version_exclusive: "2.0.0".to_owned(),
-            recommended_client_version: env!("CARGO_PKG_VERSION").to_owned(),
+            api_protocol_version,
+            minimum_client_version,
+            maximum_client_version_exclusive,
+            recommended_client_version,
             default_update_channel,
             enterprise_policy_state,
             extra_mandatory_client_capabilities: Vec::new(),

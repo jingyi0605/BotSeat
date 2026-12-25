@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod host_bridge;
+pub mod host_telemetry;
 pub mod html_shell;
 pub mod library;
 pub mod middleware;

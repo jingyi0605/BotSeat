@@ -1,6 +1,7 @@
 //! Version declaration, server update orchestration, busy-bots queries, and internal
 //! collaboration endpoints (Spec 004 `FP-019` / `docs/api-contracts.md` §2).
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use crate::auth::AuthContext;
 use crate::config::ServerConfig;
 use crate::error::{ApiError, ApiResult};
+use crate::host_telemetry::HostTelemetryReader;
 use crate::state::AppState;
 
 /// `GET /api/v0/system/version` payload.
@@ -255,6 +257,9 @@ pub async fn post_internal_update_agent(
 }
 
 /// `GET /api/v0/system/activity`.
+/// Shared host sampler (Spec 012.1 requirement 1); no background collector.
+static HOST_TELEMETRY: LazyLock<HostTelemetryReader> = LazyLock::new(HostTelemetryReader::new);
+
 pub async fn get_system_activity(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let active_runs: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM runs WHERE status IN ('queued', 'running')",
@@ -272,12 +277,18 @@ pub async fn get_system_activity(State(state): State<AppState>) -> ApiResult<Jso
     .fetch_one(&state.pool)
     .await?;
 
+    let host = HOST_TELEMETRY.read(&state.config.asset_root).await;
+
     Ok(Json(json!({
         "activeRuns": active_runs,
         "activeRounds": active_rounds,
         "queuedJobs": queued_jobs,
         "busy": active_runs > 0 || active_rounds > 0,
         "generatedAt": Utc::now().to_rfc3339(),
+        "sampledAt": host.sampled_at.to_rfc3339(),
+        "cpuPercent": host.cpu_percent,
+        "memoryPercent": host.memory_percent,
+        "diskPercent": host.disk_percent,
     })))
 }
 
