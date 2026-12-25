@@ -206,6 +206,13 @@ fn static_contract_parity_and_spec016_018_011_guards() {
     assert!(catalog.contains("CreateOutcome"));
     assert!(catalog.contains("ReadSkill"));
     assert!(catalog.contains("browser_navigate"));
+    assert!(catalog.contains("name=\"sandbox\""));
+    assert!(catalog.contains("AwaitShell"));
+
+    // Without sandbox, `sandbox` / `AwaitShell` must NOT appear in catalog
+    let no_sandbox_catalog = render_dynamic_tool_catalog(&ent_plan, false, &[]);
+    assert!(!no_sandbox_catalog.contains("name=\"sandbox\""));
+    assert!(!no_sandbox_catalog.contains("AwaitShell"));
 }
 
 #[derive(Clone, Default)]

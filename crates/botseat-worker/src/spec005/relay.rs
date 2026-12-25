@@ -957,6 +957,104 @@ impl JobHandler for BotWakeQueueHandler {
             introduction::KIND_GROUP_KICKOFF => {
                 self.process_group_kickoff(&job.payload).await?;
             }
+            "shell_completion" => {
+                let bot_id = job
+                    .payload
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let channel_id = job
+                    .payload
+                    .get("channelId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let source_run_id = job
+                    .payload
+                    .get("sourceRunId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                if let (Some(bid), Some(cid)) = (bot_id, channel_id) {
+                    // Guard against stop / branch-stop races: never execute a revival wake whose
+                    // originating run was cancelled or whose bot/channel is no longer active.
+                    if let Some(src_rid) = source_run_id {
+                        let source_cancelled: bool = sqlx::query_scalar(
+                            "SELECT COALESCE((SELECT status = 'cancelled' FROM runs WHERE id = $1), false)",
+                        )
+                        .bind(src_rid)
+                        .fetch_one(&self.pool)
+                        .await?;
+                        if source_cancelled {
+                            return Ok(());
+                        }
+                    }
+                    let shell_id_opt = job
+                        .payload
+                        .get("shellId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(sid) = shell_id_opt {
+                        let suppressed: bool = sqlx::query_scalar(
+                            r#"
+                            SELECT EXISTS(
+                                SELECT 1
+                                FROM run_items ri
+                                INNER JOIN runs r ON r.id = ri.run_id
+                                WHERE r.bot_id = $1
+                                  AND ri.payload->>'shellId' = $2
+                                  AND (
+                                      r.status = 'cancelled'
+                                      OR COALESCE((ri.payload->>'awaited')::boolean, false) = true
+                                      OR COALESCE((ri.payload->>'revivalSuppressed')::boolean, false) = true
+                                  )
+                            )
+                            "#,
+                        )
+                        .bind(bid)
+                        .bind(sid)
+                        .fetch_one(&self.pool)
+                        .await?;
+                        if suppressed {
+                            return Ok(());
+                        }
+                    }
+                    let active: bool = sqlx::query_scalar(
+                        r#"
+                        SELECT EXISTS(
+                            SELECT 1
+                            FROM bots b
+                            INNER JOIN channels c ON c.id = $2
+                            WHERE b.id = $1
+                              AND b.status = 'active'
+                              AND b.archived_at IS NULL
+                              AND c.archived_at IS NULL
+                        )
+                        "#,
+                    )
+                    .bind(bid)
+                    .bind(cid)
+                    .fetch_one(&self.pool)
+                    .await?;
+                    if !active {
+                        return Ok(());
+                    }
+                    let mut revival_payload = job.payload.clone();
+                    if let Some(obj) = revival_payload.as_object_mut() {
+                        obj.entry("replacePrompt".to_owned())
+                            .or_insert_with(|| json!(true));
+                    }
+                    let _ = self
+                        .process_scoped_bot_turn(
+                            bid,
+                            cid,
+                            None,
+                            BotLeaseScope::Foreground.as_scope_key(),
+                            "background_revival",
+                            revival_payload,
+                        )
+                        .await?;
+                }
+            }
             "voice_digest_silent" => {
                 // Silent voice memory digest (`P1-2`): enforce `apply_voice_digest_isolation`,
                 // strip `SendToUser` & host screen tools, and run under a dedicated background

@@ -24,11 +24,12 @@ use botseat_server::{
     execute_owner_credentials,
 };
 use botseat_worker::{
-    AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BotWakeMultiplexHandler,
-    DaemonBotRunExecutor, DaemonOutcomeTurnExecutor, DbWebSearchProvider, DockerComputerConfig,
-    DockerComputerDriver, EnterpriseSyncConfig, FcmClient, FcmConfig, LocalVmConfig, LocalVmDriver,
-    OutcomeQueueHandler, RoutedModelRuntime, RoutedModelRuntimeConfig, SandboxBillingWatchdog,
-    SandboxDriverRegistry, SandboxExecutionDriver, WebSearchProvider, WorkerConfig, WorkerRuntime,
+    AgentHomeStore, AgentTurnJobHandler, ApnsClient, ApnsConfig, BackgroundShellMonitor,
+    BotWakeMultiplexHandler, DaemonBotRunExecutor, DaemonOutcomeTurnExecutor, DbWebSearchProvider,
+    DockerComputerConfig, DockerComputerDriver, EnterpriseSyncConfig, FcmClient, FcmConfig,
+    LocalVmConfig, LocalVmDriver, OutcomeQueueHandler, RoutedModelRuntime,
+    RoutedModelRuntimeConfig, SandboxBillingWatchdog, SandboxDriverRegistry,
+    SandboxExecutionDriver, WebSearchProvider, WorkerConfig, WorkerRuntime,
     build_driver_from_computer, enforce_startup_ownership_reconciliation_fail_closed,
     spawn_outcome_scheduler, sync_builtin_plugin_catalog_best_effort,
 };
@@ -519,8 +520,9 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
         }
     }
 
-    // Start worker sub-role, Spec 005/006/007 handlers, Outcome scheduler, and billing watchdog when role is `all` or `worker`
+    // Start worker sub-role, Spec 005/006/007 handlers, Outcome scheduler, billing watchdog, and background shell monitor when role is `all` or `worker`
     let mut watchdog_task = None;
+    let mut bg_shell_monitor_task = None;
     let (worker_handle, outcome_scheduler_handle) =
         if matches!(role, DaemonRole::All | DaemonRole::Worker) {
             let apns = load_apns_client(&pool, &config.auth_secret).await;
@@ -637,6 +639,16 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
             );
             watchdog_task =
                 Some(Arc::clone(&billing_watchdog).spawn(Duration::from_secs(30), cancel.clone()));
+            bg_shell_monitor_task = Some(
+                Arc::new(BackgroundShellMonitor::new(
+                    pool.clone(),
+                    config.auth_secret.clone(),
+                    config.space_env.sandbox_provider,
+                    Arc::clone(&sandbox_registry),
+                    Some(Arc::clone(&wakeup_cb)),
+                ))
+                .spawn(Duration::from_millis(1500), cancel.clone()),
+            );
             let worker = Arc::new(runtime);
             if let Err(e) = worker.run_startup_recovery().await {
                 warn!(error = %e, "Startup recovery encountered an error; continuing");
@@ -709,6 +721,9 @@ async fn run_daemon(role: DaemonRole) -> Result<(), String> {
     }
     if let Some(wd_task) = watchdog_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), wd_task).await;
+    }
+    if let Some(bg_task) = bg_shell_monitor_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), bg_task).await;
     }
 
     // Synchronously shut down `pi-model-bridge` (if lazily started in personal mode)

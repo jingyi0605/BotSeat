@@ -1,6 +1,7 @@
 //! Spec 005 background orchestration handlers registered on `WorkerRuntime` via `register_handler`,
 //! plus `BotRunExecutor` port (`P0-1`) and `PromptContextAssembler` (`P1-9`) for Spec 007 wiring.
 
+pub mod background_shells;
 pub mod compaction;
 pub mod curation;
 pub mod daemon_executor;
@@ -23,6 +24,10 @@ use sqlx::PgPool;
 
 use crate::runtime::WorkerRuntime;
 
+pub use background_shells::{
+    BackgroundShellMonitor, ShellCompletionRecordInput, ShellRevivalOutcome,
+    record_shell_completion_and_enqueue_revival,
+};
 pub use daemon_executor::DaemonBotRunExecutor;
 pub use executor::{
     BotRunExecutor, BotTurnOutcome, BotTurnRequest, CurationTurnRequest, RoutineTurnRequest,

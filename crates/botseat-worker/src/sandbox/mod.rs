@@ -20,8 +20,9 @@ use async_trait::async_trait;
 use botseat_core::CoreError;
 use botseat_core::models::Computer;
 use botseat_core::sandbox::{
-    DEFAULT_COMPUTER_MAX_ACTIVE_MS, DEFAULT_SANDBOX_IDLE_MS, SandboxCapabilitiesMetadata,
-    SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult, WorkspaceCheckpoint,
+    DEFAULT_COMPUTER_MAX_ACTIVE_MS, DEFAULT_SANDBOX_IDLE_MS, SandboxAwaitShellRequest,
+    SandboxAwaitShellResponse, SandboxCapabilitiesMetadata, SandboxExecRequest,
+    SandboxExecResponse, SandboxFsOp, SandboxFsResult, SandboxShellCompletion, WorkspaceCheckpoint,
 };
 use botseat_core::space_env::SandboxProviderKind;
 use botseat_db::decrypt_secret;
@@ -115,6 +116,43 @@ pub trait SandboxExecutionDriver: Send + Sync {
         handle: &SandboxInstanceHandle,
         req: &SandboxExecRequest,
     ) -> Result<SandboxExecResponse, CoreError>;
+
+    async fn await_shell(
+        &self,
+        _handle: &SandboxInstanceHandle,
+        _req: &SandboxAwaitShellRequest,
+    ) -> Result<SandboxAwaitShellResponse, CoreError> {
+        Err(CoreError::unavailable(
+            "await_shell_not_supported",
+            format!(
+                "Sandbox provider '{}' does not support background AwaitShell",
+                self.provider_kind().as_str()
+            ),
+        ))
+    }
+
+    async fn poll_shell_completions(
+        &self,
+        _handle: &SandboxInstanceHandle,
+    ) -> Result<Vec<SandboxShellCompletion>, CoreError> {
+        Ok(Vec::new())
+    }
+
+    async fn ack_shell_completions(
+        &self,
+        _handle: &SandboxInstanceHandle,
+        _shell_ids: &[String],
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    async fn stop_background_shells(
+        &self,
+        _handle: &SandboxInstanceHandle,
+        _run_ids: &[String],
+    ) -> Result<usize, CoreError> {
+        Ok(0)
+    }
 
     async fn fs_op(
         &self,

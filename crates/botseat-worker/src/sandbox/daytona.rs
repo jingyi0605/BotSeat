@@ -5,7 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use botseat_core::CoreError;
 use botseat_core::sandbox::{
-    SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult,
+    DEFAULT_AWAIT_SHELL_BLOCK_MS, SandboxAwaitShellRequest, SandboxAwaitShellResponse,
+    SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult, SandboxShellCompletion,
 };
 use botseat_core::space_env::SandboxProviderKind;
 use serde_json::{Value, json};
@@ -138,6 +139,140 @@ impl SandboxExecutionDriver for DaytonaDriver {
         resp.json::<SandboxExecResponse>()
             .await
             .map_err(|e| CoreError::unavailable("daytona_exec_decode", e.to_string()))
+    }
+
+    async fn await_shell(
+        &self,
+        handle: &SandboxInstanceHandle,
+        req: &SandboxAwaitShellRequest,
+    ) -> Result<SandboxAwaitShellResponse, CoreError> {
+        let url = format!(
+            "{}/workspaces/{}/await-shell",
+            self.config.api_base_url.trim_end_matches('/'),
+            handle.provider_ref
+        );
+        let timeout = Duration::from_millis(
+            req.block_until_ms
+                .unwrap_or(DEFAULT_AWAIT_SHELL_BLOCK_MS)
+                .saturating_add(30_000),
+        );
+        let resp = self
+            .auth(self.http.post(&url).timeout(timeout).json(req))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("daytona_await_shell_failed", e.to_string()))?;
+        if resp.status().as_u16() == 400 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::validation(
+                "invalid_await_shell_request",
+                format!("Daytona await-shell rejected arguments: {body}"),
+            ));
+        }
+        if resp.status().as_u16() == 404 {
+            return Err(CoreError::not_found(
+                "shell_not_found",
+                format!("Background shell '{}' not found", req.shell_id),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::unavailable(
+                "daytona_await_shell_failed",
+                format!("Daytona await-shell returned HTTP {}", resp.status()),
+            ));
+        }
+        resp.json::<SandboxAwaitShellResponse>()
+            .await
+            .map_err(|e| CoreError::unavailable("daytona_await_shell_decode", e.to_string()))
+    }
+
+    async fn poll_shell_completions(
+        &self,
+        handle: &SandboxInstanceHandle,
+    ) -> Result<Vec<SandboxShellCompletion>, CoreError> {
+        let url = format!(
+            "{}/workspaces/{}/shell-completions",
+            self.config.api_base_url.trim_end_matches('/'),
+            handle.provider_ref
+        );
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("daytona_completions_failed", e.to_string()))?;
+        if resp.status().as_u16() == 400 {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(CoreError::validation(
+                "invalid_await_shell_request",
+                format!("Daytona await-shell rejected arguments: {body}"),
+            ));
+        }
+        if resp.status().as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::unavailable(
+                "daytona_completions_failed",
+                format!("Daytona shell-completions returned HTTP {}", resp.status()),
+            ));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::unavailable("daytona_completions_decode", e.to_string()))?;
+        serde_json::from_value(
+            body.get("completions")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        )
+        .map_err(|e| CoreError::unavailable("daytona_completions_decode", e.to_string()))
+    }
+
+    async fn ack_shell_completions(
+        &self,
+        handle: &SandboxInstanceHandle,
+        shell_ids: &[String],
+    ) -> Result<(), CoreError> {
+        if shell_ids.is_empty() {
+            return Ok(());
+        }
+        let url = format!(
+            "{}/workspaces/{}/shell-completions/ack",
+            self.config.api_base_url.trim_end_matches('/'),
+            handle.provider_ref
+        );
+        let _ = self
+            .auth(self.http.post(&url).json(&json!({ "shellIds": shell_ids })))
+            .send()
+            .await;
+        Ok(())
+    }
+
+    async fn stop_background_shells(
+        &self,
+        handle: &SandboxInstanceHandle,
+        run_ids: &[String],
+    ) -> Result<usize, CoreError> {
+        let url = format!(
+            "{}/workspaces/{}/background-shells/stop",
+            self.config.api_base_url.trim_end_matches('/'),
+            handle.provider_ref
+        );
+        let resp = self
+            .auth(self.http.post(&url).json(&json!({ "runIds": run_ids })))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("daytona_stop_shells_failed", e.to_string()))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(0);
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::unavailable(
+                "daytona_stop_shells_failed",
+                format!("Daytona stop shells returned HTTP {}", resp.status()),
+            ));
+        }
+        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        Ok(body.get("stopped").and_then(Value::as_u64).unwrap_or(0) as usize)
     }
 
     async fn fs_op(

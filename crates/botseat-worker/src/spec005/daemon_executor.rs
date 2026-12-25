@@ -1355,6 +1355,15 @@ impl BotRunExecutor for DaemonBotRunExecutor {
 
         let (sandbox, sandbox_handle_opt, computer_opt, sandbox_meta) =
             self.resolve_sandbox_for_bot(&bot, !is_silent_digest).await;
+        if let Some(ref comp) = computer_opt {
+            let _ = sqlx::query(
+                "UPDATE runs SET target_computer_id = $2, updated_at = now() WHERE id = $1 AND target_computer_id IS NULL",
+            )
+            .bind(req.run_id)
+            .bind(comp.id)
+            .execute(&self.pool)
+            .await;
+        }
         let live_has_sandbox = sandbox.exposes_sandbox_tools() && sandbox_handle_opt.is_some();
 
         // Freeze or reuse the Epoch's deterministic tool plan so transient sandbox/capability
@@ -1522,11 +1531,21 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             .get("forcePrompt")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let base_user_prompt = match (latest_user_msg.is_empty(), synthetic_prompt, force_prompt) {
-            (false, Some(p), true) => format!("{latest_user_msg}\n\n{p}"),
-            (false, _, _) => latest_user_msg,
-            (true, Some(p), _) => p.to_owned(),
-            (true, None, _) => "Continue the conversation.".to_owned(),
+        let replace_prompt = req
+            .payload
+            .get("replacePrompt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || req.origin == "background_revival";
+        let base_user_prompt = if replace_prompt && let Some(p) = synthetic_prompt {
+            p.to_owned()
+        } else {
+            match (latest_user_msg.is_empty(), synthetic_prompt, force_prompt) {
+                (false, Some(p), true) => format!("{latest_user_msg}\n\n{p}"),
+                (false, _, _) => latest_user_msg,
+                (true, Some(p), _) => p.to_owned(),
+                (true, None, _) => "Continue the conversation.".to_owned(),
+            }
         };
 
         // Layer 3: Dynamic tail reminders appended ONLY to the latest user message (never system prompt)
@@ -1791,7 +1810,11 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             subagent_id: None,
             capability: "chat".to_owned(),
             run_origin: Some(req.origin.clone()),
-            has_routine_origin: false,
+            has_routine_origin: req
+                .payload
+                .get("routineOrigin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             model_override,
             voice_stream: voice_stream.clone(),
             preview_publisher: preview_publisher.clone(),
@@ -1872,6 +1895,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let cfg = AgentTurnConfig {
             run_id: req.run_id,
             bot_id: req.bot_id.to_string(),
+            channel_id: Some(req.channel_id.to_string()),
+            computer_id: computer_opt.as_ref().map(|c| c.id.to_string()),
             system_prompt,
             initial_messages: history,
             allowed_tools: effective_allowed_tools,
@@ -2599,6 +2624,7 @@ fn is_unexpected_empty_user_turn(
         && !is_a2a_reply
         && !defer_to_group_voice_fallback
         && origin != "group"
+        && origin != "background_revival"
         && !sent_any
         && is_silent_pass
 }

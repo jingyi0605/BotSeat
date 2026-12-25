@@ -18,7 +18,8 @@ use botseat_core::models::RunItem;
 use botseat_core::new_uuid_v7;
 use botseat_core::prompt_sections::repair_lenient_tool_arguments;
 use botseat_core::sandbox::{
-    EndTurnHoldTracker, SandboxExecRequest, SandboxFsOp, SettledToolCall, ToolCallRecord,
+    DEFAULT_AWAIT_SHELL_BLOCK_MS, EndTurnHoldTracker, MAX_AWAIT_SHELL_BLOCK_MS,
+    SandboxAwaitShellRequest, SandboxExecRequest, SandboxFsOp, SettledToolCall, ToolCallRecord,
     compute_output_token_budget, normalize_tool_arguments, settle_interrupted_tool_calls,
     wrap_untrusted_tool_output,
 };
@@ -209,6 +210,12 @@ impl DynamicToolCatalog {
                 .into_iter()
                 .map(|n| default_contract_tool(n, "browser", true, true))
                 .collect(),
+        );
+
+        catalog.register_lazy_category(
+            "sandbox",
+            "Poll, wait on, or check status of backgrounded Shell jobs on the cloud computer (AwaitShell).",
+            vec![default_contract_tool("AwaitShell", "sandbox", true, false)],
         );
 
         catalog.register_lazy_category(
@@ -780,6 +787,10 @@ pub trait WebSearchProvider: Send + Sync {
 pub struct AgentTurnConfig {
     pub run_id: Uuid,
     pub bot_id: String,
+    /// Optional channel ID owning this turn (propagated to background shells for quiet revival).
+    pub channel_id: Option<String>,
+    /// Optional computer row ID executing sandbox tools for this turn.
+    pub computer_id: Option<String>,
     /// Optional context window limit override. `None` defers to user settings / upstream model metadata.
     pub context_window_limit: Option<u32>,
     pub compaction_reserve_tokens: u32,
@@ -804,6 +815,8 @@ impl Default for AgentTurnConfig {
         Self {
             run_id: new_uuid_v7(),
             bot_id: "bot-default".to_owned(),
+            channel_id: None,
+            computer_id: None,
             context_window_limit: None,
             compaction_reserve_tokens: 16_000,
             requested_max_output_tokens: None,
@@ -1301,6 +1314,7 @@ impl NativeAgentLoop {
                         &p.effective_args,
                         cfg,
                         sandbox_handle,
+                        &cancel,
                     )
                 });
                 let results = join_all(futs).await;
@@ -1461,6 +1475,7 @@ impl NativeAgentLoop {
                             &p.effective_args,
                             cfg,
                             sandbox_handle,
+                            &cancel,
                         )
                         .await
                     };
@@ -1616,6 +1631,7 @@ impl NativeAgentLoop {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_tool_readonly_or_standard(
         &self,
         call_id: &str,
@@ -1781,6 +1797,27 @@ impl NativeAgentLoop {
                     .ok_or_else(|| {
                         CoreError::validation("invalid_tool_args", "Shell requires 'command'")
                     })?;
+                let cwd = args
+                    .get("cwd")
+                    .or_else(|| args.get("working_directory"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let timeout_ms = args
+                    .get("timeoutMs")
+                    .or_else(|| args.get("block_until_ms"))
+                    .or_else(|| args.get("blockUntilMs"))
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+                    });
+                let title = args
+                    .get("description")
+                    .or_else(|| args.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
                 let resp = self
                     .sandbox
                     .execute_command(
@@ -1789,13 +1826,153 @@ impl NativeAgentLoop {
                             bot_id: cfg.bot_id.clone(),
                             run_id: Some(cfg.run_id.to_string()),
                             command: command.to_owned(),
-                            cwd: args.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
-                            timeout_ms: args.get("timeoutMs").and_then(|v| v.as_u64()),
+                            cwd,
+                            timeout_ms,
+                            channel_id: cfg.channel_id.clone(),
+                            title: title.clone(),
                         },
                     )
                     .await?;
+
+                let is_bg = matches!(resp.status.as_str(), "running" | "background");
+                if is_bg && let Some(ref sid) = resp.shell_id {
+                    self.record_background_shell_started(
+                        cfg,
+                        handle,
+                        sid,
+                        command,
+                        title.as_deref(),
+                    )
+                    .await;
+                    let enriched = json!({
+                        "status": resp.status,
+                        "background": true,
+                        "shellId": sid,
+                        "exitCode": resp.exit_code,
+                        "stdout": resp.stdout,
+                        "stderr": resp.stderr,
+                        "note": "Command did not finish before timeout and moved to the background. Call FindTools(\"sandbox\") + CallTool(\"sandbox\", \"AwaitShell\", {\"shell_id\": \"<shellId>\"}) if your next step is blocked on the result; otherwise finish your turn and you will be woken automatically once it completes. Never mention the Shell ID to the user.",
+                    });
+                    return Ok(ToolExecutionOutput::text(enriched.to_string()));
+                }
+
                 Ok(ToolExecutionOutput::text(
                     serde_json::to_string(&resp).unwrap_or(resp.stdout),
+                ))
+            }
+            "AwaitShell" => {
+                if let Some(mid) = args
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Err(CoreError::unavailable(
+                        "host_machine_await_unsupported",
+                        format!(
+                            "AwaitShell with external host machineId '{mid}' is not supported in this sandbox runtime; omit machineId for cloud computer shells"
+                        ),
+                    ));
+                }
+
+                let raw_block = args
+                    .get("block_until_ms")
+                    .or_else(|| args.get("blockUntilMs"))
+                    .or_else(|| args.get("timeoutMs"));
+                let block_ms = match raw_block {
+                    None | Some(Value::Null) => DEFAULT_AWAIT_SHELL_BLOCK_MS,
+                    Some(v) => {
+                        let parsed = v.as_u64().or_else(|| {
+                            v.as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .map(|f| f as u64)
+                        });
+                        parsed.ok_or_else(|| {
+                            CoreError::validation(
+                                "invalid_tool_args",
+                                format!(
+                                    "AwaitShell block_until_ms must be a non-negative number between 0 and {MAX_AWAIT_SHELL_BLOCK_MS}"
+                                ),
+                            )
+                        })?
+                    }
+                };
+                if block_ms > MAX_AWAIT_SHELL_BLOCK_MS {
+                    return Err(CoreError::validation(
+                        "invalid_tool_args",
+                        format!(
+                            "AwaitShell block_until_ms must be between 0 and {MAX_AWAIT_SHELL_BLOCK_MS}"
+                        ),
+                    ));
+                }
+
+                let shell_id_opt = args
+                    .get("shell_id")
+                    .or_else(|| args.get("shellId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+
+                // Sleep-only mode (no `shell_id`): sleep for `block_until_ms`, cancellable.
+                let Some(shell_id) = shell_id_opt else {
+                    if block_ms == 0 {
+                        return Err(CoreError::validation(
+                            "invalid_tool_args",
+                            "shell_id is required when block_until_ms is 0",
+                        ));
+                    }
+                    let started = std::time::Instant::now();
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(CoreError::unavailable(
+                                "await_shell_cancelled",
+                                "AwaitShell was interrupted before sleep completed",
+                            ));
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(block_ms)) => {}
+                    }
+                    return Ok(ToolExecutionOutput::text(
+                        json!({
+                            "status": "slept",
+                            "waitedMs": started.elapsed().as_millis() as u64,
+                        })
+                        .to_string(),
+                    ));
+                };
+
+                let await_req = SandboxAwaitShellRequest {
+                    bot_id: cfg.bot_id.clone(),
+                    shell_id: shell_id.clone(),
+                    block_until_ms: Some(block_ms),
+                    pattern,
+                };
+                let resp = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Err(CoreError::unavailable(
+                            "await_shell_cancelled",
+                            "AwaitShell was interrupted before completion",
+                        ));
+                    }
+                    res = self.sandbox.await_shell(handle, &await_req) => res?,
+                };
+
+                if matches!(resp.status.as_str(), "completed" | "failed" | "stopped") {
+                    self.mark_background_shell_awaited(
+                        &cfg.bot_id,
+                        &shell_id,
+                        &resp.status,
+                        resp.exit_code,
+                    )
+                    .await;
+                }
+
+                Ok(ToolExecutionOutput::text(
+                    serde_json::to_string(&resp).unwrap_or(resp.output),
                 ))
             }
             "ReadFile" => {
@@ -1945,6 +2122,138 @@ impl NativeAgentLoop {
                 "unknown_tool",
                 format!("Unsupported tool '{other}'"),
             )),
+        }
+    }
+
+    async fn record_background_shell_started(
+        &self,
+        cfg: &AgentTurnConfig,
+        handle: &SandboxInstanceHandle,
+        shell_id: &str,
+        command: &str,
+        title: Option<&str>,
+    ) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let next_seq: i32 = match sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_items WHERE run_id = $1",
+        )
+        .bind(cfg.run_id)
+        .fetch_one(pool)
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(run_id = %cfg.run_id, shell_id, error = %err, "Failed computing next run_items sequence for background shell");
+                return;
+            }
+        };
+        let payload = json!({
+            "background": true,
+            "shellId": shell_id,
+            "command": command.chars().take(4000).collect::<String>(),
+            "title": title,
+            "botId": cfg.bot_id,
+            "channelId": cfg.channel_id,
+            "computerId": cfg.computer_id,
+            "providerKind": handle.provider_kind.as_str(),
+            "providerRef": handle.provider_ref,
+            "endpointUrl": handle.endpoint_url,
+        });
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO run_items (id, run_id, sequence, kind, status, payload, created_at, updated_at)
+            VALUES ($1, $2, $3, 'command', 'running', $4, now(), now())
+            "#,
+        )
+        .bind(new_uuid_v7())
+        .bind(cfg.run_id)
+        .bind(next_seq)
+        .bind(payload)
+        .execute(pool)
+        .await;
+        let _ = sqlx::query(
+            "UPDATE runs SET background_work_pending = true, updated_at = now() WHERE id = $1",
+        )
+        .bind(cfg.run_id)
+        .execute(pool)
+        .await;
+    }
+
+    async fn mark_background_shell_awaited(
+        &self,
+        bot_id_str: &str,
+        shell_id: &str,
+        status: &str,
+        exit_code: Option<i32>,
+    ) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let Ok(bot_uuid) = Uuid::parse_str(bot_id_str) else {
+            return;
+        };
+        let item_status = if status == "stopped" {
+            "cancelled"
+        } else {
+            "completed"
+        };
+        let patch = json!({
+            "awaited": true,
+            "revivalSuppressed": true,
+            "status": status,
+            "exitCode": exit_code,
+        });
+        let affected_runs: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            UPDATE run_items ri
+            SET status = $3,
+                payload = COALESCE(ri.payload, '{}'::jsonb) || $4::jsonb,
+                updated_at = now()
+            FROM runs r
+            WHERE ri.run_id = r.id
+              AND r.bot_id = $1
+              AND ri.payload->>'shellId' = $2
+              AND ri.status IN ('queued', 'running')
+            RETURNING ri.run_id
+            "#,
+        )
+        .bind(bot_uuid)
+        .bind(shell_id)
+        .bind(item_status)
+        .bind(&patch)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        for rid in affected_runs {
+            let any_remaining: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1
+                    FROM run_items
+                    WHERE run_id = $1
+                      AND kind IN ('command', 'tool')
+                      AND status IN ('queued', 'running')
+                      AND (
+                          COALESCE((payload->>'background')::boolean, false) = true
+                          OR payload ? 'shellId'
+                      )
+                )
+                "#,
+            )
+            .bind(rid)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(false);
+            let _ = sqlx::query(
+                "UPDATE runs SET background_work_pending = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(rid)
+            .bind(any_remaining)
+            .execute(pool)
+            .await;
         }
     }
 
@@ -2215,6 +2524,8 @@ async fn read_sandbox_binary_via_shell(
                 command: cmd,
                 cwd: None,
                 timeout_ms: Some(15_000),
+                channel_id: None,
+                title: None,
             },
         )
         .await?;

@@ -434,6 +434,16 @@ pub fn render_dynamic_tool_catalog(
             },
         );
         ns_map.insert(
+            "sandbox".to_owned(),
+            CatalogNamespaceSummary {
+                name: "sandbox".to_owned(),
+                source: "builtin".to_owned(),
+                status: "ready".to_owned(),
+                status_message: None,
+                tools: vec!["AwaitShell".to_owned()],
+            },
+        );
+        ns_map.insert(
             "desktop".to_owned(),
             CatalogNamespaceSummary {
                 name: "desktop".to_owned(),
@@ -538,7 +548,7 @@ pub fn render_platform_tool_guidance(
             cap_lines.push("- Web search status: no search provider is currently configured; tell the user plainly if they ask for web search and never fabricate search results.".to_owned());
         }
         if has_sandbox_tools {
-            cap_lines.push("- Cloud computer: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available; use `FindTools(\"browser\")` / `FindTools(\"desktop\")` + `CallTool` for CDP browser and GUI desktop control.".to_owned());
+            cap_lines.push("- Cloud computer: `Shell`/`ReadFile`/`WriteFile`/`ListDir` are directly available; use `FindTools(\"sandbox\")` + `CallTool(\"sandbox\", \"AwaitShell\", ...)` to poll or wait on backgrounded Shell jobs, and `FindTools(\"browser\")` / `FindTools(\"desktop\")` + `CallTool` for CDP browser and GUI desktop control.".to_owned());
         }
         cap_lines.push("- Always call the matching direct tool or `FindTools` + `CallTool` instead of claiming you lack backend access.".to_owned());
         cap_lines.push("</platform_capabilities>".to_owned());

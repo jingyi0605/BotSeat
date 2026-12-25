@@ -486,6 +486,8 @@ async fn all_seven_byo_sandbox_drivers_and_billing_guardrails_contract_test() {
                     command: "echo hi".into(),
                     cwd: None,
                     timeout_ms: Some(1000),
+                    channel_id: None,
+                    title: None,
                 },
             )
             .await

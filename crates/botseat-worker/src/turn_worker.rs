@@ -701,10 +701,22 @@ impl JobHandler for AgentTurnJobHandler {
             agent_loop = agent_loop.with_web_search_provider(Arc::clone(ws));
         }
 
+        if let Some(ref comp) = computer_opt {
+            let _ = sqlx::query(
+                "UPDATE runs SET target_computer_id = $2, updated_at = now() WHERE id = $1 AND target_computer_id IS NULL",
+            )
+            .bind(run_id)
+            .bind(comp.id)
+            .execute(&self.pool)
+            .await;
+        }
+
         let staging = self.workspace_staging_dir.join(&bot_id);
         let cfg = AgentTurnConfig {
             run_id,
             bot_id: bot_id.clone(),
+            channel_id: payload.channel_id.map(|u| u.to_string()),
+            computer_id: computer_opt.as_ref().map(|c| c.id.to_string()),
             allowed_tools: effective_allowed_tools,
             ..AgentTurnConfig::default()
         };
@@ -846,6 +858,7 @@ impl JobHandler for BotWakeMultiplexHandler {
                 | "subagent_run"
                 | "user_turn"
                 | "question_answered"
+                | "shell_completion"
                 | "voice_digest_silent"
                 | "voice_background_task"
                 | "memory_curation"

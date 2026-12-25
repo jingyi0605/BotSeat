@@ -61,6 +61,10 @@ path = "../../tests/blackbox/spec005_1_inspector_memory_e2e.rs"
 name = "spec005_2_dreaming_e2e"
 path = "../../tests/blackbox/spec005_2_dreaming_e2e.rs"
 
+[[test]]
+name = "spec007_1_background_shells_e2e"
+path = "../../tests/blackbox/spec007_1_background_shells_e2e.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }

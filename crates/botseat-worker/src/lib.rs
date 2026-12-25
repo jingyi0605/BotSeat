@@ -65,7 +65,10 @@ pub use sandbox::{
     SandboxExecutionDriver, SandboxInstanceHandle, WuyingConfig, WuyingDriver,
     build_driver_from_computer, evaluate_billing_guardrails,
 };
-pub use spec005::DaemonBotRunExecutor;
+pub use spec005::{
+    BackgroundShellMonitor, DaemonBotRunExecutor, ShellCompletionRecordInput, ShellRevivalOutcome,
+    record_shell_completion_and_enqueue_revival,
+};
 pub use turn_worker::{
     AgentTurnJobHandler, BotWakeMultiplexHandler, SandboxBillingWatchdog, WatchdogSweepReport,
 };

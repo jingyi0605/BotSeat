@@ -9,7 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use botseat_core::CoreError;
 use botseat_core::sandbox::{
-    SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult, WorkspaceCheckpoint,
+    DEFAULT_AWAIT_SHELL_BLOCK_MS, SandboxAwaitShellRequest, SandboxAwaitShellResponse,
+    SandboxExecRequest, SandboxExecResponse, SandboxFsOp, SandboxFsResult, SandboxShellCompletion,
+    WorkspaceCheckpoint,
 };
 use botseat_core::space_env::SandboxProviderKind;
 use serde_json::{Value, json};
@@ -107,8 +109,10 @@ impl SandboxExecutionDriver for DockerComputerDriver {
             "{}/v1/sandbox/exec",
             self.config.base_url.trim_end_matches('/')
         );
+        let req_timeout =
+            Duration::from_millis(req.timeout_ms.unwrap_or(10_000).saturating_add(30_000));
         let resp = self
-            .apply_headers(self.http.post(&url).json(req))
+            .apply_headers(self.http.post(&url).timeout(req_timeout).json(req))
             .send()
             .await
             .map_err(|e| CoreError::unavailable("docker_exec_failed", e.to_string()))?;
@@ -121,6 +125,150 @@ impl SandboxExecutionDriver for DockerComputerDriver {
         resp.json::<SandboxExecResponse>()
             .await
             .map_err(|e| CoreError::unavailable("docker_exec_decode", e.to_string()))
+    }
+
+    async fn await_shell(
+        &self,
+        _handle: &SandboxInstanceHandle,
+        req: &SandboxAwaitShellRequest,
+    ) -> Result<SandboxAwaitShellResponse, CoreError> {
+        let url = format!(
+            "{}/v1/sandbox/await-shell",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let block_ms = req.block_until_ms.unwrap_or(DEFAULT_AWAIT_SHELL_BLOCK_MS);
+        let req_timeout = Duration::from_millis(block_ms.saturating_add(30_000));
+        let resp = self
+            .apply_headers(self.http.post(&url).timeout(req_timeout).json(req))
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_await_shell_failed", e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| {
+                    format!("POST /v1/sandbox/await-shell returned HTTP {status}: {body}")
+                });
+            return Err(match status.as_u16() {
+                400 => CoreError::validation("invalid_await_shell_request", msg),
+                404 => CoreError::not_found("shell_not_found", msg),
+                _ => CoreError::unavailable("docker_await_shell_failed", msg),
+            });
+        }
+        resp.json::<SandboxAwaitShellResponse>()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_await_shell_decode", e.to_string()))
+    }
+
+    async fn poll_shell_completions(
+        &self,
+        handle: &SandboxInstanceHandle,
+    ) -> Result<Vec<SandboxShellCompletion>, CoreError> {
+        let url = format!(
+            "{}/v1/sandbox/shell-completions?botId={}",
+            self.config.base_url.trim_end_matches('/'),
+            handle.bot_id
+        );
+        let resp = self
+            .apply_headers(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::unavailable("docker_shell_completions_failed", e.to_string())
+            })?;
+        if resp.status().as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::unavailable(
+                "docker_shell_completions_failed",
+                format!(
+                    "GET /v1/sandbox/shell-completions returned HTTP {}",
+                    resp.status()
+                ),
+            ));
+        }
+        let body: Value = resp.json().await.map_err(|e| {
+            CoreError::unavailable("docker_shell_completions_decode", e.to_string())
+        })?;
+        let list = body
+            .get("completions")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        serde_json::from_value(list)
+            .map_err(|e| CoreError::unavailable("docker_shell_completions_decode", e.to_string()))
+    }
+
+    async fn ack_shell_completions(
+        &self,
+        _handle: &SandboxInstanceHandle,
+        shell_ids: &[String],
+    ) -> Result<(), CoreError> {
+        if shell_ids.is_empty() {
+            return Ok(());
+        }
+        let url = format!(
+            "{}/v1/sandbox/shell-completions/ack",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .apply_headers(self.http.post(&url).json(&json!({ "shellIds": shell_ids })))
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::unavailable("docker_shell_completions_ack_failed", e.to_string())
+            })?;
+        if resp.status().is_success() || resp.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(CoreError::unavailable(
+                "docker_shell_completions_ack_failed",
+                format!(
+                    "POST /v1/sandbox/shell-completions/ack returned HTTP {}",
+                    resp.status()
+                ),
+            ))
+        }
+    }
+
+    async fn stop_background_shells(
+        &self,
+        handle: &SandboxInstanceHandle,
+        run_ids: &[String],
+    ) -> Result<usize, CoreError> {
+        let base = self.config.base_url.trim_end_matches('/');
+        let req = if run_ids.is_empty() {
+            self.http.post(format!(
+                "{base}/v1/bots/{}/background-shells/stop",
+                handle.bot_id
+            ))
+        } else {
+            self.http
+                .post(format!(
+                    "{base}/v1/bots/{}/background-shells/stop-runs",
+                    handle.bot_id
+                ))
+                .json(&json!({ "runIds": run_ids }))
+        };
+        let resp = self
+            .apply_headers(req)
+            .send()
+            .await
+            .map_err(|e| CoreError::unavailable("docker_stop_shells_failed", e.to_string()))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(0);
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::unavailable(
+                "docker_stop_shells_failed",
+                format!("background-shells stop returned HTTP {}", resp.status()),
+            ));
+        }
+        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        Ok(body.get("stopped").and_then(Value::as_u64).unwrap_or(0) as usize)
     }
 
     async fn fs_op(
