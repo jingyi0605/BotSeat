@@ -13,6 +13,7 @@ import type {
   TaskPolicyValue,
 } from "../../lib/types";
 import { TASK_POLICY_FIELDS, type TaskPolicyFieldSpec, type TaskPolicyGroupKey } from "./goalPolicyMeta";
+import { ExternalCalendarOverlayRow } from "./ExternalCalendarOverlayRow";
 import { SectionLabel, SettingsGroup, SettingsIntro, SettingsRow } from "./SettingsUi";
 
 function overrideToString(val: FeatureModelOverride | string | null | undefined): string {
@@ -537,24 +538,7 @@ export function GoalsSection({ api, locale, isEnterprise, bots }: GoalsSectionPr
         <SectionLabel>{t("settingsGoalsGroupCalendar")}</SectionLabel>
         {api && <CalendarSubscriptions api={api} locale={locale} disabled={disabled} />}
         <SettingsGroup>
-          {/* External Google Calendar Overlay — Unimplemented */}
-          <SettingsRow
-            title={t("settingsGoalsCalendarExternalTitle")}
-            description={t("settingsGoalsCalendarExternalDesc")}
-            unimplemented
-            unimplementedReasonKey="settingsUnimplementedBackendHint"
-            locale={locale}
-            control={
-              <Select
-                disabled
-                aria-label={t("settingsGoalsCalendarExternalTitle")}
-                value="__unavailable__"
-                onValueChange={() => {}}
-                className="w-[160px]"
-                options={[{ value: "__unavailable__", label: t("settingsUnavailable") }]}
-              />
-            }
-          />
+          <ExternalCalendarOverlayRow api={api} locale={locale} disabled={disabled} />
         </SettingsGroup>
       </fieldset>
     </div>

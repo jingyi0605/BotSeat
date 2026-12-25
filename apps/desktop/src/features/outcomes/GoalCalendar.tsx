@@ -1,8 +1,11 @@
 import { useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { CalendarDays, ChevronLeft, ChevronRight } from "lucide-react";
 import { Spinner } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
-import type { OutcomeRecord } from "../../lib/types";
+import type { WorkspaceApi } from "../../lib/api-client";
+import type { Locale } from "../../lib/theme";
+import type { ExternalCalendarItem, OutcomeRecord } from "../../lib/types";
+import { groupExternalItems, useExternalCalendarOverlay } from "./external-calendar";
 import { GoalRows, type GoalContext } from "./GoalDashboard";
 import {
   dateKey,
@@ -17,16 +20,50 @@ import {
 const modes = ["goDay", "goWeek", "goMonth", "goAgenda"] as const;
 type Mode = (typeof modes)[number];
 
+function ExternalEvent({
+  item,
+  locale,
+  showTime,
+}: {
+  item: ExternalCalendarItem;
+  locale: Locale;
+  showTime: boolean;
+}) {
+  const label = translate(locale, "goExternalEvent");
+  return (
+    <div
+      className="go-event"
+      data-tone="external"
+      data-testid="external-calendar-event"
+      title={`${item.title} · ${label}`}
+    >
+      <CalendarDays size={11} aria-label={label} className="go-event-icon" />
+      {showTime && item.start && (
+        <time>
+          {localDate(item.start).toLocaleTimeString(locale, {
+            hour: "numeric",
+            minute: "2-digit",
+          })}
+        </time>
+      )}
+      {item.title}
+    </div>
+  );
+}
+
 export function GoalCalendar({
   items,
   ctx,
   tools,
   loading = false,
+  api,
 }: {
   items: OutcomeRecord[];
   ctx: GoalContext;
   tools?: ReactNode;
   loading?: boolean;
+  /** Enables the read-only Google Calendar overlay (Settings > Goals). */
+  api?: WorkspaceApi | null;
 }) {
   const { locale, now, open } = ctx;
   const t = (key: AppMessageKey) => translate(locale, key);
@@ -56,9 +93,19 @@ export function GoalCalendar({
     dates.get(day)!.push(o);
   }
   const agenda = mode === "goAgenda";
-  const groups = agenda
-    ? [...dates]
-    : [[dateKey(date), dates.get(dateKey(date)) ?? []] as const];
+  const [rangeFrom, rangeTo] = agenda
+    ? [shift(now, -7), shift(now, 60)]
+    : month || week
+      ? [start, shift(start, length)]
+      : [shift(date, 0), shift(date, 1)];
+  const overlay = useExternalCalendarOverlay(api, rangeFrom, rangeTo);
+  const externalByDay = groupExternalItems(overlay.items);
+  const groupKeys = agenda
+    ? [...new Set([...dates.keys(), ...externalByDay.keys()])].sort()
+    : [dateKey(date)];
+  const groups = groupKeys
+    .map((key) => [key, dates.get(key) ?? [], externalByDay.get(key) ?? []] as const)
+    .filter(([, records, externals]) => !agenda || records.length + externals.length > 0);
   const fmt = (d: Date, options: Intl.DateTimeFormatOptions) =>
     d.toLocaleDateString(locale, options);
   const year = (d: Date) => fmt(d, { year: "numeric" });
@@ -123,6 +170,11 @@ export function GoalCalendar({
         </div>
         {tools}
       </div>
+      {overlay.unavailable && (
+        <p className="go-external-unavailable" role="status" data-testid="external-calendar-unavailable">
+          {t("goExternalUnavailable")}: {overlay.unavailable}
+        </p>
+      )}
       {loading ? (
         <Spinner size={18} />
       ) : month || week ? (
@@ -135,6 +187,10 @@ export function GoalCalendar({
           {days.map((d) => {
             const key = dateKey(d);
             const events = dates.get(key) ?? [];
+            const externals = externalByDay.get(key) ?? [];
+            const limit = month ? 3 : Infinity;
+            const shownExternals = externals.slice(0, Math.max(0, limit - events.length));
+            const hidden = events.length + externals.length - Math.min(limit, events.length + externals.length);
             const current = key === dateKey(now);
             return (
               <div
@@ -173,9 +229,12 @@ export function GoalCalendar({
                     {o.title}
                   </button>
                 ))}
-                {month && events.length > 3 && (
+                {shownExternals.map((item) => (
+                  <ExternalEvent key={item.id} item={item} locale={locale} showTime={week} />
+                ))}
+                {month && hidden > 0 && (
                   <button className="go-link" onClick={() => showDay(d)}>
-                    +{events.length - 3} {t("goMore")}
+                    +{hidden} {t("goMore")}
                   </button>
                 )}
               </div>
@@ -183,7 +242,7 @@ export function GoalCalendar({
           })}
         </div>
       ) : groups.length ? (
-        groups.map(([key, records]) => (
+        groups.map(([key, records, externals]) => (
           <section className="go-section" key={key}>
             {agenda && (
               <h3>
@@ -192,9 +251,16 @@ export function GoalCalendar({
                 })}
               </h3>
             )}
+            {externals.length > 0 && (
+              <div className="go-external-list">
+                {externals.map((item) => (
+                  <ExternalEvent key={item.id} item={item} locale={locale} showTime />
+                ))}
+              </div>
+            )}
             {records.length ? (
               <GoalRows items={records} ctx={ctx} />
-            ) : (
+            ) : externals.length ? null : (
               <p className="go-empty">{t("goNoDates")}</p>
             )}
           </section>

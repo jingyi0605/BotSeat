@@ -15,6 +15,8 @@ import type {
   SystemActivityView,
   SystemVersionView,
 } from "../../lib/types";
+import { BoxDisplayRow } from "./BoxDisplayRow";
+import { HostResourceGauges } from "./HostResourceGauges";
 import { LocalDeployWizard } from "./LocalDeployWizard";
 import { LocalServicesPanel } from "./LocalServicesPanel";
 import { RemoteAccessSection } from "./RemoteAccessSection";
@@ -315,17 +317,7 @@ export function ServerSection({
             </div>
           </div>
 
-          <SettingsRow
-            title={t("settingsServerHostGaugesTitle")}
-            unimplemented
-            unimplementedReasonKey="settingsUnimplementedTelemetryHint"
-            locale={locale}
-            control={
-              <span className="font-mono text-[12px] text-[var(--text-tertiary)]">
-                CPU — · RAM — · Disk —
-              </span>
-            }
-          />
+          <HostResourceGauges api={api} locale={locale} onActivity={setActivity} />
         </SettingsGroup>
       </div>
 
@@ -634,24 +626,7 @@ export function ServerSection({
               </form>
             }
           />
-          <SettingsRow
-            stackControl
-            title={t("settingsCloudBoxDisplayTitle")}
-            description={t("settingsCloudBoxDisplayDesc")}
-            unimplemented
-            unimplementedReasonKey="settingsUnimplementedBackendHint"
-            locale={locale}
-            control={
-              <div className="flex items-center gap-1.5">
-                <input disabled value="1280" className="bs-settings-input w-[68px] text-right" />
-                <span className="text-[var(--text-tertiary)]">×</span>
-                <input disabled value="800" className="bs-settings-input w-[68px] text-right" />
-                <Button variant="secondary" size="xs" disabled>
-                  {t("settingsSaveBtn")}
-                </Button>
-              </div>
-            }
-          />
+          <BoxDisplayRow api={api} locale={locale} />
         </SettingsGroup>
       </div>
     </div>

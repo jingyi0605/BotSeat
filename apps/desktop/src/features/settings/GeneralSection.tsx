@@ -19,7 +19,7 @@ import {
 import { Badge, Button, SegmentedControl, Select, Switch } from "../../components/ui";
 import { translate, type AppMessageKey } from "../../i18n";
 import type { WorkspaceApi } from "../../lib/api-client";
-import type { HostBridge } from "../../lib/host-bridge";
+import type { AccessibilityStatusView, HostBridge } from "../../lib/host-bridge";
 import { SPACE_NAME_MAX_LENGTH, usePersonalSpaceName } from "../../lib/space-names";
 import type { AccentColor, AppearanceMode, GlassBackend, Locale } from "../../lib/theme";
 import type {
@@ -31,6 +31,7 @@ import type {
 } from "../../lib/types";
 import type { SettingsTabId } from "./settingsNavigation";
 import { SectionLabel, SettingsGroup, SettingsRow } from "./SettingsUi";
+import { LocationSharingRow } from "./LocationSharingRow";
 import { useOptionalWorkspace } from "../../stores/workspace";
 
 const MIC_STORAGE_KEY = "botseat:preferred-microphone";
@@ -176,6 +177,28 @@ export function GeneralSection({
   const [features, setFeatures] = useState<FeatureSettingsView | null>(null);
   const [featureSaving, setFeatureSaving] = useState(false);
   const [botDockEnabled, setBotDockEnabled] = useState(false);
+  // BotDock drags across apps need macOS Accessibility trust (Spec 012.1 requirement 4).
+  const [axStatus, setAxStatus] = useState<AccessibilityStatusView | null>(null);
+  const [axRequesting, setAxRequesting] = useState(false);
+  useEffect(() => {
+    if (isHostedWeb || !bridge.accessibilityStatus) return;
+    let alive = true;
+    const refresh = () => {
+      void bridge
+        .accessibilityStatus?.()
+        .then((next) => {
+          if (alive) setAxStatus(next);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    // Returning from System Settings re-focuses the window: re-probe the grant then.
+    window.addEventListener("focus", refresh);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [bridge, isHostedWeb]);
 
   // Microphone
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
@@ -698,13 +721,39 @@ export function GeneralSection({
             <SettingsRow
               title={t("settingsBotDockAccessibilityTitle")}
               description={t("settingsBotDockAccessibilityDesc")}
-              unimplemented
-              unimplementedReasonKey="settingsUnimplementedHostHint"
-              locale={locale}
               control={
-                <Button variant="secondary" size="xs" disabled>
-                  {t("settingsEnableBtn")}
-                </Button>
+                <div className="flex items-center gap-2" data-testid="botdock-accessibility">
+                  <Badge
+                    tone={axStatus && (axStatus.trusted || !axStatus.required) ? "success" : "neutral"}
+                    size="sm"
+                    dot
+                  >
+                    {!axStatus
+                      ? t("settingsAxChecking")
+                      : !axStatus.required
+                        ? t("settingsAxNotRequired")
+                        : axStatus.trusted
+                          ? t("settingsAxGranted")
+                          : t("settingsAxNotGranted")}
+                  </Badge>
+                  {axStatus?.required && !axStatus.trusted ? (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      loading={axRequesting}
+                      onClick={() => {
+                        setAxRequesting(true);
+                        void bridge
+                          .requestAccessibility?.()
+                          .then((next) => setAxStatus(next))
+                          .catch(() => undefined)
+                          .finally(() => setAxRequesting(false));
+                      }}
+                    >
+                      {t("settingsEnableBtn")}
+                    </Button>
+                  ) : null}
+                </div>
               }
             />
           </>
@@ -862,17 +911,28 @@ export function GeneralSection({
         {!isHostedWeb ? (
           <SettingsRow
             title={t("settingsMicSystemSettingsBtn")}
-            unimplemented
-            unimplementedReasonKey="settingsUnimplementedHostHint"
-            locale={locale}
+            description={t("settingsMicSystemSettingsDesc")}
             control={
-              <Button variant="secondary" size="xs" disabled>
-                {t("settingsMicSystemSettingsBtn")}
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={!bridge.openSystemSettings}
+                onClick={() => void bridge.openSystemSettings?.("microphone").catch(() => undefined)}
+              >
+                {t("settingsOpenBtn")}
               </Button>
             }
           />
         ) : null}
       </SettingsGroup>
+
+      {/* Privacy & Location Sharing */}
+      <LocationSharingRow
+        api={api}
+        bridge={bridge}
+        locale={locale}
+        isHostedWeb={isHostedWeb}
+      />
     </div>
   );
 }

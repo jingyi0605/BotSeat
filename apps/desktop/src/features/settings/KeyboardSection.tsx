@@ -51,6 +51,7 @@ export function KeyboardSection({
   const t = (key: AppMessageKey) => translate(locale, key);
   const [recordingAction, setRecordingAction] = useState<string | null>(null);
   const [shortcutError, setShortcutError] = useState<string | null>(null);
+  const fnDictationOn = shortcuts?.bindings.dictation === "Fn";
 
   const defaultScreenbotKey =
     detectShortcutPlatform() === "macos" ? "DoubleCommand" : "Ctrl+Shift+2";
@@ -332,18 +333,52 @@ export function KeyboardSection({
           );
         })}
 
-        <SettingsRow
-          title={t("settingsKeyboardFnDictationTitle")}
-          description={t("settingsKeyboardFnDictationDesc")}
-          unimplemented
-          unimplementedReasonKey="settingsUnimplementedHostHint"
-          locale={locale}
-          control={
-            <Button variant="secondary" size="xs" disabled>
-              {t("settingsShortcutRecordBtn")}
-            </Button>
-          }
-        />
+        {detectShortcutPlatform() === "macos" ? (
+          <SettingsRow
+            title={t("settingsKeyboardFnDictationTitle")}
+            description={
+              <>
+                {fnDictationOn ? t("settingsFnDictationOnDesc") : t("settingsKeyboardFnDictationDesc")}
+                {"\n"}
+                {t("settingsFnDictationGlobeHint")}
+              </>
+            }
+            control={
+              <div className="flex items-center gap-2" data-testid="fn-dictation">
+                {fnDictationOn ? (
+                  <Badge tone="success" size="sm" dot>
+                    {t("settingsFnDictationOn")}
+                  </Badge>
+                ) : null}
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => {
+                    setShortcutError(null);
+                    void bridge
+                      .setShortcut(
+                        "dictation",
+                        fnDictationOn ? DEFAULT_IN_APP_SHORTCUTS.dictation : "Fn",
+                      )
+                      .then(onShortcutsUpdate)
+                      .catch((err) =>
+                        setShortcutError(err instanceof Error ? err.message : String(err)),
+                      );
+                  }}
+                >
+                  {fnDictationOn ? t("settingsFnDictationUseShortcut") : t("settingsFnDictationUseFn")}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void bridge.openSystemSettings?.("keyboard").catch(() => undefined)}
+                >
+                  {t("settingsFnDictationKeyboardSettings")}
+                </Button>
+              </div>
+            }
+          />
+        ) : null}
       </SettingsGroup>
     </div>
   );

@@ -439,6 +439,7 @@ export function OutcomesView({
               ctx={ctx}
               tools={filters}
               loading={loading}
+              api={api}
             />
           ) : tab === "goalNeedsMe" ? (
             <section className="go-needs">
