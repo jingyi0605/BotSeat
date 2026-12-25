@@ -39,7 +39,42 @@ fn every_builtin_plugin_is_authored_by_botseat() {
 #[test]
 fn builtin_catalog_validates_all_14_core_families_plus_t3_code() {
     let count = validate_builtin_catalog().expect("entire built-in catalog must pass validation");
-    assert_eq!(count, 40);
+    assert_eq!(count, 41);
+
+    // Verify WhatsApp exposes 19 Bot-visible tools (18 core + read_result) and hides all 6 host-only tools
+    let wa = find_builtin_manifest("whatsapp").expect("whatsapp manifest must exist");
+    let wa_conn = &wa.connections[0];
+    assert!(wa_conn.persistent_state);
+    assert!(wa_conn.events.as_ref().is_some_and(|e| e.long_poll));
+    assert!(wa_conn.device_link.is_some());
+    let wa_discovered: Vec<DiscoveredMcpTool> = wa_conn
+        .tools
+        .iter()
+        .map(|t| DiscoveredMcpTool {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.input_schema.clone(),
+            risk: Some(t.risk),
+            annotations: None,
+            meta: if t.host_only {
+                Some(json!({"hostOnly": true}))
+            } else {
+                None
+            },
+        })
+        .collect();
+    let wa_visible = filter_bot_visible_tools(Some(wa_conn), &wa_discovered);
+    assert_eq!(wa_visible.len(), 19);
+    for host_tool in [
+        "whatsapp_start_link",
+        "whatsapp_finish_link",
+        "whatsapp_link_status",
+        "whatsapp_cancel_link",
+        "whatsapp_remove_account",
+        "whatsapp_poll_events",
+    ] {
+        assert!(wa_visible.iter().all(|t| t.name != host_tool));
+    }
 
     // Verify CodexHost exposes exactly 26 Bot-visible tools and hides all 5 `_host_*` tools
     let codex = find_builtin_manifest("codex-host").unwrap();

@@ -13,6 +13,7 @@ pub mod maps;
 pub mod notify_shared;
 pub mod productivity;
 pub mod siyuan;
+pub mod whatsapp;
 
 pub use bitwarden::{BitwardenFetchedCredential, BitwardenVaultClient, BitwardenVaultConfig};
 pub use catalog::{

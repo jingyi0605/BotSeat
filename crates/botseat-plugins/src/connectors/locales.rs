@@ -363,4 +363,14 @@ pub(crate) const BUILTIN_LOCALE_FILES: &[(&str, &str, &str)] = &[
         "zh-CN",
         include_str!("../../plugins/wecom-notify/locales/zh-CN.json"),
     ),
+    (
+        "whatsapp",
+        "en",
+        include_str!("../../plugins/whatsapp/locales/en.json"),
+    ),
+    (
+        "whatsapp",
+        "zh-CN",
+        include_str!("../../plugins/whatsapp/locales/zh-CN.json"),
+    ),
 ];

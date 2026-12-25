@@ -1,0 +1,16 @@
+{
+  "setup": {
+    "instructions": "在手机 WhatsApp 中打开“设置 → 已关联设备 → 关联设备”，然后扫描此二维码。关联和初始历史同步完成前请保持 WhatsApp 打开，新二维码会自动刷新。",
+    "fields": {
+      "WHATSAPP_READ_ONLY": {
+        "label": "只读模式",
+        "description": "启用后仅允许搜索、读取历史与下载媒体，禁用发消息、发文件、表态、编辑、修改会话和历史补拉。"
+      },
+      "WHATSAPP_MAX_MESSAGES": {
+        "label": "本地消息上限",
+        "description": "本地保留的最大消息条数（1,000 到 1,000,000，默认 100,000）。",
+        "placeholder": "100000"
+      }
+    }
+  }
+}

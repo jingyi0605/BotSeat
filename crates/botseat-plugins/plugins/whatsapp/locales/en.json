@@ -1,0 +1,16 @@
+{
+  "setup": {
+    "instructions": "In WhatsApp on your phone, open Settings → Linked devices → Link a device, then scan this code. Keep WhatsApp open while linking and initial history sync finish. New codes appear automatically.",
+    "fields": {
+      "WHATSAPP_READ_ONLY": {
+        "label": "Read-only mode",
+        "description": "Enable to allow only search, read history, and media downloads while disabling sending, reactions, edits, chat updates, and history backfill."
+      },
+      "WHATSAPP_MAX_MESSAGES": {
+        "label": "Local message storage limit",
+        "description": "Maximum retained messages stored locally (1,000 to 1,000,000; default 100,000).",
+        "placeholder": "100000"
+      }
+    }
+  }
+}

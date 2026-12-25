@@ -20,6 +20,17 @@ async fn main() {
         }
     };
 
+    if plugin_key == "whatsapp" {
+        let extra_args: Vec<String> = std::env::args().skip(2).collect();
+        if let Err(err) =
+            botseat_plugins::connectors::whatsapp::run_whatsapp_stdio_server(&extra_args).await
+        {
+            eprintln!("{}", err.message());
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 

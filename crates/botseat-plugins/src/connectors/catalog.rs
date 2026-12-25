@@ -38,6 +38,7 @@ pub const ALL_NOTIFICATION_PLUGIN_KEYS: &[&str] = &[
 
 pub const ALL_BUILTIN_PLUGIN_KEYS: &[&str] = &[
     "wechat",
+    "whatsapp",
     "feishu-bot",
     "feishu-notify",
     "dingtalk-bot",
@@ -339,6 +340,144 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         upstream: None,
         runtime_assets: Vec::new(),
     });
+
+    // 1b. Personal WhatsApp (`whatsapp` v1.0.13, `Spec 010.5` / `FP-101`)
+    {
+        let wa_tools: Vec<PluginToolDef> =
+            crate::connectors::whatsapp::whatsapp_tool_descriptors(false, true)
+                .into_iter()
+                .map(|d| PluginToolDef {
+                    name: d.name,
+                    description: d.description,
+                    risk: d.risk.unwrap_or(ToolRisk::Read),
+                    input_schema: d.input_schema,
+                    read_only_hint: d.annotations.and_then(|a| a.read_only_hint),
+                    host_only: d
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("hostOnly"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect();
+        let mut wa_instructions_i18n = std::collections::BTreeMap::new();
+        wa_instructions_i18n.insert(
+            "zh-CN".to_owned(),
+            "在手机 WhatsApp 中打开“设置 → 已关联设备 → 关联设备”，然后扫描此二维码。关联和初始历史同步完成前请保持 WhatsApp 打开，新二维码会自动刷新。".to_owned(),
+        );
+        list.push(PluginManifest {
+            schema_version: 1,
+            key: "whatsapp".to_owned(),
+            version: "1.0.13".to_owned(),
+            name: PluginLocalizedText {
+                en: "WhatsApp".to_owned(),
+                zh_cn: Some("WhatsApp".to_owned()),
+            },
+            description: PluginLocalizedText {
+                en: "Watch incoming WhatsApp messages, search conversations, read history, send messages and attachments, and manage chats.".to_owned(),
+                zh_cn: Some("监听 WhatsApp 新消息、搜索对话、读取历史记录、发送消息和附件，并管理聊天。".to_owned()),
+            },
+            components: vec![ComponentKind::Mcp, ComponentKind::Skills],
+            icon_data_url: None,
+            personal_mode_only: false,
+            author: Some(BUILTIN_PLUGIN_AUTHOR.to_owned()),
+            connections: vec![PluginConnectorDef {
+                id: "whatsapp".to_owned(),
+                transport: ConnectorTransport::Stdio,
+                auth: ConnectorAuth::None,
+                endpoint: None,
+                command: Some("botseat-connector".to_owned()),
+                args: vec!["whatsapp".to_owned()],
+                persistent_state: true,
+                setup: Some(ConnectorSetupDef {
+                    fields: vec![
+                        PluginFieldDef {
+                            name: "WHATSAPP_READ_ONLY".to_owned(),
+                            label: Some("Read-only mode".to_owned()),
+                            required: false,
+                            secret: false,
+                            default: Some(json!("false")),
+                            environment: Some("WHATSAPP_READ_ONLY".to_owned()),
+                            format: Some("boolean".to_owned()),
+                            description: Some(
+                                "Enable to allow only search, read history, and media downloads while disabling sending, reactions, edits, chat updates, and history backfill.".to_owned(),
+                            ),
+                            placeholder: None,
+                            i18n: Default::default(),
+                        },
+                        PluginFieldDef {
+                            name: "WHATSAPP_MAX_MESSAGES".to_owned(),
+                            label: Some("Local message storage limit".to_owned()),
+                            required: false,
+                            secret: false,
+                            default: Some(json!("100000")),
+                            environment: Some("WHATSAPP_MAX_MESSAGES".to_owned()),
+                            format: None,
+                            description: Some(
+                                "Maximum retained messages stored locally (1,000 to 1,000,000; default 100,000).".to_owned(),
+                            ),
+                            placeholder: Some("100000".to_owned()),
+                            i18n: Default::default(),
+                        },
+                    ],
+                    instructions: Some(
+                        "In WhatsApp on your phone, open Settings → Linked devices → Link a device, then scan this code. Keep WhatsApp open while linking finishes.".to_owned(),
+                    ),
+                    instructions_i18n: wa_instructions_i18n,
+                }),
+                tools: wa_tools,
+                events: Some(ConnectorEventsDef {
+                    source: PluginEventSourceKind::Plugin,
+                    poll_tool: "whatsapp_poll_events".to_owned(),
+                    interval_seconds: None,
+                    long_poll: true,
+                }),
+                drafts: None,
+                notifications: None,
+                messaging: None,
+                device_link: Some(ConnectorDeviceLinkDef {
+                    start_tool: "whatsapp_start_link".to_owned(),
+                    finish_tool: "whatsapp_finish_link".to_owned(),
+                    status_tool: "whatsapp_link_status".to_owned(),
+                    cancel_tool: "whatsapp_cancel_link".to_owned(),
+                    remove_tool: "whatsapp_remove_account".to_owned(),
+                    max_qr_refreshes: None,
+                }),
+                work_tracking: None,
+                storage: None,
+            }],
+            skills: vec![
+                PluginSkillDef {
+                    slug: "whatsapp".to_owned(),
+                    name: "whatsapp".to_owned(),
+                    description: Some(
+                        "Watch incoming WhatsApp messages, read conversations, resolve contacts, send messages and attachments, and manage chats.".to_owned(),
+                    ),
+                    path: Some("skills/whatsapp/SKILL.md".to_owned()),
+                    content: Some(
+                        include_str!("../../plugins/whatsapp/skills/whatsapp/SKILL.md").to_owned(),
+                    ),
+                    agents: Vec::new(),
+                },
+                PluginSkillDef {
+                    slug: "whatsapp-setup".to_owned(),
+                    name: "whatsapp-setup".to_owned(),
+                    description: Some(
+                        "Check WhatsApp sync and history coverage, explain account-settings linking, recover a disconnected session, or remove the device.".to_owned(),
+                    ),
+                    path: Some("skills/whatsapp-setup/SKILL.md".to_owned()),
+                    content: Some(
+                        include_str!("../../plugins/whatsapp/skills/whatsapp-setup/SKILL.md")
+                            .to_owned(),
+                    ),
+                    agents: Vec::new(),
+                },
+            ],
+            setup_fields: Vec::new(),
+            upstream: None,
+            runtime_assets: Vec::new(),
+        });
+    }
 
     // 2. Feishu Bot & Notify
     list.push(PluginManifest {
@@ -2949,6 +3088,32 @@ pub fn builtin_plugin_package_files(
                 include_str!("../../plugins/email/skills/email-mailbox/SKILL.md").to_owned(),
             );
         }
+        "whatsapp" => {
+            files.insert(
+                "LICENSE".to_owned(),
+                include_str!("../../plugins/whatsapp/LICENSE").to_owned(),
+            );
+            files.insert(
+                "NOTICE.md".to_owned(),
+                include_str!("../../plugins/whatsapp/NOTICE.md").to_owned(),
+            );
+            files.insert(
+                "THIRD-PARTY-NOTICES.txt".to_owned(),
+                include_str!("../../plugins/whatsapp/THIRD-PARTY-NOTICES.txt").to_owned(),
+            );
+            files.insert(
+                "release.json".to_owned(),
+                include_str!("../../plugins/whatsapp/release.json").to_owned(),
+            );
+            files.insert(
+                "skills/whatsapp/SKILL.md".to_owned(),
+                include_str!("../../plugins/whatsapp/skills/whatsapp/SKILL.md").to_owned(),
+            );
+            files.insert(
+                "skills/whatsapp-setup/SKILL.md".to_owned(),
+                include_str!("../../plugins/whatsapp/skills/whatsapp-setup/SKILL.md").to_owned(),
+            );
+        }
         _ => {}
     }
     files
@@ -2957,7 +3122,7 @@ pub fn builtin_plugin_package_files(
 /// Marketplace category of a plugin key; unknown keys fall back to `custom`.
 pub fn plugin_category(plugin_key: &str) -> &'static str {
     match plugin_key {
-        "wechat" | "feishu-bot" | "dingtalk-bot" => "messaging",
+        "wechat" | "whatsapp" | "feishu-bot" | "dingtalk-bot" => "messaging",
         "email" | "notion" | "siyuan" | "dingtalk-workspace" => "office",
         key if ALL_NOTIFICATION_PLUGIN_KEYS.contains(&key) => "notification",
         "github" | "dsh-web" | "codex-host" | "t3-code" => "developer",
