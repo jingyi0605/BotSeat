@@ -1,0 +1,25 @@
+name: botseat_mobile
+description: BotSeat cross-platform mobile client (Flutter + Rust Core, iOS 26 Liquid Glass).
+publish_to: 'none'
+version: 1.0.0+68
+
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+  flutter: '>=3.27.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_rust_bridge: 2.13.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  shaders:
+    - shaders/liquid_glass.frag

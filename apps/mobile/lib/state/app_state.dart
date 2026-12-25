@@ -1,0 +1,520 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../design_system/glass_quality_controller.dart';
+import '../design_system/haptics.dart';
+import '../design_system/theme_tokens.dart';
+import '../l10n/app_strings.dart';
+import 'models.dart';
+import 'seed_data.dart';
+
+export 'models.dart';
+export 'seed_data.dart';
+
+/// Reactive app-wide state shared by every screen. Preferences, active
+/// space / connection and the in-memory domain lists live here; Step 5 swaps
+/// seed data for Rust Core FFI results through the `apply*` methods.
+class AppController extends ChangeNotifier {
+  AppController({
+    AppSeed? seed,
+    ThemePreference themePreference = ThemePreference.system,
+    AccentColor accent = AccentColor.black,
+    AppLocale locale = AppLocale.zh,
+    bool hapticsEnabled = true,
+    bool reduceGlass = false,
+    ConnectionMode connectionMode = ConnectionMode.preview,
+    bool signedIn = true,
+  })  : _themePreference = themePreference,
+        _accent = accent,
+        _hapticsEnabled = hapticsEnabled,
+        _connectionMode = connectionMode,
+        localeController = AppLocaleController(locale),
+        glassQuality = GlassQualityController(reduceTransparencyAndMotion: reduceGlass) {
+    final s = seed ?? AppSeed.preview();
+    _user = signedIn ? s.user : null;
+    _spaces = List<SavedSpace>.of(s.spaces);
+    _activeSpaceId = _spaces.isEmpty ? null : _spaces.first.id;
+    _serverUrl = _spaces.isEmpty ? '' : _spaces.first.serverUrl;
+    _bots = List<BotProfile>.of(s.bots);
+    _conversations = List<ConversationSummary>.of(s.conversations);
+    _messages = List<ChatMessage>.of(s.messages);
+    _needsMe = List<NeedsMeItem>.of(s.needsMe);
+    _todos = List<NeedsMeItem>.of(s.todos);
+    _outcomes = List<OutcomeSummary>.of(s.outcomes);
+    _outcomeStats = s.outcomeStats;
+    _events = List<CalendarEvent>.of(s.events);
+    _library = List<LibraryEntry>.of(s.library);
+    _plugins = List<PluginItem>.of(s.plugins);
+    _routines = List<RoutineItem>.of(s.routines);
+    _memories = List<BotMemory>.of(s.memories);
+    _tasks = List<ActiveTask>.of(s.tasks);
+    _providers = List<ModelProviderSummary>.of(s.providers);
+    _tokenUsage = s.tokenUsage;
+    _settings = s.settings;
+    Haptics.instance.enabled = hapticsEnabled;
+    localeController.addListener(notifyListeners);
+    glassQuality.addListener(notifyListeners);
+  }
+
+  /// Locale lives in its own notifier so string-only rebuilds stay cheap.
+  final AppLocaleController localeController;
+
+  /// User-controlled inputs of the glass quality decision.
+  final GlassQualityController glassQuality;
+
+  // ---------------------------------------------------------------------------
+  // Preferences
+  // ---------------------------------------------------------------------------
+
+  ThemePreference _themePreference;
+  AccentColor _accent;
+  bool _hapticsEnabled;
+
+  ThemePreference get themePreference => _themePreference;
+  set themePreference(ThemePreference value) => _set(() => _themePreference = value, _themePreference != value);
+
+  AccentColor get accent => _accent;
+  set accent(AccentColor value) => _set(() => _accent = value, _accent != value);
+
+  AppLocale get locale => localeController.locale;
+  set locale(AppLocale value) => localeController.locale = value;
+  void toggleLocale() => localeController.toggle();
+
+  bool get hapticsEnabled => _hapticsEnabled;
+  set hapticsEnabled(bool value) {
+    Haptics.instance.enabled = value;
+    _set(() => _hapticsEnabled = value, _hapticsEnabled != value);
+  }
+
+  /// In-app "降低透明度与动效".
+  bool get reduceGlass => glassQuality.reduceTransparencyAndMotion;
+  set reduceGlass(bool value) => glassQuality.reduceTransparencyAndMotion = value;
+
+  Brightness resolveBrightness(Brightness platform) {
+    switch (_themePreference) {
+      case ThemePreference.system:
+        return platform;
+      case ThemePreference.light:
+        return Brightness.light;
+      case ThemePreference.dark:
+        return Brightness.dark;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session, spaces and connection
+  // ---------------------------------------------------------------------------
+
+  AppUser? _user;
+  late List<SavedSpace> _spaces;
+  String? _activeSpaceId;
+  String _serverUrl = '';
+  ConnectionMode _connectionMode;
+  bool _enterpriseFailClosed = false;
+
+  AppUser? get user => _user;
+  bool get isSignedIn => _user != null;
+  List<SavedSpace> get savedSpaces => List<SavedSpace>.unmodifiable(_spaces);
+  SavedSpace? get activeSpace {
+    for (final s in _spaces) {
+      if (s.id == _activeSpaceId) return s;
+    }
+    return null;
+  }
+
+  SpaceKind get activeSpaceKind => activeSpace?.kind ?? SpaceKind.personal;
+  bool get isEnterprise => activeSpaceKind == SpaceKind.enterprise;
+  String? get enterpriseName => isEnterprise ? activeSpace?.enterpriseName : null;
+  String get serverUrl => _serverUrl;
+  ConnectionMode get connectionMode => _connectionMode;
+  bool get isLive => _connectionMode == ConnectionMode.liveBackend;
+
+  /// Enterprise Hub unreachable: writes pause until it reconnects (fail closed).
+  bool get enterpriseFailClosed => isEnterprise && _enterpriseFailClosed;
+
+  /// Enterprise spaces only use Hub models: every model setting is hidden.
+  bool get modelSettingsVisible => !isEnterprise;
+
+  void signIn({required AppUser user, required String serverUrl, ConnectionMode mode = ConnectionMode.liveBackend}) {
+    _user = user;
+    _serverUrl = serverUrl;
+    _connectionMode = mode;
+    notifyListeners();
+  }
+
+  void signOut() {
+    _user = null;
+    notifyListeners();
+  }
+
+  void switchSpace(String spaceId) {
+    final target = _spaces.where((s) => s.id == spaceId).firstOrNull;
+    if (target == null || target.id == _activeSpaceId) return;
+    _activeSpaceId = target.id;
+    _serverUrl = target.serverUrl;
+    _enterpriseFailClosed = false;
+    notifyListeners();
+  }
+
+  void addSpace(SavedSpace space, {bool activate = true}) {
+    _spaces = <SavedSpace>[..._spaces.where((s) => s.id != space.id), space];
+    if (activate) {
+      _activeSpaceId = space.id;
+      _serverUrl = space.serverUrl;
+    }
+    notifyListeners();
+  }
+
+  void removeSpace(String spaceId) {
+    _spaces = _spaces.where((s) => s.id != spaceId).toList();
+    if (_activeSpaceId == spaceId) {
+      _activeSpaceId = _spaces.isEmpty ? null : _spaces.first.id;
+      _serverUrl = activeSpace?.serverUrl ?? '';
+    }
+    notifyListeners();
+  }
+
+  void setEnterpriseFailClosed(bool value) => _set(() => _enterpriseFailClosed = value, _enterpriseFailClosed != value);
+
+  void setConnectionMode(ConnectionMode mode) => _set(() => _connectionMode = mode, _connectionMode != mode);
+
+  // ---------------------------------------------------------------------------
+  // Domain data
+  // ---------------------------------------------------------------------------
+
+  late List<BotProfile> _bots;
+  late List<ConversationSummary> _conversations;
+  late List<ChatMessage> _messages;
+  late List<NeedsMeItem> _needsMe;
+  late List<NeedsMeItem> _todos;
+  late List<OutcomeSummary> _outcomes;
+  late OutcomeStats _outcomeStats;
+  late List<CalendarEvent> _events;
+  late List<LibraryEntry> _library;
+  late List<PluginItem> _plugins;
+  late List<RoutineItem> _routines;
+  late List<BotMemory> _memories;
+  late List<ActiveTask> _tasks;
+  late List<ModelProviderSummary> _providers;
+  late TokenUsageSummary _tokenUsage;
+  late AppSettingsValues _settings;
+  List<SidebarSectionSpec> _sidebarSections = const <SidebarSectionSpec>[];
+  Map<String, String> _sectionByChannel = const <String, String>{};
+  List<String>? _serverPinnedIds;
+  final Map<String, Uint8List> _avatarCache = <String, Uint8List>{};
+
+  List<BotProfile> get bots => List<BotProfile>.unmodifiable(_bots);
+  List<SidebarSectionSpec> get sidebarSections => List<SidebarSectionSpec>.unmodifiable(_sidebarSections);
+  Map<String, String> get sectionByChannel => Map<String, String>.unmodifiable(_sectionByChannel);
+  bool get hasServerSidebarLayout => _serverPinnedIds != null || _sidebarSections.isNotEmpty || _sectionByChannel.isNotEmpty;
+
+  Uint8List? avatarBytesFor(String? url) => (url == null || url.isEmpty) ? null : _avatarCache[url];
+
+  void putAvatarBytes(String url, Uint8List bytes) {
+    if (url.isEmpty || bytes.isEmpty) return;
+    _avatarCache[url] = bytes;
+    notifyListeners();
+  }
+
+  List<BotProfile> get pinnedBots {
+    final serverPins = _serverPinnedIds;
+    if (serverPins != null) {
+      final result = <BotProfile>[];
+      final seen = <String>{};
+      for (final pinId in serverPins) {
+        final match = _bots.where((b) => b.id == pinId || b.dmChannelId == pinId).firstOrNull;
+        if (match != null && seen.add(match.id)) {
+          result.add(match);
+        }
+      }
+      return result;
+    }
+    return _bots.where((b) => b.pinned).toList(growable: false);
+  }
+  List<ConversationSummary> get conversations => List<ConversationSummary>.unmodifiable(_conversations);
+  List<ConversationSummary> conversationsIn(ConversationSection section) =>
+      _conversations.where((c) => c.section == section).toList(growable: false);
+  List<NeedsMeItem> get needsMe => List<NeedsMeItem>.unmodifiable(_needsMe);
+  List<NeedsMeItem> get todos => List<NeedsMeItem>.unmodifiable(_todos);
+  List<OutcomeSummary> get outcomes => List<OutcomeSummary>.unmodifiable(_outcomes);
+  OutcomeStats get outcomeStats => _outcomeStats;
+  List<CalendarEvent> get events => List<CalendarEvent>.unmodifiable(_events);
+  List<LibraryEntry> get library => List<LibraryEntry>.unmodifiable(_library);
+  List<PluginItem> get plugins => List<PluginItem>.unmodifiable(_plugins);
+  List<RoutineItem> get routines => List<RoutineItem>.unmodifiable(_routines);
+  List<BotMemory> get memories => List<BotMemory>.unmodifiable(_memories);
+  List<ActiveTask> get tasks => List<ActiveTask>.unmodifiable(_tasks);
+  List<ModelProviderSummary> get providers => List<ModelProviderSummary>.unmodifiable(_providers);
+  TokenUsageSummary get tokenUsage => _tokenUsage;
+  AppSettingsValues get settings => _settings;
+
+  int get needsMeCount => _needsMe.length;
+  int get activeWorkingBotsCount => _bots.where((b) => b.working).length;
+  int get overdueCount => _events.where((e) => e.overdue).length;
+  int get installedPluginCount => _plugins.where((p) => p.state != PluginConnectionState.notInstalled).length;
+
+  BotProfile? botById(String id) => _bots.where((b) => b.id == id).firstOrNull;
+  ConversationSummary? conversationById(String id) => _conversations.where((c) => c.id == id).firstOrNull;
+
+  /// Primary 1:1 conversation of a bot.
+  ConversationSummary? conversationForBot(String botId) =>
+      _conversations.where((c) => !c.isGroup && c.botIds.contains(botId)).firstOrNull;
+
+  List<ChatMessage> messagesFor(String conversationId) =>
+      _messages.where((m) => m.conversationId == conversationId).toList(growable: false);
+  List<RoutineItem> routinesFor(String botId) => _routines.where((r) => r.botId == botId).toList(growable: false);
+  List<BotMemory> memoriesFor(String botId) => _memories.where((m) => m.botId == botId).toList(growable: false);
+  List<ActiveTask> tasksFor(String botId) => _tasks.where((t) => t.botId == botId).toList(growable: false);
+  List<LibraryEntry> libraryFor(String botId) => _library.where((e) => e.botId == botId).toList(growable: false);
+  List<CalendarEvent> eventsOn(DateTime day) => _events
+      .where((e) => e.date.year == day.year && e.date.month == day.month && e.date.day == day.day)
+      .toList(growable: false);
+
+  // ---- mutations (optimistic, local) ----
+
+  void markConversationRead(String id) => _replaceConversation(id, (c) => c.copyWith(unread: 0));
+  void toggleConversationMute(String id) => _replaceConversation(id, (c) => c.copyWith(muted: !c.muted));
+
+  void toggleBotPin(String botId) {
+    _bots = <BotProfile>[for (final b in _bots) b.id == botId ? b.copyWith(pinned: !b.pinned) : b];
+    notifyListeners();
+  }
+
+  void updateBot(BotProfile bot) {
+    _bots = <BotProfile>[for (final b in _bots) b.id == bot.id ? bot : b];
+    notifyListeners();
+  }
+
+  void sendMessage(String conversationId, String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    _messages = <ChatMessage>[
+      ..._messages,
+      ChatMessage(
+        id: 'local-${DateTime.now().microsecondsSinceEpoch}',
+        conversationId: conversationId,
+        role: ChatRole.user,
+        kind: ChatBlockKind.text,
+        text: LocalizedText.same(trimmed),
+      ),
+    ];
+    _replaceConversation(conversationId, (c) => c.copyWith(lastMessage: LocalizedText.same(trimmed)), notify: false);
+    notifyListeners();
+  }
+
+  /// Removes a NeedsMe / todo item after approve / decide / accept / done.
+  void resolveNeedsMe(String id) {
+    final before = _needsMe.length + _todos.length;
+    _needsMe = _needsMe.where((n) => n.id != id).toList();
+    _todos = _todos.where((n) => n.id != id).toList();
+    if (_needsMe.length + _todos.length != before) {
+      _outcomeStats = OutcomeStats(
+        needsMe: _needsMe.length,
+        inProgress: _outcomeStats.inProgress,
+        dueThisWeek: _outcomeStats.dueThisWeek,
+        doneThisWeek: _outcomeStats.doneThisWeek + 1,
+      );
+      notifyListeners();
+    }
+  }
+
+  void toggleRoutine(String id) {
+    _routines = <RoutineItem>[for (final r in _routines) r.id == id ? r.copyWith(enabled: !r.enabled) : r];
+    notifyListeners();
+  }
+
+  void addMemory(BotMemory memory) {
+    _memories = <BotMemory>[..._memories, memory];
+    notifyListeners();
+  }
+
+  void removeMemory(String id) {
+    _memories = _memories.where((m) => m.id != id).toList();
+    notifyListeners();
+  }
+
+  void setPluginState(String id, PluginConnectionState state, {int? accounts}) {
+    _plugins = <PluginItem>[for (final p in _plugins) p.id == id ? p.copyWith(state: state, accounts: accounts) : p];
+    notifyListeners();
+  }
+
+  void toggleLibraryPin(String id) {
+    _library = <LibraryEntry>[for (final e in _library) e.id == id ? e.copyWith(pinned: !e.pinned) : e];
+    notifyListeners();
+  }
+
+  void updateSettings(AppSettingsValues Function(AppSettingsValues current) update) {
+    _settings = update(_settings);
+    notifyListeners();
+  }
+
+  // ---- live sync entry points (Rust Core FFI, Step 5) ----
+
+  void applyBots(List<BotProfile> value) => _set(() => _bots = List<BotProfile>.of(value), true);
+  void applyConversations(List<ConversationSummary> value) => _set(() {
+        _conversations = <ConversationSummary>[
+          for (final c in value)
+            if (_sectionByChannel.isEmpty)
+              c
+            else
+              c.copyWith(
+                sectionId: _sectionByChannel[c.id] ??
+                    (!c.isGroup && c.botIds.isNotEmpty ? _sectionByChannel[c.botIds.first] : null),
+              ),
+        ];
+      }, true);
+  void applyMessages(String conversationId, List<ChatMessage> value) => _set(() {
+        _messages = <ChatMessage>[..._messages.where((m) => m.conversationId != conversationId), ...value];
+      }, true);
+  void applyNeedsMe(List<NeedsMeItem> value) => _set(() => _needsMe = List<NeedsMeItem>.of(value), true);
+  void applyOutcomes(List<OutcomeSummary> value, OutcomeStats stats) => _set(() {
+        _outcomes = List<OutcomeSummary>.of(value);
+        _outcomeStats = stats;
+      }, true);
+  void applyEvents(List<CalendarEvent> value) => _set(() => _events = List<CalendarEvent>.of(value), true);
+  void applyLibrary(List<LibraryEntry> value) => _set(() => _library = List<LibraryEntry>.of(value), true);
+  void applyPlugins(List<PluginItem> value) => _set(() => _plugins = List<PluginItem>.of(value), true);
+  void applyRoutines(List<RoutineItem> value) => _set(() => _routines = List<RoutineItem>.of(value), true);
+  void applyTasks(List<ActiveTask> value) => _set(() => _tasks = List<ActiveTask>.of(value), true);
+  void applyProviders(List<ModelProviderSummary> value) => _set(() => _providers = List<ModelProviderSummary>.of(value), true);
+  void applyTokenUsage(TokenUsageSummary value) => _set(() => _tokenUsage = value, true);
+
+  void applySidebarLayout({
+    required List<String> pinnedIds,
+    required List<SidebarSectionSpec> sections,
+    required Map<String, String> sectionByChannel,
+  }) {
+    _serverPinnedIds = List<String>.of(pinnedIds);
+    _sidebarSections = List<SidebarSectionSpec>.of(sections);
+    _sectionByChannel = Map<String, String>.of(sectionByChannel);
+    final pinSet = pinnedIds.toSet();
+    _bots = <BotProfile>[
+      for (final b in _bots) b.copyWith(pinned: pinSet.contains(b.id) || (b.dmChannelId != null && pinSet.contains(b.dmChannelId))),
+    ];
+    _conversations = <ConversationSummary>[
+      for (final c in _conversations)
+        c.copyWith(
+          sectionId: sectionByChannel[c.id] ??
+              (!c.isGroup && c.botIds.isNotEmpty ? sectionByChannel[c.botIds.first] : null),
+        ),
+    ];
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------------------
+
+  void _replaceConversation(String id, ConversationSummary Function(ConversationSummary) update, {bool notify = true}) {
+    var changed = false;
+    _conversations = _conversations.map((c) {
+      if (c.id != id) return c;
+      changed = true;
+      return update(c);
+    }).toList();
+    if (changed && notify) notifyListeners();
+  }
+
+  void _set(VoidCallback apply, bool changed) {
+    if (!changed) return;
+    apply();
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    localeController.removeListener(notifyListeners);
+    glassQuality.removeListener(notifyListeners);
+    localeController.dispose();
+    glassQuality.dispose();
+    super.dispose();
+  }
+}
+
+/// Publishes an [AppController] (and its locale) to the widget tree. Place
+/// it ABOVE `WidgetsApp` / `MaterialApp`; put [AppDesignHost] in the app's
+/// `builder` so theme + glass quality resolve with the platform MediaQuery.
+class AppScope extends StatelessWidget {
+  const AppScope({super.key, required this.controller, required this.child});
+
+  final AppController controller;
+  final Widget child;
+
+  /// Subscribes to every controller change.
+  static AppController of(BuildContext context) {
+    final scope = context.dependOnInheritedWidgetOfExactType<_AppInherited>();
+    assert(scope != null, 'AppScope.of() called without an AppScope ancestor');
+    return scope!.notifier!;
+  }
+
+  /// Reads without subscribing (callbacks, initState).
+  static AppController read(BuildContext context) {
+    final scope = context.getInheritedWidgetOfExactType<_AppInherited>();
+    assert(scope != null, 'AppScope.read() called without an AppScope ancestor');
+    return scope!.notifier!;
+  }
+
+  static AppController? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_AppInherited>()?.notifier;
+
+  @override
+  Widget build(BuildContext context) {
+    return _AppInherited(
+      controller: controller,
+      child: AppLocaleScope(controller: controller.localeController, child: child),
+    );
+  }
+}
+
+class _AppInherited extends InheritedNotifier<AppController> {
+  const _AppInherited({required AppController controller, required super.child}) : super(notifier: controller);
+}
+
+/// Resolves [BotSeatTheme] (appearance + accent) and [GlassQualityScope]
+/// (system accessibility + in-app switch) from the [AppController]. Use in
+/// `MaterialApp.builder` / `WidgetsApp.builder` around the navigator.
+class AppDesignHost extends StatefulWidget {
+  const AppDesignHost({super.key, required this.child, this.controller});
+
+  final Widget child;
+
+  /// Defaults to `AppScope.of(context)`.
+  final AppController? controller;
+
+  @override
+  State<AppDesignHost> createState() => _AppDesignHostState();
+}
+
+class _AppDesignHostState extends State<AppDesignHost> {
+  @override
+  void initState() {
+    super.initState();
+    Haptics.instance.attach();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = widget.controller ?? AppScope.of(context);
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final platform = MediaQuery.maybePlatformBrightnessOf(context) ??
+            View.maybeOf(context)?.platformDispatcher.platformBrightness ??
+            Brightness.light;
+        final resolvedBrightness = controller.resolveBrightness(platform);
+        SystemChrome.setSystemUIOverlayStyle(
+          resolvedBrightness == Brightness.dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark,
+        );
+        final theme = BotSeatThemeData(
+          brightness: resolvedBrightness,
+          accentColor: controller.accent,
+        );
+        return GlassQualityScope(
+          controller: controller.glassQuality,
+          child: BotSeatTheme(
+            data: theme,
+            child: ColoredBox(color: theme.palette.background, child: widget.child),
+          ),
+        );
+      },
+    );
+  }
+}
