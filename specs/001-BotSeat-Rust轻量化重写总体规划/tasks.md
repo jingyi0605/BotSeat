@@ -1,6 +1,6 @@
 # 任务清单 - BotSeat Rust 轻量化重写总体规划（人话版）
 
-状态：Draft
+状态：IN_PROGRESS（2026-12-25 核对子 Spec 进度同步：M1–M4 及 5.1、6.1 已完成，6.4 `FP-097` 已决议取消，M5 剩余插件实机验收与 M6 桌面/移动端/发版进行中）
 
 ## 这份文档是干什么的
 
@@ -30,8 +30,8 @@
 
 ## 阶段 1（M1）：核心领域、状态机与 PG17 数据库基座
 
-- [ ] 1.1 搭建 Rust Cargo Workspace 骨架与质量门禁
-  - 状态：TODO
+- [x] 1.1 搭建 Rust Cargo Workspace 骨架与质量门禁
+  - 状态：DONE（见 `Spec 002` 任务 1.1–1.2）
   - 这一步到底做什么：初始化根 `Cargo.toml`（8 个核心 crate 占位）、`rust-toolchain.toml`、`deny.toml`、临时 PG17 测试脚本和基础 CI 工作流。
   - 做完你能看到什么：全仓能一键跑通 `cargo check`、`cargo clippy`、`cargo deny check`，并具备一次性 PG17 测试容器脚本。
   - 先依赖什么：无
@@ -52,8 +52,8 @@
   - 对应需求：`requirements.md` 需求 1 / 验收 1.5、非功能需求 3
   - 对应设计：`design.md` §1.3、§2.1
 
-- [ ] 1.2 实现 `botseat-core` 纯领域模型与核心状态机
-  - 状态：TODO
+- [x] 1.2 实现 `botseat-core` 纯领域模型与核心状态机
+  - 状态：DONE（见 `Spec 002` 任务 1.3–1.4）
   - 这一步到底做什么：把用户/空间策略、Bot 独占与离职交接、记忆分级、群聊接力、Outcome 合同与验收、决策卡片、屏幕控制租约和统一错误模型写成零 IO 的纯 Rust 类型和状态机。
   - 做完你能看到什么：所有业务规则和边界不变量都能在不启数据库、不起网络的情况下直接跑单测和随机属性测试。
   - 先依赖什么：1.1
@@ -71,8 +71,8 @@
   - 对应需求：`requirements.md` 需求 2、3、4、6
   - 对应设计：`design.md` §3.1、§3.2、§4.2、§5.1、§6.1、§6.2
 
-- [ ] 1.3 实现 `botseat-db` 原生 PG17 迁移、仓储与作业队列
-  - 状态：TODO
+- [x] 1.3 实现 `botseat-db` 原生 PG17 迁移、仓储与作业队列
+  - 状态：DONE（见 `Spec 002` 任务 1.5–1.6）
   - 这一步到底做什么：编写 8 大数据域的 PG17 原生 SQL 迁移、强类型 `sqlx` 仓储、基于 `SKIP LOCKED` 的持久作业队列、`events` 游标日志及 `Portable Archive` 导出/导入原型。
   - 做完你能看到什么：连上一个空 PG17 临时容器就能自动建完所有表，高并发抢任务不重复，游标断层能准确检测。
   - 先依赖什么：1.2
@@ -93,8 +93,8 @@
 
 ### 阶段 1 检查
 
-- [ ] 1.4 M1 阶段检查点
-  - 状态：TODO
+- [x] 1.4 M1 阶段检查点
+  - 状态：DONE（`Spec 002` 6/6 任务与 PG17/clippy/deny 门禁均已通过）
   - 这一步到底做什么：确认领域基座和数据库层已经稳固，没有遗留循环依赖、迁移缺陷或测试直连开发库的风险。
   - 做完你能看到什么：M2 和 M3 可以放心地并行往上面盖楼。
   - 先依赖什么：1.1、1.2、1.3
@@ -116,8 +116,8 @@
 
 ## 阶段 2（M2）：单静态二进制 CLI（`botseat-cli`）
 
-- [ ] 2.1 实现核心部署、状态诊断与账户/服务商子命令
-  - 状态：TODO
+- [x] 2.1 实现核心部署、状态诊断与账户/服务商子命令
+  - 状态：DONE（见 `Spec 003` 任务清单）
   - 这一步到底做什么：用纯 Rust 实现 `install`、`setup`、`bootstrap`（仅 stdin 读凭据 + `--json-progress`）、`status`/`health`、`doctor`、`start`/`stop`/`restart`/`logs`/`containers`、`provider`、`model`、`account`、`uninstall`。
   - 做完你能看到什么：一个不到 25MB、启动不到 20ms 的单二进制 `botseat` 就能完成安装、自检、查状态和管模型账号。
   - 先依赖什么：1.4
@@ -137,8 +137,8 @@
   - 对应需求：`requirements.md` 需求 1 / 验收 1.1、需求 8 / 验收 8.1
   - 对应设计：`design.md` §2.2、§3.3.3
 
-- [ ] 2.2 实现持久化升级回滚、引擎治理、代理与 Tailscale 子命令
-  - 状态：TODO
+- [x] 2.2 实现持久化升级回滚、引擎治理、代理与 Tailscale 子命令
+  - 状态：DONE（见 `Spec 003` 16/16 与 `Spec 003.1` 9/9 任务完成记录）
   - 这一步到底做什么：补齐 `update`（断线续传附着进度、SHA-256 与签名校验、健康失败自动回滚、`--when-idle` 保护）、`engine`、`resources`、`proxy`、`autostart`、`tailscale`（绝不开 Funnel）和 `notifications`。
   - 做完你能看到什么：哪怕 SSH 断线，升级也能在后台安全跑完并在异常时自动回滚；跨平台编译出 macOS/Linux/Windows 静态二进制。
   - 先依赖什么：2.1
@@ -161,8 +161,8 @@
 
 ### 阶段 2 检查
 
-- [ ] 2.3 M2 阶段检查点
-  - 状态：TODO
+- [x] 2.3 M2 阶段检查点
+  - 状态：DONE（`Spec 003` 与 `Spec 003.1` 三端实机安装验证通过；正式 Tag 推 GHCR/Cosign 待发布批准）
   - 这一步到底做什么：核验 `botseat-cli` 单二进制体量、冷启动耗时和全部黑盒 E2E 门禁是否达标。
   - 做完你能看到什么：部署运维入口已完全脱离 Node/Bun，可直接承接后续 Rust 服务栈发布。
   - 先依赖什么：2.1、2.2
@@ -183,8 +183,8 @@
 
 ## 阶段 3（M3）：服务端与后台调度引擎（`botseat-server` + `botseat-worker`）
 
-- [ ] 3.1 实现 `botseat-server` 鉴权、核心业务 REST API 与资产服务
-  - 状态：TODO
+- [x] 3.1 实现 `botseat-server` 鉴权、核心业务 REST API 与资产服务
+  - 状态：DONE（见 `Spec 004`、`Spec 005`、`Spec 006` 完成记录）
   - 这一步到底做什么：用 `axum` 实现认证（`required`/`disabled`）、Bot、频道与群聊、Outcome 交付与验收、决策卡片收件箱、人工动作卡、例行任务、资料库与 SHA-256 资产、CalDAV/iCalendar 与系统设置接口。
   - 做完你能看到什么：所有外部客户端（包括老客户端和黑盒测试）都能通过 `/api/v0/*` 完成登录、建 Bot、发消息、走完 Outcome 和决策审批闭环。
   - 先依赖什么：1.4
@@ -203,8 +203,8 @@
   - 对应需求：`requirements.md` 需求 2、3、4
   - 对应设计：`design.md` §2.3.1、§3.3.2、§5.2
 
-- [ ] 3.2 实现强有序事件流、企业双仓边界接口与合体 `worker` 容器（含可选内嵌 PG17）
-  - 状态：TODO
+- [x] 3.2 实现强有序事件流、企业双仓边界接口与合体 `worker` 容器（含可选内嵌 PG17）
+  - 状态：DONE（见 `Spec 004`/`004.1`/`004.2`、`Spec 005`/`005.1`/`005.2`、`Spec 006`、`Spec 011` 完成记录）
   - 这一步到底做什么：实现 SSE `/api/v0/events` + 长轮询 `/api/v0/events/poll` 游标断层恢复、企业空间模型治理与离职交接两阶段协议，完成 `botseat-worker` 调度与多 Bot 接力引擎，并用统一入口二进制（`--role=all|server|worker`）+ Rust PID 1 打包为单一 `worker` 容器（个人模式拉起内嵌 PG17 并优雅停机，企业模式自动停用内嵌 PG17）。
   - 做完你能看到什么：原来 `server`、`worker`、`postgres`、`migrate`、`asset-store-init` 五个容器彻底收编为唯一一个 `worker` 容器；企业模式零启内置 DB；重启 `computer` 不影响 `worker` 与数据库。
   - 先依赖什么：3.1
@@ -230,8 +230,8 @@
 
 ### 阶段 3 检查
 
-- [ ] 3.3 M3 阶段检查点
-  - 状态：TODO
+- [x] 3.3 M3 阶段检查点
+  - 状态：DONE（`Spec 004`～`Spec 006` 全部任务与 PG17 集成验收通过）
   - 这一步到底做什么：验证“CLI + 单一 `worker` 容器（个人内嵌 PG17 / 企业外接 PG17）”已能独立稳定拉起、扛住混沌测试并优雅停机自愈。
   - 做完你能看到什么：整个控制面已经收敛为 1 个无特权 `worker` 容器且指标全部达标。
   - 先依赖什么：2.3、3.1、3.2
@@ -252,8 +252,8 @@
 
 ## 阶段 4（M4）：虚拟电脑运行时、屏幕接管与浏览器沙箱（`botseat-computer`）
 
-- [ ] 4.1 实现 `botseat-computer` 控制面、Agent 循环、原生 CDP 与文件工具
-  - 状态：TODO
+- [x] 4.1 实现 `botseat-computer` 控制面、Agent 循环、原生 CDP 与文件工具
+  - 状态：DONE（见 `Spec 007`、`Spec 007.1`、`Spec 007.2` 完成记录）
   - 这一步到底做什么：实现容器控制面（8790 端口）、轻量原生 Agent Tool-Use Loop、PTY 后台 Shell、原生 WebSocket CDP 浏览器管理器、纯 Rust Excel/文件工具以及容器初始化二进制 `botseat-box-init`（取代原 C/Python 容器辅助程序）。
   - 做完你能看到什么：虚拟电脑容器彻底摆脱 Node/Bun 与零散 C/Python 脚本，Agent 能在沙箱内操作浏览器、终端与文档并遵守网络出口与内存 cgroup 上限。
   - 先依赖什么：3.3
@@ -273,8 +273,8 @@
   - 对应需求：`requirements.md` 需求 1 / 验收 1.4、需求 6 / 验收 6.4
   - 对应设计：`design.md` §2.2、§3.1、§7.3
 
-- [ ] 4.2 实现一次性票据 VNC 代理、RFB 边界过滤与控制权原子仲裁
-  - 状态：TODO
+- [x] 4.2 实现一次性票据 VNC 代理、RFB 边界过滤与控制权原子仲裁
+  - 状态：DONE（见 `Spec 007` 控屏与混沌测试通过记录）
   - 这一步到底做什么：在 `botseat-server` 完成 VNC WebSocket 一次性票据握手与纯 Rust RFB 帧边界拦截代理，在 `botseat-computer` 完成基于原子写盘的 `generation` 控制权仲裁器，并补齐宿主机隧道中继。
   - 做完你能看到什么：客户端看屏幕默认绝对只读，点击接管后平滑切控，断连/抢占/崩溃重启动作干净利落，绝不重放延迟按键。
   - 先依赖什么：4.1
@@ -296,8 +296,8 @@
 
 ### 阶段 4 检查
 
-- [ ] 4.3 M4 阶段检查点
-  - 状态：TODO
+- [x] 4.3 M4 阶段检查点
+  - 状态：DONE（`Spec 007` 19/19、`Spec 007.1` 8/8、`Spec 007.2` 11/11 全部完成）
   - 这一步到底做什么：检查极简双容器全栈（`worker` + `computer`）在真实 Docker 环境中端到端联调是否稳定 `healthy`，且重启 `computer` 不影响 `worker` 运行。
   - 做完你能看到什么：整个系统仅靠 `worker` 和 `computer` 两个容器稳定运转，彻底告别 `computer-memory-init` 与各类 `*-init` 辅助容器。
   - 先依赖什么：4.1、4.2
@@ -318,8 +318,8 @@
 
 ## 阶段 5（M5）：LLM 多服务商、实时语音、插件生态与旧版数据迁移
 
-- [ ] 5.1 实现 `botseat-messaging` 四大 LLM 协议、38 预设与实时语音管线
-  - 状态：TODO
+- [x] 5.1 实现 `botseat-messaging` 四大 LLM 协议、38 预设与实时语音管线
+  - 状态：DONE（`Spec 008` 15/15 与 `Spec 009` 25/25 全部完成）
   - 这一步到底做什么：实现 OpenAI Chat、OpenAI Responses、Anthropic Messages、Google Gemini 流式推理与生图适配、38 个声明式服务商预设、企业 Hub 模型网关代理与 Token 计量，以及 Opus WebSocket 实时语音与 VAD/打断/本地 `voice-local` 联调。
   - 做完你能看到什么：主流国内外模型与本地模型开箱即用，流式思考与工具调用稳定，实时语音对话可随时打断且无泄漏。
   - 先依赖什么：3.3
@@ -339,7 +339,7 @@
   - 对应设计：`design.md` §2.2、§3.1、§7.1
 
 - [ ] 5.2 实现 `botseat-plugins` 权限门禁引擎、MCP 与核心连接器，并验证旧版数据迁移
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`Spec 010`、`010.2`、`010.3`、`010.4`、`010.6` 与 `Portable Archive` 已完成；`Spec 010.1`/`010.5` 及部分第三方真实账号实机验收待补齐，Signal/Slack 规划在 `Spec 010.7`/`010.8`）
   - 这一步到底做什么：实现插件清单安全校验、MCP 客户端（stdio/HTTP/SSE）、宿主专属工具严格隔离、外部草稿审阅与 Bitwarden 审批读门禁，交付首批核心原生连接器（自定义 MCP、微信 iLink、飞书、钉钉、Email、Notion、GitHub、NAS/WebDAV、Bitwarden），并完成从现有 BotSeat 测试库导出 `Portable Archive` 再导入新 Rust 版本的端到端实测。
   - 做完你能看到什么：Bot 无法触达宿主专属工具或绕过审批发外部消息，常用生态全部跑通，老用户数据可一键无损迁入新系统。
   - 先依赖什么：4.3、5.1
@@ -361,7 +361,7 @@
 ### 阶段 5 检查
 
 - [ ] 5.3 M5 阶段检查点
-  - 状态：TODO
+  - 状态：IN_PROGRESS（等待 5.2 插件实机验收全部收口）
   - 这一步到底做什么：确认全部纯 Rust 后端、CLI、虚拟电脑、模型、语音、插件与数据迁移链路已具备生产级能力。
   - 做完你能看到什么：哪怕不靠旧桌面端，通过 CLI、API 或独立 Android 端已经能跑通完整业务。
   - 先依赖什么：5.1、5.2
@@ -382,8 +382,8 @@
 
 ## 阶段 6（M6）：轻量桌面端（macOS 26 液态玻璃）、托管 Web 与正式发布
 
-- [ ] 6.1 搭建 Tauri v2 宿主与 macOS 26 原生 `NSGlassEffectView` 液态玻璃验证骨架
-  - 状态：TODO
+- [x] 6.1 搭建 Tauri v2 宿主与 macOS 26 原生 `NSGlassEffectView` 液态玻璃验证骨架
+  - 状态：DONE（见 `Spec 012` 阶段 0–1 全部完成记录）
   - 这一步到底做什么：初始化 `apps/desktop`（Tauri v2 Rust 宿主 + 轻量前端骨架），率先实现 `MacGlassHost`（macOS 26+ 原生 `NSGlassEffectView`、macOS 14/15 自动降级 `NSVisualEffectView`、Windows Mica/Acrylic），并打通托盘、全局快捷键、OAuth 深度链接与本地 `botseat-cli` 托管部署调用。
   - 做完你能看到什么：在 macOS 26 真机上打开窗口即可看到通透流畅的原生液态玻璃侧边栏、标题栏与悬浮 `BotDock`，无白底闪烁，缩放圆角与明暗切换丝滑。
   - 先依赖什么：5.3
@@ -403,7 +403,7 @@
   - 对应设计：`design.md` §2.3.3、§8.1
 
 - [ ] 6.2 完成全量核心页面、VNC 接管视图、本机控屏与同源托管 Web 端
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`Spec 013`/`013.1` 与 `Spec 012` 阶段 2–4、`Spec 012.1` 已完成；`Spec 012` 阶段 5–6 跨 Spec 联调与多端真机走查收尾中）
   - 这一步到底做什么：在轻量前端中实现个人/企业双入口登录、聊天与多 Bot 群聊、Outcome 计划/交付依据/决策卡片收件箱、例行任务、资料库与富媒体预览（Markdown/KaTeX/Mermaid/Shiki/PDF/Excel）、虚拟电脑 VNC 接管视图、实时语音面板，并将同一套构建产物挂载至 `botseat-server` 提供桌面与移动浏览器访问。
   - 做完你能看到什么：桌面端与浏览器 Web 端功能齐备、企业空间自动隐藏全部模型设置仅示只读 Token 用量、手机浏览器 `dvh` 安全区适配完善，同时补齐 Rust 原生本机屏幕抓取与确认浮层。
   - 先依赖什么：6.1
@@ -425,7 +425,7 @@
   - 对应设计：`design.md` §2.3.3、§7.3
 
 - [ ] 6.3 实现 Flutter + Rust Core 跨平台移动端（`Spec 014`）
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`Spec 014` 阶段 0 已完成，阶段 1 内核代码通过/真机受阻，阶段 2–3 与 4.1/5.3 Flutter 界面开发中，实时语音/VNC/网络共享/推送待实现）
   - 这一步到底做什么：按 `Spec 014` 完成基于 Flutter + Rust Core 的跨平台 iOS & Android 客户端（功能对齐现有 Android 端，双端视觉统一采用 iOS 26 液态玻璃风格；Android 延续现有 `com.botseat.android` 包名与更新信任链；iOS 保留 Notification Service Extension 与 `dev.botseat.mobile` 包身份）。
   - 做完你能看到什么：iOS 与 Android 双端具备完整聊天、Outcome、决策、实时语音/Opus、VNC 接管、移动网络出口与推送能力，且老 Android 用户可平滑覆盖升级。
   - 先依赖什么：6.2
@@ -438,7 +438,7 @@
   - 对应设计：`design.md` §1.3、§2.1
 
 - [ ] 6.4 完成原 OutcomeGo Hub 混合联调与 H1 灰度共存验证（`FP-097`）
-  - 状态：TODO
+  - 状态：CANCELLED（2026-12-22 正式决议废止旧 OutcomeGo Hub 双前缀兼容层 `FP-097`，仅保留新代单前缀 `BOTSEAT_*` / `x-botseat-hub-*` 协议，见 `feature-parity-matrix.md` 与 `Spec 011`）
   - 这一步到底做什么：使用真实老版 OutcomeGo Hub 对拍 Rust `worker` 容器的双前缀 env/header、Ed25519 验签、Shadow Session、Bot 注册、跨员工委派与跨代离职交接。
   - 做完你能看到什么：新旧员工实例在同一老版 Hub 下稳定共存，企业断连严格暂停绝不回退个人服务器。
   - 先依赖什么：6.2
@@ -451,7 +451,7 @@
   - 对应设计：`design.md` §1.3、§7.3
 
 - [ ] 6.5 建设全平台正式发布与公证签名流水线
-  - 状态：TODO
+  - 状态：IN_PROGRESS（`.github/workflows/cli-release.yml` 与 `release-desktop.yml` 已落地；正式签名/公证密钥 CI 首跑与移动端发版流水线待补齐）
   - 这一步到底做什么：完善 GitHub Actions 多平台发布流水线（单静态 CLI、macOS Developer ID 签名与 Apple 公证 DMG、Windows/Linux 安装包、Android 签名 APK 与更新清单、多架构 Docker 镜像与 `cargo-deny` 合规报告）。
   - 做完你能看到什么：一条自动化发版链路产出全平台轻量化构建物并附带完整 SHA-256 与签名票据。
   - 先依赖什么：6.3、6.4
