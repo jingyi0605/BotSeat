@@ -125,6 +125,13 @@ import type {
   PresentationPayload,
   PluginItem,
   PluginManagementSnapshot,
+  ExternalCalendarItem,
+  ExternalCalendarSummary,
+  ExternalCalendarUnavailable,
+  DeviceLocationFix,
+  UserLocationStateView,
+  PluginDraftView,
+  PluginSourceView,
   PluginManifestSummary,
   PluginNotificationCategory,
   PluginNotificationMessageLevel,
@@ -534,6 +541,7 @@ export interface WorkspaceApi {
       replyPreview?: ReplyQuoteSnapshot | null;
     },
   ): Promise<ChatMessage>;
+  toggleMessageReaction?(messageId: string, emoji: string): Promise<ChatMessage>;
   uploadAsset(
     fileName: string,
     mimeType: string,
@@ -693,6 +701,46 @@ export interface WorkspaceApi {
 
   // Spec 010.1 Plugin Connections, Configuration, Pairing, OAuth & Notifications
   getPluginManagement?(): Promise<PluginManagementSnapshot>;
+  // Spec 012.1 — plugin studio (drafts) and plugin sources
+  importPluginArchive?(bytes: Uint8Array): Promise<PluginDraftView>;
+  /** Goals calendar Google overlay: calendars of a `google-calendar` connection. */
+  listExternalCalendars?(connectionId: string): Promise<{
+    calendars: ExternalCalendarSummary[];
+    unavailable?: ExternalCalendarUnavailable;
+  }>;
+  /** Goals calendar Google overlay: read-only events in `[from, to)` (≤ 93 days). */
+  listExternalCalendarEvents?(input: {
+    connectionId: string;
+    calendarId: string;
+    from: string;
+    to: string;
+    busyOnly: boolean;
+  }): Promise<{ items: ExternalCalendarItem[]; unavailable?: ExternalCalendarUnavailable }>;
+  // Spec 012.1 — user location sharing
+  getLocationState?(): Promise<UserLocationStateView>;
+  updateLocationSharing?(input: {
+    enabled: boolean;
+    expectedRevision: string;
+  }): Promise<UserLocationStateView>;
+  putUserLocation?(input: {
+    fix: DeviceLocationFix;
+    sharingRevision: string;
+  }): Promise<UserLocationStateView>;
+  clearUserLocation?(): Promise<UserLocationStateView>;
+  importPluginFiles?(files: Record<string, string>): Promise<PluginDraftView>;
+  importPluginUrl?(url: string): Promise<PluginDraftView>;
+  savePluginDraft?(id: string, manifest: Record<string, unknown>): Promise<PluginDraftView>;
+  deletePluginDraft?(id: string): Promise<void>;
+  installPluginDraft?(id: string): Promise<void>;
+  exportPluginPackage?(id: string, draft: boolean): Promise<Blob>;
+  createPluginSource?(input: { name: string; url: string }): Promise<PluginSourceView>;
+  updatePluginSource?(
+    id: string,
+    input: { name: string; url: string; enabled?: boolean },
+  ): Promise<PluginSourceView>;
+  deletePluginSource?(id: string): Promise<void>;
+  refreshPluginSource?(id: string): Promise<PluginSourceView>;
+  installPluginManifest?(manifest: Record<string, unknown>, sourceId?: string): Promise<void>;
   getPluginConnectionConfiguration?(connectionId: string): Promise<PluginConnectionConfiguration>;
   savePluginConnectionConfiguration?(
     connectionId: string,
@@ -1450,7 +1498,7 @@ export class HttpWorkspaceApi implements WorkspaceApi {
 
   async getChannelDetail(channelId: string): Promise<ChannelDetailSnapshot> {
     const raw = await this.request<ChannelDetailSnapshot & { messages?: unknown[] }>(
-      `/api/v0/channels/${encodeURIComponent(channelId)}/history`,
+      `/api/v0/channels/${encodeURIComponent(channelId)}/history?limit=200`,
       { method: "GET" },
     );
     return {
@@ -1553,6 +1601,18 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     const unwrapped =
       raw && typeof raw === "object" && "message" in raw && raw.message ? raw.message : raw;
     return this.normalizeChatMessage(unwrapped, channelId);
+  }
+
+  async toggleMessageReaction(messageId: string, emoji: string): Promise<ChatMessage> {
+    const raw = await this.request<
+      Record<string, unknown> | { message: Record<string, unknown> }
+    >(`/api/v0/channel-messages/${encodeURIComponent(messageId)}/reaction`, {
+      method: "POST",
+      body: JSON.stringify({ emoji }),
+    });
+    const unwrapped =
+      raw && typeof raw === "object" && "message" in raw && raw.message ? raw.message : raw;
+    return this.normalizeChatMessage(unwrapped, "");
   }
 
   /**
@@ -2531,6 +2591,9 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       plugins: Array.isArray(raw?.plugins) ? raw.plugins.map(normalizePluginItem) : [],
       lazyThreshold: typeof raw?.lazyThreshold === "number" ? raw.lazyThreshold : 20,
       tools: Array.isArray(raw?.tools) ? raw.tools : [],
+      ...(typeof raw?.allowCustomPluginSources === "boolean"
+        ? { allowCustomPluginSources: raw.allowCustomPluginSources }
+        : {}),
     };
   }
 
@@ -2797,6 +2860,179 @@ export class HttpWorkspaceApi implements WorkspaceApi {
       body: JSON.stringify({ threshold }),
     });
     return this.getPluginCenter();
+  }
+
+  async importPluginArchive(bytes: Uint8Array): Promise<PluginDraftView> {
+    const raw = await this.request<{ draft?: unknown }>("/api/v0/plugin-drafts/archive", {
+      method: "POST",
+      body: bytes as unknown as BodyInit,
+      headers: { "Content-Type": "application/zip" },
+    });
+    return normalizePluginDraft(raw?.draft);
+  }
+
+  async importPluginFiles(files: Record<string, string>): Promise<PluginDraftView> {
+    const raw = await this.request<{ draft?: unknown }>("/api/v0/plugin-drafts/import", {
+      method: "POST",
+      body: JSON.stringify({ files }),
+    });
+    return normalizePluginDraft(raw?.draft);
+  }
+
+  async importPluginUrl(url: string): Promise<PluginDraftView> {
+    const raw = await this.request<{ draft?: unknown }>("/api/v0/plugin-drafts/url", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    });
+    return normalizePluginDraft(raw?.draft);
+  }
+
+  async savePluginDraft(id: string, manifest: Record<string, unknown>): Promise<PluginDraftView> {
+    const raw = await this.request<{ draft?: unknown }>(
+      `/api/v0/plugin-drafts/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify({ manifest }) },
+    );
+    return normalizePluginDraft(raw?.draft);
+  }
+
+  async deletePluginDraft(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/plugin-drafts/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async installPluginDraft(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/plugin-drafts/${encodeURIComponent(id)}/install`, {
+      method: "POST",
+    });
+  }
+
+  async exportPluginPackage(id: string, draft: boolean): Promise<Blob> {
+    const path = draft
+      ? `/api/v0/plugin-drafts/${encodeURIComponent(id)}/export`
+      : `/api/v0/plugins/${encodeURIComponent(id)}/export`;
+    const response = await this.requestRaw(path, { method: "GET" });
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      let message = text || `Export failed (${response.status})`;
+      try {
+        message = (JSON.parse(text) as { error?: { message?: string } }).error?.message ?? message;
+      } catch {
+        // Plain-text error body.
+      }
+      throw new BotSeatApiError({ code: `http_${response.status}`, message, status: response.status });
+    }
+    return response.blob();
+  }
+
+  async createPluginSource(input: { name: string; url: string }): Promise<PluginSourceView> {
+    const raw = await this.request<{ source?: unknown }>("/api/v0/plugin-sources", {
+      method: "POST",
+      body: JSON.stringify({ name: input.name, url: input.url }),
+    });
+    return normalizePluginSource(raw?.source);
+  }
+
+  async updatePluginSource(
+    id: string,
+    input: { name: string; url: string; enabled?: boolean },
+  ): Promise<PluginSourceView> {
+    const raw = await this.request<{ source?: unknown }>(
+      `/api/v0/plugin-sources/${encodeURIComponent(id)}`,
+      { method: "PUT", body: JSON.stringify(input) },
+    );
+    return normalizePluginSource(raw?.source);
+  }
+
+  async deletePluginSource(id: string): Promise<void> {
+    await this.request<unknown>(`/api/v0/plugin-sources/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async refreshPluginSource(id: string): Promise<PluginSourceView> {
+    const raw = await this.request<{ source?: unknown }>(
+      `/api/v0/plugin-sources/${encodeURIComponent(id)}/refresh`,
+      { method: "POST" },
+    );
+    return normalizePluginSource(raw?.source);
+  }
+
+  async installPluginManifest(manifest: Record<string, unknown>, sourceId?: string): Promise<void> {
+    await this.request<unknown>("/api/v0/plugins/install", {
+      method: "POST",
+      body: JSON.stringify({ manifest, ...(sourceId ? { sourceId } : {}) }),
+    });
+  }
+
+  async listExternalCalendars(connectionId: string) {
+    const raw = await this.request<{
+      calendars?: ExternalCalendarSummary[];
+      unavailable?: ExternalCalendarUnavailable;
+    }>(
+      `/api/v0/schedule/external/calendars?connectionId=${encodeURIComponent(connectionId)}`,
+      { method: "GET" },
+    );
+    return {
+      calendars: Array.isArray(raw?.calendars) ? raw.calendars : [],
+      ...(raw?.unavailable ? { unavailable: raw.unavailable } : {}),
+    };
+  }
+
+  async listExternalCalendarEvents(input: {
+    connectionId: string;
+    calendarId: string;
+    from: string;
+    to: string;
+    busyOnly: boolean;
+  }) {
+    const q = new URLSearchParams({
+      connectionId: input.connectionId,
+      calendarId: input.calendarId,
+      from: input.from,
+      to: input.to,
+      busyOnly: String(input.busyOnly),
+    });
+    const raw = await this.request<{
+      items?: ExternalCalendarItem[];
+      unavailable?: ExternalCalendarUnavailable;
+    }>(`/api/v0/schedule/external?${q.toString()}`, { method: "GET" });
+    return {
+      items: Array.isArray(raw?.items) ? raw.items : [],
+      ...(raw?.unavailable ? { unavailable: raw.unavailable } : {}),
+    };
+  }
+
+  async getLocationState(): Promise<UserLocationStateView> {
+    return this.request<UserLocationStateView>("/api/v0/location", {
+      method: "GET",
+    });
+  }
+
+  async updateLocationSharing(input: {
+    enabled: boolean;
+    expectedRevision: string;
+  }): Promise<UserLocationStateView> {
+    return this.request<UserLocationStateView>("/api/v0/location/sharing", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async putUserLocation(input: {
+    fix: DeviceLocationFix;
+    sharingRevision: string;
+  }): Promise<UserLocationStateView> {
+    return this.request<UserLocationStateView>("/api/v0/location", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    });
+  }
+
+  async clearUserLocation(): Promise<UserLocationStateView> {
+    return this.request<UserLocationStateView>("/api/v0/location", {
+      method: "DELETE",
+    });
   }
 
   async getPluginManagement(): Promise<PluginManagementSnapshot> {
@@ -5443,7 +5679,51 @@ export function normalizePluginManagement(raw: unknown): PluginManagementSnapsho
   const connections: PluginConnection[] = Array.isArray(r.connections)
     ? r.connections.map((item) => normalizePluginConnection(item))
     : [];
-  return { installations, connections };
+  const drafts = Array.isArray(r.drafts) ? r.drafts.map((d) => normalizePluginDraft(d)) : [];
+  const sources = Array.isArray(r.sources) ? r.sources.map((x) => normalizePluginSource(x)) : [];
+  return { installations, connections, drafts, sources };
+}
+
+const pickStr = (rec: Record<string, unknown>, ...keys: string[]): string | null => {
+  for (const k of keys) {
+    const v = rec[k];
+    if (typeof v === "string") return v;
+  }
+  return null;
+};
+
+/** Accepts the server's snake_case `plugin_drafts` row (or camelCase). */
+export function normalizePluginDraft(raw: unknown): PluginDraftView {
+  const r = asRecord(raw);
+  const manifest = asRecord(r.manifest);
+  const validation = r.validation_errors ?? r.validationErrors;
+  return {
+    id: pickStr(r, "id") ?? "",
+    pluginKey: pickStr(r, "plugin_key", "pluginKey") ?? (typeof manifest.key === "string" ? manifest.key : ""),
+    sourceKind: pickStr(r, "source_kind", "sourceKind") ?? "import",
+    manifest,
+    archiveSha256: pickStr(r, "archive_sha256", "archiveSha256"),
+    validationErrors: Array.isArray(validation) ? validation : [],
+    status: pickStr(r, "status") ?? "draft",
+    createdAt: pickStr(r, "created_at", "createdAt") ?? "",
+    updatedAt: pickStr(r, "updated_at", "updatedAt") ?? "",
+  };
+}
+
+/** Accepts the server's snake_case `plugin_sources` row (or camelCase). */
+export function normalizePluginSource(raw: unknown): PluginSourceView {
+  const r = asRecord(raw);
+  return {
+    id: pickStr(r, "id") ?? "",
+    name: pickStr(r, "name") ?? "",
+    kind: pickStr(r, "kind") ?? "catalog",
+    url: pickStr(r, "url") ?? "",
+    enabled: r.enabled !== false,
+    lastSyncedAt: pickStr(r, "last_synced_at", "lastSyncedAt"),
+    catalogCache: r.catalog_cache ?? r.catalogCache ?? [],
+    createdAt: pickStr(r, "created_at", "createdAt") ?? "",
+    updatedAt: pickStr(r, "updated_at", "updatedAt") ?? "",
+  };
 }
 
 export function normalizePluginDeviceLinkPollResult(raw: unknown): PluginDeviceLinkPollResult {

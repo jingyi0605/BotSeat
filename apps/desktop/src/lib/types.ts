@@ -1304,9 +1304,81 @@ export interface PluginConnection {
   instructions?: string | null;
 }
 
+/** Calendar of a connected Google account (Spec 012.1 external overlay). */
+export interface ExternalCalendarSummary {
+  id: string;
+  name: string;
+  primary: boolean;
+}
+
+export interface ExternalCalendarUnavailable {
+  code: string;
+  message: string;
+}
+
+/** Read-only `external_event` time item from `/api/v0/schedule/external`. */
+export interface ExternalCalendarItem {
+  id: string;
+  kind: "external_event";
+  title: string;
+  /** null for all-day items; see `startDate`. */
+  start: string | null;
+  startDate?: string;
+  end: string;
+  allDay: boolean;
+}
+
+/** Device location fix submitted to `PUT /api/v0/location` (Spec 012.1 req 8). */
+export interface DeviceLocationFix {
+  latitude: number;
+  longitude: number;
+  accuracyMeters?: number | null;
+  capturedAt: string;
+  device: "phone" | "computer";
+}
+
+/** Server state returned by `GET/PUT/DELETE /api/v0/location*`. */
+export interface UserLocationStateView {
+  sharing: {
+    enabled: boolean;
+    revision: string;
+  };
+  location: DeviceLocationFix | null;
+}
+
 export interface PluginManagementSnapshot {
   installations: PluginInstallationRecord[];
   connections: PluginConnection[];
+  /** Validated, not-yet-installed packages (Spec 012.1 plugin studio). */
+  drafts?: PluginDraftView[];
+  /** Remote plugin catalogs (Spec 012.1 plugin sources). */
+  sources?: PluginSourceView[];
+}
+
+/** Server `plugin_drafts` row. `manifest` is the full `plugin.json`. */
+export interface PluginDraftView {
+  id: string;
+  pluginKey: string;
+  sourceKind: string;
+  manifest: Record<string, unknown>;
+  archiveSha256: string | null;
+  validationErrors: unknown[];
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Server `plugin_sources` row; `catalogCache` holds the last refreshed catalog JSON. */
+export interface PluginSourceView {
+  id: string;
+  name: string;
+  kind: string;
+  url: string;
+  enabled: boolean;
+  lastSyncedAt: string | null;
+  catalogCache: unknown;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface PluginConnectionConfiguration {
@@ -1428,6 +1500,7 @@ export interface PluginCenterSnapshot {
   plugins: PluginItem[];
   lazyThreshold: number;
   tools: LazyToolEntry[];
+  allowCustomPluginSources?: boolean;
 }
 
 export interface PluginSkillSummary {

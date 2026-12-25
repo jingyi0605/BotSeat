@@ -1,3 +1,4 @@
+import { GAPS_EN_US } from "./desktop-gaps";
 import type { AppMessageKey } from "./zh-CN";
 
 export const EN_US: Record<AppMessageKey, string> = {
@@ -2633,4 +2634,5 @@ export const EN_US: Record<AppMessageKey, string> = {
   dtReadyNotice: "DWS is ready to use directly without a Bot Computer container.",
   pcUsageTips: "Usage tips",
   pcUsageTipsDesc: "Choose a recipe to fill your Bot’s message box. Review and send it when ready.",
+  ...GAPS_EN_US,
 };

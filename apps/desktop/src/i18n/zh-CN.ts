@@ -1,3 +1,5 @@
+import { GAPS_ZH_CN } from "./desktop-gaps";
+
 export const ZH_CN = {
   previewFullScreen: "全屏",
   previewClipped: "仅显示文件开头，下载原件可查看完整内容。",
@@ -2620,6 +2622,7 @@ export const ZH_CN = {
   dtReadyNotice: "DWS 已就绪，无需云电脑即可直接调用钉钉工作区。",
   pcUsageTips: "使用示例",
   pcUsageTipsDesc: "点击示例可关闭此页面，并将可编辑的提示词填入主 Bot 对话框（不会自动发送）。",
+  ...GAPS_ZH_CN,
 } as const;
 
 export type AppMessageKey = keyof typeof ZH_CN;
