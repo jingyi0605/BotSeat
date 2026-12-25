@@ -186,6 +186,7 @@ async fn plugin_event_poller_dispatches_escaped_routine_and_handles_32601_quiet_
             resource_ids: vec![],
             actors: vec![],
             events: vec![],
+            ..Default::default()
         })
         .is_err()
     );
