@@ -73,14 +73,18 @@ async fn isolated_pg_pool() -> PgPool {
 }
 
 async fn seed_owner_and_bot(pool: &PgPool) -> (String, Uuid) {
+    seed_owner_and_bot_for(pool, "worker-owner-s10").await
+}
+
+async fn seed_owner_and_bot_for(pool: &PgPool, owner_id: &str) -> (String, Uuid) {
     let now = Utc::now();
-    let owner_id = "worker-owner-s10".to_owned();
+    let owner_id = owner_id.to_owned();
     IdentityRepo::new(pool.clone())
         .upsert_user(&User {
             id: owner_id.clone(),
-            username: Some("owner".to_owned()),
+            username: Some(owner_id.clone()),
             display_name: Some("Owner".to_owned()),
-            email: Some("owner@example.com".to_owned()),
+            email: Some(format!("{owner_id}@example.com")),
             account_source: "local".to_owned(),
             password_hash: None,
             password_algo: PasswordAlgo::Argon2id,
@@ -1663,4 +1667,849 @@ async fn spec017_worker_bridge_storage_default_deny_and_grant_discovery() {
     assert!(ro_names.contains(&"webdav-nas:storage_read"));
     assert!(!ro_names.contains(&"webdav-nas:storage_write"));
     assert!(!ro_names.contains(&"webdav-nas:storage_mkdir"));
+}
+
+#[tokio::test]
+async fn spec010_2_builtin_event_connector_wakes_routine_end_to_end() {
+    use std::sync::Mutex;
+
+    use botseat_core::enums::JobQueueName;
+    use botseat_db::JobQueueRepo;
+    use botseat_worker::plugins::Spec010BackgroundCoordinator;
+    use botseat_worker::runtime::JobHandler;
+    use botseat_worker::spec005::routines::AutomationQueueHandler;
+
+    let pool = isolated_pg_pool().await;
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let now = Utc::now();
+
+    // Mock CodexHost server implementing NDJSON `/api/ch/v1/events`
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/api/ch/v1/events",
+            axum::routing::get(
+                |axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                    // Real CodexHost protocol: first poll (no `after`) returns a baseline `hello`
+                    // cursor; later polls stream `changed` events past that cursor.
+                    let has_after = q.as_deref().is_some_and(|q| q.contains("after="));
+                    let line = if has_after {
+                        json!({
+                            "type": "changed",
+                            "threadId": "thread-wake-1",
+                            "method": "turn.completed",
+                            "cursor": {"epoch": "e1", "sequence": 1}
+                        })
+                    } else {
+                        json!({"type": "hello", "cursor": {"epoch": "e1", "sequence": 0}})
+                    };
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                        format!("{line}\n"),
+                    )
+                },
+            ),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Seed native `codex-host` connection with NO `MCP_URL` (uses `CODEXHOST_LOGIN_LINK`)
+    let conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: conn_id,
+        plugin_key: "codex-host".into(),
+        account_label: "Local CodexHost".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {}
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        conn_id,
+        AUTH_SECRET,
+        &json!({
+            "CODEXHOST_LOGIN_LINK": format!("http://{addr}/#token=tok-wake-1")
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Seed an enabled event Routine + revision matching `thread-wake-1`
+    let routine_id = new_uuid_v7();
+    let rev_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO routines (
+            id, bot_id, slug, name, prompt, schedule_kind, trigger_config, enabled, created_at, updated_at
+        )
+        VALUES ($1, $2, 'codex-wake', 'CodexHost Event Wake', 'Summarize build result', 'event', $3, true, now(), now())
+        "#,
+    )
+    .bind(routine_id)
+    .bind(bot_id)
+    .bind(json!({
+        "type": "plugin",
+        "resourceIds": ["thread-wake-1"],
+        "events": ["turn.completed"]
+    }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO routine_revisions (id, routine_id, revision, snapshot, created_at)
+        VALUES ($1, $2, 1, $3, now())
+        "#,
+    )
+    .bind(rev_id)
+    .bind(routine_id)
+    .bind(json!({"prompt": "Summarize build result"}))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run `Spec010BackgroundCoordinator::run_periodic_pass` — must poll native `codex-host` without MCP_URL
+    let coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-s010-2", AUTH_SECRET.to_vec());
+    // Pass 1 establishes the baseline cursor (no events); pass 2 streams the `changed` event.
+    let pass = coord.run_periodic_pass().await.unwrap();
+    assert!(
+        pass.event_connections_polled >= 1,
+        "built-in codex-host must be polled without MCP_URL: {pass:?}"
+    );
+    let pass2 = coord.run_periodic_pass().await.unwrap();
+    assert!(pass2.event_connections_polled >= 1, "{pass2:?}");
+
+    // Claim the enqueued `plugin_event_routine` job and execute it via `AutomationQueueHandler`
+    let job = JobQueueRepo::new(pool.clone())
+        .claim_batch(&[JobQueueName::Automation], "worker-s010-2", 60, 8)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.payload["kind"] == "plugin_event_routine")
+        .expect("plugin_event_routine job must be queued on automation queue");
+    assert_eq!(job.payload["kind"], "plugin_event_routine");
+    let exec_id = Uuid::parse_str(job.payload["executionId"].as_str().unwrap()).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = AutomationQueueHandler::new(
+        pool.clone(),
+        Some(Arc::new(RecordingRoutineExecutor {
+            seen: Arc::clone(&seen),
+        })),
+    );
+    handler.handle(&job).await.unwrap();
+
+    let (call_routine_id, call_execution_id, ev_text) = {
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let text = calls[0]
+            .event_payload
+            .as_ref()
+            .and_then(Value::as_str)
+            .expect("event_payload must carry promptBlock string")
+            .to_owned();
+        (calls[0].routine_id, calls[0].execution_id, text)
+    };
+    assert_eq!(call_routine_id, routine_id);
+    assert_eq!(call_execution_id, exec_id);
+    assert!(ev_text.contains("<plugin_event>"), "got: {ev_text}");
+    assert!(ev_text.contains("thread-wake-1"), "got: {ev_text}");
+    assert!(ev_text.contains("thread.turn.completed"), "got: {ev_text}");
+
+    let status: String = sqlx::query_scalar("SELECT status FROM routine_executions WHERE id = $1")
+        .bind(exec_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "completed");
+}
+
+#[tokio::test]
+async fn spec010_2_tier3_siyuan_40_tools_and_deferred_tools_unsupported() {
+    let pool = isolated_pg_pool().await;
+    let (owner_id, bot_id) = seed_owner_and_bot(&pool).await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let now = Utc::now();
+
+    // Mock SiYuan Kernel server
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/api/notebook/lsNotebooks",
+            post(|| async move {
+                Json(json!({
+                    "code": 0,
+                    "msg": "",
+                    "data": {
+                        "notebooks": [{
+                            "id": "nb-010-2",
+                            "name": "Mock-NB-010-2",
+                            "closed": false
+                        }]
+                    }
+                }))
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Insert a `siyuan` connection with a STALE pre-010.2 `tool_snapshot`
+    let conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: conn_id,
+        plugin_key: "siyuan".into(),
+        account_label: "My SiYuan".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": { "SIYUAN_BASE_URL": format!("http://{addr}") },
+            "tool_snapshot": [{
+                "name": "sql_query",
+                "description": "Legacy removed tool",
+                "inputSchema": {"type": "object"}
+            }]
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        conn_id,
+        AUTH_SECRET,
+        &json!({ "SIYUAN_API_TOKEN": "sy-tok-1" }),
+    )
+    .await
+    .unwrap();
+
+    let bridge = Arc::new(DbPluginToolBridge::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        owner_id,
+        SpaceType::Personal,
+        None,
+    ));
+
+    // 1. Tier 3 `dynamic_plugin_namespaces` must expose ALL 40 SiYuan tools (NOT truncated at 20,
+    //    and NOT stuck on stale `sql_query`).
+    let namespaces = bridge.dynamic_plugin_namespaces("").await.unwrap();
+    let siyuan_ns = namespaces
+        .iter()
+        .find(|ns| ns.name == "siyuan")
+        .expect("siyuan namespace must be present");
+    assert_eq!(
+        siyuan_ns.tools.len(),
+        40,
+        "all 40 SiYuan tools must be discoverable via Tier 3 FindTools"
+    );
+    assert!(
+        siyuan_ns
+            .tools
+            .iter()
+            .any(|t| t.name == "siyuan:list_notebooks")
+    );
+    assert!(!siyuan_ns.tools.iter().any(|t| t.name == "siyuan:sql_query"));
+
+    // 2. NativeAgentLoop: FindTools + CallTool for SiYuan AND explicit `tool_unsupported` for deferred tools
+    struct Tier3SiYuanAndDeferredModel {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelTurnProvider for Tier3SiYuanAndDeferredModel {
+        async fn next_turn(
+            &self,
+            input: &ModelTurnInput,
+        ) -> Result<ModelTurnOutput, botseat_core::CoreError> {
+            let s = self.step.fetch_add(1, Ordering::SeqCst);
+            // Top-level `tools` MUST NEVER contain plugin tools or deferred tools (FP-074 / Tier 3 redline)
+            assert!(
+                !input
+                    .available_tools
+                    .iter()
+                    .any(|t| t.name.starts_with("siyuan:")
+                        || t.name == "SendIMessage"
+                        || t.name == "FindContacts")
+            );
+            if s == 0 {
+                Ok(ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: vec![
+                        ModelToolCall {
+                            call_id: "c-find-sy".into(),
+                            tool_name: "FindTools".into(),
+                            arguments: json!({"namespace": "siyuan", "query": "notebook"}),
+                        },
+                        ModelToolCall {
+                            call_id: "c-find-sy-bare".into(),
+                            tool_name: "FindTools".into(),
+                            arguments: json!({"namespace": "siyuan", "toolName": "list_notebooks"}),
+                        },
+                        ModelToolCall {
+                            call_id: "c-find-deferred".into(),
+                            tool_name: "FindTools".into(),
+                            arguments: json!({"tool": "SendIMessage"}),
+                        },
+                        ModelToolCall {
+                            call_id: "c-call-deferred".into(),
+                            tool_name: "CallTool".into(),
+                            arguments: json!({"namespace": "messages", "tool": "SendIMessage", "arguments": {"text": "hi"}}),
+                        },
+                    ],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 32,
+                    finish_reason: None,
+                })
+            } else if s == 1 {
+                let joined = input
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    joined.contains("siyuan:list_notebooks"),
+                    "FindTools must return siyuan:list_notebooks: {joined}"
+                );
+                // Bare lookup `FindTools(namespace="siyuan", toolName="list_notebooks")` must succeed!
+                assert!(
+                    !joined.contains("Tool 'list_notebooks' not found"),
+                    "Bare FindTools(namespace, toolName) must resolve plugin tool: {joined}"
+                );
+                assert!(
+                    joined.contains("tool_unsupported"),
+                    "Deferred tools must return explicit tool_unsupported: {joined}"
+                );
+                Ok(ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "c-call-sy".into(),
+                        tool_name: "CallTool".into(),
+                        arguments: json!({
+                            "namespace": "siyuan",
+                            "tool": "list_notebooks",
+                            "arguments": {}
+                        }),
+                    }],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 32,
+                    finish_reason: None,
+                })
+            } else {
+                let joined = input
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    joined.contains("Mock-NB-010-2"),
+                    "CallTool must return live mock SiYuan notebook: {joined}"
+                );
+                Ok(ModelTurnOutput {
+                    assistant_text: Some("Verified SiYuan Tier 3 and deferred tools".into()),
+                    tool_calls: vec![],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 16,
+                    finish_reason: Some("stop".into()),
+                })
+            }
+        }
+    }
+
+    let mut loop_runner = NativeAgentLoop::new(
+        Arc::new(Tier3SiYuanAndDeferredModel {
+            step: AtomicUsize::new(0),
+        }),
+        Arc::new(NoneDriver),
+    )
+    .with_plugin_tool_bridge(bridge);
+    let out = loop_runner
+        .run_turn(
+            &AgentTurnConfig {
+                bot_id: bot_id.to_string(),
+                ..AgentTurnConfig::default()
+            },
+            "List my SiYuan notebooks",
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.final_text, "Verified SiYuan Tier 3 and deferred tools");
+}
+
+#[tokio::test]
+async fn spec010_2_round1_camera_multimodal_and_event_owner_isolation() {
+    let pool = isolated_pg_pool().await;
+    let (owner_a, bot_a) = seed_owner_and_bot(&pool).await;
+    let now = Utc::now();
+
+    // Seed a second user (owner_b) + bot_b to verify cross-owner event isolation
+    let owner_b = "worker-owner-other-s10".to_owned();
+    IdentityRepo::new(pool.clone())
+        .upsert_user(&User {
+            id: owner_b.clone(),
+            username: Some("other".to_owned()),
+            display_name: Some("Other".to_owned()),
+            email: Some("other@example.com".to_owned()),
+            account_source: "local".to_owned(),
+            password_hash: None,
+            password_algo: PasswordAlgo::Argon2id,
+            is_shadow: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let bot_b = new_uuid_v7();
+    BotRepo::new(pool.clone())
+        .insert_bot(&Bot {
+            id: bot_b,
+            owner_user_id: owner_b.clone(),
+            name: "OtherBot".to_owned(),
+            title: None,
+            description: None,
+            instructions: String::new(),
+            voice: None,
+            icon: None,
+            color: None,
+            named_by: None,
+            is_primary: false,
+            status: BotStatus::Active,
+            onboarding_status: "completed".to_owned(),
+            space_type: SpaceType::Personal,
+            enterprise_lifecycle: EnterpriseLifecycle::Active,
+            freeze_reason: None,
+            ownership_epoch: 1,
+            environment_mode: "none".to_owned(),
+            target_computer_id: None,
+            required_isolation_rank: 0,
+            default_working_directory: None,
+            inference_config: None,
+            drafting_policy: json!({}),
+            template_recipe: None,
+            notify_level: "all".to_owned(),
+            preferences: json!({}),
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Mock Home Assistant camera snapshot endpoint returning JPEG bytes
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/api/camera_proxy/camera.front",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                    vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+                )
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: conn_id,
+        plugin_key: "home-assistant".into(),
+        account_label: "Home A".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_a,
+            "values": { "HA_BASE_URL": format!("http://{addr}") }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        conn_id,
+        AUTH_SECRET,
+        &json!({ "HA_ACCESS_TOKEN": "ha-tok-a" }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Cross-owner event isolation: both bot_a (owner_a) and bot_b (owner_b) watch `light.office`,
+    //    only bot_a's routine must fire when owner_a's HA connection emits an event!
+    let routine_a = new_uuid_v7();
+    let routine_b = new_uuid_v7();
+    for (rid, bid, slug) in [(routine_a, bot_a, "ha-a"), (routine_b, bot_b, "ha-b")] {
+        sqlx::query(
+            r#"
+            INSERT INTO routines (
+                id, bot_id, slug, name, prompt, schedule_kind, trigger_config, enabled, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, 'HA Watch', 'Check light', 'event', $4, true, now(), now())
+            "#,
+        )
+        .bind(rid)
+        .bind(bid)
+        .bind(slug)
+        .bind(json!({"type": "plugin", "resourceIds": ["light.office"], "events": ["state_changed"]}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let poller = PluginEventPoller::new(pool.clone(), "worker-iso");
+    let tr = MockEventTransport { mode: "ok".into() };
+    let out = poller
+        .poll_connection_once(
+            conn_id,
+            "home-assistant",
+            "Home A",
+            "plugin",
+            "_host_events_poll",
+            &tr,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        PollEventsOutcome::Dispatched {
+            events_processed: 1,
+            routines_triggered: 1,
+            cursor_advanced: true,
+        }
+    );
+    let triggered_routine_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT payload->>'routineId' FROM job_queue WHERE queue_name = 'automation'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(triggered_routine_ids, vec![routine_a.to_string()]);
+
+    // 2. Multimodal camera snapshot: `ha_get_camera_snapshot` must attach `MessageImage` and strip `dataBase64` from text
+    struct CameraSnapshotModel {
+        step: AtomicUsize,
+    }
+    #[async_trait]
+    impl ModelTurnProvider for CameraSnapshotModel {
+        async fn next_turn(
+            &self,
+            input: &ModelTurnInput,
+        ) -> Result<ModelTurnOutput, botseat_core::CoreError> {
+            let s = self.step.fetch_add(1, Ordering::SeqCst);
+            if s == 0 {
+                Ok(ModelTurnOutput {
+                    assistant_text: None,
+                    tool_calls: vec![ModelToolCall {
+                        call_id: "c-cam-1".into(),
+                        tool_name: "CallTool".into(),
+                        arguments: json!({
+                            "namespace": "home-assistant",
+                            "toolName": "ha_get_camera_snapshot",
+                            "arguments": { "entity_id": "camera.front" }
+                        }),
+                    }],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 24,
+                    finish_reason: None,
+                })
+            } else {
+                let tool_msg = input
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "tool")
+                    .expect("expected tool result message");
+                assert!(
+                    tool_msg.content.contains("\"imageAttached\":true"),
+                    "tool text must note imageAttached=true: {}",
+                    tool_msg.content
+                );
+                assert!(
+                    !tool_msg.content.contains("dataBase64"),
+                    "raw base64 must be stripped from tool text: {}",
+                    tool_msg.content
+                );
+                assert_eq!(tool_msg.images.len(), 1, "expected 1 attached MessageImage");
+                assert_eq!(tool_msg.images[0].mime_type, "image/jpeg");
+                assert!(!tool_msg.images[0].data_base64.is_empty());
+                Ok(ModelTurnOutput {
+                    assistant_text: Some("Camera image received as multimodal block".into()),
+                    tool_calls: vec![],
+                    waiting_for_user_input: false,
+                    estimated_tokens_used: 16,
+                    finish_reason: Some("stop".into()),
+                })
+            }
+        }
+    }
+
+    let bridge = Arc::new(DbPluginToolBridge::new(
+        pool.clone(),
+        AUTH_SECRET.to_vec(),
+        owner_a,
+        SpaceType::Personal,
+        None,
+    ));
+    let mut loop_runner = NativeAgentLoop::new(
+        Arc::new(CameraSnapshotModel {
+            step: AtomicUsize::new(0),
+        }),
+        Arc::new(NoneDriver),
+    )
+    .with_plugin_tool_bridge(bridge);
+    let turn = loop_runner
+        .run_turn(
+            &AgentTurnConfig {
+                bot_id: bot_a.to_string(),
+                ..AgentTurnConfig::default()
+            },
+            "Show me the front camera",
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn.final_text, "Camera image received as multimodal block");
+}
+
+struct RecordingRoutineExecutor {
+    seen: Arc<std::sync::Mutex<Vec<botseat_worker::spec005::RoutineTurnRequest>>>,
+}
+
+#[async_trait]
+impl botseat_worker::spec005::BotRunExecutor for RecordingRoutineExecutor {
+    async fn execute_bot_turn(
+        &self,
+        _req: botseat_worker::spec005::BotTurnRequest,
+    ) -> Result<botseat_worker::spec005::BotTurnOutcome, botseat_db::DbError> {
+        Ok(botseat_worker::spec005::BotTurnOutcome::default())
+    }
+    async fn execute_subagent_turn(
+        &self,
+        _req: botseat_worker::spec005::SubagentTurnRequest,
+    ) -> Result<botseat_worker::spec005::BotTurnOutcome, botseat_db::DbError> {
+        Ok(botseat_worker::spec005::BotTurnOutcome::default())
+    }
+    async fn execute_routine_turn(
+        &self,
+        req: botseat_worker::spec005::RoutineTurnRequest,
+    ) -> Result<botseat_worker::spec005::BotTurnOutcome, botseat_db::DbError> {
+        self.seen.lock().unwrap().push(req);
+        Ok(botseat_worker::spec005::BotTurnOutcome {
+            result_summary: Some(json!({"ok": true})),
+            partial: false,
+        })
+    }
+    async fn execute_curation_turn(
+        &self,
+        _req: botseat_worker::spec005::CurationTurnRequest,
+    ) -> Result<botseat_worker::spec005::BotTurnOutcome, botseat_db::DbError> {
+        Ok(botseat_worker::spec005::BotTurnOutcome::default())
+    }
+}
+
+/// Seed an enabled plugin-event routine (+ revision) for `bot_id` matching `resource_id`.
+async fn seed_plugin_event_routine(
+    pool: &PgPool,
+    bot_id: Uuid,
+    slug: &str,
+    resource_id: &str,
+) -> Uuid {
+    let routine_id = new_uuid_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO routines (
+            id, bot_id, slug, name, prompt, schedule_kind, trigger_config, enabled, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $3, 'React to the event', 'event', $4, true, now(), now())
+        "#,
+    )
+    .bind(routine_id)
+    .bind(bot_id)
+    .bind(slug)
+    .bind(json!({ "type": "plugin", "resourceIds": [resource_id] }))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO routine_revisions (id, routine_id, revision, snapshot, created_at) VALUES ($1, $2, 1, $3, now())",
+    )
+    .bind(new_uuid_v7())
+    .bind(routine_id)
+    .bind(json!({"prompt": "React to the event"}))
+    .execute(pool)
+    .await
+    .unwrap();
+    routine_id
+}
+
+/// Home Assistant (built-in, no `MCP_URL`): a bridge `state_changed` event is drained by
+/// `_host_events_poll`, wakes only the routine owned by the connection owner's bot, and the other
+/// user's routine watching the same entity stays silent.
+#[tokio::test]
+async fn spec010_2_home_assistant_bridge_event_wakes_owner_routine_only() {
+    use botseat_core::enums::JobQueueName;
+    use botseat_db::JobQueueRepo;
+    use botseat_plugins::connectors::{HaConfig, HaEventBridge};
+    use botseat_worker::plugins::Spec010BackgroundCoordinator;
+    use botseat_worker::runtime::JobHandler;
+    use botseat_worker::spec005::routines::AutomationQueueHandler;
+
+    let pool = isolated_pg_pool().await;
+    let (owner_id, owner_bot) = seed_owner_and_bot(&pool).await;
+    let (_other_owner, other_bot) = seed_owner_and_bot_for(&pool, "other-owner-s10").await;
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let now = Utc::now();
+
+    // The WebSocket is never reachable here; the bridge is fed directly, exactly as its WS
+    // session does on `state_changed`.
+    let base = "http://127.0.0.1:9";
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_dir_str = state_dir.path().to_str().unwrap().to_owned();
+    let watch = "binary_sensor.front_door=on";
+    let conn_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: conn_id,
+        plugin_key: "home-assistant".into(),
+        account_label: "Home".into(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({
+            "ownerUserId": owner_id,
+            "values": {
+                "HA_BASE_URL": base,
+                "HA_WATCH_RULES": watch,
+                "BOTSEAT_PLUGIN_STATE_DIR": state_dir_str,
+            }
+        }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    repo.set_connection_secrets(
+        conn_id,
+        AUTH_SECRET,
+        &json!({ "HA_ACCESS_TOKEN": "ha-tok" }),
+    )
+    .await
+    .unwrap();
+
+    let owner_routine =
+        seed_plugin_event_routine(&pool, owner_bot, "ha-owner", "binary_sensor.front_door").await;
+    let other_routine =
+        seed_plugin_event_routine(&pool, other_bot, "ha-other", "binary_sensor.front_door").await;
+
+    let coord =
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-s010-2-ha", AUTH_SECRET.to_vec());
+    // Pass 1: baseline cursor (also builds the shared bridge for this exact config).
+    assert!(
+        coord
+            .run_periodic_pass()
+            .await
+            .unwrap()
+            .event_connections_polled
+            >= 1
+    );
+
+    let cfg = HaConfig::new(
+        base,
+        "ha-tok",
+        None,
+        None,
+        Some(watch),
+        Some(&state_dir_str),
+    )
+    .unwrap();
+    let bridge = HaEventBridge::get_or_create(&cfg);
+    bridge.handle_state_changed(
+        &json!({
+            "entity_id": "binary_sensor.front_door",
+            "old_state": {"state": "off"},
+            "new_state": {"state": "on", "attributes": {"friendly_name": "Front Door"}}
+        }),
+        1_000_000,
+    );
+    assert!(
+        coord
+            .run_periodic_pass()
+            .await
+            .unwrap()
+            .event_connections_polled
+            >= 1
+    );
+
+    let jobs: Vec<_> = JobQueueRepo::new(pool.clone())
+        .claim_batch(&[JobQueueName::Automation], "worker-s010-2-ha", 60, 16)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|j| j.payload["kind"] == "plugin_event_routine")
+        .collect();
+    assert_eq!(
+        jobs.len(),
+        1,
+        "only the connection owner's routine may fire: {jobs:?}"
+    );
+    assert_eq!(jobs[0].payload["routineId"], owner_routine.to_string());
+    assert_ne!(jobs[0].payload["routineId"], other_routine.to_string());
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    AutomationQueueHandler::new(
+        pool.clone(),
+        Some(Arc::new(RecordingRoutineExecutor {
+            seen: Arc::clone(&seen),
+        })),
+    )
+    .handle(&jobs[0])
+    .await
+    .unwrap();
+    let text = {
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].routine_id, owner_routine);
+        calls[0]
+            .event_payload
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    assert!(text.contains("binary_sensor.front_door"), "got: {text}");
+    assert!(text.contains("ha.state_changed"), "got: {text}");
 }

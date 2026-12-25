@@ -2412,7 +2412,11 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         });
 
         let prompt = if let Some(ref ev) = req.event_payload {
-            format!("{}\n\nEvent payload:\n{}", req.prompt, ev)
+            if let Some(ev_str) = ev.as_str() {
+                format!("{}\n\n{ev_str}", req.prompt)
+            } else {
+                format!("{}\n\nEvent payload:\n{}", req.prompt, ev)
+            }
         } else {
             req.prompt.clone()
         };

@@ -168,7 +168,7 @@ impl JobHandler for AutomationQueueHandler {
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if kind != "routine_execution" {
+        if kind != "routine_execution" && kind != "plugin_event_routine" {
             return Ok(());
         }
         let Some(routine_id) = job
@@ -179,14 +179,15 @@ impl JobHandler for AutomationQueueHandler {
         else {
             return Ok(());
         };
-        let Some(execution_id) = job
+        let persisted_execution_id = job
             .payload
             .get("executionId")
             .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-        else {
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if kind == "routine_execution" && persisted_execution_id.is_none() {
             return Ok(());
-        };
+        }
+        let execution_id = persisted_execution_id.unwrap_or_else(new_uuid_v7);
 
         // Honest deferral when no BotRunExecutor is configured yet (`P0-1`):
         // leave `routine_executions.status = 'queued'` and return retryable `unavailable`.
@@ -258,9 +259,11 @@ impl JobHandler for AutomationQueueHandler {
             None
         };
 
-        r_repo
-            .update_execution_status_with_run(execution_id, "running", created_run_id, None)
-            .await?;
+        if let Some(exec_id) = persisted_execution_id {
+            r_repo
+                .update_execution_status_with_run(exec_id, "running", created_run_id, None)
+                .await?;
+        }
 
         let hb_stop = CancellationToken::new();
         let hb_task = lease.as_ref().map(|l| {
@@ -275,7 +278,11 @@ impl JobHandler for AutomationQueueHandler {
             )
         });
 
-        let event_payload = job.payload.get("eventPayload").cloned();
+        let event_payload = job
+            .payload
+            .get("promptBlock")
+            .or_else(|| job.payload.get("eventPayload"))
+            .cloned();
         let exec_res = executor
             .execute_routine_turn(RoutineTurnRequest {
                 run_id,
@@ -300,14 +307,16 @@ impl JobHandler for AutomationQueueHandler {
                         .update_run_status(rid, "completed", outcome.result_summary, None)
                         .await?;
                 }
-                r_repo
-                    .update_execution_status_with_run(
-                        execution_id,
-                        "completed",
-                        created_run_id,
-                        None,
-                    )
-                    .await?;
+                if let Some(exec_id) = persisted_execution_id {
+                    r_repo
+                        .update_execution_status_with_run(
+                            exec_id,
+                            "completed",
+                            created_run_id,
+                            None,
+                        )
+                        .await?;
+                }
                 Ok(())
             }
             Err(err) => {
@@ -317,14 +326,16 @@ impl JobHandler for AutomationQueueHandler {
                         .update_run_status(rid, "failed", None, Some(&err_msg))
                         .await;
                 }
-                let _ = r_repo
-                    .update_execution_status_with_run(
-                        execution_id,
-                        "failed",
-                        created_run_id,
-                        Some(&err_msg),
-                    )
-                    .await;
+                if let Some(exec_id) = persisted_execution_id {
+                    let _ = r_repo
+                        .update_execution_status_with_run(
+                            exec_id,
+                            "failed",
+                            created_run_id,
+                            Some(&err_msg),
+                        )
+                        .await;
+                }
                 Err(err)
             }
         };

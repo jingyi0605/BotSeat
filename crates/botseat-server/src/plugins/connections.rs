@@ -23,7 +23,7 @@ use botseat_plugins::connectors::comm::EmailConnectorClient;
 use botseat_plugins::connectors::dispatcher::dispatch_builtin_connector_tool;
 use botseat_plugins::connectors::{
     NotificationChannelKind, build_notification_channel_request, deliver_outbound_notification,
-    find_builtin_manifest,
+    find_builtin_manifest, inject_observed_peers, native_connection_tools,
 };
 use botseat_plugins::external_messaging::validate_reminder_time;
 use botseat_plugins::host_gate::{
@@ -965,11 +965,15 @@ pub async fn invoke_plugin_tool(
     }
 
     let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-    let discovered: Vec<DiscoveredMcpTool> = conn
-        .config
-        .get("tool_snapshot")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let discovered: Vec<DiscoveredMcpTool> =
+        if let Some(builtin_tools) = native_connection_tools(&conn.plugin_key, &conn.config) {
+            builtin_tools
+        } else {
+            conn.config
+                .get("tool_snapshot")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default()
+        };
 
     let ctx = if req.research_readonly {
         ToolInvocationContext::ResearchReadOnly
@@ -1361,12 +1365,20 @@ pub async fn invoke_plugin_tool(
         // Real built-in connector dispatch (ZERO fake success stubs!)
         let empty_values = json!({});
         let raw_values = conn.config.get("values").unwrap_or(&empty_values);
-        let enriched_values = if conn.plugin_key == "email" {
-            let mut out = if raw_values.is_object() {
-                raw_values.clone()
-            } else {
-                json!({})
-            };
+        let enriched_values = if matches!(
+            conn.plugin_key.as_str(),
+            "wechat" | "feishu-bot" | "dingtalk-bot"
+        ) && matches!(
+            req.tool_name.as_str(),
+            "list_peers" | "connection_status" | "deliver_notification"
+        ) {
+            let rows = repo
+                .list_external_chat_peers(conn.id)
+                .await
+                .map_err(|e| ApiError::from(e.to_core_error()))?;
+            inject_observed_peers(raw_values, &conn.plugin_key, &rows, Utc::now())
+        } else if conn.plugin_key == "email" {
+            let mut out = raw_values.clone();
             if let Some(obj) = out.as_object_mut() {
                 obj.insert(
                     "BOTSEAT_PLUGIN_ACCOUNT_ID".to_owned(),

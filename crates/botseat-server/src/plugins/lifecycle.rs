@@ -18,7 +18,7 @@ use botseat_core::models::{
 use botseat_db::{EventLogRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::{
     FEATURED_PLUGIN_KEYS, PLUGIN_CATEGORIES, builtin_plugin_catalog, builtin_plugin_package_files,
-    builtin_plugin_usage_tips, find_builtin_manifest, plugin_category,
+    builtin_plugin_usage_tips, find_builtin_manifest, native_connection_tools, plugin_category,
 };
 use botseat_plugins::custom_mcp::{
     CustomMcpTransport, ensure_stdio_confirmed, parse_custom_mcp_json,
@@ -112,11 +112,7 @@ pub async fn list_plugins(
         .iter()
         .filter(|c| c.status == PluginConnectionStatus::Ready)
     {
-        let discovered: Vec<DiscoveredMcpTool> = conn
-            .config
-            .get("tool_snapshot")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let discovered = resolve_visible_connection_tools(conn);
         let source_label = plugin_source_label(&conn.plugin_key);
         for tool in discovered {
             let tool_id = format!("{}:{}", conn.plugin_key, tool.name);
@@ -324,11 +320,8 @@ pub async fn get_plugins_composer(
     let ready: Vec<Value> = connections
         .iter()
         .map(|c| {
-            let tools = c
-                .config
-                .get("tool_snapshot")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
+            let tools = serde_json::to_value(resolve_visible_connection_tools(c))
+                .unwrap_or_else(|_| json!([]));
             json!({
                 "connectionId": c.id,
                 "pluginKey": c.plugin_key,
@@ -1513,6 +1506,18 @@ async fn collect_existing_global_envs(
         }
     }
     Ok(envs)
+}
+
+fn resolve_visible_connection_tools(conn: &PluginConnection) -> Vec<DiscoveredMcpTool> {
+    if let Some(builtin_tools) = native_connection_tools(&conn.plugin_key, &conn.config) {
+        let conn_def =
+            find_builtin_manifest(&conn.plugin_key).and_then(|m| m.connections.into_iter().next());
+        return filter_bot_visible_tools(conn_def.as_ref(), &builtin_tools);
+    }
+    conn.config
+        .get("tool_snapshot")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

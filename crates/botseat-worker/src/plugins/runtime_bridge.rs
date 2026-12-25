@@ -27,9 +27,9 @@ use botseat_core::storage::{
 use botseat_core::{CoreError, DefaultEnterprisePluginPolicyHook, EnterprisePluginPolicyHook};
 use botseat_db::{IdentityRepo, Spec005BotRepo, Spec010PluginRepo};
 use botseat_plugins::connectors::dispatcher::{
-    builtin_connector_tools, dispatch_builtin_connector_tool,
+    builtin_connector_tools, dispatch_builtin_connector_tool, native_connection_tools,
 };
-use botseat_plugins::connectors::find_builtin_manifest;
+use botseat_plugins::connectors::{find_builtin_manifest, inject_observed_peers};
 use botseat_plugins::external_messaging::ExternalMessageEnvelope;
 use botseat_plugins::host_gate::{
     DiscoveredMcpTool, McpToolAnnotations, ToolInvocationContext, filter_bot_visible_tools,
@@ -176,6 +176,110 @@ fn build_transport_for_connection(
         }));
     }
     None
+}
+
+fn parse_work_sessions_response(content: &Value) -> Vec<RawExternalWorkSession> {
+    let raw_val = content
+        .get("sessions")
+        .or_else(|| content.get("items"))
+        .cloned()
+        .unwrap_or_else(|| content.clone());
+    if let Ok(sessions) = serde_json::from_value::<Vec<RawExternalWorkSession>>(raw_val.clone()) {
+        return sessions;
+    }
+    let Some(arr) = raw_val.as_array() else {
+        return Vec::new();
+    };
+    let icons = content.get("agentIcons").and_then(Value::as_object);
+    arr.iter()
+        .filter_map(|item| {
+            let sid = item.get("sessionId").and_then(Value::as_str)?.trim();
+            if sid.is_empty() {
+                return None;
+            }
+            let ws = item
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(sid)
+                .to_owned();
+            let raw_status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_owned();
+            let agent_type = item
+                .get("agentType")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let icon_data_url = agent_type.as_deref().and_then(|at| {
+                icons
+                    .and_then(|m| m.get(at))
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                    .map(str::to_owned)
+            });
+            let flag = |k: &str| item.get(k).and_then(Value::as_bool).unwrap_or(false);
+            Some(RawExternalWorkSession {
+                external_id: sid.to_owned(),
+                scope_id: ws,
+                title: Some(title),
+                raw_status,
+                has_pending_question: flag("hasPendingQuestion"),
+                has_pending_permission: flag("hasPendingPermission"),
+                has_error: flag("hasError"),
+                is_subagent: flag("isSubagent"),
+                is_blank: flag("isBlank"),
+                agent_type,
+                agent_icon_data_url: icon_data_url,
+                revision: item.get("revision").and_then(Value::as_u64).unwrap_or(0) as u32,
+                extra: item.clone(),
+            })
+        })
+        .collect()
+}
+
+async fn inject_db_peers_into_values(
+    pool: &PgPool,
+    connection_id: Uuid,
+    plugin_key: &str,
+    tool_name: &str,
+    base_values: &Value,
+) -> Result<Value, CoreError> {
+    if plugin_key == "email" {
+        let mut out = if base_values.is_object() {
+            base_values.clone()
+        } else {
+            json!({})
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "BOTSEAT_PLUGIN_ACCOUNT_ID".to_owned(),
+                json!(connection_id.to_string()),
+            );
+        }
+        return Ok(out);
+    }
+    if !matches!(plugin_key, "wechat" | "feishu-bot" | "dingtalk-bot")
+        || !matches!(
+            tool_name,
+            "list_peers" | "connection_status" | "deliver_notification"
+        )
+    {
+        return Ok(base_values.clone());
+    }
+    let rows = Spec010PluginRepo::new(pool.clone())
+        .list_external_chat_peers(connection_id)
+        .await
+        .map_err(|e| e.to_core_error())?;
+    Ok(inject_observed_peers(
+        base_values,
+        plugin_key,
+        &rows,
+        Utc::now(),
+    ))
 }
 
 async fn load_connector_def(
@@ -424,7 +528,8 @@ impl Spec010BackgroundCoordinator {
             }
         }
 
-        // 4. Generic plugin event polling + declarative work item sync on ready connections with live MCP endpoints
+        // 4. Generic plugin event polling + declarative work item sync on ready connections
+        //    (covers both Remote HTTP MCP endpoints and native built-in connectors like HA & CodexHost)
         let repo = Spec010PluginRepo::new(self.pool.clone());
         let connections = repo
             .list_connections(None)
@@ -494,6 +599,10 @@ impl Spec010BackgroundCoordinator {
                             }
                         }
                         Err(err) => {
+                            self.last_event_poll_at
+                                .lock()
+                                .expect("last_event_poll_at")
+                                .insert(conn.id, now);
                             warn!(connection_id = %conn.id, plugin_key = %conn.plugin_key, error = %err, "Plugin event poll failed");
                         }
                     }
@@ -503,15 +612,8 @@ impl Spec010BackgroundCoordinator {
             if let Some(ref wt_def) = conn_def.work_tracking {
                 match transport.call_tool(&wt_def.list_tool, json!({})).await {
                     Ok(res) if !res.is_error => {
-                        let raw_val = res
-                            .content
-                            .get("sessions")
-                            .or_else(|| res.content.get("items"))
-                            .cloned()
-                            .unwrap_or(res.content);
-                        if let Ok(sessions) =
-                            serde_json::from_value::<Vec<RawExternalWorkSession>>(raw_val)
-                        {
+                        let sessions = parse_work_sessions_response(&res.content);
+                        if !sessions.is_empty() {
                             let created_by = wt_def.created_by_tool.as_deref();
                             if let Err(err) = self
                                 .work_syncer
@@ -539,7 +641,7 @@ impl Spec010BackgroundCoordinator {
             }
         }
 
-        // 5. External inbound messaging poll across enabled `external_messaging_bindings` with live HTTP MCP endpoints
+        // 5. External inbound messaging poll across enabled `external_messaging_bindings`
         let bindings = repo
             .list_enabled_messaging_bindings()
             .await
@@ -555,7 +657,7 @@ impl Spec010BackgroundCoordinator {
                 .decrypt_connection_secrets(conn, &self.auth_secret)
                 .await
                 .unwrap_or_else(|_| json!({}));
-            let Ok(Some(mcp_client)) = build_http_mcp_client_for_connection(conn, &secrets) else {
+            let Some(transport) = build_transport_for_connection(conn, &secrets) else {
                 continue;
             };
             let poll_tool = load_connector_def(&repo, &conn.plugin_key)
@@ -564,7 +666,7 @@ impl Spec010BackgroundCoordinator {
                 .map(|m| m.inbound.poll_tool)
                 .unwrap_or_else(|| "poll_messages".to_owned());
 
-            match mcp_client
+            match transport
                 .call_tool(&poll_tool, json!({ "cursor": binding.inbound_cursor }))
                 .await
             {
@@ -913,11 +1015,7 @@ impl DbPluginToolBridge {
         }
         for conn in non_storage_conns {
             let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-            let raw_tools: Vec<DiscoveredMcpTool> = conn
-                .config
-                .get("tool_snapshot")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
+            let raw_tools = resolve_connection_raw_tools(&conn);
             // ALWAYS pass through `filter_bot_visible_tools` so host-only tools can NEVER leak
             let safe_tools = filter_bot_visible_tools(conn_def.as_ref(), &raw_tools);
             let multi_account = counts_by_plugin.get(&conn.plugin_key).copied().unwrap_or(0) > 1;
@@ -1103,11 +1201,7 @@ impl DbPluginToolBridge {
         };
 
         let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-        let raw_tools: Vec<DiscoveredMcpTool> = conn
-            .config
-            .get("tool_snapshot")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let raw_tools = resolve_connection_raw_tools(&conn);
         let placeholder = DiscoveredMcpTool {
             name: tool_name.to_owned(),
             description: None,
@@ -1475,22 +1569,14 @@ impl DbPluginToolBridge {
         } else {
             let empty = json!({});
             let raw_values = conn.config.get("values").unwrap_or(&empty);
-            let enriched_values = if conn.plugin_key == "email" {
-                let mut out = if raw_values.is_object() {
-                    raw_values.clone()
-                } else {
-                    json!({})
-                };
-                if let Some(obj) = out.as_object_mut() {
-                    obj.insert(
-                        "BOTSEAT_PLUGIN_ACCOUNT_ID".to_owned(),
-                        json!(conn.id.to_string()),
-                    );
-                }
-                out
-            } else {
-                raw_values.clone()
-            };
+            let enriched_values = inject_db_peers_into_values(
+                &self.pool,
+                conn.id,
+                &conn.plugin_key,
+                tool_name,
+                raw_values,
+            )
+            .await?;
             let out = dispatch_builtin_connector_tool(
                 &conn.plugin_key,
                 tool_name,
@@ -1931,18 +2017,37 @@ fn synthesize_storage_bot_tools(
 impl PluginToolBridge for DbPluginToolBridge {
     async fn dynamic_plugin_namespaces(
         &self,
-        task_context: &str,
+        _task_context: &str,
     ) -> Result<Vec<PluginDynamicNamespace>, CoreError> {
         let mut by_ns: BTreeMap<String, PluginDynamicNamespace> = BTreeMap::new();
 
-        // 1. Populate all ready authorized tools (preserving multi-account IDs & storage grants).
-        let ready_tools = self.visible_plugin_tools(task_context).await?;
-        for t in ready_tools {
-            let ns = t
-                .namespace
-                .strip_prefix("plugin:")
-                .unwrap_or(&t.namespace)
-                .to_owned();
+        // 1. Populate ALL ready authorized tools into Tier 3 dynamic namespaces
+        //    (Tier 3 `FindTools` + `CallTool` already keeps schemas out of top-level `tools`,
+        //    so multi-tool connectors like SiYuan 40 / HA 24 / CodexHost 26 must NOT be truncated
+        //    at LazyToolCatalog's 20-tool threshold).
+        let (catalog, _) = self.load_catalog_and_gate().await?;
+        for tool in catalog.all_entries() {
+            let parameters = if tool.descriptor.input_schema.is_object() {
+                tool.descriptor.input_schema
+            } else {
+                json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": true
+                })
+            };
+            let desc = ToolDescriptor {
+                name: tool.tool_id,
+                namespace: format!("plugin:{}", tool.plugin_key),
+                description: tool
+                    .descriptor
+                    .description
+                    .unwrap_or_else(|| format!("Plugin tool {}", tool.descriptor.name)),
+                parameters,
+                requires_sandbox: false,
+                untrusted_output: true,
+            };
+            let ns = tool.plugin_key.clone();
             let entry = by_ns
                 .entry(ns.clone())
                 .or_insert_with(|| PluginDynamicNamespace {
@@ -1952,7 +2057,7 @@ impl PluginToolBridge for DbPluginToolBridge {
                     description: format!("Connected plugin '{ns}'"),
                     tools: Vec::new(),
                 });
-            entry.tools.push(t);
+            entry.tools.push(desc);
         }
 
         // 2. Surface non-ready owner connections with accurate status mapping (`Spec 004.2` Req 6.2).
@@ -2168,4 +2273,18 @@ impl PluginToolBridge for DbPluginToolBridge {
             _ => Ok(None),
         }
     }
+}
+
+/// Resolve the authoritative tool list for a connection: native built-in connectors always
+/// expose their compiled manifest tools so pre-existing DB rows upgrade cleanly without
+/// requiring manual reconnection, while external HTTP/OpenAPI/managed/MCP connections continue
+/// to use their discovered `tool_snapshot`.
+fn resolve_connection_raw_tools(conn: &PluginConnection) -> Vec<DiscoveredMcpTool> {
+    if let Some(tools) = native_connection_tools(&conn.plugin_key, &conn.config) {
+        return tools;
+    }
+    conn.config
+        .get("tool_snapshot")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
 }

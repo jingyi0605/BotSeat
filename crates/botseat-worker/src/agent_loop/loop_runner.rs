@@ -314,11 +314,31 @@ impl DynamicToolCatalog {
             .collect()
     }
 
+    fn matches_tool_name(&self, ns: &str, candidate: &str, requested: &str) -> bool {
+        if candidate == requested {
+            return true;
+        }
+        if !requested.contains(':')
+            && self.is_mcp_namespace(ns)
+            && let Some((prefix, bare)) = candidate.split_once(':')
+            && bare == requested
+            && (prefix == ns
+                || prefix
+                    .strip_prefix(ns)
+                    .is_some_and(|rest| rest.starts_with('@')))
+        {
+            return true;
+        }
+        false
+    }
+
     /// Find a dynamic tool by `(namespace, tool_name)` (or fallback by exact tool name if namespace is omitted).
     pub fn find_dynamic_tool(&self, namespace: &str, tool_name: &str) -> Option<&ToolDescriptor> {
         if !namespace.is_empty()
             && let Some(list) = self.lazy_namespaces.get(namespace)
-            && let Some(found) = list.iter().find(|t| t.name == tool_name)
+            && let Some(found) = list
+                .iter()
+                .find(|t| self.matches_tool_name(namespace, &t.name, tool_name))
         {
             return Some(found);
         }
@@ -372,6 +392,18 @@ impl DynamicToolCatalog {
 
         // 1. Exact (namespace, toolName) lookup
         if let Some(tname) = req_tool {
+            if botseat_core::tool_contracts::is_deferred_unsupported_tool(tname) {
+                return (
+                    json!({
+                        "ok": false,
+                        "unsupported": true,
+                        "code": "tool_unsupported",
+                        "error": format!("Tool '{tname}' is unsupported in this BotSeat deployment (macOS iMessage / Contacts bridge is deferred)."),
+                    })
+                    .to_string(),
+                    None,
+                );
+            }
             let Some(ns) = req_ns else {
                 return (
                     json!({
@@ -407,7 +439,10 @@ impl DynamicToolCatalog {
                     None,
                 );
             }
-            if let Some(t) = eligible_in(ns).into_iter().find(|t| t.name == tname) {
+            if let Some(t) = eligible_in(ns)
+                .into_iter()
+                .find(|t| self.matches_tool_name(ns, &t.name, tname))
+            {
                 return (
                     json!({
                         "ok": true,
@@ -1589,7 +1624,17 @@ impl NativeAgentLoop {
         args: &Value,
         cfg: &AgentTurnConfig,
         sandbox_handle: Option<&SandboxInstanceHandle>,
+        cancel: &CancellationToken,
     ) -> Result<ToolExecutionOutput, CoreError> {
+        if botseat_core::tool_contracts::is_deferred_unsupported_tool(tool_name) {
+            return Err(CoreError::unavailable(
+                "tool_unsupported",
+                format!(
+                    "Tool '{tool_name}' is unsupported in this BotSeat deployment (macOS iMessage / Contacts bridge is deferred)."
+                ),
+            ));
+        }
+
         let allowed_set: Option<BTreeSet<String>> = cfg
             .allowed_tools
             .as_ref()
@@ -1689,6 +1734,33 @@ impl NativeAgentLoop {
                 .execute_plugin_tool(call_id, &plugin_lookup_name, args, cfg)
                 .await?
             {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(&plugin_out)
+                    && let Some(b64) = parsed
+                        .get("dataBase64")
+                        .or_else(|| parsed.get("imageBase64"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    && let Some(mime) = parsed
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .filter(|m| m.starts_with("image/"))
+                        .map(str::to_owned)
+                {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.remove("dataBase64");
+                        obj.remove("imageBase64");
+                        obj.insert("imageAttached".to_owned(), json!(true));
+                    }
+                    let meta_text = serde_json::to_string(&parsed).unwrap_or(plugin_out);
+                    return Ok(ToolExecutionOutput::with_image(
+                        meta_text,
+                        botseat_messaging::gateway::MessageImage {
+                            mime_type: mime,
+                            data_base64: b64,
+                        },
+                    ));
+                }
                 return Ok(ToolExecutionOutput::text(plugin_out));
             }
         }

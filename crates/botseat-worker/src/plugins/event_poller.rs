@@ -238,6 +238,13 @@ impl PluginEventPoller {
             Some(s) => Value::String(s.to_owned()),
             None => Value::Null,
         };
+        let conn_owner = conn
+            .config
+            .get("ownerUserId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let conn_inbox = conn
             .config
             .get("values")
@@ -289,14 +296,18 @@ impl PluginEventPoller {
             Err(other) => return Err(other.to_core_error()),
         };
 
-        // Load enabled event routines
+        // Load enabled event routines. A routine only sees events from connections its bot's owner
+        // owns, so one user's smart-home or coding events never wake another user's bot.
         let routine_rows = sqlx::query(
             r#"
-            SELECT id, bot_id, trigger_config
-            FROM routines
-            WHERE enabled = true AND schedule_kind = 'event'
+            SELECT r.id, r.bot_id, r.trigger_config
+            FROM routines r
+            LEFT JOIN bots b ON b.id = COALESCE(r.bot_id, r.executor_bot_id)
+            WHERE r.enabled = true AND r.schedule_kind = 'event'
+              AND ($1::text IS NULL OR b.owner_user_id = $1)
             "#,
         )
+        .bind(conn_owner.as_deref())
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::unavailable("db_error", e.to_string()))?;
@@ -307,7 +318,13 @@ impl PluginEventPoller {
         let next_cursor_str = batch.next_cursor_string();
 
         for raw_ev in batch.events.into_iter().take(MAX_EVENTS_PER_POLL_BATCH) {
-            let namespaced_id = namespace_plugin_event_id(plugin_key, connection_id, &raw_ev.id)?;
+            // A malformed event id must not wedge the stream: skip it and keep the cursor moving.
+            let Ok(namespaced_id) =
+                namespace_plugin_event_id(plugin_key, connection_id, &raw_ev.id)
+            else {
+                tracing::warn!(%connection_id, plugin_key, "Skipping plugin event with invalid id");
+                continue;
+            };
 
             // Force-overwrite source, plugin, account metadata so remote plugins cannot spoof identity
             let sanitized_event = json!({
