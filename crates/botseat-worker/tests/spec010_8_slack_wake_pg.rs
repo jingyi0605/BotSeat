@@ -1,17 +1,23 @@
 //! PG17 integration tests for `Spec 010.8` (Slack personal-account new-message wake & isolation):
 //! - Long-poll Slack event delivery via `PersistentConnectorSupervisor` (zero `botseat-computer`)
-//!   with encrypted secrets injected strictly in memory (`supervisor.json` verified zero-secret)
-//! - New-message wake by channel (`C...`), DM (`D...`), combined channel+sender (`AND`),
-//!   and whole workspace (`allMessages: true`)
+//!   with encrypted secrets injected strictly over the private stdio `initialize` pipe (NEVER in
+//!   child `os.environ` or `supervisor.json`)
+//! - New-message wake by channel (`C...`), DM (`D...`), and whole workspace (`allMessages: true`)
 //! - Account isolation, owner isolation, `subscription_since` backlog watermark, and deduplication
-//! - Expired-session detection during long-poll auto-transitions PG17 connection to `needs_auth`
+//! - Expired-session detection during long-poll auto-transitions PG17 connection to `needs_auth`,
+//!   stores raw error code (`"invalid_auth"`), and invokes `WakeupCallback` immediately
+//! - Daemon-restart restore: `restore_persisted()` skips `slack-stealth` (`autoStart: false`) and
+//!   `spawn_long_poll_supervisor` recovers from PG17 automatically; FP-082-denied connections are
+//!   skipped without retry storms
 //! - Tier 3 `DbPluginToolBridge` read-only filtering (`SLACK_READ_ONLY=true`) & host-only isolation
-//! - `PortableArchive` export/import resets `slack-stealth` to `needs_auth` & strips cursor
-//! - `Spec011HandoverRepo::export_bot_bundle` strips predecessor `slack-stealth` `accountKey`
+//! - `PortableArchive` strips `secrets_enc` & Slack session metadata on BOTH export AND import
+//! - `Spec011HandoverRepo::export_bot_bundle` contains ZERO secrets and strips predecessor `accountKey`
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration as StdDuration;
 
 use botseat_core::enums::{
     BotStatus, EnterpriseLifecycle, PluginConnectionStatus, RoutineScheduleKind, SpaceType,
@@ -19,6 +25,7 @@ use botseat_core::enums::{
 use botseat_core::ids::new_uuid_v7;
 use botseat_core::models::{Bot, PluginConnection};
 use botseat_core::plugin_triggers::{SLACK_STEALTH_PLUGIN_KEY, plugin_account_key};
+use botseat_core::{CoreError, EnterprisePluginPolicyHook, PluginPolicyRequest};
 use botseat_db::{
     CreateRoutineInput, ExportOptions, ImportOptions, PgPoolFactory, PortableArchive,
     Spec005BotRepo, Spec005RoutineRepo, Spec010PluginRepo, Spec011HandoverRepo, run_migrations,
@@ -28,8 +35,9 @@ use botseat_worker::plugins::{
     DbPluginToolBridge, PluginToolBridge, PollEventsOutcome, Spec010BackgroundCoordinator,
 };
 use chrono::{Duration, Utc};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn test_db_url() -> String {
@@ -55,15 +63,28 @@ async fn setup_pool() -> PgPool {
     pool
 }
 
-fn write_mock_slack_connector(dir: &Path, events_file: &Path, expired_flag: &Path) -> PathBuf {
-    let script = dir.join("mock-slack-connector.py");
+fn write_mock_slack_connector(
+    dir: &Path,
+    events_file: &Path,
+    expired_flag: &Path,
+    poll_count_file: Option<&Path>,
+) -> PathBuf {
+    let script = dir.join(format!(
+        "mock-slack-connector-{}.py",
+        new_uuid_v7().simple()
+    ));
+    let poll_count_str = poll_count_file
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let code = format!(
         r#"#!/usr/bin/env python3
 import json, os, sys, threading
 
 events_path = {events_path:?}
 expired_path = {expired_path:?}
+poll_count_path = {poll_count_path:?}
 lock = threading.Lock()
+private_secrets = {{}}
 
 def send(obj):
     with lock:
@@ -77,6 +98,11 @@ def handle(req):
     method = req.get("method")
     params = req.get("params") or {{}}
     if method == "initialize":
+        # Secrets MUST arrive via private stdio pipe, NEVER via child os.environ!
+        assert "SLACK_MCP_XOXC_TOKEN" not in os.environ, "xoxc leaked to env"
+        assert "SLACK_MCP_XOXD_TOKEN" not in os.environ, "xoxd leaked to env"
+        sec = params.get("_botseatPrivateSecrets") or {{}}
+        private_secrets.update(sec)
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": "2025-03-26", "capabilities": {{"tools": {{}}}}}}}})
     elif method == "tools/list":
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"tools": [
@@ -87,10 +113,13 @@ def handle(req):
     elif method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {{}}
-        # Verify memory-only secret_env arrived without ever being in supervisor.json
-        assert os.environ.get("SLACK_MCP_XOXC_TOKEN", "").startswith("xoxc-"), "missing xoxc"
-        assert os.environ.get("SLACK_MCP_XOXD_TOKEN", "").startswith("xoxd-"), "missing xoxd"
+        assert private_secrets.get("SLACK_MCP_XOXC_TOKEN", "").startswith("xoxc-"), "missing private xoxc"
+        assert private_secrets.get("SLACK_MCP_XOXD_TOKEN", "").startswith("xoxd-"), "missing private xoxd"
         if name == "slack_poll_events":
+            if poll_count_path:
+                with lock:
+                    n = int(open(poll_count_path).read().strip()) if os.path.exists(poll_count_path) else 0
+                    open(poll_count_path, "w").write(str(n + 1))
             if os.path.exists(expired_path):
                 send({{"jsonrpc": "2.0", "id": rid, "result": {{
                     "isError": True,
@@ -119,10 +148,15 @@ for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
-    threading.Thread(target=handle, args=(json.loads(line),), daemon=True).start()
+    req = json.loads(line)
+    if req.get("method") == "initialize":
+        handle(req)
+    else:
+        threading.Thread(target=handle, args=(req,), daemon=True).start()
 "#,
         events_path = events_file.display().to_string(),
         expired_path = expired_flag.display().to_string(),
+        poll_count_path = poll_count_str,
     );
     fs::write(&script, code).unwrap();
     #[cfg(unix)]
@@ -131,6 +165,20 @@ for line in sys.stdin:
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     }
     script
+}
+
+struct DenySlackEnterprisePolicyHook;
+
+impl EnterprisePluginPolicyHook for DenySlackEnterprisePolicyHook {
+    fn authorize(&self, request: &PluginPolicyRequest) -> Result<(), CoreError> {
+        if request.plugin_key.as_deref() == Some(SLACK_STEALTH_PLUGIN_KEY) {
+            return Err(CoreError::forbidden(
+                "enterprise_plugin_disabled",
+                "Slack personal connector disabled by enterprise policy",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn make_bot(owner: &str, name: &str, space_type: SpaceType) -> Bot {
@@ -169,21 +217,19 @@ fn make_bot(owner: &str, name: &str, space_type: SpaceType) -> Bot {
 }
 
 #[tokio::test]
-async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
+async fn slack_wake_channel_dm_workspace_expiry_restore_fp082_archive_and_handover_pg() {
     let pool = setup_pool().await;
     let td = tempfile::tempdir().unwrap();
     let auth_secret = b"test-secret-0108-worker-32bytes!!".to_vec();
+    let state_root = td.path().join("plugin-state");
+    let media_root = td.path().join("plugin-media");
     let supervisor = Arc::new(
-        PersistentConnectorSupervisor::new(
-            td.path().join("plugin-state"),
-            td.path().join("plugin-media"),
-        )
-        .unwrap(),
+        PersistentConnectorSupervisor::new(state_root.clone(), media_root.clone()).unwrap(),
     );
 
     let events_file = td.path().join("slack-events.json");
     let expired_flag = td.path().join("slack-expired.flag");
-    let script = write_mock_slack_connector(td.path(), &events_file, &expired_flag);
+    let script = write_mock_slack_connector(td.path(), &events_file, &expired_flag, None);
 
     let owner_a = format!("slack-owner-a-{}", new_uuid_v7().simple());
     let owner_b = format!("slack-owner-b-{}", new_uuid_v7().simple());
@@ -236,7 +282,6 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
     bot_repo.create_bot_with_dm(&bot_b).await.unwrap();
 
     let routine_repo = Spec005RoutineRepo::new(pool.clone());
-    // 1. Channel wake (C0123456789)
     let r_channel = routine_repo
         .create_routine(&CreateRoutineInput {
             bot_id: Some(bot_a.id),
@@ -263,7 +308,6 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .await
         .unwrap();
 
-    // 2. DM wake (D0987654321)
     let r_dm = routine_repo
         .create_routine(&CreateRoutineInput {
             bot_id: Some(bot_a.id),
@@ -290,7 +334,6 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .await
         .unwrap();
 
-    // 3. Whole workspace wake (allMessages: true)
     let r_ws = routine_repo
         .create_routine(&CreateRoutineInput {
             bot_id: Some(bot_a.id),
@@ -317,7 +360,6 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .await
         .unwrap();
 
-    // 4. Different accountKey (must NEVER fire)
     let r_other_acct = routine_repo
         .create_routine(&CreateRoutineInput {
             bot_id: Some(bot_a.id),
@@ -344,7 +386,6 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .await
         .unwrap();
 
-    // 5. Different owner (must NEVER fire)
     let r_other_owner = routine_repo
         .create_routine(&CreateRoutineInput {
             bot_id: Some(bot_b.id),
@@ -371,7 +412,6 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .await
         .unwrap();
 
-    // Seed 3 events: (1) old pre-subscription backlog (ignored), (2) fresh channel msg, (3) fresh DM msg
     let old_ts = (Utc::now() - Duration::minutes(10)).to_rfc3339();
     let fresh_ts = (Utc::now() + Duration::seconds(2)).to_rfc3339();
     fs::write(
@@ -415,20 +455,24 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
     )
     .unwrap();
 
+    let wakeup_hits = Arc::new(AtomicUsize::new(0));
+    let wakeup_cb: botseat_worker::runtime::WakeupCallback = {
+        let hits = Arc::clone(&wakeup_hits);
+        Arc::new(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+
     let coord =
         Spec010BackgroundCoordinator::new(pool.clone(), "worker-slack-test", auth_secret.clone())
-            .with_connector_supervisor(Arc::clone(&supervisor));
+            .with_connector_supervisor(Arc::clone(&supervisor))
+            .with_wakeup(Some(wakeup_cb.clone()));
     let conn_live = plugin_repo.get_connection(conn_a).await.unwrap().unwrap();
     let outcome = coord
         .poll_long_poll_connection_once(&conn_live, 0, Utc::now())
         .await
         .unwrap();
 
-    // Expected triggers:
-    // - ev-backlog-old: 0 (filtered by subscription_since)
-    // - ev-chan-fresh: 2 (r_channel + r_ws)
-    // - ev-dm-fresh: 2 (r_dm + r_ws)
-    // Total = 4 triggers; r_other_acct & r_other_owner = 0
     assert_eq!(
         outcome,
         PollEventsOutcome::Dispatched {
@@ -456,13 +500,148 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
     assert_eq!(count_execs(r_other_acct.id).await, 0);
     assert_eq!(count_execs(r_other_owner.id).await, 0);
 
-    // Verify supervisor.json on disk contains ZERO secret tokens!
+    // Verify supervisor.json on disk contains ZERO secret tokens and `autoStart: false`!
     let (_, acct_dir) = supervisor
         .account_state_dir(SLACK_STEALTH_PLUGIN_KEY, &conn_a.to_string())
         .unwrap();
     let raw_sup = fs::read_to_string(acct_dir.join("supervisor.json")).unwrap();
     assert!(!raw_sup.contains("xoxc-worker-wake-secret"));
     assert!(!raw_sup.contains("xoxd-worker-wake-cookie"));
+    let sup_val: Value = serde_json::from_str(&raw_sup).unwrap();
+    assert_eq!(sup_val["autoStart"], json!(false));
+
+    // Daemon-restart restore test (Finding #12):
+    // 1. Stop current supervisor, spin up a brand new supervisor pointing at the same state_root
+    // 2. Call `restore_persisted()` -> skips slack-stealth (autoStart=false, restored == 0)
+    // 3. Push event #4 and start `spawn_long_poll_supervisor` -> recovers from PG17 automatically!
+    supervisor.stop_all().await;
+    let restarted_sup = Arc::new(
+        PersistentConnectorSupervisor::new(state_root.clone(), media_root.clone()).unwrap(),
+    );
+    let restored_from_disk = restarted_sup.restore_persisted().await;
+    assert_eq!(
+        restored_from_disk, 0,
+        "slack-stealth must not auto-start blindly from supervisor.json without PG17 secrets"
+    );
+
+    let post_restart_ts = (Utc::now() + Duration::seconds(5)).to_rfc3339();
+    fs::write(
+        &events_file,
+        serde_json::to_vec(&json!([
+            {
+                "seq": 4,
+                "event": {
+                    "id": "ev-after-restart",
+                    "eventType": "message.received",
+                    "resourceId": "C0123456789",
+                    "actor": "U0111ALICE",
+                    "text": "Delivered after daemon restart recovery",
+                    "receivedAt": post_restart_ts
+                }
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    // Clear poll lease so the restarted worker acquires it immediately
+    sqlx::query("UPDATE plugin_connections SET poll_lease_owner = NULL, poll_lease_expires_at = NULL WHERE id = $1")
+        .bind(conn_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let restarted_coord = Arc::new(
+        Spec010BackgroundCoordinator::new(
+            pool.clone(),
+            "worker-slack-restarted",
+            auth_secret.clone(),
+        )
+        .with_connector_supervisor(Arc::clone(&restarted_sup))
+        .with_wakeup(Some(wakeup_cb)),
+    );
+    let lp_cancel = CancellationToken::new();
+    let lp_handle = Arc::clone(&restarted_coord)
+        .spawn_long_poll_supervisor(lp_cancel.clone(), Arc::new(|| true));
+
+    let mut recovered = false;
+    for _ in 0..40 {
+        if count_execs(r_channel.id).await >= 2 {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+    }
+    lp_cancel.cancel();
+    let _ = lp_handle.await;
+    assert!(
+        recovered,
+        "spawn_long_poll_supervisor must recover ready Slack connection from PG17 after daemon restart"
+    );
+
+    // FP-082 skip test (Finding #12): an enterprise-denied Slack connection must be skipped
+    // without spawning a retry loop!
+    let fp082_poll_count = td.path().join("fp082-polls.txt");
+    let fp082_script = write_mock_slack_connector(
+        td.path(),
+        &events_file,
+        &expired_flag,
+        Some(&fp082_poll_count),
+    );
+    let owner_ent = format!("slack-owner-ent-{}", new_uuid_v7().simple());
+    let conn_denied = new_uuid_v7();
+    plugin_repo
+        .insert_connection(&PluginConnection {
+            id: conn_denied,
+            plugin_key: SLACK_STEALTH_PLUGIN_KEY.to_owned(),
+            account_label: "Denied Enterprise Slack".to_owned(),
+            status: PluginConnectionStatus::Ready,
+            config: json!({
+                "ownerUserId": owner_ent,
+                "persistentState": true,
+                "command": "python3",
+                "args": [fp082_script.display().to_string()],
+                "runtime_generation": 1,
+            }),
+            secrets_enc: None,
+            device_link_state: None,
+            poll_lease_owner: None,
+            poll_lease_expires_at: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    plugin_repo
+        .set_connection_secrets(
+            conn_denied,
+            &auth_secret,
+            &json!({
+                "SLACK_BROWSER_TOKEN": "xoxc-denied-secret-11111",
+                "SLACK_SESSION_COOKIE": "xoxd-denied-cookie-22222",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let denied_coord = Arc::new(
+        Spec010BackgroundCoordinator::new(pool.clone(), "worker-fp082-test", auth_secret.clone())
+            .with_connector_supervisor(Arc::clone(&restarted_sup))
+            .with_enterprise_policy(
+                Some("ent-test".to_owned()),
+                Arc::new(DenySlackEnterprisePolicyHook),
+            ),
+    );
+    let fp_cancel = CancellationToken::new();
+    let fp_handle =
+        Arc::clone(&denied_coord).spawn_long_poll_supervisor(fp_cancel.clone(), Arc::new(|| true));
+    tokio::time::sleep(StdDuration::from_millis(600)).await;
+    fp_cancel.cancel();
+    let _ = fp_handle.await;
+    assert!(
+        !fp082_poll_count.exists(),
+        "FP-082 denied Slack connection must be skipped and never polled"
+    );
 
     // Verify Tier 3 DbPluginToolBridge respects SLACK_READ_ONLY=true and hides slack_poll_events
     let bridge = DbPluginToolBridge::new(
@@ -472,7 +651,7 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         SpaceType::Personal,
         None,
     )
-    .with_connector_supervisor(Arc::clone(&supervisor));
+    .with_connector_supervisor(Arc::clone(&restarted_sup));
     let namespaces = bridge.dynamic_plugin_namespaces("").await.unwrap();
     let slack_ns = namespaces
         .iter()
@@ -490,19 +669,39 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
             && t.name != "slack-stealth:slack_poll_events"
     }));
 
-    // Verify expired session during long-poll auto-transitions DB connection to needs_auth
+    // Verify expired session during long-poll auto-transitions DB connection to needs_auth,
+    // stores the RAW error code ("invalid_auth"), and invokes WakeupCallback immediately!
+    let hits_before = wakeup_hits.load(Ordering::SeqCst);
     fs::write(&expired_flag, b"expired").unwrap();
     let conn_after_cursor = plugin_repo.get_connection(conn_a).await.unwrap().unwrap();
-    let exp_err = coord
+    let exp_err = restarted_coord
         .poll_long_poll_connection_once(&conn_after_cursor, 0, Utc::now() + Duration::seconds(90))
         .await
         .unwrap_err();
     assert_eq!(exp_err.code(), "slack_session_expired");
+    assert!(
+        wakeup_hits.load(Ordering::SeqCst) > hits_before,
+        "mark_worker_slack_connection_expired must invoke WakeupCallback immediately"
+    );
     let conn_expired = plugin_repo.get_connection(conn_a).await.unwrap().unwrap();
     assert_eq!(conn_expired.status, PluginConnectionStatus::NeedsAuth);
     assert_eq!(conn_expired.config["sessionHealth"], "expired");
+    assert_eq!(
+        conn_expired.config["sessionExpiredReason"], "invalid_auth",
+        "sessionExpiredReason must record the raw error code, not a formatted sentence"
+    );
+    let event_err_code: String = sqlx::query_scalar(
+        "SELECT payload->>'errorCode' FROM events WHERE entity_id = $1 AND topic = $2 ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(conn_a.to_string())
+    .bind(botseat_core::event_topics::PLUGIN_CONNECTION_DISCONNECTED)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event_err_code, "invalid_auth");
 
-    // Verify Enterprise Handover strips predecessor slack-stealth accountKey and marks requiresRebind
+    // Verify Enterprise Handover strips predecessor slack-stealth accountKey, marks requiresRebind,
+    // and contains ZERO Slack secrets anywhere in the exported bundle!
     let ent_bot = make_bot(&owner_a, "Enterprise Slack Bot", SpaceType::Enterprise);
     bot_repo.create_bot_with_dm(&ent_bot).await.unwrap();
     routine_repo
@@ -553,8 +752,14 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
     let tc = &bundle.paused_routines[0].trigger_spec["triggerConfig"];
     assert!(tc.get("accountKey").is_none());
     assert_eq!(tc["requiresRebind"], json!(true));
+    let bundle_json = serde_json::to_string(&bundle).unwrap();
+    assert!(!bundle_json.contains("xoxc-"));
+    assert!(!bundle_json.contains("xoxd-"));
+    assert!(!bundle_json.contains("secrets_enc"));
+    assert!(!bundle_json.contains(&ak_a));
 
-    // Verify PortableArchive resets slack-stealth to needs_auth and strips event_cursor on import
+    // Verify PortableArchive strips REAL encrypted `secrets_enc` + Slack session metadata on
+    // BOTH export AND import (Blocker #1)!
     let base_url = test_db_url();
     let db_prefix = base_url[..base_url.rfind('/').unwrap()].to_owned();
     let src_db_name = format!("botseat_slack_src_{}", new_uuid_v7().simple());
@@ -583,6 +788,13 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
                 "ownerUserId": owner_a,
                 "persistentState": true,
                 "event_cursor": "42",
+                "sessionHealth": "valid",
+                "teamId": "T01234567",
+                "workspaceName": "Secret Corp",
+                "userId": "U000OWNER1",
+                "userName": "jackson",
+                "lastVerifiedAt": now.to_rfc3339(),
+                "authMethod": "chrome_bridge",
                 "runtime_generation": 1
             }),
             secrets_enc: None,
@@ -595,6 +807,25 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         })
         .await
         .unwrap();
+    // Seed REAL encrypted Slack credentials before export!
+    src_plugin_repo
+        .set_connection_secrets(
+            arch_conn_id,
+            &auth_secret,
+            &json!({
+                "SLACK_BROWSER_TOKEN": "xoxc-archive-must-be-stripped-99999",
+                "SLACK_SESSION_COOKIE": "xoxd-archive-must-be-stripped-88888",
+            }),
+        )
+        .await
+        .unwrap();
+    let seeded_src = src_plugin_repo
+        .get_connection(arch_conn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(seeded_src.secrets_enc.is_some());
+
     let archive_dir = td.path().join("archive");
     PortableArchive::export_from_v2(
         &src_pool,
@@ -608,6 +839,34 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
     )
     .await
     .unwrap();
+
+    // Assert exported archive JSONL contains ZERO secrets_enc payload & ZERO session metadata!
+    let exported_jsonl =
+        fs::read_to_string(archive_dir.join("data/plugin_connections.jsonl")).unwrap();
+    assert!(!exported_jsonl.contains("xoxc-"));
+    assert!(!exported_jsonl.contains("xoxd-"));
+    let exported_row: Value = serde_json::from_str(exported_jsonl.trim()).unwrap();
+    assert!(
+        exported_row["secrets_enc"].is_null(),
+        "exported archive must strip secrets_enc for slack-stealth"
+    );
+    assert_eq!(exported_row["status"], "needs_auth");
+    for stripped_key in [
+        "event_cursor",
+        "sessionHealth",
+        "teamId",
+        "workspaceName",
+        "userId",
+        "userName",
+        "lastVerifiedAt",
+        "authMethod",
+    ] {
+        assert!(
+            exported_row["config"].get(stripped_key).is_none(),
+            "exported archive config must strip {stripped_key}"
+        );
+    }
+
     let dst_pool = PgPoolFactory::connect(&format!("{db_prefix}/{dst_db_name}"), 4)
         .await
         .unwrap();
@@ -629,8 +888,26 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .unwrap()
         .unwrap();
     assert_eq!(imported.status, PluginConnectionStatus::NeedsAuth);
+    assert!(
+        imported.secrets_enc.is_none(),
+        "imported slack-stealth connection must have secrets_enc = None"
+    );
     assert!(imported.poll_lease_owner.is_none());
-    assert!(imported.config.get("event_cursor").is_none());
+    for stripped_key in [
+        "event_cursor",
+        "sessionHealth",
+        "teamId",
+        "workspaceName",
+        "userId",
+        "userName",
+        "lastVerifiedAt",
+        "authMethod",
+    ] {
+        assert!(
+            imported.config.get(stripped_key).is_none(),
+            "imported config must clear {stripped_key}"
+        );
+    }
 
     src_pool.close().await;
     dst_pool.close().await;
@@ -641,5 +918,5 @@ async fn slack_wake_channel_dm_workspace_expiry_tier3_and_isolation_pg() {
         .execute(&pool)
         .await;
 
-    supervisor.stop_all().await;
+    restarted_sup.stop_all().await;
 }

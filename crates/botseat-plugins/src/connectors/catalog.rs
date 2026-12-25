@@ -506,7 +506,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
         let mut slack_instructions_i18n = std::collections::BTreeMap::new();
         slack_instructions_i18n.insert(
             "zh-CN".to_owned(),
-            "可使用本机 Chrome 一键导入已登录的个人 Slack 会话（需您显式审批），或在下方手动粘贴浏览器令牌（xoxc-）与会话 Cookie（xoxd-）。切勿在聊天对话框中发送令牌。".to_owned(),
+            "可使用本机 Chrome 一键导入已登录的个人 Slack 会话（需您显式审批），或在下方手动粘贴浏览器令牌（xoxc-）与会话 Cookie（xoxd-）。切勿在聊天对话框中发送令牌。风险提示：浏览器会话接入以您本人账号身份访问 Slack，操作可能被工作区管理员或安全审计日志可见，并可能受所在组织安全策略或 Slack 服务条款（ToS）约束，请确认合规后使用。".to_owned(),
         );
         list.push(PluginManifest {
             schema_version: 1,
@@ -594,7 +594,7 @@ fn builtin_manifests_without_locales() -> Vec<PluginManifest> {
                         },
                     ],
                     instructions: Some(
-                        "Connect your personal Slack workspace with one-click import from this computer's Chrome (requires your explicit approval) or paste your browser token (xoxc-) and d session cookie (xoxd-) below. Never share tokens in chat.".to_owned(),
+                        "Connect your personal Slack workspace with one-click import from this computer's Chrome (requires your explicit approval) or paste your browser token (xoxc-) and d session cookie (xoxd-) below. Never share tokens in chat. Notice: browser-session access acts as your personal Slack account, may be visible to workspace administrators/security audit logs, and may be subject to your organization's Acceptable Use Policy or Slack Terms of Service.".to_owned(),
                     ),
                     instructions_i18n: slack_instructions_i18n,
                 }),

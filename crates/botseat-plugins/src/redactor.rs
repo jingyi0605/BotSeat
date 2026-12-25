@@ -12,10 +12,12 @@ static QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
 static KEY_VALUE_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)("(?:password|secret|token|api_key|apikey|access_token|refresh_token|client_secret|master_password|authorization|code|cookie)"\s*:\s*")[^"]+""#).unwrap()
 });
-static SLACK_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bxox[a-z]-[A-Za-z0-9\-_%/.+=]{6,}").unwrap());
+static SLACK_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:xapp|xoxe\.xox[a-z]|xox[a-z])(?:-|(?i)%2d)[A-Za-z0-9\-_%/.+=]{6,}")
+        .unwrap()
+});
 static SLACK_D_COOKIE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(\bd=)[^\s;&'\x22]+").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(\bd(?:=|%3d))[^\s;&'\x22]+").unwrap());
 
 /// Fixed mask string required by Spec 010 for exported custom MCP secrets.
 pub const MASKED_SECRET_VALUE: &str = "********";
@@ -93,11 +95,28 @@ mod tests {
 
     #[test]
     fn redacts_slack_session_tokens_and_d_cookies() {
-        let raw = "Slack auth failed for xoxc-1234567890-abcdef123456 with Cookie: d=xoxd-9876543210%2Fsecret; path=/";
-        let redacted = redact_text(raw, &[]);
-        assert!(!redacted.contains("xoxc-1234567890"));
-        assert!(!redacted.contains("xoxd-9876543210"));
-        assert!(redacted.contains("[REDACTED]"));
+        let samples = [
+            ("xoxc-1234567890-abcdef123456", "1234567890"),
+            ("xoxd-9876543210%2Fsecret", "9876543210"),
+            ("xoxd%2D1122334455%2Bencoded%3D", "1122334455"),
+            ("xoxp-5555666677-user-token", "5555666677"),
+            ("xoxb-4444333322-bot-token", "4444333322"),
+            ("xapp-1-A0123456-77778888-secret", "77778888"),
+            ("xoxe.xoxp-1-Mi0yLTExMjIzMy1yb3RhdGVk", "Mi0yLTExMjIzMy"),
+            ("Cookie: d%3Dxoxd%2D9988776655%2Fabc; path=/", "9988776655"),
+            ("Cookie: d=xoxd-7766554433%2Fxyz; path=/", "7766554433"),
+        ];
+        for (raw, needle) in samples {
+            let redacted = redact_text(raw, &[]);
+            assert!(
+                !redacted.contains(needle),
+                "Expected '{needle}' to be redacted in '{raw}', got '{redacted}'"
+            );
+            assert!(
+                redacted.contains("[REDACTED]"),
+                "Expected [REDACTED] in '{redacted}'"
+            );
+        }
     }
 
     #[test]

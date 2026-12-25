@@ -1345,9 +1345,10 @@ pub fn build_persistent_connector_spec(
     })
 }
 
-/// Populate `spec.secret_env` in memory ONLY from decrypted `plugin_connections.secrets_enc`
-/// according to `secret: true` fields declared on `conn_def.setup.fields`.
-/// These entries are NEVER written to `supervisor.json` (`#[serde(skip)]`).
+/// Populate `spec.secret_env` in memory ONLY (`Zeroizing<String>`) from decrypted
+/// `plugin_connections.secrets_enc` according to `secret: true` fields declared on
+/// `conn_def.setup.fields`. Passed strictly over the private stdio handshake pipe,
+/// NEVER written to `supervisor.json` (`#[serde(skip)]`) and NEVER placed in child `env`.
 pub fn apply_persistent_connector_secrets(
     spec: &mut botseat_core::plugin_triggers::PersistentConnectorSpec,
     conn_def: Option<&crate::manifest::PluginConnectorDef>,
@@ -1368,7 +1369,8 @@ pub fn apply_persistent_connector_secrets(
                 .filter(|s| !s.is_empty())
             {
                 let env_key = field.environment.as_deref().unwrap_or(&field.name);
-                spec.secret_env.insert(env_key.to_owned(), raw.to_owned());
+                spec.secret_env
+                    .insert(env_key.to_owned(), zeroize::Zeroizing::new(raw.to_owned()));
             }
         }
     }
@@ -1379,8 +1381,10 @@ pub fn apply_persistent_connector_secrets(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            spec.secret_env
-                .insert("SLACK_MCP_XOXC_TOKEN".to_owned(), xoxc.to_owned());
+            spec.secret_env.insert(
+                "SLACK_MCP_XOXC_TOKEN".to_owned(),
+                zeroize::Zeroizing::new(xoxc.to_owned()),
+            );
         }
         if let Some(xoxd) = sec_obj
             .get("SLACK_SESSION_COOKIE")
@@ -1388,8 +1392,10 @@ pub fn apply_persistent_connector_secrets(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            spec.secret_env
-                .insert("SLACK_MCP_XOXD_TOKEN".to_owned(), xoxd.to_owned());
+            spec.secret_env.insert(
+                "SLACK_MCP_XOXD_TOKEN".to_owned(),
+                zeroize::Zeroizing::new(xoxd.to_owned()),
+            );
         }
     }
 }

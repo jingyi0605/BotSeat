@@ -11,7 +11,8 @@ pub use client::{
     SlackApiError, SlackCredentials, SlackDiscoveredWorkspace, SlackWorkspaceInfo,
     SlackXoxcBootstrapOutcome, bootstrap_xoxc_from_xoxd, decode_d_cookie_value,
     extract_xoxc_candidates_from_body, is_slack_session_expired_code,
-    is_slack_session_expired_message, normalize_slack_domain, validate_slack_credentials,
+    is_slack_session_expired_message, normalize_d_cookie_for_wire, normalize_slack_domain,
+    validate_slack_credentials,
 };
 pub use inbound_events::{
     SlackInboundEvents, SlackIncomingEvent, SlackPollResponse, slack_message_event_id,

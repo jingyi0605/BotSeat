@@ -13,7 +13,9 @@
 1. 通过本机宿主机桥接（`FP-095` / Spec 013.1）提供经过所有者显式审批的**“使用本机 Chrome 一键连接”**体验，大幅降低手动抓包门槛，同时保留**手动粘贴令牌**降级通道；
 2. 建立跨连接器、服务端、Worker 与桌面端的**清晰会话过期检测与重连提示闭环**；
 3. 复用 Spec 010.5 常驻连接器运行时（零 `botseat-computer` 云电脑依赖），新增**按频道、私信（DM）或全工作区的新消息唤醒例程**能力；
-4. 严格保证 `xoxc` / `xoxd` 凭据加密落盘且永不出现在日志、事件流、状态文件、审批载荷或对话转录中。
+4. 严格保证 `xoxc` / `xoxd` 凭据加密落盘且永不出现在日志、事件流、状态文件、审批载荷、子进程环境变量（`/proc/<pid>/environ`）或对话转录中。
+
+> **合规与工作区安全可见性声明（Slack ToS / 企业安全策略）**：本能力使用用户本人的 Slack 浏览器会话凭据（`xoxc-` / `xoxd-`）以个人身份访问 Slack Web/RTM 接口。该行为可能被所在工作区管理员、企业安全审计日志（Audit Logs / DLP / EKM）或会话风控策略观察到，并可能受所属组织的可接受使用政策（AUP）及 Slack 服务条款（Terms of Service）约束；产品配置页（中/英文文案）须明确提示该风险，用户应仅在合规授权的工作区中使用，并可按需开启 `SLACK_READ_ONLY` 只读模式降低风险。
 
 ## 术语表
 
@@ -63,7 +65,7 @@
 
 #### 验收标准
 
-1. WHEN 任何 Slack 工具调用或后台新消息监听收到 Slack 鉴权失效响应（`invalid_auth`、`token_revoked`、`token_expired`、`account_inactive`、`not_authed`、`ekm_access_denied` 或 HTTP 401）THEN System SHALL 统一归类为 `slack_session_expired`，并立即停止无效重试循环。
+1. WHEN 任何 Slack 工具调用或后台新消息监听收到 Slack 鉴权失效响应（`invalid_auth`、`token_revoked`、`token_expired`、`account_inactive`、`not_authed`、`ekm_access_denied`、`org_login_required`、`user_disabled`、`team_access_not_granted` 或 HTTP 401）THEN System SHALL 统一归类为 `slack_session_expired`，并立即停止无效重试循环。
 2. WHEN 检测到 `slack_session_expired` THEN System SHALL 将对应 `plugin_connections` 更新为 `status = 'needs_auth'`，写入脱敏的过期提示与原因（`config.sessionHealth = "expired"`），向 `event_log` 写入状态变更事件并唤醒订阅客户端，且向机器人返回引导用户重连的清晰工具结果。
 3. WHEN 桌面端展示处于 `needs_auth` 或会话过期状态的 Slack 连接 THEN System SHALL 醒目展示过期重连提示横幅，并直接提供“使用本机 Chrome 一键重连”与“手动更新令牌”两个操作入口。
 
@@ -101,9 +103,9 @@
 
 #### 验收标准
 
-1. WHEN `SLACK_BROWSER_TOKEN` 与 `SLACK_SESSION_COOKIE` 被保存或传递给常驻连接器 THEN System SHALL 仅在 PG17 `plugin_connections.secrets_enc` 中加密持久化；`PersistentConnectorSupervisor` 写入磁盘的 `supervisor.json` 绝对不包含任何 `secret_env` 明文，子进程仅通过内存态 `env_clear()` 环境变量接收凭据，且 `inbound-events.json` 与 `watch-watermarks.json` 绝不写入凭据。
-2. WHEN 任意模块记录日志、错误消息、诊断缓冲、审计事件或工具输出 THEN 集中脱敏器（`redactor.rs`）SHALL 自动屏蔽所有 `xox[a-zA-Z]-...` 令牌及 `d=xoxd-...` Cookie 字符串，确保日志、事件与对话转录零泄漏。
-3. WHEN 执行 Portable Archive 导入或企业离职交接（`FP-080`）THEN System SHALL 将导入的 `slack-stealth` 连接重置为 `needs_auth` 并清理游标与租约；离职交接导出包严禁包含任何 `plugin_connections` 凭据，且必须剥离前任 `slack-stealth` 例程的 `accountKey` 并标记 `requiresRebind: true`。
+1. WHEN `SLACK_BROWSER_TOKEN` 与 `SLACK_SESSION_COOKIE` 被保存或传递给常驻连接器 THEN System SHALL 仅在 PG17 `plugin_connections.secrets_enc` 中加密持久化；`PersistentConnectorSupervisor` 写入磁盘的 `supervisor.json` 绝对不包含任何 `secret_env` 明文，且凭据通过私有 stdin 管道在 MCP `initialize` 握手帧内传入子进程（不经环境变量 `/proc/<pid>/environ` 或命令行参数），内存中由 `zeroize::Zeroizing` 保护，`inbound-events.json` 与 `watch-watermarks.json` 绝不写入凭据。
+2. WHEN 任意模块记录日志、错误消息、诊断缓冲、审计事件或工具输出 THEN 集中脱敏器（`redactor.rs`）SHALL 自动屏蔽所有 `xox[a-zA-Z]-...`、`xapp-...`、`xoxe.xoxp-...`、`xoxd%2D...`、`d=xoxd-...` 与 `d%3Dxoxd-...` 字符串，确保日志、事件与对话转录零泄漏。
+3. WHEN 执行 Portable Archive 导出/导入或企业离职交接（`FP-080`）THEN System SHALL 在 Archive 导出与导入两端均剥离/置空 `slack-stealth` 的 `secrets_enc` 与工作区身份/健康态元数据并重置为 `needs_auth`（清理游标与租约）；离职交接导出包严禁包含任何 `plugin_connections` 凭据，且必须剥离前任 `slack-stealth` 例程的 `accountKey` 并标记 `requiresRebind: true`。
 
 ## 非功能需求
 

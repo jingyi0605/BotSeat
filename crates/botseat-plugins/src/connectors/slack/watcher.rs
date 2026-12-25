@@ -1,12 +1,17 @@
 //! Dual-mode background Slack new-message watcher (`Spec 010.8`):
-//! 1. Primary: Slack RTM WebSocket (`rtm.connect` + `tokio-tungstenite` with `Cookie: d=<xoxd>`)
-//! 2. Automatic Fallback: Adaptive Web API cursor polling (`conversations.list` + `conversations.history`)
-//!    with persisted secret-free per-channel watermarks (`watch-watermarks.json`) so cold starts
-//!    never flood routines with historical messages.
+//! 1. Primary: Slack RTM WebSocket (`rtm.connect` + `tokio-tungstenite` with wire-encoded
+//!    `Cookie: d=<xoxd>`). Updates `watch-watermarks.json` on every message so reconnects or
+//!    polling fallback never replay or lose messages. Transient RTM errors retry with capped
+//!    exponential backoff; ONLY explicit unsupported RTM error codes switch permanently to polling.
+//! 2. Automatic Fallback: Bounded Web API cursor polling (`users.conversations` paginated +
+//!    paginated `conversations.history` + `conversations.replies` for active threads) with
+//!    persisted secret-free per-channel & per-thread watermarks (`watch-watermarks.json`),
+//!    priority + round-robin channel rotation to respect Slack Tier-3 rate limits, and cold-seed
+//!    protection against historical floods.
 //! 3. Immediate expired-session detection: stops futile retries and signals `SlackInboundEvents`
 //!    so Worker transitions the connection to `needs_auth`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -21,7 +26,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use crate::connectors::slack::client::{SlackApiClient, SlackApiError, SlackWorkspaceInfo};
+use crate::connectors::slack::client::{
+    SlackApiClient, SlackApiError, SlackWorkspaceInfo, decode_d_cookie_value,
+};
 use crate::connectors::slack::inbound_events::{
     SlackInboundEvents, SlackIncomingEvent, slack_message_event_id,
 };
@@ -29,6 +36,9 @@ use crate::connectors::slack::inbound_events::{
 const IGNORED_MESSAGE_SUBTYPES: &[&str] = &[
     "message_changed",
     "message_deleted",
+    "message_replied",
+    "tombstone",
+    "channel_posting_permissions",
     "channel_join",
     "channel_leave",
     "channel_topic",
@@ -45,6 +55,15 @@ const IGNORED_MESSAGE_SUBTYPES: &[&str] = &[
     "unpinned_item",
     "ekm_access_denied",
 ];
+
+const MAX_DISCOVERY_PAGES: usize = 10;
+const MAX_HISTORY_PAGES_PER_TICK: usize = 10;
+const MAX_REPLIES_PAGES_PER_TICK: usize = 5;
+const MAX_CHANNELS_PER_POLL_TICK: usize = 20;
+const MAX_PRIORITY_CHANNELS_PER_TICK: usize = 10;
+const MAX_TRACKED_THREADS_PER_CHANNEL: usize = 5;
+const MAX_TOTAL_TRACKED_THREADS: usize = 500;
+const CHANNEL_REFRESH_EVERY_TICKS: u64 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,11 +105,70 @@ impl Default for SlackWatcherStatus {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WatchWatermarks {
     /// Map of `channel_id -> latest_seen_ts` (no secrets, no message bodies).
     channels: BTreeMap<String, String>,
+    /// Map of `"channel_id:thread_ts" -> latest_reply_ts` (no secrets, no message bodies).
+    #[serde(default)]
+    threads: BTreeMap<String, String>,
+}
+
+impl WatchWatermarks {
+    fn record_channel_ts(&mut self, channel_id: &str, ts: &str) -> bool {
+        if channel_id.is_empty() || ts.is_empty() {
+            return false;
+        }
+        let update = self
+            .channels
+            .get(channel_id)
+            .is_none_or(|prev| slack_ts_cmp(ts, prev).is_gt());
+        if update {
+            self.channels.insert(channel_id.to_owned(), ts.to_owned());
+        }
+        update
+    }
+
+    fn record_thread_ts(&mut self, channel_id: &str, thread_ts: &str, reply_ts: &str) -> bool {
+        if channel_id.is_empty() || thread_ts.is_empty() || reply_ts.is_empty() {
+            return false;
+        }
+        let key = format!("{channel_id}:{thread_ts}");
+        let update = self
+            .threads
+            .get(&key)
+            .is_none_or(|prev| slack_ts_cmp(reply_ts, prev).is_gt());
+        if update {
+            self.threads.insert(key, reply_ts.to_owned());
+            if self.threads.len() > MAX_TOTAL_TRACKED_THREADS {
+                // Evict oldest tracked thread by latest reply ts
+                if let Some(oldest_key) = self
+                    .threads
+                    .iter()
+                    .min_by(|a, b| slack_ts_cmp(a.1, b.1))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.threads.remove(&oldest_key);
+                }
+            }
+        }
+        update
+    }
+}
+
+/// Returns true ONLY when a Slack `rtm.connect` error code explicitly indicates RTM is disabled or
+/// unsupported for this workspace/token type. Transient network/5xx errors return false so RTM
+/// retries with exponential backoff.
+pub fn is_rtm_permanently_unsupported_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "not_allowed_token_type"
+            | "rtm_not_allowed"
+            | "method_deprecated"
+            | "enterprise_is_restricted"
+            | "feature_not_enabled"
+    )
 }
 
 pub struct SlackWatcherHandle {
@@ -147,6 +225,65 @@ pub fn spawn_slack_watcher(
     }
 }
 
+struct PollingState {
+    watched_ids: Vec<String>,
+    channel_types: BTreeMap<String, String>,
+    recently_active: BTreeMap<String, i64>,
+    rotation_cursor: usize,
+    tick_count: u64,
+}
+
+impl PollingState {
+    fn new() -> Self {
+        Self {
+            watched_ids: Vec::new(),
+            channel_types: BTreeMap::new(),
+            recently_active: BTreeMap::new(),
+            rotation_cursor: 0,
+            tick_count: 0,
+        }
+    }
+
+    fn select_channels_for_tick(&mut self) -> Vec<String> {
+        if self.watched_ids.len() <= MAX_CHANNELS_PER_POLL_TICK {
+            return self.watched_ids.clone();
+        }
+        let mut selected = Vec::with_capacity(MAX_CHANNELS_PER_POLL_TICK);
+        let mut selected_set = BTreeSet::new();
+
+        // 1. Prioritize recently active joined channels first (up to MAX_PRIORITY_CHANNELS_PER_TICK)
+        let mut active_pairs: Vec<(&String, i64)> = self
+            .recently_active
+            .iter()
+            .filter(|(cid, _)| self.channel_types.contains_key(*cid))
+            .map(|(cid, &ts)| (cid, ts))
+            .collect();
+        active_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        for (cid, _) in active_pairs
+            .into_iter()
+            .take(MAX_PRIORITY_CHANNELS_PER_TICK)
+        {
+            if selected_set.insert(cid.clone()) {
+                selected.push(cid.clone());
+            }
+        }
+
+        // 2. Round-robin rotate remaining joined channels across ticks
+        let total = self.watched_ids.len();
+        let mut scanned = 0usize;
+        while selected.len() < MAX_CHANNELS_PER_POLL_TICK && scanned < total {
+            let idx = (self.rotation_cursor + scanned) % total;
+            let cid = &self.watched_ids[idx];
+            if selected_set.insert(cid.clone()) {
+                selected.push(cid.clone());
+            }
+            scanned += 1;
+        }
+        self.rotation_cursor = (self.rotation_cursor + scanned) % total;
+        selected
+    }
+}
+
 async fn run_watcher_loop(
     client: SlackApiClient,
     inbound: Arc<SlackInboundEvents>,
@@ -174,7 +311,11 @@ async fn run_watcher_loop(
                 return;
             }
             Err(SlackApiError::RateLimited { retry_after_secs }) => {
-                if sleep_or_shutdown(Duration::from_secs(retry_after_secs), &mut shutdown_rx).await
+                if sleep_or_shutdown(
+                    Duration::from_secs(retry_after_secs.max(1)),
+                    &mut shutdown_rx,
+                )
+                .await
                 {
                     set_mode(&status, SlackWatcherMode::Stopped);
                     return;
@@ -193,20 +334,35 @@ async fn run_watcher_loop(
         }
     };
 
-    let mut channel_types = load_channel_types(&client, &status, &inbound).await;
+    let wm_path = state_dir.join("watch-watermarks.json");
+    let mut watermarks = load_watermarks(&wm_path);
+    let mut poll_state = PollingState::new();
+    let team_id_opt = if workspace.team_id.is_empty() {
+        None
+    } else {
+        Some(workspace.team_id.as_str())
+    };
+
+    if let Ok((ids, types)) = discover_joined_channels(&client, team_id_opt).await {
+        poll_state.watched_ids = ids;
+        poll_state.channel_types = types;
+        let mut st = status.write().expect("watcher status");
+        st.watched_channels = poll_state.watched_ids.len();
+    }
     if inbound.session_expired_reason().is_some() {
         return;
     }
 
-    // 2. Try RTM WebSocket first; fall back to Web API cursor polling if RTM is unsupported
+    // 2. Try RTM WebSocket first; ONLY switch permanently to polling on explicit unsupported codes.
+    //    Transient RTM failures retry with capped exponential backoff.
     let mut rtm_consecutive_failures = 0u32;
-    let mut use_polling = false;
+    let mut permanent_polling = false;
 
     while !*shutdown_rx.borrow() {
         if inbound.session_expired_reason().is_some() {
             return;
         }
-        if !use_polling {
+        if !permanent_polling {
             match client.rtm_connect().await {
                 Ok(rtm) => {
                     set_mode(&status, SlackWatcherMode::RtmWebSocket);
@@ -214,7 +370,9 @@ async fn run_watcher_loop(
                         &rtm.url,
                         &client,
                         &workspace,
-                        &mut channel_types,
+                        &mut poll_state.channel_types,
+                        &mut watermarks,
+                        &wm_path,
                         &inbound,
                         &status,
                         &mut shutdown_rx,
@@ -229,20 +387,23 @@ async fn run_watcher_loop(
                             mark_expired(&status, &inbound, &reason);
                             return;
                         }
-                        RtmExit::Disconnected(err_msg) => {
-                            rtm_consecutive_failures += 1;
+                        RtmExit::Disconnected {
+                            err_msg,
+                            received_any_frame,
+                        } => {
+                            if received_any_frame {
+                                rtm_consecutive_failures = 0;
+                            } else {
+                                rtm_consecutive_failures =
+                                    rtm_consecutive_failures.saturating_add(1);
+                            }
                             {
                                 let mut st = status.write().expect("watcher status");
                                 st.last_error = err_msg;
                             }
-                            if rtm_consecutive_failures >= 3 {
-                                use_polling = true;
-                            } else if sleep_or_shutdown(
-                                Duration::from_secs(2u64.pow(rtm_consecutive_failures.min(4))),
-                                &mut shutdown_rx,
-                            )
-                            .await
-                            {
+                            let backoff =
+                                rtm_retry_backoff(rtm_consecutive_failures, poll_interval);
+                            if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
                                 set_mode(&status, SlackWatcherMode::Stopped);
                                 return;
                             }
@@ -254,26 +415,46 @@ async fn run_watcher_loop(
                     return;
                 }
                 Err(SlackApiError::RateLimited { retry_after_secs }) => {
-                    if sleep_or_shutdown(Duration::from_secs(retry_after_secs), &mut shutdown_rx)
-                        .await
+                    if sleep_or_shutdown(
+                        Duration::from_secs(retry_after_secs.max(1)),
+                        &mut shutdown_rx,
+                    )
+                    .await
                     {
                         set_mode(&status, SlackWatcherMode::Stopped);
                         return;
                     }
                 }
-                Err(_) => {
-                    // Workspace likely disabled legacy RTM (e.g. `not_allowed_token_type` / Enterprise Grid)
-                    use_polling = true;
+                Err(SlackApiError::ApiError { code, .. })
+                    if is_rtm_permanently_unsupported_code(&code) =>
+                {
+                    permanent_polling = true;
+                }
+                Err(err) => {
+                    // Transient RTM error (5xx, timeout, internal_error): retry RTM with backoff
+                    // instead of permanently giving up on RTM!
+                    rtm_consecutive_failures = rtm_consecutive_failures.saturating_add(1);
+                    {
+                        let mut st = status.write().expect("watcher status");
+                        st.last_error = Some(err.to_core_error().message().to_owned());
+                    }
+                    let backoff = rtm_retry_backoff(rtm_consecutive_failures, poll_interval);
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                        set_mode(&status, SlackWatcherMode::Stopped);
+                        return;
+                    }
                 }
             }
         }
 
-        if use_polling {
+        if permanent_polling {
             set_mode(&status, SlackWatcherMode::Polling);
             run_polling_loop(
                 &client,
                 &workspace,
-                &state_dir,
+                &wm_path,
+                &mut watermarks,
+                &mut poll_state,
                 poll_interval,
                 &inbound,
                 &status,
@@ -287,35 +468,69 @@ async fn run_watcher_loop(
     set_mode(&status, SlackWatcherMode::Stopped);
 }
 
+fn rtm_retry_backoff(failures: u32, poll_interval: Duration) -> Duration {
+    let base = match failures {
+        0 | 1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(5),
+        4 => Duration::from_secs(10),
+        _ => Duration::from_secs(30),
+    };
+    if poll_interval < Duration::from_secs(1) {
+        poll_interval.max(Duration::from_millis(25))
+    } else {
+        base
+    }
+}
+
 enum RtmExit {
     Shutdown,
     SessionExpired(String),
-    Disconnected(Option<String>),
+    Disconnected {
+        err_msg: Option<String>,
+        received_any_frame: bool,
+    },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rtm_session(
     ws_url: &str,
     client: &SlackApiClient,
     workspace: &SlackWorkspaceInfo,
     channel_types: &mut BTreeMap<String, String>,
+    watermarks: &mut WatchWatermarks,
+    wm_path: &Path,
     inbound: &Arc<SlackInboundEvents>,
     status: &Arc<RwLock<SlackWatcherStatus>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> RtmExit {
     let mut req = match ws_url.into_client_request() {
         Ok(r) => r,
-        Err(e) => return RtmExit::Disconnected(Some(format!("Invalid RTM URL: {e}"))),
+        Err(e) => {
+            return RtmExit::Disconnected {
+                err_msg: Some(format!("Invalid RTM URL: {e}")),
+                received_any_frame: false,
+            };
+        }
     };
-    if let Ok(cookie_hdr) = HeaderValue::from_str(&format!("d={}", client.credentials().xoxd)) {
+    if let Ok(cookie_hdr) =
+        HeaderValue::from_str(&format!("d={}", client.credentials().xoxd.as_str()))
+    {
         req.headers_mut().insert("Cookie", cookie_hdr);
     }
     let (mut ws_stream, _) = match tokio_tungstenite::connect_async(req).await {
         Ok(pair) => pair,
-        Err(e) => return RtmExit::Disconnected(Some(format!("RTM WebSocket connect failed: {e}"))),
+        Err(e) => {
+            return RtmExit::Disconnected {
+                err_msg: Some(format!("RTM WebSocket connect failed: {e}")),
+                received_any_frame: false,
+            };
+        }
     };
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
     let mut ping_id = 1u64;
+    let mut received_any_frame = false;
 
     loop {
         tokio::select! {
@@ -327,12 +542,16 @@ async fn run_rtm_session(
                 ping_id = ping_id.saturating_add(1);
                 let ping = json!({"id": ping_id, "type": "ping"}).to_string();
                 if ws_stream.send(WsMessage::Text(ping.into())).await.is_err() {
-                    return RtmExit::Disconnected(Some("RTM ping send failed".to_owned()));
+                    return RtmExit::Disconnected {
+                        err_msg: Some("RTM ping send failed".to_owned()),
+                        received_any_frame,
+                    };
                 }
             }
             frame = ws_stream.next() => {
                 match frame {
                     Some(Ok(WsMessage::Text(txt))) => {
+                        received_any_frame = true;
                         let Ok(val) = serde_json::from_str::<Value>(&txt) else {
                             continue;
                         };
@@ -349,16 +568,41 @@ async fn run_rtm_session(
                                 }
                             }
                             "goodbye" => {
-                                return RtmExit::Disconnected(None);
+                                return RtmExit::Disconnected {
+                                    err_msg: None,
+                                    received_any_frame,
+                                };
                             }
                             "message" => {
+                                let mut wm_changed = false;
+                                if let (Some(cid), Some(ts)) = (
+                                    val.get("channel").and_then(Value::as_str),
+                                    val.get("ts").and_then(Value::as_str),
+                                ) {
+                                    if watermarks.record_channel_ts(cid, ts) {
+                                        wm_changed = true;
+                                    }
+                                    if let Some(tts) = val.get("thread_ts").and_then(Value::as_str)
+                                        && tts != ts
+                                        && watermarks.record_thread_ts(cid, tts, ts)
+                                    {
+                                        wm_changed = true;
+                                    }
+                                }
+                                if wm_changed {
+                                    save_watermarks_async(wm_path.to_path_buf(), watermarks.clone()).await;
+                                }
                                 if let Some(ev) = normalize_slack_message(
                                     &val,
                                     workspace,
                                     channel_types,
                                 ) {
                                     let creds = client.credentials();
-                                    let pushed = inbound.push(ev, &[&creds.xoxc, &creds.xoxd]);
+                                    let decoded_d = decode_d_cookie_value(creds.xoxd.as_str());
+                                    let pushed = inbound.push(
+                                        ev,
+                                        &[creds.xoxc.as_str(), creds.xoxd.as_str(), decoded_d.as_str()],
+                                    );
                                     if pushed {
                                         let mut st = status.write().expect("watcher status");
                                         st.last_event_at = Some(Utc::now().to_rfc3339());
@@ -369,13 +613,20 @@ async fn run_rtm_session(
                         }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
+                        received_any_frame = true;
                         let _ = ws_stream.send(WsMessage::Pong(payload)).await;
                     }
                     Some(Ok(WsMessage::Close(_))) | None => {
-                        return RtmExit::Disconnected(None);
+                        return RtmExit::Disconnected {
+                            err_msg: None,
+                            received_any_frame,
+                        };
                     }
                     Some(Err(e)) => {
-                        return RtmExit::Disconnected(Some(format!("RTM stream error: {e}")));
+                        return RtmExit::Disconnected {
+                            err_msg: Some(format!("RTM stream error: {e}")),
+                            received_any_frame,
+                        };
                     }
                     _ => {}
                 }
@@ -384,17 +635,28 @@ async fn run_rtm_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_polling_loop(
     client: &SlackApiClient,
     workspace: &SlackWorkspaceInfo,
-    state_dir: &Path,
+    wm_path: &Path,
+    watermarks: &mut WatchWatermarks,
+    poll_state: &mut PollingState,
     poll_interval: Duration,
     inbound: &Arc<SlackInboundEvents>,
     status: &Arc<RwLock<SlackWatcherStatus>>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let wm_path = state_dir.join("watch-watermarks.json");
-    let mut watermarks = load_watermarks(&wm_path);
+    let team_id_opt = if workspace.team_id.is_empty() {
+        None
+    } else {
+        Some(workspace.team_id.as_str())
+    };
+    let pacing = if poll_interval >= Duration::from_secs(5) {
+        Duration::from_millis(150)
+    } else {
+        Duration::ZERO
+    };
 
     loop {
         if *shutdown_rx.borrow() {
@@ -405,122 +667,279 @@ async fn run_polling_loop(
             return;
         }
 
-        let channels_resp = match client
-            .conversations_list("public_channel,private_channel,im,mpim", None, 200, true)
-            .await
+        // Refresh joined channels periodically via paginated `users.conversations`
+        if poll_state.watched_ids.is_empty()
+            || poll_state.tick_count % CHANNEL_REFRESH_EVERY_TICKS == 0
         {
-            Ok(v) => v,
-            Err(SlackApiError::SessionExpired { reason }) => {
-                mark_expired(status, inbound, &reason);
-                return;
-            }
-            Err(SlackApiError::RateLimited { retry_after_secs }) => {
-                if sleep_or_shutdown(Duration::from_secs(retry_after_secs), shutdown_rx).await {
-                    set_mode(status, SlackWatcherMode::Stopped);
-                    return;
-                }
-                continue;
-            }
-            Err(err) => {
-                {
+            match discover_joined_channels(client, team_id_opt).await {
+                Ok((ids, types)) => {
+                    poll_state.watched_ids = ids;
+                    poll_state.channel_types = types;
                     let mut st = status.write().expect("watcher status");
-                    st.last_error = Some(err.to_core_error().message().to_owned());
+                    st.watched_channels = poll_state.watched_ids.len();
+                    st.last_error = None;
                 }
-                if sleep_or_shutdown(poll_interval, shutdown_rx).await {
-                    set_mode(status, SlackWatcherMode::Stopped);
+                Err(SlackApiError::SessionExpired { reason }) => {
+                    mark_expired(status, inbound, &reason);
                     return;
                 }
-                continue;
+                Err(SlackApiError::RateLimited { retry_after_secs }) => {
+                    if sleep_or_shutdown(Duration::from_secs(retry_after_secs.max(1)), shutdown_rx)
+                        .await
+                    {
+                        set_mode(status, SlackWatcherMode::Stopped);
+                        return;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    {
+                        let mut st = status.write().expect("watcher status");
+                        st.last_error = Some(err.to_core_error().message().to_owned());
+                    }
+                    if sleep_or_shutdown(poll_interval, shutdown_rx).await {
+                        set_mode(status, SlackWatcherMode::Stopped);
+                        return;
+                    }
+                    continue;
+                }
             }
-        };
-
-        let channels = channels_resp
-            .get("channels")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut channel_types = BTreeMap::new();
-        let mut watched_ids = Vec::new();
-        for ch in &channels {
-            let Some(cid) = ch.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let is_member = ch
-                .get("is_member")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let is_im = ch.get("is_im").and_then(Value::as_bool).unwrap_or(false);
-            let is_mpim = ch.get("is_mpim").and_then(Value::as_bool).unwrap_or(false);
-            if !is_member && !is_im && !is_mpim {
-                continue;
-            }
-            channel_types.insert(cid.to_owned(), classify_channel_kind(ch, cid));
-            watched_ids.push(cid.to_owned());
         }
-        {
-            let mut st = status.write().expect("watcher status");
-            st.watched_channels = watched_ids.len();
-            st.last_error = None;
-        }
+        poll_state.tick_count = poll_state.tick_count.saturating_add(1);
 
+        let batch_channels = poll_state.select_channels_for_tick();
         let mut wm_dirty = false;
-        for cid in watched_ids {
+
+        for cid in batch_channels {
             if *shutdown_rx.borrow() {
                 set_mode(status, SlackWatcherMode::Stopped);
                 return;
             }
-            let existing_wm = watermarks.channels.get(&cid).cloned();
-            let limit = if existing_wm.is_some() { 50 } else { 1 };
-            match client
-                .conversations_history(&cid, limit, None, existing_wm.as_deref(), None)
-                .await
-            {
-                Ok(hist) => {
-                    let mut msgs = hist
-                        .get("messages")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    // Sort chronologically (oldest -> newest)
-                    msgs.sort_by(|a, b| {
-                        let ta = a.get("ts").and_then(Value::as_str).unwrap_or("");
-                        let tb = b.get("ts").and_then(Value::as_str).unwrap_or("");
-                        slack_ts_cmp(ta, tb)
-                    });
+            if !pacing.is_zero() && sleep_or_shutdown(pacing, shutdown_rx).await {
+                set_mode(status, SlackWatcherMode::Stopped);
+                return;
+            }
 
-                    if let Some(prev_ts) = existing_wm {
-                        let mut max_ts = prev_ts.clone();
-                        for mut msg in msgs {
-                            let ts = msg
-                                .get("ts")
+            let existing_wm = watermarks.channels.get(&cid).cloned();
+            if let Some(prev_ts) = existing_wm {
+                // Paginate conversations.history while has_more == true before advancing watermark!
+                let mut cursor: Option<String> = None;
+                let mut all_msgs: Vec<Value> = Vec::new();
+                let mut fetch_ok = true;
+
+                for _ in 0..MAX_HISTORY_PAGES_PER_TICK {
+                    match client
+                        .conversations_history(&cid, 50, cursor.as_deref(), Some(&prev_ts), None)
+                        .await
+                    {
+                        Ok(hist) => {
+                            if let Some(arr) = hist.get("messages").and_then(Value::as_array) {
+                                all_msgs.extend(arr.iter().cloned());
+                            }
+                            let has_more = hist
+                                .get("has_more")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let next_cur = hist
+                                .get("response_metadata")
+                                .and_then(|m| m.get("next_cursor"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            if ts.is_empty() || slack_ts_cmp(&ts, &prev_ts).is_le() {
-                                continue;
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            if has_more && let Some(nc) = next_cur {
+                                cursor = Some(nc);
+                            } else {
+                                break;
                             }
-                            if slack_ts_cmp(&ts, &max_ts).is_gt() {
-                                max_ts = ts.clone();
-                            }
-                            if let Some(obj) = msg.as_object_mut() {
-                                obj.insert("channel".to_owned(), json!(cid));
-                            }
-                            if let Some(ev) =
-                                normalize_slack_message(&msg, workspace, &channel_types)
+                        }
+                        Err(SlackApiError::SessionExpired { reason }) => {
+                            mark_expired(status, inbound, &reason);
+                            return;
+                        }
+                        Err(SlackApiError::RateLimited { retry_after_secs }) => {
+                            fetch_ok = false;
+                            if sleep_or_shutdown(
+                                Duration::from_secs(retry_after_secs.max(1)),
+                                shutdown_rx,
+                            )
+                            .await
                             {
-                                let creds = client.credentials();
-                                if inbound.push(ev, &[&creds.xoxc, &creds.xoxd]) {
-                                    let mut st = status.write().expect("watcher status");
-                                    st.last_event_at = Some(Utc::now().to_rfc3339());
-                                }
+                                set_mode(status, SlackWatcherMode::Stopped);
+                                return;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            fetch_ok = false;
+                            break;
+                        }
+                    }
+                }
+
+                if !fetch_ok {
+                    continue;
+                }
+
+                all_msgs.sort_by(|a, b| {
+                    let ta = a.get("ts").and_then(Value::as_str).unwrap_or("");
+                    let tb = b.get("ts").and_then(Value::as_str).unwrap_or("");
+                    slack_ts_cmp(ta, tb)
+                });
+
+                let mut max_ts = prev_ts.clone();
+                let mut threads_to_check: BTreeSet<String> = BTreeSet::new();
+
+                for mut msg in all_msgs {
+                    let ts = msg
+                        .get("ts")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if ts.is_empty() {
+                        continue;
+                    }
+                    // Check if this parent message has new thread replies
+                    let reply_count = msg.get("reply_count").and_then(Value::as_u64).unwrap_or(0);
+                    if reply_count > 0 {
+                        let parent_ts = msg
+                            .get("thread_ts")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&ts)
+                            .to_owned();
+                        let latest_reply = msg
+                            .get("latest_reply")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = format!("{cid}:{parent_ts}");
+                        let needs_check = watermarks.threads.get(&key).is_none_or(|prev| {
+                            latest_reply.is_empty() || slack_ts_cmp(latest_reply, prev).is_gt()
+                        });
+                        if needs_check {
+                            threads_to_check.insert(parent_ts);
+                        }
+                    }
+
+                    if slack_ts_cmp(&ts, &prev_ts).is_le() {
+                        continue;
+                    }
+                    if slack_ts_cmp(&ts, &max_ts).is_gt() {
+                        max_ts = ts.clone();
+                    }
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.insert("channel".to_owned(), json!(cid));
+                    }
+                    if let Some(ev) =
+                        normalize_slack_message(&msg, workspace, &poll_state.channel_types)
+                    {
+                        let creds = client.credentials();
+                        let decoded_d = decode_d_cookie_value(creds.xoxd.as_str());
+                        if inbound.push(
+                            ev,
+                            &[creds.xoxc.as_str(), creds.xoxd.as_str(), decoded_d.as_str()],
+                        ) {
+                            poll_state
+                                .recently_active
+                                .insert(cid.clone(), Utc::now().timestamp());
+                            let mut st = status.write().expect("watcher status");
+                            st.last_event_at = Some(Utc::now().to_rfc3339());
+                        }
+                    }
+                }
+
+                // Also check recently tracked active threads for this channel (whose parent may be
+                // older than `prev_ts` and therefore absent from `conversations.history?oldest=...`)
+                let prefix = format!("{cid}:");
+                let mut existing_channel_threads: Vec<(String, String)> = watermarks
+                    .threads
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        k.strip_prefix(&prefix)
+                            .map(|tts| (tts.to_owned(), v.clone()))
+                    })
+                    .collect();
+                existing_channel_threads.sort_by(|a, b| slack_ts_cmp(&b.1, &a.1));
+                for (tts, _) in existing_channel_threads
+                    .into_iter()
+                    .take(MAX_TRACKED_THREADS_PER_CHANNEL)
+                {
+                    threads_to_check.insert(tts);
+                }
+
+                for thread_ts in threads_to_check {
+                    match poll_thread_replies(
+                        client,
+                        workspace,
+                        &cid,
+                        &thread_ts,
+                        watermarks,
+                        &poll_state.channel_types,
+                        inbound,
+                        status,
+                    )
+                    .await
+                    {
+                        Ok(changed) => {
+                            if changed {
+                                wm_dirty = true;
+                                poll_state
+                                    .recently_active
+                                    .insert(cid.clone(), Utc::now().timestamp());
                             }
                         }
-                        if max_ts != prev_ts {
-                            watermarks.channels.insert(cid, max_ts);
-                            wm_dirty = true;
+                        Err(SlackApiError::SessionExpired { reason }) => {
+                            mark_expired(status, inbound, &reason);
+                            return;
                         }
-                    } else {
-                        // Cold discovery: seed watermark ONLY, NEVER replay old history!
+                        Err(SlackApiError::RateLimited { retry_after_secs }) => {
+                            if sleep_or_shutdown(
+                                Duration::from_secs(retry_after_secs.max(1)),
+                                shutdown_rx,
+                            )
+                            .await
+                            {
+                                set_mode(status, SlackWatcherMode::Stopped);
+                                return;
+                            }
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                // Advance channel watermark ONLY after full paginated history processing
+                if max_ts != prev_ts {
+                    watermarks.channels.insert(cid, max_ts);
+                    wm_dirty = true;
+                }
+            } else {
+                // Cold discovery: seed channel & recent thread watermarks ONLY, NEVER replay old history!
+                match client
+                    .conversations_history(&cid, 10, None, None, None)
+                    .await
+                {
+                    Ok(hist) => {
+                        let mut msgs = hist
+                            .get("messages")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        msgs.sort_by(|a, b| {
+                            let ta = a.get("ts").and_then(Value::as_str).unwrap_or("");
+                            let tb = b.get("ts").and_then(Value::as_str).unwrap_or("");
+                            slack_ts_cmp(ta, tb)
+                        });
+                        for m in &msgs {
+                            if m.get("reply_count").and_then(Value::as_u64).unwrap_or(0) > 0
+                                && let Some(tts) = m
+                                    .get("thread_ts")
+                                    .or_else(|| m.get("ts"))
+                                    .and_then(Value::as_str)
+                                && let Some(lr) = m.get("latest_reply").and_then(Value::as_str)
+                            {
+                                watermarks.record_thread_ts(&cid, tts, lr);
+                            }
+                        }
                         let seed_ts = msgs
                             .last()
                             .and_then(|m| m.get("ts"))
@@ -530,24 +949,28 @@ async fn run_polling_loop(
                         watermarks.channels.insert(cid, seed_ts);
                         wm_dirty = true;
                     }
-                }
-                Err(SlackApiError::SessionExpired { reason }) => {
-                    mark_expired(status, inbound, &reason);
-                    return;
-                }
-                Err(SlackApiError::RateLimited { retry_after_secs }) => {
-                    if sleep_or_shutdown(Duration::from_secs(retry_after_secs), shutdown_rx).await {
-                        set_mode(status, SlackWatcherMode::Stopped);
+                    Err(SlackApiError::SessionExpired { reason }) => {
+                        mark_expired(status, inbound, &reason);
                         return;
                     }
-                }
-                Err(_) => {
-                    // Individual channel error (e.g. not_in_channel) does not stall other channels
+                    Err(SlackApiError::RateLimited { retry_after_secs }) => {
+                        if sleep_or_shutdown(
+                            Duration::from_secs(retry_after_secs.max(1)),
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            set_mode(status, SlackWatcherMode::Stopped);
+                            return;
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         }
+
         if wm_dirty {
-            let _ = save_watermarks(&wm_path, &watermarks);
+            save_watermarks_async(wm_path.to_path_buf(), watermarks.clone()).await;
         }
 
         if sleep_or_shutdown(poll_interval, shutdown_rx).await {
@@ -557,33 +980,141 @@ async fn run_polling_loop(
     }
 }
 
-async fn load_channel_types(
+#[allow(clippy::too_many_arguments)]
+async fn poll_thread_replies(
     client: &SlackApiClient,
+    workspace: &SlackWorkspaceInfo,
+    channel_id: &str,
+    thread_ts: &str,
+    watermarks: &mut WatchWatermarks,
+    channel_types: &BTreeMap<String, String>,
+    inbound: &Arc<SlackInboundEvents>,
     status: &Arc<RwLock<SlackWatcherStatus>>,
-    inbound: &SlackInboundEvents,
-) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    match client
-        .conversations_list("public_channel,private_channel,im,mpim", None, 200, true)
-        .await
-    {
-        Ok(resp) => {
-            if let Some(arr) = resp.get("channels").and_then(Value::as_array) {
-                for ch in arr {
-                    if let Some(cid) = ch.get("id").and_then(Value::as_str) {
-                        map.insert(cid.to_owned(), classify_channel_kind(ch, cid));
-                    }
+) -> Result<bool, SlackApiError> {
+    let key = format!("{channel_id}:{thread_ts}");
+    let prev_reply_ts = watermarks.threads.get(&key).cloned();
+
+    let mut cursor: Option<String> = None;
+    let mut all_replies: Vec<Value> = Vec::new();
+    for _ in 0..MAX_REPLIES_PAGES_PER_TICK {
+        let resp = client
+            .conversations_replies(channel_id, thread_ts, 50, cursor.as_deref())
+            .await?;
+        if let Some(arr) = resp.get("messages").and_then(Value::as_array) {
+            all_replies.extend(arr.iter().cloned());
+        }
+        let has_more = resp
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let next_cur = resp
+            .get("response_metadata")
+            .and_then(|m| m.get("next_cursor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if has_more && let Some(nc) = next_cur {
+            cursor = Some(nc);
+        } else {
+            break;
+        }
+    }
+
+    all_replies.sort_by(|a, b| {
+        let ta = a.get("ts").and_then(Value::as_str).unwrap_or("");
+        let tb = b.get("ts").and_then(Value::as_str).unwrap_or("");
+        slack_ts_cmp(ta, tb)
+    });
+
+    let mut max_reply_ts = prev_reply_ts
+        .clone()
+        .unwrap_or_else(|| thread_ts.to_owned());
+    let mut changed = false;
+
+    for mut reply in all_replies {
+        let ts = reply
+            .get("ts")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if ts.is_empty() || ts == thread_ts {
+            continue;
+        }
+        if let Some(ref prev) = prev_reply_ts
+            && slack_ts_cmp(&ts, prev).is_le()
+        {
+            continue;
+        }
+        if slack_ts_cmp(&ts, &max_reply_ts).is_gt() {
+            max_reply_ts = ts.clone();
+        }
+        if let Some(obj) = reply.as_object_mut() {
+            obj.insert("channel".to_owned(), json!(channel_id));
+            obj.entry("thread_ts".to_owned())
+                .or_insert_with(|| json!(thread_ts));
+        }
+        if let Some(ev) = normalize_slack_message(&reply, workspace, channel_types) {
+            let creds = client.credentials();
+            let decoded_d = decode_d_cookie_value(creds.xoxd.as_str());
+            if inbound.push(
+                ev,
+                &[creds.xoxc.as_str(), creds.xoxd.as_str(), decoded_d.as_str()],
+            ) {
+                let mut st = status.write().expect("watcher status");
+                st.last_event_at = Some(Utc::now().to_rfc3339());
+            }
+        }
+    }
+
+    if watermarks.record_thread_ts(channel_id, thread_ts, &max_reply_ts) {
+        changed = true;
+    }
+    Ok(changed)
+}
+
+async fn discover_joined_channels(
+    client: &SlackApiClient,
+    team_id: Option<&str>,
+) -> Result<(Vec<String>, BTreeMap<String, String>), SlackApiError> {
+    let mut ids = Vec::new();
+    let mut types = BTreeMap::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..MAX_DISCOVERY_PAGES {
+        let resp = client
+            .users_conversations(
+                "public_channel,private_channel,im,mpim",
+                cursor.as_deref(),
+                200,
+                true,
+                team_id,
+            )
+            .await?;
+        if let Some(arr) = resp.get("channels").and_then(Value::as_array) {
+            for ch in arr {
+                let Some(cid) = ch.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !types.contains_key(cid) {
+                    types.insert(cid.to_owned(), classify_channel_kind(ch, cid));
+                    ids.push(cid.to_owned());
                 }
             }
-            let mut st = status.write().expect("watcher status");
-            st.watched_channels = map.len();
         }
-        Err(SlackApiError::SessionExpired { reason }) => {
-            mark_expired(status, inbound, &reason);
+        let next = resp
+            .get("response_metadata")
+            .and_then(|m| m.get("next_cursor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match next {
+            Some(nc) => cursor = Some(nc),
+            None => break,
         }
-        Err(_) => {}
     }
-    map
+    Ok((ids, types))
 }
 
 fn classify_channel_kind(ch: &Value, cid: &str) -> String {
@@ -598,13 +1129,18 @@ fn classify_channel_kind(ch: &Value, cid: &str) -> String {
     }
 }
 
-/// Normalize a raw Slack message object (from RTM or `conversations.history`) into a
-/// `SlackIncomingEvent`, filtering self-authored messages and non-message noise subtypes.
+/// Normalize a raw Slack message object (from RTM, `conversations.history`, or
+/// `conversations.replies`) into a `SlackIncomingEvent`, filtering self-authored messages,
+/// hidden events (`hidden: true`), and non-message noise subtypes (`message_replied`, `tombstone`,
+/// `channel_posting_permissions`, etc.).
 pub fn normalize_slack_message(
     msg: &Value,
     workspace: &SlackWorkspaceInfo,
     channel_types: &BTreeMap<String, String>,
 ) -> Option<SlackIncomingEvent> {
+    if msg.get("hidden").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     if let Some(subtype) = msg.get("subtype").and_then(Value::as_str)
         && IGNORED_MESSAGE_SUBTYPES.contains(&subtype)
     {
@@ -730,14 +1266,76 @@ fn load_watermarks(path: &Path) -> WatchWatermarks {
         .unwrap_or_default()
 }
 
-fn save_watermarks(path: &Path, wm: &WatchWatermarks) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(wm).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("tmp-{}", botseat_core::new_uuid_v7().simple()));
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+async fn save_watermarks_async(path: PathBuf, wm: WatchWatermarks) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(bytes) = serde_json::to_vec(&wm) else {
+            return;
+        };
+        let tmp = path.with_extension(format!("tmp-{}", botseat_core::new_uuid_v7().simple()));
+        if fs::write(&tmp, bytes).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::rename(&tmp, &path);
+    })
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_hidden_and_noise_subtypes() {
+        let ws = SlackWorkspaceInfo {
+            team_id: "T123".to_owned(),
+            team_name: "Acme".to_owned(),
+            user_id: "U_SELF".to_owned(),
+            user_name: "me".to_owned(),
+            url: None,
+        };
+        let ch_types = BTreeMap::new();
+
+        for sub in [
+            "message_replied",
+            "tombstone",
+            "channel_posting_permissions",
+        ] {
+            let msg = json!({
+                "type": "message",
+                "subtype": sub,
+                "channel": "C111",
+                "ts": "1700000001.000100",
+                "user": "U_OTHER",
+                "text": "",
+            });
+            assert!(
+                normalize_slack_message(&msg, &ws, &ch_types).is_none(),
+                "subtype {sub} must be ignored"
+            );
+        }
+
+        let hidden_msg = json!({
+            "type": "message",
+            "hidden": true,
+            "channel": "C111",
+            "ts": "1700000002.000100",
+            "user": "U_OTHER",
+            "text": "ghost",
+        });
+        assert!(normalize_slack_message(&hidden_msg, &ws, &ch_types).is_none());
+
+        let normal_msg = json!({
+            "type": "message",
+            "channel": "C111",
+            "ts": "1700000003.000100",
+            "user": "U_OTHER",
+            "text": "real alert",
+        });
+        assert!(normalize_slack_message(&normal_msg, &ws, &ch_types).is_some());
     }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }

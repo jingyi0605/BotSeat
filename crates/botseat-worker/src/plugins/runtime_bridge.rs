@@ -376,11 +376,37 @@ async fn resolve_supervised_connector_transport(
     )))
 }
 
+fn extract_raw_slack_expired_code(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if botseat_plugins::connectors::slack::is_slack_session_expired_code(trimmed) {
+        return trimmed.to_ascii_lowercase();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for code in [
+        "token_revoked",
+        "token_expired",
+        "account_inactive",
+        "not_authed",
+        "ekm_access_denied",
+        "org_login_required",
+        "user_disabled",
+        "team_access_not_granted",
+        "invalid_cookie",
+        "invalid_auth",
+    ] {
+        if lower.contains(code) {
+            return code.to_owned();
+        }
+    }
+    "invalid_auth".to_owned()
+}
+
 async fn mark_worker_slack_connection_expired(
     pool: &PgPool,
     supervisor: &PersistentConnectorSupervisor,
+    wakeup: Option<&crate::runtime::WakeupCallback>,
     conn_id: Uuid,
-    reason: &str,
+    raw_reason: &str,
 ) {
     let repo = Spec010PluginRepo::new(pool.clone());
     let Ok(Some(conn)) = repo.get_connection(conn_id).await else {
@@ -390,7 +416,8 @@ async fn mark_worker_slack_connection_expired(
     if !cfg.is_object() {
         cfg = json!({});
     }
-    let safe_reason = botseat_plugins::redactor::redact_text(reason, &[]);
+    let safe_reason =
+        botseat_plugins::redactor::redact_text(&extract_raw_slack_expired_code(raw_reason), &[]);
     cfg["sessionHealth"] = json!("expired");
     cfg["sessionExpiredReason"] = json!(safe_reason);
     cfg["sessionExpiredAt"] = json!(Utc::now().to_rfc3339());
@@ -428,7 +455,11 @@ async fn mark_worker_slack_connection_expired(
             },
         )
         .await;
-        let _ = tx.commit().await;
+        if tx.commit().await.is_ok()
+            && let Some(cb) = wakeup
+        {
+            cb();
+        }
     }
 }
 
@@ -765,6 +796,7 @@ pub struct Spec010BackgroundCoordinator {
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     connector_supervisor: Arc<PersistentConnectorSupervisor>,
     long_poll_supervisor_active: std::sync::atomic::AtomicBool,
+    wakeup: Option<crate::runtime::WakeupCallback>,
 }
 
 impl Spec010BackgroundCoordinator {
@@ -790,9 +822,15 @@ impl Spec010BackgroundCoordinator {
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
             connector_supervisor: PersistentConnectorSupervisor::global(),
             long_poll_supervisor_active: std::sync::atomic::AtomicBool::new(false),
+            wakeup: None,
             pool,
             auth_secret,
         }
+    }
+
+    pub fn with_wakeup(mut self, wakeup: Option<crate::runtime::WakeupCallback>) -> Self {
+        self.wakeup = wakeup;
+        self
     }
 
     pub fn with_connector_supervisor(
@@ -911,6 +949,7 @@ impl Spec010BackgroundCoordinator {
             mark_worker_slack_connection_expired(
                 &self.pool,
                 &self.connector_supervisor,
+                self.wakeup.as_ref(),
                 conn.id,
                 err.message(),
             )
@@ -964,6 +1003,23 @@ impl Spec010BackgroundCoordinator {
                             };
                             if !conn_def.events.as_ref().is_some_and(|e| e.long_poll) {
                                 continue;
+                            }
+                            if let Some(ref eid) = self.enterprise_id {
+                                let owner = conn
+                                    .config
+                                    .get("ownerUserId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let req = PluginPolicyRequest::new(
+                                    SpaceType::Enterprise,
+                                    Some(eid.clone()),
+                                    owner.to_owned(),
+                                    Some(conn.plugin_key.clone()),
+                                    PluginPolicyAction::InvokeTool,
+                                );
+                                if self.policy_hook.authorize(&req).is_err() {
+                                    continue;
+                                }
                             }
                             let runtime_gen = conn
                                 .config
@@ -1033,6 +1089,17 @@ impl Spec010BackgroundCoordinator {
                                                 connection_id = %conn.id,
                                                 plugin_key = %conn.plugin_key,
                                                 "Slack session expired during long-poll; connection transitioned to needs_auth"
+                                            );
+                                            break;
+                                        }
+                                        Err(err)
+                                            if matches!(err, CoreError::Forbidden { .. }) =>
+                                        {
+                                            warn!(
+                                                connection_id = %conn.id,
+                                                plugin_key = %conn.plugin_key,
+                                                code = %err.code(),
+                                                "Long-poll skipped because enterprise plugin policy denied access"
                                             );
                                             break;
                                         }
@@ -1442,6 +1509,7 @@ pub struct DbPluginToolBridge {
     control_token: Option<String>,
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     connector_supervisor: Arc<PersistentConnectorSupervisor>,
+    wakeup: Option<crate::runtime::WakeupCallback>,
 }
 
 impl DbPluginToolBridge {
@@ -1464,7 +1532,13 @@ impl DbPluginToolBridge {
             control_token: None,
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
             connector_supervisor: PersistentConnectorSupervisor::global(),
+            wakeup: None,
         }
+    }
+
+    pub fn with_wakeup(mut self, wakeup: Option<crate::runtime::WakeupCallback>) -> Self {
+        self.wakeup = wakeup;
+        self
     }
 
     pub fn with_connector_supervisor(
@@ -2276,11 +2350,13 @@ impl DbPluginToolBridge {
                     {
                         let reason = parsed
                             .get("reason")
+                            .or_else(|| parsed.get("errorCode"))
                             .and_then(Value::as_str)
-                            .unwrap_or("invalid_auth");
+                            .unwrap_or(err_text);
                         mark_worker_slack_connection_expired(
                             &self.pool,
                             &self.connector_supervisor,
+                            self.wakeup.as_ref(),
                             conn.id,
                             reason,
                         )

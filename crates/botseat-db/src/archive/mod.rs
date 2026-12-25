@@ -248,6 +248,39 @@ impl PortableArchive {
                 {
                     obj.remove("tsv");
                 }
+                // Spec 010.8: Portable Archive MUST NEVER export live personal Slack session
+                // credentials (`secrets_enc`) or session identity/health state. Strip them on
+                // export so archive files contain zero Slack session tokens.
+                if table == "plugin_connections"
+                    && let Some(obj) = val.as_object_mut()
+                    && obj
+                        .get("plugin_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pk| pk == "slack-stealth")
+                {
+                    obj.insert("secrets_enc".to_owned(), Value::Null);
+                    obj.insert("status".to_owned(), Value::String("needs_auth".to_owned()));
+                    obj.insert("device_link_state".to_owned(), Value::Null);
+                    obj.insert("poll_lease_owner".to_owned(), Value::Null);
+                    obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
+                    if let Some(cfg) = obj.get_mut("config").and_then(Value::as_object_mut) {
+                        for k in [
+                            "event_cursor",
+                            "sessionHealth",
+                            "sessionExpiredReason",
+                            "sessionExpiredAt",
+                            "teamId",
+                            "workspaceName",
+                            "userId",
+                            "userName",
+                            "workspaceDomain",
+                            "lastVerifiedAt",
+                            "authMethod",
+                        ] {
+                            cfg.remove(k);
+                        }
+                    }
+                }
                 let line = serde_json::to_string(&val)?;
                 buf.extend_from_slice(line.as_bytes());
                 buf.push(b'\n');
@@ -521,23 +554,43 @@ impl PortableArchive {
                 // `needs_auth` and clear stale cursors/leases so the user cleanly re-links on the
                 // target host while keeping account labels, settings, and routines intact.
                 if table == "plugin_connections" {
-                    let is_persistent_device_link = row_obj
-                        .get("plugin_key")
-                        .and_then(Value::as_str)
-                        .is_some_and(|pk| pk == "whatsapp" || pk == "slack-stealth")
-                        || row_obj
-                            .get("config")
-                            .and_then(|c| c.get("persistentState"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                    let plugin_key_str = row_obj.get("plugin_key").and_then(Value::as_str);
+                    let is_slack = plugin_key_str == Some("slack-stealth");
+                    let is_persistent_device_link = matches!(
+                        plugin_key_str,
+                        Some("whatsapp" | "signal" | "slack-stealth")
+                    ) || row_obj
+                        .get("config")
+                        .and_then(|c| c.get("persistentState"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     if is_persistent_device_link {
                         row_obj.insert("status".to_owned(), Value::String("needs_auth".to_owned()));
                         row_obj.insert("device_link_state".to_owned(), Value::Null);
                         row_obj.insert("poll_lease_owner".to_owned(), Value::Null);
                         row_obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
+                        if is_slack {
+                            row_obj.insert("secrets_enc".to_owned(), Value::Null);
+                        }
                         if let Some(cfg) = row_obj.get_mut("config").and_then(Value::as_object_mut)
                         {
                             cfg.remove("event_cursor");
+                            if is_slack {
+                                for k in [
+                                    "sessionHealth",
+                                    "sessionExpiredReason",
+                                    "sessionExpiredAt",
+                                    "teamId",
+                                    "workspaceName",
+                                    "userId",
+                                    "userName",
+                                    "workspaceDomain",
+                                    "lastVerifiedAt",
+                                    "authMethod",
+                                ] {
+                                    cfg.remove(k);
+                                }
+                            }
                         }
                     }
                 }

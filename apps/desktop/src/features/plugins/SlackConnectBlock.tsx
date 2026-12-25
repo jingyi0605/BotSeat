@@ -146,14 +146,18 @@ export function SlackConnectBlock({
     if (!pendingApproval || !api?.decideHostActionApproval) return;
     const approvalId = pendingApproval.approvalId;
     setActionError(null);
-    await run(connection.id, async () => {
+    const approved = await run(connection.id, async () => {
       try {
         await api.decideHostActionApproval!(approvalId, "approve");
+        return true;
       } catch (err) {
         setActionError(err instanceof Error ? err.message : String(err));
-        return;
+        return false;
       }
     });
+    if (!approved) {
+      return;
+    }
     await startChromeConnect({ approvalId });
   };
 

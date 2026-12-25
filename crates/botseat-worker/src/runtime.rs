@@ -270,11 +270,14 @@ impl WorkerRuntime {
         let event_log = EventLogRepo::new(pool.clone());
         let push_dispatcher = PushNotificationDispatcher::new(pool.clone(), apns, fcm);
         let usage_projection = UsageProjectionService::new(pool.clone());
-        let plugin_coordinator = Arc::new(Spec010BackgroundCoordinator::new(
-            pool.clone(),
-            config.worker_id.clone(),
-            config.auth_secret.clone(),
-        ));
+        let plugin_coordinator = Arc::new(
+            Spec010BackgroundCoordinator::new(
+                pool.clone(),
+                config.worker_id.clone(),
+                config.auth_secret.clone(),
+            )
+            .with_wakeup(on_event_committed.clone()),
+        );
 
         let mut handlers: HashMap<JobQueueName, (usize, Arc<dyn JobHandler>)> = HashMap::new();
         handlers.insert(
@@ -352,6 +355,7 @@ impl WorkerRuntime {
                     self.config.worker_id.clone(),
                     self.config.auth_secret.clone(),
                 )
+                .with_wakeup(self.on_event_committed.clone())
                 .with_enterprise_policy(Some(eid.clone()), hook),
             );
         }

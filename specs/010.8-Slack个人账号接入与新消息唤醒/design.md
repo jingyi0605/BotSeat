@@ -201,13 +201,13 @@ flowchart LR
 #### 3.3.2 Slack MCP 工具清单（Tier 3 `slack-stealth` 命名空间）
 
 - **Bot 可见只读工具（7 个，`readOnlyHint: true`、`untrusted_output: true`）**：
-  - `connection_status`：返回连接状态、工作区元数据、监听模式（`rtm_websocket` / `polling`）、会话健康度与 `subscription_account_key`；
-  - `channels_list`：列举公开频道、私有频道、多人私信（`mpim`）与私信（`im`）；
-  - `channels_me`：返回当前登录账号与工作区信息；
-  - `users_search`：按用户名/显示名/邮箱搜索工作区成员；
-  - `conversations_history`：读取频道或私信消息历史；
-  - `conversations_replies`：读取消息线程回复；
-  - `conversations_search_messages`：在工作区范围内搜索消息（支持频道、发送人、日期过滤）。
+  - `connection_status`：返回当前登录账号与工作区身份元数据（`teamId`、`teamName`、`userId`、`userName`）、监听模式（`rtm_web_socket` / `polling`）、会话健康度与 `subscription_account_key`；
+  - `channels_list`：列举工作区公开频道、私有频道、多人私信（`mpim`）与私信（`im`），支持 Enterprise Grid `team_id`；
+  - `channels_me`：经 `users.conversations` 列举当前个人账号已加入的频道与私信（支持 `channel_types`、`limit`、`cursor`、`exclude_archived` 与 `team_id`）；
+  - `users_search`：经分页 `users.list`（带 5 分钟 TTL 内存缓存与页数上限）按用户名/显示名/邮箱搜索工作区成员；
+  - `conversations_history`：读取频道或私信消息历史（支持 `C/G/D` ID、`#channel-name`、`@username`，自动压缩大体积 `blocks`/`files`/`attachments` 在 48 KB 内并保留 `nextCursor`/`hasMore`/`truncated`）；
+  - `conversations_replies`：读取消息线程回复（同上支持名称解析与紧凑裁剪）；
+  - `conversations_search_messages`：在工作区范围内搜索消息（ID 自动转为 `in:<#C...>` / `from:<@U...>`，并紧凑裁剪返回结果）。
 - **Bot 可见写工具（3 个，`ToolRisk::Write`、`SLACK_READ_ONLY=true` 时隐藏，不确定结果绝不自动重试）**：
   - `conversations_add_message`：向频道、私信或线程发送消息；
   - `reactions_add`：为指定消息添加表情回应；
@@ -322,9 +322,21 @@ flowchart LR
 
 ### 8.1 风险
 
+- **Slack 服务条款（ToS）与工作区安全可见性风险**：本连接器使用用户个人浏览器会话（`xoxc-` / `xoxd-`）以本人身份访问 Slack，并非官方 OAuth App；所有 API/RTM 活动均可能出现在工作区管理员审计日志、企业 DLP/EKM 监控或异常会话告警中，且可能受所在组织安全规范或 Slack 服务条款约束。插件配置页（`locales/{en,zh-CN}.json` 与 `catalog.rs`）已显式声明上述风险，建议用户在确认合规的前提下使用并按需开启只读模式（`SLACK_READ_ONLY`）。
 - **Enterprise Grid / SAML 工作区限制**：部分高度受限的 Slack 企业工作区可能同时禁用 `rtm.connect` 并通过 Cloudflare/TLS 指纹或 SAML 拦截 `d` Cookie 自动换取 `xoxc`；本设计通过“自动降级 Web API 轮询”与“手动令牌粘贴降级”保证可用性，并在实机验收时需真实观察。
-- **Web API 轮询频率与 429 限流**：在未启用 RTM 的工作区中，频道数量较多时轮询会受 Slack Tier 3 限流约束；连接器严格遵守 `Retry-After` 响应头并允许按需调大 `SLACK_WATCH_POLL_SECONDS`。
+- **Web API 轮询频率与 429 限流**：在未启用 RTM 的工作区中，频道数量较多时轮询会受 Slack Tier 3 限流约束；连接器通过分页 `users.conversations` 仅发现已加入频道与私信、单轮上限 20 个频道（活跃优先 + 其余轮转）与请求节流控制配额，并在只读 GET 上执行有界 429 `Retry-After` 重试（写操作绝不自动重试）。
 
 ### 8.2 待确认项（需真实账号验收）
 
 - 需使用真实已登录 Slack 个人账号的本机 Chrome 进行外网一键导入、真机频道/DM 收发与真实会话过期重连验收（当前环境无可用测试 Slack 账号，将在验收记录中标注为 `BLOCKED`）。
+
+### 8.3 与 010.7 Signal 的合并注意
+
+本分支（`spec/010.8-slack`）与并行开发分支 `spec/010.7-signal` 存在若干共享触点；后续统一合入 `main` 时需注意以下文件与约定（本分支已按易合并形态收口）：
+
+1. **`crates/botseat-core/src/plugin_triggers.rs`**：本分支保留原函数名 `sanitize_whatsapp_handover_trigger` 作为主入口，并已同时覆盖 `Some("whatsapp" | "signal" | SLACK_STEALTH_PLUGIN_KEY)`，同时保留 `sanitize_personal_account_handover_trigger` 别名；合并时保持三者并集即可。`PersistentConnectorSpec.secret_env` 与 `persist_auto_start` 字段已保持兼容，Signal 分支不使用 `secret_env` 时默认为 `BTreeMap::new()`，不会产生破坏性冲突。
+2. **`crates/botseat-worker/src/plugins/event_poller.rs`**：个人账号连接器判断已统一收口为 `matches!(plugin_key, "whatsapp" | "signal" | SLACK_STEALTH_PLUGIN_KEY)`，合并时无需再叠加独立 `if` 分支。
+3. **`crates/botseat-plugins/src/connectors/catalog.rs`**：内置插件数组 `ALL_BUILTIN_PLUGIN_KEYS`、`builtin_manifests_without_locales`、`builtin_plugin_package_files` 与 `plugin_category` 均会同时新增 `signal` 与 `slack-stealth`，合并时保留双方条目即可。
+4. **`crates/botseat-db/src/archive/mod.rs`**：`export_from_v2` 与 `import_into` 已对 `slack-stealth` 剥离 `secrets_enc` 与会话元数据，并在 `import_into` 提前纳入 `Some("whatsapp" | "signal" | "slack-stealth")`；合并时确保 `signal` 的导出/导入剥离规则与 `slack-stealth` 保持一致。
+5. **`crates/botseat-plugins/src/mcp_client.rs`**：`build_persistent_connector_spec` 与 `apply_persistent_connector_secrets` 同时服务 WhatsApp / Signal / Slack，合并时保留 `persist_auto_start` 与 `secret_env`（经 stdio 私有握手帧传递）支持即可。
+6. **`crates/botseat-plugins/src/permission_gate.rs`**：若 Signal 与 Slack 均扩展默认工具权限规则，合并时取两者条目并集并核对单测。

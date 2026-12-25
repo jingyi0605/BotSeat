@@ -42,6 +42,7 @@ schemars = { version = "0.8", features = ["chrono", "uuid1"] }
 sha2 = "0.10"
 hex = "0.4"
 proptest = "1"
+zeroize = { version = "1", features = ["derive"] }
 
 # Database, async runtime, HTTP, and cryptography dependencies
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "uuid", "chrono", "json", "macros"] }

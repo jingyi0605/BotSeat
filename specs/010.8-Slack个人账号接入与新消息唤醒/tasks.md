@@ -145,18 +145,18 @@
 
 ## 阶段 4：全量工程门禁、真实链路验收与独立复核移交
 
-- [x] 4.1 执行全量工程门禁、PG17 回归测试与本地端到端验收记录
+- [x] 4.1 执行全量工程门禁、第 1 轮复核整改与本地端到端验收记录
   - 状态：DONE
-  - 这一步到底做什么：运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo deny check`、全部新增与回归 PG17 集成测试（`spec004_2` Parity/Prefix、Archive/Handover、Slack Server E2E、Slack Worker Wake）、桌面端类型与测试检查，并撰写诚实的 `docs/20261225-验收记录.md`。
+  - 这一步到底做什么：运行 `cargo fmt --check`、覆盖全部改动 Crate 的 `cargo clippy --all-targets -- -D warnings`、`cargo deny check`、全部新增与回归 PG17 集成测试（Slack Server E2E、Slack Worker Wake/Restart/FP-082/Archive/Handover、上轮 `spec004_2` Parity/Prefix）、桌面端类型与测试检查，完成第 1 轮独立复核全部 17 项整改，并撰写诚实的 `docs/20261225-验收记录.md`。
   - 做完你能看到什么：所有可本地自动验证的真实端到端测试全部通过并附真实命令输出；真实外部 Slack 账号相关项明确标记 `BLOCKED`。
   - 先依赖什么：3.2、3.3
-  - 开始前先看：`requirements.md` 成功定义；`design.md` §7
+  - 开始前先看：`requirements.md` 成功定义；`design.md` §7、§8.3
   - 主要改哪里：`specs/010.8-Slack个人账号接入与新消息唤醒/docs/20261225-验收记录.md`
   - 这一步先不做什么：不伪造真实外部 Slack 账号验收通过，不自行宣布 Spec 结束。
-  - 怎么算完成：全部工程门禁通过，验收记录真实完整。
+  - 怎么算完成：全部工程门禁通过，第 1 轮 17 项复核整改全部落地并验证，验收记录真实完整。
   - 怎么验证：运行各检查命令并留存证据。
   - 对应需求：`requirements.md` 全部需求
-  - 对应设计：`design.md` §7
+  - 对应设计：`design.md` §7、§8.3
 
 - [ ] 4.2 真实外部 Slack 个人账号真机联调验收（外网账号依赖）
   - 状态：BLOCKED

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{CoreError, sha256_hex};
 
@@ -379,14 +380,14 @@ pub fn matches_plugin_event_trigger(
 }
 
 /// Sanitize a routine's `trigger_config` for enterprise handover export (`FP-080`):
-/// removes predecessor personal WhatsApp / Slack `accountKey` and marks `requiresRebind = true`
-/// so personal-account bindings never cross handover boundaries.
-pub fn sanitize_personal_account_handover_trigger(trigger_cfg: &Value) -> Value {
+/// removes predecessor personal WhatsApp / Signal / Slack `accountKey` and marks
+/// `requiresRebind = true` so personal-account bindings never cross handover boundaries.
+pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
     match trigger_cfg {
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(sanitize_personal_account_handover_trigger)
+                .map(sanitize_whatsapp_handover_trigger)
                 .collect(),
         ),
         Value::Object(map) => {
@@ -396,13 +397,13 @@ pub fn sanitize_personal_account_handover_trigger(trigger_cfg: &Value) -> Value 
             {
                 out.insert(
                     "listeners".to_owned(),
-                    sanitize_personal_account_handover_trigger(listeners),
+                    sanitize_whatsapp_handover_trigger(listeners),
                 );
             }
             if out.get("type").and_then(Value::as_str) == Some("plugin")
                 && matches!(
                     out.get("plugin").and_then(Value::as_str),
-                    Some("whatsapp" | SLACK_STEALTH_PLUGIN_KEY)
+                    Some("whatsapp" | "signal" | SLACK_STEALTH_PLUGIN_KEY)
                 )
             {
                 out.remove("accountKey");
@@ -414,9 +415,9 @@ pub fn sanitize_personal_account_handover_trigger(trigger_cfg: &Value) -> Value 
     }
 }
 
-/// Backward-compatible alias for `sanitize_personal_account_handover_trigger`.
-pub fn sanitize_whatsapp_handover_trigger(trigger_cfg: &Value) -> Value {
-    sanitize_personal_account_handover_trigger(trigger_cfg)
+/// Alias for `sanitize_whatsapp_handover_trigger` covering all personal-account connectors.
+pub fn sanitize_personal_account_handover_trigger(trigger_cfg: &Value) -> Value {
+    sanitize_whatsapp_handover_trigger(trigger_cfg)
 }
 
 /// Contract for supervising one persistent `stdio` MCP connector per connection inside
@@ -431,11 +432,11 @@ pub struct PersistentConnectorSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Ephemeral runtime secrets passed ONLY in-memory to the child process's `env_clear()`
-    /// environment. NEVER serialized to `supervisor.json`, NEVER returned by status endpoints,
-    /// and always redacted in `Debug` output.
+    /// Ephemeral runtime secrets passed ONLY in-memory over the private stdio handshake
+    /// (`initialize` private params) — NEVER serialized to `supervisor.json`, NEVER passed in
+    /// child process `env` or `argv`, zeroized on drop, and redacted in `Debug` output.
     #[serde(skip)]
-    pub secret_env: BTreeMap<String, String>,
+    pub secret_env: BTreeMap<String, Zeroizing<String>>,
     #[serde(default = "default_runtime_generation")]
     pub runtime_generation: u64,
     #[serde(default)]
@@ -830,11 +831,11 @@ mod tests {
         let mut secret_env = BTreeMap::new();
         secret_env.insert(
             "SLACK_MCP_XOXC_TOKEN".to_owned(),
-            "xoxc-super-secret-value".to_owned(),
+            Zeroizing::new("xoxc-super-secret-value".to_owned()),
         );
         secret_env.insert(
             "SLACK_MCP_XOXD_TOKEN".to_owned(),
-            "xoxd-super-secret-cookie".to_owned(),
+            Zeroizing::new("xoxd-super-secret-cookie".to_owned()),
         );
         let spec = PersistentConnectorSpec {
             connection_id: "01960000-0000-7000-8000-000000000001".to_owned(),

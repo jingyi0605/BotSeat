@@ -238,6 +238,10 @@ pub async fn put_connection_configuration(
         existing_secrets = json!({});
     }
     let sec_map = existing_secrets.as_object_mut().unwrap();
+    let slack_secret_replaced = req.secrets.iter().any(|(k, edit)| {
+        edit.mode == "replace"
+            && matches!(k.as_str(), "SLACK_BROWSER_TOKEN" | "SLACK_SESSION_COOKIE")
+    });
     for (k, edit) in req.secrets {
         match edit.mode.as_str() {
             "replace" => {
@@ -252,48 +256,56 @@ pub async fn put_connection_configuration(
     // Clear stale OAuth session tokens when configuration changes (aligned with OutcomeGo).
     sec_map.remove("oauth");
 
-    // Validate Slack personal session token formats on save (without echoing raw input)
+    // Validate Slack personal session token formats on save (without echoing raw input),
+    // with consistent trimming across both single-field and two-field saves and wire-form
+    // normalization for `SLACK_SESSION_COOKIE`.
     if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY {
         let tok = sec_map
             .get("SLACK_BROWSER_TOKEN")
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
         let ck = sec_map
             .get("SLACK_SESSION_COOKIE")
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
         if !tok.is_empty() && !ck.is_empty() {
-            botseat_plugins::connectors::slack::validate_slack_credentials(tok, ck)?;
-        } else if !tok.is_empty()
-            && (!tok.trim().starts_with("xoxc-")
-                || tok.trim().len() <= 5
+            let creds = botseat_plugins::connectors::slack::validate_slack_credentials(&tok, &ck)?;
+            sec_map.insert("SLACK_BROWSER_TOKEN".to_owned(), json!(creds.xoxc.as_str()));
+            sec_map.insert(
+                "SLACK_SESSION_COOKIE".to_owned(),
+                json!(creds.xoxd.as_str()),
+            );
+        } else if !tok.is_empty() {
+            if !tok.starts_with("xoxc-")
+                || tok.len() <= 5
                 || tok
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == ';' || c.is_control()))
-        {
-            return Err(ApiError::bad_request(
-                "invalid_slack_credentials",
-                "Enter a valid Slack browser token starting with xoxc- (no spaces or semicolons).",
-            ));
-        } else if !ck.is_empty() {
-            let decoded = botseat_plugins::connectors::slack::decode_d_cookie_value(ck);
-            if !decoded.starts_with("xoxd-")
-                || decoded.len() <= 5
-                || decoded
                     .chars()
                     .any(|c| c.is_whitespace() || c == ';' || c.is_control())
             {
                 return Err(ApiError::bad_request(
                     "invalid_slack_credentials",
-                    "Enter a valid Slack d session cookie starting with xoxd- (no spaces or semicolons).",
+                    "Enter a valid Slack browser token starting with xoxc- (no spaces or semicolons).",
                 ));
             }
+            sec_map.insert("SLACK_BROWSER_TOKEN".to_owned(), json!(tok));
+        } else if !ck.is_empty() {
+            let wire_ck = botseat_plugins::connectors::slack::normalize_d_cookie_for_wire(&ck)?;
+            sec_map.insert("SLACK_SESSION_COOKIE".to_owned(), json!(wire_ck));
         }
     }
 
     let mut cfg = conn.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
+    }
+    if conn.plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+        && slack_secret_replaced
+    {
+        cfg["authMethod"] = json!("manual");
     }
     let identity_changed = crate::plugins::storage_service::storage_identity_config_changed(
         cfg.get("values"),
@@ -440,9 +452,7 @@ pub async fn connect_connection(
                 cfg["workspaceName"] = json!(ws.team_name);
                 cfg["userId"] = json!(ws.user_id);
                 cfg["userName"] = json!(ws.user_name);
-                if cfg.get("authMethod").is_none() {
-                    cfg["authMethod"] = json!("manual");
-                }
+                cfg["authMethod"] = json!("manual");
                 if let Some(obj) = cfg.as_object_mut() {
                     obj.remove("sessionExpiredReason");
                     obj.remove("sessionExpiredAt");

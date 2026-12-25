@@ -585,6 +585,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -806,6 +807,7 @@ dependencies = [
  "uuid",
  "webpki-roots 0.26.11",
  "yaml-rust2",
+ "zeroize",
  "zip",
 ]
 
@@ -856,6 +858,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "zeroize",
  "zip",
 ]
 

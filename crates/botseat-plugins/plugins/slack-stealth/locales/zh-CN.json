@@ -1,6 +1,6 @@
 {
   "setup": {
-    "instructions": "可使用本机 Chrome 一键导入已登录的个人 Slack 会话（需您显式审批），或在下方手动粘贴浏览器令牌（xoxc-）与会话 Cookie（xoxd-）。切勿在聊天对话框中发送令牌。",
+    "instructions": "可使用本机 Chrome 一键导入已登录的个人 Slack 会话（需您显式审批），或在下方手动粘贴浏览器令牌（xoxc-）与会话 Cookie（xoxd-）。切勿在聊天对话框中发送令牌。风险提示：浏览器会话接入以您本人账号身份访问 Slack，操作可能被工作区管理员或安全审计日志可见，并可能受所在组织安全策略或 Slack 服务条款（ToS）约束，请确认合规后使用。",
     "fields": {
       "SLACK_BROWSER_TOKEN": {
         "label": "Slack 浏览器令牌（xoxc-）",

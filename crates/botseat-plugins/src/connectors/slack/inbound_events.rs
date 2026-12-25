@@ -2,17 +2,20 @@
 //! (`Spec 010.8`, mirroring Spec 010.5's `WhatsAppInboundEvents` guarantees).
 //!
 //! Guarantees:
-//! - Monotonic `u64` sequence cursor (`lastSeq`) persisted atomically (`0600`) in
-//!   `<state_dir>/inbound-events.json` (zero credentials, zero binary media)
+//! - Monotonic `u64` sequence cursor (`lastSeq`) persisted atomically (`0600`) in compact JSON
+//!   at `<state_dir>/inbound-events.json` via `spawn_blocking` (zero blocking disk I/O under
+//!   the state mutex, zero credentials, zero binary media)
 //! - Deterministic `eventId` deduplication (`SHA-256(JSON.stringify([teamId, channelId, ts]))`)
+//!   with a bounded persistent recent-event-id ring (`seenEventIds`, cap 5,000) that survives
+//!   cursor acknowledgments (`ack_cursor`) and connector restarts
 //! - 24-hour retention window & 5,000-entry hard cap
 //! - Immediate `tokio::sync::Notify` wakeup for blocking `slack_poll_events(cursor, waitSeconds)`
 //!   on BOTH new message arrival AND immediate `session_expired` notification.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use botseat_core::{CoreError, sha256_hex};
@@ -24,6 +27,7 @@ use tokio::sync::Notify;
 use crate::redactor::redact_text;
 
 pub const MAX_QUEUE_ENTRIES: usize = 5_000;
+pub const MAX_SEEN_EVENT_IDS: usize = 5_000;
 pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const MAX_POLL_BATCH: usize = 50;
 pub const MAX_TEXT_CHARS: usize = 2_000;
@@ -58,12 +62,92 @@ struct QueueEntry {
 struct PersistedOutbox {
     last_seq: u64,
     entries: VecDeque<QueueEntry>,
+    #[serde(default)]
+    seen_event_ids: VecDeque<String>,
 }
 
 struct OutboxState {
     last_seq: u64,
     entries: VecDeque<QueueEntry>,
+    seen_ring: VecDeque<String>,
+    seen_set: HashSet<String>,
     session_expired_reason: Option<String>,
+}
+
+struct PersistCoordinator {
+    file_path: PathBuf,
+    slot: Mutex<PersistSlot>,
+    idle_notify: Notify,
+}
+
+struct PersistSlot {
+    pending: Option<Vec<u8>>,
+    in_flight: bool,
+}
+
+impl PersistCoordinator {
+    fn new(file_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            file_path,
+            slot: Mutex::new(PersistSlot {
+                pending: None,
+                in_flight: false,
+            }),
+            idle_notify: Notify::new(),
+        })
+    }
+
+    fn schedule(self: &Arc<Self>, bytes: Vec<u8>) {
+        let should_spawn = {
+            let mut guard = self.slot.lock().expect("persist slot");
+            guard.pending = Some(bytes);
+            if guard.in_flight {
+                false
+            } else {
+                guard.in_flight = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let coord = Arc::clone(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || coord.drain_blocking());
+        } else {
+            coord.drain_blocking();
+        }
+    }
+
+    fn drain_blocking(&self) {
+        loop {
+            let next = {
+                let mut guard = self.slot.lock().expect("persist slot");
+                match guard.pending.take() {
+                    Some(bytes) => bytes,
+                    None => {
+                        guard.in_flight = false;
+                        self.idle_notify.notify_waiters();
+                        return;
+                    }
+                }
+            };
+            let _ = write_atomic_compact(&self.file_path, &next);
+        }
+    }
+
+    async fn flush(&self) {
+        loop {
+            let notified = self.idle_notify.notified();
+            {
+                let guard = self.slot.lock().expect("persist slot");
+                if !guard.in_flight && guard.pending.is_none() {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,8 +169,8 @@ pub fn slack_message_event_id(team_id: &str, channel_id: &str, ts: &str) -> Stri
 }
 
 pub struct SlackInboundEvents {
-    file_path: PathBuf,
     state: Mutex<OutboxState>,
+    persist: Arc<PersistCoordinator>,
     notify: Notify,
 }
 
@@ -99,41 +183,79 @@ impl SlackInboundEvents {
             .ok()
             .and_then(|raw| serde_json::from_str::<PersistedOutbox>(&raw).ok())
             .unwrap_or_default();
+
+        let mut seen_ring = VecDeque::new();
+        let mut seen_set = HashSet::new();
+        for id in persisted.seen_event_ids {
+            if seen_set.insert(id.clone()) {
+                seen_ring.push_back(id);
+            }
+        }
+        for entry in &persisted.entries {
+            if seen_set.insert(entry.event_id.clone()) {
+                seen_ring.push_back(entry.event_id.clone());
+            }
+        }
+        while seen_ring.len() > MAX_SEEN_EVENT_IDS {
+            if let Some(old) = seen_ring.pop_front() {
+                seen_set.remove(&old);
+            }
+        }
+
         Ok(Self {
-            file_path,
             state: Mutex::new(OutboxState {
                 last_seq: persisted.last_seq,
                 entries: persisted.entries,
+                seen_ring,
+                seen_set,
                 session_expired_reason: None,
             }),
+            persist: PersistCoordinator::new(file_path),
             notify: Notify::new(),
         })
     }
 
-    /// Persist a new incoming Slack message event (deduplicated & secret-redacted) and wake waiters.
+    /// Persist a new incoming Slack message event (deduplicated across acks & secret-redacted)
+    /// and wake waiters without blocking the Tokio runtime thread under the state mutex.
     pub fn push(&self, mut event: SlackIncomingEvent, known_secrets: &[&str]) -> bool {
         let now_ms = Utc::now().timestamp_millis();
         event.text = redact_text(&truncate_chars(&event.text, MAX_TEXT_CHARS), known_secrets);
-        let mut guard = self.state.lock().expect("slack outbox lock");
-        prune_expired(&mut guard.entries, now_ms);
-        if guard.entries.iter().any(|e| e.event_id == event.id) {
-            return false;
+        let snapshot_bytes = {
+            let mut guard = self.state.lock().expect("slack outbox lock");
+            prune_expired(&mut guard.entries, now_ms);
+            if guard.seen_set.contains(&event.id) {
+                return false;
+            }
+            guard.last_seq = guard.last_seq.saturating_add(1);
+            let seq = guard.last_seq;
+            guard.seen_set.insert(event.id.clone());
+            guard.seen_ring.push_back(event.id.clone());
+            while guard.seen_ring.len() > MAX_SEEN_EVENT_IDS {
+                if let Some(old) = guard.seen_ring.pop_front() {
+                    guard.seen_set.remove(&old);
+                }
+            }
+            guard.entries.push_back(QueueEntry {
+                seq,
+                event_id: event.id.clone(),
+                received_ms: now_ms,
+                body: event,
+            });
+            while guard.entries.len() > MAX_QUEUE_ENTRIES {
+                guard.entries.pop_front();
+            }
+            serialize_compact_snapshot(&guard)
+        };
+        if let Ok(bytes) = snapshot_bytes {
+            self.persist.schedule(bytes);
         }
-        guard.last_seq = guard.last_seq.saturating_add(1);
-        let seq = guard.last_seq;
-        guard.entries.push_back(QueueEntry {
-            seq,
-            event_id: event.id.clone(),
-            received_ms: now_ms,
-            body: event,
-        });
-        while guard.entries.len() > MAX_QUEUE_ENTRIES {
-            guard.entries.pop_front();
-        }
-        let _ = persist_outbox(&self.file_path, guard.last_seq, &guard.entries);
-        drop(guard);
         self.notify.notify_waiters();
         true
+    }
+
+    /// Wait until any scheduled background persistence write has flushed to disk.
+    pub async fn flush(&self) {
+        self.persist.flush().await;
     }
 
     /// Signal session expiry so any blocked `poll()` returns immediately with `sessionExpired: true`.
@@ -152,15 +274,16 @@ impl SlackInboundEvents {
             .clone()
     }
 
-    /// Acknowledge entries with `seq <= ack_cursor` and return up to 50 newer events,
-    /// blocking up to `wait_seconds` (max 20s) when none are ready yet.
+    /// Acknowledge entries with `seq <= ack_cursor` (retaining their IDs in the bounded recent
+    /// dedupe ring) and return up to 50 newer events, blocking up to `wait_seconds` (max 20s).
     pub async fn poll(&self, ack_cursor: Option<u64>, wait_seconds: u64) -> SlackPollResponse {
         let wait_secs = wait_seconds.min(20);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
 
         loop {
             let notified = self.notify.notified();
-            {
+            let mut pending_persist: Option<Vec<u8>> = None;
+            let ready_resp: Option<SlackPollResponse> = {
                 let now_ms = Utc::now().timestamp_millis();
                 let mut guard = self.state.lock().expect("slack outbox lock");
                 let mut changed = prune_expired(&mut guard.entries, now_ms);
@@ -171,39 +294,52 @@ impl SlackInboundEvents {
                         changed = true;
                     }
                 }
-                if changed {
-                    let _ = persist_outbox(&self.file_path, guard.last_seq, &guard.entries);
+                if changed && let Ok(bytes) = serialize_compact_snapshot(&guard) {
+                    pending_persist = Some(bytes);
                 }
 
                 if let Some(reason) = guard.session_expired_reason.clone() {
-                    return SlackPollResponse {
+                    Some(SlackPollResponse {
                         events: Vec::new(),
                         cursor: ack_cursor.unwrap_or(guard.last_seq),
                         session_expired: Some(true),
                         error_code: Some(reason),
-                    };
-                }
-
-                let min_seq = ack_cursor.unwrap_or(0);
-                let mut batch = Vec::new();
-                let mut next_cursor = ack_cursor.unwrap_or(guard.last_seq);
-                for entry in &guard.entries {
-                    if entry.seq > min_seq {
-                        batch.push(entry.body.clone());
-                        next_cursor = entry.seq;
-                        if batch.len() >= MAX_POLL_BATCH {
-                            break;
+                    })
+                } else {
+                    let min_seq = ack_cursor.unwrap_or(0);
+                    let mut batch = Vec::new();
+                    let mut next_cursor = ack_cursor.unwrap_or(guard.last_seq);
+                    for entry in &guard.entries {
+                        if entry.seq > min_seq {
+                            batch.push(entry.body.clone());
+                            next_cursor = entry.seq;
+                            if batch.len() >= MAX_POLL_BATCH {
+                                break;
+                            }
                         }
                     }
+                    if !batch.is_empty()
+                        || wait_secs == 0
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        Some(SlackPollResponse {
+                            events: batch,
+                            cursor: next_cursor,
+                            session_expired: None,
+                            error_code: None,
+                        })
+                    } else {
+                        None
+                    }
                 }
-                if !batch.is_empty() || wait_secs == 0 || tokio::time::Instant::now() >= deadline {
-                    return SlackPollResponse {
-                        events: batch,
-                        cursor: next_cursor,
-                        session_expired: None,
-                        error_code: None,
-                    };
-                }
+            };
+
+            if let Some(bytes) = pending_persist {
+                self.persist.schedule(bytes);
+            }
+            if let Some(resp) = ready_resp {
+                self.persist.flush().await;
+                return resp;
             }
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -213,6 +349,15 @@ impl SlackInboundEvents {
             let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
+}
+
+fn serialize_compact_snapshot(state: &OutboxState) -> Result<Vec<u8>, String> {
+    let payload = PersistedOutbox {
+        last_seq: state.last_seq,
+        entries: state.entries.clone(),
+        seen_event_ids: state.seen_ring.clone(),
+    };
+    serde_json::to_vec(&payload).map_err(|e| e.to_string())
 }
 
 fn prune_expired(entries: &mut VecDeque<QueueEntry>, now_ms: i64) -> bool {
@@ -229,16 +374,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-fn persist_outbox(
-    path: &Path,
-    last_seq: u64,
-    entries: &VecDeque<QueueEntry>,
-) -> Result<(), String> {
-    let payload = PersistedOutbox {
-        last_seq,
-        entries: entries.clone(),
-    };
-    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+fn write_atomic_compact(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp-{}", botseat_core::new_uuid_v7().simple()));
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -255,7 +391,7 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn persists_dedupes_redacts_and_wakes_long_poll() {
+    async fn persists_compact_dedupes_across_acks_redacts_and_wakes_long_poll() {
         let td = tempfile::tempdir().unwrap();
         let outbox = Arc::new(SlackInboundEvents::open(td.path()).unwrap());
 
@@ -278,7 +414,7 @@ mod tests {
         let poller = tokio::spawn(async move { o2.poll(None, 5).await });
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(outbox.push(make_ev(), &["xoxc-should-be-redacted-123456"]));
-        // Duplicate eventId ignored
+        // Duplicate eventId ignored before ack
         assert!(!outbox.push(make_ev(), &[]));
 
         let batch = poller.await.unwrap();
@@ -286,12 +422,25 @@ mod tests {
         assert_eq!(batch.cursor, 1);
         assert!(!batch.events[0].text.contains("should-be-redacted"));
 
-        // Reopen from disk preserves lastSeq and unacked entry
-        let reopened = SlackInboundEvents::open(td.path()).unwrap();
+        // Verify compact JSON (single line, no pretty-print indentation) & zero secrets on disk
         let raw_file = fs::read_to_string(td.path().join("inbound-events.json")).unwrap();
         assert!(!raw_file.contains("should-be-redacted"));
-        let acked = reopened.poll(Some(1), 0).await;
+        assert!(!raw_file.contains('\n'), "outbox JSON must be compact");
+
+        // Ack event 1, then verify the bounded seen_event_ids ring STILL deduplicates it!
+        let acked = outbox.poll(Some(1), 0).await;
         assert!(acked.events.is_empty());
         assert_eq!(acked.cursor, 1);
+        assert!(
+            !outbox.push(make_ev(), &[]),
+            "acked eventId must remain deduplicated in recent ring"
+        );
+
+        // Reopen from disk preserves lastSeq AND seenEventIds ring across restarts
+        let reopened = SlackInboundEvents::open(td.path()).unwrap();
+        assert!(
+            !reopened.push(make_ev(), &[]),
+            "seenEventIds ring must survive connector restart"
+        );
     }
 }

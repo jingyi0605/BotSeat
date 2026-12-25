@@ -75,7 +75,11 @@ struct ActiveChild {
 struct ManagedInner {
     spec: PersistentConnectorSpec,
     state_dir: PathBuf,
-    auto_start: bool,
+    /// In-memory crash-restart liveness flag: true while active until explicit `stop()`,
+    /// `remove_state()`, or daemon shutdown (independent of disk `supervisor.json` `autoStart`).
+    supervise_restart: bool,
+    /// Persisted to `supervisor.json` as `autoStart` for boot-time `restore_persisted()`.
+    persist_auto_start: bool,
     stopping: bool,
     child: Option<ActiveChild>,
     restart_count: u64,
@@ -346,7 +350,8 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
-                guard.auto_start = false;
+                guard.supervise_restart = false;
+                guard.persist_auto_start = false;
                 guard.stopping = true;
                 let _ = write_supervisor_record(&guard.state_dir, &guard.spec, false);
             }
@@ -407,7 +412,8 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
-                guard.auto_start = false;
+                guard.supervise_restart = false;
+                guard.persist_auto_start = false;
                 guard.stopping = true;
             }
             stop_child_locked(&m).await;
@@ -447,6 +453,7 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
+                guard.supervise_restart = false;
                 guard.stopping = true;
             }
             stop_child_locked(&m).await;
@@ -464,7 +471,8 @@ impl PersistentConnectorSupervisor {
             let _life = m.lifecycle_lock.lock().await;
             {
                 let mut guard = m.inner.lock().await;
-                guard.auto_start = false;
+                guard.supervise_restart = false;
+                guard.persist_auto_start = false;
                 guard.stopping = true;
             }
             stop_child_locked(&m).await;
@@ -499,7 +507,8 @@ impl PersistentConnectorSupervisor {
                         inner: Mutex::new(ManagedInner {
                             spec: spec.clone(),
                             state_dir: state_dir.clone(),
-                            auto_start: true,
+                            supervise_restart: true,
+                            persist_auto_start: spec.persist_auto_start,
                             stopping: false,
                             child: None,
                             restart_count: 0,
@@ -532,7 +541,8 @@ impl PersistentConnectorSupervisor {
             {
                 let mut guard = managed.inner.lock().await;
                 guard.spec = spec.clone();
-                guard.auto_start = spec.persist_auto_start;
+                guard.supervise_restart = true;
+                guard.persist_auto_start = spec.persist_auto_start;
                 guard.stopping = false;
                 guard.last_error = None;
                 write_supervisor_record(&state_dir, spec, spec.persist_auto_start)?;
@@ -569,11 +579,9 @@ impl PersistentConnectorSupervisor {
                     cmd.env(k, v);
                 }
             }
-            for (k, v) in &spec.secret_env {
-                if !is_forbidden_plugin_env_key(k) {
-                    cmd.env(k, v);
-                }
-            }
+            // IMPORTANT (Spec 010.8): NEVER place `spec.secret_env` into child process `env`
+            // or `argv` (which would expose credentials via `/proc/<pid>/environ` or `ps eww`).
+            // Secrets are delivered strictly over the private stdio pipe during `initialize`.
             let media_root = spec
                 .media_root
                 .as_deref()
@@ -675,11 +683,12 @@ impl PersistentConnectorSupervisor {
 
             if let Some(err_stream) = stderr {
                 let managed_err = Arc::clone(managed);
-                let secret_vals: Vec<String> = spec.secret_env.values().cloned().collect();
+                let secret_vals: Vec<zeroize::Zeroizing<String>> =
+                    spec.secret_env.values().cloned().collect();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(err_stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let refs: Vec<&str> = secret_vals.iter().map(String::as_str).collect();
+                        let refs: Vec<&str> = secret_vals.iter().map(|s| s.as_str()).collect();
                         let redacted = crate::redactor::redact_text(&line, &refs);
                         let safe: String = redacted.chars().take(240).collect();
                         let mut guard = managed_err.inner.lock().await;
@@ -739,7 +748,7 @@ impl PersistentConnectorSupervisor {
 
                     if !was_this_child
                         || guard.stopping
-                        || !guard.auto_start
+                        || !guard.supervise_restart
                         || managed_watch.shutdown_flag.load(Ordering::SeqCst)
                     {
                         None
@@ -779,7 +788,7 @@ impl PersistentConnectorSupervisor {
                         let _life = managed_watch.lifecycle_lock.lock().await;
                         let still_wanted = {
                             let guard = managed_watch.inner.lock().await;
-                            guard.auto_start && !guard.stopping && guard.child.is_none()
+                            guard.supervise_restart && !guard.stopping && guard.child.is_none()
                         };
                         if !still_wanted {
                             return;
@@ -814,17 +823,24 @@ impl PersistentConnectorSupervisor {
             } else {
                 Duration::from_secs(20)
             };
+            let mut init_params = json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "botseat-worker", "version": env!("CARGO_PKG_VERSION") }
+            });
+            if !spec.secret_env.is_empty() {
+                let mut private_secrets = serde_json::Map::new();
+                for (k, v) in &spec.secret_env {
+                    if !is_forbidden_plugin_env_key(k) {
+                        private_secrets.insert(k.clone(), Value::String(v.as_str().to_owned()));
+                    }
+                }
+                if !private_secrets.is_empty() {
+                    init_params["_botseatPrivateSecrets"] = Value::Object(private_secrets);
+                }
+            }
             let init_res = self
-                .rpc_call(
-                    managed,
-                    "initialize",
-                    json!({
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": {},
-                        "clientInfo": { "name": "botseat-worker", "version": env!("CARGO_PKG_VERSION") }
-                    }),
-                    init_timeout,
-                )
+                .rpc_call(managed, "initialize", init_params, init_timeout)
                 .await;
 
             if let Err(err) = init_res {
@@ -1535,13 +1551,15 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn supervisor_passes_secret_env_in_memory_without_persisting_to_supervisor_json() {
+    async fn supervisor_passes_secrets_over_stdio_pipe_not_env_and_restarts_on_crash_with_autostart_false()
+     {
         let td = tempfile::tempdir().unwrap();
         let state_dir = td.path().join("plugin-state");
         let media_dir = td.path().join("plugin-media");
         let script = td.path().join("secret-check-connector.py");
         let code = r#"#!/usr/bin/env python3
 import json, os, sys
+secrets = {}
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1551,14 +1569,23 @@ for line in sys.stdin:
     if rid is None:
         continue
     method = req.get("method")
+    params = req.get("params") or {}
     if method == "initialize":
-        sys.stderr.write(f"debug leak test {os.environ.get('SLACK_MCP_XOXC_TOKEN', '')}\n")
+        secrets = params.get("_botseatPrivateSecrets") or {}
+        sys.stderr.write(f"debug leak test {secrets.get('SLACK_MCP_XOXC_TOKEN', '')}\n")
         sys.stderr.flush()
         resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}
     elif method == "tools/call":
-        has_xoxc = os.environ.get("SLACK_MCP_XOXC_TOKEN", "").startswith("xoxc-")
-        has_xoxd = os.environ.get("SLACK_MCP_XOXD_TOKEN", "").startswith("xoxd-")
-        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"ok:{has_xoxc}:{has_xoxd}:{os.getpid()}"}], "isError": False}}
+        name = params.get("name")
+        if name == "crash":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "crashing"}], "isError": False}}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            os._exit(42)
+        env_leaked = ("SLACK_MCP_XOXC_TOKEN" in os.environ) or ("SLACK_MCP_XOXD_TOKEN" in os.environ)
+        has_xoxc = secrets.get("SLACK_MCP_XOXC_TOKEN", "").startswith("xoxc-")
+        has_xoxd = secrets.get("SLACK_MCP_XOXD_TOKEN", "").startswith("xoxd-")
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": f"ok:{has_xoxc}:{has_xoxd}:env_leaked={env_leaked}:{os.getpid()}"}], "isError": False}}
     else:
         resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": []}}
     sys.stdout.write(json.dumps(resp) + "\n")
@@ -1577,11 +1604,11 @@ for line in sys.stdin:
         let mut secret_env = BTreeMap::new();
         secret_env.insert(
             "SLACK_MCP_XOXC_TOKEN".to_owned(),
-            "xoxc-memory-only-token-123".to_owned(),
+            zeroize::Zeroizing::new("xoxc-memory-only-token-123".to_owned()),
         );
         secret_env.insert(
             "SLACK_MCP_XOXD_TOKEN".to_owned(),
-            "xoxd-memory-only-cookie-456".to_owned(),
+            zeroize::Zeroizing::new("xoxd-memory-only-cookie-456".to_owned()),
         );
         let mut spec = PersistentConnectorSpec {
             connection_id: "01960000-0000-7000-8000-000000000088".to_owned(),
@@ -1602,7 +1629,11 @@ for line in sys.stdin:
         );
         let r1 = transport.call_tool("check", json!({})).await.unwrap();
         let text1 = r1.content[0]["text"].as_str().unwrap().to_owned();
-        assert!(text1.starts_with("ok:True:True:"));
+        assert!(
+            text1.starts_with("ok:True:True:env_leaked=False:"),
+            "expected secrets via stdio pipe with env_leaked=False, got {text1}"
+        );
+        let pid1 = transport.status().await.unwrap().pid;
 
         // Verify supervisor.json on disk contains ZERO secret values and autoStart=false
         let (_, acct_dir) = sup
@@ -1613,10 +1644,20 @@ for line in sys.stdin:
         assert!(!raw_sup_json.contains("xoxd-memory-only-cookie-456"));
         assert!(raw_sup_json.contains("\"autoStart\": false"));
 
+        // Crash a `persist_auto_start = false` child -> MUST auto-restart in memory while keeping autoStart=false on disk!
+        let _ = transport.call_tool("crash", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let st_after_crash = transport.status().await.unwrap();
+        assert!(st_after_crash.running);
+        assert!(st_after_crash.restart_count >= 1);
+        assert_ne!(st_after_crash.pid, pid1);
+        let raw_sup_after = fs::read_to_string(acct_dir.join("supervisor.json")).unwrap();
+        assert!(raw_sup_after.contains("\"autoStart\": false"));
+
         // Rotating secret_env cleanly restarts the child process
         spec.secret_env.insert(
             "SLACK_MCP_XOXC_TOKEN".to_owned(),
-            "xoxc-rotated-token-789".to_owned(),
+            zeroize::Zeroizing::new("xoxc-rotated-token-789".to_owned()),
         );
         let transport2 = SupervisedConnectorTransport::new(
             Arc::clone(&sup),
@@ -1625,7 +1666,7 @@ for line in sys.stdin:
         );
         let r2 = transport2.call_tool("check", json!({})).await.unwrap();
         let text2 = r2.content[0]["text"].as_str().unwrap().to_owned();
-        assert!(text2.starts_with("ok:True:True:"));
+        assert!(text2.starts_with("ok:True:True:env_leaked=False:"));
         assert_ne!(text1, text2);
 
         sup.stop_all().await;

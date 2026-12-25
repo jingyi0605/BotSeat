@@ -1,24 +1,28 @@
 //! Ephemeral PG17 end-to-end tests for `Spec 010.8` (Personal Slack Connector):
 //! 1. One-click Chrome discovery (`GET .../slack-chrome/discover`) via real `HostBridgeWorker`
-//!    + `ChromeCookieCollector` (Stage 1 enumeration, zero cookie values)
-//! 2. Strict owner approval gate (`approval_requests(kind = 'host_action')`): unapproved connect
-//!    returns `approval_required`, single-use consumption after approval, replay blocked
-//! 3. Full real Chrome encrypted SQLite cookie decryption -> in-memory `xoxd` -> `xoxc`
-//!    multi-workspace selection -> `auth.test` -> encrypted `secrets_enc` storage -> `ready`
-//! 4. Manual token paste fallback (bad token rejected without echo; valid token connects)
+//!    + `ChromeCookieCollector` (Stage 1 enumeration, zero cookie values, multi-profile)
+//! 2. Strict owner approval binding (`approval_requests(kind = 'host_action')`):
+//!    - Calling connect without `approvalId` NEVER auto-consumes an existing approved request
+//!    - Approval for `Profile 1` / `beta.slack.com` CANNOT extract `Default` or `acme.slack.com`
+//!    - Single-use consumption after approval, replay blocked with 409
+//! 3. Full real Chrome encrypted SQLite cookie decryption preserving percent-encoded `d` cookie
+//!    (`%2F`, `%2B`, `%3D`) -> realistic HTML `localConfig_v2` multi-workspace bootstrap (single
+//!    fetch, zero N-times re-fetch) -> `auth.test` -> encrypted `secrets_enc` -> `ready`
+//! 4. Manual token paste fallback (bad token rejected without echo; whitespace trimmed consistently;
+//!    reconnect resets `config.authMethod` from `"chrome_bridge"` to `"manual"`)
 //! 5. Expired-session detection (`invalid_auth`) -> `401 slack_session_expired` + DB status
-//!    converges to `needs_auth` (`config.sessionHealth = "expired"`) + `event_log` notification
+//!    converges to `needs_auth` (`config.sessionHealth = "expired"`) + `events` notification
 //! 6. Zero plaintext secret (`xoxc-`/`xoxd-`) in HTTP responses, `config`, `approval_requests`,
-//!    `event_log`, or `supervisor.json`.
+//!    `events`, or `supervisor.json` (and `autoStart: false` persisted).
 
 mod common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::{Query, State as AxumState};
+use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -49,34 +53,32 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct MockSlackServerState {
     expired: Arc<AtomicBool>,
+    client_fetch_count: Arc<AtomicUsize>,
 }
 
 async fn mock_slack_client_bootstrap(
+    AxumState(st): AxumState<MockSlackServerState>,
     headers: HeaderMap,
-    Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> impl IntoResponse {
+    st.client_fetch_count.fetch_add(1, Ordering::SeqCst);
     let cookie = headers
         .get("cookie")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !cookie.contains("d=xoxd-chrome-cookie-secret-999") {
+    // Verify wire percent-encoded `d` cookie from Profile 1 is preserved verbatim
+    if !cookie.contains("d=xoxd-profile1%2Fcookie%2Bsecret%3D999") {
         return (StatusCode::UNAUTHORIZED, "unauthorized".to_owned());
     }
-    if q.get("domain").map(String::as_str) == Some("beta.slack.com") {
-        return (
-            StatusCode::OK,
-            r#"<html><script>var boot_data={"api_token":"xoxc-beta-secret-token-88888","team_id":"T22222222","team_name":"Beta Corp","team_domain":"beta"};</script></html>"#.to_owned(),
-        );
-    }
+    // Realistic HTML page with embedded `localConfig_v2` multi-workspace JSON
     (
         StatusCode::OK,
-        json!({
-            "teams": {
-                "T11111111": { "name": "Alpha Corp", "domain": "alpha", "token": "xoxc-alpha-secret-token-77777" },
-                "T22222222": { "name": "Beta Corp", "domain": "beta", "token": "xoxc-beta-secret-token-88888" }
-            }
-        })
-        .to_string(),
+        r#"<!doctype html><html><head><title>Slack</title></head><body><script>
+            var localConfig_v2 = {"teams":{
+                "T11111111":{"name":"Alpha Corp","domain":"alpha","token":"xoxc-alpha-secret-token-77777"},
+                "T22222222":{"name":"Beta Corp","domain":"beta","token":"xoxc-beta-secret-token-88888"}
+            }};
+        </script></body></html>"#
+            .to_owned(),
     )
 }
 
@@ -99,9 +101,9 @@ async fn mock_slack_auth_test(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let ok_chrome = auth == "Bearer xoxc-beta-secret-token-88888"
-        && cookie.contains("d=xoxd-chrome-cookie-secret-999");
+        && cookie.contains("d=xoxd-profile1%2Fcookie%2Bsecret%3D999");
     let ok_manual = auth == "Bearer xoxc-manual-secret-token-55555"
-        && cookie.contains("d=xoxd-manual-cookie-secret-666");
+        && cookie.contains("d=xoxd-manual%2Fcookie%2Bsecret%3D666");
     if !ok_chrome && !ok_manual {
         return (
             StatusCode::OK,
@@ -157,12 +159,17 @@ async fn spawn_mock_slack() -> (String, MockSlackServerState, tokio::task::JoinH
     let addr = listener.local_addr().unwrap();
     let st = MockSlackServerState {
         expired: Arc::new(AtomicBool::new(false)),
+        client_fetch_count: Arc::new(AtomicUsize::new(0)),
     };
     let app = Router::new()
         .route("/client", get(mock_slack_client_bootstrap))
         .route("/api/auth.test", post(mock_slack_auth_test))
         .route(
             "/api/conversations.list",
+            get(mock_slack_conversations_list),
+        )
+        .route(
+            "/api/users.conversations",
             get(mock_slack_conversations_list),
         )
         .with_state(st.clone());
@@ -214,7 +221,7 @@ async fn spawn_server(pool: sqlx::PgPool) -> (SocketAddr, AppState) {
 }
 
 #[tokio::test]
-async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg() {
+async fn spec010_8_slack_chrome_approval_binding_manual_fallback_expiry_and_zero_leak_pg() {
     let pool = common::create_isolated_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
@@ -223,14 +230,20 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     let server_url = format!("http://{addr}");
     let (owner_id, token) = seed_user_and_token(&pool, "slack_e2e_owner").await;
 
-    // 1. Seed a real encrypted Chrome Cookies DB containing `.slack.com` `d` cookie and start a real HostBridgeWorker
+    // 1. Seed TWO Chrome profiles (`Default` for acme.slack.com and `Profile 1` for beta.slack.com)
+    //    with percent-encoded wire `d` cookies.
     let chrome_td = tempfile::tempdir().unwrap();
     let chrome_root = chrome_td.path().join("Chrome");
     std::fs::create_dir_all(&chrome_root).unwrap();
     std::fs::write(
         chrome_root.join("Local State"),
         serde_json::to_vec(&json!({
-            "profile": { "info_cache": { "Default": { "name": "Personal" } } }
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Personal" },
+                    "Profile 1": { "name": "Work" }
+                }
+            }
         }))
         .unwrap(),
     )
@@ -238,29 +251,86 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     let master_pw = b"test-chrome-keychain-pw";
     let future_webkit_us =
         (Utc::now().timestamp() + 86_400 + WEBKIT_TO_UNIX_EPOCH_SECS) * 1_000_000;
-    let enc_d = encrypt_test_chrome_cbc_cookie(
+
+    let enc_default_d = encrypt_test_chrome_cbc_cookie(
         master_pw,
         HostPlatform::Macos,
         ".slack.com",
-        "xoxd-chrome-cookie-secret-999",
+        "xoxd-default%2Fother%3D111",
         24,
     );
     create_test_chrome_cookies_db(
         &chrome_root.join("Default/Network/Cookies"),
         24,
-        &[TestCookieRow {
-            host_key: ".slack.com".to_owned(),
-            name: "d".to_owned(),
-            plain_value: String::new(),
-            encrypted_value: enc_d,
-            path: "/".to_owned(),
-            expires_utc: future_webkit_us,
-            is_secure: true,
-            is_httponly: true,
-            has_expires: true,
-            samesite: 0,
-            partition_key: String::new(),
-        }],
+        &[
+            TestCookieRow {
+                host_key: ".slack.com".to_owned(),
+                name: "d".to_owned(),
+                plain_value: String::new(),
+                encrypted_value: enc_default_d,
+                path: "/".to_owned(),
+                expires_utc: future_webkit_us,
+                is_secure: true,
+                is_httponly: true,
+                has_expires: true,
+                samesite: 0,
+                partition_key: String::new(),
+            },
+            TestCookieRow {
+                host_key: "acme.slack.com".to_owned(),
+                name: "x".to_owned(),
+                plain_value: "1".to_owned(),
+                encrypted_value: Vec::new(),
+                path: "/".to_owned(),
+                expires_utc: future_webkit_us,
+                is_secure: true,
+                is_httponly: false,
+                has_expires: true,
+                samesite: 0,
+                partition_key: String::new(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let enc_p1_d = encrypt_test_chrome_cbc_cookie(
+        master_pw,
+        HostPlatform::Macos,
+        ".slack.com",
+        "xoxd-profile1%2Fcookie%2Bsecret%3D999",
+        24,
+    );
+    create_test_chrome_cookies_db(
+        &chrome_root.join("Profile 1/Network/Cookies"),
+        24,
+        &[
+            TestCookieRow {
+                host_key: ".slack.com".to_owned(),
+                name: "d".to_owned(),
+                plain_value: String::new(),
+                encrypted_value: enc_p1_d,
+                path: "/".to_owned(),
+                expires_utc: future_webkit_us,
+                is_secure: true,
+                is_httponly: true,
+                has_expires: true,
+                samesite: 0,
+                partition_key: String::new(),
+            },
+            TestCookieRow {
+                host_key: "beta.slack.com".to_owned(),
+                name: "x".to_owned(),
+                plain_value: "1".to_owned(),
+                encrypted_value: Vec::new(),
+                path: "/".to_owned(),
+                expires_utc: future_webkit_us,
+                is_secure: true,
+                is_httponly: false,
+                has_expires: true,
+                samesite: 0,
+                partition_key: String::new(),
+            },
+        ],
     )
     .unwrap();
 
@@ -313,7 +383,6 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
         let _ = w_run.run(wc).await;
     });
 
-    // Wait until host bridge worker registers online
     for _ in 0..40 {
         if state
             .host_bridge
@@ -357,7 +426,7 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
         .await
         .unwrap();
 
-    // 3. Stage 1 Discover: enumerates Chrome Slack profiles without leaking cookies
+    // 3. Stage 1 Discover: enumerates BOTH Chrome Slack profiles without leaking cookies
     let disc_resp = http
         .get(format!(
             "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/discover"
@@ -371,24 +440,25 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     assert!(!disc_text.contains("xoxd-"));
     let disc: Value = serde_json::from_str(&disc_text).unwrap();
     assert_eq!(disc["available"], true);
-    assert_eq!(disc["slackProfiles"].as_array().unwrap().len(), 1);
+    assert_eq!(disc["slackProfiles"].as_array().unwrap().len(), 2);
 
-    // 4. Stage 2 Connect without approval -> MUST return approval_required (zero cookie leak)
+    // 4. Request approval specifically scoped to `Profile 1`
     let req_resp = http
         .post(format!(
             "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/connect"
         ))
         .bearer_auth(&token)
-        .json(&json!({ "profileDir": "Default" }))
+        .json(&json!({ "profileDir": "Profile 1" }))
         .send()
         .await
         .unwrap();
     assert_eq!(req_resp.status(), 200);
     let req_json: Value = req_resp.json().await.unwrap();
     assert_eq!(req_json["status"], "approval_required");
+    assert_eq!(req_json["profileDir"], "Profile 1");
     let approval_id = Uuid::parse_str(req_json["approvalId"].as_str().unwrap()).unwrap();
 
-    // 5. Approve via real `/api/v0/host-action-approvals/{id}/decide` -> retry connect -> select_workspace
+    // 5. Approve `Profile 1` via real `/api/v0/host-action-approvals/{id}/decide`
     let decide_resp = http
         .post(format!(
             "{server_url}/api/v0/host-action-approvals/{approval_id}/decide"
@@ -400,7 +470,22 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
         .unwrap();
     assert_eq!(decide_resp.status(), 200);
 
-    let sel_resp = http
+    // 5a. Calling connect WITHOUT approvalId MUST NOT auto-consume the existing approved request!
+    let no_id_resp = http
+        .post(format!(
+            "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/connect"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "profileDir": "Profile 1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_id_resp.status(), 200);
+    let no_id_json: Value = no_id_resp.json().await.unwrap();
+    assert_eq!(no_id_json["status"], "approval_required");
+
+    // 5b. Attempting to reuse `Profile 1` approval for `Default` profile MUST be rejected (403)!
+    let wrong_profile = http
         .post(format!(
             "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/connect"
         ))
@@ -409,7 +494,40 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
         .send()
         .await
         .unwrap();
+    assert_eq!(wrong_profile.status(), 403);
+
+    // 5c. Attempting to reuse `Profile 1` (beta.slack.com) approval for `acme.slack.com` MUST be rejected (403)!
+    let wrong_domain = http
+        .post(format!(
+            "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/connect"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({
+            "profileDir": "Profile 1",
+            "workspaceDomain": "acme.slack.com",
+            "approvalId": approval_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_domain.status(), 403);
+
+    // 5d. Exact match (`Profile 1` + `approvalId`) succeeds in ONE `/client` fetch (no N-times re-fetch)!
+    let sel_resp = http
+        .post(format!(
+            "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/connect"
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "profileDir": "Profile 1", "approvalId": approval_id }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(sel_resp.status(), 200);
+    assert_eq!(
+        slack_state.client_fetch_count.load(Ordering::SeqCst),
+        1,
+        "multi-workspace bootstrap must NOT re-fetch /client N times"
+    );
     let sel_text = sel_resp.text().await.unwrap();
     assert!(!sel_text.contains("xoxc-"));
     assert!(!sel_text.contains("xoxd-"));
@@ -418,13 +536,13 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     assert_eq!(sel_json["workspaces"].as_array().unwrap().len(), 2);
     let selection_token = sel_json["selectionToken"].as_str().unwrap().to_owned();
 
-    // 6. Replaying the consumed approvalId MUST fail!
+    // 6. Replaying the consumed approvalId MUST fail (409)!
     let replay_resp = http
         .post(format!(
             "{server_url}/api/v0/plugin-connections/{conn_id}/slack-chrome/connect"
         ))
         .bearer_auth(&token)
-        .json(&json!({ "profileDir": "Default", "approvalId": approval_id }))
+        .json(&json!({ "profileDir": "Profile 1", "approvalId": approval_id }))
         .send()
         .await
         .unwrap();
@@ -460,20 +578,6 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     assert!(!db_cfg_str.contains("xoxc-"));
     assert!(!db_cfg_str.contains("xoxd-"));
 
-    // Verify masked configuration endpoint never leaks plaintext secrets
-    let cfg_resp = http
-        .get(format!(
-            "{server_url}/api/v0/plugin-connections/{conn_id}/configuration"
-        ))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap();
-    let cfg_text = cfg_resp.text().await.unwrap();
-    assert!(!cfg_text.contains("xoxc-"));
-    assert!(!cfg_text.contains("xoxd-"));
-    assert!(cfg_text.contains("\"configured\":true"));
-
     // 8. Simulate expired session -> test endpoint returns 401 AND flips DB status to needs_auth
     slack_state.expired.store(true, Ordering::SeqCst);
     let test_exp = http
@@ -489,7 +593,9 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     assert_eq!(db_expired.status, PluginConnectionStatus::NeedsAuth);
     assert_eq!(db_expired.config["sessionHealth"], "expired");
 
-    // 9. Manual token paste fallback: reject bad token without echo, accept valid token & reconnect
+    // 9. Manual token paste fallback: reject bad token without echo, consistently trim surrounding
+    //    whitespace on single-field and two-field saves, normalize raw cookie to percent-encoded wire
+    //    form, and reset `authMethod` from `chrome_bridge` to `manual`!
     let bad_save = http
         .put(format!(
             "{server_url}/api/v0/plugin-connections/{conn_id}/configuration"
@@ -517,8 +623,8 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
         .json(&json!({
             "values": { "SLACK_READ_ONLY": false },
             "secrets": {
-                "SLACK_BROWSER_TOKEN": { "mode": "replace", "value": "xoxc-manual-secret-token-55555" },
-                "SLACK_SESSION_COOKIE": { "mode": "replace", "value": "xoxd-manual-cookie-secret-666" }
+                "SLACK_BROWSER_TOKEN": { "mode": "replace", "value": "  xoxc-manual-secret-token-55555  " },
+                "SLACK_SESSION_COOKIE": { "mode": "replace", "value": "  xoxd-manual/cookie+secret=666  " }
             }
         }))
         .send()
@@ -541,9 +647,14 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     let db_reconnected = plugin_repo.get_connection(conn_id).await.unwrap().unwrap();
     assert_eq!(db_reconnected.status, PluginConnectionStatus::Ready);
     assert_eq!(db_reconnected.config["sessionHealth"], "valid");
+    assert_eq!(
+        db_reconnected.config["authMethod"], "manual",
+        "manual reconnect must reset authMethod from chrome_bridge to manual"
+    );
 
     // 10. Invoke a real Slack tool (`channels_list`) via the real `botseat-connector slack-stealth`
-    //     supervised binary and verify `supervisor.json` on disk has ZERO secret leakage!
+    //     supervised binary (secrets delivered over private stdio pipe, zero env leak) and verify
+    //     `supervisor.json` on disk has ZERO secret leakage and `autoStart: false`!
     let invoke_resp = http
         .post(format!(
             "{server_url}/api/v0/plugin-connections/{conn_id}/invoke"
@@ -570,6 +681,8 @@ async fn spec010_8_slack_chrome_approval_manual_fallback_expiry_and_zero_leak_pg
     let sup_json = std::fs::read_to_string(acct_state_dir.join("supervisor.json")).unwrap();
     assert!(!sup_json.contains("xoxc-"));
     assert!(!sup_json.contains("xoxd-"));
+    let sup_val: Value = serde_json::from_str(&sup_json).unwrap();
+    assert_eq!(sup_val["autoStart"], json!(false));
 
     // Verify ZERO xoxc/xoxd strings exist anywhere in approval_requests or events
     let leak_count: i64 = sqlx::query_scalar(

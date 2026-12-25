@@ -1,6 +1,6 @@
 {
   "setup": {
-    "instructions": "Connect your personal Slack workspace with one-click import from this computer's Chrome (requires your explicit approval) or paste your browser token (xoxc-) and d session cookie (xoxd-) below. Never share tokens in chat.",
+    "instructions": "Connect your personal Slack workspace with one-click import from this computer's Chrome (requires your explicit approval) or paste your browser token (xoxc-) and d session cookie (xoxd-) below. Never share tokens in chat. Notice: browser-session access acts as your personal Slack account, may be visible to workspace administrators/security audit logs, and may be subject to your organization's Acceptable Use Policy or Slack Terms of Service.",
     "fields": {
       "SLACK_BROWSER_TOKEN": {
         "label": "Slack browser token (xoxc-)",

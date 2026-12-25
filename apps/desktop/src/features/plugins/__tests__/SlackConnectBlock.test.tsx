@@ -134,4 +134,59 @@ describe("SlackConnectBlock", () => {
 
     expect(await screen.findByTestId("slack-chrome-unavailable")).toBeTruthy();
   });
+
+  it("aborts Chrome connect and displays error when owner approval fails", async () => {
+    const discoverSlackChrome = vi.fn().mockResolvedValue({
+      available: true,
+      machineId: "01960000-0000-7000-8000-000000000010",
+      machineLabel: "Jackson MacBook",
+      chromeInstalled: true,
+      slackProfiles: [
+        {
+          profileDir: "Default",
+          profileName: "Personal",
+          origins: [".slack.com", "acme.slack.com"],
+          workspaceDomains: ["acme.slack.com"],
+        },
+      ],
+    });
+    const connectSlackChrome = vi.fn().mockResolvedValueOnce({
+      status: "approval_required",
+      approvalId: "appr-fail-1",
+      machineId: "01960000-0000-7000-8000-000000000010",
+      machineLabel: "Jackson MacBook",
+      origins: [".slack.com"],
+    });
+    const decideHostActionApproval = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Approval expired on server"));
+
+    const api = {
+      discoverSlackChrome,
+      connectSlackChrome,
+      decideHostActionApproval,
+    } as unknown as WorkspaceApi;
+
+    render(
+      <SlackConnectBlock
+        api={api}
+        connection={makeConn()}
+        locale="en-US"
+        busy={false}
+        run={async (_id, fn) => fn()}
+        onConnectionUpdated={vi.fn()}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const connectBtn = await screen.findByTestId("slack-chrome-connect-btn");
+    fireEvent.click(connectBtn);
+    const approveBtn = await screen.findByTestId("slack-chrome-approve-btn");
+    fireEvent.click(approveBtn);
+
+    const errBanner = await screen.findByTestId("slack-chrome-error");
+    expect(errBanner.textContent).toContain("Approval expired on server");
+    // Must NOT invoke connectSlackChrome a second time after approval failed!
+    expect(connectSlackChrome).toHaveBeenCalledTimes(1);
+  });
 });

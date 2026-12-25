@@ -1,8 +1,13 @@
 //! Concurrent newline-delimited stdio JSON-RPC 2.0 MCP server for
 //! `botseat-connector slack-stealth` (`Spec 010.8`).
 //!
-//! Spawns each `tools/call` on its own Tokio task so 20-second `slack_poll_events`
-//! long-polls NEVER block normal Slack tool invocations.
+//! Security invariants:
+//! - Personal Slack credentials (`SLACK_MCP_XOXC_TOKEN` / `SLACK_MCP_XOXD_TOKEN`) are delivered
+//!   EXCLUSIVELY over the private stdin pipe inside the MCP `initialize` request's
+//!   `_botseatPrivateSecrets` object — NEVER via process environment variables or CLI argv
+//!   (preventing exposure via `/proc/<pid>/environ` or `ps eww`).
+//! - Spawns each `tools/call` on its own Tokio task so 20-second `slack_poll_events`
+//!   long-polls NEVER block normal Slack tool invocations.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -12,14 +17,25 @@ use std::time::Duration;
 
 use botseat_core::CoreError;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, mpsc};
 
 use crate::connectors::slack::client::{SlackApiClient, validate_slack_credentials};
 use crate::connectors::slack::inbound_events::SlackInboundEvents;
 use crate::connectors::slack::tools::{SlackAccount, dispatch_slack_tool, slack_tool_descriptors};
 use crate::connectors::slack::watcher::spawn_slack_watcher;
 
+#[derive(Clone)]
+struct SlackServerConfig {
+    connection_id: String,
+    state_dir: PathBuf,
+    read_only: bool,
+    poll_interval: Duration,
+    api_base: Option<String>,
+}
+
 /// Entrypoint for `botseat-connector slack-stealth` / `botseat-daemon connector slack-stealth`.
+/// Reads ONLY non-secret runtime settings from environment; credentials arrive over the private
+/// MCP `initialize` stdio frame (`params._botseatPrivateSecrets`).
 pub async fn run_slack_stdio_server(_cli_args: &[String]) -> Result<(), CoreError> {
     #[cfg(unix)]
     // SAFETY: setting process umask to 0077 ensures all newly created state files are owner-only.
@@ -28,18 +44,6 @@ pub async fn run_slack_stdio_server(_cli_args: &[String]) -> Result<(), CoreErro
     }
 
     let env_map: BTreeMap<String, String> = std::env::vars().collect();
-    let raw_xoxc = env_map
-        .get("SLACK_MCP_XOXC_TOKEN")
-        .or_else(|| env_map.get("SLACK_BROWSER_TOKEN"))
-        .map(String::as_str)
-        .unwrap_or("");
-    let raw_xoxd = env_map
-        .get("SLACK_MCP_XOXD_TOKEN")
-        .or_else(|| env_map.get("SLACK_SESSION_COOKIE"))
-        .map(String::as_str)
-        .unwrap_or("");
-    let creds = validate_slack_credentials(raw_xoxc, raw_xoxd)?;
-
     let read_only = env_map
         .get("SLACK_READ_ONLY")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
@@ -71,23 +75,76 @@ pub async fn run_slack_stdio_server(_cli_args: &[String]) -> Result<(), CoreErro
         .map(|s| PathBuf::from(s.trim()))
         .unwrap_or_else(|| std::env::temp_dir().join("botseat-slack-state"));
 
-    let client = SlackApiClient::new(creds, api_base)?;
-    let inbound = Arc::new(SlackInboundEvents::open(&state_dir)?);
-    let watcher = spawn_slack_watcher(
-        client.clone(),
-        Arc::clone(&inbound),
+    let cfg = SlackServerConfig {
+        connection_id,
         state_dir,
+        read_only,
         poll_interval,
-    );
-    let account = SlackAccount::new(connection_id, read_only, client, inbound, watcher);
+        api_base,
+    };
 
-    let res = serve_slack_over_stdio(Arc::clone(&account)).await;
-    account.close();
+    let account_slot: Arc<RwLock<Option<Arc<SlackAccount>>>> = Arc::new(RwLock::new(None));
+    let res = serve_slack_loop(Some(cfg), Arc::clone(&account_slot), read_only).await;
+    if let Some(acct) = account_slot.write().await.take() {
+        acct.close();
+    }
     res
 }
 
-/// Serve JSON-RPC 2.0 MCP over stdin/stdout with concurrent request dispatch.
+/// Serve JSON-RPC 2.0 MCP over stdin/stdout with a pre-built `SlackAccount` (used in tests).
 pub async fn serve_slack_over_stdio(account: Arc<SlackAccount>) -> Result<(), CoreError> {
+    let read_only = account.read_only;
+    let slot = Arc::new(RwLock::new(Some(account)));
+    serve_slack_loop(None, slot, read_only).await
+}
+
+fn init_account_from_private_secrets(
+    cfg: &SlackServerConfig,
+    params: &Value,
+) -> Result<Arc<SlackAccount>, CoreError> {
+    let secrets = params
+        .get("_botseatPrivateSecrets")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CoreError::unauthorized(
+                "missing_slack_credentials",
+                "Slack connector initialize request is missing _botseatPrivateSecrets",
+            )
+        })?;
+    let raw_xoxc = secrets
+        .get("SLACK_MCP_XOXC_TOKEN")
+        .or_else(|| secrets.get("SLACK_BROWSER_TOKEN"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_xoxd = secrets
+        .get("SLACK_MCP_XOXD_TOKEN")
+        .or_else(|| secrets.get("SLACK_SESSION_COOKIE"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let creds = validate_slack_credentials(raw_xoxc, raw_xoxd)?;
+
+    let client = SlackApiClient::new(creds, cfg.api_base.clone())?;
+    let inbound = Arc::new(SlackInboundEvents::open(&cfg.state_dir)?);
+    let watcher = spawn_slack_watcher(
+        client.clone(),
+        Arc::clone(&inbound),
+        cfg.state_dir.clone(),
+        cfg.poll_interval,
+    );
+    Ok(SlackAccount::new(
+        cfg.connection_id.clone(),
+        cfg.read_only,
+        client,
+        inbound,
+        watcher,
+    ))
+}
+
+async fn serve_slack_loop(
+    server_cfg: Option<SlackServerConfig>,
+    account_slot: Arc<RwLock<Option<Arc<SlackAccount>>>>,
+    read_only: bool,
+) -> Result<(), CoreError> {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
     let writer_task = tokio::task::spawn_blocking(move || {
@@ -146,12 +203,37 @@ pub async fn serve_slack_over_stdio(account: Arc<SlackAccount>) -> Result<(), Co
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_owned();
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-                let acct_clone = Arc::clone(&account);
-                let tx_clone = out_tx.clone();
-
-                tokio::spawn(async move {
-                    let resp = match method.as_str() {
-                        "initialize" => json!({
+                // Handle `initialize` synchronously before spawning subsequent `tools/call` tasks
+                // so the account & watcher are guaranteed ready when `initialize` returns.
+                if method == "initialize" {
+                    let resp = if let Some(ref cfg) = server_cfg {
+                        match init_account_from_private_secrets(cfg, &params) {
+                            Ok(new_acct) => {
+                                let mut slot = account_slot.write().await;
+                                if let Some(old) = slot.replace(new_acct) {
+                                    old.close();
+                                }
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-03-26",
+                                        "serverInfo": {
+                                            "name": "botseat-slack-stealth",
+                                            "version": "1.0.0",
+                                        },
+                                        "capabilities": { "tools": {} }
+                                    }
+                                })
+                            }
+                            Err(err) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32001, "message": err.message() }
+                            }),
+                        }
+                    } else {
+                        json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
@@ -162,9 +244,25 @@ pub async fn serve_slack_over_stdio(account: Arc<SlackAccount>) -> Result<(), Co
                                 },
                                 "capabilities": { "tools": {} }
                             }
-                        }),
+                        })
+                    };
+                    let _ = out_tx.send(resp.to_string());
+                    continue;
+                }
+
+                let slot_clone = Arc::clone(&account_slot);
+                let tx_clone = out_tx.clone();
+
+                tokio::spawn(async move {
+                    let resp = match method.as_str() {
                         "tools/list" => {
-                            let tools = slack_tool_descriptors(acct_clone.read_only);
+                            let ro = slot_clone
+                                .read()
+                                .await
+                                .as_ref()
+                                .map(|a| a.read_only)
+                                .unwrap_or(read_only);
+                            let tools = slack_tool_descriptors(ro);
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -172,6 +270,15 @@ pub async fn serve_slack_over_stdio(account: Arc<SlackAccount>) -> Result<(), Co
                             })
                         }
                         "tools/call" => {
+                            let maybe_acct = slot_clone.read().await.clone();
+                            let Some(acct) = maybe_acct else {
+                                let _ = tx_clone.send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32002, "message": "Slack connector not initialized" }
+                                }).to_string());
+                                return;
+                            };
                             let tool_name = params
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -180,7 +287,7 @@ pub async fn serve_slack_over_stdio(account: Arc<SlackAccount>) -> Result<(), Co
                                 .get("arguments")
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
-                            match dispatch_slack_tool(&acct_clone, tool_name, &args).await {
+                            match dispatch_slack_tool(&acct, tool_name, &args).await {
                                 Ok(result) => json!({
                                     "jsonrpc": "2.0",
                                     "id": id,

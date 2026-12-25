@@ -2,11 +2,15 @@
 //! exchange, and structured expired-session classification (`Spec 010.8`).
 //!
 //! Security invariants:
-//! - `SlackCredentials` implements a redacted `Debug` so tokens NEVER appear in logs.
+//! - `SlackCredentials` and `ResolvedSlackBootstrap` wrap secret tokens in `zeroize::Zeroizing`
+//!   and implement a redacted `Debug` so tokens NEVER appear in logs.
 //! - Validation errors NEVER echo raw input values.
 //! - All upstream errors pass through `crate::redactor::redact_text`.
 //! - Write endpoints (`chat.postMessage`, `reactions.add`, `reactions.remove`) NEVER auto-retry
-//!   on uncertain network failures to prevent duplicate messages.
+//!   on 429 or uncertain network failures to prevent duplicate messages.
+//! - Read-only GET endpoints perform bounded 429 `Retry-After` retries (at most 2 retries).
+//! - The Slack `d` cookie is preserved/normalized in percent-encoded wire form (`%2F`, `%2B`,
+//!   `%3D`) for `Cookie: d=...` while validating on a temporary zeroized decoded copy.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -18,17 +22,21 @@ use regex::Regex;
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::redactor::redact_text;
 
 pub const DEFAULT_SLACK_API_BASE: &str = "https://slack.com/api";
 pub const DEFAULT_SLACK_WEB_BASE: &str = "https://app.slack.com";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MAX_READ_429_RETRIES: u32 = 2;
+const MAX_READ_429_SLEEP_SECS: u64 = 10;
 
 static XOXC_EXTRACT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\bxoxc-[A-Za-z0-9\-]{10,}\b"#).unwrap());
 static API_TOKEN_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:"api_token"|api_token)\s*[:=]\s*"(xoxc-[A-Za-z0-9\-]{10,})""#).unwrap()
+    Regex::new(r#"(?:"(?:api_token|token)"|api_token)\s*[:=]\s*"(xoxc-[A-Za-z0-9\-]{10,})""#)
+        .unwrap()
 });
 static TEAM_ID_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:"team_id"|team_id)\s*[:=]\s*"([TE][A-Z0-9]{7,20})""#).unwrap()
@@ -40,12 +48,12 @@ static TEAM_DOMAIN_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:"team_domain"|team_domain)\s*[:=]\s*"([a-zA-Z0-9\-]{1,80})""#).unwrap()
 });
 
-/// Validated personal Slack browser session credentials (`xoxc-` token + `xoxd-` `d` cookie).
-/// Stored strictly in memory; `Debug` always redacts values.
+/// Validated personal Slack browser session credentials (`xoxc-` token + `xoxd-` `d` cookie in
+/// percent-encoded wire form). Stored strictly in memory with `Zeroizing`; `Debug` always redacts.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SlackCredentials {
-    pub xoxc: String,
-    pub xoxd: String,
+    pub xoxc: Zeroizing<String>,
+    pub xoxd: Zeroizing<String>,
 }
 
 impl std::fmt::Debug for SlackCredentials {
@@ -57,7 +65,9 @@ impl std::fmt::Debug for SlackCredentials {
     }
 }
 
-/// Normalize a raw Chrome `d` cookie value (handling percent-encoded `xoxd%2D...` forms).
+/// Decode a raw Chrome `d` cookie value into a temporary string for validation (handling
+/// percent-encoded `xoxd%2D...%2F...%3D` forms). Do NOT send the decoded result on the wire;
+/// use [`normalize_d_cookie_for_wire`] for `Cookie: d=...`.
 pub fn decode_d_cookie_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.contains('%')
@@ -68,35 +78,85 @@ pub fn decode_d_cookie_value(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Validate `xoxc-` browser token and `xoxd-` session cookie format without ever echoing raw input.
-pub fn validate_slack_credentials(
-    raw_xoxc: &str,
-    raw_xoxd: &str,
-) -> Result<SlackCredentials, CoreError> {
-    let xoxc = raw_xoxc.trim();
-    let xoxd = decode_d_cookie_value(raw_xoxd);
+fn has_invalid_header_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_whitespace() || c == ';' || c.is_control())
+}
 
-    let invalid_chars = |s: &str| {
-        s.chars()
-            .any(|c| c.is_whitespace() || c == ';' || c.is_control())
-    };
-
-    if !xoxc.starts_with("xoxc-") || xoxc.len() <= 5 || invalid_chars(xoxc) {
-        return Err(CoreError::validation(
-            "invalid_slack_credentials",
-            "Enter a valid Slack browser token starting with xoxc- (no spaces or semicolons).",
-        ));
+fn encode_cookie_payload_chars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '/' => out.push_str("%2F"),
+            '+' => out.push_str("%2B"),
+            '=' => out.push_str("%3D"),
+            other => out.push(other),
+        }
     }
-    if !xoxd.starts_with("xoxd-") || xoxd.len() <= 5 || invalid_chars(&xoxd) {
+    out
+}
+
+/// Validate and normalize a Slack `d` cookie into the percent-encoded wire form expected by Slack
+/// (`Cookie: d=xoxd-...%2F...%2B...%3D`).
+///
+/// Validation is performed on a temporary zeroized percent-decoded copy so both percent-encoded
+/// Chrome cookies (`xoxd-abc%2Fdef%2B123%3D`, `xoxd%2Dabc%2Fdef%3D`) and pasted raw cookies
+/// (`xoxd-abc/def+123=`) produce a valid percent-encoded wire value without ever echoing input.
+pub fn normalize_d_cookie_for_wire(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_invalid_header_chars(trimmed) {
         return Err(CoreError::validation(
             "invalid_slack_credentials",
             "Enter a valid Slack d session cookie starting with xoxd- (no spaces or semicolons).",
         ));
     }
 
+    let decoded = Zeroizing::new(decode_d_cookie_value(trimmed));
+    if !decoded.starts_with("xoxd-") || decoded.len() <= 5 || has_invalid_header_chars(&decoded) {
+        return Err(CoreError::validation(
+            "invalid_slack_credentials",
+            "Enter a valid Slack d session cookie starting with xoxd- (no spaces or semicolons).",
+        ));
+    }
+
+    // Normalize leading `xoxd%2D` / `xoxd%2d` prefix to `xoxd-` while preserving/encoding
+    // percent-encoded `/`, `+`, `=` in the remainder so Slack receives the wire cookie form.
+    let remainder = if let Some(rest) = trimmed.strip_prefix("xoxd-") {
+        rest
+    } else if let Some(rest) = trimmed
+        .strip_prefix("xoxd%2D")
+        .or_else(|| trimmed.strip_prefix("xoxd%2d"))
+    {
+        rest
+    } else {
+        // Other percent-encoding of the `xoxd-` prefix: re-encode from decoded suffix.
+        return Ok(format!(
+            "xoxd-{}",
+            encode_cookie_payload_chars(&decoded["xoxd-".len()..])
+        ));
+    };
+
+    Ok(format!("xoxd-{}", encode_cookie_payload_chars(remainder)))
+}
+
+/// Validate `xoxc-` browser token and `xoxd-` session cookie format without ever echoing raw input.
+/// Preserves/normalizes `xoxd` in percent-encoded wire form for `Cookie: d=...`.
+pub fn validate_slack_credentials(
+    raw_xoxc: &str,
+    raw_xoxd: &str,
+) -> Result<SlackCredentials, CoreError> {
+    let xoxc = raw_xoxc.trim();
+    if !xoxc.starts_with("xoxc-") || xoxc.len() <= 5 || has_invalid_header_chars(xoxc) {
+        return Err(CoreError::validation(
+            "invalid_slack_credentials",
+            "Enter a valid Slack browser token starting with xoxc- (no spaces or semicolons).",
+        ));
+    }
+    let wire_xoxd = normalize_d_cookie_for_wire(raw_xoxd)?;
+
     Ok(SlackCredentials {
-        xoxc: xoxc.to_owned(),
-        xoxd,
+        xoxc: Zeroizing::new(xoxc.to_owned()),
+        xoxd: Zeroizing::new(wire_xoxd),
     })
 }
 
@@ -110,6 +170,9 @@ pub fn is_slack_session_expired_code(code: &str) -> bool {
             | "account_inactive"
             | "not_authed"
             | "ekm_access_denied"
+            | "org_login_required"
+            | "user_disabled"
+            | "team_access_not_granted"
             | "invalid_cookie"
             | "session_expired"
             | "slack_session_expired"
@@ -126,6 +189,9 @@ pub fn is_slack_session_expired_message(msg: &str) -> bool {
         || lower.contains("account_inactive")
         || lower.contains("not_authed")
         || lower.contains("ekm_access_denied")
+        || lower.contains("org_login_required")
+        || lower.contains("user_disabled")
+        || lower.contains("team_access_not_granted")
 }
 
 /// Non-secret verified workspace identity returned by `auth.test`.
@@ -152,11 +218,12 @@ pub struct SlackDiscoveredWorkspace {
     pub url: Option<String>,
 }
 
-/// Internal candidate holding an in-memory `xoxc` token paired with non-secret workspace metadata.
+/// Internal candidate holding an in-memory `Zeroizing<String>` `xoxc` token paired with non-secret
+/// workspace metadata.
 #[derive(Clone)]
 pub struct ResolvedSlackBootstrap {
     pub workspace: SlackDiscoveredWorkspace,
-    pub xoxc: String,
+    pub xoxc: Zeroizing<String>,
 }
 
 impl std::fmt::Debug for ResolvedSlackBootstrap {
@@ -169,10 +236,15 @@ impl std::fmt::Debug for ResolvedSlackBootstrap {
 }
 
 /// Result of attempting to bootstrap a workspace `xoxc-` browser token from a Chrome `d` cookie.
+/// Carries in-memory `candidates` alongside non-secret `workspaces` so multi-workspace callers do
+/// not need to re-fetch Slack pages N times.
 #[derive(Debug)]
 pub enum SlackXoxcBootstrapOutcome {
     Resolved(ResolvedSlackBootstrap),
-    SelectWorkspace(Vec<SlackDiscoveredWorkspace>),
+    SelectWorkspace {
+        workspaces: Vec<SlackDiscoveredWorkspace>,
+        candidates: Vec<ResolvedSlackBootstrap>,
+    },
 }
 
 /// Structured Slack API errors with guaranteed secret redaction.
@@ -260,17 +332,13 @@ impl SlackApiClient {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
         headers.insert(ORIGIN, HeaderValue::from_static(DEFAULT_SLACK_WEB_BASE));
-        let auth_val =
-            HeaderValue::from_str(&format!("Bearer {}", self.creds.xoxc)).map_err(|_| {
-                SlackApiError::SessionExpired {
-                    reason: "invalid_token_header".to_owned(),
-                }
+        let auth_val = HeaderValue::from_str(&format!("Bearer {}", self.creds.xoxc.as_str()))
+            .map_err(|_| SlackApiError::SessionExpired {
+                reason: "invalid_token_header".to_owned(),
             })?;
-        let cookie_val =
-            HeaderValue::from_str(&format!("d={}", self.creds.xoxd)).map_err(|_| {
-                SlackApiError::SessionExpired {
-                    reason: "invalid_cookie_header".to_owned(),
-                }
+        let cookie_val = HeaderValue::from_str(&format!("d={}", self.creds.xoxd.as_str()))
+            .map_err(|_| SlackApiError::SessionExpired {
+                reason: "invalid_cookie_header".to_owned(),
             })?;
         headers.insert(AUTHORIZATION, auth_val);
         headers.insert(COOKIE, cookie_val);
@@ -278,29 +346,55 @@ impl SlackApiClient {
     }
 
     fn redact(&self, input: &str) -> String {
-        redact_text(input, &[&self.creds.xoxc, &self.creds.xoxd])
+        let decoded_d = Zeroizing::new(decode_d_cookie_value(self.creds.xoxd.as_str()));
+        redact_text(
+            input,
+            &[
+                self.creds.xoxc.as_str(),
+                self.creds.xoxd.as_str(),
+                decoded_d.as_str(),
+            ],
+        )
     }
 
+    /// Read-only GET call with bounded 429 `Retry-After` retry (at most 2 retries).
     async fn call_get(
         &self,
         method: &str,
         params: &[(&str, String)],
     ) -> Result<Value, SlackApiError> {
         let url = format!("{}/{method}", self.api_base);
-        let headers = self.auth_headers()?;
-        let resp = self
-            .http
-            .get(&url)
-            .headers(headers)
-            .query(params)
-            .send()
-            .await
-            .map_err(|e| SlackApiError::Network {
-                message: self.redact(&format!("Slack request '{method}' failed: {e}")),
-            })?;
-        self.parse_response(method, resp).await
+        let mut attempt = 0u32;
+        loop {
+            let headers = self.auth_headers()?;
+            let resp = self
+                .http
+                .get(&url)
+                .headers(headers)
+                .query(params)
+                .send()
+                .await
+                .map_err(|e| SlackApiError::Network {
+                    message: self.redact(&format!("Slack request '{method}' failed: {e}")),
+                })?;
+            match self.parse_response(method, resp).await {
+                Err(SlackApiError::RateLimited { retry_after_secs })
+                    if attempt < MAX_READ_429_RETRIES =>
+                {
+                    attempt += 1;
+                    let wait = retry_after_secs.min(MAX_READ_429_SLEEP_SECS);
+                    if wait > 0 {
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                other => return other,
+            }
+        }
     }
 
+    /// Write/stateful POST call. NEVER auto-retried on 429 or uncertain network errors.
     async fn call_post_json(&self, method: &str, body: Value) -> Result<Value, SlackApiError> {
         let url = format!("{}/{method}", self.api_base);
         let headers = self.auth_headers()?;
@@ -330,7 +424,7 @@ impl SlackApiClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(5)
-                .clamp(1, 300);
+                .min(300);
             return Err(SlackApiError::RateLimited {
                 retry_after_secs: retry_after,
             });
@@ -442,6 +536,7 @@ impl SlackApiClient {
         cursor: Option<&str>,
         limit: u32,
         exclude_archived: bool,
+        team_id: Option<&str>,
     ) -> Result<Value, SlackApiError> {
         let mut params = vec![
             ("types", types.to_owned()),
@@ -454,17 +549,50 @@ impl SlackApiClient {
         if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(("cursor", c.to_owned()));
         }
+        if let Some(tid) = team_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("team_id", tid.to_owned()));
+        }
         self.call_get("conversations.list", &params).await
+    }
+
+    /// Fetch conversations (channels and DMs) that the signed-in personal user has joined.
+    pub async fn users_conversations(
+        &self,
+        types: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        exclude_archived: bool,
+        team_id: Option<&str>,
+    ) -> Result<Value, SlackApiError> {
+        let mut params = vec![
+            ("types", types.to_owned()),
+            ("limit", limit.clamp(1, 200).to_string()),
+            (
+                "exclude_archived",
+                if exclude_archived { "true" } else { "false" }.to_owned(),
+            ),
+        ];
+        if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("cursor", c.to_owned()));
+        }
+        if let Some(tid) = team_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("team_id", tid.to_owned()));
+        }
+        self.call_get("users.conversations", &params).await
     }
 
     pub async fn users_list(
         &self,
         cursor: Option<&str>,
         limit: u32,
+        team_id: Option<&str>,
     ) -> Result<Value, SlackApiError> {
         let mut params = vec![("limit", limit.clamp(1, 200).to_string())];
         if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
             params.push(("cursor", c.to_owned()));
+        }
+        if let Some(tid) = team_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("team_id", tid.to_owned()));
         }
         self.call_get("users.list", &params).await
     }
@@ -525,7 +653,7 @@ impl SlackApiClient {
         self.call_get("search.messages", &params).await
     }
 
-    /// Post a message or thread reply. NEVER auto-retried on uncertain network failure.
+    /// Post a message or thread reply. NEVER auto-retried on 429 or uncertain network failure.
     pub async fn chat_post_message(
         &self,
         channel: &str,
@@ -542,7 +670,7 @@ impl SlackApiClient {
         self.call_post_json("chat.postMessage", body).await
     }
 
-    /// Add an emoji reaction. NEVER auto-retried on uncertain network failure.
+    /// Add an emoji reaction. NEVER auto-retried on 429 or uncertain network failure.
     pub async fn reactions_add(
         &self,
         channel: &str,
@@ -561,7 +689,7 @@ impl SlackApiClient {
         .await
     }
 
-    /// Remove an emoji reaction. NEVER auto-retried on uncertain network failure.
+    /// Remove an emoji reaction. NEVER auto-retried on 429 or uncertain network failure.
     pub async fn reactions_remove(
         &self,
         channel: &str,
@@ -581,110 +709,268 @@ impl SlackApiClient {
     }
 }
 
-/// Parse one or more `(SlackDiscoveredWorkspace, xoxc)` entries from a Slack web page or JSON
-/// bootstrap payload obtained using `Cookie: d=<xoxd>`.
+fn insert_candidate_from_object(
+    item: &Value,
+    explicit_team_id: Option<&str>,
+    fallback_domain: Option<&str>,
+    by_key: &mut BTreeMap<String, ResolvedSlackBootstrap>,
+) {
+    let Some(tok) = item
+        .get("token")
+        .or_else(|| item.get("api_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| t.starts_with("xoxc-") && t.len() > 10)
+    else {
+        return;
+    };
+    let tid = explicit_team_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.get("team_id")
+                .or_else(|| item.get("teamId"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("TWORKSPACE")
+        .to_owned();
+    let domain = item
+        .get("domain")
+        .or_else(|| item.get("team_domain"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_slack_domain)
+        .or_else(|| {
+            item.get("url")
+                .and_then(Value::as_str)
+                .and_then(|u| reqwest::Url::parse(u).ok())
+                .and_then(|u| u.host_str().map(normalize_slack_domain))
+        })
+        .or_else(|| fallback_domain.map(normalize_slack_domain))
+        .unwrap_or_else(|| format!("{}.slack.com", tid.to_ascii_lowercase()));
+    let team_name = item
+        .get("name")
+        .or_else(|| item.get("team_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&domain)
+        .to_owned();
+    let url = item
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| Some(format!("https://{domain}/")));
+
+    if let Some(existing) = by_key.get(&domain)
+        && existing.workspace.team_id != "TWORKSPACE"
+        && tid == "TWORKSPACE"
+    {
+        return;
+    }
+
+    by_key.insert(
+        domain.clone(),
+        ResolvedSlackBootstrap {
+            workspace: SlackDiscoveredWorkspace {
+                team_id: tid,
+                team_name,
+                domain,
+                url,
+            },
+            xoxc: Zeroizing::new(tok.to_owned()),
+        },
+    );
+}
+
+fn extract_candidates_from_json_value(
+    val: &Value,
+    fallback_domain: Option<&str>,
+    by_key: &mut BTreeMap<String, ResolvedSlackBootstrap>,
+) {
+    if let Some(teams) = val.get("teams").and_then(Value::as_object) {
+        for (tid, item) in teams {
+            insert_candidate_from_object(item, Some(tid), fallback_domain, by_key);
+        }
+    }
+    if let Some(local_cfg) = val.get("localConfig_v2") {
+        if let Some(s) = local_cfg.as_str()
+            && let Ok(inner) = serde_json::from_str::<Value>(s)
+        {
+            extract_candidates_from_json_value(&inner, fallback_domain, by_key);
+        } else {
+            extract_candidates_from_json_value(local_cfg, fallback_domain, by_key);
+        }
+    }
+    if let Some(arr) = val.get("workspaces").and_then(Value::as_array) {
+        for item in arr {
+            insert_candidate_from_object(item, None, fallback_domain, by_key);
+        }
+    }
+    // Single workspace object (e.g. boot_data)
+    insert_candidate_from_object(val, None, fallback_domain, by_key);
+}
+
+/// Extract a balanced JSON `{ ... }` slice starting at `open_brace_idx`, respecting JSON strings.
+fn extract_balanced_json_object(s: &str, open_brace_idx: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_brace_idx).copied() != Some(b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut i = open_brace_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return s.get(open_brace_idx..=i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the innermost enclosing balanced `{ ... }` JSON object around byte offset `needle_pos`.
+fn extract_enclosing_json_object(s: &str, needle_pos: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut i = needle_pos;
+    let mut skipped_braces = 0usize;
+    let mut attempts = 0usize;
+    while i > 0 && attempts < 8 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => skipped_braces += 1,
+            b'{' => {
+                if skipped_braces > 0 {
+                    skipped_braces -= 1;
+                } else {
+                    attempts += 1;
+                    if let Some(slice) = extract_balanced_json_object(s, i)
+                        && slice.len() >= needle_pos - i
+                    {
+                        return Some(slice);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse one or more `(SlackDiscoveredWorkspace, xoxc)` entries from a Slack web page (HTML with
+/// embedded `<script>` `boot_data` / `localConfig_v2` / `"teams"` / `"api_token"` JSON objects)
+/// or a pure JSON bootstrap payload obtained using `Cookie: d=<xoxd>`.
 pub fn extract_xoxc_candidates_from_body(
     body: &str,
     fallback_domain: Option<&str>,
 ) -> Vec<ResolvedSlackBootstrap> {
     let mut by_key: BTreeMap<String, ResolvedSlackBootstrap> = BTreeMap::new();
 
-    // 1. Structured JSON (e.g. `{ "teams": { "T...": { "name": ..., "domain": ..., "token": "xoxc-..." } } }`
-    //    or `{ "workspaces": [ ... ] }`)
+    // 1. Pure JSON body
     if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(teams) = val.get("teams").and_then(Value::as_object) {
-            for (tid, item) in teams {
-                if let Some(tok) = item
-                    .get("token")
-                    .or_else(|| item.get("api_token"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| t.starts_with("xoxc-") && t.len() > 10)
-                {
-                    let domain = item
-                        .get("domain")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(normalize_slack_domain)
-                        .or_else(|| fallback_domain.map(normalize_slack_domain))
-                        .unwrap_or_else(|| format!("{}.slack.com", tid.to_ascii_lowercase()));
-                    let team_name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&domain)
-                        .to_owned();
-                    let url = item
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| Some(format!("https://{domain}/")));
-                    by_key.insert(
-                        domain.clone(),
-                        ResolvedSlackBootstrap {
-                            workspace: SlackDiscoveredWorkspace {
-                                team_id: tid.clone(),
-                                team_name,
-                                domain,
-                                url,
-                            },
-                            xoxc: tok.to_owned(),
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(arr) = val.get("workspaces").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(tok) = item
-                    .get("token")
-                    .or_else(|| item.get("api_token"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| t.starts_with("xoxc-") && t.len() > 10)
-                {
-                    let tid = item
-                        .get("team_id")
-                        .or_else(|| item.get("teamId"))
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("TUNKNOWN")
-                        .to_owned();
-                    let domain = item
-                        .get("domain")
-                        .and_then(Value::as_str)
-                        .map(normalize_slack_domain)
-                        .or_else(|| fallback_domain.map(normalize_slack_domain))
-                        .unwrap_or_else(|| format!("{}.slack.com", tid.to_ascii_lowercase()));
-                    let team_name = item
-                        .get("name")
-                        .or_else(|| item.get("team_name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(&domain)
-                        .to_owned();
-                    by_key.insert(
-                        domain.clone(),
-                        ResolvedSlackBootstrap {
-                            workspace: SlackDiscoveredWorkspace {
-                                team_id: tid,
-                                team_name,
-                                domain: domain.clone(),
-                                url: Some(format!("https://{domain}/")),
-                            },
-                            xoxc: tok.to_owned(),
-                        },
-                    );
-                }
-            }
-        }
+        extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
         if !by_key.is_empty() {
             return by_key.into_values().collect();
         }
     }
 
-    // 2. HTML / JS boot_data extraction (`"api_token":"xoxc-..."` or raw `xoxc-...` token)
+    // 2. HTML / JS embedded JSON objects (`boot_data = {...}`, `localConfig_v2`, `"teams": {...}`)
+    for marker in ["boot_data", "localConfig_v2", "\"teams\"", "\"workspaces\""] {
+        let mut search_from = 0usize;
+        while let Some(rel) = body[search_from..].find(marker) {
+            let pos = search_from + rel + marker.len();
+            search_from = pos;
+
+            // Look ahead a short distance for `{` or a JSON-encoded string `"{\"teams\":...}"`
+            let window_end = (pos + 64).min(body.len());
+            let mut cursor = pos;
+            while cursor < window_end && !body.is_char_boundary(cursor) {
+                cursor += 1;
+            }
+            let slice = &body[cursor..window_end];
+
+            let brace_rel = slice.find('{');
+            let quote_rel = slice.find('"');
+            let prefer_string = match (quote_rel, brace_rel) {
+                (Some(q), Some(b)) => q < b,
+                (Some(_), None) => true,
+                _ => false,
+            };
+
+            if prefer_string {
+                // Handle `JSON.parse("{\"teams\":...}")` / `localStorage.setItem('localConfig_v2', "{\"teams\":...}")`
+                if let Some(q) = quote_rel {
+                    let q_start = cursor + q;
+                    if let Some(escaped_lit) = extract_json_string_literal(body, q_start)
+                        && let Ok(unescaped) = serde_json::from_str::<String>(escaped_lit)
+                        && let Ok(val) = serde_json::from_str::<Value>(&unescaped)
+                    {
+                        extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
+                    }
+                }
+            } else if let Some(b) = brace_rel {
+                let brace_pos = cursor + b;
+                if let Some(obj_str) = extract_balanced_json_object(body, brace_pos)
+                    && let Ok(val) = serde_json::from_str::<Value>(obj_str)
+                {
+                    if marker == "\"teams\"" {
+                        if let Some(map) = val.as_object() {
+                            for (tid, item) in map {
+                                insert_candidate_from_object(
+                                    item,
+                                    Some(tid),
+                                    fallback_domain,
+                                    &mut by_key,
+                                );
+                            }
+                        }
+                    } else {
+                        extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Scan every `"api_token"/"token":"xoxc-..."` match in HTML/script and parse its enclosing `{...}`
+    for cap in API_TOKEN_FIELD_RE.captures_iter(body) {
+        if let Some(m) = cap.get(0)
+            && let Some(obj_str) = extract_enclosing_json_object(body, m.start())
+            && let Ok(val) = serde_json::from_str::<Value>(obj_str)
+        {
+            extract_candidates_from_json_value(&val, fallback_domain, &mut by_key);
+        }
+    }
+
+    if !by_key.is_empty() {
+        return by_key.into_values().collect();
+    }
+
+    // 4. Last-resort single-token regex extraction (e.g. non-JSON JS object literal)
     let token = API_TOKEN_FIELD_RE
         .captures(body)
         .and_then(|c| c.get(1))
@@ -717,12 +1003,33 @@ pub fn extract_xoxc_candidates_from_body(
                     domain: domain.clone(),
                     url: Some(format!("https://{domain}/")),
                 },
-                xoxc,
+                xoxc: Zeroizing::new(xoxc),
             },
         );
     }
 
     by_key.into_values().collect()
+}
+
+fn extract_json_string_literal(s: &str, open_quote_idx: usize) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_quote_idx).copied() != Some(b'"') {
+        return None;
+    }
+    let mut escape = false;
+    let mut i = open_quote_idx + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b == b'"' {
+            return s.get(open_quote_idx..=i);
+        }
+        i += 1;
+    }
+    None
 }
 
 pub fn normalize_slack_domain(raw: &str) -> String {
@@ -743,7 +1050,8 @@ pub fn normalize_slack_domain(raw: &str) -> String {
 
 /// Exchange an extracted Chrome `d` cookie (`xoxd-...`) for a workspace `xoxc-...` browser token.
 ///
-/// - Never logs or returns raw tokens on multi-workspace selection.
+/// - Sends `Cookie: d=<wire-encoded-xoxd>` preserving percent-encoding (`%2F`, `%2B`, `%3D`).
+/// - Returns resolved candidates in memory on `SelectWorkspace` so callers do not re-fetch N times.
 /// - Supports `web_base_override` (e.g. `http://127.0.0.1:<port>`) for local mock E2E testing.
 pub async fn bootstrap_xoxc_from_xoxd(
     raw_xoxd: &str,
@@ -751,13 +1059,12 @@ pub async fn bootstrap_xoxc_from_xoxd(
     discovered_domains: &[String],
     web_base_override: Option<&str>,
 ) -> Result<SlackXoxcBootstrapOutcome, CoreError> {
-    let xoxd = decode_d_cookie_value(raw_xoxd);
-    if !xoxd.starts_with("xoxd-") || xoxd.len() <= 5 {
-        return Err(CoreError::validation(
+    let wire_xoxd = Zeroizing::new(normalize_d_cookie_for_wire(raw_xoxd).map_err(|_| {
+        CoreError::validation(
             "chrome_slack_cookie_missing",
             "No valid Slack session cookie (d=xoxd-...) was found in Chrome. Sign in to Slack in Chrome first or paste tokens manually.",
-        ));
-    }
+        )
+    })?);
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -809,7 +1116,7 @@ pub async fn bootstrap_xoxc_from_xoxd(
     for (url, dom_hint) in targets {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_USER_AGENT));
-        if let Ok(ck) = HeaderValue::from_str(&format!("d={xoxd}")) {
+        if let Ok(ck) = HeaderValue::from_str(&format!("d={}", wire_xoxd.as_str())) {
             headers.insert(COOKIE, ck);
         }
         let Ok(resp) = http.get(&url).headers(headers).send().await else {
@@ -828,7 +1135,6 @@ pub async fn bootstrap_xoxc_from_xoxd(
         for cand in extract_xoxc_candidates_from_body(&body, fallback_dom) {
             all_candidates.insert(cand.workspace.domain.clone(), cand);
         }
-        // If the user requested a specific workspace and we already matched it, stop probing.
         if let Some(hint) = workspace_domain_hint.map(normalize_slack_domain)
             && let Some(found) = all_candidates.get(&hint)
         {
@@ -870,9 +1176,13 @@ pub async fn bootstrap_xoxc_from_xoxd(
         1 => Ok(SlackXoxcBootstrapOutcome::Resolved(
             list.into_iter().next().unwrap(),
         )),
-        _ => Ok(SlackXoxcBootstrapOutcome::SelectWorkspace(
-            list.into_iter().map(|c| c.workspace).collect(),
-        )),
+        _ => {
+            let workspaces = list.iter().map(|c| c.workspace.clone()).collect();
+            Ok(SlackXoxcBootstrapOutcome::SelectWorkspace {
+                workspaces,
+                candidates: list,
+            })
+        }
     }
 }
 
@@ -881,7 +1191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credential_validation_rejects_bad_tokens_without_echoing_secret() {
+    fn credential_validation_preserves_percent_encoded_d_cookie_and_redacts_debug() {
         let bad = validate_slack_credentials("xoxb-leak-me-12345", "xoxd-validcookie123");
         let err = bad.unwrap_err();
         assert_eq!(err.code(), "invalid_slack_credentials");
@@ -892,33 +1202,57 @@ mod tests {
         assert_eq!(err2.code(), "invalid_slack_credentials");
         assert!(!err2.message().contains("bad;cookie"));
 
-        let ok = validate_slack_credentials("xoxc-123456-abcdef", "xoxd%2D987654%2Fxyz").unwrap();
-        assert_eq!(ok.xoxc, "xoxc-123456-abcdef");
-        assert_eq!(ok.xoxd, "xoxd-987654/xyz");
+        // Percent-encoded wire cookie preserves %2F, %2B, %3D while normalizing xoxd%2D -> xoxd-
+        let ok = validate_slack_credentials("xoxc-123456-abcdef", "xoxd%2D987654%2Fxyz%2B123%3D")
+            .unwrap();
+        assert_eq!(ok.xoxc.as_str(), "xoxc-123456-abcdef");
+        assert_eq!(ok.xoxd.as_str(), "xoxd-987654%2Fxyz%2B123%3D");
+
+        // Raw pasted cookie with '/', '+', '=' is percent-encoded for the wire header
+        let raw_pasted =
+            validate_slack_credentials("xoxc-123456-abcdef", "xoxd-987654/xyz+123=").unwrap();
+        assert_eq!(raw_pasted.xoxd.as_str(), "xoxd-987654%2Fxyz%2B123%3D");
+
         let dbg = format!("{ok:?}");
         assert!(!dbg.contains("123456"));
         assert!(!dbg.contains("987654"));
     }
 
     #[test]
-    fn extracts_single_and_multi_workspace_xoxc_candidates() {
-        let html = r#"<script>var boot_data = {"api_token":"xoxc-1111111111-2222222222","team_id":"T01234567","team_name":"Acme Corp","team_domain":"acme"};</script>"#;
-        let single = extract_xoxc_candidates_from_body(html, None);
+    fn extracts_single_and_multi_workspace_xoxc_from_realistic_html_and_json() {
+        let single_html = r#"<!doctype html><html><head><script>
+            window.boot_data = {"api_token":"xoxc-1111111111-2222222222","team_id":"T01234567","team_name":"Acme Corp","team_domain":"acme"};
+        </script></head><body></body></html>"#;
+        let single = extract_xoxc_candidates_from_body(single_html, None);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].workspace.team_id, "T01234567");
         assert_eq!(single[0].workspace.team_name, "Acme Corp");
         assert_eq!(single[0].workspace.domain, "acme.slack.com");
-        assert_eq!(single[0].xoxc, "xoxc-1111111111-2222222222");
+        assert_eq!(single[0].xoxc.as_str(), "xoxc-1111111111-2222222222");
 
-        let multi_json = r#"{"teams":{"T11111111":{"name":"Alpha","domain":"alpha","token":"xoxc-alpha-token-123456"},"T22222222":{"name":"Beta","domain":"beta","token":"xoxc-beta-token-987654"}}}"#;
-        let multi = extract_xoxc_candidates_from_body(multi_json, None);
+        // Realistic multi-workspace HTML page with embedded localConfig_v2 JSON
+        let multi_html = r#"<!doctype html><html><head><title>Slack</title></head><body>
+        <script type="text/javascript">
+            var TS = { boot_data: {"version": 2} };
+            var localConfig_v2 = {"teams":{"T11111111":{"id":"T11111111","name":"Alpha Org","domain":"alpha","token":"xoxc-alpha-token-123456"},"T22222222":{"id":"T22222222","name":"Beta Labs","domain":"beta","api_token":"xoxc-beta-token-987654"}}};
+        </script></body></html>"#;
+        let multi = extract_xoxc_candidates_from_body(multi_html, Some("app.slack.com"));
         assert_eq!(multi.len(), 2);
         assert_eq!(multi[0].workspace.domain, "alpha.slack.com");
+        assert_eq!(multi[0].xoxc.as_str(), "xoxc-alpha-token-123456");
         assert_eq!(multi[1].workspace.domain, "beta.slack.com");
+        assert_eq!(multi[1].xoxc.as_str(), "xoxc-beta-token-987654");
+
+        // Escaped JSON.parse string inside HTML script
+        let escaped_html = r#"<html><script>localStorage.setItem('localConfig_v2', "{\"teams\":{\"T33333333\":{\"name\":\"Gamma\",\"domain\":\"gamma\",\"token\":\"xoxc-gamma-token-333333\"},\"T44444444\":{\"name\":\"Delta\",\"domain\":\"delta\",\"token\":\"xoxc-delta-token-444444\"}}}");</script></html>"#;
+        let escaped = extract_xoxc_candidates_from_body(escaped_html, None);
+        assert_eq!(escaped.len(), 2);
+        assert_eq!(escaped[0].workspace.domain, "delta.slack.com");
+        assert_eq!(escaped[1].workspace.domain, "gamma.slack.com");
     }
 
     #[test]
-    fn classifies_expired_session_error_codes() {
+    fn classifies_expired_session_error_codes_including_enterprise_codes() {
         for code in [
             "invalid_auth",
             "token_revoked",
@@ -926,8 +1260,18 @@ mod tests {
             "account_inactive",
             "not_authed",
             "ekm_access_denied",
+            "org_login_required",
+            "user_disabled",
+            "team_access_not_granted",
         ] {
-            assert!(is_slack_session_expired_code(code));
+            assert!(
+                is_slack_session_expired_code(code),
+                "expected expired: {code}"
+            );
+            assert!(
+                is_slack_session_expired_message(&format!("Slack error ({code})")),
+                "expected expired message: {code}"
+            );
         }
         assert!(!is_slack_session_expired_code("channel_not_found"));
     }

@@ -232,16 +232,16 @@ impl PluginEventPoller {
             .get("event_cursor")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let is_scoped_personal_connector = matches!(
+            plugin_key,
+            "whatsapp" | "signal" | botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
+        );
         let cursor_arg: Value = match current_cursor.as_deref() {
-            Some(s)
-                if plugin_key == "whatsapp"
-                    || plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY =>
-            {
-                s.trim()
-                    .parse::<u64>()
-                    .map(|n| Value::Number(n.into()))
-                    .unwrap_or(Value::Null)
-            }
+            Some(s) if is_scoped_personal_connector => s
+                .trim()
+                .parse::<u64>()
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or(Value::Null),
             Some(s) if s.trim_start().starts_with('{') => {
                 serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.to_owned()))
             }
@@ -263,9 +263,7 @@ impl PluginEventPoller {
             .map(|s| s.trim().to_ascii_lowercase());
         let authoritative_account_key = plugin_account_key(&connection_id.to_string());
 
-        let poll_args = if plugin_key == "whatsapp"
-            || plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY
-        {
+        let poll_args = if is_scoped_personal_connector {
             json!({
                 "cursor": cursor_arg,
                 "waitSeconds": wait_seconds.min(20),
@@ -292,10 +290,7 @@ impl PluginEventPoller {
                         .or_else(|| batch_val.get("reason"))
                         .and_then(Value::as_str)
                         .unwrap_or("invalid_auth");
-                    return Err(CoreError::unauthorized(
-                        "slack_session_expired",
-                        format!("Slack session expired ({reason}). Reconnect in Plugin Settings."),
-                    ));
+                    return Err(CoreError::unauthorized("slack_session_expired", reason));
                 }
                 let mut parsed: PluginEventBatch =
                     serde_json::from_value(batch_val).map_err(|e| {
@@ -330,9 +325,7 @@ impl PluginEventPoller {
 
         // Load enabled event routines with their latest subscription revision creation timestamp
         // (for Spec 005.5 / Spec 010.5 pre-subscription backlog watermark filtering).
-        // Fail closed for personal-account connectors (WhatsApp / Slack) when `ownerUserId` is missing.
-        let is_scoped_personal_connector = plugin_key == "whatsapp"
-            || plugin_key == botseat_core::plugin_triggers::SLACK_STEALTH_PLUGIN_KEY;
+        // Fail closed for personal-account connectors (WhatsApp / Signal / Slack) when `ownerUserId` is missing.
         let routine_rows = if is_scoped_personal_connector && conn_owner.is_none() {
             Vec::new()
         } else {
