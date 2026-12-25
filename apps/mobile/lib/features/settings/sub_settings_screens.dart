@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:botseat_mobile/bridge/api.dart' as ffi;
@@ -47,6 +48,27 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
   bool _routineResults = true;
   bool _mentions = true;
   bool _quietHours = false;
+  String? _error;
+
+  Future<void> _persistPrefs(
+    AppController controller, {
+    bool? enabled,
+    bool? approvals,
+    bool? mentionsOnly,
+  }) async {
+    final live = LiveBackendService.maybeOf(controller);
+    if (!controller.isLive || live == null) return;
+    setState(() => _error = null);
+    try {
+      await live.pushAndShare.updatePreferences(
+        enabled: enabled,
+        approvals: approvals,
+        mentionsOnly: mentionsOnly,
+      );
+    } catch (err) {
+      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -58,6 +80,7 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
       key: const ValueKey<String>('notifications-screen'),
       title: s.tr('通知', 'Notifications'),
       children: <Widget>[
+        if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
         GroupedSection(
           footer: s.tr('后台到达的消息只推送通知，不会震动。', 'Background arrivals only post a notification and never vibrate.'),
           children: <Widget>[
@@ -68,11 +91,17 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               trailing: CapsuleToggle(
                 key: const ValueKey<String>('notifications-master'),
                 value: master,
-                onChanged: (v) {
+                onChanged: (v) async {
+                  final prev = controller.settings.botNotifications;
                   controller.updateSettings((c) => c.copyWith(botNotifications: v));
                   final live = LiveBackendService.maybeOf(controller);
                   if (controller.isLive && live != null) {
-                    unawaited(live.pushAndShare.updatePreferences(enabled: v));
+                    try {
+                      await live.pushAndShare.updatePreferences(enabled: v);
+                    } catch (err) {
+                      controller.updateSettings((c) => c.copyWith(botNotifications: prev));
+                      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+                    }
                   }
                 },
               ),
@@ -83,15 +112,17 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
                 title: s.tr('设备推送令牌', 'Device Push Registration'),
                 subtitle: LiveBackendService.maybeOf(controller)?.pushAndShare.lastRegistration != null
                     ? s.tr('已向服务端注册（APNs / FCM）', 'Registered with server (APNs / FCM)')
-                    : s.tr('点击重新同步本机推送令牌', 'Tap to sync device push token'),
-                onTap: () {
+                    : s.tr('点击请求权限并同步本机推送令牌', 'Tap to request permission & sync push token'),
+                onTap: () async {
                   final live = LiveBackendService.maybeOf(controller);
                   final scope = controller.activeSpace?.id ?? '';
                   if (live != null && scope.length == 64) {
-                    unawaited(live.pushAndShare.syncNativePushToken(
+                    await live.pushAndShare.requestPushPermission();
+                    await live.pushAndShare.syncNativePushToken(
                       installationId: live.installationId,
                       notificationScope: scope,
-                    ));
+                    );
+                    if (mounted) setState(() {});
                   }
                 },
               ),
@@ -104,7 +135,15 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
               icon: BotSeatIcons.hand,
               title: s.needsMe,
               subtitle: s.tr('待批准、待决策、待验收与待办', 'Approvals, decisions, reviews and to-dos'),
-              trailing: CapsuleToggle(value: master && _needsMe, onChanged: master ? (v) => setState(() => _needsMe = v) : null),
+              trailing: CapsuleToggle(
+                value: master && _needsMe,
+                onChanged: master
+                    ? (v) {
+                        setState(() => _needsMe = v);
+                        unawaited(_persistPrefs(controller, approvals: v));
+                      }
+                    : null,
+              ),
             ),
             GroupedRow(
               icon: BotSeatIcons.clock,
@@ -117,7 +156,15 @@ class _NotificationSettingsScreenState extends State<NotificationSettingsScreen>
             GroupedRow(
               icon: BotSeatIcons.message,
               title: s.tr('群聊中被提及', 'Mentions in groups'),
-              trailing: CapsuleToggle(value: master && _mentions, onChanged: master ? (v) => setState(() => _mentions = v) : null),
+              trailing: CapsuleToggle(
+                value: master && _mentions,
+                onChanged: master
+                    ? (v) {
+                        setState(() => _mentions = v);
+                        unawaited(_persistPrefs(controller, mentionsOnly: v));
+                      }
+                    : null,
+              ),
             ),
           ],
         ),
@@ -170,11 +217,30 @@ class TimezoneSettingsScreen extends StatefulWidget {
 
 class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
   final TextEditingController _query = TextEditingController();
+  String? _error;
 
   @override
   void dispose() {
     _query.dispose();
     super.dispose();
+  }
+
+  Future<void> _selectZone(AppController controller, TimeZoneOption z) async {
+    final prevId = controller.settings.timeZoneId;
+    final prevLabel = controller.settings.timeZoneLabel;
+    controller.updateSettings((c) => c.copyWith(timeZoneId: z.id, timeZoneLabel: z.label));
+    setState(() => _error = null);
+    if (!controller.isLive) return;
+    try {
+      await ffi.apiRequest(
+        method: 'PATCH',
+        apiPath: '/api/v0/time-zone',
+        bodyJson: jsonEncode(<String, Object?>{'timeZone': z.id}),
+      );
+    } catch (err) {
+      controller.updateSettings((c) => c.copyWith(timeZoneId: prevId, timeZoneLabel: prevLabel));
+      if (mounted) setState(() => _error = FfiSignInDelegate.formatMobileError(err));
+    }
   }
 
   @override
@@ -199,6 +265,7 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
           placeholder: s.tr('搜索城市或时区', 'Search city or zone'),
           onChanged: (_) => setState(() {}),
         ),
+        if (_error != null) ShellNotice(tone: NoticeTone.danger, message: _error!),
         GroupedSection(
           footer: s.tr('用于定时任务和时间显示。', 'Used for routines and timestamps.'),
           children: <Widget>[
@@ -208,7 +275,7 @@ class _TimezoneSettingsScreenState extends State<TimezoneSettingsScreen> {
                 title: s.text(z.label),
                 subtitle: '${z.id} · ${z.offset}',
                 trailing: z.id == controller.settings.timeZoneId ? Icon(BotSeatIcons.check, size: 18, color: p.link) : null,
-                onTap: () => controller.updateSettings((c) => c.copyWith(timeZoneId: z.id, timeZoneLabel: z.label)),
+                onTap: () => unawaited(_selectZone(controller, z)),
               ),
           ],
         ),
@@ -229,18 +296,12 @@ class NetworkSettingsScreen extends StatefulWidget {
   State<NetworkSettingsScreen> createState() => _NetworkSettingsScreenState();
 }
 
-class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> with WidgetsBindingObserver {
+class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> {
   ffi_egress.EgressStatusSnapshot? _egress;
   StreamSubscription<ffi_egress.EgressStatusSnapshot>? _sub;
   bool _busy = false;
   String? _error;
   bool _bound = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-  }
 
   @override
   void didChangeDependencies() {
@@ -278,19 +339,7 @@ class _NetworkSettingsScreenState extends State<NetworkSettingsScreen> with Widg
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final controller = AppScope.maybeOf(context);
-    if (controller == null || !controller.isLive) return;
-    if (state == AppLifecycleState.resumed) {
-      unawaited(ffi.egressNotifyLifecycle(isForeground: true));
-    } else if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
-      unawaited(ffi.egressNotifyLifecycle(isForeground: false));
-    }
-  }
-
-  @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
     unawaited(_sub?.cancel());
     super.dispose();
   }

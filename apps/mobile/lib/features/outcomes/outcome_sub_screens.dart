@@ -99,21 +99,22 @@ class _NewOutcomeScreenState extends State<NewOutcomeScreen> {
                 ),
               ),
             ),
-            GroupedRow(
-              title: _attachment ?? s.tr('附加文件（可选）', 'Attach file (optional)'),
-              icon: BotSeatIcons.clip,
-              trailing: _attachment == null
-                  ? ChipPill(
-                      label: s.tr('添加示例附件', 'Add sample'),
-                      selected: false,
-                      onTap: () => setState(() => _attachment = 'SSO-Quotes-2026.pdf'),
-                    )
-                  : ChipPill(
-                      label: s.tr('移除', 'Remove'),
-                      selected: false,
-                      onTap: () => setState(() => _attachment = null),
-                    ),
-            ),
+            if (!app.isLive)
+              GroupedRow(
+                title: _attachment ?? s.tr('附加文件（可选）', 'Attach file (optional)'),
+                icon: BotSeatIcons.clip,
+                trailing: _attachment == null
+                    ? ChipPill(
+                        label: s.tr('添加示例附件', 'Add sample'),
+                        selected: false,
+                        onTap: () => setState(() => _attachment = 'SSO-Quotes-2026.pdf'),
+                      )
+                    : ChipPill(
+                        label: s.tr('移除', 'Remove'),
+                        selected: false,
+                        onTap: () => setState(() => _attachment = null),
+                      ),
+              ),
           ],
         ),
         if (_error != null)
@@ -382,7 +383,12 @@ class _OutcomeDetailScreenState extends State<OutcomeDetailScreen> {
                           : ChipPill(
                               label: s.tr('采纳', 'Adopt'),
                               selected: false,
-                              onTap: () => store.adoptEvidence(o.id, ev.id),
+                              onTap: _busy
+                                  ? null
+                                  : () => _runAction(
+                                        () => store.adoptEvidence(o.id, ev.id),
+                                        (live) => live.outcomes.adoptPrereview(store, o.id, ev.id),
+                                      ),
                             ),
                     ),
                 ],
@@ -940,6 +946,14 @@ class _EnterpriseCollabScreenState extends State<EnterpriseCollabScreen> {
               ),
           ],
           children: <Widget>[
+            if (app.isLive)
+              ShellNotice(
+                tone: NoticeTone.info,
+                message: s.tr(
+                  '企业委派与角色模板尚未接入实时企业 Hub，当前页面仅用于本地预览。',
+                  'Enterprise delegation & role template sync are not yet connected to a live Hub (local preview only).',
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
               child: GlassSegmentedControl<int>(

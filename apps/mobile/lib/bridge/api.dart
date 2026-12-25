@@ -98,6 +98,15 @@ Future<String> apiRequest({required String method, required String apiPath, Stri
 Future<Uint8List> apiGetBytes({required String apiPath}) =>
     RustLib.instance.api.crateApiApiGetBytes(apiPath: apiPath);
 
+/// Stream a local file to `POST /api/v0/assets` and return its content-addressed `LocalAttachmentRef`.
+Future<LocalAttachmentRef> uploadAssetFile(
+        {required String filePath, required String fileName, required String mimeType}) =>
+    RustLib.instance.api
+        .crateApiUploadAssetFile(filePath: filePath, fileName: fileName, mimeType: mimeType);
+
+/// Return a strictly monotonic persisted notification presence sequence for the active space.
+Future<PlatformInt64> nextPresenceSeq() => RustLib.instance.api.crateApiNextPresenceSeq();
+
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).
 Future<void> guardEnterpriseWritePath({required String httpMethod, required String apiPath}) =>
     RustLib.instance.api.crateApiGuardEnterpriseWritePath(httpMethod: httpMethod, apiPath: apiPath);

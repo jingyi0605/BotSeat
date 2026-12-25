@@ -68,7 +68,7 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
     if (targetId == null || targetId.isEmpty || _sending) return;
     final payload = _payload ?? const SharedPayload();
     final composed = payload.toComposedMessage(extraNote: _noteCtrl.text);
-    if (composed.trim().isEmpty) return;
+    if (composed.trim().isEmpty && payload.files.isEmpty) return;
 
     setState(() {
       _sending = true;
@@ -77,10 +77,27 @@ class _ShareTargetScreenState extends State<ShareTargetScreen> {
     final live = LiveBackendService.maybeOf(controller);
     try {
       if (controller.isLive && live != null) {
-        await live.sendLiveMessage(channelId: targetId, text: composed);
-        await live.pushAndShare.clearPendingSharePayload();
+        await live.pushAndShare.deliverSharedPayload(
+          channelId: targetId,
+          payload: payload,
+          extraNote: _noteCtrl.text,
+          defaultSend: ({required channelId, required text, required attachmentRefs}) async {
+            final entry = await live.sendLiveMessage(
+              channelId: channelId,
+              text: text,
+              attachmentRefs: attachmentRefs,
+              rethrowOnError: true,
+            );
+            if (entry == null) {
+              throw StateError('Failed to send shared message');
+            }
+          },
+        );
       } else {
-        controller.sendMessage(targetId, composed);
+        final fallbackText = composed.trim().isNotEmpty
+            ? composed
+            : payload.files.map((f) => f.name).join(', ');
+        controller.sendMessage(targetId, fallbackText);
       }
       if (!mounted) return;
       playHaptic(HapticEffect.success);

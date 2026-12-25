@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter/widgets.dart';
@@ -37,6 +38,12 @@ import 'app_routes.dart';
 /// Central route generator mapping every [AppRoutes] path to its Liquid Glass
 /// screen using [SpatialDepthPageRoute] or [SymmetricDrawerPageRoute].
 abstract final class AppRouter {
+  /// Test override for [kDebugMode] when verifying release-mode route gating.
+  @visibleForTesting
+  static bool? debugModeOverride;
+
+  static bool get isStage1HarnessAllowed => debugModeOverride ?? kDebugMode;
+
   static Route<dynamic> onGenerateRoute(RouteSettings settings) {
     final name = settings.name ?? AppRoutes.directory;
     final match = AppRoutes.match(name);
@@ -261,6 +268,12 @@ abstract final class AppRouter {
         );
 
       case AppRoutes.stage1Harness:
+        if (!isStage1HarnessAllowed) {
+          return SpatialDepthPageRoute<void>(
+            settings: settings,
+            builder: (_) => const DirectoryScreen(),
+          );
+        }
         return SpatialDepthPageRoute<void>(
           settings: settings,
           builder: (_) => const MaterialApp(

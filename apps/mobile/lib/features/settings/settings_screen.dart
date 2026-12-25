@@ -1,9 +1,15 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:botseat_mobile/bridge/api.dart' as ffi;
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/features/settings/shell_kit.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
+import 'package:botseat_mobile/router/app_router.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 /// Settings root (`/settings`, mockup 02-settings.html).
@@ -20,6 +26,7 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final TextEditingController _query = TextEditingController();
   bool _searching = false;
+  String? _actionError;
 
   @override
   void dispose() {
@@ -154,16 +161,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         (
-          s.tr('实时语音', 'Realtime voice'),
-          GroupedRow(
-            key: const ValueKey<String>('settings-realtime-voice'),
-            icon: BotSeatIcons.wave,
-            title: s.tr('实时语音', 'Realtime voice'),
-            showChevron: true,
-            onTap: () => _showServerFeature(context, _ServerFeature.realtimeVoice),
-          ),
-        ),
-        (
           s.tr('网页搜索与抓取', 'Web search & fetch'),
           GroupedRow(
             key: const ValueKey<String>('settings-web-search'),
@@ -175,6 +172,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       ],
+      // Enterprise keeps VAD/PTT voice preferences visible; custom voice model/key
+      // selection is hidden inside the sheet (requirements §9.1).
+      (
+        s.tr('实时语音', 'Realtime voice'),
+        GroupedRow(
+          key: const ValueKey<String>('settings-realtime-voice'),
+          icon: BotSeatIcons.wave,
+          title: s.tr('实时语音', 'Realtime voice'),
+          subtitle: enterprise ? s.tr('语音触发与交互偏好', 'VAD & push-to-talk preferences') : null,
+          showChevron: true,
+          onTap: () => _showServerFeature(context, _ServerFeature.realtimeVoice),
+        ),
+      ),
       tokenRow,
     ];
 
@@ -211,7 +221,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             key: const ValueKey<String>('settings-bot-notifications-toggle'),
             value: settings.botNotifications,
             semanticLabel: s.tr('机器人通知', 'Bot notifications'),
-            onChanged: (v) => controller.updateSettings((c) => c.copyWith(botNotifications: v)),
+            onChanged: (v) => unawaited(_toggleBotNotifications(controller, v)),
           ),
         ),
       ),
@@ -242,7 +252,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           trailing: CapsuleToggle(
             value: settings.networkSharing,
             semanticLabel: s.tr('网络共享', 'Network sharing'),
-            onChanged: (v) => controller.updateSettings((c) => c.copyWith(networkSharing: v)),
+            onChanged: (v) => unawaited(_toggleNetworkSharing(controller, v)),
           ),
           onTap: () => _push(AppRoutes.settingsNetwork),
         ),
@@ -299,17 +309,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ];
 
     final developer = <(String, Widget)>[
-      (
-        'Stage 1 FFI Debug Harness',
-        GroupedRow(
-          key: const ValueKey<String>('settings-stage1-harness'),
-          icon: BotSeatIcons.code,
-          title: 'Stage 1 FFI Debug Harness',
-          subtitle: s.tr('Rust Core 桥接调试工具', 'Rust Core bridge diagnostics'),
-          showChevron: true,
-          onTap: () => _push(AppRoutes.stage1Harness),
+      if (AppRouter.isStage1HarnessAllowed)
+        (
+          'Stage 1 FFI Debug Harness',
+          GroupedRow(
+            key: const ValueKey<String>('settings-stage1-harness'),
+            icon: BotSeatIcons.code,
+            title: 'Stage 1 FFI Debug Harness',
+            subtitle: s.tr('Rust Core 桥接调试工具', 'Rust Core bridge diagnostics'),
+            showChevron: true,
+            onTap: () => _push(AppRoutes.stage1Harness),
+          ),
         ),
-      ),
     ];
 
     return ShellPage(
@@ -339,6 +350,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onChanged: (_) => setState(() {}),
             ),
           ),
+        if (_actionError != null)
+          ShellNotice(tone: NoticeTone.danger, message: _actionError!),
         if (controller.enterpriseFailClosed)
           ShellNotice(
             key: const ValueKey<String>('settings-fail-closed'),
@@ -392,6 +405,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Future<void> _toggleBotNotifications(AppController controller, bool enabled) async {
+    final prev = controller.settings.botNotifications;
+    controller.updateSettings((c) => c.copyWith(botNotifications: enabled));
+    setState(() => _actionError = null);
+    final live = LiveBackendService.maybeOf(controller);
+    if (!controller.isLive || live == null) return;
+    try {
+      await live.pushAndShare.updatePreferences(enabled: enabled);
+    } catch (err) {
+      controller.updateSettings((c) => c.copyWith(botNotifications: prev));
+      if (mounted) setState(() => _actionError = FfiSignInDelegate.formatMobileError(err));
+    }
+  }
+
+  Future<void> _toggleNetworkSharing(AppController controller, bool enabled) async {
+    final prev = controller.settings.networkSharing;
+    if (!controller.isLive) {
+      controller.updateSettings((c) => c.copyWith(networkSharing: enabled));
+      return;
+    }
+    setState(() => _actionError = null);
+    try {
+      final label = !kIsWeb && Platform.isIOS
+          ? 'BotSeat iOS'
+          : (!kIsWeb && Platform.isAndroid ? 'BotSeat Android' : 'BotSeat Mobile');
+      final snap = await ffi.egressSetEnabled(enabled: enabled, deviceLabel: label);
+      controller.updateSettings((c) => c.copyWith(networkSharing: snap.enabled));
+    } catch (err) {
+      controller.updateSettings((c) => c.copyWith(networkSharing: prev));
+      if (mounted) setState(() => _actionError = FfiSignInDelegate.formatMobileError(err));
+    }
+  }
+
   Future<void> _signOut(BuildContext context, AppController controller) async {
     final s = S.of(context);
     final ok = await showShellConfirmSheet(
@@ -402,7 +448,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       confirmLabel: s.signOut,
     );
     if (!ok || !mounted) return;
-    controller.signOut();
+    final live = LiveBackendService.maybeOf(controller);
+    if (controller.isLive && live != null) {
+      await live.signOutActive();
+    } else {
+      controller.signOut();
+    }
     if (!context.mounted) return;
     Navigator.of(context).pushNamedAndRemoveUntil(AppRoutes.login, (_) => false);
   }
@@ -797,20 +848,38 @@ class _ServerFeatureSheetState extends State<_ServerFeatureSheet> {
           ],
         );
       case _ServerFeature.realtimeVoice:
+        final enterprise = controller.isEnterprise;
         final voices = <String>['OpenAI Realtime', 'Gemini Live', s.tr('系统语音', 'System voice')];
         if (_provider.isEmpty) _provider = voices.first;
         return ShellSheetBody(
           title: s.tr('实时语音', 'Realtime voice'),
-          subtitle: s.tr('通话与按住说话使用的语音模型', 'Voice model for calls and push-to-talk'),
+          subtitle: enterprise
+              ? s.tr('企业空间由 Hub 统一管理语音模型，此处仅调整交互偏好', 'Voice models are managed by Hub; adjust interaction preferences here')
+              : s.tr('通话与按住说话使用的语音模型与交互偏好', 'Voice model and interaction preferences for calls'),
           children: <Widget>[
-            GroupedSection(children: <Widget>[
-              for (final v in voices)
+            GroupedSection(
+              header: s.tr('语音交互偏好', 'Interaction'),
+              children: <Widget>[
                 GroupedRow(
-                  title: v,
-                  trailing: v == _provider ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link) : null,
-                  onTap: () => setState(() => _provider = v),
+                  title: s.tr('自动语音检测（VAD）', 'Automatic voice detection (VAD)'),
+                  subtitle: s.tr('关闭时改用按住说话（PTT）', 'Disable to default to Push-to-Talk'),
+                  trailing: CapsuleToggle(value: _enabled, onChanged: (v) => setState(() => _enabled = v)),
                 ),
-            ]),
+              ],
+            ),
+            if (!enterprise)
+              GroupedSection(
+                key: const ValueKey<String>('realtime-voice-model-section'),
+                header: s.tr('语音模型', 'Voice model'),
+                children: <Widget>[
+                  for (final v in voices)
+                    GroupedRow(
+                      title: v,
+                      trailing: v == _provider ? Icon(BotSeatIcons.check, size: 18, color: BotSeatTheme.of(context).palette.link) : null,
+                      onTap: () => setState(() => _provider = v),
+                    ),
+                ],
+              ),
           ],
         );
       case _ServerFeature.webSearch:

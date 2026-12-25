@@ -297,6 +297,8 @@ class LivePluginsGateway {
   }
 
   /// Tests tool connectivity (`POST /api/v0/plugin-connections/{id}/test`).
+  /// Requires an explicit positive indicator (`ok == true`, `success == true`,
+  /// or `status` in `ok`/`connected`/`healthy`) rather than treating `{}` as ok.
   Future<PluginToolTestResult> testConnection(String connectionId) async {
     final raw = await ffi.apiRequest(
       method: 'POST',
@@ -305,11 +307,16 @@ class LivePluginsGateway {
     );
     final decoded = jsonDecode(raw);
     if (decoded is Map) {
-      final ok = decoded['ok'] != false && decoded['status']?.toString() != 'error';
-      final msg = (decoded['message'] ?? decoded['summary'] ?? (ok ? 'OK' : 'Failed')).toString();
+      final status = decoded['status']?.toString().toLowerCase();
+      final ok = decoded['ok'] == true ||
+          decoded['success'] == true ||
+          status == 'ok' ||
+          status == 'connected' ||
+          status == 'healthy';
+      final msg = (decoded['message'] ?? decoded['summary'] ?? decoded['error'] ?? (ok ? 'OK' : 'Test did not report success')).toString();
       return PluginToolTestResult(ok: ok, message: msg);
     }
-    return const PluginToolTestResult(ok: true, message: 'OK');
+    return const PluginToolTestResult(ok: false, message: 'Unexpected test response');
   }
 
   Future<void> disconnectConnection(String connectionId) async {

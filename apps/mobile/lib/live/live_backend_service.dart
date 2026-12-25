@@ -486,18 +486,22 @@ class LiveBackendService extends ChangeNotifier {
   Future<ffi_types.OutboxMessageEntry?> sendLiveMessage({
     required String channelId,
     required String text,
+    List<ffi_types.LocalAttachmentRef> attachmentRefs = const <ffi_types.LocalAttachmentRef>[],
     String? replyToMessageId,
     bool offlineOnly = false,
+    bool rethrowOnError = false,
   }) async {
     final trimmed = text.trim();
-    if (trimmed.isEmpty) return null;
-    controller.sendMessage(channelId, trimmed);
+    if (trimmed.isEmpty && attachmentRefs.isEmpty) return null;
+    if (trimmed.isNotEmpty) {
+      controller.sendMessage(channelId, trimmed);
+    }
     try {
       final entry = await ffi.sendMessageOptimistic(
         req: ffi_types.SendMessageRequest(
           channelId: channelId,
           content: trimmed,
-          attachmentRefs: const <ffi_types.LocalAttachmentRef>[],
+          attachmentRefs: attachmentRefs,
           replyToMessageId: replyToMessageId,
         ),
         attemptImmediateSend: !offlineOnly,
@@ -512,6 +516,7 @@ class LiveBackendService extends ChangeNotifier {
       debugPrint('[LiveBackendService] sendLiveMessage failed: $err');
       await syncOutboxFromCore();
       notifyListeners();
+      if (rethrowOnError) rethrow;
       return null;
     }
   }

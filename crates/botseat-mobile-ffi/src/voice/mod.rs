@@ -10,14 +10,16 @@
 //!   48kHz mono 20ms uplink / 24kHz mono 20ms downlink, Opus payload `<= 1275` bytes).
 //! - Instant barge-in drops every downlink frame whose `generation <= stopped_generation`.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use botseat_core::voice::{
     VOICE_INPUT_SAMPLE_RATE, VOICE_MAX_OPUS_PACKET_BYTES, VOICE_OUTPUT_SAMPLE_RATE,
-    VOICE_SUBPROTOCOL, VoiceFrame, VoiceFrameKind, calculate_pcm16_rms,
+    VOICE_PROTOCOL_VERSION, VOICE_SUBPROTOCOL, VoiceClientEnvelope, VoiceClientPayload,
+    VoiceFeature, VoiceFrame, VoiceFrameKind, VoiceInputMode, VoiceServerEnvelope,
+    VoiceServerPayload, calculate_pcm16_rms,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::error::MobileError;
 use crate::http_client::MobileHttpClient;
@@ -300,11 +303,19 @@ impl Drop for MobileOpusDecoder {
 // -----------------------------------------------------------------------------
 
 /// Wait-free SPSC ring buffer for `i16` PCM samples (zero heap allocation in audio callbacks).
+///
+/// Single-writer ownership invariants:
+/// - `head` is mutated ONLY by the single producer (`write`).
+/// - `tail` and `observed_flush_epoch` are mutated ONLY by the single consumer (`read`).
+/// - Any thread may call `request_flush()` to bump `flush_epoch`; the consumer observes the
+///   new epoch on its next `read()` and safely advances `tail = head` without racing.
 pub struct SpscPcmRing {
     buf: Box<[std::cell::UnsafeCell<i16>]>,
     mask: usize,
-    head: AtomicUsize, // next write index (producer only)
-    tail: AtomicUsize, // next read index (consumer only)
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    flush_epoch: AtomicU64,
+    observed_flush_epoch: AtomicU64,
 }
 
 unsafe impl Send for SpscPcmRing {}
@@ -322,6 +333,8 @@ impl SpscPcmRing {
             mask: cap - 1,
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
+            flush_epoch: AtomicU64::new(0),
+            observed_flush_epoch: AtomicU64::new(0),
         }
     }
 
@@ -342,6 +355,16 @@ impl SpscPcmRing {
     }
 
     pub fn read(&self, out: &mut [i16]) -> usize {
+        let req_epoch = self.flush_epoch.load(Ordering::Acquire);
+        let obs_epoch = self.observed_flush_epoch.load(Ordering::Relaxed);
+        if req_epoch != obs_epoch {
+            // Only the consumer advances `tail`, guaranteeing `head.wrapping_sub(tail) <= cap`.
+            let head = self.head.load(Ordering::Acquire);
+            self.tail.store(head, Ordering::Release);
+            self.observed_flush_epoch
+                .store(req_epoch, Ordering::Relaxed);
+            return 0;
+        }
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         let available = head.wrapping_sub(tail);
@@ -356,12 +379,17 @@ impl SpscPcmRing {
         n
     }
 
-    pub fn clear(&self) {
-        let head = self.head.load(Ordering::Acquire);
-        self.tail.store(head, Ordering::Release);
+    /// Requests a wait-free consumer-side flush without mutating `tail` from non-consumer threads.
+    pub fn request_flush(&self) {
+        self.flush_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn available(&self) -> usize {
+        if self.flush_epoch.load(Ordering::Acquire)
+            != self.observed_flush_epoch.load(Ordering::Relaxed)
+        {
+            return 0;
+        }
         let head = self.head.load(Ordering::Acquire);
         let tail = self.tail.load(Ordering::Acquire);
         head.wrapping_sub(tail)
@@ -384,34 +412,99 @@ impl VoiceAudioRingPair {
     }
 }
 
-static RING_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<VoiceAudioRingPair>>>> = OnceLock::new();
-static NEXT_RING_HANDLE: AtomicU64 = AtomicU64::new(1);
+const MAX_RING_SLOTS: usize = 64;
+const SLOT_INDEX_MASK: u64 = (MAX_RING_SLOTS as u64) - 1;
+const HANDLE_RELEASING: u64 = u64::MAX;
+const CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
+const MAX_C_ABI_SAMPLES: usize = (isize::MAX as usize) / std::mem::size_of::<i16>();
 
-fn ring_registry() -> &'static Mutex<HashMap<u64, Arc<VoiceAudioRingPair>>> {
-    RING_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+struct LockFreeRingSlot {
+    handle: AtomicU64,
+    ptr: AtomicPtr<VoiceAudioRingPair>,
+    in_flight: AtomicUsize,
 }
 
-pub fn register_audio_ring(pair: Arc<VoiceAudioRingPair>) -> u64 {
-    let handle = NEXT_RING_HANDLE.fetch_add(1, Ordering::Relaxed);
-    ring_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle, pair);
-    handle
-}
-
-fn lookup_audio_ring(handle: u64) -> Option<Arc<VoiceAudioRingPair>> {
-    if handle == 0 {
-        return None;
+impl LockFreeRingSlot {
+    const fn empty() -> Self {
+        Self {
+            handle: AtomicU64::new(0),
+            ptr: AtomicPtr::new(ptr::null_mut()),
+            in_flight: AtomicUsize::new(0),
+        }
     }
-    ring_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)
-        .cloned()
+}
+
+static RING_SLOTS: [LockFreeRingSlot; MAX_RING_SLOTS] =
+    [const { LockFreeRingSlot::empty() }; MAX_RING_SLOTS];
+static NEXT_RING_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Registers `pair` in a fixed lock-free slot table. Returns `0` only if all 64 slots are active.
+pub fn register_audio_ring(pair: Arc<VoiceAudioRingPair>) -> u64 {
+    let raw = Arc::into_raw(pair) as *mut VoiceAudioRingPair;
+    for (idx, slot) in RING_SLOTS.iter().enumerate() {
+        if slot
+            .handle
+            .compare_exchange(0, HANDLE_RELEASING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let generation = NEXT_RING_GEN.fetch_add(1, Ordering::Relaxed);
+            // Guarantee non-zero handle that never collides with HANDLE_RELEASING.
+            let handle = ((generation & 0x00FF_FFFF_FFFF_FFFF) << 6) | (idx as u64);
+            let handle = if handle == 0 || handle == HANDLE_RELEASING {
+                (1u64 << 6) | (idx as u64)
+            } else {
+                handle
+            };
+            slot.ptr.store(raw, Ordering::Release);
+            slot.in_flight.store(0, Ordering::Release);
+            slot.handle.store(handle, Ordering::Release);
+            return handle;
+        }
+    }
+    // Table full: reclaim the Arc immediately without leaking.
+    unsafe {
+        drop(Arc::from_raw(raw));
+    }
+    0
+}
+
+/// Lock-free, allocation-free borrow of an active slot for real-time OS audio callbacks.
+/// Never takes a Mutex and never drops the `Arc` on the audio thread.
+#[inline]
+fn with_audio_ring_rt<F, R>(handle: u64, default: R, f: F) -> R
+where
+    F: FnOnce(&VoiceAudioRingPair) -> R,
+{
+    if handle == 0 || handle == HANDLE_RELEASING {
+        return default;
+    }
+    let idx = (handle & SLOT_INDEX_MASK) as usize;
+    let slot = &RING_SLOTS[idx];
+    if slot.handle.load(Ordering::Acquire) != handle {
+        return default;
+    }
+    let prev = slot.in_flight.fetch_add(1, Ordering::AcqRel);
+    if (prev & CLOSING_BIT) != 0 || slot.handle.load(Ordering::Acquire) != handle {
+        slot.in_flight.fetch_sub(1, Ordering::Release);
+        return default;
+    }
+    let ptr = slot.ptr.load(Ordering::Acquire);
+    let result = if !ptr.is_null() {
+        let ring = unsafe { &*ptr };
+        if ring.closed.load(Ordering::Acquire) {
+            default
+        } else {
+            f(ring)
+        }
+    } else {
+        default
+    };
+    slot.in_flight.fetch_sub(1, Ordering::Release);
+    result
 }
 
 /// Native audio capture thread writes 48kHz mono `i16` PCM directly into Rust uplink ring.
+/// Wait-free, zero-Mutex, panic-safe across the C ABI boundary.
 ///
 /// # Safety
 /// `samples_48k` must be valid for `sample_count` contiguous `i16` values (or null if `sample_count == 0`).
@@ -421,21 +514,19 @@ pub unsafe extern "C" fn botseat_voice_ring_write_uplink(
     samples_48k: *const i16,
     sample_count: usize,
 ) -> usize {
-    if samples_48k.is_null() || sample_count == 0 {
-        return 0;
-    }
-    let Some(ring) = lookup_audio_ring(ring_handle) else {
-        return 0;
-    };
-    if ring.closed.load(Ordering::Acquire) {
-        return 0;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(samples_48k, sample_count) };
-    ring.uplink_48k.write(slice)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if samples_48k.is_null() || sample_count == 0 || sample_count > MAX_C_ABI_SAMPLES {
+            return 0;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(samples_48k, sample_count) };
+        with_audio_ring_rt(ring_handle, 0, |ring| ring.uplink_48k.write(slice))
+    }))
+    .unwrap_or(0)
 }
 
 /// Native audio playback thread reads 24kHz mono `i16` PCM directly from Rust downlink ring.
 /// Automatically zero-fills any underrun tail to prevent pops/clicks.
+/// Wait-free, zero-Mutex, panic-safe across the C ABI boundary.
 ///
 /// # Safety
 /// `out_samples_24k` must be valid for writing `sample_count` contiguous `i16` values.
@@ -445,35 +536,63 @@ pub unsafe extern "C" fn botseat_voice_ring_read_downlink(
     out_samples_24k: *mut i16,
     sample_count: usize,
 ) -> usize {
-    if out_samples_24k.is_null() || sample_count == 0 {
-        return 0;
-    }
-    let out = unsafe { std::slice::from_raw_parts_mut(out_samples_24k, sample_count) };
-    let Some(ring) = lookup_audio_ring(ring_handle) else {
-        out.fill(0);
-        return 0;
-    };
-    if ring.closed.load(Ordering::Acquire) {
-        out.fill(0);
-        return 0;
-    }
-    let read = ring.downlink_24k.read(out);
-    if read < sample_count {
-        out[read..].fill(0);
-    }
-    read
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out_samples_24k.is_null() || sample_count == 0 || sample_count > MAX_C_ABI_SAMPLES {
+            return 0;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(out_samples_24k, sample_count) };
+        let read = with_audio_ring_rt(ring_handle, 0, |ring| ring.downlink_24k.read(out));
+        if read < sample_count {
+            out[read..].fill(0);
+        }
+        read
+    }))
+    .unwrap_or(0)
 }
 
-/// Releases the C-ABI ring handle once the native audio callback thread has fully drained.
+/// Releases the C-ABI ring handle from a non-real-time control thread after draining any
+/// in-flight real-time callbacks. Panic-safe across the C ABI boundary.
 #[unsafe(no_mangle)]
 pub extern "C" fn botseat_voice_ring_release(ring_handle: u64) {
-    if let Some(ring) = ring_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&ring_handle)
-    {
-        ring.closed.store(true, Ordering::Release);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if ring_handle == 0 || ring_handle == HANDLE_RELEASING {
+            return;
+        }
+        let idx = (ring_handle & SLOT_INDEX_MASK) as usize;
+        let slot = &RING_SLOTS[idx];
+        if slot
+            .handle
+            .compare_exchange(
+                ring_handle,
+                HANDLE_RELEASING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        slot.in_flight.fetch_or(CLOSING_BIT, Ordering::AcqRel);
+        let ptr = slot.ptr.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            unsafe {
+                (*ptr).closed.store(true, Ordering::Release);
+            }
+        }
+        // Drain barrier: wait until all active audio callbacks exit `with_audio_ring_rt`.
+        while slot.in_flight.load(Ordering::Acquire) != CLOSING_BIT {
+            std::hint::spin_loop();
+            std::thread::yield_now();
+        }
+        let raw = slot.ptr.swap(ptr::null_mut(), Ordering::AcqRel);
+        slot.in_flight.store(0, Ordering::Release);
+        slot.handle.store(0, Ordering::Release);
+        if !raw.is_null() {
+            unsafe {
+                drop(Arc::from_raw(raw));
+            }
+        }
+    }));
 }
 
 // -----------------------------------------------------------------------------
@@ -513,9 +632,11 @@ pub struct LiveVoiceEvent {
 
 enum VoiceControlMsg {
     Mute(bool),
-    PttActive(bool),
+    PttStart,
+    PttEnd,
+    PttCancel,
+    InputMode(VoiceInputMode),
     BargeIn,
-    SetEndSilenceMs(u32),
     AudioInterruption(String),
 }
 
@@ -524,6 +645,7 @@ struct ActiveVoiceSession {
     ring: Arc<VoiceAudioRingPair>,
     cancel: CancellationToken,
     ctrl_tx: mpsc::UnboundedSender<VoiceControlMsg>,
+    current_downlink_generation: Arc<AtomicU32>,
     stopped_generation: Arc<AtomicU32>,
 }
 
@@ -641,15 +763,28 @@ impl MobileVoiceManager {
 
         let ring = VoiceAudioRingPair::new();
         let ring_handle = register_audio_ring(Arc::clone(&ring));
+        if ring_handle == 0 {
+            return Err(MobileError::internal(
+                "voice_ring_slots_exhausted",
+                "All audio ring buffer slots are in use",
+            ));
+        }
         let cancel = CancellationToken::new();
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let current_downlink_generation = Arc::new(AtomicU32::new(0));
         let stopped_generation = Arc::new(AtomicU32::new(0));
+        let initial_input_mode = if req.input_mode == "push_to_talk" || req.input_mode == "hold" {
+            VoiceInputMode::Hold
+        } else {
+            VoiceInputMode::Open
+        };
 
         let ws_url = build_ws_url(&session.server_url, &stream_path)?;
         let events_tx = self.events_tx.clone();
         let sid_clone = session_id.clone();
         let ring_clone = Arc::clone(&ring);
         let cancel_clone = cancel.clone();
+        let cur_gen_clone = Arc::clone(&current_downlink_generation);
         let stopped_gen_clone = Arc::clone(&stopped_generation);
 
         let _ = events_tx.send(LiveVoiceEvent {
@@ -669,8 +804,10 @@ impl MobileVoiceManager {
                 sid_clone,
                 ws_url,
                 protocols,
+                initial_input_mode,
                 ring_clone,
                 ctrl_rx,
+                cur_gen_clone,
                 stopped_gen_clone,
                 events_tx,
                 cancel_clone,
@@ -685,6 +822,7 @@ impl MobileVoiceManager {
                 ring,
                 cancel,
                 ctrl_tx,
+                current_downlink_generation,
                 stopped_generation,
             });
         }
@@ -734,7 +872,7 @@ impl MobileVoiceManager {
         Ok(())
     }
 
-    pub fn control_action(&self, action: &str, value_u32: Option<u32>) -> Result<(), MobileError> {
+    pub fn control_action(&self, action: &str, _value_u32: Option<u32>) -> Result<(), MobileError> {
         let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = g.as_ref() else {
             return Err(MobileError::validation(
@@ -746,15 +884,20 @@ impl MobileVoiceManager {
         let msg = match action {
             "mute" => VoiceControlMsg::Mute(true),
             "unmute" => VoiceControlMsg::Mute(false),
-            "ptt_start" => VoiceControlMsg::PttActive(true),
-            "ptt_end" => VoiceControlMsg::PttActive(false),
+            "ptt_start" => VoiceControlMsg::PttStart,
+            "ptt_end" => VoiceControlMsg::PttEnd,
+            "ptt_cancel" => VoiceControlMsg::PttCancel,
+            "input_mode_open" => VoiceControlMsg::InputMode(VoiceInputMode::Open),
+            "input_mode_hold" => VoiceControlMsg::InputMode(VoiceInputMode::Hold),
             "barge_in" => {
-                active.stopped_generation.fetch_add(1, Ordering::AcqRel);
-                active.ring.downlink_24k.clear();
+                let current_gen = active.current_downlink_generation.load(Ordering::Acquire);
+                if current_gen > 0 {
+                    active
+                        .stopped_generation
+                        .fetch_max(current_gen, Ordering::AcqRel);
+                }
+                active.ring.downlink_24k.request_flush();
                 VoiceControlMsg::BargeIn
-            }
-            "set_end_silence_ms" => {
-                VoiceControlMsg::SetEndSilenceMs(value_u32.unwrap_or(900).clamp(500, 2500))
             }
             other => {
                 return Err(MobileError::validation(
@@ -772,7 +915,13 @@ impl MobileVoiceManager {
         let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = g.as_ref() {
             if kind == "began" {
-                active.ring.downlink_24k.clear();
+                let current_gen = active.current_downlink_generation.load(Ordering::Acquire);
+                if current_gen > 0 {
+                    active
+                        .stopped_generation
+                        .fetch_max(current_gen, Ordering::AcqRel);
+                }
+                active.ring.downlink_24k.request_flush();
             }
             let _ = active
                 .ctrl_tx
@@ -815,13 +964,30 @@ fn build_ws_url(server_url: &str, stream_path: &str) -> Result<String, MobileErr
     Ok(format!("{ws_base}{clean_path}"))
 }
 
+fn encode_client_envelope(
+    session_id: &str,
+    client_seq: &mut u64,
+    payload: VoiceClientPayload,
+) -> Option<String> {
+    *client_seq += 1;
+    let env = VoiceClientEnvelope {
+        version: VOICE_PROTOCOL_VERSION,
+        session_id: session_id.to_owned(),
+        sequence: *client_seq,
+        payload,
+    };
+    serde_json::to_string(&env).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_voice_ws_loop(
     session_id: String,
     ws_url: String,
     protocols: Vec<String>,
+    initial_input_mode: VoiceInputMode,
     ring: Arc<VoiceAudioRingPair>,
     mut ctrl_rx: mpsc::UnboundedReceiver<VoiceControlMsg>,
+    current_downlink_generation: Arc<AtomicU32>,
     stopped_generation: Arc<AtomicU32>,
     events_tx: broadcast::Sender<LiveVoiceEvent>,
     cancel: CancellationToken,
@@ -906,57 +1072,125 @@ async fn run_voice_ws_loop(
         }
     };
 
-    let _ = events_tx.send(LiveVoiceEvent {
-        session_id: session_id.clone(),
-        state: "listening".to_owned(),
-        uplink_rms: 0.0,
-        downlink_rms: 0.0,
-        generation: 0,
-        speaker_bot_id: None,
-        transcript_text: None,
-        is_final_transcript: false,
-        error_message: None,
-    });
-
     let (mut ws_write, mut ws_read) = ws_stream.split();
+    let mut client_seq: u64 = 0;
+
+    // 1. Mandatory `botseat-voice.v1` handshake: send `hello` BEFORE any binary Opus frame.
+    if let Some(hello_txt) = encode_client_envelope(
+        &session_id,
+        &mut client_seq,
+        VoiceClientPayload::Hello {
+            echo_cancellation: true,
+            features: Some(vec![VoiceFeature::PauseOutput, VoiceFeature::PushToTalk]),
+            input_mode: Some(initial_input_mode),
+        },
+    ) {
+        if ws_write
+            .send(WsMessage::Text(hello_txt.into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    let mut handshake_ready = false;
+    let mut active_press_id: Option<String> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     let mut pcm_frame = vec![0i16; OPUS_UPLINK_SAMPLES_48K];
     let mut uplink_seq: u32 = 0;
     let mut muted = false;
+    let mut last_acked: Option<(u32, u32)> = None;
     let start_instant = Instant::now();
 
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                if let Some(txt) = encode_client_envelope(&session_id, &mut client_seq, VoiceClientPayload::Stop) {
+                    let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                }
                 let _ = ws_write.send(WsMessage::Close(None)).await;
                 break;
             }
             Some(ctrl) = ctrl_rx.recv() => {
                 match ctrl {
                     VoiceControlMsg::Mute(m) => muted = m,
-                    VoiceControlMsg::PttActive(active) => {
-                        let ev = json!({ "type": if active { "ptt.start" } else { "ptt.end" } });
-                        let _ = ws_write.send(WsMessage::Text(ev.to_string().into())).await;
+                    VoiceControlMsg::PttStart => {
+                        let pid = Uuid::new_v4().to_string();
+                        active_press_id = Some(pid.clone());
+                        if let Some(txt) = encode_client_envelope(
+                            &session_id,
+                            &mut client_seq,
+                            VoiceClientPayload::PttStart { press_id: pid },
+                        ) {
+                            let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                        }
+                    }
+                    VoiceControlMsg::PttEnd => {
+                        let pid = active_press_id.take().unwrap_or_else(|| Uuid::new_v4().to_string());
+                        if let Some(txt) = encode_client_envelope(
+                            &session_id,
+                            &mut client_seq,
+                            VoiceClientPayload::PttEnd { press_id: pid },
+                        ) {
+                            let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                        }
+                    }
+                    VoiceControlMsg::PttCancel => {
+                        let pid = active_press_id.take().unwrap_or_else(|| Uuid::new_v4().to_string());
+                        if let Some(txt) = encode_client_envelope(
+                            &session_id,
+                            &mut client_seq,
+                            VoiceClientPayload::PttCancel { press_id: pid },
+                        ) {
+                            let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                        }
+                    }
+                    VoiceControlMsg::InputMode(mode) => {
+                        if let Some(txt) = encode_client_envelope(
+                            &session_id,
+                            &mut client_seq,
+                            VoiceClientPayload::InputMode { mode },
+                        ) {
+                            let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                        }
                     }
                     VoiceControlMsg::BargeIn => {
-                        let generation = stopped_generation.load(Ordering::Acquire);
-                        let ev = json!({ "type": "barge_in", "stoppedGeneration": generation });
-                        let _ = ws_write.send(WsMessage::Text(ev.to_string().into())).await;
-                    }
-                    VoiceControlMsg::SetEndSilenceMs(ms) => {
-                        let ev = json!({ "type": "config.update", "endSilenceMs": ms });
-                        let _ = ws_write.send(WsMessage::Text(ev.to_string().into())).await;
+                        let cur = current_downlink_generation.load(Ordering::Acquire);
+                        if cur > 0 {
+                            stopped_generation.fetch_max(cur, Ordering::AcqRel);
+                        }
+                        ring.downlink_24k.request_flush();
+                        if let Some(txt) = encode_client_envelope(
+                            &session_id,
+                            &mut client_seq,
+                            VoiceClientPayload::CancelTurn { turn_id: None },
+                        ) {
+                            let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                        }
                     }
                     VoiceControlMsg::AudioInterruption(kind) => {
                         muted = kind == "began";
-                        let ev = json!({ "type": if kind == "began" { "output.hold" } else { "output.resume" } });
-                        let _ = ws_write.send(WsMessage::Text(ev.to_string().into())).await;
+                        if kind == "began" {
+                            let cur = current_downlink_generation.load(Ordering::Acquire);
+                            if cur > 0 {
+                                stopped_generation.fetch_max(cur, Ordering::AcqRel);
+                            }
+                            ring.downlink_24k.request_flush();
+                            if let Some(txt) = encode_client_envelope(
+                                &session_id,
+                                &mut client_seq,
+                                VoiceClientPayload::CancelTurn { turn_id: None },
+                            ) {
+                                let _ = ws_write.send(WsMessage::Text(txt.into())).await;
+                            }
+                        }
                     }
                 }
             }
             _ = tick.tick() => {
-                if !muted && ring.uplink_48k.available() >= OPUS_UPLINK_SAMPLES_48K {
+                if handshake_ready && !muted && ring.uplink_48k.available() >= OPUS_UPLINK_SAMPLES_48K {
                     let n = ring.uplink_48k.read(&mut pcm_frame);
                     if n == OPUS_UPLINK_SAMPLES_48K
                         && let Ok(opus_pkt) = encoder.encode_frame(&pcm_frame)
@@ -965,7 +1199,7 @@ async fn run_voice_ws_loop(
                         let ts = start_instant.elapsed().as_millis() as u32;
                         let frame = VoiceFrame {
                             kind: VoiceFrameKind::Input,
-                            generation: stopped_generation.load(Ordering::Acquire),
+                            generation: current_downlink_generation.load(Ordering::Acquire),
                             sequence: uplink_seq,
                             timestamp_ms: ts,
                             payload: opus_pkt,
@@ -980,7 +1214,7 @@ async fn run_voice_ws_loop(
                                 state: "listening".to_owned(),
                                 uplink_rms: rms,
                                 downlink_rms: 0.0,
-                                generation: stopped_generation.load(Ordering::Acquire),
+                                generation: current_downlink_generation.load(Ordering::Acquire),
                                 speaker_bot_id: None,
                                 transcript_text: None,
                                 is_final_transcript: false,
@@ -999,12 +1233,34 @@ async fn run_voice_ws_loop(
                         if let Ok(frame) = VoiceFrame::decode(&bytes)
                             && frame.kind == VoiceFrameKind::Output
                         {
+                            current_downlink_generation.fetch_max(frame.generation, Ordering::AcqRel);
                             let stopped = stopped_generation.load(Ordering::Acquire);
                             if should_drop_downlink_frame(frame.generation, stopped) {
                                 continue;
                             }
                             if let Ok(pcm_24k) = decoder.decode_packet(&frame.payload) {
                                 let _ = ring.downlink_24k.write(&pcm_24k);
+
+                                // Acknowledge downlink playback promptly so server stall watchdog
+                                // (`VOICE_PLAYBACK_ACK_STALL_MS = 5000ms`) never closes 1013.
+                                let should_ack = match last_acked {
+                                    None => true,
+                                    Some((g, s)) => g != frame.generation || frame.sequence.wrapping_sub(s) >= 4,
+                                };
+                                if should_ack {
+                                    last_acked = Some((frame.generation, frame.sequence));
+                                    if let Some(ack_txt) = encode_client_envelope(
+                                        &session_id,
+                                        &mut client_seq,
+                                        VoiceClientPayload::PlaybackAck {
+                                            generation: frame.generation,
+                                            frame_sequence: frame.sequence,
+                                        },
+                                    ) {
+                                        let _ = ws_write.send(WsMessage::Text(ack_txt.into())).await;
+                                    }
+                                }
+
                                 if frame.sequence % 5 == 0 {
                                     let rms = calculate_pcm16_rms(&pcm_24k) as f32;
                                     let _ = events_tx.send(LiveVoiceEvent {
@@ -1023,27 +1279,145 @@ async fn run_voice_ws_loop(
                         }
                     }
                     WsMessage::Text(text) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                            let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-                            let transcript = v.get("text").or_else(|| v.get("transcript")).and_then(Value::as_str).map(str::to_owned);
-                            let speaker = v.get("botId").or_else(|| v.get("speakerBotId")).and_then(Value::as_str).map(str::to_owned);
-                            let generation =
-                                v.get("generation").and_then(Value::as_u64).unwrap_or(0) as u32;
-                            if kind == "output.stop" || kind == "audio.stop" {
-                                stopped_generation.fetch_max(generation, Ordering::AcqRel);
-                                ring.downlink_24k.clear();
+                        if let Ok(env) = serde_json::from_str::<VoiceServerEnvelope>(&text) {
+                            match env.payload {
+                                VoiceServerPayload::Ready { .. } => {
+                                    handshake_ready = true;
+                                    if let Some(cr_txt) = encode_client_envelope(
+                                        &session_id,
+                                        &mut client_seq,
+                                        VoiceClientPayload::ClientReady,
+                                    ) {
+                                        let _ = ws_write.send(WsMessage::Text(cr_txt.into())).await;
+                                    }
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "listening".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation: current_downlink_generation.load(Ordering::Acquire),
+                                        speaker_bot_id: None,
+                                        transcript_text: None,
+                                        is_final_transcript: false,
+                                        error_message: None,
+                                    });
+                                }
+                                VoiceServerPayload::AudioStarted { generation, speaker_bot_id, .. } => {
+                                    current_downlink_generation.fetch_max(generation, Ordering::AcqRel);
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "speaking".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation,
+                                        speaker_bot_id,
+                                        transcript_text: None,
+                                        is_final_transcript: false,
+                                        error_message: None,
+                                    });
+                                }
+                                VoiceServerPayload::AudioStopped { generation, .. }
+                                | VoiceServerPayload::BargeIn { generation, .. } => {
+                                    if generation > 0 {
+                                        stopped_generation.fetch_max(generation, Ordering::AcqRel);
+                                    }
+                                    ring.downlink_24k.request_flush();
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "listening".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation,
+                                        speaker_bot_id: None,
+                                        transcript_text: None,
+                                        is_final_transcript: false,
+                                        error_message: None,
+                                    });
+                                }
+                                VoiceServerPayload::OutputHold { generation, .. } => {
+                                    ring.downlink_24k.request_flush();
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "listening".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation,
+                                        speaker_bot_id: None,
+                                        transcript_text: None,
+                                        is_final_transcript: false,
+                                        error_message: None,
+                                    });
+                                }
+                                VoiceServerPayload::TranscriptPartial { text, is_final, .. }
+                                | VoiceServerPayload::TranscriptFinal { text, is_final, .. } => {
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "listening".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation: current_downlink_generation.load(Ordering::Acquire),
+                                        speaker_bot_id: None,
+                                        transcript_text: Some(text),
+                                        is_final_transcript: is_final,
+                                        error_message: None,
+                                    });
+                                }
+                                VoiceServerPayload::ReplyMessage {
+                                    text,
+                                    generation,
+                                    speaker_bot_id,
+                                    ..
+                                } => {
+                                    current_downlink_generation.fetch_max(generation, Ordering::AcqRel);
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "speaking".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation,
+                                        speaker_bot_id,
+                                        transcript_text: Some(text),
+                                        is_final_transcript: true,
+                                        error_message: None,
+                                    });
+                                }
+                                VoiceServerPayload::Error { code, message, .. } => {
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "error".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation: current_downlink_generation.load(Ordering::Acquire),
+                                        speaker_bot_id: None,
+                                        transcript_text: None,
+                                        is_final_transcript: false,
+                                        error_message: Some(format!("{code}: {message}")),
+                                    });
+                                }
+                                VoiceServerPayload::Ended { .. } => {
+                                    let _ = events_tx.send(LiveVoiceEvent {
+                                        session_id: session_id.clone(),
+                                        state: "ended".to_owned(),
+                                        uplink_rms: 0.0,
+                                        downlink_rms: 0.0,
+                                        generation: current_downlink_generation.load(Ordering::Acquire),
+                                        speaker_bot_id: None,
+                                        transcript_text: None,
+                                        is_final_transcript: false,
+                                        error_message: None,
+                                    });
+                                    break;
+                                }
+                                VoiceServerPayload::SessionState { .. }
+                                | VoiceServerPayload::InputModeAck { .. }
+                                | VoiceServerPayload::TurnStarted { .. }
+                                | VoiceServerPayload::OutputResume { .. }
+                                | VoiceServerPayload::ModelStatus { .. }
+                                | VoiceServerPayload::ScreenControlState { .. }
+                                | VoiceServerPayload::VoiceBackgroundTask { .. }
+                                | VoiceServerPayload::TurnCompleted { .. }
+                                | VoiceServerPayload::Pong => {}
                             }
-                            let _ = events_tx.send(LiveVoiceEvent {
-                                session_id: session_id.clone(),
-                                state: if kind.contains("speak") { "speaking".to_owned() } else { "listening".to_owned() },
-                                uplink_rms: 0.0,
-                                downlink_rms: 0.0,
-                                generation,
-                                speaker_bot_id: speaker,
-                                transcript_text: transcript,
-                                is_final_transcript: kind.contains("final"),
-                                error_message: None,
-                            });
                         }
                     }
                     WsMessage::Close(_) => break,
@@ -1130,10 +1504,334 @@ mod tests {
 
         // Release handle -> subsequent reads return 0 & zero-fill safely
         botseat_voice_ring_release(handle);
+        // Double release is a safe no-op
+        botseat_voice_ring_release(handle);
         let mut after = vec![777i16; 4];
         let got_after =
             unsafe { botseat_voice_ring_read_downlink(handle, after.as_mut_ptr(), after.len()) };
         assert_eq!(got_after, 0);
         assert_eq!(after, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn c_abi_ring_clamps_bounds_null_ptrs_and_never_panics() {
+        let pair = VoiceAudioRingPair::new();
+        let handle = register_audio_ring(Arc::clone(&pair));
+        assert_ne!(handle, 0);
+
+        let mut buf = [42i16; 4];
+        // Null pointers
+        assert_eq!(
+            unsafe { botseat_voice_ring_write_uplink(handle, ptr::null(), 16) },
+            0
+        );
+        assert_eq!(
+            unsafe { botseat_voice_ring_read_downlink(handle, ptr::null_mut(), 16) },
+            0
+        );
+        // Oversized sample_count (> isize::MAX / 2) rejected before slice::from_raw_parts(_mut)
+        assert_eq!(
+            unsafe { botseat_voice_ring_write_uplink(handle, buf.as_ptr(), usize::MAX) },
+            0
+        );
+        assert_eq!(
+            unsafe { botseat_voice_ring_read_downlink(handle, buf.as_mut_ptr(), usize::MAX) },
+            0
+        );
+        assert_eq!(buf, [42; 4]);
+        // Invalid handles
+        assert_eq!(
+            unsafe { botseat_voice_ring_write_uplink(0, buf.as_ptr(), 4) },
+            0
+        );
+        assert_eq!(
+            unsafe { botseat_voice_ring_read_downlink(HANDLE_RELEASING, buf.as_mut_ptr(), 4) },
+            0
+        );
+        assert_eq!(buf, [0; 4]);
+        botseat_voice_ring_release(0);
+        botseat_voice_ring_release(HANDLE_RELEASING);
+        botseat_voice_ring_release(handle);
+    }
+
+    #[test]
+    fn spsc_ring_concurrent_producer_consumer_and_flush_stress() {
+        let ring = Arc::new(SpscPcmRing::with_power_of_two_capacity(1024));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let r_prod = Arc::clone(&ring);
+        let d_prod = Arc::clone(&done);
+        let producer = std::thread::spawn(move || {
+            let mut next_val: u32 = 1;
+            let mut batch = [0i16; 64];
+            for _ in 0..4000 {
+                for slot in &mut batch {
+                    *slot = (next_val % 30_000) as i16;
+                    next_val = next_val.wrapping_add(1);
+                }
+                let _ = r_prod.write(&batch);
+                let avail = r_prod.available();
+                assert!(avail <= 1024, "available wrapped: {avail}");
+            }
+            d_prod.store(true, Ordering::Release);
+        });
+
+        let r_flush = Arc::clone(&ring);
+        let d_flush = Arc::clone(&done);
+        let flusher = std::thread::spawn(move || {
+            while !d_flush.load(Ordering::Acquire) {
+                r_flush.request_flush();
+                std::thread::yield_now();
+            }
+        });
+
+        let r_cons = Arc::clone(&ring);
+        let d_cons = Arc::clone(&done);
+        let consumer = std::thread::spawn(move || {
+            let mut out = [0i16; 48];
+            let mut total_read = 0usize;
+            while !d_cons.load(Ordering::Acquire) || r_cons.available() > 0 {
+                let n = r_cons.read(&mut out);
+                assert!(n <= out.len());
+                let avail = r_cons.available();
+                assert!(avail <= 1024, "consumer observed wrapped available={avail}");
+                total_read += n;
+            }
+            total_read
+        });
+
+        producer.join().unwrap();
+        flusher.join().unwrap();
+        let _ = consumer.join().unwrap();
+
+        // Final flush must leave the ring completely drained on next consumer read
+        ring.request_flush();
+        let mut drain = [0i16; 16];
+        assert_eq!(ring.read(&mut drain), 0);
+        assert_eq!(ring.available(), 0);
+    }
+
+    #[tokio::test]
+    async fn voice_ws_loop_speaks_real_botseat_voice_v1_handshake_ack_and_barge_in() {
+        use botseat_core::voice::VoiceAudioConfig;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_hdr_async;
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let session_id = "sess-voice-v1-test".to_owned();
+        let server_sid = session_id.clone();
+
+        let (server_done_tx, server_done_rx) =
+            tokio::sync::oneshot::channel::<(bool, bool, bool, bool)>();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_hdr_async(tcp, |_req: &Request, mut resp: Response| {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", VOICE_SUBPROTOCOL.parse().unwrap());
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            let mut saw_hello_before_binary = false;
+            let mut saw_client_ready = false;
+            let mut saw_uplink_opus = false;
+            let mut saw_playback_ack_gen3 = false;
+            let mut saw_barge_in_cancel = false;
+
+            // Prepare a real 24kHz Opus downlink packet so client decoder succeeds
+            let mut enc24 = MobileOpusEncoder::new(VOICE_OUTPUT_SAMPLE_RATE).unwrap();
+            let tone: Vec<i16> = (0..OPUS_DOWNLINK_SAMPLES_24K)
+                .map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16)
+                .collect();
+            let opus_down = enc24.encode_frame(&tone).unwrap();
+
+            let mut srv_seq: u64 = 0;
+            while let Some(Ok(msg)) = rx.next().await {
+                match msg {
+                    WsMessage::Text(txt) => {
+                        let env: VoiceClientEnvelope = serde_json::from_str(&txt).unwrap();
+                        assert_eq!(env.version, VOICE_PROTOCOL_VERSION);
+                        assert_eq!(env.session_id, server_sid);
+                        match env.payload {
+                            VoiceClientPayload::Hello { .. } => {
+                                saw_hello_before_binary = !saw_uplink_opus;
+                                srv_seq += 1;
+                                let ready = VoiceServerEnvelope::new(
+                                    &server_sid,
+                                    srv_seq,
+                                    VoiceServerPayload::Ready {
+                                        input: VoiceAudioConfig::default_input(),
+                                        output: VoiceAudioConfig::default_output(),
+                                        echo_cancellation: true,
+                                        features: Some(vec![
+                                            VoiceFeature::PauseOutput,
+                                            VoiceFeature::PushToTalk,
+                                        ]),
+                                        input_mode: Some(VoiceInputMode::Open),
+                                        vad_mode: None,
+                                        vad_fallback_reason: None,
+                                    },
+                                );
+                                tx.send(WsMessage::Text(
+                                    serde_json::to_string(&ready).unwrap().into(),
+                                ))
+                                .await
+                                .unwrap();
+                            }
+                            VoiceClientPayload::ClientReady => {
+                                saw_client_ready = true;
+                                // Emit AudioStarted(gen=3) + 5 binary Output frames for gen=3
+                                srv_seq += 1;
+                                let started = VoiceServerEnvelope::new(
+                                    &server_sid,
+                                    srv_seq,
+                                    VoiceServerPayload::AudioStarted {
+                                        turn_id: "t-1".to_owned(),
+                                        generation: 3,
+                                        speaker_bot_id: Some("bot-1".to_owned()),
+                                    },
+                                );
+                                tx.send(WsMessage::Text(
+                                    serde_json::to_string(&started).unwrap().into(),
+                                ))
+                                .await
+                                .unwrap();
+                                for seq in 1..=5u32 {
+                                    let f = VoiceFrame {
+                                        kind: VoiceFrameKind::Output,
+                                        generation: 3,
+                                        sequence: seq,
+                                        timestamp_ms: seq * 20,
+                                        payload: opus_down.clone(),
+                                    };
+                                    tx.send(WsMessage::Binary(f.encode().unwrap().into()))
+                                        .await
+                                        .unwrap();
+                                }
+                            }
+                            VoiceClientPayload::PlaybackAck { generation, .. } => {
+                                if generation == 3 {
+                                    saw_playback_ack_gen3 = true;
+                                }
+                            }
+                            VoiceClientPayload::CancelTurn { .. } => {
+                                saw_barge_in_cancel = true;
+                                // Send one stale gen=3 frame (MUST be dropped) and one gen=4 frame (MUST pass)
+                                let stale = VoiceFrame {
+                                    kind: VoiceFrameKind::Output,
+                                    generation: 3,
+                                    sequence: 99,
+                                    timestamp_ms: 999,
+                                    payload: opus_down.clone(),
+                                };
+                                let fresh = VoiceFrame {
+                                    kind: VoiceFrameKind::Output,
+                                    generation: 4,
+                                    sequence: 1,
+                                    timestamp_ms: 1020,
+                                    payload: opus_down.clone(),
+                                };
+                                tx.send(WsMessage::Binary(stale.encode().unwrap().into()))
+                                    .await
+                                    .unwrap();
+                                tx.send(WsMessage::Binary(fresh.encode().unwrap().into()))
+                                    .await
+                                    .unwrap();
+                            }
+                            VoiceClientPayload::Stop => break,
+                            _ => {}
+                        }
+                    }
+                    WsMessage::Binary(bytes) => {
+                        let f = VoiceFrame::decode(&bytes).unwrap();
+                        assert_eq!(f.kind, VoiceFrameKind::Input);
+                        saw_uplink_opus = true;
+                    }
+                    WsMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+            let _ = server_done_tx.send((
+                saw_hello_before_binary && saw_client_ready,
+                saw_uplink_opus,
+                saw_playback_ack_gen3,
+                saw_barge_in_cancel,
+            ));
+        });
+
+        let ring = VoiceAudioRingPair::new();
+        // Pre-seed one 48kHz uplink frame BEFORE handshake completes to verify client does NOT
+        // send binary frames until after Ready!
+        let up_samples: Vec<i16> = (0..OPUS_UPLINK_SAMPLES_48K)
+            .map(|i| ((i as f32 * 0.05).sin() * 6000.0) as i16)
+            .collect();
+        ring.uplink_48k.write(&up_samples);
+
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let cur_gen = Arc::new(AtomicU32::new(0));
+        let stopped_gen = Arc::new(AtomicU32::new(0));
+        let (events_tx, mut events_rx) = broadcast::channel(64);
+        let cancel = CancellationToken::new();
+
+        let ws_task = tokio::spawn(run_voice_ws_loop(
+            session_id,
+            format!("ws://{addr}/stream"),
+            vec![VOICE_SUBPROTOCOL.to_owned()],
+            VoiceInputMode::Open,
+            Arc::clone(&ring),
+            ctrl_rx,
+            Arc::clone(&cur_gen),
+            Arc::clone(&stopped_gen),
+            events_tx,
+            cancel.clone(),
+        ));
+
+        // Wait for gen=3 downlink frames to arrive in ring
+        for _ in 0..50 {
+            while let Ok(ev) = events_rx.try_recv() {
+                if let Some(err) = ev.error_message {
+                    panic!("voice_ws_loop emitted error: {err}");
+                }
+            }
+            if cur_gen.load(Ordering::Acquire) == 3
+                && ring.downlink_24k.available() >= OPUS_DOWNLINK_SAMPLES_24K
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cur_gen.load(Ordering::Acquire), 3);
+
+        // Trigger barge-in -> fences gen <= 3 and requests consumer flush
+        ctrl_tx.send(VoiceControlMsg::BargeIn).unwrap();
+
+        // Wait for gen=4 frame to arrive (after stale gen=3 is dropped)
+        for _ in 0..50 {
+            if cur_gen.load(Ordering::Acquire) == 4 && stopped_gen.load(Ordering::Acquire) == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stopped_gen.load(Ordering::Acquire), 3);
+        assert_eq!(cur_gen.load(Ordering::Acquire), 4);
+
+        // Consumer read drains flush epoch first, then receives gen=4 audio cleanly
+        let mut sink = vec![0i16; OPUS_DOWNLINK_SAMPLES_24K];
+        let _ = ring.downlink_24k.read(&mut sink); // observes flush epoch
+
+        cancel.cancel();
+        let _ = ws_task.await;
+        let (handshake_ok, uplink_ok, ack_ok, barge_in_ok) = server_done_rx.await.unwrap();
+        assert!(
+            handshake_ok,
+            "must send hello before binary and client_ready after ready"
+        );
+        assert!(uplink_ok, "must send uplink Opus frames after Ready");
+        assert!(ack_ok, "must send playback.ack for downlink frames");
+        assert!(barge_in_ok, "must send CancelTurn on barge-in");
     }
 }

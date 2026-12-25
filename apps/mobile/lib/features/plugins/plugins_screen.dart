@@ -30,6 +30,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
 
   /// Null = "推荐 / Featured" (all categories).
   LocalizedText? _category;
+  String? _installError;
 
   @override
   void dispose() {
@@ -155,6 +156,8 @@ class _PluginsScreenState extends State<PluginsScreen> {
             ],
           ),
         ),
+        if (_installError != null)
+          ShellNotice(tone: NoticeTone.danger, message: _installError!),
         if (featured.isNotEmpty) ...<Widget>[
           SectionHeader(title: s.tr('精选', 'Featured')),
           SizedBox(
@@ -204,21 +207,29 @@ class _PluginsScreenState extends State<PluginsScreen> {
     );
   }
 
-  void _primaryAction(BuildContext context, AppController controller, PluginItem p) {
+  Future<void> _primaryAction(BuildContext context, AppController controller, PluginItem p) async {
     final live = LiveBackendService.maybeOf(controller);
     switch (p.state) {
       case PluginConnectionState.notInstalled:
         if (controller.isLive && live != null) {
-          unawaited(live.plugins.installPlugin(p.id));
+          try {
+            await live.plugins.installPlugin(p.id);
+            if (mounted) playHaptic(HapticEffect.success);
+          } catch (err) {
+            if (mounted) {
+              setState(() => _installError = FfiSignInDelegate.formatMobileError(err));
+              playHaptic(HapticEffect.error);
+            }
+          }
         } else {
           controller.setPluginState(p.id, PluginConnectionState.installed);
+          playHaptic(HapticEffect.success);
         }
-        playHaptic(HapticEffect.success);
       case PluginConnectionState.needsScan:
       case PluginConnectionState.expired:
       case PluginConnectionState.installed:
       case PluginConnectionState.connected:
-        _showDetail(context, p.id);
+        unawaited(_showDetail(context, p.id));
     }
   }
 
@@ -515,9 +526,10 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
   PluginOAuthStartResult? _oauthSession;
   final TextEditingController _oauthEndpointCtrl = TextEditingController(text: 'https://accounts.google.com/o/oauth2/v2/auth');
   final TextEditingController _oauthClientIdCtrl = TextEditingController();
-  final TextEditingController _oauthRedirectCtrl = TextEditingController(text: 'http://127.0.0.1:8787/api/v0/plugins/oauth/callback');
+  final TextEditingController _oauthRedirectCtrl = TextEditingController(text: 'botseat://app/v1/oauth/callback');
   final TextEditingController _oauthScopeCtrl = TextEditingController();
   final TextEditingController _manualCallbackCtrl = TextEditingController();
+  bool _redirectInitialized = false;
   final Map<String, bool> _botAccess = <String, bool>{};
   Timer? _timer;
   Timer? _pollTimer;
@@ -526,6 +538,21 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_redirectInitialized) {
+      _redirectInitialized = true;
+      final serverUrl = AppScope.of(context).serverUrl.trim();
+      final uri = Uri.tryParse(serverUrl);
+      if (uri != null && uri.scheme == 'https' && uri.host.isNotEmpty) {
+        _oauthRedirectCtrl.text = '${uri.origin}/api/v0/plugins/oauth/callback';
+      } else {
+        _oauthRedirectCtrl.text = 'botseat://app/v1/oauth/callback';
+      }
+    }
   }
 
   @override
@@ -623,6 +650,7 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
         redirectUri: _oauthRedirectCtrl.text,
         scope: _oauthScopeCtrl.text,
       );
+      unawaited(live.pushAndShare.openAuthUrl(res.authorizationUrl));
       if (mounted) {
         setState(() {
           _oauthSession = res;
@@ -733,9 +761,23 @@ class _PluginDetailSheetState extends State<PluginDetailSheet> with WidgetsBindi
         expand: true,
         onPressed: _busy
             ? null
-            : () {
+            : () async {
                 if (controller.isLive && live != null) {
-                  unawaited(live.plugins.installPlugin(plugin.id));
+                  setState(() {
+                    _busy = true;
+                    _error = null;
+                  });
+                  try {
+                    await live.plugins.installPlugin(plugin.id);
+                    if (mounted) setState(() => _busy = false);
+                  } catch (err) {
+                    if (mounted) {
+                      setState(() {
+                        _busy = false;
+                        _error = FfiSignInDelegate.formatMobileError(err);
+                      });
+                    }
+                  }
                 } else {
                   controller.setPluginState(plugin.id, PluginConnectionState.installed);
                 }

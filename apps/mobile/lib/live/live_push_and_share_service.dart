@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../bridge/api.dart' as ffi;
+import '../bridge/types.dart' as ffi_types;
 import '../state/app_state.dart';
 
 @immutable
@@ -36,16 +37,15 @@ class SharedPayload {
 
   bool get isEmpty => text.trim().isEmpty && (url == null || url!.trim().isEmpty) && files.isEmpty;
 
+  /// Composes only textual note/body/URL content. Attached files are uploaded
+  /// separately via `POST /api/v0/assets` and passed as `LocalAttachmentRef`s
+  /// rather than faked as plain text.
   String toComposedMessage({String extraNote = ''}) {
     final parts = <String>[];
     if (extraNote.trim().isNotEmpty) parts.add(extraNote.trim());
     if (text.trim().isNotEmpty) parts.add(text.trim());
     if (url != null && url!.trim().isNotEmpty && !text.contains(url!.trim())) {
       parts.add(url!.trim());
-    }
-    if (files.isNotEmpty) {
-      final names = files.map((f) => f.name).join(', ');
-      parts.add('[Shared files: $names]');
     }
     return parts.join('\n');
   }
@@ -66,19 +66,59 @@ class PushRegistrationSnapshot {
   final String? lastSeenAt;
 }
 
+typedef ShareFileUploader = Future<ffi_types.LocalAttachmentRef> Function(SharedFileItem file);
+typedef ShareMessageSender = Future<void> Function({
+  required String channelId,
+  required String text,
+  required List<ffi_types.LocalAttachmentRef> attachmentRefs,
+});
+typedef PendingShareClearer = Future<void> Function();
+typedef PresenceSeqProvider = Future<int> Function();
+
 /// Manages APNs/FCM push device registration (`/api/v0/notification-devices`),
-/// monotonic online presence (`/api/v0/notification-presence`), notification
-/// preferences, and native share handoff via `com.botseat.mobile/push_and_share`.
+/// persisted monotonic online presence (`/api/v0/notification-presence`), notification
+/// preferences, external OAuth browser launch, and native share/deep-link handoff
+/// via `com.botseat.mobile/push_and_share`.
 class LivePushAndShareGateway {
-  LivePushAndShareGateway({required this.controller});
+  LivePushAndShareGateway({
+    required this.controller,
+    this.uploadFileOverride,
+    this.sendMessageOverride,
+    this.clearPendingOverride,
+    this.nextPresenceSeqOverride,
+  });
 
   static const MethodChannel _nativeChannel = MethodChannel('com.botseat.mobile/push_and_share');
 
   final AppController controller;
-  int _presenceSeq = 0;
+  final ShareFileUploader? uploadFileOverride;
+  final ShareMessageSender? sendMessageOverride;
+  final PendingShareClearer? clearPendingOverride;
+  final PresenceSeqProvider? nextPresenceSeqOverride;
+
   PushRegistrationSnapshot? _lastRegistration;
+  void Function(String rawUrl)? _onDeepLink;
 
   PushRegistrationSnapshot? get lastRegistration => _lastRegistration;
+
+  /// Registers a callback for warm incoming deep links pushed from Android `onNewIntent`
+  /// or iOS `SceneDelegate`/`AppDelegate`.
+  void setOnDeepLinkHandler(void Function(String rawUrl)? handler) {
+    _onDeepLink = handler;
+    if (handler == null) {
+      _nativeChannel.setMethodCallHandler(null);
+      return;
+    }
+    _nativeChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onDeepLink' && call.arguments is String) {
+        final raw = (call.arguments as String).trim();
+        if (raw.isNotEmpty) {
+          _onDeepLink?.call(raw);
+        }
+      }
+      return null;
+    });
+  }
 
   /// Registers an APNs (iOS) or FCM (Android) push token with the server
   /// (`POST /api/v0/notification-devices`).
@@ -118,6 +158,31 @@ class LivePushAndShareGateway {
     );
     _lastRegistration = snap;
     return snap;
+  }
+
+  /// Requests OS notification permission (triggers `registerForRemoteNotifications()` on iOS).
+  Future<bool> requestPushPermission() async {
+    if (kIsWeb || (!Platform.isIOS && !Platform.isAndroid)) return false;
+    try {
+      return (await _nativeChannel.invokeMethod<bool>('requestPushPermission')) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Launches the system browser (`ASWebAuthenticationSession` on iOS / `ACTION_VIEW` on Android)
+  /// for OAuth 2.1 PKCE authorization.
+  Future<bool> openAuthUrl(String url) async {
+    if (kIsWeb || (!Platform.isIOS && !Platform.isAndroid)) return false;
+    try {
+      return (await _nativeChannel.invokeMethod<bool>(
+            'openAuthUrl',
+            <String, Object?>{'url': url},
+          )) ??
+          false;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Queries the native OS channel for a live APNs/FCM token and registers it
@@ -166,14 +231,20 @@ class LivePushAndShareGateway {
   }
 
   /// Reports foreground/background presence (`POST /api/v0/notification-presence`)
-  /// with strictly monotonic `sequence` so active chats suppress duplicate pushes.
-  Future<void> updatePresence({
+  /// using a Rust-persisted strictly monotonic `sequence` (`max(prev + 1, nowMs)`)
+  /// so restarts never regress `client_seq`.
+  Future<bool> updatePresence({
     required String clientId,
     required bool active,
     String? activeChannelId,
   }) async {
-    if (!controller.isLive) return;
-    _presenceSeq += 1;
+    if (!controller.isLive) return false;
+    final int seq;
+    if (nextPresenceSeqOverride != null) {
+      seq = await nextPresenceSeqOverride!();
+    } else {
+      seq = (await ffi.nextPresenceSeq()).toInt();
+    }
     final platform = _presencePlatform();
     try {
       await ffi.apiRequest(
@@ -181,29 +252,85 @@ class LivePushAndShareGateway {
         apiPath: '/api/v0/notification-presence',
         bodyJson: jsonEncode(<String, Object?>{
           'clientId': clientId,
-          'sequence': _presenceSeq,
+          'sequence': seq,
           'platform': platform,
           'active': active,
           if (activeChannelId != null && activeChannelId.isNotEmpty) 'channelId': activeChannelId,
         }),
       );
+      return true;
     } catch (err) {
       debugPrint('[LivePushAndShareGateway] updatePresence failed: $err');
+      return false;
     }
   }
 
   /// Persists notification preference toggles via `PATCH /api/v0/notification-preferences`.
-  Future<void> updatePreferences({required bool enabled}) async {
+  /// Throws on failure so callers can revert optimistic UI and show errors.
+  Future<void> updatePreferences({
+    bool? enabled,
+    bool? mentionsOnly,
+    bool? directMessages,
+    bool? groupMessages,
+    bool? approvals,
+  }) async {
     if (!controller.isLive) return;
-    try {
-      await ffi.apiRequest(
-        method: 'PATCH',
-        apiPath: '/api/v0/notification-preferences',
-        bodyJson: jsonEncode(<String, Object?>{'enabled': enabled}),
-      );
-    } catch (err) {
-      debugPrint('[LivePushAndShareGateway] updatePreferences failed: $err');
+    final body = <String, Object?>{
+      if (enabled != null) 'enabled': enabled,
+      if (mentionsOnly != null) 'mentionsOnly': mentionsOnly,
+      if (directMessages != null) 'directMessages': directMessages,
+      if (groupMessages != null) 'groupMessages': groupMessages,
+      if (approvals != null) 'approvals': approvals,
+    };
+    await ffi.apiRequest(
+      method: 'PATCH',
+      apiPath: '/api/v0/notification-preferences',
+      bodyJson: jsonEncode(body),
+    );
+  }
+
+  /// Uploads every staged file via Rust Core streaming `POST /api/v0/assets`,
+  /// attaches the resulting `sha256` refs to the message, sends/persists via outbox,
+  /// and ONLY clears pending share files AFTER upload & delivery succeed.
+  Future<List<ffi_types.LocalAttachmentRef>> deliverSharedPayload({
+    required String channelId,
+    required SharedPayload payload,
+    String extraNote = '',
+    required ShareMessageSender defaultSend,
+  }) async {
+    final composed = payload.toComposedMessage(extraNote: extraNote);
+    if (composed.trim().isEmpty && payload.files.isEmpty) {
+      throw StateError('Shared payload is empty');
     }
+
+    final uploaded = <ffi_types.LocalAttachmentRef>[];
+    for (final file in payload.files) {
+      final ref = uploadFileOverride != null
+          ? await uploadFileOverride!(file)
+          : await ffi.uploadAssetFile(
+              filePath: file.path,
+              fileName: file.name,
+              mimeType: file.mimeType,
+            );
+      if (ref.sha256 == null || ref.sha256!.trim().isEmpty) {
+        throw StateError('Uploaded asset missing sha256 for ${file.name}');
+      }
+      uploaded.add(ref);
+    }
+
+    final sender = sendMessageOverride ?? defaultSend;
+    await sender(
+      channelId: channelId,
+      text: composed,
+      attachmentRefs: uploaded,
+    );
+
+    if (clearPendingOverride != null) {
+      await clearPendingOverride!();
+    } else {
+      await clearPendingSharePayload();
+    }
+    return uploaded;
   }
 
   /// Reads any pending OS share payload (Android `ACTION_SEND` / iOS Share Extension App Group).
@@ -232,12 +359,23 @@ class LivePushAndShareGateway {
     }
   }
 
-  /// Clears pending OS share payload and deletes any staged App Group / cache temp files.
+  /// Clears native staged share payload and deletes temporary App Group / cache files.
   Future<void> clearPendingSharePayload() async {
     if (kIsWeb || (!Platform.isIOS && !Platform.isAndroid)) return;
     try {
-      await _nativeChannel.invokeMethod<void>('clearPendingSharePayload');
+      await _nativeChannel.invokeMethod<bool>('clearPendingSharePayload');
     } catch (_) {}
+  }
+
+  /// Consumes a cold-start or warm deep link (`botseat://...`) from native intent/URL handler.
+  Future<String?> consumePendingDeepLink() async {
+    if (kIsWeb || (!Platform.isIOS && !Platform.isAndroid)) return null;
+    try {
+      final link = await _nativeChannel.invokeMethod<String>('consumePendingDeepLink');
+      return (link != null && link.trim().isNotEmpty) ? link.trim() : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   static String _presencePlatform() {

@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:botseat_mobile/bridge/api.dart' as ffi;
 import 'package:botseat_mobile/design_system/design_system.dart';
 import 'package:botseat_mobile/l10n/app_strings.dart';
+import 'package:botseat_mobile/live/live_backend_service.dart';
 import 'package:botseat_mobile/router/app_routes.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
@@ -39,6 +42,21 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
   }
 
   void _push(String route, {Object? arguments}) => Navigator.of(context).pushNamed(route, arguments: arguments);
+
+  Future<void> _toggleRoutineLive(AppController controller, RoutineItem routine) async {
+    final action = routine.enabled ? 'pause' : 'resume';
+    controller.toggleRoutine(routine.id);
+    if (!controller.isLive) return;
+    try {
+      await ffi.apiRequest(
+        method: 'POST',
+        apiPath: '/api/v0/routines/${Uri.encodeComponent(routine.id)}/$action',
+      );
+    } catch (err) {
+      controller.toggleRoutine(routine.id);
+      if (mounted) _showToast(FfiSignInDelegate.formatMobileError(err));
+    }
+  }
 
   void _openLibraryEntry(LibraryEntry entry, AppLocale locale) {
     switch (entry.kind) {
@@ -243,7 +261,7 @@ class _BotDetailsScreenState extends State<BotDetailsScreen> {
               _RoutineRow(
                 key: ValueKey<String>('bot-details-routine-${r.id}'),
                 routine: r,
-                onToggle: () => controller.toggleRoutine(r.id),
+                onToggle: () => unawaited(_toggleRoutineLive(controller, r)),
               ),
           ],
         ),

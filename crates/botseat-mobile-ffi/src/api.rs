@@ -11,9 +11,9 @@ use crate::fingerprint::{
 use crate::migration::{LegacyAndroidMigrationPayload, LegacyIosMigrationPayload, MigrationReport};
 use crate::runtime::{MobileCoreRuntime, current_runtime, init_global_runtime};
 use crate::types::{
-    BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, MobileHandshake,
-    MobileInitConfig, MobileSpaceKind, MobileSpaceSession, OutboxMessageEntry, ProjectionDelta,
-    SendMessageRequest, SignInRequest, SpacePolicySnapshot,
+    BootstrapSnapshot, ChannelFeedDelta, DraftPayload, HeartbeatEvent, LocalAttachmentRef,
+    MobileHandshake, MobileInitConfig, MobileSpaceKind, MobileSpaceSession, OutboxMessageEntry,
+    ProjectionDelta, SendMessageRequest, SignInRequest, SpacePolicySnapshot,
 };
 use crate::voice::{LiveVoiceEvent, StartLiveVoiceRequest, VoiceSessionHandleDto};
 
@@ -213,6 +213,22 @@ pub async fn api_request(
 /// Execute an authenticated GET returning raw bytes (e.g. bot/channel avatars).
 pub async fn api_get_bytes(api_path: String) -> Result<Vec<u8>, MobileError> {
     current_runtime()?.api_get_bytes(&api_path).await
+}
+
+/// Stream a local file to `POST /api/v0/assets` and return its content-addressed `LocalAttachmentRef`.
+pub async fn upload_asset_file(
+    file_path: String,
+    file_name: String,
+    mime_type: String,
+) -> Result<LocalAttachmentRef, MobileError> {
+    current_runtime()?
+        .upload_asset_file(&file_path, &file_name, &mime_type)
+        .await
+}
+
+/// Return a strictly monotonic persisted notification presence sequence for the active space.
+pub async fn next_presence_seq() -> Result<i64, MobileError> {
+    current_runtime()?.next_presence_seq()
 }
 
 /// Guard check for enterprise write endpoints (`enterprise_model_managed_by_hub`).

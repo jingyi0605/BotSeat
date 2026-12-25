@@ -179,7 +179,7 @@ class LiveComputerGateway {
       method: 'POST',
       apiPath: '/api/v0/bots/$botId/screen/clipboard',
       bodyJson: jsonEncode(<String, Object?>{
-        'action': 'write',
+        'operation': 'paste',
         'text': text,
       }),
     );

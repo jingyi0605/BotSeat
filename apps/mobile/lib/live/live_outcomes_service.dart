@@ -100,6 +100,7 @@ class LiveOutcomeGateway {
 
   final AppController controller;
   int _reqCounter = 0;
+  String? lastSyncError;
 
   String _nextClientRequestId(String prefix) {
     _reqCounter += 1;
@@ -111,6 +112,7 @@ class LiveOutcomeGateway {
   /// [OutcomesStore].
   Future<void> syncWorkspace(OutcomesStore store) async {
     if (!controller.isLive) return;
+    lastSyncError = null;
 
     await Future.wait<void>(<Future<void>>[
       _syncOutcomesAndTodos(store),
@@ -234,6 +236,7 @@ class LiveOutcomeGateway {
         ),
       );
     } catch (err) {
+      lastSyncError = err.toString();
       debugPrint('[LiveOutcomeGateway] _syncOutcomesAndTodos failed: $err');
     }
   }
@@ -337,6 +340,7 @@ class LiveOutcomeGateway {
         controller.applyNeedsMe(merged);
       }
     } catch (err) {
+      lastSyncError = err.toString();
       debugPrint('[LiveOutcomeGateway] _syncOutcomeInbox failed: $err');
     }
   }
@@ -518,9 +522,28 @@ class LiveOutcomeGateway {
       store.upsertLiveOutcome(record);
       return record;
     } catch (err) {
+      lastSyncError = err.toString();
       debugPrint('[LiveOutcomeGateway] loadOutcomeDetail($outcomeId) failed: $err');
       return store.outcomeById(outcomeId);
     }
+  }
+
+  /// Adopts a prereview evidence finding (`POST /api/v0/outcomes/{id}/reviews/adopt-prereview`).
+  Future<void> adoptPrereview(
+    OutcomesStore store,
+    String outcomeId,
+    String evidenceId,
+  ) async {
+    await ffi.apiRequest(
+      method: 'POST',
+      apiPath: '/api/v0/outcomes/$outcomeId/reviews/adopt-prereview',
+      bodyJson: jsonEncode(<String, Object?>{
+        'evidenceId': evidenceId,
+        'clientRequestId': _nextClientRequestId('adopt'),
+      }),
+    );
+    store.adoptEvidence(outcomeId, evidenceId);
+    await loadOutcomeDetail(store, outcomeId);
   }
 
   /// Fetches execution transcript for a specific work item

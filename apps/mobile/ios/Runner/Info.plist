@@ -39,6 +39,21 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>remote-notification</string>
+	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>BotSeat uses the microphone for real-time voice conversations and voice memos.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>BotSeat uses the camera to capture photos and scan QR pairing codes.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>BotSeat accesses your photo library to attach images and videos to conversations.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>BotSeat saves downloaded media and images to your photo library.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>BotSeat connects to self-hosted BotSeat servers on your local network.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

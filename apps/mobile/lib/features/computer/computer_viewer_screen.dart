@@ -11,19 +11,60 @@ import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter/widgets.dart';
 
 /// `/bot/:id/computer` — Cloud Computer remote observation & generation-fenced
-/// VNC takeover view (`Spec 014` §7.3–7.4, task 4.3).
+/// takeover view (`Spec 014` §7.3–7.4, task 4.3).
+///
+/// Transport note: renders periodic PNG screen frames (`/screen/frame`),
+/// dispatches generation-fenced X11 actions (`/screen/actions`), and requests
+/// short-lived one-time VNC tickets (`/screen/vnc-ticket`, zero credentials in
+/// URLs). Live interactive RFB WebSocket frame streaming is not yet wired.
 ///
 /// Security invariants:
 /// - Defaults to strictly read-only observation mode: taps/drags are dropped
 ///   without sending any remote input until an exclusive control lease is held.
-/// - Requests a short-lived one-time VNC ticket (`POST .../screen/vnc-ticket`)
-///   carrying zero session tokens or VNC passwords in URLs.
+/// - Releases any active takeover lease automatically in `dispose()`.
 /// - Immediately falls back to read-only if control is preempted (`409`) or
 ///   disconnected, never replaying queued inputs.
 class ComputerViewerScreen extends StatefulWidget {
   const ComputerViewerScreen({super.key, required this.botId});
 
   final String botId;
+
+  /// Maps a tap inside a [BoxFit.contain] container to remote desktop `(x, y)`,
+  /// returning `null` if the tap landed on letterbox padding outside the image.
+  @visibleForTesting
+  static ({int x, int y})? mapTapToRemote({
+    required Offset localPosition,
+    required Size containerSize,
+    required int remoteWidth,
+    required int remoteHeight,
+  }) {
+    if (containerSize.width <= 0 ||
+        containerSize.height <= 0 ||
+        remoteWidth <= 0 ||
+        remoteHeight <= 0) {
+      return null;
+    }
+    final fitted = applyBoxFit(
+      BoxFit.contain,
+      Size(remoteWidth.toDouble(), remoteHeight.toDouble()),
+      containerSize,
+    );
+    final imageRect = Alignment.center.inscribe(
+      fitted.destination,
+      Offset.zero & containerSize,
+    );
+    if (!imageRect.contains(localPosition) ||
+        imageRect.width <= 0 ||
+        imageRect.height <= 0) {
+      return null;
+    }
+    final nx = (localPosition.dx - imageRect.left) / imageRect.width;
+    final ny = (localPosition.dy - imageRect.top) / imageRect.height;
+    return (
+      x: (nx * remoteWidth).round().clamp(0, remoteWidth - 1),
+      y: (ny * remoteHeight).round().clamp(0, remoteHeight - 1),
+    );
+  }
 
   @override
   State<ComputerViewerScreen> createState() => _ComputerViewerScreenState();
@@ -43,6 +84,8 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
   String? _error;
   Timer? _frameTimer;
   bool _started = false;
+  LiveBackendService? _liveRef;
+  bool _isLiveRef = false;
 
   @override
   void initState() {
@@ -53,9 +96,11 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final controller = AppScope.of(context);
+    _isLiveRef = controller.isLive;
+    _liveRef = LiveBackendService.maybeOf(controller);
     if (!_started) {
       _started = true;
-      final controller = AppScope.of(context);
       if (controller.isLive) {
         unawaited(_refreshAll());
         _startPolling();
@@ -88,6 +133,17 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _stopPolling();
+    if (_hasControl && _isLiveRef && _liveRef != null) {
+      unawaited(
+        _liveRef!.computer
+            .setTakeover(
+              widget.botId,
+              active: false,
+              controlId: _viewerControlId,
+            )
+            .catchError((_) => ComputerScreenStatus(botId: widget.botId, state: 'released')),
+      );
+    }
     _textInputCtrl.dispose();
     super.dispose();
   }
@@ -273,11 +329,15 @@ class _ComputerViewerScreenState extends State<ComputerViewerScreen> with Widget
     if (!_hasControl) return;
     final remoteW = _status?.width ?? 1280;
     final remoteH = _status?.height ?? 800;
-    if (box.maxWidth <= 0 || box.maxHeight <= 0) return;
-    final rx = ((details.localPosition.dx / box.maxWidth) * remoteW).round().clamp(0, remoteW);
-    final ry = ((details.localPosition.dy / box.maxHeight) * remoteH).round().clamp(0, remoteH);
+    final mapped = ComputerViewerScreen.mapTapToRemote(
+      localPosition: details.localPosition,
+      containerSize: Size(box.maxWidth, box.maxHeight),
+      remoteWidth: remoteW,
+      remoteHeight: remoteH,
+    );
+    if (mapped == null) return;
     playHaptic(HapticEffect.lightTap);
-    unawaited(_dispatchAction(action: 'click', x: rx, y: ry));
+    unawaited(_dispatchAction(action: 'click', x: mapped.x, y: mapped.y));
   }
 
   @override

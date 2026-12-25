@@ -10,6 +10,7 @@ import 'package:botseat_mobile/bridge/types.dart' as ffi_types;
 import 'package:botseat_mobile/bridge/voice.dart' as ffi_voice;
 import 'package:botseat_mobile/features/outcomes/outcomes_store.dart';
 import 'package:botseat_mobile/live/live_backend_service.dart';
+import 'package:botseat_mobile/live/live_push_and_share_service.dart';
 import 'package:botseat_mobile/state/app_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
@@ -148,24 +149,64 @@ void main() {
     );
     expect(fcmReg.enabled, isTrue);
 
-    await live.pushAndShare.updatePresence(
+    final seq1 = (await ffi.nextPresenceSeq()).toInt();
+    final seq2 = (await ffi.nextPresenceSeq()).toInt();
+    expect(seq2, greaterThan(seq1), reason: 'Persisted presence sequence must be strictly monotonic');
+
+    final presenceOk = await live.pushAndShare.updatePresence(
       clientId: hs.machineId!,
       active: true,
       activeChannelId: channelId,
     );
+    expect(presenceOk, isTrue, reason: 'POST /api/v0/notification-presence must succeed with monotonic sequence');
     await live.pushAndShare.unregisterPushDevice('${hs.machineId!}-ios');
     await live.pushAndShare.unregisterPushDevice('${hs.machineId!}-android');
 
-    final sharedEntry = await live.sendLiveMessage(
-      channelId: channelId,
-      text: 'Shared via Spec014 Live E2E: https://botseat.dev',
+    // Real `/share` upload via streaming POST /api/v0/assets + attached message delivery
+    final shareTempFile = File('${tempDir.path}/shared_note.txt');
+    await shareTempFile.writeAsString('Spec 014 real shared attachment payload');
+    var clearedPending = false;
+    final shareGateway = LivePushAndShareGateway(
+      controller: controller,
+      clearPendingOverride: () async {
+        clearedPending = true;
+      },
     );
-    expect(sharedEntry, isNotNull);
-    expect(sharedEntry!.status, ffi_types.OutboxStatus.reconciled);
+    final uploadedAtts = await shareGateway.deliverSharedPayload(
+      channelId: channelId,
+      payload: SharedPayload(
+        text: 'Shared via Spec014 Live E2E',
+        url: 'https://botseat.dev',
+        files: <SharedFileItem>[
+          SharedFileItem(
+            path: shareTempFile.path,
+            name: 'shared_note.txt',
+            mimeType: 'text/plain',
+            byteSize: await shareTempFile.length(),
+          ),
+        ],
+      ),
+      defaultSend: ({required channelId, required text, required attachmentRefs}) async {
+        final entry = await live.sendLiveMessage(
+          channelId: channelId,
+          text: text,
+          attachmentRefs: attachmentRefs,
+          rethrowOnError: true,
+        );
+        expect(entry, isNotNull);
+        expect(entry!.status, ffi_types.OutboxStatus.reconciled);
+        expect(entry.attachmentRefs.length, 1);
+      },
+    );
+    expect(uploadedAtts.length, 1);
+    expect(uploadedAtts.first.sha256, isNotNull);
+    expect(uploadedAtts.first.sha256!.length, 64);
+    expect(clearedPending, isTrue);
     // ignore: avoid_print
-    print('[E2E] Steps 1-3 PASS: outcomes/work-items/inbox/activity, plugins OAuth+QR, APNs/FCM push+presence+share');
+    print('[E2E] Steps 1-3 PASS: outcomes/work-items/inbox/activity, plugins OAuth+QR, APNs/FCM push+monotonic presence+real /api/v0/assets share');
 
     // 4. Cloud Computer Screen Status, Real Frame, VNC Ticket & Generation-Fenced Takeover
+    var createdRemoteScreen = false;
     try {
       final st = await live.computer.getScreenStatus(botId);
       expect(st.botId, botId);
@@ -173,6 +214,7 @@ void main() {
         expect(st.isReady, isTrue, reason: 'BOTSEAT_REQUIRE_LIVE_COMPUTER=1 requires computer screen status=ready');
       }
       if (st.isReady) {
+        createdRemoteScreen = true;
         final frame = await live.computer.fetchFrame(botId);
         expect(frame, isNotNull);
         expect(frame!.length, greaterThan(100));
@@ -233,7 +275,6 @@ void main() {
         expect(resumed.agentInputPaused, isFalse);
 
         await live.computer.setTakeover(botId, active: false, controlId: ctlId);
-        // Clean up test screen session on remote debug computer
         // ignore: avoid_print
         print('[E2E] Step 4 PASS: real PNG (${frame.length}B), VNC ticket, takeover gen=${taken.controlGeneration}, 409 stale rejected, pause/resume OK');
       }
@@ -247,6 +288,23 @@ void main() {
         isTrue,
         reason: 'Unexpected computer MobileError: code=${err.code} status=${err.httpStatus} msg=${err.userMessageEn}',
       );
+    } finally {
+      // Clean up ONLY our own test screen session on the remote debug computer.
+      final compUrl = Platform.environment['BOTSEAT_COMPUTER_URL'] ?? '';
+      final compToken = Platform.environment['BOTSEAT_COMPUTER_CONTROL_TOKEN'] ?? '';
+      if (createdRemoteScreen && compUrl.isNotEmpty && compToken.isNotEmpty) {
+        try {
+          final client = HttpClient();
+          final uri = Uri.parse('${compUrl.replaceAll(RegExp(r'/+$'), '')}/v1/screens/$botId');
+          final req = await client.deleteUrl(uri);
+          req.headers.set('Authorization', 'Bearer $compToken');
+          final resp = await req.close();
+          await resp.drain<void>();
+          client.close();
+          // ignore: avoid_print
+          print('[E2E] Step 4 cleanup: deleted test screen session $botId (status=${resp.statusCode})');
+        } catch (_) {}
+      }
     }
 
     // 5. Real-Time Voice Session (`/api/v0/voice/sessions`, Opus via Rust Core)
@@ -279,11 +337,22 @@ void main() {
       print('[E2E] Step 5 PASS (route + settings verified, no external voice key): code=${err.code} status=${err.httpStatus}');
     }
 
-    // 6. Browser Network Sharing (`machines/enroll` + lifecycle fencing via Rust Core)
+    // 6. Browser Network Sharing (real enroll + channel/connect + browser-network-identity + WS handshake)
     final egOn = await ffi.egressSetEnabled(enabled: true, deviceLabel: 'Spec014 Live E2E Device');
     expect(egOn.enabled, isTrue);
     expect(egOn.sharingState, 'active_foreground');
+    expect(egOn.connected, isTrue, reason: 'Egress WS handshake must genuinely connect on server');
+    expect(egOn.lastError, isNull, reason: 'Egress handshake must succeed with zero lastError');
     expect(egOn.machineId, hs.machineId);
+
+    // Verify real server-side provider registration in GET /api/v0/machines
+    final machinesRaw = await ffi.apiRequest(method: 'GET', apiPath: '/api/v0/machines');
+    final machinesDecoded = jsonDecode(machinesRaw) as Map<String, dynamic>;
+    final machines = (machinesDecoded['machines'] as List? ?? const <dynamic>[]).cast<Map<String, dynamic>>();
+    final mine = machines.where((m) => m['machineId'] == hs.machineId).firstOrNull;
+    expect(mine, isNotNull, reason: 'Mobile machine must be registered on server');
+    expect(mine!['deviceKind'], 'mobile');
+    expect(mine['online'], isTrue, reason: 'Mobile machine must be online after channel/connect + WS');
 
     final egBg = await ffi.egressNotifyLifecycle(isForeground: false);
     expect(egBg.sharingState, 'suspended_background');
@@ -292,8 +361,9 @@ void main() {
     final egOff = await ffi.egressSetEnabled(enabled: false, deviceLabel: 'Spec014 Live E2E Device');
     expect(egOff.enabled, isFalse);
     expect(egOff.sharingState, 'stopped');
+    expect(egOff.connected, isFalse);
     // ignore: avoid_print
-    print('[E2E] Step 6 PASS: machines/enroll mobile + active_foreground -> suspended_background -> stopped');
+    print('[E2E] Step 6 PASS: real enroll+channel/connect+identity+WS connected==true (server online=true) -> suspended_background -> stopped');
 
     // 7. Legacy Android & iOS Draft + Outbox Migration (Task 1.4 FFI verification against live server flush)
     final legacyHash = ffi.computeLegacyKotlinPartitionSha256(

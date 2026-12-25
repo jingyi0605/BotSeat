@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1444436879;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 972601204;
 
 // Section: executor
 
@@ -807,6 +807,41 @@ fn wire__crate__api__mobile_init_impl(
         },
     )
 }
+fn wire__crate__api__next_presence_seq_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "next_presence_seq",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::error::MobileError>(
+                    (move || async move {
+                        let output_ok = crate::api::next_presence_seq().await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__probe_server_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1375,6 +1410,49 @@ fn wire__crate__api__switch_saved_space_impl(
                 transform_result_sse::<_, crate::error::MobileError>(
                     (move || async move {
                         let output_ok = crate::api::switch_saved_space(api_partition_key).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__upload_asset_file_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "upload_asset_file",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_file_path = <String>::sse_decode(&mut deserializer);
+            let api_file_name = <String>::sse_decode(&mut deserializer);
+            let api_mime_type = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::error::MobileError>(
+                    (move || async move {
+                        let output_ok = crate::api::upload_asset_file(
+                            api_file_path,
+                            api_file_name,
+                            api_mime_type,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2536,30 +2614,32 @@ fn pde_ffi_dispatcher_primary_impl(
         19 => wire__crate__api__migrate_legacy_ios_impl(port, ptr, rust_vec_len, data_len),
         20 => wire__crate__api__mobile_handshake_impl(port, ptr, rust_vec_len, data_len),
         21 => wire__crate__api__mobile_init_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__retry_outbox_item_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__save_draft_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__send_message_optimistic_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__sign_in_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__sign_out_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__start_sync_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__stop_sync_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__subscribe_channel_messages_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__subscribe_heartbeat_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__subscribe_live_voice_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__subscribe_network_egress_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__subscribe_projections_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__subscribe_space_policy_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__switch_saved_space_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__voice_control_action_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__voice_notify_audio_interruption_impl(
+        22 => wire__crate__api__next_presence_seq_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__probe_server_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__retry_outbox_item_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__save_draft_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__send_message_optimistic_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__sign_in_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__sign_out_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__start_sync_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__stop_sync_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__subscribe_channel_messages_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__subscribe_heartbeat_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__subscribe_live_voice_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__subscribe_network_egress_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__subscribe_projections_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__subscribe_space_policy_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__switch_saved_space_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__upload_asset_file_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__voice_control_action_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__voice_notify_audio_interruption_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        39 => wire__crate__api__voice_start_session_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__voice_stop_session_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__voice_start_session_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__voice_stop_session_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }

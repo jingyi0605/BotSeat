@@ -52,6 +52,46 @@ pub struct StartOAuthRequest {
     pub state: Option<String>,
 }
 
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validate OAuth 2.1 `authorizationEndpoint`: strictly `https://` (allowing `http://` only
+/// for loopback hosts during local testing) to block `javascript:`/`file:`/downgrade attacks.
+pub(crate) fn validate_oauth_authorization_endpoint(raw: &str) -> Result<Url, ApiError> {
+    let url = Url::parse(raw.trim())
+        .map_err(|e| ApiError::bad_request("invalid_oauth_endpoint", e.to_string()))?;
+    match url.scheme() {
+        "https" if url.host().is_some() => Ok(url),
+        "http" if is_loopback_host(&url) => Ok(url),
+        _ => Err(ApiError::bad_request(
+            "invalid_oauth_endpoint",
+            "OAuth authorizationEndpoint must use https:// (or loopback http:// for local testing)",
+        )),
+    }
+}
+
+/// Validate OAuth 2.1 `redirectUri` against a strict scheme allowlist:
+/// `https://`, `botseat://`, or `http://` loopback (`localhost` / `127.0.0.1` / `[::1]`).
+pub(crate) fn validate_oauth_redirect_uri(raw: &str) -> Result<Url, ApiError> {
+    let url = Url::parse(raw.trim())
+        .map_err(|e| ApiError::bad_request("invalid_oauth_redirect_uri", e.to_string()))?;
+    match url.scheme() {
+        "https" if url.host().is_some() => Ok(url),
+        "botseat" => Ok(url),
+        "http" if is_loopback_host(&url) => Ok(url),
+        _ => Err(ApiError::bad_request(
+            "invalid_oauth_redirect_uri",
+            "OAuth redirectUri scheme must be https://, botseat://, or loopback http://",
+        )),
+    }
+}
+
 /// `POST /api/plugin-connections/:id/authenticate`
 pub async fn start_oauth(
     State(state): State<AppState>,
@@ -102,8 +142,9 @@ pub async fn start_oauth(
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(code_verifier.as_bytes()));
 
-    let mut auth_url = Url::parse(&req.authorization_endpoint)
-        .map_err(|e| ApiError::bad_request("invalid_oauth_endpoint", e.to_string()))?;
+    let mut auth_url = validate_oauth_authorization_endpoint(&req.authorization_endpoint)?;
+    let validated_redirect = validate_oauth_redirect_uri(&req.redirect_uri)?;
+    let redirect_uri_str = validated_redirect.as_str().to_owned();
     let is_google_auth = auth_url
         .host_str()
         .is_some_and(|h| h.eq_ignore_ascii_case("accounts.google.com"));
@@ -115,7 +156,7 @@ pub async fn start_oauth(
         let mut qp = auth_url.query_pairs_mut();
         qp.append_pair("response_type", "code");
         qp.append_pair("client_id", &req.client_id);
-        qp.append_pair("redirect_uri", &req.redirect_uri);
+        qp.append_pair("redirect_uri", &redirect_uri_str);
         qp.append_pair("state", &oauth_state);
         qp.append_pair("code_challenge", &challenge);
         qp.append_pair("code_challenge_method", "S256");
@@ -144,7 +185,7 @@ pub async fn start_oauth(
                 owner_user_id: auth.user_id.clone(),
                 session_id: auth.session_id.clone(),
                 code_verifier,
-                redirect_uri: req.redirect_uri,
+                redirect_uri: redirect_uri_str,
                 token_endpoint: req.token_endpoint,
                 client_id: req.client_id,
                 scope: req.scope,
@@ -1577,4 +1618,55 @@ pub async fn execute_file_transfer(
 
     transfer.status = "completed".to_owned();
     Ok(Json(json!({ "transfer": transfer.clone() })))
+}
+
+#[cfg(test)]
+mod oauth_validation_tests {
+    use super::*;
+
+    #[test]
+    fn authorization_endpoint_requires_https_or_loopback_http() {
+        assert!(
+            validate_oauth_authorization_endpoint("https://accounts.google.com/o/oauth2/v2/auth")
+                .is_ok()
+        );
+        assert!(validate_oauth_authorization_endpoint("http://127.0.0.1:9000/auth").is_ok());
+        assert!(validate_oauth_authorization_endpoint("http://localhost:8080/auth").is_ok());
+
+        for bad in [
+            "http://evil.example.com/auth",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "botseat://app/v1/share",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_oauth_authorization_endpoint(bad).is_err(),
+                "must reject authorizationEndpoint: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_uri_enforces_strict_scheme_allowlist() {
+        assert!(validate_oauth_redirect_uri("https://botseat.example.com/oauth/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("botseat://app/v1/oauth/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("http://127.0.0.1:8787/callback").is_ok());
+        assert!(validate_oauth_redirect_uri("http://localhost:8787/callback").is_ok());
+
+        for bad in [
+            "http://evil.example.com/callback",
+            "javascript:alert(1)",
+            "file:///tmp/cb",
+            "intent://evil",
+            "ftp://example.com/cb",
+            "",
+        ] {
+            assert!(
+                validate_oauth_redirect_uri(bad).is_err(),
+                "must reject redirectUri: {bad}"
+            );
+        }
+    }
 }
