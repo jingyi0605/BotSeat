@@ -515,6 +515,33 @@ impl PortableArchive {
                     row_obj.insert("auth_session_id".to_owned(), Value::Null);
                 }
 
+                // Spec 010.5 (`FP-101`): Portable Archive never embeds live personal device-link
+                // session keys (`session.db`) because cloning Signal ratchet keys causes instant
+                // WhatsApp session revocation. Reset persistent device-link connections to
+                // `needs_auth` and clear stale cursors/leases so the user cleanly re-links on the
+                // target host while keeping account labels, settings, and routines intact.
+                if table == "plugin_connections" {
+                    let is_persistent_device_link = row_obj
+                        .get("plugin_key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|pk| pk == "whatsapp")
+                        || row_obj
+                            .get("config")
+                            .and_then(|c| c.get("persistentState"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    if is_persistent_device_link {
+                        row_obj.insert("status".to_owned(), Value::String("needs_auth".to_owned()));
+                        row_obj.insert("device_link_state".to_owned(), Value::Null);
+                        row_obj.insert("poll_lease_owner".to_owned(), Value::Null);
+                        row_obj.insert("poll_lease_expires_at".to_owned(), Value::Null);
+                        if let Some(cfg) = row_obj.get_mut("config").and_then(Value::as_object_mut)
+                        {
+                            cfg.remove("event_cursor");
+                        }
+                    }
+                }
+
                 // Only project known non-generated columns present in this JSON object so omitted
                 // columns naturally fall back to PostgreSQL table DEFAULT expressions instead of NULL.
                 let present_cols: Vec<&String> = columns

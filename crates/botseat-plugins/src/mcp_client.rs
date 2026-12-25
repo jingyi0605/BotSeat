@@ -2,7 +2,7 @@
 //! - Streamable HTTP / SSE JSON-RPC 2.0 client (`HttpMcpClient`) with 30s timeout, `-32601` detection,
 //!   and secret-redacted diagnostics;
 //! - Packaged `stdio` JSON-RPC 2.0 process client (`StdioMcpClient`) with child process isolation;
-//! - `McpTransport` trait for composing Remote HTTP, Stdio, Computer-proxied, and Built-in connectors.
+//! - `McpTransport` trait for composing Remote HTTP, Stdio, Supervised persistent, and Built-in connectors.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -504,4 +504,122 @@ fn parse_call_tool_result(res: Value) -> McpCallResult {
         is_error,
         raw: res,
     }
+}
+
+/// Extract parsed JSON object from an MCP `tools/call` text content wrapper when applicable.
+pub fn parse_mcp_call_json_content(res: &McpCallResult) -> Value {
+    if let Some(sc) = res.raw.get("structuredContent")
+        && !sc.is_null()
+    {
+        return sc.clone();
+    }
+    if let Some(arr) = res.content.as_array()
+        && let Some(text) = arr
+            .first()
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+    {
+        return parsed;
+    }
+    res.content.clone()
+}
+
+/// Build the canonical `PersistentConnectorSpec` shared identically by `botseat-server` and
+/// `botseat-worker` so both sides target the same supervised process without spurious restarts.
+pub fn build_persistent_connector_spec(
+    connection_id: uuid::Uuid,
+    plugin_key: &str,
+    conn_config: &Value,
+    conn_def: Option<&crate::manifest::PluginConnectorDef>,
+) -> Option<botseat_core::plugin_triggers::PersistentConnectorSpec> {
+    let persistent = conn_def.is_some_and(|d| {
+        d.transport == crate::manifest::ConnectorTransport::Stdio && d.persistent_state
+    }) || conn_config
+        .get("persistentState")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !persistent {
+        return None;
+    }
+    // WeChat iLink currently runs via its built-in HTTP client unless explicitly given a custom command.
+    if plugin_key == "wechat"
+        && conn_config
+            .get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|c| c.trim().is_empty())
+    {
+        return None;
+    }
+    let command = conn_config
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| conn_def.and_then(|d| d.command.clone()))?;
+    let args = conn_config
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| conn_def.map(|d| d.args.clone()))
+        .unwrap_or_default();
+
+    let mut env = BTreeMap::new();
+    let allowed_setup_keys: Option<std::collections::HashSet<&str>> = conn_def
+        .and_then(|d| d.setup.as_ref())
+        .filter(|s| !s.fields.is_empty())
+        .map(|s| {
+            s.fields
+                .iter()
+                .flat_map(|f| {
+                    [f.name.as_str()]
+                        .into_iter()
+                        .chain(f.environment.as_deref())
+                })
+                .collect()
+        });
+    if let Some(vals) = conn_config.get("values").and_then(Value::as_object) {
+        for (k, v) in vals {
+            if let Some(ref allowed) = allowed_setup_keys
+                && !allowed.contains(k.as_str())
+            {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                if !s.trim().is_empty() {
+                    env.insert(k.clone(), s.trim().to_owned());
+                }
+            } else if let Some(b) = v.as_bool() {
+                env.insert(k.clone(), if b { "true" } else { "false" }.to_owned());
+            } else if let Some(n) = v.as_i64() {
+                env.insert(k.clone(), n.to_string());
+            }
+        }
+    }
+    let runtime_generation = conn_config
+        .get("runtime_generation")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let media_root = conn_config
+        .get("mediaRoot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Some(botseat_core::plugin_triggers::PersistentConnectorSpec {
+        connection_id: connection_id.to_string(),
+        plugin_key: plugin_key.to_owned(),
+        command,
+        args,
+        env,
+        runtime_generation,
+        media_root,
+    })
 }

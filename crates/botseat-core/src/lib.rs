@@ -21,6 +21,7 @@ pub mod models;
 pub mod network_policy;
 pub mod os_sandbox;
 pub mod outcome;
+pub mod plugin_triggers;
 pub mod plugins;
 pub mod prompt_sections;
 pub mod rfb;

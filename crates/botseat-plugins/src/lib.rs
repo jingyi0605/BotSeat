@@ -20,6 +20,7 @@ pub mod openapi;
 pub mod permission_gate;
 pub mod redactor;
 pub mod storage;
+pub mod supervisor;
 pub mod url_guard;
 pub mod work_tracking;
 
@@ -30,3 +31,4 @@ pub use enterprise_policy::{
     HubEnterprisePluginPolicyHook, InstalledPrivatePackage, call_enterprise_mcp_jsonrpc,
     default_builtin_plugin_catalog, extract_and_verify_private_zip_bytes,
 };
+pub use supervisor::{PersistentConnectorSupervisor, SupervisedConnectorTransport};
