@@ -38,7 +38,7 @@
 - 不复制或打包原版 `OutcomeGo` 的 TypeScript 源码、文案或 GPLv3 Java `runtime-patch` 补丁包（运行未修改的上游 `signal-cli v0.14.10` 发布版，并在文档中如实说明 `deleteForMe` 同步删除的原生行为边界）。
 - 不支持发送附件、语音/视频通话、阅后即焚/单次查看消息存档或群管理操作。
 - 不修改 `specs/001-BotSeat-Rust轻量化重写总体规划/docs/feature-parity-matrix.md`（建议条目写在 `docs/20261225-Signal功能对账矩阵变更建议.md`）。
-- 不修改 `crates/botseat-server/src/plugins/lifecycle.rs`。
+- 对 `crates/botseat-server/src/plugins/lifecycle.rs` 仅在卸载路径保留最小范围变更：当 `list_installations()` 成功时，回收不再被其他已安装插件（含内置清单）引用的 `_runtime/managed` 运行时缓存目录。
 
 ## 需求
 

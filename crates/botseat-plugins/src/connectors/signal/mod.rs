@@ -24,7 +24,9 @@ pub use inbound_events::{IncomingSignalEvent, SignalInboundEvents};
 pub use release::{
     RECOMMENDED_SIGNAL_CLI_VERSION, SIGNAL_GLIBC_REQUIRED_CODE, SignalLaunchSpec,
     ensure_signal_host_compatible, is_musl_without_glibc, is_musl_without_glibc_for,
-    recommended_signal_cli_version, resolve_signal_launch_spec, signal_runtime_assets,
+    recommended_signal_cli_version, resolve_signal_cli_override_env, resolve_signal_launch_spec,
+    resolve_signal_managed_runtime_env, resolve_signal_managed_runtime_env_with_host_check,
+    signal_runtime_assets,
 };
 pub use rpc::{RealSignalRpc, SignalReceiveCallback, SignalRpcBackend, SignalRpcFactory};
 pub use server::{run_signal_stdio_server, serve_signal_over_stdio};

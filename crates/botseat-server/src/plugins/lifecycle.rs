@@ -733,8 +733,8 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
     } else if let Some(ref m) = manifest
         && !m.runtime_assets.is_empty()
     {
-        let mut keep_keys = std::collections::BTreeSet::new();
         if let Ok(all_inst) = repo.list_installations().await {
+            let mut keep_keys = std::collections::BTreeSet::new();
             for other in all_inst {
                 if other.plugin_key == key {
                     continue;
@@ -746,12 +746,24 @@ pub(crate) async fn cleanup_persistent_plugin_on_uninstall(
                         ),
                     );
                 }
+                if let Some(bm) = find_builtin_manifest(&other.plugin_key) {
+                    keep_keys.extend(
+                        botseat_plugins::package_cache::ManagedRuntimeCache::asset_source_keys(
+                            &bm.runtime_assets,
+                        ),
+                    );
+                }
             }
+            botseat_plugins::package_cache::ManagedRuntimeCache::from_state_root(
+                state.connector_supervisor.plugin_state_root(),
+            )
+            .remove_assets(&m.runtime_assets, &keep_keys);
+        } else {
+            tracing::warn!(
+                plugin_key = %key,
+                "Skipping managed runtime asset cleanup because list_installations failed"
+            );
         }
-        botseat_plugins::package_cache::ManagedRuntimeCache::from_state_root(
-            state.connector_supervisor.plugin_state_root(),
-        )
-        .remove_assets(&m.runtime_assets, &keep_keys);
     }
 }
 

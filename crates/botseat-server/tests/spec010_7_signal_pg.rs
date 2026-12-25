@@ -25,7 +25,7 @@ use botseat_core::{
     ENTERPRISE_PLUGIN_NOT_AUTHORIZED_CODE, EnterprisePluginPolicyHook, PluginPolicyAction,
     PluginPolicyRequest,
 };
-use botseat_db::{IdentityRepo, Spec005BotRepo, run_migrations};
+use botseat_db::{IdentityRepo, Spec005BotRepo, Spec010PluginRepo, run_migrations};
 use botseat_plugins::PersistentConnectorSupervisor;
 use botseat_server::auth::session::issue_local_session;
 use botseat_server::{AppState, EventWakeupHub, ServerConfig, build_app};
@@ -656,15 +656,42 @@ async fn enterprise_policy_blocks_signal_connect_link_and_invoke_pg() {
 
 fn resolve_real_botseat_connector_binary() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    // Cargo places test binaries in `<target_dir>/debug/deps/<test>` and crate bins in `<target_dir>/debug/botseat-connector`.
-    let candidate = exe
+    // Cargo places test binaries in `<target_dir>/<profile>/deps/<test>` and crate bins in `<target_dir>/<profile>/botseat-connector`.
+    let profile_dir = exe
         .parent()
         .and_then(Path::parent)
-        .map(|d| d.join("botseat-connector"))
-        .expect("target debug dir");
+        .expect("target profile dir");
+    let candidate = profile_dir.join("botseat-connector");
+    if !candidate.is_file() {
+        let workspace_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("Cargo.toml");
+        let mut cmd = std::process::Command::new(env!("CARGO"));
+        cmd.args([
+            "build",
+            "--manifest-path",
+            workspace_manifest.to_str().expect("utf8 manifest path"),
+            "-p",
+            "botseat-plugins",
+            "--bin",
+            "botseat-connector",
+        ]);
+        if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+            cmd.arg("--release");
+        }
+        let status = cmd
+            .status()
+            .expect("failed spawning cargo build for botseat-connector");
+        assert!(
+            status.success(),
+            "cargo build -p botseat-plugins --bin botseat-connector failed with {status}"
+        );
+    }
     assert!(
         candidate.is_file(),
-        "Real botseat-connector binary not found at {}; build with `cargo build -p botseat-plugins --bin botseat-connector` first",
+        "Real botseat-connector binary not found at {}",
         candidate.display()
     );
     candidate
@@ -959,4 +986,163 @@ for line in sys.stdin:
         "deleting a disconnected Signal account must still transiently invoke remove_account -> unregister"
     );
     assert!(!expected_state_dir.exists());
+}
+
+#[tokio::test]
+async fn failed_runtime_resolution_persists_connect_error_and_still_stops_and_wipes_state_pg() {
+    let pool = setup_pool().await;
+    let td = tempfile::tempdir().unwrap();
+    let plugin_state_dir = td.path().join("plugin-state");
+    let plugin_media_dir = td.path().join("plugin-media");
+    let fake_mcp = write_mock_signal_connector(td.path(), "data:image/png;base64,AA==");
+
+    let supervisor = Arc::new(
+        PersistentConnectorSupervisor::new(plugin_state_dir.clone(), plugin_media_dir)
+            .expect("supervisor"),
+    );
+    let mut cfg = ServerConfig::for_tests(td.path().join("assets"));
+    cfg.space_env.auth_mode = botseat_core::AuthMode::Disabled;
+    let state = AppState::new(
+        pool.clone(),
+        cfg,
+        Arc::new(EventWakeupHub::new()),
+        CancellationToken::new(),
+    )
+    .with_connector_supervisor(Arc::clone(&supervisor));
+    let app = build_app(state);
+
+    let (st_inst, _) = json_req(
+        &app,
+        "POST",
+        "/api/v0/plugins/install",
+        Some(json!({ "pluginKey": "signal" })),
+    )
+    .await;
+    assert_eq!(st_inst, StatusCode::CREATED);
+
+    let (_, mgmt) = json_req(&app, "GET", "/api/v0/plugin-management", None).await;
+    let conn_id_str = mgmt["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["plugin_key"] == "signal" || c["pluginKey"] == "signal")
+        .and_then(|c| c["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let conn_id = Uuid::parse_str(&conn_id_str).unwrap();
+
+    // 1. Start connection with a valid mock connector so a child + private state dir exist
+    sqlx::query("UPDATE plugin_connections SET config = config || $2::jsonb WHERE id = $1")
+        .bind(conn_id)
+        .bind(json!({
+            "command": fake_mcp.to_string_lossy(),
+            "args": [],
+            "persistentState": true,
+            "values": {}
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (st_conn_ok, conn_ok_body) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/connect"),
+        None,
+    )
+    .await;
+    assert_eq!(st_conn_ok, StatusCode::OK, "connect failed: {conn_ok_body}");
+
+    let ak = plugin_account_key(&conn_id_str);
+    let state_dir = plugin_state_dir.join("signal").join(&ak);
+    fs::write(state_dir.join("store.json"), b"{\"version\":1}").unwrap();
+    assert!(state_dir.is_dir());
+    let running_before = supervisor
+        .status(&conn_id_str, "signal")
+        .await
+        .unwrap()
+        .running;
+    assert!(
+        running_before,
+        "supervised child should be running before forced resolution error"
+    );
+
+    // 2. Force resolve_persistent_connector_transport to fail via invalid relative SIGNAL_CLI_PATH
+    let repo = Spec010PluginRepo::new(pool.clone());
+    let current = repo.get_connection(conn_id).await.unwrap().unwrap();
+    let mut broken_cfg = current.config.clone();
+    broken_cfg["values"] = json!({ "SIGNAL_CLI_PATH": "relative/non-absolute-signal-cli" });
+    repo.update_connection_state(conn_id, current.status, &broken_cfg, None, None)
+        .await
+        .unwrap();
+
+    // 3. connect_connection must return error AND persist status=error + non-secret lastError
+    let (st_conn_err, err_body) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/connect"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_conn_err,
+        StatusCode::BAD_REQUEST,
+        "expected signal_cli_path_invalid: {err_body}"
+    );
+    assert_eq!(err_body["error"]["code"], json!("signal_cli_path_invalid"));
+
+    let (st_mgmt, mgmt_after) = json_req(&app, "GET", "/api/v0/plugin-management", None).await;
+    assert_eq!(st_mgmt, StatusCode::OK);
+    let row = mgmt_after["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == json!(conn_id_str))
+        .expect("connection row must exist after failed connect");
+    assert_eq!(row["status"], json!("error"));
+    let last_err = row["last_error"]
+        .as_str()
+        .or_else(|| row["lastError"].as_str())
+        .unwrap_or_default();
+    assert!(
+        last_err.contains("signal_cli_path_invalid"),
+        "expected persisted lastError containing error code, got: {row}"
+    );
+
+    // 4. disconnect_connection under forced resolution failure must STILL stop the running child
+    let (st_disc, _) = json_req(
+        &app,
+        "POST",
+        &format!("/api/v0/plugin-connections/{conn_id}/disconnect"),
+        None,
+    )
+    .await;
+    assert_eq!(st_disc, StatusCode::OK);
+    assert!(
+        !supervisor
+            .status(&conn_id_str, "signal")
+            .await
+            .unwrap()
+            .running,
+        "disconnect fallback must stop supervised child even when runtime resolution fails"
+    );
+    assert!(
+        state_dir.is_dir(),
+        "disconnect must preserve private state directory"
+    );
+
+    // 5. delete_connection_account under forced resolution failure must STILL wipe state_dir
+    let (st_del, del_body) = json_req(
+        &app,
+        "DELETE",
+        &format!("/api/v0/plugin-connections/{conn_id}/account"),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "delete failed: {del_body}");
+    assert!(
+        !state_dir.exists(),
+        "delete fallback must wipe private state directory even when runtime resolution fails"
+    );
+    assert!(repo.get_connection(conn_id).await.unwrap().is_none());
 }

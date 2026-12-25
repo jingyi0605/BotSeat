@@ -363,16 +363,36 @@ pub async fn connect_connection(
 
     let mut cfg = conn.config.clone();
 
-    // Spec 010.5 (`FP-101`): Route persistent stdio connectors (e.g. WhatsApp) to the
+    // Spec 010.5 (`FP-101`): Route persistent stdio connectors (e.g. WhatsApp, Signal) to the
     // worker-hosted `PersistentConnectorSupervisor` (zero `botseat-computer` dependency).
-    if let Some(transport) = crate::plugins::resolve_persistent_connector_transport(
+    let persistent_transport = match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &conn,
         conn_def.as_ref(),
     )
-    .await?
+    .await
     {
+        Ok(t) => t,
+        Err(err) => {
+            let err_msg = match &err {
+                ApiError::Core(c) => format!("{}: {}", c.code(), c.message()),
+                ApiError::Custom { code, message, .. } => format!("{code}: {message}"),
+                ApiError::RangeNotSatisfiable { .. } => "range_not_satisfiable".to_owned(),
+            };
+            let _ = repo
+                .update_connection_state(
+                    id,
+                    PluginConnectionStatus::Error,
+                    &cfg,
+                    None,
+                    Some(err_msg.as_str()),
+                )
+                .await;
+            return Err(err);
+        }
+    };
+    if let Some(transport) = persistent_transport {
         cfg["persistentState"] = json!(true);
         if let Some(ref dl_def) = conn_def.as_ref().and_then(|d| d.device_link.clone()) {
             let status_res = transport
@@ -882,9 +902,19 @@ pub async fn disconnect_connection(
         PluginPolicyAction::Disconnect,
     )?;
 
-    // Stop supervised persistent connector while PRESERVING private state (`Spec 010.5`)
+    // Stop supervised persistent connector while PRESERVING private state (`Spec 010.5`).
+    // If runtime resolution fails (e.g. musl host, invalid override, offline cache, enterprise
+    // restriction), fall back to direct supervisor `stop` so no running child is left orphaned.
     let conn_def = load_connector_def(&repo, &conn.plugin_key).await;
-    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+    let is_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        conn.id,
+        &conn.plugin_key,
+        &conn.config,
+        conn_def.as_ref(),
+    )
+    .is_some()
+        || conn.config.get("persistentState").and_then(Value::as_bool) == Some(true);
+    match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &conn,
@@ -892,7 +922,23 @@ pub async fn disconnect_connection(
     )
     .await
     {
-        let _ = transport.stop().await;
+        Ok(Some(transport)) => {
+            let _ = transport.stop().await;
+        }
+        Ok(None) => {}
+        Err(err) if is_persistent => {
+            tracing::warn!(
+                connection_id = %id,
+                plugin_key = %conn.plugin_key,
+                error = ?err,
+                "Persistent connector resolution failed during disconnect; falling back to direct supervisor stop"
+            );
+            let _ = state
+                .connector_supervisor
+                .stop(&id.to_string(), &conn.plugin_key)
+                .await;
+        }
+        Err(_) => {}
     }
 
     // Immediately cancel pending outbound notifications for disconnected connection (Req 8.2)
@@ -1387,8 +1433,22 @@ pub async fn delete_connection_account(
     )?;
     // Spec 010.5 (`FP-101`): For persistent supervised connectors, stop the process and
     // permanently delete its private per-account state directory before removing the DB row.
+    // Even if runtime resolution fails (musl host, offline, corrupt cache, enterprise restriction),
+    // fall back to direct supervisor `remove_state` so private keys/state are never orphaned.
     let conn_def = load_connector_def(&repo, &existing.plugin_key).await;
-    if let Ok(Some(transport)) = crate::plugins::resolve_persistent_connector_transport(
+    let is_persistent = botseat_plugins::mcp_client::build_persistent_connector_spec(
+        existing.id,
+        &existing.plugin_key,
+        &existing.config,
+        conn_def.as_ref(),
+    )
+    .is_some()
+        || existing
+            .config
+            .get("persistentState")
+            .and_then(Value::as_bool)
+            == Some(true);
+    match crate::plugins::resolve_persistent_connector_transport(
         &state,
         &auth,
         &existing,
@@ -1396,18 +1456,42 @@ pub async fn delete_connection_account(
     )
     .await
     {
-        let remove_tool = conn_def
-            .as_ref()
-            .and_then(|d| d.device_link.as_ref())
-            .map(|dl| dl.remove_tool.as_str());
-        if let Err(err) = transport.remove_state(remove_tool).await {
+        Ok(Some(transport)) => {
+            let remove_tool = conn_def
+                .as_ref()
+                .and_then(|d| d.device_link.as_ref())
+                .map(|dl| dl.remove_tool.as_str());
+            if let Err(err) = transport.remove_state(remove_tool).await {
+                tracing::warn!(
+                    connection_id = %id,
+                    plugin_key = %existing.plugin_key,
+                    error = ?err,
+                    "Failed removing persistent connector private state during account deletion"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(err) if is_persistent => {
             tracing::warn!(
                 connection_id = %id,
                 plugin_key = %existing.plugin_key,
                 error = ?err,
-                "Failed removing persistent connector private state during account deletion"
+                "Persistent connector resolution failed during account deletion; falling back to direct supervisor state wipe"
             );
+            if let Err(rm_err) = state
+                .connector_supervisor
+                .remove_state(&id.to_string(), &existing.plugin_key, None, None)
+                .await
+            {
+                tracing::warn!(
+                    connection_id = %id,
+                    plugin_key = %existing.plugin_key,
+                    error = ?rm_err,
+                    "Fallback supervisor state wipe failed during account deletion"
+                );
+            }
         }
+        Err(_) => {}
     }
     if let Err(err) = repo
         .cancel_pending_notifications_for_connection(id, "connection_deleted")
@@ -2599,7 +2683,13 @@ async fn build_stdio_mcp_client(
     let manifest = load_plugin_manifest(repo, &conn.plugin_key).await;
     let plugin_root =
         crate::plugins::resolve_installed_package_root(state, repo, &conn.plugin_key).await;
-    let runtime_env = crate::plugins::resolve_plugin_runtime_env(state, manifest.as_ref()).await?;
+    let runtime_env = crate::plugins::resolve_plugin_runtime_env_for_connection(
+        state,
+        manifest.as_ref(),
+        None,
+        Some(&conn.config),
+    )
+    .await?;
     let Some(launch) = resolve_stdio_connector_launch_with_manifest(
         &conn.config,
         conn_def,

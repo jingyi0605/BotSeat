@@ -69,6 +69,75 @@ pub fn is_musl_without_glibc() -> bool {
     is_musl_without_glibc_for(std::env::consts::OS, std::env::consts::ARCH, exists)
 }
 
+fn signal_glibc_required_error() -> CoreError {
+    CoreError::unavailable(
+        SIGNAL_GLIBC_REQUIRED_CODE,
+        "Signal's pinned Temurin JRE and libsignal runtime require a glibc Linux host or macOS arm64. This Alpine/musl container lacks a system glibc loader; run BotSeat on a glibc Linux host or macOS arm64, or configure a compatible SIGNAL_CLI_PATH.",
+    )
+}
+
+fn lookup_signal_env_value(
+    key: &str,
+    spec_env: Option<&BTreeMap<String, String>>,
+    conn_config: Option<&serde_json::Value>,
+    host_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    spec_env
+        .and_then(|m| m.get(key))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            conn_config
+                .and_then(|cfg| {
+                    cfg.get("values")
+                        .and_then(|v| v.get(key))
+                        .or_else(|| cfg.get("env").and_then(|v| v.get(key)))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            host_env
+                .get(key)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+}
+
+/// Extract a non-empty `SIGNAL_CLI_PATH` escape-hatch override (plus optional `JAVA_HOME`) from
+/// `spec_env`, `conn_config.values` / `conn_config.env`, or `host_env`.
+///
+/// Returning `Ok(Some(overrides))` tells callers to skip both the musl/glibc host gate and the
+/// ~198 MB managed runtime download, and inject those entries into child `spec.env` so they
+/// survive `PersistentConnectorSupervisor`'s `env_clear()`.
+pub fn resolve_signal_cli_override_env(
+    spec_env: Option<&BTreeMap<String, String>>,
+    conn_config: Option<&serde_json::Value>,
+    host_env: &BTreeMap<String, String>,
+) -> Result<Option<BTreeMap<String, String>>, CoreError> {
+    let Some(cli_path) =
+        lookup_signal_env_value("SIGNAL_CLI_PATH", spec_env, conn_config, host_env)
+    else {
+        return Ok(None);
+    };
+    if !Path::new(&cli_path).is_absolute() {
+        return Err(CoreError::validation(
+            "signal_cli_path_invalid",
+            "SIGNAL_CLI_PATH must be an absolute path to an executable.",
+        ));
+    }
+    let mut out = BTreeMap::new();
+    out.insert("SIGNAL_CLI_PATH".to_owned(), cli_path);
+    if let Some(java_home) = lookup_signal_env_value("JAVA_HOME", spec_env, conn_config, host_env) {
+        out.insert("JAVA_HOME".to_owned(), java_home);
+    }
+    Ok(Some(out))
+}
+
 /// Fail fast with `signal_glibc_required` BEFORE downloading ~198 MB of glibc runtime assets
 /// when running inside a musl Linux container without a custom `SIGNAL_CLI_PATH`.
 pub fn ensure_signal_host_compatible(env_map: &BTreeMap<String, String>) -> Result<(), CoreError> {
@@ -80,12 +149,59 @@ pub fn ensure_signal_host_compatible(env_map: &BTreeMap<String, String>) -> Resu
         return Ok(());
     }
     if is_musl_without_glibc() {
-        return Err(CoreError::unavailable(
-            SIGNAL_GLIBC_REQUIRED_CODE,
-            "Signal's pinned Temurin JRE and libsignal runtime require a glibc Linux host or macOS arm64. This Alpine/musl container lacks a system glibc loader; run BotSeat on a glibc Linux host or macOS arm64, or configure a compatible SIGNAL_CLI_PATH.",
-        ));
+        return Err(signal_glibc_required_error());
     }
     Ok(())
+}
+
+/// Shared Server/Worker resolver for Signal's runtime environment:
+/// 1. When `SIGNAL_CLI_PATH` is set (in `spec_env`, `conn_config`, or `host_env`), validates it,
+///    skips the musl/glibc check AND skips `ManagedRuntimeCache::resolve`, returning
+///    `SIGNAL_CLI_PATH` (+ optional `JAVA_HOME`) so it survives `env_clear()`.
+/// 2. Otherwise checks `host_is_musl_without_glibc` and fails fast with `signal_glibc_required`.
+/// 3. Unless `skip_ephemeral_https_download` is set (PG17 test harness), resolves pinned assets
+///    via `ManagedRuntimeCache`.
+pub async fn resolve_signal_managed_runtime_env_with_host_check(
+    plugin_state_root: &Path,
+    runtime_assets: &[RuntimeAssetPin],
+    spec_env: Option<&BTreeMap<String, String>>,
+    conn_config: Option<&serde_json::Value>,
+    host_env: &BTreeMap<String, String>,
+    host_is_musl_without_glibc: bool,
+    skip_ephemeral_https_download: bool,
+) -> Result<BTreeMap<String, String>, CoreError> {
+    if let Some(overrides) = resolve_signal_cli_override_env(spec_env, conn_config, host_env)? {
+        return Ok(overrides);
+    }
+    if host_is_musl_without_glibc {
+        return Err(signal_glibc_required_error());
+    }
+    if skip_ephemeral_https_download {
+        return Ok(BTreeMap::new());
+    }
+    let cache = ManagedRuntimeCache::from_state_root(plugin_state_root);
+    cache.resolve(runtime_assets).await
+}
+
+/// Production entry point using the live host's `is_musl_without_glibc()` probe.
+pub async fn resolve_signal_managed_runtime_env(
+    plugin_state_root: &Path,
+    runtime_assets: &[RuntimeAssetPin],
+    spec_env: Option<&BTreeMap<String, String>>,
+    conn_config: Option<&serde_json::Value>,
+    skip_ephemeral_https_download: bool,
+) -> Result<BTreeMap<String, String>, CoreError> {
+    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    resolve_signal_managed_runtime_env_with_host_check(
+        plugin_state_root,
+        runtime_assets,
+        spec_env,
+        conn_config,
+        &host_env,
+        is_musl_without_glibc(),
+        skip_ephemeral_https_download,
+    )
+    .await
 }
 
 /// Concrete launch specification for spawning `signal-cli jsonRpc`.
@@ -310,5 +426,169 @@ mod tests {
         let spec = resolve_signal_launch_spec(&env, td.path()).await.unwrap();
         assert_eq!(spec.program, PathBuf::from("/usr/local/bin/signal-cli"));
         assert!(spec.prefix_args.is_empty());
+    }
+
+    #[tokio::test]
+    async fn signal_cli_path_escape_hatch_bypasses_musl_and_download_and_survives_env_clear() {
+        use std::fs;
+        use std::sync::Arc;
+
+        let td = tempfile::tempdir().unwrap();
+        let state_root = td.path().join("plugin-state");
+        fs::create_dir_all(&state_root).unwrap();
+
+        let fake_cli = td.path().join("fake-musl-signal-cli.py");
+        fs::write(
+            &fake_cli,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "version":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"version":"0.14.10-musl"}}) + "\n")
+    elif m == "listAccounts":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":[]}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let assets = signal_runtime_assets();
+
+        // 1. Simulated musl WITHOUT SIGNAL_CLI_PATH -> fails fast with signal_glibc_required, zero download
+        let err = resolve_signal_managed_runtime_env_with_host_check(
+            &state_root,
+            &assets,
+            None,
+            None,
+            &BTreeMap::new(),
+            true,
+            false,
+        )
+        .await
+        .expect_err("musl without SIGNAL_CLI_PATH must fail with signal_glibc_required");
+        assert_eq!(err.code(), SIGNAL_GLIBC_REQUIRED_CODE);
+        assert!(
+            !state_root.join("_runtime").exists(),
+            "musl fail-fast must not download managed runtime assets"
+        );
+
+        // 2. Simulated musl WITH host SIGNAL_CLI_PATH + JAVA_HOME -> succeeds, zero download, preserves env
+        let mut host_env = BTreeMap::new();
+        host_env.insert("SIGNAL_CLI_PATH".to_owned(), fake_cli.display().to_string());
+        host_env.insert("JAVA_HOME".to_owned(), "/opt/musl-jre".to_owned());
+        let resolved_host = resolve_signal_managed_runtime_env_with_host_check(
+            &state_root,
+            &assets,
+            None,
+            None,
+            &host_env,
+            true,
+            false,
+        )
+        .await
+        .expect("SIGNAL_CLI_PATH in host env must bypass musl check and runtime download");
+        assert_eq!(
+            resolved_host.get("SIGNAL_CLI_PATH").map(String::as_str),
+            Some(fake_cli.to_str().unwrap())
+        );
+        assert_eq!(
+            resolved_host.get("JAVA_HOME").map(String::as_str),
+            Some("/opt/musl-jre")
+        );
+        assert!(!state_root.join("_runtime").exists());
+
+        // 3. Simulated musl WITH conn.config.values.SIGNAL_CLI_PATH -> also bypasses musl & download
+        let conn_cfg = serde_json::json!({
+            "values": { "SIGNAL_CLI_PATH": fake_cli.display().to_string() }
+        });
+        let resolved_cfg = resolve_signal_managed_runtime_env_with_host_check(
+            &state_root,
+            &assets,
+            None,
+            Some(&conn_cfg),
+            &BTreeMap::new(),
+            true,
+            false,
+        )
+        .await
+        .expect("SIGNAL_CLI_PATH in conn.config.values must bypass musl check and download");
+        assert_eq!(
+            resolved_cfg.get("SIGNAL_CLI_PATH").map(String::as_str),
+            Some(fake_cli.to_str().unwrap())
+        );
+        assert!(!state_root.join("_runtime").exists());
+
+        // 4. Verify injected SIGNAL_CLI_PATH survives supervisor env_clear() when spawning a child
+        let echo_mcp = td.path().join("echo-env-mcp.py");
+        fs::write(
+            &echo_mcp,
+            r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        res = {"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"env-check","version":"1"}}
+    elif m == "tools/call":
+        res = {"content":[{"type":"text","text":json.dumps({"signalCliPath": os.environ.get("SIGNAL_CLI_PATH"), "javaHome": os.environ.get("JAVA_HOME")})}],"isError":False}
+    else:
+        res = {"tools":[]}
+    sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&echo_mcp, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let sup = Arc::new(
+            crate::supervisor::PersistentConnectorSupervisor::new(
+                state_root.clone(),
+                td.path().join("plugin-media"),
+            )
+            .expect("supervisor"),
+        );
+        let spec = botseat_core::plugin_triggers::PersistentConnectorSpec {
+            connection_id: "conn-musl-escape-1".to_owned(),
+            plugin_key: "signal".to_owned(),
+            command: echo_mcp.display().to_string(),
+            args: Vec::new(),
+            env: resolved_host,
+            runtime_generation: 1,
+            media_root: None,
+        };
+        // Ensure child launches cleanly through supervisor's env_clear() and receives SIGNAL_CLI_PATH + JAVA_HOME
+        let out = sup
+            .invoke(&spec, "check", serde_json::json!({}), Some(5_000))
+            .await
+            .expect("supervised child must start with injected SIGNAL_CLI_PATH");
+        let parsed: serde_json::Value =
+            serde_json::from_str(out["content"][0]["text"].as_str().expect("text content"))
+                .unwrap();
+        assert_eq!(
+            parsed["signalCliPath"],
+            serde_json::json!(fake_cli.display().to_string())
+        );
+        assert_eq!(parsed["javaHome"], serde_json::json!("/opt/musl-jre"));
+        sup.stop("conn-musl-escape-1", "signal").await.unwrap();
     }
 }

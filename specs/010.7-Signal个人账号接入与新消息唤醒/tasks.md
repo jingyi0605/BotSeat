@@ -24,7 +24,7 @@
   - 先依赖什么：无
   - 开始前先看：`specs/000-Spec规范/Spec模板/`、`specs/010.5-WhatsApp个人账号与常驻连接器运行时/`、`docs/开发规范/20261224-机器人提示词与工具注入架构及新增工具开发规范.md`
   - 主要改哪里：`specs/010.7-Signal个人账号接入与新消息唤醒/**`
-  - 这一步先不做什么：不改 `feature-parity-matrix.md`，不改 `lifecycle.rs`。
+  - 这一步先不做什么：不改 `feature-parity-matrix.md`。
   - 怎么算完成：需求、设计、任务、验证映射一一闭环，唤醒方案已写入 `design.md`。
   - 怎么验证：文档通读核对。
   - 对应需求：`requirements.md` 全部需求
@@ -72,7 +72,7 @@
 
 - [x] 3.2 注册内置目录、守护进程入口、监督器超时、权限门控与 Server 设备关联自动触发 `finish_link`
   - 状态：DONE
-  - 这一步到底做什么：把 `signal` 接入 `catalog.rs`、`locales.rs`、`mcp_client.rs`、`permission_gate.rs`、`supervisor.rs`、`botseat-connector.rs`、`botseat-daemon/src/main.rs` 及 `botseat-server` 的 `oauth_and_device.rs` / `connections.rs`（严格不触碰 `lifecycle.rs`）。
+  - 这一步到底做什么：把 `signal` 接入 `catalog.rs`、`locales.rs`、`mcp_client.rs`、`permission_gate.rs`、`supervisor.rs`、`botseat-connector.rs`、`botseat-daemon/src/main.rs` 及 `botseat-server` 的 `mod.rs` / `oauth_and_device.rs` / `connections.rs` / `lifecycle.rs`（卸载时安全回收不再被其他插件引用的 `_runtime/managed` 运行时缓存）。
   - 做完你能看到什么：Signal 作为一级内置常驻连接器可被安装、在桌面端扫码关联（`start` 后自动进入后台 `finish_link` 并通过 2 秒 `poll` 收敛）、在 Tier 3 发现调用、并自动进入 `LongPollSupervisor`。
   - 先依赖什么：3.1
   - 开始前先看：`design.md` §2.4、§2.5.1
@@ -81,8 +81,8 @@
     - `crates/botseat-plugins/src/{mcp_client,permission_gate,supervisor}.rs`
     - `crates/botseat-plugins/src/bin/botseat-connector.rs`
     - `crates/botseat-daemon/src/main.rs`
-    - `crates/botseat-server/src/plugins/{oauth_and_device,connections}.rs`
-  - 这一步先不做什么：不修改 `crates/botseat-server/src/plugins/lifecycle.rs`。
+    - `crates/botseat-server/src/plugins/{mod,oauth_and_device,connections,lifecycle}.rs`
+  - 这一步先不做什么：不修改 `feature-parity-matrix.md`。
   - 怎么算完成：内置目录校验与全 workspace 编译/clippy 通过。
   - 怎么验证：`cargo test -p botseat-plugins`、`cargo clippy --workspace --all-targets -- -D warnings`
   - 对应需求：`requirements.md` 需求 1、需求 4.4
@@ -103,7 +103,7 @@
     - `crates/botseat-worker/tests/spec010_7_signal_wake_pg.rs`
   - 这一步先不做什么：绝不指向 `.env` 开发库。
   - 怎么算完成：所有测试通过且 `fmt` / `clippy` / `deny` 零警告。
-  - 怎么验证：`bash scripts/test-db.sh -p botseat-server --test spec010_7_signal_pg`、`bash scripts/test-db.sh -p botseat-worker --test spec010_7_signal_wake_pg`、`bash scripts/test-db.sh -p botseat-server --test spec004_2_tools_and_scheduling`、`bash scripts/test-db.sh -p botseat-worker --test spec004_2_prefix_and_parity`
+  - 怎么验证：先执行 `cargo build -p botseat-plugins --bin botseat-connector`（若在干净 target 目录直接跑测试，测试辅助函数也会自动触发构建该二进制），再执行 `bash scripts/test-db.sh -p botseat-server --test spec010_7_signal_pg`、`bash scripts/test-db.sh -p botseat-worker --test spec010_7_signal_wake_pg`、`bash scripts/test-db.sh -p botseat-server --test spec004_2_tools_and_scheduling`、`bash scripts/test-db.sh -p botseat-worker --test spec004_2_prefix_and_parity`
   - 对应需求：`requirements.md` 全部需求
   - 对应设计：`design.md` §7.1、§7.2
 

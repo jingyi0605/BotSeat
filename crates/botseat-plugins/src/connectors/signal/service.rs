@@ -135,7 +135,9 @@ impl SignalService {
                                     continue;
                                 }
                             }
-                            if let Err(err) = worker_store.commit_staged_async(staged).await {
+                            if staged.changed
+                                && let Err(err) = worker_store.commit_capture_async(&params).await
+                            {
                                 warn!(
                                     error_code = %err.code(),
                                     "Failed persisting Signal message store update"

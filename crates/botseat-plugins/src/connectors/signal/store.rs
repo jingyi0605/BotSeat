@@ -86,10 +86,11 @@ pub struct AttachmentLookup {
     pub sender: String,
 }
 
-/// Candidate result from staging an incoming `receive` envelope prior to disk commit.
+/// Preview result from staging an incoming `receive` envelope prior to disk commit.
+/// Intentionally holds NO snapshot of `PersistedStore` so a stale clone can never clobber
+/// concurrent `begin_send_async`, `finish_send_async`, or `bind_async` mutations.
 pub struct StagedCapture {
-    candidate: PersistedStore,
-    changed: bool,
+    pub changed: bool,
     pub incoming: Option<IncomingSignalEvent>,
 }
 
@@ -206,64 +207,71 @@ impl SignalStore {
         Ok(())
     }
 
-    /// Stage a `receive` envelope onto a candidate store copy WITHOUT mutating disk or memory.
-    /// Allows callers to durably record `staged.incoming` into the wake outbox before committing
-    /// `store.json` so a transient outbox failure remains cleanly replayable.
+    /// Stage a `receive` envelope on a dry-run copy WITHOUT mutating disk or memory and WITHOUT
+    /// retaining a stale store snapshot. Allows callers to durably record `staged.incoming` into
+    /// the wake outbox before calling `commit_capture_async(&params)` so transient outbox
+    /// failures remain cleanly replayable.
     pub fn stage_capture(&self, params: &Value) -> Result<Option<StagedCapture>, CoreError> {
         let guard = self.inner.lock().expect("signal store mutex");
         let Some(account) = guard.active_account.clone() else {
             return Ok(None);
         };
-        let value = params.get("result").unwrap_or(params);
-        let acct_str = value.get("account").and_then(Value::as_str);
-        if !matches_account(acct_str, &account) {
+        let Some(envelope) = extract_receive_envelope(params, &account) else {
             return Ok(None);
-        }
-        let Some(envelope) = value.get("envelope").filter(|v| v.is_object()) else {
+        };
+        let mut preview = guard.data.clone();
+        let (changed, incoming) = capture_envelope(&mut preview, &account, envelope);
+        Ok(Some(StagedCapture { changed, incoming }))
+    }
+
+    /// Re-apply a previously staged `receive` envelope against the CURRENT store state under
+    /// `write_gate` and persist off-reactor (persist-before-mutate). Concurrent `bind_async`,
+    /// `begin_send_async`, and `finish_send_async` updates that ran while the wake outbox was
+    /// flushing are always preserved.
+    pub async fn commit_capture_async(self: &Arc<Self>, params: &Value) -> Result<(), CoreError> {
+        let _gate = self.write_gate.lock().await;
+        let (path, candidate) = {
+            let guard = self.inner.lock().expect("signal store mutex");
+            let Some(account) = guard.active_account.clone() else {
+                return Ok(());
+            };
+            let Some(envelope) = extract_receive_envelope(params, &account) else {
+                return Ok(());
+            };
+            let mut candidate = guard.data.clone();
+            let (changed, _) = capture_envelope(&mut candidate, &account, envelope);
+            if !changed {
+                return Ok(());
+            }
+            compact_store(&mut candidate);
+            (guard.path.clone(), candidate)
+        };
+        let to_write = candidate.clone();
+        tokio::task::spawn_blocking(move || persist_atomic(&path, &to_write))
+            .await
+            .map_err(|e| CoreError::unavailable("signal_store_join", e.to_string()))??;
+        let mut guard = self.inner.lock().expect("signal store mutex");
+        guard.data = candidate;
+        Ok(())
+    }
+
+    /// Synchronous persist-before-mutate capture helper (used in unit tests).
+    pub fn capture(&self, params: &Value) -> Result<Option<IncomingSignalEvent>, CoreError> {
+        let mut guard = self.inner.lock().expect("signal store mutex");
+        let Some(account) = guard.active_account.clone() else {
+            return Ok(None);
+        };
+        let Some(envelope) = extract_receive_envelope(params, &account) else {
             return Ok(None);
         };
         let mut candidate = guard.data.clone();
         let (changed, incoming) = capture_envelope(&mut candidate, &account, envelope);
         if changed {
             compact_store(&mut candidate);
+            persist_atomic(&guard.path, &candidate)?;
+            guard.data = candidate;
         }
-        Ok(Some(StagedCapture {
-            candidate,
-            changed,
-            incoming,
-        }))
-    }
-
-    /// Commit a previously staged capture off-reactor (persist-before-mutate).
-    pub async fn commit_staged_async(
-        self: &Arc<Self>,
-        staged: StagedCapture,
-    ) -> Result<(), CoreError> {
-        if !staged.changed {
-            return Ok(());
-        }
-        let _gate = self.write_gate.lock().await;
-        let path = { self.inner.lock().expect("signal store mutex").path.clone() };
-        let to_write = staged.candidate.clone();
-        tokio::task::spawn_blocking(move || persist_atomic(&path, &to_write))
-            .await
-            .map_err(|e| CoreError::unavailable("signal_store_join", e.to_string()))??;
-        let mut guard = self.inner.lock().expect("signal store mutex");
-        guard.data = staged.candidate;
-        Ok(())
-    }
-
-    /// Synchronous persist-before-mutate capture helper (used in unit tests).
-    pub fn capture(&self, params: &Value) -> Result<Option<IncomingSignalEvent>, CoreError> {
-        let Some(staged) = self.stage_capture(params)? else {
-            return Ok(None);
-        };
-        if staged.changed {
-            let mut guard = self.inner.lock().expect("signal store mutex");
-            persist_atomic(&guard.path, &staged.candidate)?;
-            guard.data = staged.candidate;
-        }
-        Ok(staged.incoming)
+        Ok(incoming)
     }
 
     /// List locally collected ordinary messages newest arrival first.
@@ -526,6 +534,18 @@ fn matches_account(raw: Option<&str>, account: &SignalAccount) -> bool {
         return false;
     };
     v == account.aci || account.number.as_deref() == Some(v)
+}
+
+fn extract_receive_envelope<'a>(params: &'a Value, account: &SignalAccount) -> Option<&'a Value> {
+    let value = params
+        .get("result")
+        .filter(|v| v.is_object())
+        .unwrap_or(params);
+    let acct_str = value.get("account").and_then(Value::as_str);
+    if !matches_account(acct_str, account) {
+        return None;
+    }
+    value.get("envelope").filter(|v| v.is_object())
 }
 
 fn canonical_addr(account: &SignalAccount, raw: &str) -> String {
@@ -1489,5 +1509,139 @@ mod tests {
         let ok = store.begin_send("req-ro-12345", &fp).unwrap();
         assert!(!ok.existing);
         assert_eq!(ok.state, "unknown");
+    }
+
+    #[tokio::test]
+    async fn interleaved_send_and_bind_between_stage_and_commit_are_never_lost() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let td = tempfile::tempdir().unwrap();
+        let store = Arc::new(SignalStore::open(td.path()).unwrap());
+        store
+            .bind_async(&SignalAccount {
+                aci: "self-aci-1".to_owned(),
+                number: None,
+            })
+            .await
+            .unwrap();
+
+        // Also exercises explicit `"result": null` fallback to top-level `params`.
+        let receive_params = json!({
+            "result": null,
+            "account": "self-aci-1",
+            "envelope": {
+                "sourceUuid": "peer-aci-99",
+                "sourceNumber": "+15559990000",
+                "dataMessage": {
+                    "timestamp": 1700009000000i64,
+                    "message": "Arrived concurrently with send_message"
+                }
+            }
+        });
+
+        let fp1 = sha256_hex(b"interleaved-send-1");
+        let fp2 = sha256_hex(b"interleaved-send-2");
+        let staged_barrier = Arc::new(Barrier::new(2));
+        let mutated_barrier = Arc::new(Barrier::new(2));
+
+        let s_capture = Arc::clone(&store);
+        let b1 = Arc::clone(&staged_barrier);
+        let b2 = Arc::clone(&mutated_barrier);
+        let params_clone = receive_params.clone();
+        let capture_task = tokio::spawn(async move {
+            let staged = s_capture
+                .stage_capture(&params_clone)
+                .unwrap()
+                .expect("explicit result:null envelope must stage");
+            assert!(staged.changed);
+            assert!(staged.incoming.is_some());
+            // Pause right between `stage_capture` and `commit_capture_async`
+            b1.wait().await;
+            b2.wait().await;
+            s_capture.commit_capture_async(&params_clone).await.unwrap();
+        });
+
+        let s_mut = Arc::clone(&store);
+        let fp1_c = fp1.clone();
+        let fp2_c = fp2.clone();
+        let mutate_task = tokio::spawn(async move {
+            staged_barrier.wait().await;
+            let b_one = s_mut
+                .begin_send_async("req-interleave-1", &fp1_c)
+                .await
+                .unwrap();
+            assert!(!b_one.existing);
+            s_mut
+                .finish_send_async("req-interleave-1", json!({"timestamp": 999001}))
+                .await
+                .unwrap();
+            let b_two = s_mut
+                .begin_send_async("req-interleave-2", &fp2_c)
+                .await
+                .unwrap();
+            assert!(!b_two.existing);
+            // Interleaved bind_async updates the same ACI's phone number
+            s_mut
+                .bind_async(&SignalAccount {
+                    aci: "self-aci-1".to_owned(),
+                    number: Some("+15550001111".to_owned()),
+                })
+                .await
+                .unwrap();
+            mutated_barrier.wait().await;
+        });
+
+        capture_task.await.unwrap();
+        mutate_task.await.unwrap();
+
+        // In-memory state must retain the incoming message, BOTH sends, and the bound phone number
+        let msgs = store
+            .list(Some("contact:peer-aci-99"), None, None, Some(10))
+            .unwrap();
+        assert_eq!(msgs["messages"].as_array().unwrap().len(), 1);
+        let retry1 = store
+            .begin_send_async("req-interleave-1", &fp1)
+            .await
+            .unwrap();
+        assert!(retry1.existing);
+        assert_eq!(retry1.state, "sent");
+        let retry2 = store
+            .begin_send_async("req-interleave-2", &fp2)
+            .await
+            .unwrap();
+        assert!(retry2.existing);
+        assert_eq!(retry2.state, "unknown");
+
+        // Reopen from store.json on disk to prove nothing was lost on disk either
+        let reopened = SignalStore::open(td.path()).unwrap();
+        assert_eq!(
+            reopened
+                .list(Some("contact:peer-aci-99"), None, None, Some(10))
+                .unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let disk1 = reopened
+            .previous_send("req-interleave-1", &fp1)
+            .unwrap()
+            .expect("req-interleave-1 must persist on disk");
+        assert!(disk1.existing);
+        assert_eq!(disk1.state, "sent");
+        assert_eq!(disk1.result, Some(json!({"timestamp": 999001})));
+        let disk2 = reopened
+            .previous_send("req-interleave-2", &fp2)
+            .unwrap()
+            .expect("req-interleave-2 must persist on disk");
+        assert!(disk2.existing);
+        assert_eq!(disk2.state, "unknown");
+
+        // Verify bind_async phone number survived on disk
+        let raw_disk: Value =
+            serde_json::from_str(&fs::read_to_string(td.path().join("store.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw_disk["identity"]["number"], json!("+15550001111"));
     }
 }

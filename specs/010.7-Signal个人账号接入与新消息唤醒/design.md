@@ -124,10 +124,26 @@ flowchart LR
 | `crates/botseat-plugins/src/connectors/signal/` | 纯 Rust Signal 连接器：`release.rs`、`rpc.rs`、`store.rs`、`directory.rs`、`inbound_events.rs`、`service.rs`、`tools.rs`、`server.rs` | stdio JSON-RPC、环境变量、`signal-cli` 推送流 | JSON-RPC 响应、PNG QR、`signal_poll_events` 批次 |
 | `crates/botseat-plugins/src/connectors/{catalog,locales}.rs` | 注册内置 `signal` 插件清单、运行时资产、本地化文案、技能与第三方声明 | 静态配置与资源 | `PluginManifest` 与包文件集 |
 | `crates/botseat-plugins/src/{supervisor,mcp_client,permission_gate}.rs` | 为 `signal` 开放企业白名单常驻连接器（仍受 `FP-082` 约束）、150 秒冷启动初始化超时与默认发送行为（保留 `HostOnlyToolSet`、`research_readonly` 及用户显式 `Ask`/`Block` 覆盖） | 连接配置与调用请求 | 受监督连接与权限决策 |
-| `crates/botseat-server/src/plugins/{oauth_and_device,connections}.rs` | 驱动 Signal 设备关联（`start_link` 返回 QR 后立即触发异步 `finish_link`，供桌面端 2 秒 `poll` 自动收敛至 `ready`），不修改 `lifecycle.rs` | HTTP API 请求 | `deviceLink` 状态与连接状态 |
+| `crates/botseat-server/src/plugins/{mod,oauth_and_device,connections,lifecycle}.rs` | 驱动 Signal 设备关联（`start_link` 返回 QR 后立即触发异步 `finish_link`，供桌面端 2 秒 `poll` 自动收敛至 `ready`）、连接失败状态持久化、断连/删号失败兜底停止与状态清理、`SIGNAL_CLI_PATH` 逃生通道透传，以及卸载时安全回收未被引用的 `_runtime/managed` 缓存 | HTTP API 请求 | `deviceLink` 状态、连接状态与本地缓存回收 |
 | `crates/botseat-worker/src/plugins/event_poller.rs` | 支持 `signal` 整数游标、缺失 `ownerUserId` 静默拒绝与 `RoutineRevision.created_at` 积压水印过滤 | `signal_poll_events` 批次 | `plugin_event_routine` 作业与游标提交 |
 | `crates/botseat-db/src/archive/mod.rs` & `spec011_handover.rs` | Portable Archive 导入重置 `signal` 为 `needs_auth`；企业交接剥离 `signal` 例程 `accountKey` 并保证零状态迁移 | 归档目录 / 交接请求 | 清理后的导入行 / 脱敏交接包 |
 | `crates/botseat-daemon/src/main.rs` & `botseat-connector.rs` | 分发 `connector signal` 子命令至 `run_signal_stdio_server` | CLI 参数 | 常驻 stdio MCP 服务 |
+
+### 2.4.1 与 010.8 Slack 的合并注意
+
+本分支（`spec/010.7-signal`）在初版实现及第 1/2 轮复核整改中涉及以下共享文件，合并 `Spec 010.8`（Slack）或其他并行插件分支时请重点关注这些冲突面：
+
+- `crates/botseat-core/src/plugin_triggers.rs`（Signal 触发器校验、`actor_aliases` 匹配、离职交接脱敏）
+- `crates/botseat-db/src/archive/mod.rs`（Portable Archive 导入重置 Signal 连接状态与游标）
+- `crates/botseat-plugins/src/connectors/{mod,catalog,locales}.rs`（内置插件目录与本地化注册）
+- `crates/botseat-plugins/src/bin/botseat-connector.rs` 与 `crates/botseat-daemon/src/main.rs`（`connector signal` 子命令分发）
+- `crates/botseat-plugins/src/{mcp_client,permission_gate}.rs`（企业常驻白名单、150 秒冷启动超时与默认发送权限）
+- `crates/botseat-plugins/src/supervisor.rs`（`remove_state` 断开态临时拉起远端注销与 15 秒一致超时）
+- `crates/botseat-server/src/plugins/mod.rs`（`resolve_plugin_runtime_env` / `resolve_plugin_runtime_env_for_connection`）
+- `crates/botseat-server/src/plugins/connections.rs`（`connect_connection` 失败写库、`disconnect_connection` 与 `delete_connection_account` 失败兜底停进程/清状态）
+- `crates/botseat-server/src/plugins/lifecycle.rs`（`cleanup_persistent_plugin_on_uninstall` 卸载回收 `_runtime/managed`）
+- `crates/botseat-worker/src/plugins/event_poller.rs`（`actor_aliases` 透传与 Signal 整数游标）
+- `crates/botseat-worker/src/plugins/runtime_bridge.rs`（`resolve_worker_plugin_runtime_env` 与 `DbPluginToolBridge` `FP-082` 命名空间过滤）
 
 ### 2.5 关键流程
 
