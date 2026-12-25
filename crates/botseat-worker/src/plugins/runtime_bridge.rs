@@ -1330,10 +1330,15 @@ pub struct DbPluginToolBridge {
     enterprise_id: Option<String>,
     bot_id: Option<Uuid>,
     research_readonly: bool,
+    exclude_credential_plugins: bool,
     internal_server_url: Option<String>,
     control_token: Option<String>,
     policy_hook: Arc<dyn EnterprisePluginPolicyHook>,
     connector_supervisor: Arc<PersistentConnectorSupervisor>,
+}
+
+fn is_credential_plugin_key(plugin_key: &str) -> bool {
+    matches!(plugin_key, "bitwarden" | "1password")
 }
 
 impl DbPluginToolBridge {
@@ -1352,6 +1357,7 @@ impl DbPluginToolBridge {
             enterprise_id,
             bot_id: None,
             research_readonly: false,
+            exclude_credential_plugins: false,
             internal_server_url: None,
             control_token: None,
             policy_hook: Arc::new(DefaultEnterprisePluginPolicyHook::new()),
@@ -1376,6 +1382,13 @@ impl DbPluginToolBridge {
     /// Mark whether this turn executes inside a `research_readonly` subagent context.
     pub fn with_research_readonly(mut self, readonly: bool) -> Self {
         self.research_readonly = readonly;
+        self
+    }
+
+    /// Hide and block saved credential provider plugins (`bitwarden`, `1password`) in contexts
+    /// where interactive credential access is forbidden (non-`computerUse` subagents & routines).
+    pub fn with_exclude_credential_plugins(mut self, exclude: bool) -> Self {
+        self.exclude_credential_plugins = exclude;
         self
     }
 
@@ -1468,6 +1481,8 @@ impl DbPluginToolBridge {
             .into_iter()
             .filter(|conn| {
                 conn.status == PluginConnectionStatus::Ready
+                    && !(self.exclude_credential_plugins
+                        && is_credential_plugin_key(&conn.plugin_key))
                     && conn
                         .config
                         .get("ownerUserId")
@@ -1631,6 +1646,14 @@ impl DbPluginToolBridge {
             }
             None => (plugin_target, None),
         };
+        if self.exclude_credential_plugins && is_credential_plugin_key(plugin_key) {
+            return Err(CoreError::forbidden(
+                "credential_tool_forbidden",
+                format!(
+                    "Credential provider plugin '{plugin_key}' is forbidden in this execution context"
+                ),
+            ));
+        }
         let arg_conn_id = args
             .get("_connectionId")
             .and_then(Value::as_str)
@@ -2686,6 +2709,9 @@ impl PluginToolBridge for DbPluginToolBridge {
                 .and_then(Value::as_str)
                 .is_none_or(|o| o.is_empty() || o == self.owner_user_id);
             if !owner_ok || conn.status == PluginConnectionStatus::Ready {
+                continue;
+            }
+            if self.exclude_credential_plugins && is_credential_plugin_key(&conn.plugin_key) {
                 continue;
             }
             // Do not expose unauthorized storage connections

@@ -64,7 +64,23 @@ fn percent_encode_secret(input: &str, space_as_plus: bool, lowercase_hex: bool) 
     out
 }
 
+fn html_encode_secret(input: &str, single_quote_entity: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str(single_quote_entity),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn secret_redaction_variants(secret: &str) -> Vec<String> {
+    use base64::Engine as _;
     let mut variants = Vec::new();
     if secret.is_empty() {
         return variants;
@@ -90,6 +106,13 @@ fn secret_redaction_variants(secret: &str) -> Vec<String> {
     push_unique(percent_encode_secret(secret, false, true));
     push_unique(percent_encode_secret(secret, true, false));
     push_unique(percent_encode_secret(secret, true, true));
+    push_unique(base64::engine::general_purpose::STANDARD.encode(secret.as_bytes()));
+    push_unique(base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret.as_bytes()));
+    push_unique(base64::engine::general_purpose::URL_SAFE.encode(secret.as_bytes()));
+    push_unique(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_bytes()));
+    push_unique(html_encode_secret(secret, "&#39;"));
+    push_unique(html_encode_secret(secret, "&#x27;"));
+    push_unique(html_encode_secret(secret, "&apos;"));
     variants
 }
 
@@ -150,11 +173,23 @@ fn collect_secret_values(args: &Value) -> Vec<String> {
         .get("__secretFill")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        && let Some(t) = args.get("text").and_then(Value::as_str)
-        && !t.is_empty()
-        && !out.iter().any(|x| x == t)
     {
-        out.push(t.to_owned());
+        if let Some(t) = args.get("text").and_then(Value::as_str)
+            && !t.is_empty()
+            && !out.iter().any(|x| x == t)
+        {
+            out.push(t.to_owned());
+        }
+        if let Some(fields) = args.get("fields").and_then(Value::as_array) {
+            for field in fields {
+                if let Some(val) = field.get("value").and_then(Value::as_str)
+                    && !val.is_empty()
+                    && !out.iter().any(|x| x == val)
+                {
+                    out.push(val.to_owned());
+                }
+            }
+        }
     }
     out
 }
@@ -875,6 +910,52 @@ mod tests {
         redact_secrets_in_value(&mut val, &[secret]);
         assert!(!val.to_string().contains("quote"));
         assert!(!val.to_string().contains("slash"));
+    }
+
+    #[test]
+    fn redaction_strips_base64_and_html_entity_variants_and_harvests_field_values() {
+        use base64::Engine as _;
+        let secret = "a&<b>\"'c?+=".to_owned();
+        let b64_std = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        let b64_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret.as_bytes());
+        let b64_url = base64::engine::general_purpose::URL_SAFE.encode(secret.as_bytes());
+        let b64_url_nopad =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        let html_39 = html_encode_secret(&secret, "&#39;");
+        let html_x27 = html_encode_secret(&secret, "&#x27;");
+        let html_apos = html_encode_secret(&secret, "&apos;");
+
+        let payload = format!(
+            "s1={b64_std} s2={b64_nopad} u1={b64_url} u2={b64_url_nopad} h1={html_39} h2={html_x27} h3={html_apos}"
+        );
+        let redacted = redact_secrets_in_str(&payload, std::slice::from_ref(&secret));
+        for forbidden in [
+            &secret,
+            &b64_std,
+            &b64_nopad,
+            &b64_url,
+            &b64_url_nopad,
+            &html_39,
+            &html_x27,
+            &html_apos,
+        ] {
+            assert!(
+                !redacted.contains(forbidden),
+                "leaked variant '{forbidden}' in '{redacted}'"
+            );
+        }
+        assert_eq!(redacted.matches("[REDACTED]").count(), 7);
+
+        // collect_secret_values must harvest fields[].value when __secretFill is true even without __secretValues
+        let harvested = collect_secret_values(&json!({
+            "__secretFill": true,
+            "fields": [
+                { "selector": "#user", "value": "alice@corp.test" },
+                { "selector": "#pass", "value": secret }
+            ]
+        }));
+        assert!(harvested.contains(&"alice@corp.test".to_owned()));
+        assert!(harvested.contains(&secret));
     }
 
     #[test]

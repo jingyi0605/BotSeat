@@ -949,11 +949,13 @@ impl BitwardenVaultClient {
         })?;
 
         // Step 3: Derive master key & stretched key off the async runtime
-        let pw_owned = self.config.master_password.clone();
+        let mut pw_owned = self.config.master_password.clone();
         let email_owned = self.config.email.clone();
         let stretched_key =
             tokio::task::spawn_blocking(move || -> Result<SymmetricKey, CoreError> {
-                let mut master_key = derive_master_key(&pw_owned, &email_owned, kdf_params)?;
+                let master_res = derive_master_key(&pw_owned, &email_owned, kdf_params);
+                zeroize_string(&mut pw_owned);
+                let mut master_key = master_res?;
                 let stretched = stretch_master_key(&master_key);
                 zeroize_bytes(&mut master_key);
                 stretched
@@ -1245,9 +1247,11 @@ impl BitwardenVaultClient {
                 )
             })?;
 
-        let decrypted = decrypt_enc_string_utf8(enc_value, cipher_key.as_ref())?;
+        let mut decrypted = decrypt_enc_string_utf8(enc_value, cipher_key.as_ref())?;
         let final_value = if field == "totp" {
-            generate_totp_code(&decrypted)?
+            let code_res = generate_totp_code(&decrypted);
+            zeroize_string(&mut decrypted);
+            code_res?
         } else {
             decrypted
         };

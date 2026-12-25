@@ -172,10 +172,31 @@ pub fn build_internal_tool_plan_with_frozen(
             .into_iter()
             .filter(|t| !forbidden.contains(&t.name.as_str()))
             .collect();
+        // `computerUse` subagents may invoke saved credential providers via Tier 3 `builtin`
+        // (static contracts from `ToolContractRegistry`, keeping top-level `tools` immutable).
+        // All other subagent types and background automation origins stay strictly blocked.
+        let mut lazy_categories = Vec::new();
+        if stype == botseat_core::subagent::SubagentType::ComputerUse
+            && !ctx.is_background_automation()
+        {
+            let mut cred_tools = vec![
+                contract_tool("GetCredentialProviderStatus", "builtin", false, false),
+                contract_tool("ListCredentials", "builtin", false, false),
+                contract_tool("RequestCredentialReadApproval", "builtin", false, false),
+                contract_tool("ReadCredential", "builtin", false, false),
+            ];
+            cred_tools.sort_by(|a, b| a.name.cmp(&b.name));
+            lazy_categories.push(InternalToolCategory {
+                id: "builtin",
+                description: "First-party BotSeat saved credential provider tools (zero-plaintext secure fill)."
+                    .to_owned(),
+                tools: cred_tools,
+            });
+        }
         return InternalToolPlan {
             direct_tools,
             tier2_preloaded: Vec::new(),
-            lazy_categories: Vec::new(),
+            lazy_categories,
         };
     }
 
@@ -1194,6 +1215,67 @@ mod tests {
         digest_ctx.is_silent_digest = true;
         let digest_tools = build_internal_tool_descriptors(&digest_ctx);
         assert_eq!(digest_tools.len(), 2);
+    }
+
+    #[test]
+    fn computer_use_subagent_exposes_tier3_credential_tools_while_others_and_routines_stay_blocked()
+    {
+        let cred_tools = [
+            "GetCredentialProviderStatus",
+            "ListCredentials",
+            "RequestCredentialReadApproval",
+            "ReadCredential",
+        ];
+
+        // computerUse subagent receives the 4 credential tools ONLY in Tier 3 `builtin` lazy category
+        let mut cu_ctx = sample_dm_ctx();
+        cu_ctx.is_subagent = true;
+        cu_ctx.subagent_type = Some("computerUse".to_owned());
+        let cu_plan = build_internal_tool_plan(&cu_ctx);
+        for name in cred_tools {
+            assert!(
+                !cu_plan.direct_tools.iter().any(|t| t.name == name),
+                "{name} must NOT be promoted into top-level direct_tools for computerUse"
+            );
+        }
+        let builtin_cat = cu_plan
+            .lazy_categories
+            .iter()
+            .find(|c| c.id == "builtin")
+            .expect("computerUse subagent must have Tier 3 builtin lazy category");
+        for name in cred_tools {
+            assert!(
+                builtin_cat.tools.iter().any(|t| t.name == name),
+                "computerUse Tier 3 builtin category must expose {name}"
+            );
+        }
+
+        // All other subagent types MUST NOT receive credential tools
+        for other_sub in ["executor", "knowledgeWork", "videoReview", "watchVideo"] {
+            let mut ctx = sample_dm_ctx();
+            ctx.is_subagent = true;
+            ctx.subagent_type = Some(other_sub.to_owned());
+            let all = build_internal_tool_descriptors(&ctx);
+            for name in cred_tools {
+                assert!(
+                    !all.iter().any(|t| t.name == name),
+                    "subagent '{other_sub}' must NOT receive {name}"
+                );
+            }
+        }
+
+        // Background automation / routine origins MUST NOT receive credential tools
+        for origin in ["routine", "automation", "curation", "voice_digest_silent"] {
+            let mut ctx = sample_dm_ctx();
+            ctx.run_origin = origin.to_owned();
+            let all = build_internal_tool_descriptors(&ctx);
+            for name in cred_tools {
+                assert!(
+                    !all.iter().any(|t| t.name == name),
+                    "origin '{origin}' must NOT receive {name}"
+                );
+            }
+        }
     }
 }
 

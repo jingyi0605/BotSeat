@@ -410,6 +410,7 @@ impl DaemonBotRunExecutor {
         owner_user_id: &str,
         bot_id: Option<Uuid>,
         research_readonly: bool,
+        exclude_credential_plugins: bool,
     ) -> Arc<DbPluginToolBridge> {
         let mut bridge = DbPluginToolBridge::new(
             self.pool.clone(),
@@ -420,6 +421,7 @@ impl DaemonBotRunExecutor {
         )
         .with_bot_id(bot_id)
         .with_research_readonly(research_readonly)
+        .with_exclude_credential_plugins(exclude_credential_plugins)
         .with_internal_server(self.internal_server_url.clone(), self.control_token.clone());
         if let Some(hook) = &self.plugin_policy_hook {
             bridge = bridge.with_policy_hook(Arc::clone(hook));
@@ -1268,7 +1270,88 @@ fn percent_encode_secret(input: &str, space_as_plus: bool, lowercase_hex: bool) 
     out
 }
 
+fn is_credential_plugin_tool_name(name: &str) -> bool {
+    let plugin_key = name
+        .split_once(':')
+        .map(|(prefix, _)| prefix.split_once('@').map_or(prefix, |(k, _)| k))
+        .unwrap_or("");
+    matches!(plugin_key, "bitwarden" | "1password")
+}
+
+/// Async drop-guard that purges turn-scoped `SecureFillLease`s even if the turn future is
+/// dropped by cancellation (`tokio::select!`) or unwinds on a panic.
+struct SecureFillPurgeGuard {
+    base_url: Option<String>,
+    control_token: Option<String>,
+    bot_id: Uuid,
+    run_id: Uuid,
+    disarmed: bool,
+}
+
+impl SecureFillPurgeGuard {
+    fn new(
+        base_url: Option<String>,
+        control_token: Option<String>,
+        bot_id: Uuid,
+        run_id: Uuid,
+    ) -> Self {
+        Self {
+            base_url,
+            control_token,
+            bot_id,
+            run_id,
+            disarmed: false,
+        }
+    }
+
+    async fn purge_now(mut self) {
+        self.disarmed = true;
+        if let Some(base_url) = self.base_url.take() {
+            InternalToolsHttpClient::new(base_url, self.control_token.take())
+                .purge_secure_fill(self.bot_id, Some(self.run_id))
+                .await;
+        }
+    }
+}
+
+impl Drop for SecureFillPurgeGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let Some(base_url) = self.base_url.take() else {
+            return;
+        };
+        let control_token = self.control_token.take();
+        let bot_id = self.bot_id;
+        let run_id = self.run_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                InternalToolsHttpClient::new(base_url, control_token)
+                    .purge_secure_fill(bot_id, Some(run_id))
+                    .await;
+            });
+        }
+    }
+}
+
+fn html_encode_secret(input: &str, single_quote_entity: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str(single_quote_entity),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn secret_redaction_variants(secret: &str) -> Vec<String> {
+    use base64::Engine as _;
     let mut variants = Vec::new();
     if secret.is_empty() {
         return variants;
@@ -1294,6 +1377,13 @@ fn secret_redaction_variants(secret: &str) -> Vec<String> {
     push_unique(percent_encode_secret(secret, false, true));
     push_unique(percent_encode_secret(secret, true, false));
     push_unique(percent_encode_secret(secret, true, true));
+    push_unique(base64::engine::general_purpose::STANDARD.encode(secret.as_bytes()));
+    push_unique(base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret.as_bytes()));
+    push_unique(base64::engine::general_purpose::URL_SAFE.encode(secret.as_bytes()));
+    push_unique(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_bytes()));
+    push_unique(html_encode_secret(secret, "&#39;"));
+    push_unique(html_encode_secret(secret, "&#x27;"));
+    push_unique(html_encode_secret(secret, "&apos;"));
     variants
 }
 
@@ -2100,7 +2190,16 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         let direct_internal_descriptors = internal_plan.direct_tools.clone();
         let internal_descriptors = internal_plan.all_tools();
 
-        let plugin_bridge = self.build_plugin_bridge(&bot.owner_user_id, Some(bot.id), false);
+        let exclude_cred_plugins = matches!(
+            req.origin.as_str(),
+            "routine" | "automation" | "curation" | "voice_digest_silent"
+        );
+        let plugin_bridge = self.build_plugin_bridge(
+            &bot.owner_user_id,
+            Some(bot.id),
+            false,
+            exclude_cred_plugins,
+        );
         let plugin_ns_summaries: Vec<CatalogNamespaceSummary> =
             match PluginToolBridge::dynamic_plugin_namespaces(plugin_bridge.as_ref(), "").await {
                 Ok(list) => list
@@ -2656,6 +2755,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             None
         };
 
+        let purge_guard = SecureFillPurgeGuard::new(
+            self.internal_server_url.clone(),
+            self.control_token.clone(),
+            req.bot_id,
+            req.run_id,
+        );
         let run_result = agent_loop
             .run_turn(
                 &cfg,
@@ -2666,12 +2771,8 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             )
             .await;
 
-        // Purge any remaining turn-scoped SecureFillLeases on turn end, error, or cancellation.
-        if let Some(ref base_url) = self.internal_server_url {
-            InternalToolsHttpClient::new(base_url.clone(), self.control_token.clone())
-                .purge_secure_fill(req.bot_id, Some(req.run_id))
-                .await;
-        }
+        // Purge any remaining turn-scoped SecureFillLeases on turn end, error, cancel, or panic.
+        purge_guard.purge_now().await;
 
         let outcome = match run_result {
             Ok(o) => o,
@@ -2981,10 +3082,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                     .subagent_type
                     .trim()
                     .eq_ignore_ascii_case("research-readonly");
+            let exclude_cred_plugins = stype != botseat_core::subagent::SubagentType::ComputerUse;
             let plugin_bridge = self.build_plugin_bridge(
                 &parent_bot.owner_user_id,
                 Some(req.parent_bot_id),
                 is_research_ro,
+                exclude_cred_plugins,
             );
             if let Ok(ptools) = crate::plugins::PluginToolBridge::visible_plugin_tools(
                 plugin_bridge.as_ref(),
@@ -2995,7 +3098,10 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 plugin_tool_names = ptools
                     .into_iter()
                     .map(|t| t.name)
-                    .filter(|name| !forbidden.contains(&name.as_str()))
+                    .filter(|name| {
+                        !(forbidden.contains(&name.as_str())
+                            || (exclude_cred_plugins && is_credential_plugin_tool_name(name)))
+                    })
                     .collect();
             }
             agent_loop = agent_loop.with_plugin_tool_bridge(plugin_bridge);
@@ -3050,6 +3156,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             _ => None,
         };
 
+        let sub_purge_guard = SecureFillPurgeGuard::new(
+            self.internal_server_url.clone(),
+            self.control_token.clone(),
+            req.parent_bot_id,
+            req.run_id,
+        );
         let sub_run_result = agent_loop
             .run_turn(
                 &cfg,
@@ -3060,11 +3172,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             )
             .await;
 
-        if let Some(ref base_url) = self.internal_server_url {
-            InternalToolsHttpClient::new(base_url.clone(), self.control_token.clone())
-                .purge_secure_fill(req.parent_bot_id, Some(req.run_id))
-                .await;
-        }
+        sub_purge_guard.purge_now().await;
 
         let outcome = sub_run_result.map_err(DbError::Core)?;
 
@@ -3187,7 +3295,9 @@ impl BotRunExecutor for DaemonBotRunExecutor {
         };
 
         let sandbox: Arc<dyn SandboxExecutionDriver> = Arc::new(NoneDriver);
-        let plugin_bridge = self.build_plugin_bridge(&owner_user_id, resolved_bot_id, false);
+        // Always exclude credential provider plugins (`bitwarden`, `1password`) in routine runs,
+        // including botless routines that skip `send_handler`.
+        let plugin_bridge = self.build_plugin_bridge(&owner_user_id, resolved_bot_id, false, true);
         let delivery = Arc::<TurnDelivery>::default();
         let mut agent_loop = NativeAgentLoop::new(model_provider, sandbox)
             .with_pg_pool(self.pool.clone())
@@ -3346,6 +3456,12 @@ impl BotRunExecutor for DaemonBotRunExecutor {
     ) {
         if let Some(client) = self.internal_tools_client() {
             retract_preview_directly(&client, channel_id, bot_id, run_id, origin, reason).await;
+        }
+    }
+
+    async fn purge_run_secure_fill(&self, bot_id: Uuid, run_id: Uuid) {
+        if let Some(client) = self.internal_tools_client() {
+            client.purge_secure_fill(bot_id, Some(run_id)).await;
         }
     }
 }
@@ -3563,5 +3679,53 @@ mod delivery_tests {
             "Preparing the report",
             &[AgentTurnMessage::new("tool", "ok")]
         ));
+    }
+
+    #[test]
+    fn credential_redaction_strips_base64_and_html_entities() {
+        use base64::Engine as _;
+        let secret = "s&<e>\"'c?+=".to_owned();
+        let b64_std = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        let b64_nopad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(secret.as_bytes());
+        let b64_url = base64::engine::general_purpose::URL_SAFE.encode(secret.as_bytes());
+        let b64_url_nopad =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        let html_39 = html_encode_secret(&secret, "&#39;");
+        let html_x27 = html_encode_secret(&secret, "&#x27;");
+        let html_apos = html_encode_secret(&secret, "&apos;");
+        let raw = format!(
+            "raw={secret} b1={b64_std} b2={b64_nopad} u1={b64_url} u2={b64_url_nopad} h1={html_39} h2={html_x27} h3={html_apos}"
+        );
+        let redacted = redact_credential_strings(&raw, std::slice::from_ref(&secret));
+        for forbidden in [
+            &secret,
+            &b64_std,
+            &b64_nopad,
+            &b64_url,
+            &b64_url_nopad,
+            &html_39,
+            &html_x27,
+            &html_apos,
+        ] {
+            assert!(
+                !redacted.contains(forbidden),
+                "worker redaction leaked '{forbidden}' in '{redacted}'"
+            );
+        }
+        assert_eq!(redacted.matches("[REDACTED]").count(), 8);
+    }
+
+    #[test]
+    fn credential_plugin_tool_name_filter_matches_bitwarden_and_onepassword() {
+        assert!(is_credential_plugin_tool_name("bitwarden:list_credentials"));
+        assert!(is_credential_plugin_tool_name(
+            "bitwarden@01900000-0000-7000-8000-000000000001:read_credential"
+        ));
+        assert!(is_credential_plugin_tool_name("1password:list_credentials"));
+        assert!(is_credential_plugin_tool_name(
+            "1password@01900000-0000-7000-8000-000000000002:read_credential"
+        ));
+        assert!(!is_credential_plugin_tool_name("gmail:send_message"));
+        assert!(!is_credential_plugin_tool_name("ListCredentials"));
     }
 }

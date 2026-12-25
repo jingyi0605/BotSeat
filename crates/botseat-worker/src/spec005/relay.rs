@@ -269,6 +269,7 @@ impl BotWakeQueueHandler {
 
             match exec_res {
                 Ok(None) => {
+                    executor.purge_run_secure_fill(bot_id, run_id).await;
                     executor
                         .retract_reply_preview(channel_id, bot_id, run_id, "group", "stopped")
                         .await;
@@ -501,6 +502,7 @@ impl BotWakeQueueHandler {
 
         match exec_res {
             Ok(None) => {
+                executor.purge_run_secure_fill(bot_id, run_id).await;
                 executor
                     .retract_reply_preview(channel_id, bot_id, run_id, origin, "stopped")
                     .await;
@@ -664,6 +666,9 @@ impl BotWakeQueueHandler {
 
         match exec_res {
             Ok(None) => {
+                executor
+                    .purge_run_secure_fill(sub.parent_bot_id, run_id)
+                    .await;
                 let _ = runtime_repo
                     .release_bot_lease(sub.parent_bot_id, &scope, lease.lease_token)
                     .await;

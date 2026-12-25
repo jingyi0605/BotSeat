@@ -107,6 +107,9 @@ pub trait BotRunExecutor: Send + Sync {
         _reason: &str,
     ) {
     }
+
+    /// Best-effort purge of turn-scoped secure-fill credential leases on cancellation.
+    async fn purge_run_secure_fill(&self, _bot_id: Uuid, _run_id: Uuid) {}
 }
 
 /// Build a canonical running `Run` row ready for `RuntimeRepo::insert_run`.

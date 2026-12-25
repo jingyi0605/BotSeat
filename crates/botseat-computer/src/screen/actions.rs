@@ -294,6 +294,8 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
             if let Some(mut stdin) = clip.stdin.take()
                 && let Err(e) = stdin.write_all(text.as_bytes())
             {
+                drop(stdin);
+                let _ = clip.kill();
                 let _ = clip.wait();
                 clear_x11_clipboard(display);
                 return Err(CoreError::unavailable(
@@ -301,7 +303,26 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
                     format!("Failed writing Unicode text to xclip: {e}"),
                 ));
             }
-            let _ = clip.wait();
+            let clip_status = match clip.wait() {
+                Ok(st) => st,
+                Err(e) => {
+                    clear_x11_clipboard(display);
+                    return Err(CoreError::unavailable(
+                        "xclip_wait_failed",
+                        format!("Failed waiting for xclip on {display}: {e}"),
+                    ));
+                }
+            };
+            if !clip_status.success() {
+                clear_x11_clipboard(display);
+                return Err(CoreError::unavailable(
+                    "xclip_failed",
+                    format!(
+                        "xclip failed loading clipboard on {display} (exit {:?})",
+                        clip_status.code()
+                    ),
+                ));
+            }
             std::thread::sleep(Duration::from_millis(30));
             let paste = Command::new("xdotool")
                 .env("DISPLAY", display)
@@ -342,13 +363,16 @@ fn run_x11_action(display: &str, req: &ScreenActionRequest) -> Result<(), CoreEr
                     format!("Failed to invoke xdotool type on {display}: {e}"),
                 )
             })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes()).map_err(|e| {
-                CoreError::unavailable(
-                    "xdotool_stdin_failed",
-                    format!("Failed writing text to xdotool stdin on {display}: {e}"),
-                )
-            })?;
+        if let Some(mut stdin) = child.stdin.take()
+            && let Err(e) = stdin.write_all(text.as_bytes())
+        {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CoreError::unavailable(
+                "xdotool_stdin_failed",
+                format!("Failed writing text to xdotool stdin on {display}: {e}"),
+            ));
         }
         let status = child.wait().map_err(|e| {
             CoreError::unavailable(
