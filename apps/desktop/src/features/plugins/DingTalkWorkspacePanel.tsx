@@ -35,11 +35,11 @@ export function DingTalkWorkspacePanel({
   const prompt = running ? operation.prompt : undefined;
   const organizationAccess = operation?.organizationAccess;
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     if (fetching.current || !api.getDingTalkWorkspaceRuntime) return;
     fetching.current = true;
     try {
-      const next = await api.getDingTalkWorkspaceRuntime();
+      const next = await api.getDingTalkWorkspaceRuntime(force);
       if (mounted.current) {
         setStatus(next);
         onStatusChange?.(next);
@@ -203,7 +203,7 @@ export function DingTalkWorkspacePanel({
           pill
           variant="secondary"
           disabled={disabled || busy || running}
-          onClick={() => void refresh()}
+          onClick={() => void refresh(true)}
         >
           {t("dtRefresh")}
         </Button>

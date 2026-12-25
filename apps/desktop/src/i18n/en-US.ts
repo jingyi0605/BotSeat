@@ -2603,7 +2603,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   dtConnected: "Connected",
   dtDisconnected: "Not connected",
   dtStatusUnavailable: "Status unavailable",
-  dtScopeNote: "DWS and your DingTalk login belong to the Bot Computer. Bots using this Computer share the login.",
+  dtScopeNote: "DWS and your DingTalk login run directly on this BotSeat host — no Bot Computer container is required.",
   dtVersion: "DWS version",
   dtUnknown: "Unknown",
   dtLatest: "Latest",
@@ -2626,7 +2626,7 @@ export const EN_US: Record<AppMessageKey, string> = {
   dtStatusReadFailed: "Could not read DingTalk status.",
   dtOperationFailed: "DingTalk operation failed.",
   dtUpdateCheckFailed: "Could not check for DWS updates. Refresh status to try again.",
-  dtReadyNotice: "DWS is ready. The version above was read from the Computer.",
+  dtReadyNotice: "DWS is ready to use directly without a Bot Computer container.",
   pcUsageTips: "Usage tips",
   pcUsageTipsDesc: "Choose a recipe to fill your Bot’s message box. Review and send it when ready.",
 };

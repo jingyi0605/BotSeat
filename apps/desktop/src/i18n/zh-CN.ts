@@ -2590,7 +2590,7 @@ export const ZH_CN = {
   dtConnected: "已连接",
   dtDisconnected: "未连接",
   dtStatusUnavailable: "状态不可用",
-  dtScopeNote: "DWS 与钉钉登录态归属当前 Bot 计算机。使用同一计算机的机器人共享此登录态。",
+  dtScopeNote: "DWS 与钉钉登录态直接运行在当前 BotSeat 服务端，无需部署 Bot 计算机容器即可使用。",
   dtVersion: "DWS 版本",
   dtUnknown: "未知",
   dtLatest: "最新版本",
@@ -2613,7 +2613,7 @@ export const ZH_CN = {
   dtStatusReadFailed: "无法读取钉钉工作区状态。",
   dtOperationFailed: "钉钉工作区操作失败。",
   dtUpdateCheckFailed: "无法检查 DWS 更新，请稍后刷新状态重试。",
-  dtReadyNotice: "DWS 已就绪，以上版本信息直接读取自 Bot 计算机。",
+  dtReadyNotice: "DWS 已就绪，无需云电脑即可直接调用钉钉工作区。",
   pcUsageTips: "使用示例",
   pcUsageTipsDesc: "点击示例可关闭此页面，并将可编辑的提示词填入主 Bot 对话框（不会自动发送）。",
 } as const;

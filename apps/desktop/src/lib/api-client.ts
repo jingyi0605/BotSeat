@@ -742,7 +742,7 @@ export interface WorkspaceApi {
     subscription: PluginNotificationSubscription,
   ): Promise<PluginNotificationSubscription>;
   testPluginNotification?(connectionId: string): Promise<PluginNotificationTestOutcome>;
-  getDingTalkWorkspaceRuntime?(): Promise<DingTalkStatus>;
+  getDingTalkWorkspaceRuntime?(force?: boolean): Promise<DingTalkStatus>;
   postDingTalkWorkspaceRuntime?(input: DingTalkActionInput): Promise<DingTalkStatus>;
 
   // Spec 017 — Storage plugin browsing, import, per-bot access grants & approvals
@@ -3071,10 +3071,12 @@ export class HttpWorkspaceApi implements WorkspaceApi {
     };
   }
 
-  async getDingTalkWorkspaceRuntime(): Promise<DingTalkStatus> {
-    return this.request<DingTalkStatus>("/api/v0/plugins/dingtalk-workspace/runtime", {
-      method: "GET",
-    });
+  async getDingTalkWorkspaceRuntime(force = false): Promise<DingTalkStatus> {
+    const suffix = force ? "?force=1" : "";
+    return this.request<DingTalkStatus>(
+      `/api/v0/plugins/dingtalk-workspace/runtime${suffix}`,
+      { method: "GET" },
+    );
   }
 
   async postDingTalkWorkspaceRuntime(input: DingTalkActionInput): Promise<DingTalkStatus> {
