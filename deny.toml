@@ -9,6 +9,7 @@ no-default-features = false
 version = 2
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is required by Spec 002 and sqlx 0.8 chrono integration; non-vulnerability unmaintained notice" },
+    { id = "RUSTSEC-2026-0459", reason = "Workspace sqlx 0.8 pins links=sqlite3 precluding rusqlite 0.41/libsqlite3-sys 0.39; botseat-mobile-ffi only opens app-private sandbox SQLite files, never untrusted external DB+WAL pairs" },
 ]
 
 [licenses]

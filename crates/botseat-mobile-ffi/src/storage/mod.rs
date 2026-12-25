@@ -1,0 +1,267 @@
+//! Space-partitioned encrypted storage manager (`design.md` §4.1).
+
+pub mod crypto;
+pub mod db;
+
+use std::path::{Path, PathBuf};
+
+use crate::error::MobileError;
+use crate::storage::db::{MetaDb, PartitionDb};
+use crate::types::MobileSpaceSession;
+
+const META_ACTIVE_PARTITION_KEY: &str = "active_space_partition_key";
+const META_MACHINE_ID_KEY: &str = "persisted_machine_id";
+
+/// Manages the device-level `meta.db` and lazily opened per-partition encrypted stores under
+/// `<data_dir>/spaces/<space_partition_key>/`.
+pub struct StorageManager {
+    data_dir: PathBuf,
+    master_key: [u8; 32],
+}
+
+impl StorageManager {
+    pub fn new(data_dir: impl Into<PathBuf>, master_key: &[u8]) -> Result<Self, MobileError> {
+        // Validate master key eagerly through PartitionCipher
+        let _ = crypto::PartitionCipher::derive(master_key, "__validate__")?;
+        let mut key = [0u8; 32];
+        key.copy_from_slice(master_key);
+        let dir = data_dir.into();
+        std::fs::create_dir_all(dir.join("spaces")).map_err(|e| {
+            MobileError::storage(
+                "storage_init_failed",
+                "初始化本地存储目录失败。",
+                format!("Failed creating spaces root directory: {e}"),
+            )
+        })?;
+        Ok(Self {
+            data_dir: dir,
+            master_key: key,
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn open_meta(&self) -> Result<MetaDb, MobileError> {
+        MetaDb::open(&self.data_dir, &self.master_key)
+    }
+
+    pub fn open_partition(&self, partition_key: &str) -> Result<PartitionDb, MobileError> {
+        validate_partition_key_dirname(partition_key)?;
+        PartitionDb::open(&self.data_dir, partition_key, &self.master_key)
+    }
+
+    pub fn partition_dir(&self, partition_key: &str) -> PathBuf {
+        self.data_dir.join("spaces").join(partition_key)
+    }
+
+    pub fn set_active_partition(&self, partition_key: Option<&str>) -> Result<(), MobileError> {
+        let meta = self.open_meta()?;
+        match partition_key {
+            Some(pk) => {
+                validate_partition_key_dirname(pk)?;
+                meta.put_meta_kv(META_ACTIVE_PARTITION_KEY, pk.as_bytes())
+            }
+            None => meta.delete_meta_kv(META_ACTIVE_PARTITION_KEY),
+        }
+    }
+
+    pub fn get_active_partition(&self) -> Result<Option<String>, MobileError> {
+        let meta = self.open_meta()?;
+        let Some(bytes) = meta.get_meta_kv(META_ACTIVE_PARTITION_KEY)? else {
+            return Ok(None);
+        };
+        let s = String::from_utf8(bytes).map_err(|e| {
+            MobileError::storage("corrupt_meta", "活动空间标识损坏。", e.to_string())
+        })?;
+        Ok(Some(s))
+    }
+
+    pub fn get_persisted_machine_id(&self) -> Result<Option<String>, MobileError> {
+        let meta = self.open_meta()?;
+        let Some(bytes) = meta.get_meta_kv(META_MACHINE_ID_KEY)? else {
+            return Ok(None);
+        };
+        let s = String::from_utf8(bytes)
+            .map_err(|e| MobileError::storage("corrupt_meta", "设备标识损坏。", e.to_string()))?;
+        Ok(Some(s))
+    }
+
+    pub fn set_persisted_machine_id(&self, machine_id: &str) -> Result<(), MobileError> {
+        let meta = self.open_meta()?;
+        meta.put_meta_kv(META_MACHINE_ID_KEY, machine_id.trim().as_bytes())
+    }
+
+    pub fn save_session(
+        &self,
+        session: &MobileSpaceSession,
+        token: Option<&str>,
+        set_active: bool,
+    ) -> Result<(), MobileError> {
+        validate_partition_key_dirname(&session.space_partition_key)?;
+        let meta = self.open_meta()?;
+        meta.upsert_saved_space(session)?;
+        let part = self.open_partition(&session.space_partition_key)?;
+        if let Some(tok) = token {
+            part.put_secure_kv("session_token", tok.as_bytes())?;
+        }
+        if set_active {
+            meta.put_meta_kv(
+                META_ACTIVE_PARTITION_KEY,
+                session.space_partition_key.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_session_token(&self, partition_key: &str) -> Result<Option<String>, MobileError> {
+        let part = self.open_partition(partition_key)?;
+        let Some(bytes) = part.get_secure_kv("session_token")? else {
+            return Ok(None);
+        };
+        let s = String::from_utf8(bytes)
+            .map_err(|e| MobileError::storage("corrupt_token", "会话凭据损坏。", e.to_string()))?;
+        Ok(Some(s))
+    }
+
+    /// Completely wipe a space partition (DB + WAL/SHM + attachment cache + metadata index)
+    /// for clean enterprise exit with zero residue (`design.md` §4.1).
+    pub fn wipe_partition(&self, partition_key: &str) -> Result<(), MobileError> {
+        validate_partition_key_dirname(partition_key)?;
+        let meta = self.open_meta()?;
+        meta.remove_saved_space(partition_key)?;
+        if self.get_active_partition()?.as_deref() == Some(partition_key) {
+            meta.delete_meta_kv(META_ACTIVE_PARTITION_KEY)?;
+        }
+        let dir = self.partition_dir(partition_key);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|e| {
+                MobileError::storage(
+                    "wipe_partition_failed",
+                    "清理空间本地数据失败。",
+                    format!("Failed wiping partition directory: {e}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_partition_key_dirname(partition_key: &str) -> Result<(), MobileError> {
+    let valid = !partition_key.is_empty()
+        && partition_key.len() <= 128
+        && partition_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !valid {
+        return Err(MobileError::validation(
+            "invalid_partition_key",
+            "空间分区键格式无效。",
+            format!("Invalid partition key dirname: {partition_key}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fingerprint::compute_space_partition_key;
+    use crate::types::{
+        DraftPayload, EnterpriseConnectionState, MobileSpaceKind, SpaceModelPolicy,
+        WebProvidersPolicy,
+    };
+
+    #[test]
+    fn physical_isolation_ciphertext_on_disk_and_enterprise_wipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let master = [0x99u8; 32];
+        let mgr = StorageManager::new(tmp.path(), &master).unwrap();
+
+        let p_personal = compute_space_partition_key(
+            MobileSpaceKind::Personal,
+            "https://home.botseat.dev",
+            None,
+            Some("user-a"),
+        )
+        .unwrap();
+        let p_personal_b = compute_space_partition_key(
+            MobileSpaceKind::Personal,
+            "https://home.botseat.dev",
+            None,
+            Some("user-b"),
+        )
+        .unwrap();
+        let p_ent = compute_space_partition_key(
+            MobileSpaceKind::Enterprise,
+            "https://hub.corp.example",
+            Some("ent-1"),
+            Some("emp-1"),
+        )
+        .unwrap();
+
+        assert_ne!(p_personal.sha256, p_personal_b.sha256);
+        assert_ne!(p_personal.sha256, p_ent.sha256);
+
+        let ent_session = MobileSpaceSession {
+            space_partition_key: p_ent.sha256.clone(),
+            server_url: "https://hub.corp.example".to_owned(),
+            space_kind: MobileSpaceKind::Enterprise,
+            user_id: "emp-1".to_owned(),
+            username: Some("emp1".to_owned()),
+            display_name: None,
+            enterprise_id: Some("ent-1".to_owned()),
+            enterprise_name: Some("Corp".to_owned()),
+            connection_state: EnterpriseConnectionState::EnterpriseOnline,
+            model_policy: SpaceModelPolicy::enterprise(WebProvidersPolicy::Hidden),
+            has_token: true,
+        };
+        mgr.save_session(&ent_session, Some("SECRET_ENTERPRISE_TOKEN_XYZ"), true)
+            .unwrap();
+
+        let db_ent = mgr.open_partition(&p_ent.sha256).unwrap();
+        db_ent
+            .save_draft(
+                "ch-1",
+                &DraftPayload {
+                    text: "CONFIDENTIAL_ENTERPRISE_DRAFT_999".to_owned(),
+                    attachments: vec![],
+                    reply_to_message_id: None,
+                    is_fork: false,
+                    updated_at_ms: 1000,
+                    extra_json: None,
+                },
+            )
+            .unwrap();
+
+        // Separate personal partition does NOT see enterprise draft or token
+        let db_personal = mgr.open_partition(&p_personal.sha256).unwrap();
+        assert!(db_personal.load_draft("ch-1").unwrap().is_none());
+        assert!(
+            db_personal
+                .get_secure_kv("session_token")
+                .unwrap()
+                .is_none()
+        );
+
+        // Inspect raw projection.db bytes on disk: ZERO plaintext secrets or drafts!
+        let raw_bytes = std::fs::read(db_ent.db_path()).unwrap();
+        let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+        assert!(!raw_lossy.contains("SECRET_ENTERPRISE_TOKEN_XYZ"));
+        assert!(!raw_lossy.contains("CONFIDENTIAL_ENTERPRISE_DRAFT_999"));
+
+        // Wipe enterprise partition -> directory and saved_space entry completely removed
+        drop(db_ent);
+        mgr.wipe_partition(&p_ent.sha256).unwrap();
+        assert!(!mgr.partition_dir(&p_ent.sha256).exists());
+        assert!(mgr.get_active_partition().unwrap().is_none());
+        assert!(
+            mgr.open_meta()
+                .unwrap()
+                .get_saved_space(&p_ent.sha256)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

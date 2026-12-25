@@ -12,6 +12,7 @@ members = [
     "crates/botseat-messaging",
     "crates/botseat-plugins",
     "crates/botseat-host-bridge",
+    "crates/botseat-mobile-ffi",
 ]
 
 [workspace.package]
