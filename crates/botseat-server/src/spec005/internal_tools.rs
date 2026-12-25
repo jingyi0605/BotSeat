@@ -6645,6 +6645,18 @@ pub async fn post_internal_tool_call(
         //  `RequestCredentialReadApproval`, `ReadCredential`)
         // --------------------------------------------------------------------
         "GetCredentialProviderStatus" => {
+            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Credential status queries are available only to the user-facing agent or computerUse subagent",
+                ));
+            }
+            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Background routine runs cannot query credential providers",
+                ));
+            }
             let cred_auth = crate::auth::AuthContext {
                 user_id: bot.owner_user_id.clone(),
                 username: None,
@@ -6665,6 +6677,18 @@ pub async fn post_internal_tool_call(
         }
 
         "ListCredentials" => {
+            if effective_is_subagent && effective_subagent_type.as_deref() != Some("computerUse") {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Credential listings are available only to the user-facing agent or computerUse subagent",
+                ));
+            }
+            if matches!(effective_origin.as_deref(), Some("routine" | "automation")) {
+                return Err(ApiError::forbidden(
+                    "credential_tool_forbidden",
+                    "Background routine runs cannot list saved credentials",
+                ));
+            }
             let cred_auth = crate::auth::AuthContext {
                 user_id: bot.owner_user_id.clone(),
                 username: None,
@@ -6937,7 +6961,7 @@ pub async fn post_internal_tool_call(
             // owner-stamped read_lease_digest) and consume only the requested field(s) so multi-field
             // approvals (e.g. ["username", "password"]) can be read cleanly across calls or in one batch.
             let out = crate::plugins::drafts_and_bitwarden::read_credential_core(
-                &state, &cred_auth, body, false, false,
+                &state, &cred_auth, body, false, false, req.run_id,
             )
             .await?;
             Ok(Json(out))

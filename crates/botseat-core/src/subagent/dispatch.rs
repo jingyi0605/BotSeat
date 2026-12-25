@@ -135,11 +135,22 @@ pub fn normalize_subagent_title(description: Option<&str>, prompt: &str) -> Stri
     }
 }
 
+/// Credential tools hidden from non-`computerUse` subagents (`executor`, `knowledgeWork`,
+/// `videoReview`, `watchVideo`) per Spec 010.4 & tool-injection guide §3.3.
+pub const NON_COMPUTER_USE_CREDENTIAL_FORBIDDEN_TOOLS: &[&str] = &[
+    "GetCredentialProviderStatus",
+    "ListCredentials",
+    "RequestCredentialReadApproval",
+    "ReadCredential",
+];
+
 /// Return the forbidden parent-only tool names for a given `SubagentType`.
 pub fn parent_only_tools_for(subagent_type: SubagentType) -> Vec<&'static str> {
     let mut out = BASE_PARENT_ONLY_TOOLS.to_vec();
     if subagent_type == SubagentType::ComputerUse {
         out.extend_from_slice(COMPUTER_USE_EXTRA_FORBIDDEN_TOOLS);
+    } else {
+        out.extend_from_slice(NON_COMPUTER_USE_CREDENTIAL_FORBIDDEN_TOOLS);
     }
     out
 }

@@ -938,6 +938,9 @@ pub async fn decide_panel_approval(
         .approval_ports
         .resolve_approval(&state.pool, approval_id, bot_id, &auth.user_id, action)
         .await?;
+    if action == PanelApprovalAction::Reject {
+        state.plugins.purge_approval_leases(approval_id);
+    }
     Ok(serde_json::to_value(decision).unwrap_or_default())
 }
 

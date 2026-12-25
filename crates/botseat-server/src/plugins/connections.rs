@@ -286,6 +286,10 @@ pub async fn put_connection_configuration(
         .await?;
     repo.update_connection_state(id, PluginConnectionStatus::Disconnected, &cfg, None, None)
         .await?;
+    state.plugins.purge_connection_leases(id);
+    let _ = repo
+        .revoke_credential_approvals_for_connection(id, "connection_reconfigured")
+        .await;
     if identity_changed {
         let _ = repo.clear_storage_bot_grants_for_connection(id).await?;
     }
@@ -865,7 +869,11 @@ pub async fn disconnect_connection(
         let _ = transport.stop().await;
     }
 
-    // Immediately cancel pending outbound notifications for disconnected connection (Req 8.2)
+    // Immediately cancel pending outbound notifications & revoke credential leases/approvals
+    state.plugins.purge_connection_leases(id);
+    let _ = repo
+        .revoke_credential_approvals_for_connection(id, "connection_disconnected")
+        .await;
     let cancelled = repo
         .cancel_pending_notifications_for_connection(id, "connection_disconnected")
         .await?;
@@ -1019,10 +1027,25 @@ pub async fn test_connection(
             .decrypt_connection_secrets(&conn, &state.config.auth_secret)
             .await
             .unwrap_or_else(|_| json!({}));
-        let client = crate::plugins::drafts_and_bitwarden::build_onepassword_client_for_connection(
-            &conn,
-            &op_secrets,
-        )?;
+        let client =
+            match crate::plugins::drafts_and_bitwarden::build_onepassword_client_for_connection(
+                &conn,
+                &op_secrets,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = repo
+                        .update_connection_state(
+                            id,
+                            PluginConnectionStatus::Error,
+                            &conn.config,
+                            None,
+                            Some("1Password credentials are incomplete"),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
         match client.verify_connection().await {
             Ok(ver) => {
                 if let Some(obj) = conn.config.as_object_mut() {
@@ -1378,6 +1401,13 @@ pub async fn delete_connection_account(
                 "Failed removing persistent connector private state during account deletion"
             );
         }
+    }
+    state.plugins.purge_connection_leases(id);
+    if let Err(err) = repo
+        .revoke_credential_approvals_for_connection(id, "connection_deleted")
+        .await
+    {
+        tracing::warn!(connection_id = %id, error = %err, "Failed revoking credential approvals during connection deletion");
     }
     if let Err(err) = repo
         .cancel_pending_notifications_for_connection(id, "connection_deleted")

@@ -117,8 +117,15 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
                 });
             }
 
-            // Already decided in opposite direction -> 409
-            if matches!(status.as_str(), "approved" | "denied" | "consumed") {
+            // Allow owner revocation of an approved-but-unconsumed `bitwarden_read` approval
+            let revoking_credential_approval = kind == "bitwarden_read"
+                && status == "approved"
+                && action == PanelApprovalAction::Reject;
+
+            // Already decided in opposite direction -> 409 (except revoking unconsumed credential read)
+            if matches!(status.as_str(), "approved" | "denied" | "consumed")
+                && !revoking_credential_approval
+            {
                 tx.commit().await?;
                 return Err(ApiError::conflict(
                     "approval_already_decided",
@@ -173,7 +180,10 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
                 r#"
                 UPDATE approval_requests
                 SET status = $2,
-                    read_lease_digest = COALESCE($3, read_lease_digest),
+                    read_lease_digest = CASE
+                        WHEN $5 THEN NULL
+                        ELSE COALESCE($3, read_lease_digest)
+                    END,
                     decision_payload = $4,
                     decided_at = now(),
                     updated_at = now()
@@ -187,7 +197,9 @@ impl PanelApprovalPorts for DefaultPanelApprovalPorts {
                 "action": action.as_str(),
                 "decidedBy": actor_user_id,
                 "source": "activity_panel",
+                "revoked": revoking_credential_approval,
             }))
+            .bind(revoking_credential_approval)
             .execute(&mut *tx)
             .await?;
 

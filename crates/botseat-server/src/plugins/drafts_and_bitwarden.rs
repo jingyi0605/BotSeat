@@ -946,38 +946,60 @@ pub async fn list_credentials_core(
                 .unwrap_or_else(|_| json!({}));
 
             match provider_key {
-                "bitwarden" => {
-                    match build_bitwarden_client_for_connection(&conn, &secrets) {
-                        Ok(client) => match client.search_login_items(site, query).await {
-                            Ok(items) => {
-                                for item in items {
-                                    matches.push(json!({
-                                        "provider": "bitwarden",
-                                        "connectionId": conn.id,
-                                        "accountLabel": conn.account_label,
-                                        "itemId": item.item_id,
-                                        "title": item.title,
-                                        "uris": item.uris,
-                                        "hostnames": item.hostnames,
-                                    }));
-                                }
-                            }
-                            Err(err) => {
-                                provider_errors.push(json!({
+                "bitwarden" => match build_bitwarden_client_for_connection(&conn, &secrets) {
+                    Ok(client) => match client.search_login_items(site, query).await {
+                        Ok(items) => {
+                            for item in items {
+                                matches.push(json!({
                                     "provider": "bitwarden",
                                     "connectionId": conn.id,
                                     "accountLabel": conn.account_label,
-                                    "error": err.code(),
-                                    "message": err.message(),
+                                    "itemId": item.item_id,
+                                    "title": item.title,
+                                    "uris": item.uris,
+                                    "hostnames": item.hostnames,
                                 }));
                             }
-                        },
-                        Err(_) => {
-                            // Legacy non-secret `vault_index` metadata fallback when vault creds are not yet set
+                        }
+                        Err(err) => {
+                            provider_errors.push(json!({
+                                "provider": "bitwarden",
+                                "connectionId": conn.id,
+                                "accountLabel": conn.account_label,
+                                "error": err.code(),
+                                "message": err.message(),
+                            }));
+                        }
+                    },
+                    Err(err) => {
+                        let has_legacy_index = conn
+                            .config
+                            .get("vault_index")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty());
+                        if has_legacy_index {
                             append_legacy_vault_index_matches(&conn, site, query, &mut matches);
+                        } else {
+                            let (err_code, err_msg) = match &err {
+                                ApiError::Core(c) => (c.code().to_owned(), c.message().to_owned()),
+                                ApiError::Custom { code, message, .. } => {
+                                    (code.clone(), message.clone())
+                                }
+                                ApiError::RangeNotSatisfiable { .. } => (
+                                    "range_not_satisfiable".to_owned(),
+                                    "Range not satisfiable".to_owned(),
+                                ),
+                            };
+                            provider_errors.push(json!({
+                                "provider": "bitwarden",
+                                "connectionId": conn.id,
+                                "accountLabel": conn.account_label,
+                                "error": err_code,
+                                "message": err_msg,
+                            }));
                         }
                     }
-                }
+                },
                 "1password" => match build_onepassword_client_for_connection(&conn, &secrets) {
                     Ok(client) => match client.search_login_items(site, query).await {
                         Ok(items) => {
@@ -1269,8 +1291,12 @@ pub async fn request_credential_approval_core(
         validate_bitwarden_url(raw_url, allow_local_test)?;
     }
 
-    let target_hostname = extract_normalized_hostname(&req.target_hostname)
-        .unwrap_or_else(|| req.target_hostname.trim().to_ascii_lowercase());
+    let target_hostname = extract_normalized_hostname(&req.target_hostname).ok_or_else(|| {
+        ApiError::bad_request(
+            "invalid_target_hostname",
+            "RequestCredentialReadApproval requires a non-empty valid targetHostname or URL",
+        )
+    })?;
     let task_scope_id = if req.task_scope_id.trim().is_empty() {
         req.run_id
             .map(|r| r.to_string())
@@ -1437,6 +1463,7 @@ pub async fn read_credential_core(
     req: BitwardenReadRequest,
     require_digest: bool,
     consume_entire_approval: bool,
+    lease_run_id: Option<Uuid>,
 ) -> ApiResult<Value> {
     let mut requested_fields: Vec<String> = Vec::new();
     if let Some(ref single) = req.field {
@@ -1517,6 +1544,7 @@ pub async fn read_credential_core(
             &auth.user_id,
             req.connection_id,
             &req.item_id,
+            req.vault_id.as_deref(),
             &requested_fields,
             req.approval_id,
             task_scope_opt,
@@ -1577,23 +1605,38 @@ pub async fn read_credential_core(
         }
     };
 
-    let target_hostname = approval
+    let raw_target_hostname = approval
         .request_payload
         .get("targetHostname")
         .and_then(Value::as_str)
+        .unwrap_or("");
+    let target_hostname = extract_normalized_hostname(raw_target_hostname).ok_or_else(|| {
+        ApiError::forbidden(
+            "invalid_target_hostname",
+            "Approved credential request is missing a valid targetHostname",
+        )
+    })?;
+    // Strictly bind vaultId from the approved row; NEVER let req.vault_id override it.
+    let approved_vault_id = approval
+        .request_payload
+        .get("vaultId")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .unwrap_or("")
         .to_owned();
-    let approved_vault_id = req
+    if let Some(req_vid) = req
         .vault_id
         .as_deref()
-        .or_else(|| {
-            approval
-                .request_payload
-                .get("vaultId")
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .to_owned();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !approved_vault_id.is_empty()
+        && req_vid != approved_vault_id
+    {
+        return Err(ApiError::forbidden(
+            "bitwarden_approval_required",
+            "Requested vaultId does not match the approved credential vaultId",
+        ));
+    }
 
     let secrets = repo
         .decrypt_connection_secrets(&conn, &state.config.auth_secret)
@@ -1620,12 +1663,14 @@ pub async fn read_credential_core(
                     handle: handle.clone(),
                     owner_user_id: auth.user_id.clone(),
                     bot_id: req.bot_id.or(approval.bot_id),
+                    run_id: lease_run_id.or(req.run_id),
+                    approval_id: Some(approval.id),
                     provider: "bitwarden".to_owned(),
                     connection_id: req.connection_id,
-                    item_id: fetched.item_id,
+                    item_id: fetched.item_id.clone(),
                     target_hostname: target_hostname.clone(),
-                    field: fetched.field,
-                    value: fetched.value,
+                    field: fetched.field.clone(),
+                    value: fetched.value.clone(),
                     expires_at: now + Duration::seconds(DEFAULT_SECURE_FILL_TTL_SECS),
                 });
                 if first_ref.is_empty() {
@@ -1655,12 +1700,14 @@ pub async fn read_credential_core(
                     handle: handle.clone(),
                     owner_user_id: auth.user_id.clone(),
                     bot_id: req.bot_id.or(approval.bot_id),
+                    run_id: lease_run_id.or(req.run_id),
+                    approval_id: Some(approval.id),
                     provider: "1password".to_owned(),
                     connection_id: req.connection_id,
-                    item_id: fetched.item_id,
+                    item_id: fetched.item_id.clone(),
                     target_hostname: target_hostname.clone(),
-                    field: fetched.field,
-                    value: fetched.value,
+                    field: fetched.field.clone(),
+                    value: fetched.value.clone(),
                     expires_at: now + Duration::seconds(DEFAULT_SECURE_FILL_TTL_SECS),
                 });
                 if first_ref.is_empty() {
@@ -1711,7 +1758,7 @@ pub async fn read_bitwarden_credential(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<BitwardenReadRequest>,
 ) -> ApiResult<Json<Value>> {
-    let out = read_credential_core(&state, &auth, req, true, true).await?;
+    let out = read_credential_core(&state, &auth, req, true, true, None).await?;
     Ok(Json(out))
 }
 
@@ -1721,22 +1768,29 @@ pub async fn read_credential(
     Extension(auth): Extension<AuthContext>,
     Json(req): Json<BitwardenReadRequest>,
 ) -> ApiResult<Json<Value>> {
-    let out = read_credential_core(&state, &auth, req, true, false).await?;
+    let out = read_credential_core(&state, &auth, req, true, false, None).await?;
     Ok(Json(out))
+}
+
+fn default_consume_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveSecureFillRequest {
     pub bot_id: Uuid,
-    pub references: Vec<String>,
     #[serde(default)]
+    pub run_id: Option<Uuid>,
+    pub references: Vec<String>,
+    #[serde(default = "default_consume_true")]
     pub consume: bool,
 }
 
 /// `POST /api/internal/secure-fill/resolve` (protected by `BOTSEAT_CONTROL_TOKEN`).
 /// Resolves ephemeral opaque `$BOTSEAT_CREDENTIAL_*` references strictly for in-memory delivery
-/// from `botseat-worker` into `botseat-computer` browser CDP fill; never logs plaintext.
+/// from `botseat-worker` into `botseat-computer` browser CDP fill; enforces single-use consumption
+/// by default plus owner/bot/run scope binding; never logs plaintext.
 pub async fn post_internal_secure_fill_resolve(
     State(state): State<AppState>,
     Json(req): Json<ResolveSecureFillRequest>,
@@ -1747,13 +1801,46 @@ pub async fn post_internal_secure_fill_resolve(
             "references must contain between 1 and 16 opaque handles",
         ));
     }
-    let resolved =
-        state
-            .plugins
-            .resolve_secure_fill_references(req.bot_id, &req.references, req.consume);
+    let bot = botseat_db::Spec005BotRepo::new(state.pool.clone())
+        .get_bot(req.bot_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::forbidden(
+                "secure_fill_bot_unknown",
+                "Resolving bot does not exist or cannot claim secure-fill leases",
+            )
+        })?;
+    let resolved = state.plugins.resolve_secure_fill_references(
+        req.bot_id,
+        &bot.owner_user_id,
+        req.run_id,
+        &req.references,
+        req.consume,
+    );
     Ok(Json(json!({
         "ok": true,
         "resolved": resolved,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeSecureFillRequest {
+    pub bot_id: Uuid,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+}
+
+/// `POST /api/internal/secure-fill/purge` (protected by `BOTSEAT_CONTROL_TOKEN`).
+/// Purges any remaining turn/bot-scoped `SecureFillLease`s when a turn finishes or cancels.
+pub async fn post_internal_secure_fill_purge(
+    State(state): State<AppState>,
+    Json(req): Json<PurgeSecureFillRequest>,
+) -> ApiResult<Json<Value>> {
+    let purged = state.plugins.purge_run_leases(req.bot_id, req.run_id);
+    Ok(Json(json!({
+        "ok": true,
+        "purged": purged,
     })))
 }
 
@@ -1892,6 +1979,7 @@ pub async fn deny_approval_request(
                 "Approval request not found or already decided",
             )
         })?;
+    state.plugins.purge_approval_leases(id);
     if let Some(msg_id) = denied.message_id {
         let _ = sqlx::query(
             r#"

@@ -78,13 +78,15 @@ pub struct PreparedFileTransfer {
 
 /// Ephemeral server-side secure-fill lease holding a real decrypted Bitwarden or 1Password
 /// credential fetched after owner approval so plaintext NEVER leaves the server-to-computer
-/// secure-fill boundary.
-#[derive(Debug, Clone)]
+/// secure-fill boundary. Secret `value` is redacted in `Debug` and zeroized on `Drop`.
+#[derive(Clone)]
 pub struct SecureFillLease {
     pub reference: String,
     pub handle: String,
     pub owner_user_id: String,
     pub bot_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
+    pub approval_id: Option<Uuid>,
     pub provider: String,
     pub connection_id: Uuid,
     pub item_id: String,
@@ -94,14 +96,57 @@ pub struct SecureFillLease {
     pub expires_at: DateTime<Utc>,
 }
 
+impl Drop for SecureFillLease {
+    fn drop(&mut self) {
+        botseat_plugins::connectors::bitwarden::zeroize_string(&mut self.value);
+    }
+}
+
+impl std::fmt::Debug for SecureFillLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureFillLease")
+            .field("reference", &self.reference)
+            .field("handle", &self.handle)
+            .field("owner_user_id", &self.owner_user_id)
+            .field("bot_id", &self.bot_id)
+            .field("run_id", &self.run_id)
+            .field("approval_id", &self.approval_id)
+            .field("provider", &self.provider)
+            .field("connection_id", &self.connection_id)
+            .field("item_id", &self.item_id)
+            .field("target_hostname", &self.target_hostname)
+            .field("field", &self.field)
+            .field("value", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Ephemeral resolved secret returned strictly over `/api/internal/secure-fill/resolve`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedSecureFill {
     pub value: String,
     pub field: String,
     pub target_hostname: String,
     pub provider: String,
+}
+
+impl Drop for ResolvedSecureFill {
+    fn drop(&mut self) {
+        botseat_plugins::connectors::bitwarden::zeroize_string(&mut self.value);
+    }
+}
+
+impl std::fmt::Debug for ResolvedSecureFill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSecureFill")
+            .field("value", &"[REDACTED]")
+            .field("field", &self.field)
+            .field("target_hostname", &self.target_hostname)
+            .field("provider", &self.provider)
+            .finish()
+    }
 }
 
 /// Shared in-process state for Spec 010 plugin routes & runtime gates.
@@ -143,6 +188,8 @@ impl PluginServerState {
     pub fn resolve_secure_fill_references(
         &self,
         bot_id: Uuid,
+        bot_owner_user_id: &str,
+        run_id: Option<Uuid>,
         references: &[String],
         consume: bool,
     ) -> HashMap<String, ResolvedSecureFill> {
@@ -154,7 +201,17 @@ impl PluginServerState {
         for raw_ref in references {
             let trimmed = raw_ref.trim();
             if let Some(lease) = leases.get(trimmed).cloned() {
+                // Always verify resolving bot belongs to the lease owner (prevents cross-user
+                // access even when `lease.bot_id` is None).
+                if lease.owner_user_id != bot_owner_user_id {
+                    continue;
+                }
                 if lease.bot_id.is_some_and(|bound| bound != bot_id) {
+                    continue;
+                }
+                if let Some(bound_run) = lease.run_id
+                    && run_id != Some(bound_run)
+                {
                     continue;
                 }
                 resolved.insert(
@@ -173,6 +230,38 @@ impl PluginServerState {
             }
         }
         resolved
+    }
+
+    /// Purge all active secure-fill leases belonging to a credential connection
+    /// (called on connection disconnect, delete, or reconfiguration).
+    pub fn purge_connection_leases(&self, connection_id: Uuid) -> usize {
+        let mut leases = self.secure_fill_leases.lock().expect("secure_fill_leases");
+        let before = leases.len();
+        leases.retain(|_, l| l.connection_id != connection_id);
+        before.saturating_sub(leases.len())
+    }
+
+    /// Purge all active secure-fill leases issued under a revoked approval.
+    pub fn purge_approval_leases(&self, approval_id: Uuid) -> usize {
+        let mut leases = self.secure_fill_leases.lock().expect("secure_fill_leases");
+        let before = leases.len();
+        leases.retain(|_, l| l.approval_id != Some(approval_id));
+        before.saturating_sub(leases.len())
+    }
+
+    /// Purge all active secure-fill leases scoped to a bot turn on turn end or cancel.
+    pub fn purge_run_leases(&self, bot_id: Uuid, run_id: Option<Uuid>) -> usize {
+        let mut leases = self.secure_fill_leases.lock().expect("secure_fill_leases");
+        let before = leases.len();
+        leases.retain(|_, l| {
+            let matches_bot = l.bot_id == Some(bot_id);
+            let matches_run = match run_id {
+                Some(rid) => l.run_id == Some(rid) || (matches_bot && l.run_id.is_none()),
+                None => matches_bot,
+            };
+            !(matches_bot && matches_run)
+        });
+        before.saturating_sub(leases.len())
     }
 
     pub fn with_policy_hook(policy_hook: Arc<dyn EnterprisePluginPolicyHook>) -> Self {
@@ -1159,5 +1248,9 @@ pub fn mount_plugin_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/internal/secure-fill/resolve",
             post(drafts_and_bitwarden::post_internal_secure_fill_resolve),
+        )
+        .route(
+            "/api/internal/secure-fill/purge",
+            post(drafts_and_bitwarden::post_internal_secure_fill_purge),
         )
 }

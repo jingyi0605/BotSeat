@@ -184,8 +184,16 @@ async fn call_internal_tool_with_run(
 async fn resolve_secure_fill(
     app: &TestApp,
     bot_id: Uuid,
+    run_id: Option<Uuid>,
     references: Vec<String>,
 ) -> (StatusCode, Value) {
+    let mut body = json!({
+        "botId": bot_id,
+        "references": references,
+    });
+    if let Some(rid) = run_id {
+        body["runId"] = json!(rid);
+    }
     let resp = app
         .send(
             Request::builder()
@@ -199,13 +207,35 @@ async fn resolve_secure_fill(
                     ),
                 )
                 .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+    let st = resp.status();
+    let json = response_json(resp).await;
+    (st, json)
+}
+
+async fn purge_secure_fill(
+    app: &TestApp,
+    bot_id: Uuid,
+    run_id: Option<Uuid>,
+) -> (StatusCode, Value) {
+    let resp = app
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/internal/secure-fill/purge")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        app.state.config.control_token.as_deref().unwrap_or("")
+                    ),
+                )
+                .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
-                        "botId": bot_id,
-                        "references": references,
-                        "consume": false,
-                    })
-                    .to_string(),
+                    json!({ "botId": bot_id, "runId": run_id }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -664,16 +694,16 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
     .await;
     assert_eq!(st_replay_bw, StatusCode::FORBIDDEN);
 
-    // Wrong botId cannot resolve leases
-    let (st_res_wrong, res_wrong) =
-        resolve_secure_fill(&app, new_uuid_v7(), vec![bw_pass_ref.clone()]).await;
-    assert_eq!(st_res_wrong, StatusCode::OK);
-    assert!(res_wrong["resolved"].as_object().unwrap().is_empty());
+    // Unknown botId MUST be rejected with 403
+    let (st_res_wrong, _res_wrong) =
+        resolve_secure_fill(&app, new_uuid_v7(), None, vec![bw_pass_ref.clone()]).await;
+    assert_eq!(st_res_wrong, StatusCode::FORBIDDEN);
 
-    // Exact botId resolves real decrypted plaintext + 6-digit TOTP + targetHostname
+    // Exact botId resolves real decrypted plaintext + 6-digit TOTP + targetHostname (single-use default consume=true)
     let (st_res_ok, res_ok) = resolve_secure_fill(
         &app,
         bot_id,
+        None,
         vec![
             bw_user_ref.clone(),
             bw_pass_ref.clone(),
@@ -779,11 +809,17 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
     assert_eq!(st_op_replay, StatusCode::FORBIDDEN);
 
     let (st_op_res, op_res) =
-        resolve_secure_fill(&app, bot_id, vec![op_u_ref.clone(), op_p_ref.clone()]).await;
+        resolve_secure_fill(&app, bot_id, None, vec![op_u_ref.clone(), op_p_ref.clone()]).await;
     assert_eq!(st_op_res, StatusCode::OK);
     assert_eq!(op_res["resolved"][&op_u_ref]["value"], op_secret_user);
     assert_eq!(op_res["resolved"][&op_p_ref]["value"], op_secret_pass);
     assert_eq!(op_res["resolved"][&op_p_ref]["provider"], "1password");
+
+    // Replaying consumed leases MUST return empty (single-use default consume=true)
+    let (st_op_replay_lease, op_replay_lease) =
+        resolve_secure_fill(&app, bot_id, None, vec![op_p_ref.clone()]).await;
+    assert_eq!(st_op_replay_lease, StatusCode::OK);
+    assert!(op_replay_lease["resolved"].as_object().unwrap().is_empty());
 
     // 7b. Cross-turn regression (Round 1 Blocking #1 & #5):
     //     Turn 1 (`run_1`) requests approval -> Owner approves via Activity Panel
@@ -849,10 +885,317 @@ async fn bitwarden_and_onepassword_full_decrypt_approval_status_and_secure_fill_
         "Cross-turn ReadCredential after Activity Panel approval MUST succeed: {cross_read}"
     );
     let cross_ref = cross_read["browserReference"].as_str().unwrap().to_owned();
+    // Wrong run_id MUST NOT resolve a run-scoped lease
+    let (st_wrong_run, wrong_run_res) =
+        resolve_secure_fill(&app, bot_id, Some(run_1), vec![cross_ref.clone()]).await;
+    assert_eq!(st_wrong_run, StatusCode::OK);
+    assert!(wrong_run_res["resolved"].as_object().unwrap().is_empty());
+    // Exact bot_id + run_2 resolves once and consumes
     let (st_cross_res, cross_res) =
-        resolve_secure_fill(&app, bot_id, vec![cross_ref.clone()]).await;
+        resolve_secure_fill(&app, bot_id, Some(run_2), vec![cross_ref.clone()]).await;
     assert_eq!(st_cross_res, StatusCode::OK);
     assert_eq!(cross_res["resolved"][&cross_ref]["value"], bw_secret_pass);
+    // Second resolve of same reference returns empty
+    let (st_cross_res2, cross_res2) =
+        resolve_secure_fill(&app, bot_id, Some(run_2), vec![cross_ref.clone()]).await;
+    assert_eq!(st_cross_res2, StatusCode::OK);
+    assert!(cross_res2["resolved"].as_object().unwrap().is_empty());
+
+    // 7c. Round-1 Security Remediation Regressions (BLOCKER 1, MAJOR 3, MAJOR 5, MINOR 7/8):
+    // (a) Empty / unparseable targetHostname MUST be rejected at approval request time
+    let (st_bad_host, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "   ",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_bad_host, StatusCode::BAD_REQUEST);
+
+    // (b) Owner revocation of an approved-but-unconsumed approval via Activity Panel reject
+    let (st_rev_req, rev_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_rev_req, StatusCode::OK);
+    let rev_id = rev_req["approvalId"].as_str().unwrap().to_owned();
+    let (st_rev_app, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/activity/panel/approvals/{rev_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_rev_app, StatusCode::OK);
+    let (st_rev_rej, rev_rej) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/activity/panel/approvals/{rev_id}/reject"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_rev_rej,
+        StatusCode::OK,
+        "Owner must be able to revoke approved-unconsumed credential approval: {rev_rej}"
+    );
+    let (st_after_rev, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "approvalId": rev_id,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_after_rev, StatusCode::FORBIDDEN);
+
+    // (c) vaultId binding on consumption: mismatched vaultId MUST be rejected with 403
+    let (st_v_req, v_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "itemTitle": "Billing Console",
+            "targetHostname": "billing.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_v_req, StatusCode::OK);
+    let v_id = v_req["approvalId"].as_str().unwrap().to_owned();
+    let (st_v_app, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{v_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_v_app, StatusCode::OK);
+    let (st_v_mismatch, _) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "ReadCredential",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-other",
+            "itemId": "op-item-billing",
+            "approvalId": v_id,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_v_mismatch, StatusCode::FORBIDDEN);
+
+    // (d) Turn-end purge endpoint clears unconsumed leases
+    let (st_v_ok, v_ok) = call_internal_tool_with_run(
+        &app,
+        bot_id,
+        dm_channel_id,
+        Some(run_2),
+        "ReadCredential",
+        json!({
+            "connectionId": op_conn_id,
+            "vaultId": "vault-prod",
+            "itemId": "op-item-billing",
+            "approvalId": v_id,
+            "field": "password"
+        }),
+    )
+    .await;
+    assert_eq!(st_v_ok, StatusCode::OK);
+    let v_ref = v_ok["browserReference"].as_str().unwrap().to_owned();
+    let (st_purge, purge_out) = purge_secure_fill(&app, bot_id, Some(run_2)).await;
+    assert_eq!(st_purge, StatusCode::OK);
+    assert!(purge_out["purged"].as_u64().unwrap_or(0) >= 1);
+    let (st_after_purge, after_purge) =
+        resolve_secure_fill(&app, bot_id, Some(run_2), vec![v_ref]).await;
+    assert_eq!(st_after_purge, StatusCode::OK);
+    assert!(after_purge["resolved"].as_object().unwrap().is_empty());
+
+    // (e) Subagent (executor) and routine origin MUST be blocked from all 4 credential tools
+    for tool_name in [
+        "GetCredentialProviderStatus",
+        "ListCredentials",
+        "RequestCredentialReadApproval",
+        "ReadCredential",
+    ] {
+        let resp_sub = app
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/internal/tools/call")
+                    .header(
+                        "authorization",
+                        format!(
+                            "Bearer {}",
+                            app.state.config.control_token.as_deref().unwrap_or("")
+                        ),
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "botId": bot_id,
+                            "channelId": dm_channel_id,
+                            "toolName": tool_name,
+                            "arguments": {},
+                            "isSubagent": true,
+                            "subagentType": "executor"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(resp_sub.status(), StatusCode::OK);
+        let sub_body = response_json(resp_sub).await;
+        assert_eq!(
+            sub_body["ok"],
+            json!(false),
+            "executor subagent must be refused for {tool_name}: {sub_body}"
+        );
+        assert!(
+            sub_body["result"]
+                .as_str()
+                .unwrap_or("")
+                .contains("forbidden for subagent type 'executor'"),
+            "unexpected subagent refusal message for {tool_name}: {sub_body}"
+        );
+
+        let resp_rt = app
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/internal/tools/call")
+                    .header(
+                        "authorization",
+                        format!(
+                            "Bearer {}",
+                            app.state.config.control_token.as_deref().unwrap_or("")
+                        ),
+                    )
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "botId": bot_id,
+                            "channelId": dm_channel_id,
+                            "toolName": tool_name,
+                            "arguments": {},
+                            "runOrigin": "routine"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            resp_rt.status(),
+            StatusCode::FORBIDDEN,
+            "routine origin must be blocked from {tool_name}"
+        );
+    }
+
+    // (f) Disconnecting connection automatically revokes approved-unconsumed credential approvals
+    let (st_disc_req, disc_req) = call_internal_tool(
+        &app,
+        bot_id,
+        dm_channel_id,
+        "RequestCredentialReadApproval",
+        json!({
+            "connectionId": bw_conn_id,
+            "itemId": "cipher-portal-1",
+            "itemTitle": "Corp Portal Login",
+            "targetHostname": "portal.corp.test",
+            "fields": ["password"]
+        }),
+    )
+    .await;
+    assert_eq!(st_disc_req, StatusCode::OK);
+    let disc_app_id = disc_req["approvalId"].as_str().unwrap().to_owned();
+    let (st_disc_app, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/approvals/{disc_app_id}/approve"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(st_disc_app, StatusCode::OK);
+    let (st_disc, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{bw_conn_id}/disconnect"),
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_disc, StatusCode::OK);
+    let revoked_status: String =
+        sqlx::query_scalar("SELECT status FROM approval_requests WHERE id = $1::uuid")
+            .bind(&disc_app_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(revoked_status, "denied");
+
+    // (g) 1Password test_connection with missing credentials transitions status to Error (not stale Ready)
+    let broken_op_id = new_uuid_v7();
+    repo.insert_connection(&PluginConnection {
+        id: broken_op_id,
+        plugin_key: "1password".to_owned(),
+        account_label: "Broken 1P".to_owned(),
+        status: PluginConnectionStatus::Ready,
+        config: json!({ "ownerUserId": owner_id, "values": {} }),
+        secrets_enc: None,
+        device_link_state: None,
+        poll_lease_owner: None,
+        poll_lease_expires_at: None,
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let (st_broken_op, _) = send_authed_json(
+        &app,
+        Method::POST,
+        &format!("/api/v0/plugin-connections/{broken_op_id}/test"),
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_broken_op, StatusCode::NOT_IMPLEMENTED);
+    let broken_op_after = repo.get_connection(broken_op_id).await.unwrap().unwrap();
+    assert_eq!(broken_op_after.status, PluginConnectionStatus::Error);
 
     // 8. Verify ZERO plaintext leaked into channel_messages (DM approval cards) or approval_requests!
     let all_msgs: Vec<String> = sqlx::query_scalar(

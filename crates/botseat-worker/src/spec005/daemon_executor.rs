@@ -1252,11 +1252,65 @@ fn contains_credential_reference_value(value: &Value) -> bool {
     }
 }
 
+fn percent_encode_secret(input: &str, space_as_plus: bool, lowercase_hex: bool) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        if space_as_plus && b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if lowercase_hex {
+            out.push_str(&format!("%{b:02x}"));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn secret_redaction_variants(secret: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    if secret.is_empty() {
+        return variants;
+    }
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !variants.contains(&cand) {
+            variants.push(cand);
+        }
+    };
+    push_unique(secret.to_owned());
+    let dbg = format!("{secret:?}");
+    if dbg.len() >= 2 && dbg.starts_with('"') && dbg.ends_with('"') {
+        push_unique(dbg[1..dbg.len() - 1].to_owned());
+    }
+    if let Ok(json_s) = serde_json::to_string(secret)
+        && json_s.len() >= 2
+        && json_s.starts_with('"')
+        && json_s.ends_with('"')
+    {
+        push_unique(json_s[1..json_s.len() - 1].to_owned());
+    }
+    push_unique(percent_encode_secret(secret, false, false));
+    push_unique(percent_encode_secret(secret, false, true));
+    push_unique(percent_encode_secret(secret, true, false));
+    push_unique(percent_encode_secret(secret, true, true));
+    variants
+}
+
 fn redact_credential_strings(text: &str, secrets: &[String]) -> String {
-    let mut out = text.to_owned();
+    let mut variants = Vec::new();
     for s in secrets {
-        if !s.is_empty() {
-            out = out.replace(s, "[REDACTED]");
+        for v in secret_redaction_variants(s) {
+            if !variants.contains(&v) {
+                variants.push(v);
+            }
+        }
+    }
+    variants.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    let mut out = text.to_owned();
+    for v in &variants {
+        if !v.is_empty() {
+            out = out.replace(v, "[REDACTED]");
         }
     }
     out
@@ -1311,18 +1365,23 @@ impl ChannelSendToUserHandler {
         }
 
         let resolved_map = client
-            .resolve_secure_fill(self.internal_ctx.bot_id, &refs, false)
+            .resolve_secure_fill(
+                self.internal_ctx.bot_id,
+                self.internal_ctx.run_id,
+                &refs,
+                true,
+            )
             .await?;
         for r in &refs {
             if !resolved_map.contains_key(r) {
                 return Err(CoreError::forbidden(
                     "credential_reference_expired",
-                    "Credential reference is unavailable, expired, or does not belong to this bot",
+                    "Credential reference is unavailable, expired, already used, or does not belong to this bot/turn",
                 ));
             }
         }
 
-        // Verify all references agree on target hostname when specified
+        // Verify all references have a non-empty target hostname and agree on it (fail closed)
         let mut expected_hostname: Option<String> = None;
         let mut secret_values: Vec<String> = Vec::new();
         for entry in resolved_map.values() {
@@ -1330,19 +1389,29 @@ impl ChannelSendToUserHandler {
                 secret_values.push(entry.value.clone());
             }
             let h = entry.target_hostname.trim().to_ascii_lowercase();
-            if !h.is_empty() {
-                if let Some(ref prev) = expected_hostname {
-                    if prev != &h {
-                        return Err(CoreError::forbidden(
-                            "credential_hostname_mismatch",
-                            "Cannot combine credential references approved for different target hostnames in one browser call",
-                        ));
-                    }
-                } else {
-                    expected_hostname = Some(h);
+            if h.is_empty() {
+                return Err(CoreError::forbidden(
+                    "credential_hostname_missing",
+                    "Approved credential reference is missing a valid target hostname",
+                ));
+            }
+            if let Some(ref prev) = expected_hostname {
+                if prev != &h {
+                    return Err(CoreError::forbidden(
+                        "credential_hostname_mismatch",
+                        "Cannot combine credential references approved for different target hostnames in one browser call",
+                    ));
                 }
+            } else {
+                expected_hostname = Some(h);
             }
         }
+        let expected_hostname = expected_hostname.ok_or_else(|| {
+            CoreError::forbidden(
+                "credential_hostname_missing",
+                "Approved credential reference is missing a valid target hostname",
+            )
+        })?;
 
         let _ = cfg;
         let mut resolved_args = args.clone();
@@ -1372,9 +1441,10 @@ impl ChannelSendToUserHandler {
                 "__secretValues".to_owned(),
                 Value::Array(secret_values.iter().cloned().map(Value::String).collect()),
             );
-            if let Some(host) = expected_hostname {
-                obj.insert("__expectedHostname".to_owned(), Value::String(host));
-            }
+            obj.insert(
+                "__expectedHostname".to_owned(),
+                Value::String(expected_hostname),
+            );
         }
 
         match sandbox
@@ -1433,13 +1503,18 @@ impl ChannelSendToUserHandler {
         }
 
         let resolved_map = client
-            .resolve_secure_fill(self.internal_ctx.bot_id, &refs, false)
+            .resolve_secure_fill(
+                self.internal_ctx.bot_id,
+                self.internal_ctx.run_id,
+                &refs,
+                true,
+            )
             .await?;
         for r in &refs {
             if !resolved_map.contains_key(r) {
                 return Err(CoreError::forbidden(
                     "credential_reference_expired",
-                    "Credential reference is unavailable, expired, or does not belong to this bot",
+                    "Credential reference is unavailable, expired, already used, or does not belong to this bot/turn",
                 ));
             }
         }
@@ -1450,22 +1525,32 @@ impl ChannelSendToUserHandler {
                 secret_values.push(entry.value.clone());
             }
             let h = entry.target_hostname.trim().to_ascii_lowercase();
-            if !h.is_empty() {
-                if let Some(ref prev) = expected_hostname {
-                    if prev != &h {
-                        return Err(CoreError::forbidden(
-                            "credential_hostname_mismatch",
-                            "Cannot combine credential references approved for different target hostnames in one Computer action",
-                        ));
-                    }
-                } else {
-                    expected_hostname = Some(h);
+            if h.is_empty() {
+                return Err(CoreError::forbidden(
+                    "credential_hostname_missing",
+                    "Approved credential reference is missing a valid target hostname",
+                ));
+            }
+            if let Some(ref prev) = expected_hostname {
+                if prev != &h {
+                    return Err(CoreError::forbidden(
+                        "credential_hostname_mismatch",
+                        "Cannot combine credential references approved for different target hostnames in one Computer action",
+                    ));
                 }
+            } else {
+                expected_hostname = Some(h);
             }
         }
+        let expected = expected_hostname.ok_or_else(|| {
+            CoreError::forbidden(
+                "credential_hostname_missing",
+                "Approved credential reference is missing a valid target hostname",
+            )
+        })?;
         // Fail-closed hostname verification: prevent bypassing browser_fill_form's hostname gate
         // by passing the same credential reference to desktop `Computer(action="type")`.
-        if let Some(ref expected) = expected_hostname {
+        {
             let probe = sandbox
                 .browser_call(
                     handle,
@@ -2571,7 +2656,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             None
         };
 
-        let outcome = match agent_loop
+        let run_result = agent_loop
             .run_turn(
                 &cfg,
                 &user_prompt,
@@ -2579,8 +2664,16 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 home_store_pair,
                 CancellationToken::new(),
             )
-            .await
-        {
+            .await;
+
+        // Purge any remaining turn-scoped SecureFillLeases on turn end, error, or cancellation.
+        if let Some(ref base_url) = self.internal_server_url {
+            InternalToolsHttpClient::new(base_url.clone(), self.control_token.clone())
+                .purge_secure_fill(req.bot_id, Some(req.run_id))
+                .await;
+        }
+
+        let outcome = match run_result {
             Ok(o) => o,
             Err(err) => {
                 if let Some(ref publisher) = preview_publisher {
@@ -2957,7 +3050,7 @@ impl BotRunExecutor for DaemonBotRunExecutor {
             _ => None,
         };
 
-        let outcome = agent_loop
+        let sub_run_result = agent_loop
             .run_turn(
                 &cfg,
                 &req.prompt,
@@ -2965,8 +3058,15 @@ impl BotRunExecutor for DaemonBotRunExecutor {
                 home_store_pair,
                 CancellationToken::new(),
             )
-            .await
-            .map_err(DbError::Core)?;
+            .await;
+
+        if let Some(ref base_url) = self.internal_server_url {
+            InternalToolsHttpClient::new(base_url.clone(), self.control_token.clone())
+                .purge_secure_fill(req.parent_bot_id, Some(req.run_id))
+                .await;
+        }
+
+        let outcome = sub_run_result.map_err(DbError::Core)?;
 
         self.persist_computer_workspace_revision(
             computer_opt,

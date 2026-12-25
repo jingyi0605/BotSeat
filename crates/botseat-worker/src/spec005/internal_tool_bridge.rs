@@ -302,11 +302,16 @@ pub fn build_internal_tool_plan_with_frozen(
         push_builtin("UpdateComputerNetworkPolicy");
     }
 
-    // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext)
-    push_builtin("GetCredentialProviderStatus");
-    push_builtin("ListCredentials");
-    push_builtin("RequestCredentialReadApproval");
-    push_builtin("ReadCredential");
+    // Saved credential providers (`Spec 010.4` — Tier 3 builtin, zero-plaintext).
+    // Strictly hidden from unattended routine/automation runs.
+    if !matches!(ctx.run_origin.as_str(), "routine" | "automation")
+        && !ctx.is_background_automation()
+    {
+        push_builtin("GetCredentialProviderStatus");
+        push_builtin("ListCredentials");
+        push_builtin("RequestCredentialReadApproval");
+        push_builtin("ReadCredential");
+    }
 
     // Plugin & MCP management (unified under `builtin` namespace)
     push_builtin("DraftExternalMessage");
@@ -674,13 +679,31 @@ pub(crate) fn rich_markdown_guidance(include_html_preview: bool) -> String {
 }
 
 /// Ephemeral resolved credential entry returned from `POST /api/internal/secure-fill/resolve`.
-#[derive(Debug, Clone, serde::Deserialize)]
+/// Redacts `value` in `Debug` and zeroizes `value` on `Drop`.
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedSecureFillEntry {
     pub value: String,
     pub field: String,
     pub target_hostname: String,
     pub provider: String,
+}
+
+impl Drop for ResolvedSecureFillEntry {
+    fn drop(&mut self) {
+        botseat_plugins::connectors::bitwarden::zeroize_string(&mut self.value);
+    }
+}
+
+impl std::fmt::Debug for ResolvedSecureFillEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSecureFillEntry")
+            .field("value", &"[REDACTED]")
+            .field("field", &self.field)
+            .field("target_hostname", &self.target_hostname)
+            .field("provider", &self.provider)
+            .finish()
+    }
 }
 
 /// HTTP client invoking `botseat-server`'s unified `POST /api/internal/tools/call` endpoint.
@@ -859,12 +882,14 @@ impl InternalToolsHttpClient {
     pub async fn resolve_secure_fill(
         &self,
         bot_id: Uuid,
+        run_id: Option<Uuid>,
         references: &[String],
         consume: bool,
     ) -> Result<std::collections::HashMap<String, ResolvedSecureFillEntry>, CoreError> {
         let url = format!("{}/api/internal/secure-fill/resolve", self.base_url);
         let mut req = self.http.post(&url).json(&json!({
             "botId": bot_id,
+            "runId": run_id,
             "references": references,
             "consume": consume,
         }));
@@ -908,6 +933,24 @@ impl InternalToolsHttpClient {
             }
         }
         Ok(out)
+    }
+
+    /// Purge any remaining turn/bot-scoped `SecureFillLease`s at turn end or cancellation.
+    pub async fn purge_secure_fill(&self, bot_id: Uuid, run_id: Option<Uuid>) {
+        let url = format!("{}/api/internal/secure-fill/purge", self.base_url);
+        let mut req = self.http.post(&url).json(&json!({
+            "botId": bot_id,
+            "runId": run_id,
+        }));
+        if let Some(tok) = self
+            .control_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req = req.bearer_auth(tok);
+        }
+        let _ = req.send().await;
     }
 
     /// Stage and dispatch a `CopyFromBox` transfer directly over the server's 256 MiB binary

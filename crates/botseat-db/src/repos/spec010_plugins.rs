@@ -2267,12 +2267,16 @@ impl Spec010PluginRepo {
             r#"
             UPDATE approval_requests
             SET status = 'denied',
+                read_lease_digest = CASE WHEN kind = 'bitwarden_read' THEN NULL ELSE read_lease_digest END,
                 decision_payload = COALESCE($3, decision_payload),
                 decided_at = now(),
                 updated_at = now()
             WHERE id = $1
               AND owner_user_id = $2
-              AND status IN ('pending', 'approval_pending', 'verification_pending')
+              AND (
+                  status IN ('pending', 'approval_pending', 'verification_pending')
+                  OR (kind = 'bitwarden_read' AND status = 'approved' AND consumed_at IS NULL)
+              )
             RETURNING id, kind, owner_user_id, bot_id, run_id, channel_id, message_id, source_call_id,
                       status, policy_version, read_lease_digest, request_payload, decision_payload,
                       expires_at, decided_at, consumed_at, created_at, updated_at
@@ -2284,6 +2288,37 @@ impl Spec010PluginRepo {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(row_to_approval).transpose()
+    }
+
+    /// Revoke all pending or approved-but-unconsumed `bitwarden_read` approvals tied to a
+    /// credential provider connection (invoked on disconnect, delete, or reconfiguration).
+    pub async fn revoke_credential_approvals_for_connection(
+        &self,
+        connection_id: Uuid,
+        reason: &str,
+    ) -> Result<u64, DbError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE approval_requests
+            SET status = 'denied',
+                read_lease_digest = NULL,
+                decision_payload = jsonb_build_object('revokedReason', $2::text),
+                decided_at = now(),
+                updated_at = now()
+            WHERE kind = $1
+              AND request_payload->>'connectionId' = $3
+              AND (
+                  status IN ('pending', 'approval_pending', 'verification_pending')
+                  OR (status = 'approved' AND consumed_at IS NULL)
+              )
+            "#,
+        )
+        .bind(ApprovalKind::BitwardenRead.as_str())
+        .bind(reason)
+        .bind(connection_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Atomically verify and consume a single-use `bitwarden_read` approval matching
@@ -2352,6 +2387,7 @@ impl Spec010PluginRepo {
         owner_user_id: &str,
         connection_id: Uuid,
         item_id: &str,
+        vault_id: Option<&str>,
         requested_fields: &[String],
         approval_id: Option<Uuid>,
         task_scope_id: Option<&str>,
@@ -2363,6 +2399,7 @@ impl Spec010PluginRepo {
         if requested_fields.is_empty() {
             return Ok(ConsumeCredentialApprovalOutcome::NotFound);
         }
+        let vault_id_opt = vault_id.map(str::trim).filter(|s| !s.is_empty());
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"
@@ -2381,6 +2418,11 @@ impl Spec010PluginRepo {
               AND ($7::text IS NULL OR read_lease_digest = $7)
               AND (bot_id IS NULL OR bot_id = $8)
               AND ($9::uuid IS NULL OR run_id IS NULL OR run_id = $9)
+              AND (
+                  $10::text IS NULL
+                  OR COALESCE(request_payload->>'vaultId', '') = ''
+                  OR request_payload->>'vaultId' = $10
+              )
               AND read_lease_digest IS NOT NULL
               AND read_lease_digest <> ''
             ORDER BY decided_at DESC NULLS LAST
@@ -2397,6 +2439,7 @@ impl Spec010PluginRepo {
         .bind(expected_digest)
         .bind(bot_id)
         .bind(run_id)
+        .bind(vault_id_opt)
         .fetch_optional(&mut *tx)
         .await?;
 
